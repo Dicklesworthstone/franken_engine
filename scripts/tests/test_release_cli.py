@@ -118,7 +118,15 @@ class ReleaseCLI(unittest.TestCase):
             self.invoke(*denied, flag, str(cap + 1), status=2,
                         error=f"{flag} must be at most {cap}")
         self.assertFalse((self.cwd / "refused.json").exists())
-        self.invoke(*compile_js, *byte_limit, *token_limit, "--out", "bundle.json")
+        flags = (*compile_js, *byte_limit, *token_limit)
+        plain = json.loads(self.invoke(*flags, "--out", "bundle.json"))
+        self.assertNotIn("flow_profile", plain)
+        profiled = json.loads(self.invoke(*flags, "--profile-flow", "--out", "profiled.json"))
+        self.assertEqual(profiled["hashes"], plain["hashes"])
+        self.assertEqual((self.cwd / "profiled.json").read_bytes(),
+                         (self.cwd / "bundle.json").read_bytes())
+        self.assertGreater(profiled["flow_profile"]["lowering_ns"], 0)
+        self.assertEqual(profiled["flow_profile"]["sparse_flow"]["relaxations"], 0)
         artifact = self.read("bundle.json")
         self.assertEqual(artifact["source_ingestion"]["original_source_hash"], digest(source))
         receipt = json.loads(self.invoke("verify", "compile-artifact", "--input", "bundle.json"))

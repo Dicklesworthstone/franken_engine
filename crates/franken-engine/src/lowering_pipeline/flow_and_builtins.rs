@@ -15451,11 +15451,93 @@ pub(super) fn hostcall_flow_label_ceiling(
 
 pub(super) const MAX_FLOW_INFERENCE_PASSES: usize = 16;
 
+/// Def-use lists for both sparse solvers. Most values have only one user.
+/// A head index per node and a single edge arena avoid a heap allocation
+/// for each such value. Edges may be visited in either order because each
+/// flood carries one fixed label.
+#[derive(Default)]
+struct FlowUsers {
+    heads: Vec<usize>,
+    edges: Vec<(usize, usize)>,
+}
+
+impl FlowUsers {
+    const END: usize = usize::MAX;
+
+    fn add_node(&mut self) {
+        self.heads.push(Self::END);
+    }
+
+    fn connect(&mut self, source: usize, user: usize) {
+        let next = std::mem::replace(&mut self.heads[source], self.edges.len());
+        self.edges.push((user, next));
+    }
+
+    fn propagate(&self, labels: &mut [Label]) -> usize {
+        debug_assert_eq!(labels.len(), self.heads.len());
+        // A join-only node's solution is the greatest source label that
+        // reaches it. Flood sources in descending order so even a cycle
+        // settles on its first visit. Use linear buckets for the named
+        // lattice. Custom labels require the full Ord tie-break by name.
+        let mut named: [Vec<usize>; 4] = Default::default();
+        let mut ordered = Vec::new();
+        for (node, label) in labels.iter().enumerate() {
+            match label {
+                Label::Public => {}
+                Label::TopSecret => named[0].push(node),
+                Label::Secret => named[1].push(node),
+                Label::Confidential => named[2].push(node),
+                Label::Internal => named[3].push(node),
+                Label::Custom { .. } => ordered.push(node),
+            }
+        }
+        if !ordered.is_empty() {
+            for group in &mut named {
+                ordered.append(group);
+            }
+            ordered.sort_unstable_by(|&a, &b| labels[b].cmp(&labels[a]).then(a.cmp(&b)));
+        }
+        let mut pending = Vec::new();
+        let mut reached = vec![false; labels.len()];
+        let mut relaxations = 0;
+        for seed in named.into_iter().flatten().chain(ordered) {
+            if reached[seed] {
+                continue;
+            }
+            reached[seed] = true;
+            pending.push(seed);
+            while let Some(node) = pending.pop() {
+                let mut edge = self.heads[node];
+                while edge != Self::END {
+                    let (user, next) = self.edges[edge];
+                    relaxations += 1;
+                    if !reached[user] {
+                        reached[user] = true;
+                        labels[user] = labels[seed].clone();
+                        pending.push(user);
+                    }
+                    edge = next;
+                }
+            }
+        }
+        debug_assert!(relaxations <= self.edges.len());
+        if let Some(mut stats) = SPARSE_FLOW_STATS.get() {
+            stats.graphs += 1;
+            stats.nodes += labels.len();
+            stats.edges += self.edges.len();
+            stats.largest_graph_edges = stats.largest_graph_edges.max(self.edges.len());
+            stats.relaxations += relaxations;
+            SPARSE_FLOW_STATS.set(Some(stats));
+        }
+        relaxations
+    }
+}
+
 /// Exact join constraints for flat scalar dataflow. This is an escape from
 /// the bounded rescanning algorithm, not a replacement for the shape-, heap-,
 /// closure-, and exception-aware simulator. Unsupported operations retain the
-/// ordinary pass limit. The graph is built only after that limit is reached,
-/// so already-convergent programs pay no graph construction cost.
+/// ordinary pass limit. Programs that stabilize in the first two passes
+/// pay no graph construction cost.
 ///
 /// Binding nodes accumulate stores; operation nodes represent stack values.
 /// Every admitted transfer is a join of its inputs and a constant label. The
@@ -15464,7 +15546,7 @@ pub(super) const MAX_FLOW_INFERENCE_PASSES: usize = 16;
 /// pass, and that historical taint must not be lost by solving from `Public`.
 struct ScalarFlowGraph {
     labels: Vec<Label>,
-    users: Vec<Vec<usize>>,
+    users: FlowUsers,
     bindings: BTreeMap<BindingId, usize>,
 }
 
@@ -15475,7 +15557,7 @@ impl ScalarFlowGraph {
         }
         let node = self.labels.len();
         self.labels.push(Label::Public);
-        self.users.push(Vec::new());
+        self.users.add_node();
         self.bindings.insert(binding_id, node);
         node
     }
@@ -15483,7 +15565,10 @@ impl ScalarFlowGraph {
     fn build(ops: &[Ir2Op], allow_legacy_string_hostcall_markers: bool) -> Option<Self> {
         let mut graph = Self {
             labels: vec![Label::Public; ops.len()],
-            users: vec![Vec::new(); ops.len()],
+            users: FlowUsers {
+                heads: vec![FlowUsers::END; ops.len()],
+                edges: Vec::new(),
+            },
             bindings: BTreeMap::new(),
         };
         let mut stack = Vec::<usize>::new();
@@ -15498,19 +15583,19 @@ impl ScalarFlowGraph {
                 }
                 Ir1Op::LoadBinding { binding_id } => {
                     let binding = graph.binding_node(*binding_id);
-                    graph.users[binding].push(index);
+                    graph.users.connect(binding, index);
                     stack.push(index);
                 }
                 Ir1Op::StoreBinding { binding_id } | Ir1Op::InitializeBinding { binding_id } => {
                     let input = stack.pop()?;
                     let binding = graph.binding_node(*binding_id);
-                    graph.users[input].push(index);
-                    graph.users[index].push(binding);
+                    graph.users.connect(input, index);
+                    graph.users.connect(index, binding);
                     stack.push(index);
                 }
                 Ir1Op::CreatePerIterationBinding { binding_id, .. } => {
                     let binding = graph.binding_node(*binding_id);
-                    graph.users[binding].push(index);
+                    graph.users.connect(binding, index);
                 }
                 Ir1Op::BinaryOp { operator } => {
                     if matches!(
@@ -15523,8 +15608,8 @@ impl ScalarFlowGraph {
                     }
                     let right = stack.pop()?;
                     let left = stack.pop()?;
-                    graph.users[right].push(index);
-                    graph.users[left].push(index);
+                    graph.users.connect(right, index);
+                    graph.users.connect(left, index);
                     stack.push(index);
                 }
                 Ir1Op::UnaryOp { operator } => {
@@ -15535,7 +15620,7 @@ impl ScalarFlowGraph {
                         return None;
                     }
                     let input = stack.pop()?;
-                    graph.users[input].push(index);
+                    graph.users.connect(input, index);
                     stack.push(index);
                 }
                 Ir1Op::AssignOp {
@@ -15553,15 +15638,15 @@ impl ScalarFlowGraph {
                     }
                     let input = stack.pop()?;
                     let binding = graph.binding_node(*binding_id);
-                    graph.users[input].push(index);
+                    graph.users.connect(input, index);
                     if !matches!(operator, AssignmentOperator::Assign) {
-                        graph.users[binding].push(index);
+                        graph.users.connect(binding, index);
                     }
-                    graph.users[index].push(binding);
+                    graph.users.connect(index, binding);
                     stack.push(index);
                 }
                 Ir1Op::Nop | Ir1Op::ExportBinding { .. } | Ir1Op::JumpIfFalsy { .. } => {
-                    graph.users[*stack.last()?].push(index);
+                    graph.users.connect(*stack.last()?, index);
                 }
                 Ir1Op::Pop
                 | Ir1Op::Discard
@@ -15569,15 +15654,15 @@ impl ScalarFlowGraph {
                 | Ir1Op::JumpIfFalsyConsume { .. }
                 | Ir1Op::JumpIfTruthy { .. }
                 | Ir1Op::JumpIfNullish { .. } => {
-                    graph.users[stack.pop()?].push(index);
+                    graph.users.connect(stack.pop()?, index);
                 }
                 Ir1Op::Return => {
                     if index + 1 == ops.len() {
                         if let Some(&input) = stack.last() {
-                            graph.users[input].push(index);
+                            graph.users.connect(input, index);
                         }
                     } else {
-                        graph.users[stack.pop()?].push(index);
+                        graph.users.connect(stack.pop()?, index);
                     }
                 }
                 Ir1Op::Label { .. } | Ir1Op::Jump { .. } => {}
@@ -15588,7 +15673,7 @@ impl ScalarFlowGraph {
                         (*quasi_count as usize).checked_mul(2)?.checked_sub(1)?
                     };
                     for _ in 0..count {
-                        graph.users[stack.pop()?].push(index);
+                        graph.users.connect(stack.pop()?, index);
                     }
                     stack.push(index);
                 }
@@ -15623,7 +15708,7 @@ impl ScalarFlowGraph {
                         _ => return None,
                     };
                     for _ in 0..*arg_count {
-                        graph.users[stack.pop()?].push(index);
+                        graph.users.connect(stack.pop()?, index);
                     }
                     stack.push(index);
                 }
@@ -15640,42 +15725,7 @@ impl ScalarFlowGraph {
                 .cloned()
                 .unwrap_or(Label::Internal);
         }
-        let mut seeds = self
-            .labels
-            .iter()
-            .enumerate()
-            .filter_map(|(node, label)| (*label != Label::Public).then_some(node))
-            .collect::<Vec<_>>();
-        seeds.sort_unstable_by(|left, right| {
-            self.labels[*right]
-                .cmp(&self.labels[*left])
-                .then_with(|| left.cmp(right))
-        });
-        let mut pending = std::collections::VecDeque::new();
-        let mut reached = vec![false; self.labels.len()];
-        // A join-only node's solution is the greatest source label that can
-        // reach it. Flood sources in descending label order so the first
-        // visit is final: each node and edge is visited once, even with cycles
-        // and arbitrarily many Custom labels. Sorting seeds costs O(V log V);
-        // propagation costs O(V + E), with no chain-length or lattice-height
-        // multiplier. Equal-level custom labels use Label's exact Ord tie rule.
-        for seed in seeds {
-            if reached[seed] {
-                continue;
-            }
-            let label = self.labels[seed].clone();
-            reached[seed] = true;
-            pending.push_back(seed);
-            while let Some(node) = pending.pop_front() {
-                self.labels[node] = label.clone();
-                for &user in &self.users[node] {
-                    if !reached[user] {
-                        reached[user] = true;
-                        pending.push_back(user);
-                    }
-                }
-            }
-        }
+        self.users.propagate(&mut self.labels);
         for (binding_id, node) in self.bindings {
             // A read-only unresolved binding must remain absent. Every
             // written binding is already present after the simulator's seed
@@ -15700,7 +15750,7 @@ impl ScalarFlowGraph {
 /// `O(V log V + V + E)` time.
 struct DirectBindingFlowGraph {
     labels: Vec<Label>,
-    users: Vec<Vec<usize>>,
+    users: FlowUsers,
     cells: BTreeMap<CanonicalCell, usize>,
 }
 
@@ -15708,7 +15758,7 @@ impl DirectBindingFlowGraph {
     fn new() -> Self {
         Self {
             labels: Vec::new(),
-            users: Vec::new(),
+            users: FlowUsers::default(),
             cells: BTreeMap::new(),
         }
     }
@@ -15716,7 +15766,7 @@ impl DirectBindingFlowGraph {
     fn alloc_op_node(&mut self) -> usize {
         let node = self.labels.len();
         self.labels.push(Label::Public);
-        self.users.push(Vec::new());
+        self.users.add_node();
         node
     }
 
@@ -15726,7 +15776,7 @@ impl DirectBindingFlowGraph {
         }
         let node = self.labels.len();
         self.labels.push(Label::Public);
-        self.users.push(Vec::new());
+        self.users.add_node();
         self.cells.insert(cell, node);
         node
     }
@@ -15766,7 +15816,7 @@ impl DirectBindingFlowGraph {
                     let cell = Self::resolve_cell(scope_index, capture_map, *binding_id);
                     let dst = self.cell_node(cell);
                     if let Some(src) = input {
-                        self.users[src].push(dst);
+                        self.users.connect(src, dst);
                     }
                     // `simulate_ir2_flow_labels_inner` pushes the stored RHS
                     // `value` (not the binding's accumulated cell), so preserve
@@ -15795,7 +15845,7 @@ impl DirectBindingFlowGraph {
                     let cell = Self::resolve_cell(scope_index, capture_map, *binding_id);
                     let dst = self.cell_node(cell);
                     if let Some(src) = input {
-                        self.users[src].push(dst);
+                        self.users.connect(src, dst);
                     }
                     if matches!(operator, AssignmentOperator::Assign) {
                         stack.push(input);
@@ -15820,8 +15870,8 @@ impl DirectBindingFlowGraph {
                     match (left, right) {
                         (Some(l), Some(r)) => {
                             let node = self.alloc_op_node();
-                            self.users[l].push(node);
-                            self.users[r].push(node);
+                            self.users.connect(l, node);
+                            self.users.connect(r, node);
                             stack.push(Some(node));
                         }
                         (Some(only), None) | (None, Some(only)) => {
@@ -15867,7 +15917,7 @@ impl DirectBindingFlowGraph {
                     } else {
                         let node = self.alloc_op_node();
                         for src in inputs {
-                            self.users[src].push(node);
+                            self.users.connect(src, node);
                         }
                         stack.push(Some(node));
                     }
@@ -15967,36 +16017,7 @@ impl DirectBindingFlowGraph {
                 self.labels[node] = label.clone();
             }
         }
-        let mut seeds = self
-            .labels
-            .iter()
-            .enumerate()
-            .filter_map(|(node, label)| (*label != Label::Public).then_some(node))
-            .collect::<Vec<_>>();
-        seeds.sort_unstable_by(|left, right| {
-            self.labels[*right]
-                .cmp(&self.labels[*left])
-                .then_with(|| left.cmp(right))
-        });
-        let mut pending = std::collections::VecDeque::new();
-        let mut reached = vec![false; self.labels.len()];
-        for seed in seeds {
-            if reached[seed] {
-                continue;
-            }
-            let label = self.labels[seed].clone();
-            reached[seed] = true;
-            pending.push_back(seed);
-            while let Some(node) = pending.pop_front() {
-                self.labels[node] = label.clone();
-                for &user in &self.users[node] {
-                    if !reached[user] {
-                        reached[user] = true;
-                        pending.push_back(user);
-                    }
-                }
-            }
-        }
+        self.users.propagate(&mut self.labels);
         let mut raised = 0usize;
         for (cell, node) in self.cells {
             if let Some(label) = cell_labels.get_mut(&cell) {
@@ -20999,6 +21020,72 @@ mod cell_alias_graph_tests {
 #[cfg(test)]
 mod scalar_flow_graph_tests {
     use super::*;
+
+    #[test]
+    fn sparse_flow_visits_each_reachable_edge_once_and_matches_repeated_joins() {
+        // Include parallel edges, a self-loop, cycles with competing sources,
+        // and a disconnected Public component that requires no propagation.
+        let links = [
+            (0, 1),
+            (1, 0),
+            (1, 2),
+            (1, 2),
+            (2, 2),
+            (2, 3),
+            (3, 4),
+            (4, 2),
+            (5, 3),
+            (5, 6),
+            (7, 6),
+            (7, 8),
+            (9, 10),
+            (10, 9),
+        ];
+        let custom = |name: &str, level| Label::Custom {
+            name: name.into(),
+            level,
+        };
+        for (root, left, right) in [
+            (Label::Internal, Label::Secret, Label::Confidential),
+            (Label::Secret, Label::Confidential, Label::TopSecret),
+            (custom("a", 3), Label::Secret, custom("z", 3)),
+            (custom("x", 0), custom("z", 0), Label::Internal),
+            (
+                Label::TopSecret,
+                custom("a", u32::MAX),
+                custom("b", u32::MAX),
+            ),
+        ] {
+            let mut initial = vec![Label::Public; 11];
+            initial[0] = root;
+            initial[5] = left;
+            initial[7] = right;
+            let mut expected = initial.clone();
+            for _ in 0..initial.len() {
+                for (src, dst) in links {
+                    expected[dst] = expected[dst].join(&expected[src]);
+                }
+            }
+            for reverse in [false, true] {
+                let mut graph = FlowUsers::default();
+                for _ in &initial {
+                    graph.add_node();
+                }
+                let mut order = links;
+                if reverse {
+                    order.reverse();
+                }
+                for (src, dst) in order {
+                    graph.connect(src, dst);
+                }
+                let mut actual = initial.clone();
+                assert_eq!(graph.propagate(&mut actual), links.len() - 2);
+                assert_eq!(actual, expected);
+                assert_eq!(graph.propagate(&mut actual), links.len() - 2);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     fn module(ops: Vec<Ir1Op>) -> Ir2Module {
         let mut module = Ir2Module::new(ContentHash::compute(b"scalar-flow"), "scalar_flow.js");

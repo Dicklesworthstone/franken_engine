@@ -83,7 +83,7 @@ use frankenengine_engine::ir_contract::{Ir0Module, Ir4Module};
 use frankenengine_engine::jsx_tsx_parser::JsxRuntimeMode;
 use frankenengine_engine::lowering_pipeline::{
     AmbientAuthorityGrant, LoweringContext, LoweringPipelineError, LoweringPipelineOutput,
-    lower_ir0_to_ir3,
+    SparseFlowStats, lower_ir0_to_ir3, lower_ir0_to_ir3_profiled,
 };
 use frankenengine_engine::module_compatibility_matrix::CompatibilityScenarioReport;
 use frankenengine_engine::non_use_certificate::{
@@ -351,6 +351,7 @@ struct CompileArgs {
     out: PathBuf,
     parse_goal: ParseGoal,
     parser_options: ParserOptions,
+    profile_flow: bool,
     trace_id: String,
     decision_id: String,
     policy_id: String,
@@ -1204,6 +1205,12 @@ struct CompileArtifact {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct CompileFlowProfile {
+    lowering_ns: u128,
+    sparse_flow: SparseFlowStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct CompileCommandOutput {
     schema_version: String,
     trace_id: String,
@@ -1215,6 +1222,8 @@ struct CompileCommandOutput {
     hashes: CompileArtifactHashes,
     lowering_event_count: usize,
     lowering_witness_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flow_profile: Option<CompileFlowProfile>,
     observability_mode: ObservabilityModeOutput,
 }
 
@@ -2697,6 +2706,7 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut policy_id = "frankenctl.compile.v1".to_string();
     let mut generated_unix_ns = None;
     let mut parser_options = ParserOptions::default();
+    let mut profile_flow = false;
 
     let mut index = 0usize;
     while index < args.len() {
@@ -2707,6 +2717,7 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
             "--trace-id" => trace_id = next_arg(args, &mut index, "--trace-id")?,
             "--decision-id" => decision_id = next_arg(args, &mut index, "--decision-id")?,
             "--policy-id" => policy_id = next_arg(args, &mut index, "--policy-id")?,
+            "--profile-flow" => profile_flow = true,
             "--parser-max-tokens" => {
                 parser_options.budget.max_token_count =
                     next_bounded_limit(args, &mut index, MAX_RUN_PARSER_TOKEN_COUNT)?;
@@ -2734,6 +2745,7 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
         out,
         parse_goal: goal,
         parser_options,
+        profile_flow,
         trace_id,
         decision_id,
         policy_id,
@@ -5688,16 +5700,28 @@ fn execute_compile(args: CompileArgs) -> Result<i32, String> {
         .normalization_output
         .as_ref()
         .map(|out| out.typed_hostcall_annotations.clone());
-    let lowering = lower_ir0_to_ir3(
-        &ir0,
-        &LoweringContext::new(
-            args.trace_id.clone(),
-            args.decision_id.clone(),
-            args.policy_id.clone(),
-        )
-        .with_typed_hostcall_annotations(typed_hostcall_annotations),
+    let context = LoweringContext::new(
+        args.trace_id.clone(),
+        args.decision_id.clone(),
+        args.policy_id.clone(),
     )
-    .map_err(|error| format!("lowering failed: {error}"))?;
+    .with_typed_hostcall_annotations(typed_hostcall_annotations);
+    let (lowering, flow_profile) = if args.profile_flow {
+        let start = std::time::Instant::now();
+        let (output, sparse_flow) = lower_ir0_to_ir3_profiled(&ir0, &context)
+            .map_err(|error| format!("lowering failed: {error}"))?;
+        (
+            output,
+            Some(CompileFlowProfile {
+                lowering_ns: start.elapsed().as_nanos(),
+                sparse_flow,
+            }),
+        )
+    } else {
+        let output = lower_ir0_to_ir3(&ir0, &context)
+            .map_err(|error| format!("lowering failed: {error}"))?;
+        (output, None)
+    };
 
     let hashes = CompileArtifactHashes {
         parse_event_ir: parse_event_ir.canonical_hash(),
@@ -5735,6 +5759,7 @@ fn execute_compile(args: CompileArgs) -> Result<i32, String> {
         hashes,
         lowering_event_count: artifact.lowering.events.len(),
         lowering_witness_count: artifact.lowering.witnesses.len(),
+        flow_profile,
         observability_mode: default_capture_observability_mode(),
     };
     print_json(&output)?;
@@ -19743,6 +19768,7 @@ fn usage() -> String {
         "  frankenctl help [command]",
         "  frankenctl compile --input <source.js> --out <artifact.json> [--goal script|module]",
         "      [--parser-max-tokens <n>] [--max-source-bytes <n>]",
+        "      [--profile-flow]  # report lowering time and sparse graph work on stdout",
         "      [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "  frankenctl check <source.js> [--goal script|module] [--format human|json] [--out <bundle-dir>]",
         "      # inferred per-span authority footprint + ambient-authority/IFC findings",
@@ -19941,6 +19967,7 @@ fn compile_usage() -> String {
         "compile usage:",
         "  frankenctl compile --input <source.js> --out <artifact.json> [--goal script|module]",
         "      [--parser-max-tokens <n>] [--max-source-bytes <n>]",
+        "      [--profile-flow]  # report lowering time and sparse graph work on stdout",
         "      [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "      [--generated-unix-ns <u64>]  # fixed clock input for byte-identical proof runs",
     ]

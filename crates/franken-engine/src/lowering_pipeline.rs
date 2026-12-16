@@ -1038,6 +1038,44 @@ fn raw_expression_lowering_error(span: Option<SourceSpan>) -> LoweringPipelineEr
     )
 }
 
+/// Work performed by the sparse IR2 propagation passes during one lowering.
+/// A relaxation is one inspected def-use edge, including edges whose target
+/// already has its final label. Counts include nested scopes and retries.
+/// These diagnostics are deliberately separate from signed lowering artifacts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SparseFlowStats {
+    pub graphs: usize,
+    pub nodes: usize,
+    pub edges: usize,
+    pub largest_graph_edges: usize,
+    pub relaxations: usize,
+}
+
+thread_local! {
+    static SPARSE_FLOW_STATS: std::cell::Cell<Option<SparseFlowStats>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run the ordinary synchronous lowering pipeline and count actual sparse
+/// graph work on this thread. Independent requests never share counters.
+pub fn lower_ir0_to_ir3_profiled(
+    ir0: &Ir0Module,
+    context: &LoweringContext,
+) -> Result<(LoweringPipelineOutput, SparseFlowStats), LoweringPipelineError> {
+    struct Restore(Option<SparseFlowStats>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPARSE_FLOW_STATS.set(self.0);
+        }
+    }
+
+    let _restore = Restore(SPARSE_FLOW_STATS.replace(Some(SparseFlowStats::default())));
+    let output = lower_ir0_to_ir3(ir0, context)?;
+    let stats = SPARSE_FLOW_STATS
+        .get()
+        .expect("profile installed for this lowering");
+    Ok((output, stats))
+}
+
 pub fn lower_ir0_to_ir3(
     ir0: &Ir0Module,
     context: &LoweringContext,

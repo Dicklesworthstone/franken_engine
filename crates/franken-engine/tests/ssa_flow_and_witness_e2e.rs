@@ -28,15 +28,12 @@ use frankenengine_engine::ir_contract::{
     derive_static_purity_witnesses, verify_static_purity_witness,
 };
 use frankenengine_engine::lowering_pipeline::{
-    AmbientAuthorityGrant, LoweringContext, lower_ir0_to_ir3,
+    AmbientAuthorityGrant, LoweringContext, lower_ir0_to_ir3, lower_ir0_to_ir3_profiled,
 };
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
 use frankenengine_engine::runtime_config::RuntimeConfig;
 
-fn lower_script(
-    source: &str,
-    label: &str,
-) -> frankenengine_engine::lowering_pipeline::LoweringPipelineOutput {
+fn script_input(source: &str, label: &str) -> (Ir0Module, LoweringContext) {
     let mut opts = ParserOptions::default();
     opts.budget.max_source_bytes = 16 * 1024 * 1024;
     opts.budget.max_token_count = 1_000_000;
@@ -52,6 +49,14 @@ fn lower_script(
         .unwrap_or_else(|err| panic!("parse failed for {label}: {err}"));
     let ir0 = Ir0Module::from_syntax_tree_with_source(tree, label, source);
     let ctx = LoweringContext::new("trace-ssa-e2e", "decision-ssa-e2e", "policy-ssa-e2e");
+    (ir0, ctx)
+}
+
+fn lower_script(
+    source: &str,
+    label: &str,
+) -> frankenengine_engine::lowering_pipeline::LoweringPipelineOutput {
+    let (ir0, ctx) = script_input(source, label);
     lower_ir0_to_ir3(&ir0, &ctx).unwrap_or_else(|err| panic!("lowering failed for {label}: {err}"))
 }
 
@@ -92,13 +97,41 @@ fn sparse_direct_binding_flow_converges_on_large_flat_and_nested_reverse_chains(
         (512, true),
         (1000, true),
         (1500, true),
+        (1000, false),
         (1500, false),
         (5000, false),
         (20000, false),
     ] {
         let label = format!("chain_{count}_nested_{nested}.js");
         let src = build_reverse_chain_source(count, nested);
-        let out = lower_script(&src, &label);
+        let (ir0, ctx) = script_input(&src, &label);
+        let start = std::time::Instant::now();
+        let (out, work) = lower_ir0_to_ir3_profiled(&ir0, &ctx).expect("reverse chain lowers");
+        let lowering_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "{}",
+            serde_json::json!({
+                "fixture": label, "bindings": count, "nested_fn": nested,
+                "lowering_ms": lowering_ms, "sparse_flow": work,
+            })
+        );
+        // Each chain has at least n-1 def-use links. Compare *all* work
+        // against the largest graph, so rebuilding it cannot inflate the cap.
+        assert!(work.relaxations >= count - 1, "{label}: {work:?}");
+        assert!(work.relaxations <= work.edges, "{label}: {work:?}");
+        assert!(
+            work.relaxations <= 5 * work.largest_graph_edges,
+            "{label}: {work:?}"
+        );
+        assert!(work.largest_graph_edges <= 16 * count, "{label}: {work:?}");
+        if count == 64 {
+            assert_eq!(
+                out,
+                lower_ir0_to_ir3(&ir0, &ctx).expect("ordinary lowering")
+            );
+            let (_, next) = lower_ir0_to_ir3_profiled(&ir0, &ctx).expect("second lowering");
+            assert_eq!(next, work, "counters leaked between calls");
+        }
         assert!(!out.ir3.instructions.is_empty(), "{label}");
         // The Math lookup already carries Internal. Checking for *any*
         // non-public op would pass even with the whole chain disconnected.

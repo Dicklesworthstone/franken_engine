@@ -80,6 +80,7 @@ with (
         ("nested_30", 30, True, 200.0),
         ("nested_256", 256, True, 250.0),
         ("nested_1024", 1024, True, 500.0),
+        ("flat_1000", 1000, False, 500.0),
         ("flat_1500", 1500, False, 500.0),
         ("flat_5000", 5000, False, 1500.0),
         ("flat_20000", 20000, False, 4 * 1500.0),
@@ -87,7 +88,8 @@ with (
         src_path = os.path.join(td, f"{label}.js")
         with open(src_path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(reverse_chain(count, nested)) + "\n")
-        lowering_ms = []
+        source_hash = "sha256:" + peers.digest_file(Path(src_path))
+        run_ms = []
         for _ in range(3):
             dt, raw = run_checked(
                 [
@@ -104,19 +106,41 @@ with (
                 ],
             )
             doc = json.loads(raw)
+            assert doc["source_ingestion"]["original_source_hash"] == source_hash
             assert doc["instructions_executed"] > 0
             assert doc["containment_action"] in ("allow", "challenge")
             # Two decreasing-order passes only propagate the seed to b2.
             assert doc["execution_value"] == "0", (label, doc["execution_value"])
-            lowering_ms.append(dt)
-        med = statistics.median(lowering_ms)
+            run_ms.append(dt)
+        med = statistics.median(run_ms)
         assert med <= max_ms, f"{label} exceeded budget: {med:.1f}ms > {max_ms:.1f}ms"
+        # Keep the existing end-to-end ceiling. Measure lowering separately,
+        # outside process startup, parsing, execution and artifact encoding.
+        _, summary = run_checked([
+            fctl, "compile", "--input", src_path, "--goal", "script",
+            "--parser-max-tokens", "1000000", "--profile-flow",
+            "--generated-unix-ns", "1", "--out", f"{label}.compile.json",
+        ])
+        compiled = json.loads(summary)
+        assert compiled["source_ingestion"]["original_source_hash"] == source_hash
+        profile = compiled["flow_profile"]
+        work = profile["sparse_flow"]
+        largest = work["largest_graph_edges"]
+        assert 0 < work["graphs"] and 0 < largest <= 16 * count, (label, work)
+        assert count - 1 <= work["relaxations"] <= work["edges"], (label, work)
+        assert work["relaxations"] <= 5 * largest, (label, work)
+        assert profile["lowering_ns"] > 0
         emit(
             {
                 "phase": "sparse_ssa_scaling",
                 "fixture": label,
                 "bindings": count,
                 "nested_fn": nested,
+                "source_hash": source_hash,
+                "ir3_hash": compiled["hashes"]["ir3"],
+                "lowering_ms": profile["lowering_ns"] / 1e6,
+                "sparse_flow": work,
+                "run_ms": run_ms,
                 "median_ms": round(med, 3),
                 "max_ms": max_ms,
                 "status": "pass",

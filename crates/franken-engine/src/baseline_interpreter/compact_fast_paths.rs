@@ -18500,6 +18500,98 @@ mod tests {
     ];
 
     #[test]
+    fn fast_tarjan_regexp_test_preserves_intermediates_statics_and_each_cut() {
+        let cases: &[(&str, i64)] = &[
+            (
+                "var p=/ix[0-9]+z/,i=0,n=2;while(i<411){var t='prefix'+i+'z'+i+'end'+(i%9);if(p.test(t)){n=n+3;}i=i+1;}n+RegExp.lastMatch.length+RegExp.input.length+t.length;",
+                1275,
+            ),
+            (
+                "var p=/^prefix0x/,i=0,n=4;while(i<479){var t='prefix'+i+'x';if(p.test(t)){n=n+6;}i=i+1;}n+RegExp.lastMatch.length+RegExp.input.length+t.length;",
+                36,
+            ),
+            (
+                "var p=/[0-9]+tail/i,i=509,n=0;while(i>0){var t='start'+i+'TAil';if(p.test(t)){n=n+i;}i=i-1;}n+RegExp.leftContext.length+RegExp.rightContext.length+t.length;",
+                129810,
+            ),
+        ];
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            assert_batched_state_with_goal(cases, &super::shape_loop::REGEXP_BATCH_TRIPS, goal);
+            for &(src, answer) in cases {
+                assert_budgets_with_goal(src, answer, goal);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_regexp_test_rechecks_stateful_patterns_captures_and_live_methods() {
+        use super::shape_loop::REGEXP_BATCH_TRIPS;
+        for (src, answer) in [
+            (
+                "var p=/a[0-9]+/g,i=0,n=0;while(i<415){var t='samplea'+i;if(p.test(t)){n=n+1;}i=i+1;}n+p.lastIndex;",
+                218,
+            ),
+            (
+                "var p=/a[0-9]+/y,i=0,n=0;while(i<415){var t='a'+i+'sample';if(p.test(t)){n=n+1;}i=i+1;}n+p.lastIndex;",
+                212,
+            ),
+            (
+                "var p=/a([0-9]+)/,i=0,n=0;while(i<415){var t='samplea'+i;if(p.test(t)){n=n+1;}i=i+1;}n+RegExp.$1.length;",
+                418,
+            ),
+            (
+                "var p=/a[0-9]+/,i=0,n=0;while(i<415){var t='sample😀a'+i;if(p.test(t)){n=n+1;}i=i+1;}n+RegExp.leftContext.length;",
+                423,
+            ),
+            (
+                "var p=/a[0-9]+/,i=0,n=0;p.test=function(t){n=n+2;return false;};while(i<415){var t='samplea'+i;if(p.test(t)){n=n+1;}i=i+1;}n;",
+                830,
+            ),
+            (
+                "var p=/a[0-9]+/,i=0,n=0;RegExp.prototype.exec=function(t){n=n+1;return null;};while(i<415){var t='samplea'+i;if(p.test(t)){n=n+1;}i=i+1;}n;",
+                415,
+            ),
+        ] {
+            for goal in [ParseGoal::Script, ParseGoal::Module] {
+                let module = lower_with_goal(src, goal);
+                let program = CompactTier1Program::compile(&module).unwrap();
+                let run = |plan| {
+                    let mut config = InterpreterConfig::quickjs_defaults();
+                    config.granted_capabilities = test_capabilities();
+                    config.instruction_budget = 100_000;
+                    let mut core = InterpreterCore::new(config, "regexp-decline");
+                    core.jit_hot_threshold = 16;
+                    let result = core
+                        .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                        .unwrap();
+                    assert_eq!(result.value, Value::Int(answer), "{src}");
+                    core
+                };
+                REGEXP_BATCH_TRIPS.with(|total| total.set(0));
+                let fast = run(Some(&program));
+                assert_eq!(REGEXP_BATCH_TRIPS.with(|total| total.get()), 0, "{src}");
+                let ordinary = run(None);
+                assert_eq!(
+                    fast.instructions_executed, ordinary.instructions_executed,
+                    "{src}"
+                );
+                assert_eq!(
+                    fast.legacy_regexp_generation, ordinary.legacy_regexp_generation,
+                    "{src}"
+                );
+                assert_eq!(
+                    fast.legacy_regexp_match, ordinary.legacy_regexp_match,
+                    "{src}"
+                );
+                assert_eq!(
+                    fast.nondeterminism_trace, ordinary.nondeterminism_trace,
+                    "{src}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fast_tarjan_fresh_literal_keeps_every_id_field_and_property_read() {
         assert_batched_state_in_all_modes(
             FRESH_RECORD_CASES,
@@ -18625,6 +18717,14 @@ mod tests {
             assert_eq!(fast.register_labels, ordinary.register_labels);
             assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
             assert!(fast.heap.value == ordinary.heap.value, "heap at {budget}");
+            assert_eq!(
+                fast.legacy_regexp_generation, ordinary.legacy_regexp_generation,
+                "{src} at {budget}"
+            );
+            assert_eq!(
+                fast.legacy_regexp_match, ordinary.legacy_regexp_match,
+                "{src} at {budget}"
+            );
             let handlers = |core: &InterpreterCore| {
                 core.catch_frames
                     .iter()
@@ -19193,6 +19293,14 @@ mod tests {
                 assert_eq!(trips.with(|total| total.get()), 0);
                 assert!(fast.catch_frames.is_empty() && ordinary.catch_frames.is_empty());
                 assert!(fast.finally_frames.is_empty() && ordinary.finally_frames.is_empty());
+                assert_eq!(
+                    fast.legacy_regexp_generation, ordinary.legacy_regexp_generation,
+                    "{mode:?} {src}"
+                );
+                assert_eq!(
+                    fast.legacy_regexp_match, ordinary.legacy_regexp_match,
+                    "{mode:?} {src}"
+                );
                 assert_eq!(
                     fast.instructions_executed, ordinary.instructions_executed,
                     "{mode:?} {src}"

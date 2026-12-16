@@ -14,6 +14,7 @@ use super::*;
 
 /// The realm's last successful RegExp match.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(super) struct LegacyRegExpMatch {
     /// Shared with the matched string when it is one already, so an exec
     /// loop does not copy its whole input per match (bd-9vouw.475).

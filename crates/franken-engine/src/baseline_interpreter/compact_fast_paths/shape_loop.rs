@@ -54,6 +54,10 @@ pub(super) use array_loop::ARRAY_BATCH_TRIPS;
 mod literal_loop;
 #[cfg(test)]
 pub(super) use literal_loop::LITERAL_BATCH_TRIPS;
+#[path = "regexp_loop.rs"]
+mod regexp_loop;
+#[cfg(test)]
+pub(super) use regexp_loop::REGEXP_BATCH_TRIPS;
 
 #[cfg(test)]
 thread_local! {
@@ -1217,6 +1221,7 @@ fn attempt_globals(
     // scratch register. Postfix updates may keep both the old and new value.
     let calls = body.iter().any(|op| op.opcode == Op::Call);
     let literal = body.iter().any(|op| op.opcode == Op::NewObject);
+    let testing = body.iter().any(|op| op.opcode == Op::CallMethod);
     let branching = body
         .iter()
         .any(|op| matches!(op.opcode, Op::JumpIf | Op::JumpIfNot));
@@ -1230,6 +1235,7 @@ fn attempt_globals(
         })
         .count();
     if (literal && (calls || branching || stores != 0 || path.is_some()))
+        || (testing && (!branching || calls || literal || stores != 0 || path.is_some()))
         || (calls && limits.leaf.is_none())
         || (calls && branching)
         || (stores > 0
@@ -1305,7 +1311,9 @@ fn attempt_globals(
     }
     let mut frame: [Value; WINDOW] = std::array::from_fn(|_| Value::Undefined);
     for (i, value) in registers.iter().enumerate() {
-        if matches!(value, Value::Int(_) | Value::Float(_)) {
+        if matches!(value, Value::Int(_) | Value::Float(_))
+            || (testing && matches!(value, Value::Str(_) | Value::Object(_)))
+        {
             frame[i] = value.clone();
         }
     }
@@ -1340,7 +1348,10 @@ fn attempt_globals(
                 | Op::SetPropertyStatic
                 | Op::SetPropertySloppyStatic
         ) {
-            if !InterpreterCore::static_register_value(&registers[usize::from(op.dst)]) {
+            let prior = &registers[usize::from(op.dst)];
+            if !InterpreterCore::static_register_value(prior)
+                && !(testing && regexp_loop::dynamic_register(prior))
+            {
                 return AttemptOutcome::Ineligible;
             }
             written |= 1 << op.dst;
@@ -1402,6 +1413,7 @@ fn attempt_globals(
                     let Some(
                         value @ (Value::Int(_)
                         | Value::Float(_)
+                        | Value::Str(_)
                         | Value::Object(_)
                         | Value::Function(_)
                         | Value::Closure(_)),
@@ -1412,6 +1424,7 @@ fn attempt_globals(
                     // A side-table slot would require a dynamic memory delta.
                     // Canonical Number results all fit in a plain static slot.
                     if end == WINDOW
+                        || (!testing && matches!(value, Value::Str(_)))
                         || (matches!(value, Value::Int(_) | Value::Float(_))
                             && object.properties.is_shaped()
                             && object.properties.get_ordinary_slot_tagged(*slot).is_none())
@@ -1445,8 +1458,9 @@ fn attempt_globals(
                     (reg as u16, op.lhs)
                 };
                 if let Value::Object(id) = frame[reg] {
-                    if literal {
+                    if literal || testing {
                         if id == gid
+                            || (testing && op.opcode != Op::LoadName)
                             || (object.properties.is_shaped()
                                 && object
                                     .properties
@@ -1490,6 +1504,7 @@ fn attempt_globals(
                 }
                 if matches!(frame[reg], Value::Function(_) | Value::Closure(_)) {
                     if literal
+                        || testing
                         || op.opcode != Op::LoadName
                         || ip >= body.len()
                         || !forward_target(body, ip, src, &mut code)
@@ -1503,6 +1518,7 @@ fn attempt_globals(
                 code[ip] = FastOp::new(Op::Move, 0, dst, src, src, 0);
             }
             Op::NewObject | Op::CreateDataProperty if literal => code[ip] = op,
+            Op::CallMethod | Op::GetPropertyStatic if testing => code[ip] = op,
             Op::GetPropertyStatic if literal => {
                 name_ranges[ip] = (word_len, reads as usize);
                 code[ip] = op;
@@ -1618,6 +1634,30 @@ fn attempt_globals(
     };
     code[body.len() + 1] = replace_temp(compare, test.dst);
     code[body.len() + 2] = *jump;
+    if testing {
+        return regexp_loop::attempt(
+            core,
+            module,
+            program,
+            limits,
+            witness,
+            regexp_loop::Projection {
+                frame: &mut frame[..end],
+                code: &code[..body.len() + 3],
+                lo,
+                written,
+                bindings: Some(regexp_loop::Bindings {
+                    owner: gid,
+                    shape,
+                    slots: &slots[width..end],
+                    post: [load.dst, update.dst],
+                    words: &words[..word_len],
+                    loads: name_loads,
+                    spans: &name_ranges,
+                }),
+            },
+        );
+    }
     let mut records = if literal {
         let Some(caches) = ic_table.slots.get(lo..lo + body.len()) else {
             return AttemptOutcome::Ineligible;
@@ -1926,6 +1966,20 @@ pub(super) fn attempt(
             det_witness,
             limits,
         );
+    }
+    if header.checked_add(2) == Some(scc_end)
+        && let Some(scc) = ops.get(lo..scc_end)
+        && scc.iter().any(|op| op.opcode == Op::CallMethod)
+        && scc.iter().any(|op| {
+            op.opcode == Op::GetPropertyStatic
+                && module
+                    .constant_pool
+                    .get(op.payload as usize)
+                    .and_then(|key| key.as_str())
+                    == Some("test")
+        })
+    {
+        return regexp_loop::attempt_registers(core, module, program, limits, det_witness, lo, scc);
     }
     let has_header_prop = if header.checked_add(2) == Some(scc_end) {
         false

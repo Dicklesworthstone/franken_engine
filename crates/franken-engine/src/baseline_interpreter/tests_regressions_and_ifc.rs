@@ -1530,6 +1530,155 @@ mod lazy_seed_tests {
         }
     }
 
+    #[test]
+    fn compact_tier1_pc_window_stops_at_this_frames_first_join() {
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"window"), "window.js");
+        module.instructions = vec![I::Move { dst: 1, src: 0 }; 8];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        let mut core = test_core();
+        core.ip = 2;
+        let length =
+            |core: &InterpreterCore| core.compact_fallthrough_block(&plan).map_or(0, <[_]>::len);
+        assert_eq!(length(&core), 6);
+        for (join, expected) in [
+            (0, 6),
+            (2, 0),
+            (3, 0),
+            (4, 2),
+            (7, 5),
+            (8, 6),
+            (usize::MAX, 6),
+        ] {
+            core.pc_label_stack.push(PcLabelFrame {
+                reconvergence_ip: join,
+                call_depth: 0,
+                label: Label::Internal,
+            });
+            assert_eq!(length(&core), expected, "join {join}");
+            core.pc_label_stack.pop();
+        }
+        core.pc_label_stack.push(PcLabelFrame {
+            reconvergence_ip: 5,
+            call_depth: 0,
+            label: Label::Internal,
+        });
+        push_plain_test_call_frame(&mut core);
+        assert_eq!(length(&core), 6, "a caller's IP cannot end the callee run");
+        core.pc_label_stack.push(PcLabelFrame {
+            reconvergence_ip: 4,
+            call_depth: 1,
+            label: Label::Secret,
+        });
+        assert_eq!(length(&core), 2);
+    }
+
+    #[test]
+    fn compact_tier1_pc_window_nested_joins_at_every_cut() {
+        use crate::checkpoint::CancellationToken;
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"nested"), "nested.js");
+        module.instructions = vec![
+            I::JumpIf { cond: 0, target: 6 },
+            I::LoadInt { dst: 2, value: 9 },
+            I::JumpIf { cond: 1, target: 5 },
+            I::LoadInt { dst: 3, value: 30 },
+            I::Add {
+                dst: 4,
+                lhs: 2,
+                rhs: 3,
+            },
+            I::LoadInt { dst: 5, value: 51 },
+            I::LoadInt { dst: 6, value: 61 },
+            I::Move { dst: 7, src: 4 },
+            I::Return { value: 6 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        for (outer, inner, steps) in [(false, false, 9), (false, true, 7), (true, false, 4)] {
+            let compare = |budget, cancellation: Option<u64>| {
+                let make_core = || {
+                    let mut core = test_core();
+                    core.set_reg(0, Value::Bool(outer));
+                    core.set_reg(1, Value::Bool(inner));
+                    for dst in 2..8 {
+                        core.set_reg(dst, Value::Int(-1));
+                    }
+                    core.set_register_label(0, Label::Internal).unwrap();
+                    core.set_register_label(1, Label::Secret).unwrap();
+                    core.config.instruction_budget = budget;
+                    if let Some(density) = cancellation {
+                        let token = CancellationToken::new();
+                        token.cancel();
+                        core.config.checkpoint_density = density;
+                        core.config.cancellation_token = Some(token);
+                    }
+                    core
+                };
+                let mut fast = make_core();
+                let mut scalar = make_core();
+                let observed = fast.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+                let expected = scalar.run_loop_labeled_with_compact_tier1(&module, None);
+                assert_eq!(
+                    observed, expected,
+                    "budget {budget} cancel {cancellation:?}"
+                );
+                assert_eq!(fast.instructions_executed, scalar.instructions_executed);
+                assert_eq!(fast.ip, scalar.ip);
+                assert_eq!(fast.registers.value, scalar.registers.value);
+                assert_eq!(fast.register_labels, scalar.register_labels);
+                assert_eq!(fast.pc_label_stack, scalar.pc_label_stack);
+                assert_eq!(fast.register_dirty_end, scalar.register_dirty_end);
+                assert_eq!(fast.seed_epoch, scalar.seed_epoch);
+                assert_eq!(
+                    fast.estimated_memory_bytes(),
+                    scalar.estimated_memory_bytes()
+                );
+                if let Some(cut) = cancellation {
+                    assert_eq!(observed, Err(InterpreterError::Cancelled));
+                    assert_eq!(fast.instructions_executed, cut);
+                    assert_eq!(fast.tier_i_instructions_executed, cut - 1);
+                } else if budget < steps {
+                    assert_eq!(
+                        observed,
+                        Err(InterpreterError::BudgetExhausted {
+                            executed: budget,
+                            budget,
+                        })
+                    );
+                } else {
+                    assert_eq!(
+                        observed.unwrap(),
+                        LabeledReturn {
+                            value: Value::Int(61),
+                            label: Label::Public,
+                        }
+                    );
+                    assert_eq!(fast.instructions_executed, steps);
+                    assert!(fast.tier_i_instructions_executed >= steps - 1);
+                    assert!(fast.pc_label_stack.is_empty());
+                    if !outer {
+                        assert_eq!(fast.get_register_label(2).unwrap(), &Label::Internal);
+                        assert_eq!(fast.get_register_label(5).unwrap(), &Label::Internal);
+                        if !inner {
+                            assert_eq!(fast.read_reg(7).unwrap(), Value::Int(39));
+                            for reg in [3, 4, 7] {
+                                assert_eq!(fast.get_register_label(reg).unwrap(), &Label::Secret);
+                            }
+                        }
+                    }
+                }
+            };
+            for cut in 0..=steps {
+                compare(cut, None);
+                if cut > 0 {
+                    compare(steps, Some(cut));
+                }
+            }
+        }
+    }
+
     fn compare_compact_dispatch_at_every_cut(module: &Ir3Module, total: u64, result: Value) {
         use crate::checkpoint::CancellationToken;
 

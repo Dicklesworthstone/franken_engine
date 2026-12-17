@@ -13752,6 +13752,30 @@ impl InterpreterCore {
         count
     }
 
+    /// Keep a fallthrough run inside one control label. Only the top frame
+    /// can pop at this depth. A caller's join belongs to its own instruction
+    /// stream, and a join behind us can only be reached by leaving this run.
+    #[inline]
+    pub(super) fn compact_fallthrough_block<'p>(
+        &self,
+        program: &'p CompactTier1Program,
+    ) -> Option<&'p [CompactTier1Instruction]> {
+        let block = program.block_slice_at(self.ip)?;
+        if let Some(frame) = self.pc_label_stack.last() {
+            let depth = self.call_stack.len();
+            if frame.call_depth > depth {
+                return None;
+            }
+            if frame.call_depth == depth
+                && let Some(distance) = frame.reconvergence_ip.checked_sub(self.ip)
+                && distance < block.len()
+            {
+                return (distance >= 2).then_some(&block[..distance]);
+            }
+        }
+        Some(block)
+    }
+
     #[inline(never)]
     pub(super) fn run_loop_dispatch(
         &mut self,
@@ -13928,17 +13952,16 @@ impl InterpreterCore {
                 }
             }
 
-            // [RC-E1] Budget for the entire fallthrough path, but charge only
-            // executed cells. A branch can stay in this slice only when the
-            // next IP is adjacent and no PC label needs reconvergence. Always
-            // yield at eligible headers so the IC runner can resume there.
+            // Budget the bounded fallthrough path, but charge only executed
+            // cells. Each cell still joins its operands with the current
+            // label. Compact branches can push a frame but cannot pop one.
+            // A new frame, jump or join hands control back to dispatch.
             if !declined_compact
                 && self.profiling_data.is_none()
                 && self.state_capture_tick.is_none()
-                && self.pc_label_stack.is_empty()
                 && !self.gc_safe_point_due()
                 && let Some(program) = compact_tier1
-                && let Some(block) = program.block_slice_at(self.ip)
+                && let Some(block) = self.compact_fallthrough_block(program)
                 && block.len() as u64
                     <= self
                         .config
@@ -13947,6 +13970,7 @@ impl InterpreterCore {
             {
                 let mut ran_any = false;
                 let mut pending = block;
+                let pc_depth = self.pc_label_stack.len();
                 while let Some((&cell, tail)) = pending.split_first() {
                     if ran_any
                         && self.all_register_labels_public
@@ -13954,7 +13978,8 @@ impl InterpreterCore {
                     {
                         break;
                     }
-                    if cell.is_static_assignment()
+                    if pc_depth == 0
+                        && cell.is_static_assignment()
                         && tail.first().is_some_and(|next| next.is_static_assignment())
                     {
                         let count =
@@ -13973,7 +13998,7 @@ impl InterpreterCore {
                     ran_any = true;
                     pending = tail;
                     if self.ip != ip_before + 1
-                        || !self.pc_label_stack.is_empty()
+                        || self.pc_label_stack.len() != pc_depth
                         || self.gc_safe_point_due()
                     {
                         break;

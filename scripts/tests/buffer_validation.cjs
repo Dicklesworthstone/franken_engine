@@ -11,8 +11,22 @@ const sourcePath = process.env.BUFFER_VALIDATION_SOURCE || path.resolve(__dirnam
   '../../crates/franken-engine/src/lowering_pipeline/buffer_module.js');
 const source = fs.readFileSync(sourcePath, 'utf8');
 function load(overrides = {}) {
+  // Supply the private operations captured by the native module loader.
+  // Capture before the tests replace public getters. The view-allocation
+  // checks instrument the constructor used by the factory itself.
+  const typed = Object.getPrototypeOf(Uint8Array.prototype);
+  const primordials = {
+    apply: Reflect.apply, define: Object.defineProperty, create: Object.create,
+    typedBuffer: Object.getOwnPropertyDescriptor(typed, 'buffer').get,
+    typedOffset: Object.getOwnPropertyDescriptor(typed, 'byteOffset').get,
+    typedLength: Object.getOwnPropertyDescriptor(typed, 'byteLength').get,
+    bufferLength: Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get,
+    isView: ArrayBuffer.isView, Uint8Array: overrides.Uint8Array ?? Uint8Array,
+    DataView, readWord: DataView.prototype.getUint32, Error, TypeError, atob, btoa,
+  };
   const names = Object.keys(overrides);
-  return new Function(...names, 'return ' + source)(...names.map(name => overrides[name]));
+  return new Function('__franken_buffer_primordials', ...names, 'return ' + source)(
+    primordials, ...names.map(name => overrides[name]));
 }
 const candidate = load();
 module.exports = { load, candidate, sourcePath };

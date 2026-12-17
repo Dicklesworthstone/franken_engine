@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const web = require('node:stream/web');
@@ -13,7 +14,7 @@ const source = fs.readFileSync(process.env.FRANKEN_FS_SOURCE || path.join(__dirn
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture(hook = () => undefined) {
-  const root = fs.mkdtempSync('/tmp/franken-file-web-');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'franken-file-web-'));
   const file = path.join(root, 'input');
   const calls = [];
   const live = new Set();

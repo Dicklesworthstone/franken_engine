@@ -13,6 +13,37 @@ mod primitive;
 mod sparse;
 
 impl InterpreterCore {
+    /// The caller has separated undefined and ruled out observable conversion.
+    /// Integer decimal strings sort by sign character, then by digits padded
+    /// on the right with zeroes. If only trailing zeroes differ, the shorter
+    /// string is the prefix and comes first. The largest padded magnitude
+    /// is 10^19 - 1, which fits u64 even for the magnitude of i64::MIN.
+    pub(in crate::baseline_interpreter) fn sort_storage_values(
+        mut elements: Vec<Value>,
+    ) -> Vec<Value> {
+        if elements.iter().all(|v| matches!(v, Value::Int(_))) {
+            // Equal keys here imply identical integer values. No additional
+            // allocation is needed to preserve an observable order of ties.
+            elements.sort_unstable_by_key(|value| {
+                let Value::Int(n) = *value else {
+                    unreachable!("only integers enter the decimal sort")
+                };
+                let magnitude = n.unsigned_abs();
+                let exponent = magnitude.checked_ilog10().unwrap_or(0);
+                (n >= 0, magnitude * 10_u64.pow(18 - exponent), exponent)
+            });
+            return elements;
+        }
+        // Distinct types can compare equal. Preserve their input order, the
+        // sign of zero, and the exact code units of non-scalar strings.
+        let mut keyed = elements
+            .into_iter()
+            .map(|element| (Self::sort_utf16_key(&element), element))
+            .collect::<Vec<_>>();
+        keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        keyed.into_iter().map(|(_, element)| element).collect()
+    }
+
     /// Sort keys are JavaScript strings, not their lossy UTF-8 display. Keep
     /// lone surrogates and reuse the canonical rope-aware UTF-16 comparator.
     /// The left conversion must stay live and charged while the right one
@@ -173,9 +204,10 @@ impl InterpreterCore {
             // Reordering them leaves both storage width and array length
             // invariant. Use the normal heap mutation for dirtiness and ICs.
             self.mutate_heap(|heap| {
-                heap[object.0 as usize]
-                    .properties
-                    .insert_index(index, value.clone());
+                let props = &mut heap[object.0 as usize].properties;
+                if !props.overwrite_dense_index_ref_same_kind(index, value) {
+                    props.insert_index(index, value.clone());
+                }
             });
             self.gc_write_barrier(object);
             // maintain_array_index_assignment mutates the heap to check the
@@ -409,18 +441,23 @@ impl InterpreterCore {
                         .iter()
                         .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"))
                 })
-                && (0..len_u32).all(|idx| {
-                    obj.properties.get_index(idx).is_some_and(|val| {
-                        matches!(
-                            val,
-                            Value::Int(_)
-                                | Value::Float(_)
-                                | Value::Bool(_)
-                                | Value::Null
-                                | Value::Undefined
-                        )
-                    })
-                })
+                && ((obj.properties.dense_elems_len() == len_u32
+                    && matches!(
+                        obj.properties.dense_kind(),
+                        DenseElementKind::PackedSmi | DenseElementKind::PackedF64
+                    ))
+                    || (0..len_u32).all(|idx| {
+                        obj.properties.get_index_value(idx).is_some_and(|val| {
+                            matches!(
+                                val,
+                                Value::Int(_)
+                                    | Value::Float(_)
+                                    | Value::Bool(_)
+                                    | Value::Null
+                                    | Value::Undefined
+                            )
+                        })
+                    }))
         });
         if !is_plain_dense_static {
             return Ok(None);
@@ -438,9 +475,9 @@ impl InterpreterCore {
             if let Some(obj) = self.heap.get(object.0 as usize) {
                 for idx in 0..len_u32 {
                     self.charge_native_hole_read()?;
-                    match obj.properties.get_index(idx) {
+                    match obj.properties.get_index_value(idx) {
                         Some(Value::Undefined) => undefined_count += 1,
-                        Some(val) => non_undefined.push(val.clone()),
+                        Some(val) => non_undefined.push(val),
                         None => return Ok(None),
                     }
                 }
@@ -1210,6 +1247,105 @@ mod tests {
         );
         core.gc_clear_remembered_set();
         (core, id)
+    }
+
+    #[test]
+    fn default_storage_sort_follows_utf16_at_decimal_prefixes_and_integer_limits() {
+        let mut integers = vec![i64::MIN, i64::MAX, 0, -1, 1, 1, 10, 100, -11, 101, -10];
+        for power in 0..=18 {
+            let base = 10_i64.pow(power);
+            for n in [base - 1, base, base + 1, 9 * base] {
+                integers.extend([n, -n]);
+            }
+        }
+        let mut state = 0x7d46_2e65_91bb_f613_u64;
+        for _ in 0..4096 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            integers.push(state as i64);
+        }
+        let original: Vec<_> = integers.iter().copied().map(Value::Int).collect();
+        integers.sort_by_cached_key(|n| n.to_string().encode_utf16().collect::<Vec<_>>());
+        assert_eq!(
+            InterpreterCore::sort_storage_values(original),
+            integers.into_iter().map(Value::Int).collect::<Vec<_>>()
+        );
+
+        // Distinct values with equal string keys must retain their identities.
+        let mut mixed = Vec::new();
+        for index in 0..513 {
+            mixed.push(if index % 2 == 0 {
+                Value::Int(index % 17)
+            } else {
+                Value::str((index % 17).to_string())
+            });
+        }
+        let mut stable = mixed.clone();
+        stable.sort_by_cached_key(InterpreterCore::sort_utf16_key);
+        assert_eq!(InterpreterCore::sort_storage_values(mixed), stable);
+    }
+
+    #[test]
+    fn default_storage_sort_preserves_packed_arrays_and_rechecks_writability() {
+        use crate::baseline_interpreter::PropertyAttributes;
+        use crate::ir_contract::RegRange;
+        let no_args = RegRange { start: 0, count: 0 };
+        for floating in [false, true] {
+            let (mut core, id) = numeric_receiver(InterpreterConfig::quickjs_defaults(), floating);
+            let slot = id.0 as usize;
+            core.mutate_heap(|heap| {
+                heap[slot].properties.insert_index(0, Value::Int(12));
+            });
+            assert!(!core.heap[slot].properties.is_materialized_view_cached());
+            assert!(core.array_sorts_on_element_storage(id, no_args).unwrap());
+            let receiver = core.sort_storage_receiver(id, 13).unwrap();
+            let mut values: Vec<_> = (0..13)
+                .map(|idx| receiver.properties.get_index_value(idx).unwrap())
+                .collect();
+            values = InterpreterCore::sort_storage_values(values);
+            for (index, value) in values.iter().enumerate() {
+                core.packed_sort_write(id, index as u32, value).unwrap();
+            }
+            assert_eq!(core.heap[slot].properties.dense_elems_len(), 13);
+            assert!(!core.heap[slot].properties.is_materialized_view_cached());
+            for (index, value) in values.into_iter().enumerate() {
+                assert_eq!(
+                    core.heap[slot].properties.get_index_value(index as u32),
+                    Some(value)
+                );
+            }
+            assert!(core.sort_storage_receiver(id, 12).is_none());
+            core.set_reg(0, Value::Function(1));
+            assert!(
+                !core
+                    .array_sorts_on_element_storage(id, RegRange { start: 0, count: 1 })
+                    .unwrap()
+            );
+            core.mutate_heap(|heap| {
+                heap[slot].property_attributes_mut().insert(
+                    InterpreterCore::generic_index_key(3),
+                    PropertyAttributes {
+                        writable: false,
+                        ..Default::default()
+                    },
+                );
+            });
+            assert!(!core.array_sorts_on_element_storage(id, no_args).unwrap());
+            assert!(core.sort_storage_receiver(id, 13).is_none());
+            core.mutate_heap(|heap| {
+                heap[slot].property_attributes_mut().clear();
+                heap[slot].properties.insert_index(
+                    3,
+                    Value::Accessor {
+                        get: None,
+                        set: None,
+                    },
+                );
+            });
+            assert!(!core.array_sorts_on_element_storage(id, no_args).unwrap());
+            assert!(core.sort_storage_receiver(id, 13).is_none());
+        }
     }
 
     #[test]

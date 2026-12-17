@@ -2377,34 +2377,13 @@ impl InterpreterCore {
                         .unwrap_or(Label::Public)
                         .join(&self.clone_active_execution_context_label()?);
                     let mut elements = self.element_buffer(len)?;
-                    let fast_dense_read = sort_label == Label::Public
+                    if sort_label == Label::Public
                         && self.pending_hostcall_result_label.is_none()
-                        && u32::try_from(len).is_ok_and(|len_u32| {
-                            self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
-                                obj.is_array
-                                    && !obj.is_frozen
-                                    && obj.brand() != Some(PROXY_TYPE_TAG)
-                                    && obj.typed_array.is_none()
-                                    && obj.cached_dense_length == Some(len_u32)
-                                    && obj.properties.exact_len() == obj.properties.len()
-                                    && obj.property_labels_exact_empty()
-                                    && (0..len_u32).all(|idx| {
-                                        obj.properties
-                                            .get_index(idx)
-                                            .is_some_and(|v| !matches!(v, Value::Accessor { .. }))
-                                    })
-                            })
-                        });
-                    if fast_dense_read {
-                        if let Some(obj) = self.heap.get(arr_id.0 as usize) {
-                            for idx in 0..(len as u32) {
-                                elements.push(
-                                    obj.properties
-                                        .get_index(idx)
-                                        .cloned()
-                                        .unwrap_or(Value::Undefined),
-                                );
-                            }
+                        && let Some(obj) = self.sort_storage_receiver(arr_id, len)
+                    {
+                        for idx in 0..len as u32 {
+                            elements.push(obj.properties.get_index_value(idx)
+                                .expect("validated own sort index"));
                         }
                     } else {
                         for index in 0..len {
@@ -2447,12 +2426,7 @@ impl InterpreterCore {
                             sort_label = sort_label.join(label);
                         }
                     } else {
-                        let mut keyed = elements
-                            .into_iter()
-                            .map(|element| (Self::sort_utf16_key(&element), element))
-                            .collect::<Vec<_>>();
-                        keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-                        elements = keyed.into_iter().map(|(_, element)| element).collect();
+                        elements = Self::sort_storage_values(elements);
                     }
                     elements.extend(std::iter::repeat_n(Value::Undefined, undefined_count));
                     let was_dense = self.array_cache_is_dense(arr_id);
@@ -2462,19 +2436,8 @@ impl InterpreterCore {
                         && elements
                             .iter()
                             .all(|el| !matches!(el, Value::Symbol(_) | Value::Accessor { .. }))
-                        && u32::try_from(len).is_ok_and(|len_u32| {
-                            self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
-                                obj.is_array
-                                    && !obj.is_frozen
-                                    && obj.brand() != Some(PROXY_TYPE_TAG)
-                                    && obj.typed_array.is_none()
-                                    && obj.cached_dense_length == Some(len_u32)
-                                    && obj.properties.exact_len() == obj.properties.len()
-                                    && obj.property_labels_exact_empty()
-                                    && obj.all_property_attributes_writable()
-                                    && (0..len_u32).all(|idx| obj.properties.get_index(idx).is_some())
-                            })
-                        });
+                        && self.sort_storage_receiver(arr_id, len)
+                            .is_some_and(HeapObject::all_property_attributes_writable);
                     if can_fast_writeback {
                         let arr_index = arr_id.0 as usize;
                         let mut old_val_bytes = 0u64;
@@ -2482,6 +2445,17 @@ impl InterpreterCore {
                         self.mutate_heap(|heap| {
                             if let Some(obj) = heap.get_mut(arr_index) {
                                 for (idx, element) in elements.into_iter().enumerate() {
+                                    // Numeric slots own no dynamic payload before or
+                                    // after a same-kind overwrite. A widening write
+                                    // still accounts for both values below.
+                                    if matches!(
+                                        obj.properties.dense_kind(),
+                                        DenseElementKind::PackedSmi | DenseElementKind::PackedF64
+                                    ) && obj.properties.overwrite_dense_index_ref_same_kind(
+                                        idx as u32, &element,
+                                    ) {
+                                        continue;
+                                    }
                                     new_val_bytes = new_val_bytes
                                         .saturating_add(Self::estimate_value_bytes(&element));
                                     if let Ok(prev) =

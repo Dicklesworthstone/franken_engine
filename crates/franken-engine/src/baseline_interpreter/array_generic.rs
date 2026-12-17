@@ -421,29 +421,52 @@ impl InterpreterCore {
         let Some(object) = self.heap.get(array_id.0 as usize) else {
             return Ok(false);
         };
-        let Some(Value::Int(length)) = object.properties.get("length") else {
+        let Some(length) = mutation::mutation_length(object) else {
             return Ok(false);
         };
-        for index in 0..*length {
-            let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
-            match object.own_runtime_property_value(&key) {
-                None | Some(Value::Accessor { .. }) => return Ok(false),
+        if !mutation::plain_writable_range(object, 0, length) {
+            return Ok(false);
+        }
+        // Packed numeric elements cannot trigger a conversion. Other dense
+        // representations need a value check, but no decimal property keys.
+        if matches!(
+            object.properties.dense_kind(),
+            DenseElementKind::PackedSmi | DenseElementKind::PackedF64
+        ) {
+            return Ok(true);
+        }
+        Ok((0..length).all(|index| {
+            matches!(
+                object.properties.get_index_value(index),
                 Some(
                     Value::Undefined
-                    | Value::Null
-                    | Value::Bool(_)
-                    | Value::Int(_)
-                    | Value::Float(_)
-                    | Value::Str(_)
-                    | Value::BigInt(_),
-                ) => {}
-                Some(_) => return Ok(false),
-            }
-            if !object.own_property_attributes(&key).writable {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+                        | Value::Null
+                        | Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::Str(_)
+                        | Value::BigInt(_),
+                )
+            )
+        }))
+    }
+
+    /// Validate the live receiver separately at capture and publication.
+    /// A callback may replace an index with an accessor, even at the same
+    /// length. The packed range proof never builds the compatibility map.
+    pub(super) fn sort_storage_receiver(&self, id: ObjectId, length: usize) -> Option<&HeapObject> {
+        let n = u32::try_from(length).ok()?;
+        let object = self.heap.get(id.0 as usize)?;
+        (object.is_array
+            && !object.is_frozen
+            && object.brand() != Some(PROXY_TYPE_TAG)
+            && object.typed_array.is_none()
+            && object.cached_dense_length == Some(n)
+            && mutation::mutation_length(object) == Some(n)
+            && !object.properties.has_exact_only_keys()
+            && object.property_labels_exact_empty()
+            && mutation::plain_writable_range(object, 0, n))
+        .then_some(object)
     }
 
     /// Whether every index below the Array `array_id`'s length is an own

@@ -678,6 +678,61 @@ impl Drop for ScratchDir {
 }
 
 #[test]
+fn sandbox_root_creates_missing_parents_and_preserves_creation_errors() {
+    let scratch = ScratchDir::new();
+    let path = scratch.path.join("missing/tree");
+    let provider = SandboxedHostIo::with_root(&path).expect("create missing root");
+    assert_eq!(
+        provider.root().as_os_str(),
+        path.canonicalize().unwrap().as_os_str()
+    );
+    let file = path.join("data");
+    std::fs::write(&file, b"preserve").unwrap();
+    for rejected in [file.clone(), file.join("child")] {
+        let expected = std::fs::create_dir_all(&rejected).unwrap_err();
+        let actual = SandboxedHostIo::with_root(&rejected).unwrap_err();
+        assert_eq!(actual.kind(), expected.kind());
+        assert_eq!(actual.raw_os_error(), expected.raw_os_error());
+    }
+    assert_eq!(std::fs::read(file).unwrap(), b"preserve");
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_root_keeps_the_original_directory_across_replacement_and_aliases() {
+    let scratch = ScratchDir::new();
+    let base = scratch.path.canonicalize().unwrap();
+    let path = base.join("project/app");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("data"), b"original").unwrap();
+    std::os::unix::fs::symlink("project", base.join("parent")).unwrap();
+    std::os::unix::fs::symlink("project/app", base.join("alias")).unwrap();
+    let spellings = ["project/app", "project//./app/", "parent/app", "alias"];
+    let pinned = spellings.map(|s| SandboxedHostIo::with_root(base.join(s)).unwrap());
+    std::fs::rename(&path, base.join("retained")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("data"), b"replacement").unwrap();
+    let request = HostIoRequest::FsRead {
+        path: "data".into(),
+    };
+    for (old, spelling) in pinned.iter().zip(spellings) {
+        let fresh = SandboxedHostIo::with_root(base.join(spelling)).unwrap();
+        for (provider, expected) in [(old, b"original".as_slice()), (&fresh, b"replacement")] {
+            assert_eq!(provider.root().as_os_str(), path.as_os_str(), "{spelling}");
+            assert_eq!(
+                provider
+                    .perform(&request, &[HostIoCapability::FsRead])
+                    .unwrap(),
+                HostIoResponse::FsRead {
+                    bytes: expected.to_vec()
+                },
+                "{spelling}",
+            );
+        }
+    }
+}
+
+#[test]
 fn filesystem_exception_provenance_is_explicit_and_fail_closed_bd_padqo() {
     assert_eq!(
         DenyAllHostIo.filesystem_exception_provenance(),
@@ -2186,6 +2241,65 @@ fn sandboxed_tls_network_request_round_trips_bd_3894s() {
         request, b"GET /x HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
         "the decrypted request really reached the TLS server"
     );
+}
+
+#[test]
+fn tls_roots_stay_private_across_extensions_and_provider_clones() {
+    let scratch = ScratchDir::new();
+    let initial = SandboxedHostIo::with_root(&scratch.path).expect("default provider");
+    let other = SandboxedHostIo::with_root(&scratch.path).expect("unrelated provider");
+    assert!(Arc::ptr_eq(initial.tls_roots(), other.tls_roots()));
+    let default_count = webpki_roots::TLS_SERVER_ROOTS.len();
+    assert_eq!(initial.tls_roots().len(), default_count);
+
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let payload = b"GET /private HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let request = |provider: &SandboxedHostIo, endpoint: std::net::SocketAddr| {
+        provider.perform(
+            &HostIoRequest::NetworkRequest {
+                endpoint: endpoint.to_string(),
+                payload: payload.to_vec(),
+                max_len: 4096,
+                use_tls: true,
+            },
+            &[HostIoCapability::NetworkSend],
+        )
+    };
+    let (a, pem_a, server_a) = spawn_tls_http_server(response);
+    let first = initial
+        .clone()
+        .with_extra_tls_roots_pem(pem_a.as_bytes())
+        .unwrap();
+    let (b, pem_b, server_b) = spawn_tls_http_server(response);
+    let extended = first
+        .clone()
+        .with_extra_tls_roots_pem(pem_b.as_bytes())
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        extended.tls_roots(),
+        extended.clone().tls_roots()
+    ));
+    // A later extension must retain the first certificate.
+    assert_eq!(
+        request(&extended, a).unwrap(),
+        HostIoResponse::NetworkRequest {
+            response: response.to_vec()
+        }
+    );
+    assert_eq!(server_a.join().unwrap(), payload);
+    // Only the extended provider trusts B. Even the clone it came from must
+    // abort this handshake before sending any application data.
+    assert!(matches!(
+        request(&first, b),
+        Err(HostIoError::TlsTrust {
+            reason: TlsTrustFailure::UnknownIssuer,
+            ..
+        })
+    ));
+    assert!(server_b.join().unwrap().is_empty());
+    assert_eq!(initial.tls_roots().len(), default_count);
+    assert_eq!(first.tls_roots().len(), initial.tls_roots().len() + 1);
+    assert_eq!(extended.tls_roots().len(), first.tls_roots().len() + 1);
 }
 
 /// bd-3894s slice (5): without the server's anchor in the trust roots the

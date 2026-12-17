@@ -974,11 +974,9 @@ pub struct SandboxedHostIo {
     /// Network-only containment authority, shared by every provider clone.
     network_revocation: NetworkRevocation,
     random_bytes_remaining: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Trust anchors for `use_tls` round trips: the compiled-in webpki (Mozilla)
-    /// roots by default, plus any operator-supplied extras added via
-    /// [`Self::with_extra_tls_roots_pem`] (private CAs, test anchors). Shared via
-    /// `Arc` so cloning the provider does not copy the root set.
-    tls_roots: std::sync::Arc<rustls::RootCertStore>,
+    /// Only providers extended via [`Self::with_extra_tls_roots_pem`] own a
+    /// custom store. Offline providers never materialize the default roots.
+    custom_tls_roots: Option<Arc<rustls::RootCertStore>>,
     #[cfg(all(test, unix))]
     mutation_race_hook: Option<std::sync::Arc<ResolutionRaceHook>>,
     #[cfg(all(test, unix))]
@@ -989,6 +987,41 @@ pub struct SandboxedHostIo {
 }
 
 impl SandboxedHostIo {
+    fn create_canonical_root(root: &Path) -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(root)?;
+        root.canonicalize()
+    }
+
+    #[cfg(unix)]
+    fn open_root(root: PathBuf) -> std::io::Result<(PathBuf, OwnedFd)> {
+        use rustix::fs::{Mode, OFlags};
+
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        // The native worker usually receives an existing canonical directory.
+        // Check the spelling and pin the same lookup. Components alone would
+        // silently normalize extra separators and interior dots in root().
+        #[cfg(target_os = "linux")]
+        if let Some(tail) = root.as_os_str().as_encoded_bytes().strip_prefix(b"/")
+            && tail
+                .split(|&byte| byte == b'/')
+                .all(|part| !matches!(part, b"" | b"." | b".."))
+            && let Ok(fd) = rustix::fs::openat2(
+                rustix::fs::CWD,
+                &root,
+                flags,
+                Mode::empty(),
+                rustix::fs::ResolveFlags::NO_SYMLINKS,
+            )
+        {
+            return Ok((root, fd));
+        }
+        // An embedder may supply a missing directory, a symlink or a relative
+        // path. Preserve creation, canonicalization and the original errors.
+        let root = Self::create_canonical_root(&root)?;
+        let fd = rustix::fs::open(&root, flags, Mode::empty())?;
+        Ok((root, fd))
+    }
+
     /// Create a provider rooted at `root` (created if absent, then canonicalized
     /// so later symlink-escape checks compare against the real path), using the
     /// default [`SANDBOXED_HOST_IO_MAX_BYTES`] per-operation cap.
@@ -1025,24 +1058,10 @@ impl SandboxedHostIo {
         max_open_files: usize,
     ) -> std::io::Result<Self> {
         let root = root.into();
-        std::fs::create_dir_all(&root)?;
-        // Canonicalize once so symlink-escape checks compare real paths.
-        let root = root.canonicalize()?;
         #[cfg(unix)]
-        let root_fd = rustix::fs::open(
-            &root,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?;
-        // bd-3894s slice (5): TLS round trips verify the peer against the
-        // compiled-in webpki (Mozilla) roots by default; operators extend the
-        // set via `with_extra_tls_roots_pem` (private CAs, test anchors).
-        let mut tls_roots = rustls::RootCertStore::empty();
-        tls_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let (root, root_fd) = Self::open_root(root)?;
+        #[cfg(not(unix))]
+        let root = Self::create_canonical_root(&root)?;
         Ok(Self {
             root,
             #[cfg(unix)]
@@ -1054,7 +1073,7 @@ impl SandboxedHostIo {
             random_bytes_remaining: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
                 SANDBOXED_HOST_IO_RANDOM_BUDGET_BYTES,
             )),
-            tls_roots: std::sync::Arc::new(tls_roots),
+            custom_tls_roots: None,
             #[cfg(all(test, unix))]
             mutation_race_hook: None,
             #[cfg(all(test, unix))]
@@ -1113,6 +1132,19 @@ impl SandboxedHostIo {
         self.with_egress_policy(NetworkEgressPolicy::PublicInternetOnly)
     }
 
+    fn tls_roots(&self) -> &Arc<rustls::RootCertStore> {
+        use std::sync::LazyLock;
+
+        static DEFAULTS: LazyLock<Arc<rustls::RootCertStore>> = LazyLock::new(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(roots)
+        });
+        self.custom_tls_roots
+            .as_ref()
+            .unwrap_or_else(|| LazyLock::force(&DEFAULTS))
+    }
+
     /// Append PEM-encoded certificates to the TLS trust anchors used for
     /// `use_tls` round trips (in addition to the default webpki roots). This is
     /// the seam for operator-configured private CAs and for mock-free tests
@@ -1129,7 +1161,9 @@ impl SandboxedHostIo {
     pub fn with_extra_tls_roots_pem(mut self, pem: &[u8]) -> std::io::Result<Self> {
         use rustls_pki_types::CertificateDer;
         use rustls_pki_types::pem::PemObject;
-        let mut roots = rustls::RootCertStore::clone(&self.tls_roots);
+        // Detach before extending. Clones and unrelated providers must never
+        // pick up these anchors, even if a later PEM in the bundle fails.
+        let mut roots = rustls::RootCertStore::clone(self.tls_roots());
         let mut added = 0usize;
         for cert in CertificateDer::pem_slice_iter(pem) {
             let cert = cert.map_err(|err| {
@@ -1152,7 +1186,7 @@ impl SandboxedHostIo {
                 "extra TLS roots PEM contained no certificates",
             ));
         }
-        self.tls_roots = std::sync::Arc::new(roots);
+        self.custom_tls_roots = Some(Arc::new(roots));
         Ok(self)
     }
 
@@ -3382,7 +3416,7 @@ impl SandboxedHostIo {
             .map_err(|err| HostIoError::Io {
                 detail: format!("TLS protocol setup for {endpoint}: {err}"),
             })?
-            .with_root_certificates(rustls::RootCertStore::clone(&self.tls_roots))
+            .with_root_certificates(Arc::clone(self.tls_roots()))
             .with_no_client_auth();
         let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
             .map_err(|err| HostIoError::Io {

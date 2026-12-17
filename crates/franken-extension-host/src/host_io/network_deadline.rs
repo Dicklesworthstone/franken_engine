@@ -647,7 +647,7 @@ impl super::SandboxedHostIo {
                 .map_err(|error| HostIoError::Io {
                     detail: format!("TLS protocol setup: {error}"),
                 })?
-                .with_root_certificates(rustls::RootCertStore::clone(&self.tls_roots))
+                .with_root_certificates(Arc::clone(self.tls_roots()))
                 .with_no_client_auth();
             let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), identity)
                 .map_err(|error| HostIoError::Io {

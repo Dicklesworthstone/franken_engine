@@ -221,11 +221,14 @@ impl InterpreterCore {
                                     frames.push(AsciiContainer::Array { object, length: 0 });
                                     continue;
                                 };
+                                let Some(values) = fields.get(..len) else {
+                                    return Ok(None);
+                                };
                                 // The older post-allocation batch accepts
                                 // only nonnumeric tags. Tight budgets and
-                                // cold integer arrays use ordinary pushes.
+                                // cold numeric arrays use ordinary pushes.
                                 if ready.is_none()
-                                    && (fields[0].is_smi()
+                                    && (values.iter().any(|tag| tag.is_smi() || tag.is_f64())
                                         || self.memory_request_exceeds_budget(
                                             self.estimated_memory_bytes
                                                 .saturating_add(8 * len as u64),
@@ -246,7 +249,7 @@ impl InterpreterCore {
                                         .heap
                                         .value
                                         .json_extend_plain_array(object.0 as usize, |props| {
-                                            props.init_inline_json_array(&fields[..len])
+                                            props.init_inline_json_array(values)
                                         })
                                     else {
                                         return Ok(None);
@@ -262,7 +265,7 @@ impl InterpreterCore {
                                     if ready.is_some() {
                                         DIRECT_ARRAYS.set(DIRECT_ARRAYS.get().map(|n| n + 1));
                                     }
-                                    if !fields[0].is_smi() {
+                                    if !values.iter().any(|tag| tag.is_smi() || tag.is_f64()) {
                                         INLINE_ARRAYS.set(INLINE_ARRAYS.get().map(|n| n + 1));
                                     }
                                 }
@@ -552,9 +555,9 @@ impl InterpreterCore {
     }
 
     /// Probe at most eight compact literals without moving the real cursor.
-    /// Accept either i32 values or nonnumeric inline tags, never a mixture.
-    /// Decline on the first escape, wide number, long string or partial token.
-    /// Every element in a run uses the same width, so the last is the peak.
+    /// Only numeric values that round-trip through the ordinary dense
+    /// representation and short literal strings can join boolean/null tags.
+    /// A truncated token, escape or nested value leaves the cursor alone.
     fn match_inline_json_array(
         text: &str,
         mut pos: usize,
@@ -563,18 +566,26 @@ impl InterpreterCore {
         #[cfg(test)]
         INLINE_ARRAYS.get()?;
         let bytes = text.as_bytes();
-        let integer = matches!(bytes.get(pos), Some(b'-' | b'0'..=b'9'));
         for (i, field) in fields.iter_mut().enumerate() {
             *field = match *bytes.get(pos)? {
-                _ if integer => {
-                    // Include one delimiter past the widest signed i32. A
-                    // truncated number cannot pass the boundary check below.
-                    let probe = &bytes[..pos.saturating_add(12).min(bytes.len())];
-                    let Value::Int(n) = Self::json_parse_ascii_number(text, probe, &mut pos)?
-                    else {
-                        return None;
-                    };
-                    TaggedVal::from_smi(i32::try_from(n).ok()?)
+                b'-' | b'0'..=b'9' => {
+                    // Bound speculative number conversion, including a sign,
+                    // fraction and exponent. The full input supplies the
+                    // delimiter so a cut inside a number cannot be accepted.
+                    let probe = &bytes[..pos.saturating_add(24).min(bytes.len())];
+                    match Self::json_parse_ascii_number(text, probe, &mut pos)? {
+                        Value::Int(n) => TaggedVal::from_js_int(n),
+                        Value::Float(value) => {
+                            let number = value.inner();
+                            // E.g. 1.0 is a Float, which PackedF64 would
+                            // read as Int(1). Keep its ordinary storage.
+                            if !matches!(dense_elems::decode_packed_f64(number), Value::Float(_)) {
+                                return None;
+                            }
+                            TaggedVal::from_f64(number)
+                        }
+                        _ => return None,
+                    }
                 }
                 b'"' => {
                     let start = pos + 1;
@@ -2131,7 +2142,7 @@ mod tests {
     }
 
     #[test]
-    fn short_array_prediction_declines_widening_truncation_and_frame_growth() {
+    fn short_array_prediction_requires_exact_numbers_and_complete_words() {
         for row in [
             "[-0,1]",
             "[0.5,2]",
@@ -2141,6 +2152,32 @@ mod tests {
             "[1e300,0]",
             "[1,true]",
             "[null,1]",
+            "[21474836470]",
+            r#"["a","b",0]"#,
+            "[null,-0]",
+            "[1,2,3,false,0.5,-0,2147483648,null]",
+            "[1e309,-1e-300,9007199254740991,1e-308]",
+        ] {
+            let text = format!("[[],{row}]");
+            let (_, result, hits) =
+                compare_records(&DIRECT_ARRAYS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok(), "{row}");
+            assert_eq!(hits, 1, "{row}");
+            // Growth at the root and a cold shape still require ordinary pushes.
+            let (_, result, hits) =
+                compare_records(&DIRECT_ARRAYS, row, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok(), "{row}");
+            assert_eq!(hits, 0, "{row}");
+        }
+        for row in [
+            "[1.0,2]",
+            "[2147483648.0,2]",
+            "[1e0,true]",
+            "[-1.0,null]",
+            "[1234567890123456789012345]",
+            "[null,1.0000000000000000000000000001]",
+            r#"[0,"too long"]"#,
+            r#"[1,"\u0032"]"#,
             "[2, 3]",
             "[1,2,3,4,5,6,7,8,9]",
         ] {
@@ -2151,7 +2188,25 @@ mod tests {
             assert_eq!(hits, 0, "{row}");
         }
         let mut words = [TaggedVal::UNDEFINED; INLINE_RECORD_FIELDS];
-        for tail in ["1", "1,", "1,-]", "1,2,]", "0,01]", "21474836470]", "1e-]"] {
+        assert_eq!(
+            InterpreterCore::match_inline_json_array("21474836470]", 0, &mut words),
+            Some((12, 1))
+        );
+        assert_eq!(
+            words[0].try_to_scalar_value(),
+            Some(Value::Int(21_474_836_470))
+        );
+        for tail in [
+            "1",
+            "1,",
+            "1,-]",
+            "1,2,]",
+            "0,01]",
+            "1e-]",
+            "true,1e+]",
+            "0,1.]",
+            "0,1234567890123456789012345]",
+        ] {
             assert!(InterpreterCore::match_inline_json_array(tail, 0, &mut words).is_none());
         }
         for (depth, expected) in [(7, 1), (8, 0), (9, 1)] {
@@ -2165,6 +2220,85 @@ mod tests {
             assert!(result.is_ok());
             assert_eq!(hits, expected, "{depth}");
         }
+    }
+
+    #[test]
+    fn short_array_mixed_rows_preserve_storage_charges_and_negative_zero() {
+        let text = r#"[[],[1,2,-0],[0.5,3,2147483648],[1,2,"kg"],["x",-0,null,true],[1,2,"kg"]]"#;
+        let (core, result, hits) =
+            compare_records(&DIRECT_ARRAYS, text, u64::MAX, u64::MAX, None, |core| {
+                core.profiling_data = Some(crate::profiling::Profiler::new(Default::default()));
+            });
+        assert_eq!(hits, 5);
+        let Value::Object(root) = result.unwrap() else {
+            panic!("expected array");
+        };
+        let rows = &core.heap[root.0 as usize].properties;
+        let row_id = |index| {
+            let Some(Value::Object(id)) = rows.get_index_value(index) else {
+                panic!("expected row {index}");
+            };
+            id
+        };
+        assert_ne!(row_id(3), row_id(5));
+        let row = |index| &core.heap[row_id(index).0 as usize].properties;
+        for index in 1..=5 {
+            let len = if index == 4 { 4 } else { 3 };
+            assert_eq!(row(index).estimated_bytes(), 8 + len * 8);
+            assert_eq!(row(index).get_value("length"), Some(Value::Int(len as i64)));
+        }
+        assert!(matches!(
+            row(1).dense_elems,
+            dense_elems::DenseElems::PackedF64(_, 0)
+        ));
+        assert!(matches!(
+            row(2).dense_elems,
+            dense_elems::DenseElems::PackedF64(_, 0)
+        ));
+        assert!(matches!(
+            row(3).dense_elems,
+            dense_elems::DenseElems::InlineVal { len: 3, .. }
+        ));
+        assert!(matches!(
+            row(4).dense_elems,
+            dense_elems::DenseElems::PackedVal(_)
+        ));
+        assert_eq!(row(1).get_index_value(0), Some(Value::Int(1)));
+        assert_eq!(row(2).get_index_value(2), Some(Value::Int(2_147_483_648)));
+        assert_eq!(row(3).get_index_value(2), Some(Value::str("kg")));
+        for (index, slot) in [(1, 2), (4, 1)] {
+            let Some(Value::Float(value)) = row(index).get_index_value(slot) else {
+                panic!("expected negative zero");
+            };
+            assert!(value.is_negative_zero());
+        }
+        let profile = core
+            .profiling_data
+            .as_ref()
+            .unwrap()
+            .generate_report("mixed arrays".into());
+        assert_eq!(profile.memory_stats.arrays_allocated, 7);
+        assert_eq!(
+            profile.memory_stats.total_bytes_allocated,
+            7 * MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+        );
+    }
+
+    #[test]
+    fn short_array_mixed_rows_observe_each_poll_and_failure_boundary() {
+        let text = r#"[[],[0.5,-0,7],[1,2,"kg"],["A",0,2147483648,true]]"#;
+        assert_json_scalar_limits(&DIRECT_ARRAYS, text, 2 + 2 + 8 + 8 + 10, 3);
+        let bad = r#"[[],[1,2,"kg"],[0.5,true],@]"#;
+        let (_, result, hits) = compare_records(
+            &DIRECT_ARRAYS,
+            bad,
+            u64::MAX,
+            u64::MAX,
+            Some(bad.len() - 2),
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(hits, 2);
     }
 
     #[test]

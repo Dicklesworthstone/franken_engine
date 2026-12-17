@@ -8387,13 +8387,20 @@ impl InterpreterCore {
         let Some(shape) = self.shape_table.cached_dense_array_with_length() else {
             return Ok(None);
         };
-        let Some(first) = values.first() else {
+        if values.is_empty() {
             return Ok(None);
-        };
+        }
         let Ok(len) = u32::try_from(values.len()) else {
             return Ok(None);
         };
-        let field_bytes = 8 + u64::from(len) * if first.is_smi() { 4 } else { 8 };
+        // A late wide number or scalar widens the entire integer prefix.
+        // Intermediate storage never exceeds the final array plus length.
+        let word_bytes = if values.iter().all(|tag| tag.is_smi()) {
+            4
+        } else {
+            8
+        };
+        let field_bytes = 8 + u64::from(len) * word_bytes;
         let bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + field_bytes;
         if self.memory_request_exceeds_budget(
             self.estimated_memory_bytes.saturating_add(bytes),

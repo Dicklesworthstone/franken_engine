@@ -2976,14 +2976,16 @@ impl ObjectProperties {
     }
 
     /// Construct both the dense values and the sole ordinary property of a
-    /// fresh array. Integer arrays must retain PackedSmi and its 4-byte
-    /// accounting. Reject a mixed sequence instead of widening it here.
+    /// fresh array. Use the same final width as sequential pushes, including
+    /// a numeric prefix widened by the last element. No overflow or object
+    /// reference is valid in a predicted run of JSON primitives.
     pub(super) fn from_short_json_array(
         values: &[TaggedVal],
         length_shape: Arc<ShapeDescriptor>,
     ) -> Option<Self> {
         let len = u32::try_from(values.len()).ok()?;
-        if len > DENSE_INDEX_LIMIT
+        if len == 0
+            || len > DENSE_INDEX_LIMIT
             || length_shape.len() != 1
             || length_shape.key_at(0) != Some("length")
             || !length_shape.is_array
@@ -2993,14 +2995,37 @@ impl ObjectProperties {
             return None;
         }
         let mut properties = Self::new();
-        if values.first()?.is_smi() {
+        if values.iter().all(|tag| tag.is_smi()) {
             let mut numbers = Vec::with_capacity(values.len());
             for tag in values {
                 numbers.push(tag.as_smi()?);
             }
             properties.dense_elems = DenseElems::PackedSmi(numbers, 0);
+        } else if values.iter().all(|tag| tag.is_smi() || tag.is_f64()) {
+            let mut numbers = Vec::with_capacity(values.len());
+            for tag in values {
+                let number = tag.to_number_f64()?;
+                if number.is_nan() || tag_packed_f64(number) != *tag {
+                    return None;
+                }
+                numbers.push(number);
+            }
+            properties.dense_elems = DenseElems::PackedF64(numbers, 0);
         } else {
-            properties.init_inline_json_array(values)?;
+            for tag in values {
+                if let Some(number) = tag.as_f64() {
+                    if number.is_nan() || tag_packed_f64(number) != *tag {
+                        return None;
+                    }
+                } else if !tag.is_smi()
+                    && !tag.is_inline_str()
+                    && !tag.is_null()
+                    && tag.as_bool().is_none()
+                {
+                    return None;
+                }
+            }
+            properties.install_json_tags(values);
         }
         properties.init_array_length_shaped(len, Some(length_shape));
         Some(properties)
@@ -3019,6 +3044,12 @@ impl ObjectProperties {
         {
             return None;
         }
+        self.install_json_tags(values);
+        Some((0, self.dense_elems.estimated_bytes()))
+    }
+
+    /// The caller has validated every tag and the empty destination.
+    fn install_json_tags(&mut self, values: &[TaggedVal]) {
         self.invalidate_view();
         if values.len() <= INLINE_DENSE_WORDS {
             let mut tags = [TaggedVal::UNDEFINED; INLINE_DENSE_WORDS];
@@ -3033,7 +3064,6 @@ impl ObjectProperties {
                 .values
                 .extend(values.iter().copied());
         }
-        Some((0, self.dense_elems.estimated_bytes()))
     }
 
     /// Append a nonnumeric JSON tag without converting it through a
@@ -4493,11 +4523,22 @@ mod tests {
         let zero = TaggedVal::from_smi(0);
         let text = TaggedVal::from_inline_str("x").unwrap();
         assert!(build(&[]).is_none());
+        for pair in [[text, zero], [zero, text]] {
+            let props = build(&pair).unwrap();
+            assert!(matches!(
+                props.dense_elems,
+                DenseElems::InlineVal { len: 2, .. }
+            ));
+            assert_eq!(props.dense_elems.estimated_bytes(), 16);
+            assert_eq!(props.get_index_tagged(0), Some(pair[0]));
+            assert_eq!(props.get_index_tagged(1), Some(pair[1]));
+        }
         for pair in [
-            [text, zero],
-            [zero, text],
             [zero, TaggedVal::from_side_table(1)],
             [TaggedVal::UNDEFINED, zero],
+            [text, TaggedVal::from_object_id(super::super::ObjectId(0))],
+            [zero, TaggedVal::from_f64(1.0)],
+            [TaggedVal::CANONICAL_NAN, text],
         ] {
             assert!(build(&pair).is_none());
         }

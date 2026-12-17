@@ -411,6 +411,54 @@ fn bounds_are_monotone_across_history_kl_shift() {
 }
 
 #[test]
+fn history_bound_forbids_a_tie_even_with_positive_throughput() {
+    use pac_bayes_bound::{
+        EligibilitySideConditions, FAIL_CLOSED_PAC_BAYES_INSUFFICIENT, PacBayesParameters,
+        PacBayesPromotionRequest, PromotionRequestedState, PromotionVerdict,
+        evaluate_promotion_eligibility,
+    };
+
+    let row = HISTORY_ROWS[0];
+    let bound = bound_for(row);
+    let params = PacBayesParameters::default();
+    assert_eq!(params.delta_millionths, row.delta_millionths);
+    assert_eq!(params.complexity_penalty_weight_millionths, MILLION);
+    let certified = MILLION - bound.bound_millionths;
+    let mut request = PacBayesPromotionRequest {
+        candidate_id: row.case_id.into(),
+        requested_state: PromotionRequestedState::Promote,
+        baseline_performance_millionths: certified - params.epsilon_millionths,
+        empirical_performance_millionths: MILLION - row.empirical_error_millionths,
+        additional_complexity_penalty_millionths: 0,
+        prior: prior(),
+        posterior: posterior(row.posterior_primary_millionths),
+        sample_size: row.sample_size,
+        throughput_delta_millionths: 200_000,
+        high_transfer_confidence: true,
+        low_transfer_confidence: false,
+        side_conditions: EligibilitySideConditions::all_met(),
+    };
+    let tie = evaluate_promotion_eligibility(&request, &params);
+    assert_eq!(tie.verdict, PromotionVerdict::FailClosed);
+    assert_eq!(tie.margin_above_threshold_millionths, 0);
+    let event = tie.to_log_event(&params);
+    assert_eq!(
+        event.pac_bound_risk_millionths,
+        Some(bound.bound_millionths)
+    );
+    assert_eq!(
+        event.fail_closed_reason_codes,
+        [FAIL_CLOSED_PAC_BAYES_INSUFFICIENT]
+    );
+
+    request.baseline_performance_millionths -= 1;
+    let above = evaluate_promotion_eligibility(&request, &params);
+    assert_eq!(above.margin_above_threshold_millionths, 1);
+    assert_eq!(above.verdict, PromotionVerdict::Promote);
+    assert_ne!(above.decision_hash, tie.decision_hash);
+}
+
+#[test]
 fn bounds_are_deterministic_for_history_rows() {
     let first: BTreeMap<&'static str, u64> = HISTORY_ROWS
         .iter()

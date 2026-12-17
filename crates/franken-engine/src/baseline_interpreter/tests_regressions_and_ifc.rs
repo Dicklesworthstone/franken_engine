@@ -1146,6 +1146,140 @@ mod lazy_seed_tests {
     }
 
     #[test]
+    fn compact_tier1_ordered_moves_preserve_aliases_charges_and_checkpoint_cuts() {
+        use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"ordered copies"), "moves.js");
+        let moves = [(1, 0), (2, 1), (2, 2), (0, 3), (3, 2)];
+        for (dst, src) in moves {
+            module.instructions.push(Ir3Instruction::Move { dst, src });
+        }
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        let block = plan.block_slice_at(0).unwrap();
+        let make_core = || {
+            let mut core = test_core_with_registers(
+                [100, 200, 10, 20, 30, 40]
+                    .into_iter()
+                    .map(Value::Int)
+                    .collect(),
+            );
+            core.register_base = 2;
+            core.seed_epoch = u64::MAX - 1;
+            core.tier_i_instructions_executed = u64::MAX - 2;
+            core.active_inline_callback_context_label = Some(Label::Public);
+            core
+        };
+        let make_guard = |token| {
+            Some(CheckpointGuard::new(
+                LoopSite::BytecodeDispatch,
+                "moves",
+                "moves",
+                DensityConfig::default(),
+                token,
+            ))
+        };
+        for budget in 0..=6 {
+            for density in 1..=7 {
+                let mut fast = make_core();
+                let mut scalar = make_core();
+                for core in [&mut fast, &mut scalar] {
+                    core.config.instruction_budget = budget;
+                    core.config.checkpoint_density = density;
+                }
+                let token = CancellationToken::new();
+                let mut guard = make_guard(token.clone());
+                let mut reference = make_guard(token.clone());
+                token.cancel();
+                let limit = budget.min(density - 1).min(moves.len() as u64) as usize;
+                let count = fast.compact_move_prefix(&plan, block, &mut guard);
+                assert_eq!(count, if limit < 2 { 0 } else { limit });
+                for &(dst, src) in &moves[..count] {
+                    scalar.charge_compact_step(&mut reference).unwrap();
+                    let label = scalar.unary_operation_label(src).unwrap();
+                    let value = scalar.read_reg(src).unwrap();
+                    scalar.write_reg_with_label(dst, value, label).unwrap();
+                    scalar.ip += 1;
+                }
+                assert_eq!(fast.ip, scalar.ip);
+                assert_eq!(fast.registers.value, scalar.registers.value);
+                assert_eq!(fast.register_labels, scalar.register_labels);
+                assert_eq!(fast.register_dirty_end, scalar.register_dirty_end);
+                assert_eq!(fast.seed_epoch, scalar.seed_epoch);
+                assert_eq!(fast.instructions_executed, scalar.instructions_executed);
+                assert_eq!(
+                    fast.tier_i_instructions_executed,
+                    scalar.tier_i_instructions_executed
+                );
+                assert_eq!(
+                    fast.estimated_memory_bytes(),
+                    scalar.estimated_memory_bytes()
+                );
+                assert_eq!(guard.as_ref().unwrap().total_iterations(), count as u64);
+                assert_eq!(guard.as_ref().unwrap().virtual_time(), count as u64);
+                if budget >= density && count as u64 + 1 == density {
+                    assert_eq!(
+                        fast.charge_compact_step(&mut guard),
+                        Err(InterpreterError::Cancelled)
+                    );
+                    assert_eq!(fast.instructions_executed, density);
+                    assert_eq!(
+                        fast.tier_i_instructions_executed,
+                        scalar.tier_i_instructions_executed
+                    );
+                    assert_eq!(fast.registers.value, scalar.registers.value);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_tier1_ordered_moves_yield_to_owned_slots_labels_seeds_and_loop_headers() {
+        let mut module = Ir3Module::new(ContentHash::compute(b"move guards"), "moves.js");
+        module.instructions = (0..5)
+            .map(|src| Ir3Instruction::Move { src, dst: src + 1 })
+            .collect();
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        let block = plan.block_slice_at(0).unwrap();
+        let make_core = || test_core_with_registers((1..=6).map(Value::Int).collect());
+        for register in 1..=5 {
+            let mut core = make_core();
+            core.set_reg(register, Value::str("owned"));
+            let got = core.compact_move_prefix(&plan, block, &mut None);
+            assert_eq!(got, if register > 2 { register - 1 } else { 0 });
+            assert_eq!(core.registers[register], Value::str("owned"));
+        }
+        let mut core = make_core();
+        core.active_inline_callback_context_label = Some(Label::Secret);
+        assert_eq!(core.compact_move_prefix(&plan, block, &mut None), 0);
+        core.active_inline_callback_context_label = None;
+        core.set_register_label(2, Label::Confidential).unwrap();
+        assert_eq!(core.compact_move_prefix(&plan, block, &mut None), 0);
+        assert_eq!(core.registers[2], Value::Int(3));
+        let mut core = make_core();
+        let seed = core.capture_execution_seed().unwrap();
+        assert_eq!(core.compact_move_prefix(&plan, block, &mut None), 0);
+        assert!(seed.is_lazy());
+        assert!(core.static_move(1, 0));
+        assert!(!seed.is_lazy());
+        let mut core = make_core();
+        core.config.max_total_memory_bytes = 0;
+        assert_eq!(core.compact_move_prefix(&plan, block, &mut None), 0);
+
+        module
+            .instructions
+            .push(Ir3Instruction::JumpIf { cond: 5, target: 3 });
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        assert!(plan.loops.get(3).is_some());
+        let mut core = make_core();
+        assert_eq!(
+            core.compact_move_prefix(&plan, plan.block_slice_at(0).unwrap(), &mut None),
+            3
+        );
+        assert_eq!(core.registers[3], Value::Int(1));
+        assert_eq!(core.registers[4], Value::Int(5));
+    }
+
+    #[test]
     fn static_register_write_matches_accounted_path_and_seed_state() {
         let mut fast = static_register_write_core();
         let mut accounted = static_register_write_core();

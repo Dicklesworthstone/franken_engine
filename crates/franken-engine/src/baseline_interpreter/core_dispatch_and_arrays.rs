@@ -13654,6 +13654,87 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Copy an ordered prefix of a compact block. Static Public moves cannot
+    /// allocate, change the control stack, or make a GC threshold due. The
+    /// caller checks the block's fuel, debugger and GC boundaries. Leave the
+    /// checkpoint instruction itself to charge_dispatch_step, including its
+    /// cancellation-before-write behavior.
+    pub(super) fn compact_move_prefix(
+        &mut self,
+        program: &CompactTier1Program,
+        block: &[CompactTier1Instruction],
+        guard: &mut Option<CheckpointGuard>,
+    ) -> usize {
+        if !self.all_register_labels_public
+            || !self.pending_lazy_seeds.is_empty()
+            || self
+                .active_execution_context_label()
+                .is_some_and(|label| !matches!(label, Label::Public))
+            || self.memory_request_exceeds_budget(
+                self.estimated_memory_bytes,
+                self.config.max_total_memory_bytes,
+            )
+        {
+            return 0;
+        }
+        let mut room = self
+            .config
+            .instruction_budget
+            .saturating_sub(self.instructions_executed);
+        if guard.is_some() {
+            let density = self.config.checkpoint_density;
+            let Some(elapsed) = self.instructions_executed.checked_rem(density) else {
+                return 0;
+            };
+            room = room.min(density - 1 - elapsed);
+        }
+        let base = self.register_base;
+        let width = self
+            .registers
+            .len()
+            .min(self.register_labels.len())
+            .saturating_sub(base)
+            .min(self.config.max_registers as usize);
+        let mut count = 0;
+        let mut dirty_end = self.register_dirty_end;
+        for cell in block.iter().take(room.min(block.len() as u64) as usize) {
+            let src = usize::from(cell.lhs);
+            let dst = usize::from(cell.dst);
+            if cell.opcode != CompactTier1Opcode::Move
+                || src.max(dst) >= width
+                || (count != 0 && program.loops.get(self.ip + count).is_some())
+                || !Self::static_register_value(&self.registers[base + src])
+                || !Self::static_register_value(&self.registers[base + dst])
+            {
+                break;
+            }
+            count += 1;
+            dirty_end = dirty_end.max(base + dst + 1);
+        }
+        if count < 2 {
+            return 0;
+        }
+
+        // Each earlier write leaves its slot static. A later source may be
+        // that very slot, so a snapshot or a parallel copy would be wrong.
+        let steps = count as u64;
+        self.mutate_registers_by_bytes(0, 0, |registers| {
+            for cell in &block[..count] {
+                registers[base + usize::from(cell.dst)] =
+                    registers[base + usize::from(cell.lhs)].clone();
+            }
+        });
+        self.seed_epoch = self.seed_epoch.wrapping_add(steps - 1);
+        self.register_dirty_end = dirty_end;
+        self.instructions_executed += steps;
+        self.tier_i_instructions_executed = self.tier_i_instructions_executed.saturating_add(steps);
+        if let Some(guard) = guard {
+            guard.advance_steps(steps);
+        }
+        self.ip += count;
+        count
+    }
+
     #[inline(never)]
     pub(super) fn run_loop_dispatch(
         &mut self,
@@ -13847,12 +13928,25 @@ impl InterpreterCore {
                     <= self.config.instruction_budget
             {
                 let mut ran_any = false;
-                for &cell in block {
+                let mut pending = block;
+                while let Some((&cell, tail)) = pending.split_first() {
                     if ran_any
                         && self.all_register_labels_public
                         && program.loops.get(self.ip).is_some()
                     {
                         break;
+                    }
+                    if cell.opcode == CompactTier1Opcode::Move
+                        && tail
+                            .first()
+                            .is_some_and(|next| next.opcode == CompactTier1Opcode::Move)
+                    {
+                        let moved = self.compact_move_prefix(program, pending, checkpoint_guard);
+                        if moved != 0 {
+                            ran_any = true;
+                            pending = &pending[moved..];
+                            continue;
+                        }
                     }
                     let ip_before = self.ip;
                     if !self.try_execute_compact_tier1_instruction(flow, cell, checkpoint_guard)? {
@@ -13860,6 +13954,7 @@ impl InterpreterCore {
                         break;
                     }
                     ran_any = true;
+                    pending = tail;
                     if self.ip != ip_before + 1
                         || !self.pc_label_stack.is_empty()
                         || self.gc_safe_point_due()

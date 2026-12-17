@@ -195,6 +195,9 @@ pub struct PromiseReaction {
     pub result_promise: PromiseHandle,
     /// IFC label at registration time.
     pub label: Label,
+    /// Opaque interpreter object captured by the registering execution context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_frame: Option<u32>,
     /// Native element reaction for a Promise combinator. Kept in the same
     /// registration list as guest `.then` callbacks so settlement preserves
     /// their relative job order without allocating an artificial promise or
@@ -248,6 +251,7 @@ pub(crate) enum PromiseEdge<'a> {
     Value(&'a JsValue),
     Handler(ClosureHandle),
     Promise(PromiseHandle),
+    AsyncFrame(u32),
 }
 
 /// A single Promise's full state.
@@ -411,6 +415,9 @@ pub struct Macrotask {
     pub registration_seq: u64,
     /// IFC label.
     pub label: Label,
+    /// Execution context at scheduling time, including for repeated callbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_frame: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,6 +1016,9 @@ impl PromiseStore {
             PromiseState::Pending => {}
         }
         for reaction in &record.reactions {
+            if let Some(frame) = reaction.async_frame {
+                visit(PromiseEdge::AsyncFrame(frame));
+            }
             if let Some(handler) = reaction.handler {
                 visit(PromiseEdge::Handler(handler));
             }
@@ -1201,6 +1211,7 @@ impl PromiseStore {
             .filter(|reaction| reaction.kind == selected_kind)
             .fold(queue.estimated_memory_bytes(), |bytes, reaction| {
                 bytes
+                    .saturating_add(async_frame_bytes(reaction.async_frame))
                     .saturating_add(std::mem::size_of::<Option<Microtask>>() as u64)
                     .saturating_add(payload_bytes)
                     .saturating_add(estimate_joined_label_memory_bytes(label, &reaction.label))
@@ -1427,7 +1438,8 @@ impl PromiseStore {
         // Enqueue only the fulfill reactions for a fulfilled promise.
         for reaction in reactions {
             if reaction.kind == ReactionKind::Fulfill {
-                queue.enqueue(reaction.into_microtask(value.clone(), &label));
+                let frame = reaction.async_frame;
+                queue.enqueue_in_frame(reaction.into_microtask(value.clone(), &label), frame);
             }
         }
 
@@ -1471,7 +1483,8 @@ impl PromiseStore {
         // Enqueue only the reject reactions for a rejected promise.
         for reaction in reactions {
             if reaction.kind == ReactionKind::Reject {
-                queue.enqueue(reaction.into_microtask(reason.clone(), &label));
+                let frame = reaction.async_frame;
+                queue.enqueue_in_frame(reaction.into_microtask(reason.clone(), &label), frame);
             }
         }
 
@@ -1687,6 +1700,7 @@ impl PromiseStore {
                         handler: on_fulfilled,
                         result_promise,
                         label: label.clone(),
+                        async_frame: queue.async_frame,
                         combinator,
                     });
                     record.reactions.push(PromiseReaction {
@@ -1694,6 +1708,7 @@ impl PromiseStore {
                         handler: on_rejected,
                         result_promise,
                         label,
+                        async_frame: queue.async_frame,
                         combinator,
                     });
                 })?;
@@ -1705,6 +1720,7 @@ impl PromiseStore {
                         handler: on_fulfilled,
                         result_promise,
                         label,
+                        async_frame: queue.async_frame,
                         combinator,
                     }
                     .into_microtask(value, &settlement_label),
@@ -1717,6 +1733,7 @@ impl PromiseStore {
                         handler: on_rejected,
                         result_promise,
                         label,
+                        async_frame: queue.async_frame,
                         combinator,
                     }
                     .into_microtask(reason, &settlement_label),
@@ -1785,6 +1802,9 @@ impl PromiseStore {
                     handler: None,
                     result_promise: target,
                     label: label.clone(),
+                    // This job only forwards the settlement. The target's own
+                    // reactions each carry their registering context.
+                    async_frame: None,
                     combinator: None,
                 });
             }
@@ -1818,6 +1838,7 @@ impl PromiseStore {
                         handler: None,
                         result_promise,
                         label: label.clone(),
+                        async_frame: queue.async_frame,
                         combinator: None,
                     });
                     record.reactions.push(PromiseReaction {
@@ -1825,6 +1846,7 @@ impl PromiseStore {
                         handler: None,
                         result_promise,
                         label,
+                        async_frame: queue.async_frame,
                         combinator: None,
                     });
                 })?;
@@ -1949,6 +1971,17 @@ pub struct MicrotaskQueue {
     enqueue_count: u64,
     /// Witness log.
     witness: WitnessLog,
+    /// Current interpreter context. No guest code has direct access to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) async_frame: Option<u32>,
+    /// Only jobs with a context need additional storage. Enqueue IDs stay
+    /// stable across compaction, cancellation holes and checkpoint restore.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    async_frames: BTreeMap<u64, u32>,
+}
+
+fn async_frame_bytes(frame: Option<u32>) -> u64 {
+    estimate_vector_slot_bytes::<(u64, u32)>(usize::from(frame.is_some()))
 }
 
 /// Microtask buffer slots with the pending count and the sum of pending
@@ -2041,7 +2074,16 @@ impl MicrotaskQueue {
             cursor: 0,
             enqueue_count: 0,
             witness: WitnessLog::new(),
+            async_frame: None,
+            async_frames: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn for_each_async_frame(&self, visit: impl FnMut(u32)) {
+        self.async_frame
+            .into_iter()
+            .chain(self.async_frames.values().copied())
+            .for_each(visit);
     }
 
     /// Visit every promise a queued microtask will settle or resolve
@@ -2104,6 +2146,9 @@ impl MicrotaskQueue {
     /// [`Self::estimated_memory_bytes_by_walk`] on every call.
     pub(crate) fn estimated_memory_bytes(&self) -> u64 {
         let bytes = estimate_vector_slot_bytes::<Option<Microtask>>(self.tasks.len())
+            .saturating_add(estimate_vector_slot_bytes::<(u64, u32)>(
+                self.async_frames.len(),
+            ))
             .saturating_add(self.tasks.payload_bytes)
             .saturating_add(self.witness.memory_bytes())
             .saturating_add(estimate_vector_slot_bytes::<WitnessEvent>(
@@ -2117,6 +2162,9 @@ impl MicrotaskQueue {
     /// Full-walk reference for [`Self::estimated_memory_bytes`].
     pub(crate) fn estimated_memory_bytes_by_walk(&self) -> u64 {
         estimate_vector_slot_bytes::<Option<Microtask>>(self.tasks.len())
+            .saturating_add(estimate_vector_slot_bytes::<(u64, u32)>(
+                self.async_frames.len(),
+            ))
             .saturating_add(saturating_sum(
                 self.tasks
                     .iter()
@@ -2141,6 +2189,7 @@ impl MicrotaskQueue {
 
     fn projected_enqueue_payload_memory_bytes(&self, value_bytes: u64, label_bytes: u64) -> u64 {
         self.estimated_memory_bytes()
+            .saturating_add(async_frame_bytes(self.async_frame))
             .saturating_add(std::mem::size_of::<Option<Microtask>>() as u64)
             .saturating_add(value_bytes)
             .saturating_add(label_bytes)
@@ -2149,8 +2198,15 @@ impl MicrotaskQueue {
 
     /// Enqueue a microtask.
     pub fn enqueue(&mut self, task: Microtask) {
+        self.enqueue_in_frame(task, self.async_frame);
+    }
+
+    fn enqueue_in_frame(&mut self, task: Microtask, frame: Option<u32>) {
         let index = self.enqueue_count;
         self.enqueue_count += 1;
+        if let Some(frame) = frame {
+            self.async_frames.insert(index, frame);
+        }
         self.tasks.push(Some(task));
         self.witness.push(WitnessEvent::MicrotaskEnqueued { index });
     }
@@ -2172,7 +2228,14 @@ impl MicrotaskQueue {
         let task = self.tasks.pop().flatten()?;
         self.witness.pop();
         self.enqueue_count = self.enqueue_count.saturating_sub(1);
+        self.async_frames.remove(&self.enqueue_count);
         Some(task)
+    }
+
+    fn cancel_slot(&mut self, slot: usize) {
+        self.tasks.take(slot);
+        let index = self.enqueue_count - self.tasks.len() as u64 + slot as u64;
+        self.async_frames.remove(&index);
     }
 
     /// Remove only an abandoned internal await's identity/thrower jobs.
@@ -2186,7 +2249,7 @@ impl MicrotaskQueue {
                     | Microtask::PromiseRejection { result_promise, .. })
                     if *result_promise == carrier
             ) {
-                self.tasks.take(index);
+                self.cancel_slot(index);
             }
         }
     }
@@ -2209,22 +2272,26 @@ impl MicrotaskQueue {
                 Some(Microtask::QueuedCallback { .. }) | None => false,
             };
             if remove {
-                self.tasks.take(index);
+                self.cancel_slot(index);
             }
         }
     }
 
     /// Dequeue the next microtask (FIFO).
     pub fn dequeue(&mut self) -> Option<Microtask> {
+        self.dequeue_with_frame().map(|(task, _)| task)
+    }
+
+    pub(crate) fn dequeue_with_frame(&mut self) -> Option<(Microtask, Option<u32>)> {
         while self.cursor < self.tasks.len() {
             // Buffer slots are a suffix of all enqueues. Compaction changes
             // their local offsets, not the enqueue IDs used by replay.
             let index = self.enqueue_count - self.tasks.len() as u64 + self.cursor as u64;
             let task = self.tasks.take(self.cursor);
             self.cursor += 1;
-            if task.is_some() {
+            if let Some(task) = task {
                 self.witness.push(WitnessEvent::MicrotaskDequeued { index });
-                return task;
+                return Some((task, self.async_frames.remove(&index)));
             }
         }
         None
@@ -2461,6 +2528,17 @@ impl MacrotaskQueue {
         scheduled_at: u64,
         label: Label,
     ) -> u64 {
+        self.schedule_in_frame(source, handler, scheduled_at, label, None)
+    }
+
+    fn schedule_in_frame(
+        &mut self,
+        source: MacrotaskSource,
+        handler: ClosureHandle,
+        scheduled_at: u64,
+        label: Label,
+        async_frame: Option<u32>,
+    ) -> u64 {
         let seq = self.next_registration_seq;
         self.next_registration_seq += 1;
         let task = Macrotask {
@@ -2469,6 +2547,7 @@ impl MacrotaskQueue {
             scheduled_at,
             registration_seq: seq,
             label,
+            async_frame,
         };
         self.tasks_for_source_mut(source)
             .push(MacrotaskHeapEntry { task });
@@ -2739,8 +2818,13 @@ impl EventLoop {
         // deadline (and panics in debug builds). Saturation preserves the
         // monotone clock invariant even at the representable boundary.
         let fire_at = self.clock.now_ms().saturating_add(delay_ms);
-        self.macrotasks
-            .schedule(MacrotaskSource::Timer, handler, fire_at, label)
+        self.macrotasks.schedule_in_frame(
+            MacrotaskSource::Timer,
+            handler,
+            fire_at,
+            label,
+            self.microtasks.async_frame,
+        )
     }
 
     /// Schedule an I/O-completion macrotask (bd-201vt: async fs callbacks such as
@@ -2754,8 +2838,13 @@ impl EventLoop {
     /// scheduled task.
     pub fn schedule_io_completion(&mut self, handler: ClosureHandle, label: Label) -> u64 {
         let fire_at = self.clock.now_ms();
-        self.macrotasks
-            .schedule(MacrotaskSource::IoCompletion, handler, fire_at, label)
+        self.macrotasks.schedule_in_frame(
+            MacrotaskSource::IoCompletion,
+            handler,
+            fire_at,
+            label,
+            self.microtasks.async_frame,
+        )
     }
 
     /// Schedule a `setImmediate` macrotask (bd-suwvw). Fires at the CURRENT
@@ -2764,8 +2853,13 @@ impl EventLoop {
     /// sequence.
     pub fn set_immediate(&mut self, handler: ClosureHandle, label: Label) -> u64 {
         let fire_at = self.clock.now_ms();
-        self.macrotasks
-            .schedule(MacrotaskSource::Immediate, handler, fire_at, label)
+        self.macrotasks.schedule_in_frame(
+            MacrotaskSource::Immediate,
+            handler,
+            fire_at,
+            label,
+            self.microtasks.async_frame,
+        )
     }
 
     /// Schedule a high-priority message-channel macrotask at the CURRENT
@@ -2773,8 +2867,13 @@ impl EventLoop {
     /// I/O-completion callbacks due at the same moment.
     pub fn schedule_message_channel(&mut self, handler: ClosureHandle, label: Label) -> u64 {
         let fire_at = self.clock.now_ms();
-        self.macrotasks
-            .schedule(MacrotaskSource::MessageChannel, handler, fire_at, label)
+        self.macrotasks.schedule_in_frame(
+            MacrotaskSource::MessageChannel,
+            handler,
+            fire_at,
+            label,
+            self.microtasks.async_frame,
+        )
     }
 
     /// Whether the event loop has any pending work.
@@ -3650,6 +3749,7 @@ mod tests {
                     handler: Some(ClosureHandle(4)),
                     result_promise: PromiseHandle(1),
                     label: label.clone(),
+                    async_frame: None,
                     combinator: None,
                 }],
                 label: label.clone(),
@@ -5486,6 +5586,7 @@ mod tests {
             scheduled_at: 1000,
             registration_seq: 7,
             label: Label::Internal,
+            async_frame: Some(84),
         };
         let json = serde_json::to_string(&task).expect("serialize derived Serialize");
         let back: Macrotask = serde_json::from_str(&json).expect("deserialize known-valid JSON");

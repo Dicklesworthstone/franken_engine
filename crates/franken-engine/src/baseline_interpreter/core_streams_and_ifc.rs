@@ -16515,6 +16515,7 @@ impl InterpreterCore {
             | NativeBuiltinModule::StreamWeb
             | NativeBuiltinModule::Readline
             | NativeBuiltinModule::ReadlinePromises
+            | NativeBuiltinModule::AsyncHooks
             | NativeBuiltinModule::DiagnosticsChannel => {
                 self.source_builtin_module(module, native, import_bound)
             }
@@ -16841,6 +16842,7 @@ impl InterpreterCore {
             NativeBuiltinModule::ReadlinePromises => {
                 vec!["Interface", "createInterface", "Readline"]
             }
+            NativeBuiltinModule::AsyncHooks => vec!["AsyncLocalStorage"],
             NativeBuiltinModule::DiagnosticsChannel => vec![
                 "channel",
                 "hasSubscribers",
@@ -17254,7 +17256,11 @@ impl InterpreterCore {
             return None;
         }
         let origin = self.closure_module_origins.get(closure_id)?;
-        const FACTORIES: [(NativeBuiltinModule, &str); 8] = [
+        const FACTORIES: [(NativeBuiltinModule, &str); 9] = [
+            (
+                NativeBuiltinModule::AsyncHooks,
+                "\0franken-engine/native-async_hooks",
+            ),
             (NativeBuiltinModule::Util, "\0franken-engine/native-util"),
             (
                 NativeBuiltinModule::StringDecoder,
@@ -17363,6 +17369,13 @@ impl InterpreterCore {
                         )
                     )
                 );
+        }
+        if provider == NativeBuiltinModule::AsyncHooks {
+            // Only the authenticated factory's deferred instance getter.
+            return !setter
+                && code.arity == 0
+                && code.name.as_deref() == Some("name")
+                && source == Some("get name() { return state(this).name; }");
         }
         if provider == NativeBuiltinModule::DiagnosticsChannel {
             // These two immutable prototype getters inspect private channel
@@ -17640,6 +17653,7 @@ impl InterpreterCore {
             NativeBuiltinModule::DiagnosticsChannel => {
                 "\0franken-engine/native-diagnostics_channel/esm"
             }
+            NativeBuiltinModule::AsyncHooks => "\0franken-engine/native-async_hooks/esm",
         }
     }
 
@@ -18240,6 +18254,11 @@ impl InterpreterCore {
             NativeBuiltinModule::DiagnosticsChannel => (
                 NativeBuiltinModule::DiagnosticsChannel,
                 "\0franken-engine/native-diagnostics_channel",
+                None,
+            ),
+            NativeBuiltinModule::AsyncHooks => (
+                NativeBuiltinModule::AsyncHooks,
+                "\0franken-engine/native-async_hooks",
                 None,
             ),
             _ => {

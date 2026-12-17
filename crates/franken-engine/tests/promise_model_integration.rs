@@ -250,10 +250,12 @@ fn serde_promise_reaction() {
         handler: Some(ClosureHandle(10)),
         result_promise: PromiseHandle(5),
         label: Label::Confidential,
+        async_frame: None,
         combinator: None,
     };
     let json = serde_json::to_string(&reaction).unwrap();
     assert!(!json.contains("combinator"));
+    assert!(!json.contains("async_frame"));
     let back: PromiseReaction = serde_json::from_str(&json).unwrap();
     assert_eq!(back, reaction);
 }
@@ -322,6 +324,7 @@ fn serde_macrotask() {
         scheduled_at: 1000,
         registration_seq: 7,
         label: Label::Internal,
+        async_frame: None,
     };
     let json = serde_json::to_string(&task).unwrap();
     let back: Macrotask = serde_json::from_str(&json).unwrap();

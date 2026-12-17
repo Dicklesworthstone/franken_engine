@@ -4534,6 +4534,7 @@ impl InterpreterCore {
     /// while queued, so adding or removing a job changes only its own charge.
     pub(super) fn next_tick_task_memory_bytes(task: &NextTickTask) -> u64 {
         MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+            .saturating_add(std::mem::size_of::<Option<u32>>() as u64)
             .saturating_add(Self::estimate_value_bytes(&task.callback))
             .saturating_add(Self::saturating_sum(
                 task.args.iter().map(Self::estimate_value_bytes),

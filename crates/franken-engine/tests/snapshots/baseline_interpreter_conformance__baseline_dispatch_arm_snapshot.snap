@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=485
-unique=468
+total=486
+unique=469
 shared=17
 
 builtin:AggregateError
@@ -52,6 +52,7 @@ builtin:ArrayPrototypeToSpliced
 builtin:ArrayPrototypeUnshift
 builtin:ArrayPrototypeValues
 builtin:ArrayPrototypeWith
+builtin:AsyncFrame
 builtin:Atob
 builtin:BigInt64Array
 builtin:BigUint64Array

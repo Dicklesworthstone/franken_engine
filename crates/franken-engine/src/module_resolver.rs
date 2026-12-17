@@ -693,6 +693,7 @@ pub enum NativeBuiltinModule {
     Readline,
     ReadlinePromises,
     DiagnosticsChannel,
+    AsyncHooks,
     Http,
     Https,
     ChildProcess,
@@ -740,6 +741,7 @@ impl NativeBuiltinModule {
             "readline" | "node:readline" => Some(Self::Readline),
             "readline/promises" | "node:readline/promises" => Some(Self::ReadlinePromises),
             "diagnostics_channel" | "node:diagnostics_channel" => Some(Self::DiagnosticsChannel),
+            "async_hooks" | "node:async_hooks" => Some(Self::AsyncHooks),
             _ => None,
         }
     }
@@ -781,6 +783,7 @@ impl NativeBuiltinModule {
             Self::Readline => "node:readline",
             Self::ReadlinePromises => "node:readline/promises",
             Self::DiagnosticsChannel => "node:diagnostics_channel",
+            Self::AsyncHooks => "node:async_hooks",
         }
     }
 
@@ -6124,7 +6127,7 @@ mod module_replay_tests {
             recording.require_lookup_paths(&native, &context()).unwrap(),
             None
         );
-        let metadata_only = ModuleRequest::new("node:async_hooks", ImportStyle::Require)
+        let metadata_only = ModuleRequest::new("node:inspector", ImportStyle::Require)
             .with_referrer(&entry.module.record.id);
         assert!(
             recording
@@ -6633,6 +6636,7 @@ mod tests {
             "readline",
             "readline/promises",
             "diagnostics_channel",
+            "async_hooks",
         ] {
             let builtin = NativeBuiltinModule::from_specifier(name).unwrap();
             assert_eq!(builtin.canonical_specifier(), format!("node:{name}"));
@@ -6700,6 +6704,7 @@ mod tests {
             "stream/unknown",
             "readline/unknown",
             "diagnostics_channel/unknown",
+            "async_hooks/unknown",
             "process/unknown",
             "console/unknown",
             "node:unknown",
@@ -6734,6 +6739,7 @@ mod tests {
             NativeBuiltinModule::Readline,
             NativeBuiltinModule::ReadlinePromises,
             NativeBuiltinModule::DiagnosticsChannel,
+            NativeBuiltinModule::AsyncHooks,
         ] {
             let original = builtin.record("captured:graph:native");
             if original

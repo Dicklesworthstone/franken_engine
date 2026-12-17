@@ -974,6 +974,8 @@ struct NextTickTask {
     /// IFC label joined over the registration arguments; the callback runs
     /// under this task label.
     label: Label,
+    /// Captured per registration, even when the callable is shared.
+    async_frame: Option<u32>,
 }
 /// Fixed instruction charge for authenticating and publishing one
 /// `cluster.setupPrimary` replacement in addition to every property visited.

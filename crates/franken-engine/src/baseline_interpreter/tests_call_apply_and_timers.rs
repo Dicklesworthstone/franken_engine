@@ -8818,6 +8818,7 @@ mod event_loop_timer_microtask_tests {
             scheduled_at: 0,
             registration_seq: 0,
             label: Label::Public,
+            async_frame: None,
         }
     }
 

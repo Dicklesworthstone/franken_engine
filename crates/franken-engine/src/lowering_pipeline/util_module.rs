@@ -116,6 +116,8 @@ const WEB_STREAMS_BINDING: &str = "%web_streams";
 const BUFFER_MODULE_BINDING: &str = "%buffer_module";
 const QUERYSTRING_MODULE_BINDING: &str = "%querystring_module";
 const DIAGNOSTICS_CHANNEL_BINDING: &str = "%diagnostics_channel_module";
+const ASYNC_HOOKS_BINDING: &str = "%async_hooks_module";
+const ASYNC_HOOKS_PLACEHOLDERS: [(&str, &str); 1] = [("__franken_async_frame", "%AsyncFrame")];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PureModule {
@@ -130,6 +132,7 @@ enum PureModule {
     Querystring,
     Zlib,
     DiagnosticsChannel,
+    AsyncHooks,
     StreamConsumers,
     WebStreams,
     // After Events and StringDecoder: its declaration reads theirs.
@@ -150,6 +153,7 @@ impl PureModule {
             Self::Querystring => QUERYSTRING_MODULE_BINDING,
             Self::Zlib => zlib_module::BINDING,
             Self::DiagnosticsChannel => DIAGNOSTICS_CHANNEL_BINDING,
+            Self::AsyncHooks => ASYNC_HOOKS_BINDING,
             Self::Stream => STREAM_MODULE_BINDING,
             Self::StreamConsumers => STREAM_CONSUMERS_BINDING,
             Self::WebStreams => WEB_STREAMS_BINDING,
@@ -182,6 +186,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         PROCESS_ARGV_INTRINSIC => Some(crate::capability::UTIL_PROCESS_ARGV_CAPABILITY),
         PROCESS_EXEC_ARGV_INTRINSIC => Some(crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY),
         CALLBACKIFY_NEXT_TICK_INTRINSIC => Some("builtin:UtilCallbackifyNextTick"),
+        "%AsyncFrame" => Some("builtin:AsyncFrame"),
         "%EventsConstructorRef" => Some("builtin:EventEmitterConstructorRef"),
         "%EventsOnce" => Some("builtin:EventsOnce"),
         "%EventsAddAbortListener" => Some("builtin:EventsAddAbortListener"),
@@ -222,6 +227,7 @@ const TIMERS_SOURCE: &str = include_str!("timers_module.js");
 const STRING_DECODER_SOURCE: &str = include_str!("string_decoder_module.js");
 const READLINE_SOURCE: &str = include_str!("readline_module.js");
 const DIAGNOSTICS_CHANNEL_SOURCE: &str = include_str!("diagnostics_channel_module.js");
+const ASYNC_HOOKS_SOURCE: &str = include_str!("async_hooks_module.js");
 // Install collection operators on the same realm-owned constructor returned
 // by the stream factory. Both files remain engine-owned source parsed by the
 // native lowerer; no second module instance or additional host authority.
@@ -389,6 +395,8 @@ fn builtin_require_member(expression: &Expression) -> Option<(PureModule, Option
         Some((PureModule::Zlib, None))
     } else if *specifier == "diagnostics_channel" || *specifier == "node:diagnostics_channel" {
         Some((PureModule::DiagnosticsChannel, None))
+    } else if *specifier == "async_hooks" || *specifier == "node:async_hooks" {
+        Some((PureModule::AsyncHooks, None))
     } else if *specifier == "stream" || *specifier == "node:stream" {
         Some((PureModule::Stream, None))
     } else if *specifier == "stream/consumers" || *specifier == "node:stream/consumers" {
@@ -498,6 +506,15 @@ const READLINE_GLOBALS: [&str; 11] = [
     "Promise",
     "Reflect",
     "String",
+    "Symbol",
+    "TypeError",
+    "WeakMap",
+];
+
+const ASYNC_HOOKS_GLOBALS: [&str; 6] = [
+    "Array",
+    "Object",
+    "Reflect",
     "Symbol",
     "TypeError",
     "WeakMap",
@@ -765,6 +782,10 @@ fn native_runtime_wrapper(native: NativeBuiltinModule) -> Option<(&'static str, 
             "module.exports = require('diagnostics_channel');",
             DIAGNOSTICS_CHANNEL_SOURCE.len() + loader_bytes,
         )),
+        NativeBuiltinModule::AsyncHooks => Some((
+            "module.exports = require('async_hooks');",
+            ASYNC_HOOKS_SOURCE.len() + loader_bytes,
+        )),
         _ => None,
     }
 }
@@ -791,6 +812,10 @@ fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
     {
         const EMBEDDED_SOURCES: &[(&str, &str)] = &[
             ("assert_module.js", include_str!("assert_module.js")),
+            (
+                "async_hooks_module.js",
+                include_str!("async_hooks_module.js"),
+            ),
             (
                 "buffer_file_module.js",
                 include_str!("buffer_file_module.js"),
@@ -1718,6 +1743,8 @@ fn module_syntax_source(module: PureModule) -> &'static NativeModuleSource {
         NativeModuleSource::new("franken:readline", READLINE_SOURCE);
     static DIAGNOSTICS_CHANNEL: NativeModuleSource =
         NativeModuleSource::new("franken:diagnostics_channel", DIAGNOSTICS_CHANNEL_SOURCE);
+    static ASYNC_HOOKS: NativeModuleSource =
+        NativeModuleSource::new("franken:async_hooks", ASYNC_HOOKS_SOURCE);
     static BUFFER: NativeModuleSource = NativeModuleSource::new("franken:buffer", BUFFER_SOURCE);
     static QUERYSTRING: NativeModuleSource =
         NativeModuleSource::new("franken:querystring", QUERYSTRING_SOURCE);
@@ -1735,6 +1762,7 @@ fn module_syntax_source(module: PureModule) -> &'static NativeModuleSource {
         PureModule::StringDecoder => &DECODER,
         PureModule::Readline => &READLINE,
         PureModule::DiagnosticsChannel => &DIAGNOSTICS_CHANNEL,
+        PureModule::AsyncHooks => &ASYNC_HOOKS,
         PureModule::Vm => &VM,
         PureModule::Buffer => &BUFFER,
         PureModule::Querystring => &QUERYSTRING,
@@ -1809,6 +1837,7 @@ fn module_source_with_runtime_sources(
         PureModule::StringDecoder => &STRING_DECODER_GLOBALS,
         PureModule::Readline => &READLINE_GLOBALS,
         PureModule::DiagnosticsChannel => &DIAGNOSTICS_CHANNEL_GLOBALS,
+        PureModule::AsyncHooks => &ASYNC_HOOKS_GLOBALS,
         PureModule::Vm => &VM_GLOBALS,
         PureModule::Buffer => &BUFFER_GLOBALS,
         PureModule::Querystring => &[],
@@ -1929,6 +1958,7 @@ impl Walk for ModuleRenamer {
             if let Some((_, intrinsic)) = PLACEHOLDERS
                 .iter()
                 .chain(EVENTS_PLACEHOLDERS.iter())
+                .chain(ASYNC_HOOKS_PLACEHOLDERS.iter())
                 .chain(ASSERT_PLACEHOLDERS.iter())
                 .chain(TIMERS_PLACEHOLDERS.iter())
                 .chain(STREAM_PLACEHOLDERS.iter())
@@ -1996,6 +2026,7 @@ impl BuiltinRewriter {
                     | PureModule::Querystring
                     | PureModule::Zlib
                     | PureModule::DiagnosticsChannel
+                    | PureModule::AsyncHooks
                     | PureModule::Stream
                     | PureModule::StreamConsumers
                     | PureModule::WebStreams
@@ -2525,6 +2556,11 @@ mod tests {
             ),
             (PureModule::Readline, "franken:readline", READLINE_SOURCE),
             (
+                PureModule::AsyncHooks,
+                "franken:async_hooks",
+                ASYNC_HOOKS_SOURCE,
+            ),
+            (
                 PureModule::DiagnosticsChannel,
                 "franken:diagnostics_channel",
                 DIAGNOSTICS_CHANNEL_SOURCE,
@@ -2615,6 +2651,25 @@ mod tests {
             .expect("program parse");
         rewrite_util_requires(&tree).expect("private dependency and loader rewrites");
         assert_eq!(parse_module_source(PureModule::Util).unwrap(), pristine);
+    }
+
+    #[test]
+    fn async_storage_intrinsic_is_private_and_realm_globals_are_protected() {
+        let globals: BTreeSet<_> = ASYNC_HOOKS_GLOBALS.iter().map(|s| s.to_string()).collect();
+        let mut expected = globals.clone();
+        expected.insert("__franken_async_frame".into());
+        let mut source = parse_module_source(PureModule::AsyncHooks).unwrap();
+        assert_eq!(free_names(&mut source), expected);
+        let mut protected = module_source(&globals, PureModule::AsyncHooks).unwrap();
+        assert_eq!(
+            free_names(&mut protected),
+            BTreeSet::from(["globalThis".into(), "%AsyncFrame".into()])
+        );
+        assert_eq!(intrinsic_capability("__franken_async_frame"), None);
+        assert_eq!(
+            intrinsic_capability("%AsyncFrame"),
+            Some("builtin:AsyncFrame")
+        );
     }
 
     /// MODULE_GLOBALS lists every global UTIL_SOURCE reads; anything else

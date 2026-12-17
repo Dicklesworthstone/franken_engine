@@ -1137,6 +1137,24 @@ impl InterpreterCore {
         self.gc.pinned_values.clear();
     }
 
+    /// A nested run loop can collect while its caller's context is suspended.
+    /// Pin the old frame even on equal IDs: guest enterWith can replace it.
+    pub(super) fn enter_job_frame(&mut self, frame: Option<u32>) -> Option<u32> {
+        let previous = std::mem::replace(&mut self.event_loop.microtasks.async_frame, frame);
+        if let Some(id) = previous {
+            self.gc.pinned_values.push(Value::Object(ObjectId(id)));
+        }
+        previous
+    }
+
+    pub(super) fn leave_job_frame(&mut self, previous: Option<u32>) {
+        self.event_loop.microtasks.async_frame = previous;
+        if previous.is_some() {
+            let pinned = self.gc.pinned_values.pop();
+            debug_assert_eq!(pinned, previous.map(|id| Value::Object(ObjectId(id))));
+        }
+    }
+
     /// Safe point between event-loop jobs (turns, microtasks, nextTick
     /// callbacks). Valid only with no run loop active: every job's state is
     /// then in interpreter tables, and the drivers hold only counters.
@@ -1892,6 +1910,7 @@ impl InterpreterCore {
                         PromiseEdge::Value(value) => marker.js_value(value),
                         PromiseEdge::Handler(handler) => marker.handler(handler),
                         PromiseEdge::Promise(derived) => marker.promise(derived.0),
+                        PromiseEdge::AsyncFrame(id) => marker.object(ObjectId(id)),
                     },
                 );
                 continue;
@@ -2735,8 +2754,14 @@ impl InterpreterCore {
         event_loop
             .microtasks
             .for_each_handler(|handler| m.handler(handler));
+        event_loop
+            .microtasks
+            .for_each_async_frame(|id| m.object(ObjectId(id)));
         for task in event_loop.macrotasks.iter_pending() {
             m.handler(task.handler);
+            if let Some(id) = task.async_frame {
+                m.object(ObjectId(id));
+            }
         }
         for timer in active_timers.values() {
             if let Some(handler) = timer.handler {
@@ -2747,6 +2772,9 @@ impl InterpreterCore {
             .values()
             .for_each(|value| m.value(value));
         for task in next_tick_queue {
+            if let Some(id) = task.async_frame {
+                m.object(ObjectId(id));
+            }
             m.value(&task.callback);
             task.args.iter().for_each(|value| m.value(value));
         }
@@ -5310,6 +5338,46 @@ mod tests {
         heap.truncate(0);
         assert_eq!(heap.resident_chunks(), 0);
         assert_eq!(heap.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn async_store_lives_through_pending_reaction_dispatch_and_only_until_restoration() {
+        let mut core = carrier_core();
+        let store = core.alloc_object_with_prototype(None).unwrap();
+        let head = core.alloc_object_with_prototype(None).unwrap();
+        core.set_object_property(head, "value".into(), Value::Object(store))
+            .unwrap();
+        let source = core.create_promise().unwrap();
+        core.event_loop.microtasks.async_frame = Some(head.0);
+        core.register_promise_then(source, None, None, Label::Public)
+            .unwrap();
+        core.event_loop.microtasks.async_frame = None;
+        core.collect_garbage();
+        assert!(core.heap.get(store.0 as usize).is_some());
+        core.fulfill_promise(source, crate::object_model::JsValue::Int(1), Label::Public)
+            .unwrap();
+        core.collect_garbage();
+        assert!(core.heap.get(store.0 as usize).is_some());
+        let outer = core.alloc_object_with_prototype(None).unwrap();
+        core.event_loop.microtasks.async_frame = Some(outer.0);
+        core.gc_arm_event_loop(None);
+        let suspended = core.enter_job_frame(None);
+        core.collect_garbage();
+        assert!(core.heap.get(outer.0 as usize).is_some());
+        core.leave_job_frame(suspended);
+        core.set_gc_stress_interval(Some(1));
+        core.drain_microtasks(None).unwrap();
+        core.gc_disarm_event_loop();
+        assert_eq!(core.event_loop.microtasks.async_frame, Some(outer.0));
+        core.collect_garbage();
+        assert!(core.heap.get(outer.0 as usize).is_some());
+        for id in [store, head] {
+            assert!(core.heap.is_reclaimed(id.0 as usize));
+        }
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
     }
 
     #[test]

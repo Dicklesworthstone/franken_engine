@@ -356,6 +356,7 @@ fn enrichment_promise_reaction_serde_roundtrip() {
         handler: Some(ClosureHandle(5)),
         result_promise: PromiseHandle(10),
         label: Label::Secret,
+        async_frame: Some(19),
         combinator: None,
     };
     let json = serde_json::to_string(&reaction).unwrap();
@@ -380,6 +381,7 @@ fn enrichment_macrotask_all_sources_serde() {
             scheduled_at: 0,
             registration_seq: 0,
             label: Label::Public,
+            async_frame: Some(20),
         };
         let json = serde_json::to_string(&task).unwrap();
         let back: Macrotask = serde_json::from_str(&json).unwrap();

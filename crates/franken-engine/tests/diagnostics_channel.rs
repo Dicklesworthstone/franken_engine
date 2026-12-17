@@ -7,6 +7,10 @@ use frankenengine_engine::execution_orchestrator::{
 use std::collections::BTreeMap;
 
 fn run(source: &str, lane: LaneChoice) -> Vec<String> {
+    run_with_capabilities(source, lane, &[])
+}
+
+fn run_with_capabilities(source: &str, lane: LaneChoice, extra: &[&str]) -> Vec<String> {
     let mut engine = ExecutionOrchestrator::new(OrchestratorConfig {
         force_lane: Some(lane),
         ..OrchestratorConfig::default()
@@ -18,6 +22,7 @@ fn run(source: &str, lane: LaneChoice) -> Vec<String> {
         module_root: None,
         capabilities: ["vm_dispatch", "heap_allocate", "builtin", "console"]
             .into_iter()
+            .chain(extra.iter().copied())
             .map(str::to_string)
             .collect(),
         version: "1.0.0".into(),
@@ -56,14 +61,14 @@ console.log('REENTRANT',out.join(','));
 
 const STORES: &str = r#"
 const dc=require('diagnostics_channel'), t=dc.tracingChannel('work'), events=[];
-let current='outside';
-const store={run(value,fn){const old=current;current=value;try{return fn();}finally{current=old;}}};
+const {AsyncLocalStorage}=require('node:async_hooks');
+const store=new AsyncLocalStorage({defaultValue:'outside'});
 t.start.bindStore(store,c=>c.id);
-for(const name of ['start','end','error'])t[name].subscribe(c=>events.push(name+':'+current+':'+c.id));
+for(const name of ['start','end','error'])t[name].subscribe(c=>events.push(name+':'+store.getStore()+':'+c.id));
 const context={id:'task'};
-const result=t.traceSync(function(x){console.log('INSIDE',current,this.base+x);return this.base+x;},context,{base:40},2);
+const result=t.traceSync(function(x){console.log('INSIDE',store.getStore(),this.base+x);return this.base+x;},context,{base:40},2);
 try{t.traceSync(()=>{throw false;},{id:'fail'});}catch(error){console.log('ERROR',error===false);}
-console.log('TRACE',result,context.result,current,events.join(','));
+console.log('TRACE',result,context.result,store.getStore(),events.join(','));
 "#;
 
 #[test]
@@ -160,15 +165,19 @@ for(const name of ['start','end','asyncStart','asyncEnd','error'])
 
 const CALLBACK_TRACES: &str = r#"
 const dc=require('diagnostics_channel'), trace=dc.tracingChannel('callback'), events=[];
-let current='outer', callback;
-const store={run(value,fn){const old=current;current=value;try{return fn();}finally{current=old;}}};
+const {AsyncLocalStorage}=require('async_hooks');
+const store=new AsyncLocalStorage({defaultValue:'outer'});
+let callback;
 trace.asyncStart.bindStore(store,context=>context.result);
-for(const name of ['start','end','asyncStart','asyncEnd'])trace[name].subscribe(()=>events.push(name+':'+current));
+for(const name of ['start','end','asyncStart','asyncEnd'])trace[name].subscribe(()=>events.push(name+':'+store.getStore()));
 const receiver={base:40}, callbackReceiver={name:'callback'}, context={};
 const returned=trace.traceCallback(function(add,done){callback=done;return this.base+add;},-1,context,receiver,2,
- function(error,value,extra){events.push('callback:'+this.name+':'+current+':'+extra);});
+ function(error,value,extra){
+   events.push('callback:'+this.name+':'+store.getStore()+':'+extra);
+   Promise.resolve().then(()=>events.push('nested:'+store.getStore()));
+ });
 Promise.resolve().then(function(){callback.call(callbackReceiver,null,42,'extra');})
- .then(function(){console.log('CALLBACK_TRACE',returned,context.result,current,events.join(','));});
+ .then(function(){console.log('CALLBACK_TRACE',returned,context.result,store.getStore(),events.join(','));});
 "#;
 
 #[test]
@@ -189,7 +198,109 @@ fn callback_traces_restore_scopes_and_keep_both_receivers_and_all_arguments() {
         assert_eq!(
             run(CALLBACK_TRACES, lane),
             [
-                "CALLBACK_TRACE 42 42 outer start:outer,end:outer,asyncStart:42,callback:callback:42:extra,asyncEnd:42",
+                "CALLBACK_TRACE 42 42 outer start:outer,end:outer,asyncStart:42,callback:callback:42:extra,asyncEnd:42,nested:42",
+            ]
+        );
+    }
+}
+
+const LOCAL_SCOPES: &str = r#"
+const A=require("async_hooks").AsyncLocalStorage,alias=require("node:async_hooks");
+const a=new A({name:"scope",defaultValue:"idle"}), b=new A();
+console.log("INIT",A===alias.AsyncLocalStorage,a.name,a.getStore(),typeof __franken_async_frame);
+let snap,bound;
+const result=a.run("outer",function(x){
+  b.enterWith("carry");
+  try { a.run("inner",function(){throw a.getStore();}); }
+  catch(e) { console.log("THROW",e,a.getStore()); }
+  snap=A.snapshot();
+  bound=A.bind(function(y){return a.getStore()+":"+b.getStore()+":"+y;});
+  return a.exit(function(){return (a.getStore()===undefined)+":"+b.getStore()+":"+x;});
+},41);
+console.log("RESULT",result,a.getStore(),b.getStore());
+b.disable();
+console.log("SAVED",snap(()=>a.getStore()),bound(42),a.getStore(),b.getStore()===undefined);
+const scope=a.withScope("now");
+b.enterWith("later");
+console.log("SCOPE",a.getStore());
+scope[Symbol.dispose]();a.enterWith("again");scope[Symbol.dispose]();
+console.log("DISPOSE",a.getStore(),b.getStore());
+a.disable();
+try { A.bind(1); } catch(e) { console.log("BAD",e.code,a.getStore()); }
+"#;
+
+const LOCAL_PROMISES: &str = r#"
+const {AsyncLocalStorage:A}=require("node:async_hooks");
+const a=new A({defaultValue:"empty"});
+const rows=[];
+let resolve,reject;
+const p=new Promise(r=>{resolve=r;}), q=new Promise((_,r)=>{reject=r;});
+function report(x){ rows.push(x+":"+a.getStore()); }
+async function waiter(){await p;report("await");}
+p.then(report);
+a.run("A",()=>{p.then(report);q.catch(report);waiter();});
+a.run("B",()=>{p.then(report);Promise.resolve("settled").then(report);});
+a.run("resolver",()=>{resolve("p");reject("q");});
+p.then(()=>console.log("ROWS",rows.join(","),a.getStore()));
+"#;
+
+const LOCAL_TIMERS: &str = r#"
+const {AsyncLocalStorage:A}=require('async_hooks');
+const a=new A({defaultValue:'root'}),out=[];
+function next(tag){out.push(tag+':'+a.getStore());}
+a.run('first',function(){
+  process.nextTick(next,'tick');
+  queueMicrotask(()=>next('micro'));
+  setImmediate(next,'immediate');
+});
+a.run('second',function(){
+  process.nextTick(next,'tick');
+  queueMicrotask(()=>next('micro'));
+  setTimeout(next,1,'timer');
+  let n=0;
+  const t=setInterval(function(){
+    next('interval');a.enterWith('changed');
+    if(++n===2)clearInterval(t);
+  },2);
+});
+setTimeout(function(){next('last');console.log('TIMERS',out.sort().join(','));},55);
+"#;
+
+#[test]
+fn async_local_storage_restores_scopes_after_throw_exit_bind_and_disposal() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run(LOCAL_SCOPES, lane),
+            [
+                "INIT true scope idle undefined",
+                "THROW inner outer",
+                "RESULT true:carry:41 idle carry",
+                "SAVED outer outer:carry:42 idle true",
+                "SCOPE now",
+                "DISPOSE again later",
+                "BAD ERR_INVALID_ARG_TYPE idle",
+            ]
+        );
+    }
+}
+
+#[test]
+fn the_same_callback_observes_each_registration_including_unscoped_await_and_rejection() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run(LOCAL_PROMISES, lane),
+            ["ROWS settled:B,p:empty,p:A,await:A,p:B,q:A empty"]
+        );
+    }
+}
+
+#[test]
+fn next_ticks_microtasks_and_repeating_timers_inherit_independent_scopes() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run_with_capabilities(LOCAL_TIMERS, lane, &["timer"]),
+            [
+                "TIMERS immediate:first,interval:second,interval:second,last:root,micro:first,micro:second,tick:first,tick:second,timer:second"
             ]
         );
     }
@@ -197,7 +308,12 @@ fn callback_traces_restore_scopes_and_keep_both_receivers_and_all_arguments() {
 
 const ESM_TRACES: &str = r#"
 import dc, {tracingChannel as tracing} from 'node:diagnostics_channel';
+import hooks, {AsyncLocalStorage} from 'node:async_hooks';
+import {AsyncLocalStorage as Bare} from 'async_hooks';
 const trace=tracing('esm'), same=dc.channel('tracing:esm:end')===trace.end, rows=[];
+const scope=new AsyncLocalStorage();
+scope.run('esm',()=>Promise.resolve().then(()=>console.log('ESM_SCOPE',
+ hooks.AsyncLocalStorage===AsyncLocalStorage,AsyncLocalStorage===Bare,scope.getStore())));
 trace.end.subscribe(context=>rows.push('end:'+context.id));
 trace.asyncEnd.subscribe(context=>rows.push('done:'+context.result));
 trace.tracePromise(async function(){await Promise.resolve();return 42;},{id:'job'})
@@ -236,5 +352,11 @@ fn esm_default_and_named_imports_execute_the_canonical_diagnostics_factory() {
         .iter()
         .map(|line| line["message"].as_str().unwrap())
         .collect();
-    assert_eq!(lines, ["ESM_DIAGNOSTICS true 42 end:job,done:42"]);
+    assert_eq!(
+        lines,
+        [
+            "ESM_SCOPE true true esm",
+            "ESM_DIAGNOSTICS true 42 end:job,done:42"
+        ]
+    );
 }

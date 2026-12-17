@@ -5,7 +5,7 @@
 //! restored queue to scheduling, compaction, or memory accounting. This does
 //! not authenticate snapshots or replace the caller's decode-size budget.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -70,6 +70,10 @@ impl<'de> Deserialize<'de> for MicrotaskQueue {
             cursor: usize,
             enqueue_count: u64,
             witness: WitnessLog,
+            #[serde(default)]
+            async_frame: Option<u32>,
+            #[serde(default)]
+            async_frames: BTreeMap<u64, u32>,
         }
 
         let snapshot = Snapshot::deserialize(deserializer)?;
@@ -94,11 +98,24 @@ impl<'de> Deserialize<'de> for MicrotaskQueue {
             ));
         }
 
+        let first = snapshot.enqueue_count - retained;
+        for id in snapshot.async_frames.keys() {
+            let slot = id
+                .checked_sub(first)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|index| snapshot.tasks.get(index));
+            if !matches!(slot, Some(Some(_))) {
+                return Err(D::Error::custom("async frame without a pending microtask"));
+            }
+        }
+
         Ok(Self {
             tasks: snapshot.tasks,
             cursor: snapshot.cursor,
             enqueue_count: snapshot.enqueue_count,
             witness: snapshot.witness,
+            async_frame: snapshot.async_frame,
+            async_frames: snapshot.async_frames,
         })
     }
 }
@@ -282,6 +299,120 @@ mod tests {
             queue.enqueue(job(id));
         }
         queue
+    }
+
+    #[test]
+    fn pending_reactions_keep_registration_frames_through_restore_and_settlement() {
+        for reject in [false, true] {
+            let mut store = PromiseStore::new();
+            let mut jobs = MicrotaskQueue::new();
+            let source = store.create();
+            for frame in [Some(18), None, Some(0)] {
+                jobs.async_frame = frame;
+                let expected = store
+                    .projected_then_memory_bytes(source, &Label::Public, &jobs)
+                    .unwrap();
+                store
+                    .then(
+                        source,
+                        Some(ClosureHandle(7)),
+                        Some(ClosureHandle(7)),
+                        Label::Public,
+                        &mut jobs,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (
+                        store.estimated_memory_bytes(),
+                        jobs.estimated_memory_bytes()
+                    ),
+                    expected
+                );
+            }
+            jobs.async_frame = Some(19);
+            store
+                .then_for_await(source, Label::Internal, &mut jobs)
+                .unwrap();
+            let mut store: PromiseStore =
+                serde_json::from_value(serde_json::to_value(store).unwrap()).unwrap();
+            jobs.async_frame = Some(900);
+            let value = JsValue::Str("payload".into());
+            let expected = if reject {
+                let expected = store
+                    .projected_reject_memory_bytes(source, &value, &Label::Secret, &jobs)
+                    .unwrap();
+                store
+                    .reject(source, value, Label::Secret, &mut jobs)
+                    .unwrap();
+                expected
+            } else {
+                let expected = store
+                    .projected_fulfill_memory_bytes(source, &value, &Label::Secret, &jobs)
+                    .unwrap();
+                store
+                    .fulfill(source, value, Label::Secret, &mut jobs)
+                    .unwrap();
+                expected
+            };
+            assert_eq!(
+                (
+                    store.estimated_memory_bytes(),
+                    jobs.estimated_memory_bytes()
+                ),
+                expected
+            );
+            for frame in [Some(18), None, Some(0), Some(19)] {
+                assert_eq!(jobs.dequeue_with_frame().unwrap().1, frame);
+            }
+            assert!(jobs.is_empty());
+            assert_eq!(jobs.async_frame, Some(900));
+        }
+    }
+
+    #[test]
+    fn async_frames_follow_enqueue_ids_across_holes_rollback_and_compaction() {
+        let mut queue = populated();
+        assert!(
+            serde_json::to_value(&queue)
+                .unwrap()
+                .get("async_frames")
+                .is_none()
+        );
+        assert_eq!(queue.dequeue(), Some(job(0)));
+        queue.compact();
+        queue.async_frame = Some(41);
+        let expected = queue.projected_enqueue_memory_bytes(&job(3));
+        queue.enqueue(job(3));
+        assert_eq!(queue.estimated_memory_bytes(), expected);
+        queue.async_frame = Some(42);
+        queue.enqueue(job(4));
+        queue.async_frame = Some(43);
+        queue.enqueue(job(5));
+        queue.remove_await_reactions(PromiseHandle(3));
+        queue.remove_owned_promise_jobs(PromiseHandle(2));
+        assert_eq!(queue.rollback_last_enqueued(), Some(job(5)));
+        queue.async_frame = None;
+        queue.enqueue(job(6));
+        let mut roots = Vec::new();
+        queue.for_each_async_frame(|id| roots.push(id));
+        assert_eq!(roots, [42]);
+        assert_eq!(queue.dequeue_with_frame(), Some((job(1), None)));
+        queue.compact();
+        queue.async_frame = Some(99);
+        let mut restored = restore(&queue);
+        assert_eq!(restored.async_frame, Some(99));
+        assert_eq!(restored.dequeue_with_frame(), Some((job(4), Some(42))));
+        assert_eq!(restored.dequeue_with_frame(), Some((job(6), None)));
+        assert!(restored.async_frames.is_empty());
+        for invalid in [0, 1, 2, 3, 6, u64::MAX] {
+            let mut encoded = serde_json::to_value(&queue).unwrap();
+            encoded["async_frames"][invalid.to_string()] = json!(77);
+            let err = serde_json::from_value::<MicrotaskQueue>(encoded).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("async frame without a pending microtask")
+            );
+        }
     }
 
     fn restore(queue: &MicrotaskQueue) -> MicrotaskQueue {

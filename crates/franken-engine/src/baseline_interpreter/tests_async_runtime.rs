@@ -172,6 +172,51 @@ fn next_tick_register_parameters_preserve_argument_snapshot_and_joined_label() {
 }
 
 #[test]
+fn async_frame_inherits_the_register_label_and_restores_after_a_failed_tick() {
+    let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Builtin);
+    let head = core.alloc_object_with_prototype(None).unwrap();
+    core.write_reg_with_label(0, Value::Object(head), Label::Secret)
+        .unwrap();
+    let one = RegRange { start: 0, count: 1 };
+    core.dispatch_builtin_hostcall("builtin:AsyncFrame", one, None)
+        .unwrap();
+    core.clear_pending_hostcall_result_label();
+    core.write_reg(0, Value::Undefined).unwrap();
+    let current = core
+        .dispatch_builtin_hostcall("builtin:AsyncFrame", RegRange { start: 0, count: 0 }, None)
+        .unwrap();
+    assert_eq!(current, Value::Object(head));
+    assert_eq!(
+        core.take_pending_hostcall_result_label(),
+        Some(Label::Secret)
+    );
+    core.write_reg(0, Value::Int(3)).unwrap();
+    assert!(matches!(
+        core.dispatch_builtin_hostcall("builtin:AsyncFrame", one, None),
+        Err(InterpreterError::TypeError { .. })
+    ));
+    assert_eq!(core.event_loop.microtasks.async_frame, Some(head.0));
+
+    let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
+    // Queue a callable that has no function body in the supplied module.
+    core.write_reg(0, Value::Function(7)).unwrap();
+    core.dispatch_builtin_hostcall("builtin:ProcessNextTick", one, Some(&module))
+        .unwrap();
+    let outside = core.alloc_object_with_prototype(None).unwrap();
+    core.event_loop.microtasks.async_frame = Some(outside.0);
+    let mut drained = 0;
+    assert!(
+        core.drain_next_tick_queue(Some(&module), &mut drained)
+            .is_err()
+    );
+    assert_eq!(drained, 1);
+    assert_eq!(core.event_loop.microtasks.async_frame, Some(outside.0));
+}
+
+#[test]
 fn next_tick_admission_charges_the_new_payload_and_preserves_a_full_queue() {
     use crate::object_model::JsValue;
     use crate::promise_model::PromiseState;
@@ -180,7 +225,9 @@ fn next_tick_admission_charges_the_new_payload_and_preserves_a_full_queue() {
     let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
     let promise = core.create_promise().unwrap();
     let resolve = core.make_promise_capability(BuiltinFunctionKind::PromiseResolve, promise);
-    let bare = MEMORY_ESTIMATE_MAP_ENTRY_BYTES + InterpreterCore::estimate_value_bytes(&resolve);
+    let bare = MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+        + std::mem::size_of::<Option<u32>>() as u64
+        + InterpreterCore::estimate_value_bytes(&resolve);
     let label = Label::Custom {
         name: "queued".to_string(),
         level: 7,

@@ -739,7 +739,10 @@ impl InterpreterCore {
                 // that ends the program, as in Node (bd-xzemw, bd-7qwej): it
                 // used to be printed and dropped for timers and immediates,
                 // and the run exited 0.
-                if let Err(err) = self.execute_macrotask_callback(&macrotask, module) {
+                let previous = self.enter_job_frame(macrotask.async_frame);
+                let result = self.execute_macrotask_callback(&macrotask, module);
+                self.leave_job_frame(previous);
+                if let Err(err) = result {
                     failed_readable = readable_listener_target;
                     macrotask_error = Some(err);
                 }
@@ -1488,13 +1491,16 @@ impl InterpreterCore {
                 expected: "module-backed process.nextTick dispatch".to_string(),
                 got: "missing module context".to_string(),
             })?;
-            self.invoke_inline_method_call_with_argument_label(
+            let previous = self.enter_job_frame(task.async_frame);
+            let result = self.invoke_inline_method_call_with_argument_label(
                 Some(module),
                 task.callback,
                 Value::Undefined,
                 task.args,
                 Some(task.label),
-            )?;
+            );
+            self.leave_job_frame(previous);
+            result?;
         }
         Ok(())
     }
@@ -1543,7 +1549,7 @@ impl InterpreterCore {
                 tick_round = false;
             }
             let previous_promise_bytes = self.promise_runtime_memory_bytes();
-            let Some(task) = self.event_loop.microtasks.dequeue() else {
+            let Some((task, frame)) = self.event_loop.microtasks.dequeue_with_frame() else {
                 if self.next_tick_queue.is_empty() {
                     break;
                 }
@@ -1554,6 +1560,7 @@ impl InterpreterCore {
             let transferred_bytes = self.begin_promise_task_transfer(previous_promise_bytes);
             drained += 1;
             dequeued_since_compaction += 1;
+            let previous = self.enter_job_frame(frame);
             let task_result = (|| -> Result<(), InterpreterError> {
                 match &task {
                     crate::promise_model::Microtask::PromiseCombinator {
@@ -1929,6 +1936,7 @@ impl InterpreterCore {
                 }
                 Ok(())
             })();
+            self.leave_job_frame(previous);
             self.finish_promise_task_transfer(transferred_bytes);
             task_result?;
         }
@@ -2303,6 +2311,9 @@ impl InterpreterCore {
                         return Err(error);
                     }
                     let callback_args = args.clone();
+                    // An enterWith inside the callback only affects new work
+                    // it schedules. The interval retains its original frame.
+                    let previous = self.enter_job_frame(self.event_loop.microtasks.async_frame);
                     let result = self
                         .execute_timer_callback(
                             callback.clone(),
@@ -2311,6 +2322,7 @@ impl InterpreterCore {
                             label.clone(),
                         )
                         .map(|_| ());
+                    self.leave_job_frame(previous);
                     self.estimated_memory_bytes =
                         self.estimated_memory_bytes.saturating_sub(clone_bytes);
                     (result, Some(args))

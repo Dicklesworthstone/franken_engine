@@ -11008,6 +11008,36 @@ impl InterpreterCore {
                 let value = self.arg_or_undefined(args, 0)?;
                 Ok(Value::str(self.util_type_tag(&value)?))
             }
+            // Private operation of the async_hooks factory. Only the opaque
+            // head is carried by the scheduler. Its links and store values
+            // remain ordinary traced, budgeted and labelled JS properties.
+            "builtin:AsyncFrame" => {
+                if args.count == 0 {
+                    let Some(id) = self.event_loop.microtasks.async_frame else {
+                        return Ok(Value::Undefined);
+                    };
+                    let object = ObjectId(id);
+                    let label = self.object_mutation_labels.get(&object).cloned();
+                    self.join_into_pending_hostcall_result_label(label)?;
+                    return Ok(Value::Object(object));
+                }
+                let frame = match self.arg_or_undefined(args, 0)? {
+                    Value::Undefined => None,
+                    Value::Object(object) => {
+                        let label = self.join_arg_range_label(args)?;
+                        self.join_object_mutation_label(object, &label)?;
+                        Some(object.0)
+                    }
+                    _ => {
+                        return Err(InterpreterError::TypeError {
+                            expected: "async context object or undefined".to_string(),
+                            got: "invalid async context".to_string(),
+                        });
+                    }
+                };
+                self.event_loop.microtasks.async_frame = frame;
+                Ok(Value::Undefined)
+            }
             crate::capability::UTIL_PROCESS_ARGV_CAPABILITY
             | crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY => {
                 // The shared capability gate checked process_shape_read_allowed
@@ -18212,6 +18242,7 @@ impl InterpreterCore {
                     callback,
                     args: forwarded,
                     label,
+                    async_frame: self.event_loop.microtasks.async_frame,
                 };
                 // Charge before publishing. Walking the backlog twice per
                 // insertion made a burst of N callbacks quadratic (bd-0qb27).

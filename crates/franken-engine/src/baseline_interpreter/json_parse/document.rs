@@ -941,58 +941,51 @@ impl InterpreterCore {
         }
         *pos += 1;
         let start = *pos;
-        let mut i = start;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'"' {
+        let mut i = start + json_stringify::json_string_run_len(&bytes[start..]);
+        match *bytes.get(i)? {
+            b'"' => {
                 *pos = i + 1;
-                return Some(std::borrow::Cow::Borrowed(&text[start..i]));
+                return Some(Cow::Borrowed(&text[start..i]));
             }
-            if b == b'\\' {
-                let mut out = Vec::with_capacity((i - start).saturating_add(16));
-                out.extend_from_slice(&bytes[start..i]);
-                while i < bytes.len() {
-                    let cur = bytes[i];
-                    i += 1;
-                    match cur {
-                        b'"' => {
-                            *pos = i;
-                            let s = String::from_utf8(out).ok()?;
-                            return Some(std::borrow::Cow::Owned(s));
-                        }
-                        b'\\' => {
-                            let esc = *bytes.get(i)?;
-                            i += 1;
-                            match esc {
-                                b'"' => out.push(b'"'),
-                                b'\\' => out.push(b'\\'),
-                                b'/' => out.push(b'/'),
-                                b'b' => out.push(0x08),
-                                b'f' => out.push(0x0c),
-                                b'n' => out.push(b'\n'),
-                                b'r' => out.push(b'\r'),
-                                b't' => out.push(b'\t'),
-                                b'u' => {
-                                    let scalar = Self::json_unicode_escape(bytes, &mut i)?;
-                                    out.extend_from_slice(
-                                        scalar.encode_utf8(&mut [0; 4]).as_bytes(),
-                                    );
-                                }
-                                _ => return None,
-                            }
-                        }
-                        0x00..=0x1f => return None,
-                        other => out.push(other),
-                    }
-                }
-                return None;
-            }
-            if b < 0x20 {
-                return None;
-            }
-            i += 1;
+            b'\\' => {}
+            _ => return None,
         }
-        None
+
+        let mut out = Vec::with_capacity((i - start).saturating_add(16));
+        out.extend_from_slice(&bytes[start..i]);
+        loop {
+            // The previous run stopped exactly at a backslash. Decode one
+            // escape, then copy everything up to the next delimiter at once.
+            i += 1;
+            let esc = *bytes.get(i)?;
+            i += 1;
+            match esc {
+                b'"' | b'\\' | b'/' => out.push(esc),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    let scalar = Self::json_unicode_escape(bytes, &mut i)?;
+                    out.extend_from_slice(scalar.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                _ => return None,
+            }
+            let run = json_stringify::json_string_run_len(&bytes[i..]);
+            if run != 0 {
+                out.extend_from_slice(&bytes[i..i + run]);
+                i += run;
+            }
+            match *bytes.get(i)? {
+                b'"' => {
+                    *pos = i + 1;
+                    return Some(Cow::Owned(String::from_utf8(out).ok()?));
+                }
+                b'\\' => {}
+                _ => return None,
+            }
+        }
     }
 
     /// Decode exactly four ASCII hex digits after `\u`. A high surrogate
@@ -1398,6 +1391,41 @@ mod tests {
                     .is_none()
             );
             assert_eq!(retained, 0);
+        }
+    }
+
+    #[test]
+    fn ascii_string_runs_preserve_decoding_and_bounded_lookahead() {
+        for len in [0, 7, 8, 31, 32, 39, 40, 41, 71, 72, 255, 256, 1024] {
+            let pad = "a".repeat(len);
+            let raw = format!(r#""{pad}\n{pad}\uD83C\uDF0D{pad}\\\"{pad}","tail""#);
+            let end = raw.find(',').unwrap();
+            for cut in 0..end {
+                let mut pos = 0;
+                assert!(
+                    InterpreterCore::json_parse_ascii_raw_str(
+                        &raw,
+                        &raw.as_bytes()[..cut],
+                        &mut pos
+                    )
+                    .is_none(),
+                    "read beyond {cut} of {end}"
+                );
+            }
+            let mut pos = 0;
+            let decoded = InterpreterCore::json_parse_ascii_raw_str(&raw, raw.as_bytes(), &mut pos);
+            assert_eq!(pos, end);
+            assert_eq!(
+                decoded,
+                Some(Cow::<str>::Owned(format!("{pad}\n{pad}🌍{pad}\\\"{pad}")))
+            );
+            for ctrl in 0u8..=31 {
+                let bad = format!(r#""{pad}\t{pad}{}""#, char::from(ctrl));
+                assert!(
+                    InterpreterCore::json_parse_ascii_raw_str(&bad, bad.as_bytes(), &mut 0)
+                        .is_none()
+                );
+            }
         }
     }
 

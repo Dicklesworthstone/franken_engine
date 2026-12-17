@@ -16184,7 +16184,7 @@ impl InterpreterCore {
             let mut i = 0;
             while i < table.len() {
                 let byte = i as u8;
-                table[i] = if matches!(byte, 0..=31 | b'"' | b'\\') {
+                table[i] = if json_stringify::json_needs_escape(byte) {
                     let mut buf = [0; 6];
                     let escaped = json_stringify::json_byte_escape(byte, &mut buf);
                     [escaped[0], escaped[1]]
@@ -16263,20 +16263,11 @@ impl InterpreterCore {
     }
 
     fn plain_json_argument(bytes: &[u8]) -> bool {
-        let escape = |&byte: &u8| matches!(byte, 0..=0x1f | b'"' | b'\\');
         let (blocks, tail) = bytes.as_chunks::<32>();
-        // A fixed-width, branch-free reduction lets LLVM vectorize the
-        // common long run of ordinary bytes, even on unaligned slices.
-        for block in blocks {
-            let mut needs_escape = false;
-            for byte in block {
-                needs_escape |= escape(byte);
-            }
-            if needs_escape {
-                return false;
-            }
-        }
-        !tail.iter().any(escape)
+        blocks.iter().all(json_stringify::plain_json_block)
+            && !tail
+                .iter()
+                .any(|&byte| json_stringify::json_needs_escape(byte))
     }
 
     // -- Structured events -------------------------------------------------

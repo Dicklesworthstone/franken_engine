@@ -1443,13 +1443,7 @@ impl InterpreterCore {
             let mut i = 0usize;
             while i < bytes.len() {
                 let start = i;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    if b < 0x20 || b == b'"' || b == b'\\' {
-                        break;
-                    }
-                    i += 1;
-                }
+                i += json_string_run_len(&bytes[i..]);
                 if i > start {
                     if !core.reserve_json_output(out, charged, i - start) {
                         return Ok(false);
@@ -2080,6 +2074,49 @@ impl InterpreterCore {
 }
 
 #[inline]
+pub(super) const fn json_needs_escape(byte: u8) -> bool {
+    matches!(byte, 0..=0x1f | b'"' | b'\\')
+}
+
+/// Branch-free reduction over a complete, possibly unaligned byte block.
+/// Only ASCII bytes can end the run, including across UTF-8 boundaries.
+#[inline]
+pub(super) fn plain_json_block(block: &[u8; 32]) -> bool {
+    let mut special = false;
+    for &byte in block {
+        special |= json_needs_escape(byte);
+    }
+    !special
+}
+
+/// Bytes up to the first quote, backslash or unescaped control character.
+/// Short keys often have the rest of the document behind them. Check the
+/// first few bytes before looking ahead, and never read beyond a probe.
+#[inline]
+pub(super) fn json_string_run_len(bytes: &[u8]) -> usize {
+    let mut n = 0;
+    if bytes.len() >= 40 {
+        for &byte in &bytes[..8] {
+            if json_needs_escape(byte) {
+                return n;
+            }
+            n += 1;
+        }
+        while let Some(block) = bytes[n..].first_chunk::<32>() {
+            if !plain_json_block(block) {
+                break;
+            }
+            n += 32;
+        }
+    }
+    // At most a partial tail or one block containing a special byte.
+    while n < bytes.len() && !json_needs_escape(bytes[n]) {
+        n += 1;
+    }
+    n
+}
+
+#[inline]
 pub(super) const fn json_byte_escape(byte: u8, scratch: &mut [u8; 6]) -> &[u8] {
     match byte {
         b'"' => b"\\\"",
@@ -2111,13 +2148,7 @@ fn push_quoted_utf8_raw(out: &mut Vec<u8>, s: &str) {
     let mut i = 0usize;
     while i < bytes.len() {
         let start = i;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b < 0x20 || b == b'"' || b == b'\\' {
-                break;
-            }
-            i += 1;
-        }
+        i += json_string_run_len(&bytes[i..]);
         if i > start {
             out.extend_from_slice(&bytes[start..i]);
         }
@@ -2150,6 +2181,63 @@ mod tests {
 
     mod rope_output;
     mod unicode_batches;
+
+    #[test]
+    fn json_string_runs_stop_at_the_first_delimiter_in_each_lane() {
+        let mut bytes = [b'x'; 162];
+        for n in 0..=bytes.len() {
+            assert_eq!(json_string_run_len(&bytes[..n]), n);
+        }
+        for n in 0..=128 {
+            let offset = n % 32;
+            let window = &mut bytes[offset..];
+            window[n + 1] = b'"';
+            for byte in u8::MIN..=u8::MAX {
+                window[n] = byte;
+                let expected = if byte < 32 || byte == 34 || byte == 92 {
+                    n
+                } else {
+                    n + 1
+                };
+                assert_eq!(json_string_run_len(window), expected, "{n} {byte}");
+            }
+            window[n..=n + 1].fill(b'x');
+        }
+    }
+
+    #[test]
+    fn plain_json_long_strings_preserve_bytes_and_work_limits() {
+        let text = format!(
+            "{}\n{}\"{}",
+            "a".repeat(253),
+            "π".repeat(128),
+            "b".repeat(255)
+        );
+        let input = Value::str(&text);
+        let expected = serde_json::to_string(&text).unwrap();
+        let mut out = Vec::new();
+        push_quoted_utf8_raw(&mut out, &text);
+        assert_eq!(out, expected.as_bytes());
+        // Entry, 256 bytes through the newline, 258 more through the
+        // escaped quote, then 256 including the closing delimiter.
+        for budget in 0..=4 {
+            let mut core = core();
+            let before = core.instructions_executed;
+            core.config.instruction_budget = before + budget;
+            core.config.max_string_size = expected.len();
+            let result = core.try_fast_json_stringify_plain(&input);
+            if budget == 4 {
+                assert_eq!(result.unwrap(), Some(Value::str(&expected)));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+            }
+            assert_eq!(core.instructions_executed, before + budget);
+            assert_accounted(&core);
+        }
+    }
 
     #[test]
     fn plain_json_integer_digits_preserve_prefix_and_number_rounding() {

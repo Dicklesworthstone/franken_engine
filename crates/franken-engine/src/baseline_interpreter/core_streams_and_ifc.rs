@@ -12705,6 +12705,9 @@ impl InterpreterCore {
             .map(|arg| Value::str(arg.as_str()))
             .collect();
         let argv = Value::Object(self.alloc_array_from_values(&argv_values)?);
+        // There are no guest VM flags. The module and util.parseArgs must
+        // observe the same mutable array, never the embedder's own flags.
+        let exec_argv = Value::Object(self.alloc_array_from_values(&[])?);
         let env = Value::Object(self.alloc_object_with_properties(&[])?);
         // bd-qmy52/bd-y30zw: platform, architecture and pid are process-SHAPE
         // descriptors readable only through a statically allowlisted member
@@ -12715,6 +12718,7 @@ impl InterpreterCore {
         // at lowering).
         self.alloc_object_with_properties(&[
             ("argv", argv),
+            ("execArgv", exec_argv),
             ("env", env),
             ("platform", Value::str(NODE_OS_PLATFORM)),
             ("arch", Value::str(NODE_OS_ARCH)),
@@ -17037,7 +17041,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         root: ObjectId,
         mut label: Label,
-        fs_exports: Option<ObjectId>,
+        snapshot_provider: Option<(NativeBuiltinModule, ObjectId)>,
     ) -> Result<Label, InterpreterError> {
         // Only the root and its prototype chain can supply properties read
         // during the namespace snapshot. Nested accessors remain deferred
@@ -17183,21 +17187,30 @@ impl InterpreterCore {
                 )?;
             }
             for value in object.properties.all_data_values() {
-                // Only the two original filesystem constructor slots can be
-                // read during this snapshot. Compare the borrowed map entry
-                // itself so copying a getter to another key cannot qualify.
-                // Its storage, receivers, mutations and labels still count.
-                if fs_exports == Some(object_id)
+                // Compare the borrowed entry itself. A getter copied to
+                // another key or another object cannot qualify.
+                if let Some((native, exports)) = snapshot_provider
+                    && exports == object_id
                     && let Value::Accessor {
                         get: Some(getter),
                         set: None,
                     } = value
-                    && let Some(key) = self.fs_constructor_getter_key(getter)
+                    && let Some(key) = self.snapshot_getter_key(native, getter)
                     && object
                         .properties
                         .get(key)
                         .is_some_and(|entry| std::ptr::eq(entry, value))
                 {
+                    if native == NativeBuiltinModule::Process {
+                        // Only nextTick is snapshotted. Argument reads remain
+                        // behind the live grant. Count the private receiver,
+                        // its current arrays and their labels without running
+                        // a getter or acquiring any new authority.
+                        let Some(receiver) = self.process_global_object else {
+                            return Ok(Label::TopSecret);
+                        };
+                        pending.push((receiver, false, true));
+                    }
                     opaque |=
                         self.queue_native_builtin_value(module, getter, false, &mut pending)?;
                     continue;
@@ -17424,7 +17437,30 @@ impl InterpreterCore {
         Some((FACTORIES[provider].0, code, source))
     }
 
-    fn fs_constructor_getter_key(&self, function: &Value) -> Option<&'static str> {
+    fn snapshot_getter_key(
+        &self,
+        native: NativeBuiltinModule,
+        function: &Value,
+    ) -> Option<&'static str> {
+        if native == NativeBuiltinModule::Process {
+            let Value::BuiltinFunction(BuiltinFunction {
+                kind: BuiltinFunctionKind::StaticHostcall,
+                module_specifier,
+                iterator_handle: None,
+                bound_object: None,
+            }) = function
+            else {
+                return None;
+            };
+            return match module_specifier.0.as_deref()? {
+                crate::capability::UTIL_PROCESS_ARGV_CAPABILITY => Some("argv"),
+                crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY => Some("execArgv"),
+                _ => None,
+            };
+        }
+        if native != NativeBuiltinModule::Fs {
+            return None;
+        }
         let (NativeBuiltinModule::Fs, code, Some(source)) =
             self.native_factory_function(function)?
         else {
@@ -17964,9 +18000,18 @@ impl InterpreterCore {
                 .and_then(|carrier| carrier.properties.get("exports"))
                 == Some(&Value::Object(object)))
         .then_some(object);
+        let snapshot_provider = match native {
+            NativeBuiltinModule::Fs => fs_exports.map(|exports| (native, exports)),
+            NativeBuiltinModule::Process
+                if self.builtin_prototypes.get(PROCESS_MODULE_KEY) == Some(&object) =>
+            {
+                Some((native, object))
+            }
+            _ => None,
+        };
         if import_bound.is_some() {
             let ceiling =
-                self.walk_native_builtin_state(module, object, Label::Internal, fs_exports)?;
+                self.walk_native_builtin_state(module, object, Label::Internal, snapshot_provider)?;
             Self::check_import_flow_bound(request_specifier, &ceiling, import_bound)?;
         }
         if let Some(record) = self.module_state.modules.get(specifier) {
@@ -17992,7 +18037,7 @@ impl InterpreterCore {
                             module,
                             namespace,
                             Label::Internal,
-                            fs_exports,
+                            snapshot_provider,
                         )?;
                         Self::check_import_flow_bound(request_specifier, &ceiling, import_bound)?;
                     }
@@ -18068,7 +18113,7 @@ impl InterpreterCore {
                         module,
                         namespace,
                         Label::Internal,
-                        fs_exports,
+                        snapshot_provider,
                     )?;
                     Self::check_import_flow_bound(request_specifier, &ceiling, import_bound)?;
                 }

@@ -345,6 +345,17 @@ fn native_process_arguments_recheck_the_live_realm_grant_bd_3lxyg() {
         assert!(matches!(read(&mut core),
             Err(InterpreterError::CapabilityDenied { capability }) if capability == tag));
         core.config.process_shape_read_allowed = true;
+        let Value::Object(initial) = read(&mut core).unwrap() else {
+            panic!("granted process arguments must be a realm array");
+        };
+        assert_eq!(read(&mut core).unwrap(), Value::Object(initial));
+        let array = &core.heap[initial.0 as usize];
+        assert!(array.is_array);
+        assert_eq!(
+            array.properties.get("length"),
+            Some(&Value::Int(if field == "argv" { 2 } else { 0 }))
+        );
+        core.clear_pending_hostcall_result_label();
         let argv = core.heap[receiver.0 as usize]
             .properties
             .get("argv")
@@ -369,6 +380,102 @@ fn native_process_arguments_recheck_the_live_realm_grant_bd_3lxyg() {
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn native_process_namespace_checks_the_live_argument_graph_without_reading_it() {
+    let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
+    for change in [
+        "receiver",
+        "arguments",
+        "copy",
+        "setter",
+        "foreign",
+        "budget",
+    ] {
+        let mut core = test_interpreter();
+        core.inject_runtime_globals().unwrap();
+        let receiver = core.process_global_object.unwrap();
+        let Value::Object(facade) = core.process_core_module().unwrap() else {
+            panic!("process facade");
+        };
+        let import = |core: &mut InterpreterCore, object| {
+            core.native_builtin_namespace(
+                &module,
+                "node:process",
+                NativeBuiltinModule::Process,
+                Value::Object(object),
+                Some(&Label::Internal),
+            )
+        };
+        // No shape permission. The namespace must not invoke either getter.
+        assert!(!core.config.process_shape_read_allowed);
+        let namespace = import(&mut core, facade).unwrap();
+        assert_eq!(import(&mut core, facade).unwrap(), namespace);
+        assert_eq!(
+            core.native_builtin_state_label(&module, facade).unwrap(),
+            Label::TopSecret
+        );
+        let accessor = core.heap[facade.0 as usize]
+            .properties
+            .get("execArgv")
+            .unwrap()
+            .clone();
+        let mut target = facade;
+        match change {
+            "receiver" => core
+                .set_own_property_label(receiver, "argv", &Label::Secret)
+                .unwrap(),
+            "arguments" => {
+                let Some(Value::Object(args)) = core.heap[receiver.0 as usize]
+                    .properties
+                    .get("execArgv")
+                    .cloned()
+                else {
+                    panic!("realm arguments");
+                };
+                core.join_object_mutation_label(args, &Label::Secret)
+                    .unwrap();
+            }
+            "copy" => core
+                .set_object_property(facade, "alias".into(), accessor)
+                .unwrap(),
+            "setter" => {
+                let Value::Accessor { get, .. } = accessor else {
+                    panic!("argument getter");
+                };
+                core.set_object_property(
+                    facade,
+                    "execArgv".into(),
+                    Value::Accessor {
+                        set: get.clone(),
+                        get,
+                    },
+                )
+                .unwrap();
+            }
+            "foreign" => {
+                target = core
+                    .alloc_object_with_properties(&[("execArgv", accessor)])
+                    .unwrap();
+            }
+            "budget" => {
+                core.config.instruction_budget = core.instructions_executed;
+                assert!(matches!(
+                    import(&mut core, target),
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+                continue;
+            }
+            _ => unreachable!(),
+        }
+        let result = import(&mut core, target);
+        assert!(
+            matches!(&result, Err(InterpreterError::ModuleLoweringFailed { error, .. })
+                if error.contains("module flow label ceiling")),
+            "{change}: {result:?}"
         );
     }
 }

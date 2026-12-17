@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -175,6 +176,26 @@ fn run_normalized_input_bytes(
     validate_options(&options)?;
     validate_input(&input)?;
 
+    // Budget conversion, insertion and recomputation can still reject the
+    // input (including missing dependencies and cycles). Finish them before
+    // creating the output directory or changing an earlier run's transcript.
+    let mut control_loop = SwarmControlLoop::new(ControlLoopConfig {
+        queue_depth: options.queue_depth,
+        conservative_threshold_millionths: input.risk_budget.conservative_threshold_millionths,
+        include_gated_in_queue: options.include_gated_in_queue,
+        ..ControlLoopConfig::default()
+    })?;
+    control_loop.risk_budget = input.risk_budget.to_swarm_budget()?;
+    for task in &input.tasks {
+        control_loop.add_task(task.to_task_node()?)?;
+    }
+    let artifact = control_loop.recompute(
+        SecurityEpoch::from_raw(options.epoch),
+        options.timestamp_ns,
+        input.cross_cutting_signals.clone(),
+        input.evidence_ids(),
+    )?;
+
     let output_dir = output_dir.as_ref();
     fs::create_dir_all(output_dir).map_err(|err| ExecutionQueueRunnerError::Io {
         path: output_dir.to_path_buf(),
@@ -195,25 +216,6 @@ fn run_normalized_input_bytes(
         "runner.started",
         "loaded normalized execution queue input",
         input.source_revision.as_deref().unwrap_or("unknown"),
-    )?;
-
-    let mut control_loop = SwarmControlLoop::new(ControlLoopConfig {
-        queue_depth: options.queue_depth,
-        conservative_threshold_millionths: input.risk_budget.conservative_threshold_millionths,
-        include_gated_in_queue: options.include_gated_in_queue,
-        ..ControlLoopConfig::default()
-    })?;
-    control_loop.risk_budget = input.risk_budget.to_swarm_budget()?;
-
-    for task in &input.tasks {
-        control_loop.add_task(task.to_task_node()?)?;
-    }
-
-    let artifact = control_loop.recompute(
-        SecurityEpoch::from_raw(options.epoch),
-        options.timestamp_ns,
-        input.cross_cutting_signals.clone(),
-        input.evidence_ids(),
     )?;
 
     let input_hash = ContentHash::compute(raw_input).to_hex();
@@ -381,30 +383,26 @@ fn write_event(
     detail: &str,
     source_revision: &str,
 ) -> Result<(), ExecutionQueueRunnerError> {
-    let mut existing = if path.exists() {
-        fs::read_to_string(path).map_err(|err| ExecutionQueueRunnerError::Io {
-            path: path.to_path_buf(),
-            detail: err.to_string(),
-        })?
-    } else {
-        String::new()
-    };
     let event = json!({
         "schema_version": "franken-engine.swarm-execution-queue-runner.event.v1",
         "event_name": event_name,
         "detail": detail,
         "source_revision": source_revision,
     });
-    existing.push_str(&serde_json::to_string(&event).map_err(|err| {
-        ExecutionQueueRunnerError::Json {
-            detail: err.to_string(),
-        }
-    })?);
-    existing.push('\n');
-    fs::write(path, existing).map_err(|err| ExecutionQueueRunnerError::Io {
-        path: path.to_path_buf(),
+    let mut line = serde_json::to_vec(&event).map_err(|err| ExecutionQueueRunnerError::Json {
         detail: err.to_string(),
-    })
+    })?;
+    line.push(b'\n');
+    // Preserve prior events without copying the complete history twice per run.
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(&line))
+        .map_err(|err| ExecutionQueueRunnerError::Io {
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        })
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<(), ExecutionQueueRunnerError> {

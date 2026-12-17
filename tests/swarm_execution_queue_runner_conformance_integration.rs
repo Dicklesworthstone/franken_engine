@@ -6,196 +6,192 @@
 //! - Invalid normalized inputs fail closed
 //! - Two runs with fixed epoch/timestamp match byte-for-byte after path normalization
 
-use std::collections::BTreeSet;
-use std::fs;
-use std::path::PathBuf;
+#![forbid(unsafe_code)]
 
-use frankenengine_engine::security_epoch::SecurityEpoch;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
 use frankenengine_engine::swarm_execution_queue_runner::{
-    run_normalized_input_file, ExecutionQueueRunOptions, ExecutionQueueRunnerError,
-    SWARM_EXECUTION_BOTTLENECK_REPORT_SCHEMA_VERSION,
+    ExecutionQueueRunOptions, SWARM_EXECUTION_BOTTLENECK_REPORT_SCHEMA_VERSION,
     SWARM_EXECUTION_QUEUE_ARTIFACT_SCHEMA_VERSION, SWARM_EXECUTION_QUEUE_INPUT_SCHEMA_VERSION,
     SWARM_EXECUTION_QUEUE_RUNNER_SCHEMA_VERSION,
-    SWARM_EXECUTION_RISK_BUDGET_RECEIPT_SCHEMA_VERSION,
+    SWARM_EXECUTION_RISK_BUDGET_RECEIPT_SCHEMA_VERSION, run_normalized_input_file,
 };
+use serde_json::{Value, json};
 
-/// Contract test for swarm execution queue runner mutation-free guarantees
-fn assert_swarm_execution_queue_runner_contract(
-    normalized_input_json: &str,
-    options: ExecutionQueueRunOptions,
-    expect_success: bool,
-) {
-    let temp_dir = tempfile::tempdir().expect("Failed to create temp directory");
-    let test_dir = temp_dir.path();
+const HEALTHY: &str = include_str!("../scripts/testdata/swarm_execution_queue/healthy_input.json");
+const CYCLIC: &str = include_str!("../scripts/testdata/swarm_execution_queue/cyclic_input.json");
+const GOLDEN: &str =
+    include_str!("../scripts/testdata/swarm_execution_queue/goldens/healthy_runner_golden.json");
 
-    // Create input file
-    let input_path = test_dir.join("normalized_input.json");
-    fs::write(&input_path, normalized_input_json).expect("Failed to write input file");
+fn outputs(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file(), "{entry:?}");
+            (
+                entry.file_name().into_string().unwrap(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
 
-    // Create sentinel files outside output_dir to detect unauthorized mutations
-    let sentinel_bead_file = test_dir.join("sentinel_bead.json");
-    let sentinel_reservation_file = test_dir.join("sentinel_reservation.json");
-    let sentinel_mail_file = test_dir.join("sentinel_agent_mail.json");
-    let sentinel_worker_file = test_dir.join("sentinel_worker_state.json");
-
-    let sentinel_content = r#"{"sentinel": "DO_NOT_MUTATE", "timestamp": 123456789}"#;
-    fs::write(&sentinel_bead_file, sentinel_content).expect("Failed to write bead sentinel");
-    fs::write(&sentinel_reservation_file, sentinel_content)
-        .expect("Failed to write reservation sentinel");
-    fs::write(&sentinel_mail_file, sentinel_content).expect("Failed to write mail sentinel");
-    fs::write(&sentinel_worker_file, sentinel_content).expect("Failed to write worker sentinel");
-
-    let original_bead_content =
-        fs::read(&sentinel_bead_file).expect("Failed to read bead sentinel");
-    let original_reservation_content =
-        fs::read(&sentinel_reservation_file).expect("Failed to read reservation sentinel");
-    let original_mail_content =
-        fs::read(&sentinel_mail_file).expect("Failed to read mail sentinel");
-    let original_worker_content =
-        fs::read(&sentinel_worker_file).expect("Failed to read worker sentinel");
-
-    // Create output directory
-    let output_dir = test_dir.join("output");
-
-    // Run the runner
-    let result = run_normalized_input_file(&input_path, &output_dir, options.clone());
-
-    if expect_success {
-        let output = result.expect("Expected successful run");
-
-        // Test 1: Mutation-free guarantee - sentinel files must remain unchanged
-        let final_bead_content =
-            fs::read(&sentinel_bead_file).expect("Failed to read bead sentinel");
-        let final_reservation_content =
-            fs::read(&sentinel_reservation_file).expect("Failed to read reservation sentinel");
-        let final_mail_content =
-            fs::read(&sentinel_mail_file).expect("Failed to read mail sentinel");
-        let final_worker_content =
-            fs::read(&sentinel_worker_file).expect("Failed to read worker sentinel");
-
-        assert_eq!(
-            original_bead_content, final_bead_content,
-            "Runner mutated sentinel bead file - violates mutation-free contract"
-        );
-        assert_eq!(
-            original_reservation_content, final_reservation_content,
-            "Runner mutated sentinel reservation file - violates mutation-free contract"
-        );
-        assert_eq!(
-            original_mail_content, final_mail_content,
-            "Runner mutated sentinel mail file - violates mutation-free contract"
-        );
-        assert_eq!(
-            original_worker_content, final_worker_content,
-            "Runner mutated sentinel worker file - violates mutation-free contract"
-        );
-
-        // Test 2: Only expected artifact files should be created in output_dir
-        let expected_files = BTreeSet::from([
-            "events.jsonl",
-            "commands.txt",
-            "run_manifest.json",
-            "execution_queue_artifact.json",
-            "risk_budget_receipt.json",
-            "bottleneck_report.json",
-            "operator_summary.md",
-        ]);
-
-        let mut actual_files = BTreeSet::new();
-        for entry in fs::read_dir(&output_dir).expect("Failed to read output directory") {
-            let entry = entry.expect("Failed to read directory entry");
-            if entry
-                .file_type()
-                .expect("Failed to get file type")
-                .is_file()
-            {
-                actual_files.insert(entry.file_name().to_string_lossy().to_string());
-            }
-        }
-
-        assert_eq!(
-            expected_files, actual_files,
-            "Runner created unexpected files or missed expected files"
-        );
-
-        // Test 3: Schema constants match all JSON outputs
-        validate_schema_constants(&output_dir);
-
-        // Test 4: Deterministic behavior - second run should match byte-for-byte
-        let output_dir2 = test_dir.join("output2");
-        let result2 = run_normalized_input_file(&input_path, &output_dir2, options)
-            .expect("Second run should succeed");
-
-        assert_eq!(
-            output.exit_code(),
-            result2.exit_code(),
-            "Exit codes should match"
-        );
-
-        // Compare all artifact files byte-for-byte (excluding run_manifest.json which has timestamps)
-        let deterministic_files = [
-            "execution_queue_artifact.json",
-            "risk_budget_receipt.json",
-            "bottleneck_report.json",
-        ];
-
-        for file in deterministic_files {
-            let content1 = fs::read(output_dir.join(file)).expect("Failed to read file from run 1");
-            let content2 =
-                fs::read(output_dir2.join(file)).expect("Failed to read file from run 2");
-            assert_eq!(
-                content1, content2,
-                "File {} differs between runs - violates deterministic contract",
-                file
-            );
+fn run_cli(input: &Path, output: &Path, code: i32) -> String {
+    let run = Command::new(env!("CARGO_BIN_EXE_franken_swarm_execution_queue"))
+        .arg("--normalized-input-json")
+        .arg(input)
+        .arg("--output-dir")
+        .arg(output)
+        .args([
+            "--queue-depth",
+            "8",
+            "--epoch",
+            "7",
+            "--timestamp-ns",
+            "777",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(run.stderr).unwrap();
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(run.status.code(), Some(code), "{stdout}\n{stderr}");
+    if code == 0 {
+        assert!(stderr.is_empty(), "{stderr}");
+        for (field, name) in [
+            ("run_manifest_json", "run_manifest.json"),
+            (
+                "execution_queue_artifact_json",
+                "execution_queue_artifact.json",
+            ),
+            ("risk_budget_receipt_json", "risk_budget_receipt.json"),
+            ("bottleneck_report_json", "bottleneck_report.json"),
+            ("operator_summary_md", "operator_summary.md"),
+        ] {
+            let path = format!("{field}={}", output.join(name).display());
+            assert!(stdout.lines().any(|line| line == path), "{stdout}");
         }
     } else {
-        // Test for expected failure cases
-        match result {
-            Err(err) => {
-                // Test that invalid input fails closed with appropriate exit code
-                let exit_code = err.exit_code();
-                assert_ne!(
-                    exit_code, 0,
-                    "Invalid input should fail with non-zero exit code, got: {}",
-                    exit_code
-                );
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(!stderr.trim().is_empty());
+    }
+    stderr
+}
 
-                // Verify no output artifacts were created on failure
-                assert!(
-                    !output_dir.exists() || fs::read_dir(&output_dir).unwrap().count() == 0,
-                    "Failed run should not create output artifacts"
-                );
-            }
-            Ok(_) => panic!("Expected failure for invalid input, but run succeeded"),
+fn assert_runner_contract(input: &str, code: i32, golden: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("normalized_input.json");
+    fs::write(&path, input).unwrap();
+    for sentinel in [
+        "sentinel_bead",
+        "sentinel_reservation",
+        "sentinel_agent_mail",
+        "sentinel_worker_state",
+    ] {
+        fs::write(
+            root.join(format!("{sentinel}.json")),
+            format!(r#"{{"sentinel":"{sentinel}","timestamp":123456789}}"#),
+        )
+        .unwrap();
+    }
+    let before = outputs(root);
+    let output = root.join("output");
+    let stderr = run_cli(&path, &output, code);
+    let golden = golden.map(|text| serde_json::from_str::<Value>(text).unwrap());
+    if let Some(expected) = &golden {
+        assert_eq!(expected["expected_exit_code"], code);
+    }
+    for (name, data) in &before {
+        assert_eq!(&fs::read(root.join(name)).unwrap(), data, "{name}");
+    }
+    if code == 0 {
+        assert_eq!(fs::read_dir(root).unwrap().count(), before.len() + 1);
+        let files = outputs(&output);
+        assert_eq!(
+            files.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "bottleneck_report.json",
+                "commands.txt",
+                "events.jsonl",
+                "execution_queue_artifact.json",
+                "operator_summary.md",
+                "risk_budget_receipt.json",
+                "run_manifest.json",
+            ]
+        );
+        validate_schema_constants(&output);
+        let golden = golden.expect("every accepted run has a checked-in reference");
+        let expected = &golden["runner"];
+        let json = |file: &str| serde_json::from_slice::<Value>(&files[file]).unwrap();
+        let manifest = json("run_manifest.json");
+        let queue = json("execution_queue_artifact.json");
+        let risk = json("risk_budget_receipt.json");
+        let bottlenecks = json("bottleneck_report.json");
+        assert_eq!(
+            manifest["schema_version"],
+            SWARM_EXECUTION_QUEUE_RUNNER_SCHEMA_VERSION
+        );
+        for doc in [&manifest, &queue, &risk, &bottlenecks] {
+            assert_eq!(
+                doc["normalized_input_hash_hex"],
+                expected["normalized_input_hash_hex"]
+            );
         }
-
-        // Even on failure, mutation-free guarantee must hold
-        let final_bead_content =
-            fs::read(&sentinel_bead_file).expect("Failed to read bead sentinel");
-        let final_reservation_content =
-            fs::read(&sentinel_reservation_file).expect("Failed to read reservation sentinel");
-        let final_mail_content =
-            fs::read(&sentinel_mail_file).expect("Failed to read mail sentinel");
-        let final_worker_content =
-            fs::read(&sentinel_worker_file).expect("Failed to read worker sentinel");
-
+        assert_eq!(manifest["artifact_hash_hex"], expected["artifact_hash_hex"]);
+        assert_eq!(queue["artifact_hash_hex"], expected["artifact_hash_hex"]);
+        assert_eq!(risk["risk_budget"], expected["risk_budget"]);
         assert_eq!(
-            original_bead_content, final_bead_content,
-            "Runner mutated sentinel bead file even on failure - violates mutation-free contract"
+            bottlenecks["bottleneck_count"],
+            expected["bottleneck_count"]
         );
-        assert_eq!(
-            original_reservation_content, final_reservation_content,
-            "Runner mutated sentinel reservation file even on failure - violates mutation-free contract"
-        );
-        assert_eq!(
-            original_mail_content, final_mail_content,
-            "Runner mutated sentinel mail file even on failure - violates mutation-free contract"
-        );
-        assert_eq!(
-            original_worker_content, final_worker_content,
-            "Runner mutated sentinel worker file even on failure - violates mutation-free contract"
-        );
+        let entries = queue["queue_artifact"]["queue"].as_array().unwrap();
+        let reference = expected["queue"].as_array().unwrap();
+        assert_eq!(entries.len(), reference.len());
+        for (entry, expected_entry) in entries.iter().zip(reference) {
+            for (key, value) in expected_entry.as_object().unwrap() {
+                assert_eq!(&entry[key], value, "{key}");
+            }
+        }
+        assert_eq!(risk["conservative_mode"], expected["conservative_mode"]);
+        let ids: Vec<_> = bottlenecks["bottlenecks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| &b["task_id"])
+            .collect();
+        assert_eq!(json!(ids), expected["bottleneck_ids"]);
+        let other = root.join("second");
+        run_cli(&path, &other, 0);
+        let second = outputs(&other);
+        assert_eq!(files.len(), second.len());
+        for (name, data) in files {
+            if matches!(name.as_str(), "commands.txt" | "run_manifest.json") {
+                assert_eq!(
+                    String::from_utf8(data)
+                        .unwrap()
+                        .replace(output.to_str().unwrap(), "<out>"),
+                    String::from_utf8(second[&name].clone())
+                        .unwrap()
+                        .replace(other.to_str().unwrap(), "<out>")
+                );
+            } else {
+                assert_eq!(data, second[&name], "{name}");
+            }
+        }
+        for (name, data) in before {
+            assert_eq!(fs::read(root.join(&name)).unwrap(), data, "{name}");
+        }
+    } else {
+        if let Some(reference) = golden {
+            let reason = reference["failure"]["stderr_contains"].as_str().unwrap();
+            assert!(stderr.contains(reason), "{stderr}");
+        }
+        assert!(!output.exists());
+        assert_eq!(outputs(root), before);
     }
 }
 
@@ -246,154 +242,151 @@ fn validate_schema_constants(output_dir: &std::path::Path) {
     );
 }
 
-fn create_valid_normalized_input() -> String {
-    format!(
-        r#"{{
-        "schema_version": "{}",
-        "source_revision": "test-revision-001",
-        "decision": "execute-test-queue",
-        "risk_budget": {{
-            "conservative_threshold_millionths": 50000,
-            "current_risk_millionths": 10000,
-            "remaining_budget_millionths": 40000,
-            "conservative_mode": false
-        }},
-        "tasks": [
-            {{
-                "task_id": "test-task-001",
-                "priority": 1000000,
-                "dependencies": [],
-                "estimated_duration_millis": 5000,
-                "risk_profile": {{
-                    "base_risk_millionths": 1000,
-                    "complexity_multiplier_millionths": 1200000,
-                    "uncertainty_adjustment_millionths": 100000
-                }}
-            }}
-        ],
-        "cross_cutting_signals": {{
-            "operator_attention_available": true,
-            "system_load_normalized_millionths": 300000,
-            "error_rate_last_hour_millionths": 2000
-        }}
-    }}"#,
-        SWARM_EXECUTION_QUEUE_INPUT_SCHEMA_VERSION
-    )
-}
-
-fn create_invalid_normalized_input() -> String {
-    r#"{
-        "schema_version": "invalid-schema-version",
-        "malformed": "missing required fields"
-    }"#
-    .to_string()
-}
-
 fn create_test_options() -> ExecutionQueueRunOptions {
     ExecutionQueueRunOptions {
         queue_depth: 10,
-        epoch: SecurityEpoch::from_raw(42).as_u64(),
-        timestamp_ns: 1_234_567_890_000_000, // Fixed deterministic timestamp
+        epoch: 42,
+        timestamp_ns: 1_234_567_890_000_000,
         include_gated_in_queue: false,
+        command_line: vec!["fixed".to_owned(), "arguments".to_owned()],
     }
 }
 
 #[test]
 fn valid_input_conforms_to_mutation_free_contract() {
-    let valid_input = create_valid_normalized_input();
-    let options = create_test_options();
-    assert_swarm_execution_queue_runner_contract(&valid_input, options, true);
+    let value: Value = serde_json::from_str(HEALTHY).unwrap();
+    assert_eq!(
+        value["schema_version"],
+        SWARM_EXECUTION_QUEUE_INPUT_SCHEMA_VERSION
+    );
+    for (input, expected) in [
+        (HEALTHY, GOLDEN),
+        (
+            include_str!("../scripts/testdata/swarm_execution_queue/blocked_parent_input.json"),
+            include_str!(
+                "../scripts/testdata/swarm_execution_queue/goldens/blocked_parent_runner_golden.json"
+            ),
+        ),
+        (
+            include_str!("../scripts/testdata/swarm_execution_queue/proof_brownout_input.json"),
+            include_str!(
+                "../scripts/testdata/swarm_execution_queue/goldens/proof_brownout_runner_golden.json"
+            ),
+        ),
+        (
+            include_str!("../scripts/testdata/swarm_execution_queue/stale_owner_input.json"),
+            include_str!(
+                "../scripts/testdata/swarm_execution_queue/goldens/stale_owner_runner_golden.json"
+            ),
+        ),
+    ] {
+        assert_runner_contract(input, 0, Some(expected));
+    }
 }
 
 #[test]
 fn invalid_input_fails_closed_with_mutation_free_contract() {
-    let invalid_input = create_invalid_normalized_input();
-    let options = create_test_options();
-    assert_swarm_execution_queue_runner_contract(&invalid_input, options, false);
+    assert_runner_contract(
+        r#"{"schema_version":"invalid-schema-version","malformed":"missing required fields"}"#,
+        64,
+        None,
+    );
+    let mut invalid: Value = serde_json::from_str(HEALTHY).unwrap();
+    invalid["schema_version"] = json!("invalid-schema-version");
+    assert_runner_contract(&invalid.to_string(), 42, None);
+    assert_runner_contract(
+        CYCLIC,
+        42,
+        Some(include_str!(
+            "../scripts/testdata/swarm_execution_queue/goldens/cyclic_input_runner_golden.json"
+        )),
+    );
 }
 
 #[test]
 fn empty_input_fails_closed_with_mutation_free_contract() {
-    let empty_input = "";
-    let options = create_test_options();
-    assert_swarm_execution_queue_runner_contract(empty_input, options, false);
+    assert_runner_contract("", 64, None);
+    let mut empty: Value = serde_json::from_str(HEALTHY).unwrap();
+    empty["tasks"] = json!([]);
+    assert_runner_contract(&empty.to_string(), 42, None);
 }
 
 #[test]
 fn malformed_json_fails_closed_with_mutation_free_contract() {
-    let malformed_json = r#"{"invalid": json syntax"#;
-    let options = create_test_options();
-    assert_swarm_execution_queue_runner_contract(malformed_json, options, false);
+    assert_runner_contract(r#"{"invalid": json syntax"#, 64, None);
 }
 
 #[test]
 fn deterministic_behavior_across_multiple_runs() {
-    let valid_input = create_valid_normalized_input();
-    let options = create_test_options();
-
-    let temp_dir = tempfile::tempdir().expect("Failed to create temp directory");
-    let test_dir = temp_dir.path();
-
-    let input_path = test_dir.join("input.json");
-    fs::write(&input_path, &valid_input).expect("Failed to write input file");
-
-    // Run multiple times with same input and verify deterministic output
-    let mut output_dirs = Vec::new();
-    let mut results = Vec::new();
-
-    for i in 0..3 {
-        let output_dir = test_dir.join(format!("output_{}", i));
-        let result = run_normalized_input_file(&input_path, &output_dir, options.clone())
-            .expect("Run should succeed");
-
-        output_dirs.push(output_dir);
-        results.push(result);
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.json");
+    fs::write(&input, HEALTHY).unwrap();
+    let out = dir.path().join("out");
+    let run = || run_normalized_input_file(&input, &out, create_test_options()).unwrap();
+    let first = run();
+    let mut expected = outputs(&out);
+    let events = expected["events.jsonl"].clone();
+    let names = std::str::from_utf8(&events)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let value: Value = serde_json::from_str(line).unwrap();
+            value["event_name"].as_str().unwrap().to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["runner.started", "runner.completed"]);
+    for _ in 1..3 {
+        assert_eq!(run(), first);
+        expected
+            .get_mut("events.jsonl")
+            .unwrap()
+            .extend_from_slice(&events);
+        assert_eq!(outputs(&out), expected);
     }
+    assert_eq!(fs::read_to_string(input).unwrap(), HEALTHY);
+}
 
-    // All exit codes should match
-    for i in 1..results.len() {
-        assert_eq!(
-            results[0].exit_code(),
-            results[i].exit_code(),
-            "Exit code mismatch between run 0 and run {}",
-            i
-        );
-    }
-
-    // All deterministic artifact files should match byte-for-byte
-    let deterministic_files = [
-        "execution_queue_artifact.json",
-        "risk_budget_receipt.json",
-        "bottleneck_report.json",
-    ];
-
-    for file in deterministic_files {
-        let baseline_content =
-            fs::read(output_dirs[0].join(file)).expect("Failed to read baseline file");
-
-        for (i, output_dir) in output_dirs.iter().enumerate().skip(1) {
-            let comparison_content =
-                fs::read(output_dir.join(file)).expect("Failed to read comparison file");
-
-            assert_eq!(
-                baseline_content, comparison_content,
-                "File {} differs between run 0 and run {} - violates deterministic contract",
-                file, i
-            );
-        }
+#[test]
+fn rejection_preserves_existing_artifacts_and_event_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.json");
+    fs::write(&input, HEALTHY).unwrap();
+    let out = dir.path().join("out");
+    run_cli(&input, &out, 0);
+    let before = outputs(&out);
+    let bad = dir.path().join("bad.json");
+    let mut missing: Value = serde_json::from_str(HEALTHY).unwrap();
+    missing["tasks"][0]["depends_on"] = json!(["absent-task"]);
+    let mut budget: Value = serde_json::from_str(HEALTHY).unwrap();
+    budget["risk_budget"]["remaining_millionths"] = json!(1_000_001);
+    for (bytes, problem) in [
+        (CYCLIC.to_owned(), "cycle detected"),
+        (missing.to_string(), "unknown absent-task"),
+        (budget.to_string(), "risk_budget.remaining_millionths"),
+    ] {
+        fs::write(&bad, &bytes).unwrap();
+        let stderr = run_cli(&bad, &out, 42);
+        assert!(stderr.contains(problem), "{stderr}");
+        assert_eq!(outputs(&out), before);
+        assert_eq!(fs::read_to_string(&bad).unwrap(), bytes);
+        let fresh = dir.path().join("fresh");
+        let err = run_normalized_input_file(&bad, &fresh, create_test_options()).unwrap_err();
+        assert_eq!(err.exit_code(), 42);
+        assert!(err.to_string().contains(problem));
+        assert!(!fresh.exists());
     }
 }
 
 #[test]
 fn schema_version_consistency_across_artifacts() {
-    let valid_input = create_valid_normalized_input();
+    let valid_input = HEALTHY;
     let options = create_test_options();
 
     let temp_dir = tempfile::tempdir().expect("Failed to create temp directory");
     let test_dir = temp_dir.path();
 
     let input_path = test_dir.join("input.json");
-    fs::write(&input_path, &valid_input).expect("Failed to write input file");
+    fs::write(&input_path, valid_input).expect("Failed to write input file");
 
     let output_dir = test_dir.join("output");
     let _result =
@@ -405,14 +398,14 @@ fn schema_version_consistency_across_artifacts() {
 #[test]
 fn output_isolation_contract() {
     // Test that runner only writes to designated output directory
-    let valid_input = create_valid_normalized_input();
+    let valid_input = HEALTHY;
     let options = create_test_options();
 
     let temp_dir = tempfile::tempdir().expect("Failed to create temp directory");
     let test_dir = temp_dir.path();
 
     let input_path = test_dir.join("input.json");
-    fs::write(&input_path, &valid_input).expect("Failed to write input file");
+    fs::write(&input_path, valid_input).expect("Failed to write input file");
 
     // Create files that should NOT be modified
     let protected_file1 = test_dir.join("protected_bead_state.json");
@@ -453,7 +446,7 @@ fn output_isolation_contract() {
     // Verify all outputs are contained within the designated output directory
     assert!(output_dir.exists(), "Output directory should exist");
 
-    for entry in fs::read_dir(&test_dir).expect("Failed to read test directory") {
+    for entry in fs::read_dir(test_dir).expect("Failed to read test directory") {
         let entry = entry.expect("Failed to read directory entry");
         let path = entry.path();
 

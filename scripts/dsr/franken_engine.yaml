@@ -50,7 +50,7 @@ checks:
   - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo check --locked --workspace --all-targets
   - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
   - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --test m1_check_run_soundness_integration --test fs_direct_calls --test default_host_effect_guardplane_bd_9vouw_7 --test ifc_label_propagation --test causation_graph_schema --test forensic_query_api --test forensic_causation_operator --test workspace_portability_integration --test attested_execution_cell_conformance_integration --test attested_execution_cell_integration --test attested_execution_cell_enrichment_integration --test attested_execution_cell_edge_cases
-  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --features governance-surfaces --test persistence_homology --test frankentui_adapter_similar_incidents -j 1
+  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --features governance-surfaces --test persistence_homology --test frankentui_adapter_similar_incidents --test swarm_execution_queue_runner_conformance_integration --test swarm_execution_queue_runner_integration -j 1
 
 artifact_naming: "${name}-${version}-${os}-${arch}"
 archive_format:

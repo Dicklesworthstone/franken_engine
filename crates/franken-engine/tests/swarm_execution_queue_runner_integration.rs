@@ -204,6 +204,7 @@ fn runner_rejects_cycles() {
 
     assert_eq!(err.exit_code(), 42);
     assert!(err.to_string().contains("cycle detected"));
+    assert!(!dir.path().join("out").exists());
 }
 
 #[test]

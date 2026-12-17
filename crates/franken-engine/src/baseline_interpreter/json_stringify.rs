@@ -205,10 +205,13 @@ impl Heap {
             .map_or(0, |p| p.data_work);
         let end = self.len() - 1;
         let original = saved.chunks();
-        for index in start / HEAP_CHUNK_SLOTS..=end / HEAP_CHUNK_SLOTS {
-            let Some(chunk) = &self.chunks[index] else {
+        let first = start / HEAP_CHUNK_SLOTS;
+        let chunks = &self.chunks[first..=end / HEAP_CHUNK_SLOTS];
+        for (offset, slot) in chunks.iter().enumerate() {
+            let Some(chunk) = slot else {
                 return;
             };
+            let index = first + offset;
             let base = index * HEAP_CHUNK_SLOTS;
             let mut lo = start.saturating_sub(base) as u16;
             let hi = (end - base).min(HEAP_CHUNK_SLOTS - 1) as u16;

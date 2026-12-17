@@ -3781,7 +3781,9 @@ mod tests {
             let (result, events) = run_tier_control_case(&case, &tier, mode);
             assert!(result.equivalent, "{}", result.equivalence_detail);
             assert_eq!(events.len(), 6);
-            for pair in events.chunks_exact(2) {
+            let (pairs, remainder) = events.as_chunks::<2>();
+            assert!(remainder.is_empty());
+            for pair in pairs {
                 assert_ne!(pair[0].arm, pair[1].arm);
                 assert_eq!(pair[0].deterministic_witness, Some(witness));
                 assert_eq!(pair[1].deterministic_witness, Some(witness));

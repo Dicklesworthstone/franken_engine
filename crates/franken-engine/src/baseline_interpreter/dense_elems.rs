@@ -4656,8 +4656,9 @@ mod tests {
                 props.insert_index(index as u32, value.clone());
             }
             let mut expected = props.clone();
-            let mut idx = prefix.len() as u32;
-            for text in ["", "\0", "a", "123456", "\t\"\\", "end"] {
+            for (idx, text) in
+                (prefix.len() as u32..).zip(["", "\0", "a", "123456", "\t\"\\", "end"])
+            {
                 let tag = TaggedVal::from_inline_str(text).unwrap();
                 let start = expected.estimated_bytes();
                 let charge = props.dense_elems.predict_inline_json_push(idx).unwrap();
@@ -4679,7 +4680,6 @@ mod tests {
                 assert_eq!(props.estimated_bytes(), end);
                 assert_eq!(props.view(), expected.view());
                 assert_eq!(props.get_index_value(idx), Some(Value::str(text)));
-                idx += 1;
             }
             assert_eq!(
                 props

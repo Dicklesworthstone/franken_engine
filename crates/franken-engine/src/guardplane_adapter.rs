@@ -2919,7 +2919,7 @@ mod tests {
         }
         let witness = builder.build().unwrap();
         let witness_lower = witness.confidence.lower_millionths;
-        assert!(witness_lower >= 900_000 && witness_lower < MILLION);
+        assert!((900_000..MILLION).contains(&witness_lower));
 
         // Caller metadata attempts to widen required capabilities, clear denials,
         // and inflate confidence to 1_000_000.

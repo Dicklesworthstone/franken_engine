@@ -2549,8 +2549,8 @@ impl InterpreterCore {
     }
 
     pub(super) fn bigint_literal_construction_peak_bytes(value: &str) -> u64 {
-        // The dispatch clone owns a `String` while `Arc<str>` copies the same
-        // digits into its ArcInner allocation.
+        // Keep the established two-buffer peak for deterministic admission
+        // even when the dispatcher borrows the literal from the program.
         Self::estimate_string_bytes(value).saturating_mul(2)
     }
 

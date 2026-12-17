@@ -14091,12 +14091,7 @@ impl InterpreterCore {
             if let Ir3Instruction::LoadBigInt { dst, value } = instr_ref {
                 self.preflight_bigint_literal_write(*dst, value)?;
             }
-            // An instruction Tier-R always hands to the reentrant path is not
-            // cloned: that path reads it in place, and the clone of a HostCall
-            // allocated its capability tag only to drop it (bd-9vouw.348).
             let reentrant_only = self.tier_r_always_reentrant(instr_ref);
-            let mut instr = (!reentrant_only).then(|| instr_ref.clone());
-            let mut spread_apply_arguments = None;
             self.charge_dispatch_step(checkpoint_guard)?;
 
             // Count dispatch once, before any terminal, throwing or reentrant
@@ -14109,7 +14104,11 @@ impl InterpreterCore {
                 None
             };
 
-            if reentrant_only {
+            // The module and trampoline are immutable for this dispatch.
+            // Borrow their operands even on the ordinary Tier-R path. Only
+            // an unobservable spread can synthesize a different instruction.
+            let spread_call;
+            let (instruction, mut spread_apply_arguments) = if reentrant_only {
                 // bd-9vouw.501: a spread call `f(...list)` is the Reflect.apply
                 // hostcall over a fresh array; when building the argument list
                 // is unobservable it runs as the method call `undefined.f(...)`,
@@ -14118,8 +14117,8 @@ impl InterpreterCore {
                 // check: made before the dispatch, it cost every instruction.
                 match self.spread_call_as_method_call(module, instr_ref)? {
                     Some((call, values)) => {
-                        instr = Some(call);
-                        spread_apply_arguments = Some(values);
+                        spread_call = call;
+                        (&spread_call, Some(values))
                     }
                     None => {
                         return Ok(DispatchOutcome::ReentrantInstruction {
@@ -14128,20 +14127,19 @@ impl InterpreterCore {
                         });
                     }
                 }
-            }
+            } else {
+                (instr_ref, None)
+            };
 
             // bd-9vouw.37: a numeric operator with an object operand runs its
             // observable ToPrimitive on the reentrant path.
-            if instr
-                .as_ref()
-                .is_some_and(|source| self.numeric_operator_needs_to_primitive(source))
-            {
+            if self.numeric_operator_needs_to_primitive(instruction) {
                 return Ok(DispatchOutcome::ReentrantInstruction {
                     instruction_ip: self.ip,
                     profile_start,
                 });
             }
-            match instr.expect("Tier-R dispatch owns the cloned source instruction") {
+            match *instruction {
                 Ir3Instruction::LoadInt { dst, value } => {
                     let val = if value >= MIN_SAFE_INTEGER && value <= MAX_SAFE_INTEGER {
                         Value::Int(value)
@@ -14151,8 +14149,8 @@ impl InterpreterCore {
                     self.write_reg(dst, val)?;
                     self.ip += 1;
                 }
-                Ir3Instruction::LoadBigInt { dst, value } => {
-                    self.write_reg(dst, Value::BigInt(Arc::from(value)))?;
+                Ir3Instruction::LoadBigInt { dst, ref value } => {
+                    self.write_reg(dst, Value::BigInt(Arc::from(value.as_str())))?;
                     self.ip += 1;
                 }
                 Ir3Instruction::LoadFloat { dst, bits } => {
@@ -14248,10 +14246,7 @@ impl InterpreterCore {
                 }
                 Ir3Instruction::JumpIf { cond, target }
                 | Ir3Instruction::JumpIfNot { cond, target } => {
-                    let invert = matches!(
-                        Self::instruction_with_trampoline(module, trampoline, self.ip),
-                        Ok(Ir3Instruction::JumpIfNot { .. })
-                    );
+                    let invert = matches!(instruction, Ir3Instruction::JumpIfNot { .. });
                     self.push_branch_pc_label_if_tainted(flow, cond)?;
                     let val = self.read_reg(cond)?;
                     if val.is_truthy() ^ invert {
@@ -15619,9 +15614,8 @@ impl InterpreterCore {
 
                     self.ip = func.entry as usize;
                 }
-                ret_instruction @ (Ir3Instruction::Return { .. }
-                | Ir3Instruction::ReturnUndefined) => {
-                    let (return_val, mut return_label) = match ret_instruction {
+                Ir3Instruction::Return { .. } | Ir3Instruction::ReturnUndefined => {
+                    let (return_val, mut return_label) = match *instruction {
                         Ir3Instruction::Return { value } => (
                             self.read_reg(value)?,
                             self.clone_register_label_with_temporary_budget(value)?,
@@ -15675,7 +15669,9 @@ impl InterpreterCore {
                     }
                 }
                 Ir3Instruction::HostCall {
-                    capability, dst, ..
+                    ref capability,
+                    dst,
+                    ..
                 } if self.suspend_at_generator_prologue
                     && capability.0 == crate::capability::GENERATOR_PROLOGUE_CAPABILITY =>
                 {
@@ -15702,7 +15698,7 @@ impl InterpreterCore {
                 Ir3Instruction::ImportModule {
                     specifier,
                     dst,
-                    import_attributes,
+                    ref import_attributes,
                 } => {
                     self.pending_async_module_import = None;
                     let revalidate = self.static_import_is_prelinked(module, None);
@@ -15730,7 +15726,7 @@ impl InterpreterCore {
                             count: 1,
                         },
                         Some(module),
-                        &import_attributes,
+                        import_attributes,
                         &mut native_effect,
                     )?;
                     let result_label = if native_effect && let Value::Object(object) = &namespace {
@@ -15856,9 +15852,9 @@ impl InterpreterCore {
                     self.register_module_export_exact_labeled(export_name.clone(), value, label)?;
                     self.ip += 1;
                 }
-                get_instruction @ (Ir3Instruction::GetProperty { .. }
-                | Ir3Instruction::GetPropertyStatic { .. }) => 'get: {
-                    let (obj, key_reg, dst, key_val) = match get_instruction {
+                Ir3Instruction::GetProperty { .. }
+                | Ir3Instruction::GetPropertyStatic { .. } => 'get: {
+                    let (obj, key_reg, dst, key_val) = match *instruction {
                         Ir3Instruction::GetProperty { obj, key, dst } => {
                             (obj, Some(key), dst, self.read_reg(key)?)
                         }
@@ -16516,18 +16512,18 @@ impl InterpreterCore {
                     }
                     self.ip += 1;
                 }
-                set_instruction @ (Ir3Instruction::SetProperty { .. }
+                Ir3Instruction::SetProperty { .. }
                 | Ir3Instruction::SetPropertySloppy { .. }
                 | Ir3Instruction::SetPropertyStatic { .. }
-                | Ir3Instruction::SetPropertySloppyStatic { .. }) => {
+                | Ir3Instruction::SetPropertySloppyStatic { .. } => {
                     // bd-9vouw.146: PutValue throws for a write that [[Set]]
                     // rejects only in strict code (ES2020 6.2.4.9 step 6.d).
                     let strict = matches!(
-                        set_instruction,
+                        instruction,
                         Ir3Instruction::SetProperty { .. }
                             | Ir3Instruction::SetPropertyStatic { .. }
                     );
-                    let (obj, key_reg, val, key_val) = match set_instruction {
+                    let (obj, key_reg, val, key_val) = match *instruction {
                         Ir3Instruction::SetProperty { obj, key, val }
                         | Ir3Instruction::SetPropertySloppy { obj, key, val } => {
                             (obj, Some(key), val, self.read_reg(key)?)
@@ -19212,10 +19208,10 @@ impl InterpreterCore {
                         label: self.generator_result_label.clone(),
                     }));
                 }
-                await_instruction @ (Ir3Instruction::AwaitValue { promise_reg }
-                | Ir3Instruction::ModuleAwaitValue { promise_reg }) => {
+                Ir3Instruction::AwaitValue { promise_reg }
+                | Ir3Instruction::ModuleAwaitValue { promise_reg } => {
                     let is_module_await =
-                        matches!(await_instruction, Ir3Instruction::ModuleAwaitValue { .. });
+                        matches!(instruction, Ir3Instruction::ModuleAwaitValue { .. });
                     if !is_module_await
                         && self.nearest_async_call_depth().is_none()
                         && let Some(id) = self.async_generator_runtime.active

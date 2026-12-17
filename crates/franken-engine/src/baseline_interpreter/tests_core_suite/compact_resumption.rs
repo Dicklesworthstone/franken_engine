@@ -27,6 +27,63 @@ fn assert_scope_restored(core: &InterpreterCore) {
 }
 
 #[test]
+fn borrowed_dispatch_keeps_spread_and_profiled_operands_across_returns() {
+    let module = lower_entry(
+        "function copy(box, key, value, flag) {
+            if (flag) { box[key] = value; } else { box.fallback = value; }
+            return flag ? box[key] : box.fallback;
+        }
+        const item = {fallback: 0n};
+        const a = copy(...[item, 'count', 9007199254740993n, true]);
+        const b = copy(...[item, 'count', 31n, false]);
+        console.log(String(a + b), String(item.count), String(item.fallback));",
+        ParseGoal::Script,
+        false,
+    );
+    let plan = CompactTier1Program::compile(&module).expect("entry plan");
+    let args = module.instructions.iter().filter(|op| {
+        matches!(op, Ir3Instruction::HostCall { capability, .. }
+            if capability.0 == "builtin:ReflectApply")
+    });
+    assert_eq!(args.count(), 2);
+    for config in [test_quickjs_config(), test_v8_config()] {
+        for profile in [false, true] {
+            let fresh = || {
+                let mut core = InterpreterCore::new(config.clone(), "borrowed-dispatch");
+                if profile {
+                    core.profiling_data = Some(crate::profiling::Profiler::new(Default::default()));
+                }
+                core
+            };
+            let mut reference = fresh();
+            let mut compact = fresh();
+            let expected = reference.execute(&module).unwrap();
+            let actual = compact
+                .execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
+                .unwrap();
+            assert_eq!(actual.console_output.len(), 1);
+            assert_eq!(
+                actual.console_output[0].message,
+                "9007199254741024 9007199254740993 31"
+            );
+            assert_execution_semantics_equal(&actual, &expected);
+            if profile {
+                let report = compact
+                    .profiling_data
+                    .as_ref()
+                    .unwrap()
+                    .generate_report("borrowed".into());
+                assert!(report.instruction_stats["LoadBigInt"].count > 0);
+                assert!(report.instruction_stats["HostCall"].count >= 2);
+                assert!(report.instruction_stats["Return"].count >= 2);
+                assert_eq!(actual.tier_i_instructions_executed, 0);
+            }
+            assert_scope_restored(&compact);
+        }
+    }
+}
+
+#[test]
 fn prepared_entry_shares_only_code_and_charges_each_realm_in_both_lanes() {
     let owner = Arc::new(lower_entry(
         "const values = [1]; function add(x) { values.push(x); }

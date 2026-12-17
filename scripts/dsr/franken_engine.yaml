@@ -18,6 +18,7 @@ build_cmd: >-
   RCH_REQUIRE_REMOTE=1 rch exec -- cargo build --release --locked
   -p frankenengine-engine
   -p frankenengine-core
+  --features frankenengine-engine/governance-surfaces
   --example for_await_oracle
   --bin frankenctl
   --bin franken_orchestrator_context_refactor

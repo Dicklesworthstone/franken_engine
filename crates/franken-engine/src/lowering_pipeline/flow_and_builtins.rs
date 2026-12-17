@@ -11098,10 +11098,11 @@ pub(super) fn function_body_factory_return_kind(
     body_ops: &[Ir1Op],
     child_captured_locals: &[(String, BindingId)],
 ) -> FactoryReturnKind {
-    if body_ops.is_empty() {
+    // Every return must immediately follow a closure, including the final
+    // return. Rule out ordinary functions before scanning their entire body.
+    if !matches!(body_ops, [.., Ir1Op::CreateFunction { .. }, Ir1Op::Return]) {
         return FactoryReturnKind::None;
     }
-    let mut saw_return = false;
     let mut pure_summarizable = true;
     let mut creates_local_container = false;
     for (index, op) in body_ops.iter().enumerate() {
@@ -11143,16 +11144,12 @@ pub(super) fn function_body_factory_return_kind(
                 }
             }
             Ir1Op::Return => {
-                saw_return = true;
                 if index == 0 || !matches!(body_ops[index - 1], Ir1Op::CreateFunction { .. }) {
                     return FactoryReturnKind::None;
                 }
             }
             _ => {}
         }
-    }
-    if !(saw_return && matches!(body_ops.last(), Some(Ir1Op::Return))) {
-        return FactoryReturnKind::None;
     }
     if pure_summarizable && !(creates_local_container && !child_captured_locals.is_empty()) {
         FactoryReturnKind::SummarizedCallable
@@ -11290,6 +11287,16 @@ pub(super) fn summarize_function_body(
     host_io_exception_provenance: HostIoExceptionProvenance,
     summary_depth: usize,
 ) -> Label {
+    let origin_labels = free_vars
+        .iter()
+        .map(|name| {
+            parse_capture_cell_name(name)
+                .or_else(|| parse_class_expression_self_capture_name(name))
+                .and_then(|(id, _)| enclosing_labels.get(&id))
+                .cloned()
+                .unwrap_or(Label::Internal)
+        })
+        .collect();
     summarize_function_body_with_params_tracked(
         FunctionBodySummaryInput {
             param_names: &[],
@@ -11298,7 +11305,7 @@ pub(super) fn summarize_function_body(
             child_captured_locals: &[],
             body_ops,
         },
-        enclosing_labels,
+        origin_labels,
         host_io_exception_provenance,
         true,
         summary_depth,
@@ -11314,7 +11321,7 @@ const MAX_FUNCTION_SUMMARY_DEPTH: usize = 64;
 /// changing exact `MAX_FUNCTION_SUMMARY_DEPTH` cutoffs.
 pub(super) fn summarize_function_body_with_params_tracked(
     input: FunctionBodySummaryInput<'_>,
-    enclosing_labels: &BTreeMap<BindingId, Label>,
+    origin_labels: Vec<Label>,
     host_io_exception_provenance: HostIoExceptionProvenance,
     allow_legacy_string_hostcall_markers: bool,
     summary_depth: usize,
@@ -11322,23 +11329,12 @@ pub(super) fn summarize_function_body_with_params_tracked(
     if summary_depth > MAX_FUNCTION_SUMMARY_DEPTH {
         return (Label::TopSecret, 0, true);
     }
-    if input.body_ops.is_empty() {
+    if input.body_ops.is_empty()
+        || input.free_vars.len() != input.free_var_ids.len()
+        || input.free_vars.len() != origin_labels.len()
+    {
         return (Label::TopSecret, 0, false);
     }
-    let Some(capture_origins) =
-        canonical_function_capture_origins(input.free_vars, input.free_var_ids)
-    else {
-        return (Label::TopSecret, 0, false);
-    };
-    let origin_labels = capture_origins
-        .iter()
-        .map(|origin| {
-            enclosing_labels
-                .get(&origin.enclosing_id)
-                .cloned()
-                .unwrap_or(Label::Internal)
-        })
-        .collect::<Vec<_>>();
     // bd-9vouw.153 / bd-qzf31: a summary is a function of the body, its
     // captures' enclosing labels, provenance, and (only when the subtree hits
     // MAX_FUNCTION_SUMMARY_DEPTH) `summary_depth`. Storing `(label,
@@ -11347,6 +11343,7 @@ pub(super) fn summarize_function_body_with_params_tracked(
     // boundary equivalence.
     let base_key = FunctionSummaryBaseKey {
         body: (input.body_ops.as_ptr() as usize, input.body_ops.len()),
+        free_vars: input.free_vars.as_ptr() as usize,
         free_var_ids: (
             input.free_var_ids.as_ptr() as usize,
             input.free_var_ids.len(),
@@ -11376,10 +11373,18 @@ pub(super) fn summarize_function_body_with_params_tracked(
     }) {
         return cached;
     }
+    // Only validated, one-to-one mappings enter the memo. A hit includes
+    // the exact immutable name and id slices, plus the labels read on this
+    // pass. An invalid mapping must never share a valid mapping's summary.
+    let Some(capture_origins) =
+        canonical_function_capture_origins(input.free_vars, input.free_var_ids)
+    else {
+        return (Label::TopSecret, 0, false);
+    };
     let (label, max_rel_depth, hit_limit) = summarize_function_body_uncached(
         input,
         &capture_origins,
-        enclosing_labels,
+        &base_key.origin_labels,
         host_io_exception_provenance,
         allow_legacy_string_hostcall_markers,
         summary_depth,
@@ -11404,11 +11409,12 @@ pub(super) fn summarize_function_body_with_params_tracked(
 }
 
 /// bd-9vouw.153 / bd-qzf31: depth-independent key for a function summary.
-/// `body` and `free_var_ids` are addresses of the analysed module's ops, which
-/// do not move or change while a [`FunctionSummaryMemoScope`] is open.
+/// The body, names and ids belong to immutable ops for the lifetime of a
+/// [`FunctionSummaryMemoScope`]. The two capture slices share one checked length.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct FunctionSummaryBaseKey {
     pub(super) body: (usize, usize),
+    pub(super) free_vars: usize,
     pub(super) free_var_ids: (usize, usize),
     pub(super) origin_labels: Vec<Label>,
 }
@@ -11463,7 +11469,7 @@ impl Drop for FunctionSummaryMemoScope {
 pub(super) fn summarize_function_body_uncached(
     input: FunctionBodySummaryInput<'_>,
     capture_origins: &[FunctionCaptureOrigin],
-    enclosing_labels: &BTreeMap<BindingId, Label>,
+    origin_labels: &[Label],
     host_io_exception_provenance: HostIoExceptionProvenance,
     allow_legacy_string_hostcall_markers: bool,
     summary_depth: usize,
@@ -11486,16 +11492,9 @@ pub(super) fn summarize_function_body_uncached(
 
     let mut cell_labels = CellLabels::default();
     let mut capture_label = Label::Public;
-    for origin in capture_origins {
-        // A closure can be created before the captured binding's first store.
-        // Match runtime's retained cell with the ordinary unresolved-binding
-        // floor until the enclosing fixed point supplies a stronger label.
-        let origin_label = enclosing_labels
-            .get(&origin.enclosing_id)
-            .cloned()
-            .unwrap_or(Label::Internal);
-        capture_label = capture_label.join(&origin_label);
-        cell_labels.insert((0, origin.body_id), origin_label);
+    for (origin, label) in capture_origins.iter().zip(origin_labels) {
+        capture_label = capture_label.join(label);
+        cell_labels.insert((0, origin.body_id), label.clone());
     }
 
     let Ok(catch_region_events) = ir2_catch_region_events(body_ops) else {
@@ -12382,6 +12381,15 @@ impl<'a> CaptureNames<'a> {
     }
 }
 
+struct ChildCaptureView {
+    /// One current label per capture, in the child's binding order.
+    labels: Vec<Label>,
+    /// Heap containment is independent of the label and of summary validity.
+    cells: BTreeSet<CanonicalCell>,
+    /// Only stream callback analysis needs to look labels up by origin id.
+    stream_labels: BTreeMap<BindingId, Label>,
+}
+
 struct FlowSimEnv<'a, 'ir> {
     scope_index: usize,
     capture_map: Option<&'a BTreeMap<BindingId, CanonicalCell>>,
@@ -12526,25 +12534,36 @@ impl FlowSimEnv<'_, '_> {
         &self,
         child_free_vars: &[String],
         child_free_var_ids: &[BindingId],
-    ) -> (BTreeMap<BindingId, Label>, BTreeSet<CanonicalCell>) {
-        let mut enclosing_labels = BTreeMap::new();
-        let mut captured_cells = BTreeSet::new();
-        for (runtime_name, _) in child_free_vars.iter().zip(child_free_var_ids) {
-            if let Some(cell) = self.resolve_child_capture_cell(runtime_name) {
-                captured_cells.insert(cell);
-                if let Some((origin_id, _)) = parse_capture_cell_name(runtime_name)
+        has_stream_constructor: bool,
+    ) -> ChildCaptureView {
+        let count = child_free_vars.len().min(child_free_var_ids.len());
+        let mut view = ChildCaptureView {
+            labels: Vec::with_capacity(count),
+            cells: BTreeSet::new(),
+            stream_labels: BTreeMap::new(),
+        };
+        for runtime_name in &child_free_vars[..count] {
+            // A closure can precede a captured binding's first store. Keep
+            // the unresolved-binding floor until a later pass raises it.
+            let Some(cell) = self.resolve_child_capture_cell(runtime_name) else {
+                view.labels.push(Label::Internal);
+                continue;
+            };
+            view.cells.insert(cell);
+            let label = self
+                .cell_labels
+                .get(&cell)
+                .cloned()
+                .unwrap_or(Label::Internal);
+            if has_stream_constructor
+                && let Some((origin_id, _)) = parse_capture_cell_name(runtime_name)
                     .or_else(|| parse_class_expression_self_capture_name(runtime_name))
-                {
-                    let label = self
-                        .cell_labels
-                        .get(&cell)
-                        .cloned()
-                        .unwrap_or(Label::Internal);
-                    enclosing_labels.insert(origin_id, label);
-                }
+            {
+                view.stream_labels.insert(origin_id, label.clone());
             }
+            view.labels.push(label);
         }
-        (enclosing_labels, captured_cells)
+        view
     }
 }
 
@@ -14117,7 +14136,6 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 label
             }
             Ir1Op::DeclareFunction {
-                binding_id,
                 param_names,
                 rest_param_index,
                 free_vars,
@@ -14127,63 +14145,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 is_generator,
                 is_async,
                 ..
-            } => {
-                let (enclosing_view, captured_cells) =
-                    env.build_child_capture_view(free_vars, free_var_ids);
-                let (label, child_depth, child_hit_limit) =
-                    summarize_function_body_with_params_tracked(
-                        FunctionBodySummaryInput {
-                            param_names,
-                            free_vars,
-                            free_var_ids,
-                            child_captured_locals,
-                            body_ops,
-                        },
-                        &enclosing_view,
-                        host_io_exception_provenance,
-                        env.allow_legacy_string_hostcall_markers,
-                        summary_depth.saturating_add(1),
-                    );
-                if let Some((max_depth, hit_limit)) = env.summary_depth_tracker.as_deref_mut() {
-                    *hit_limit |= child_hit_limit;
-                    *max_depth = (*max_depth).max(child_depth.saturating_add(1));
-                }
-                let returns_callable = if !*is_async && !*is_generator {
-                    function_body_factory_return_kind(body_ops, child_captured_locals)
-                } else {
-                    FactoryReturnKind::None
-                };
-                let dst_cell = env.resolve(*binding_id);
-                bindings_changed |= env.join_label(*binding_id, &label);
-                for &cell in &captured_cells {
-                    bindings_changed |=
-                        env.alias_graph
-                            .add_contains(dst_cell, cell, env.cell_labels);
-                }
-                binding_flow_shapes.insert(*binding_id, FlowValueShape::Callable);
-                binding_flow_shapes.set_returns_callable(*binding_id, returns_callable);
-                let mut value = fresh_shaped_flow_value(
-                    label.clone(),
-                    FlowValueShape::Callable,
-                    &mut next_identity,
-                );
-                value.contained_cells = captured_cells;
-                value.returns_callable = returns_callable;
-                if has_stream_constructor {
-                    value.stream = Some(stream_callback_carrier_for_function(
-                        param_names,
-                        *rest_param_index,
-                        body_ops,
-                        free_vars,
-                        free_var_ids,
-                        &enclosing_view,
-                        &binding_flow_shapes,
-                    ));
-                }
-                value_stack.push(value);
-                label
             }
-            Ir1Op::CreateFunction {
+            | Ir1Op::CreateFunction {
                 param_names,
                 rest_param_index,
                 free_vars,
@@ -14194,8 +14157,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 is_async,
                 ..
             } => {
-                let (enclosing_view, captured_cells) =
-                    env.build_child_capture_view(free_vars, free_var_ids);
+                let captures =
+                    env.build_child_capture_view(free_vars, free_var_ids, has_stream_constructor);
                 let (label, child_depth, child_hit_limit) =
                     summarize_function_body_with_params_tracked(
                         FunctionBodySummaryInput {
@@ -14205,7 +14168,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                             child_captured_locals,
                             body_ops,
                         },
-                        &enclosing_view,
+                        captures.labels,
                         host_io_exception_provenance,
                         env.allow_legacy_string_hostcall_markers,
                         summary_depth.saturating_add(1),
@@ -14219,12 +14182,23 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 } else {
                     FactoryReturnKind::None
                 };
+                if let Ir1Op::DeclareFunction { binding_id, .. } = op.inner() {
+                    let dst_cell = env.resolve(*binding_id);
+                    bindings_changed |= env.join_label(*binding_id, &label);
+                    for &cell in &captures.cells {
+                        bindings_changed |=
+                            env.alias_graph
+                                .add_contains(dst_cell, cell, env.cell_labels);
+                    }
+                    binding_flow_shapes.insert(*binding_id, FlowValueShape::Callable);
+                    binding_flow_shapes.set_returns_callable(*binding_id, returns_callable);
+                }
                 let mut value = fresh_shaped_flow_value(
                     label.clone(),
                     FlowValueShape::Callable,
                     &mut next_identity,
                 );
-                value.contained_cells = captured_cells;
+                value.contained_cells = captures.cells;
                 value.returns_callable = returns_callable;
                 if has_stream_constructor {
                     value.stream = Some(stream_callback_carrier_for_function(
@@ -14233,7 +14207,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         body_ops,
                         free_vars,
                         free_var_ids,
-                        &enclosing_view,
+                        &captures.stream_labels,
                         &binding_flow_shapes,
                     ));
                 }
@@ -21103,6 +21077,125 @@ mod nested_projection_tests {
 #[cfg(test)]
 mod cell_alias_graph_tests {
     use super::*;
+
+    #[test]
+    fn child_capture_labels_follow_live_cells_in_child_order_with_and_without_streams() {
+        let child = [
+            capture_cell_name("grandparent", 71),
+            class_expression_self_capture_name("C", 3),
+            capture_cell_name("local", 55),
+            capture_cell_name("unresolved", 6),
+            capture_cell_name("ambiguous", 8),
+        ];
+        let locals = [
+            (child[1].clone(), 5),
+            (child[2].clone(), 6),
+            (child[4].clone(), 7),
+            (child[4].clone(), 8),
+        ];
+        let inherited = [child[0].clone(), child[2].clone()];
+        let names = CaptureNames::new(&locals, &inherited, &[27, 28]);
+        let parent = BTreeMap::from([(27, (2, 1)), (28, (1, 5))]);
+        let mut labels = CellLabels::default();
+        labels.insert((2, 1), Label::Confidential);
+        labels.insert((1, 5), Label::TopSecret);
+        labels.insert((9, 5), Label::Public);
+        labels.insert((9, 7), Label::Secret);
+        let mut env = FlowSimEnv {
+            scope_index: 9,
+            capture_map: Some(&parent),
+            propagate_heap_mutations: true,
+            capture_names: Some(&names),
+            cell_labels: &mut labels,
+            alias_graph: &mut CellAliasGraph::default(),
+            opaque_external_cells: &mut BTreeSet::new(),
+            global_root_cells: &mut BTreeSet::new(),
+            global_mutation_label: &mut Label::Public,
+            global_surface_mutated: &mut false,
+            bounded_imports: false,
+            allow_legacy_string_hostcall_markers: false,
+            program_label_ceiling: &Label::TopSecret,
+            param_body_ids: None,
+            param_mutation_label: None,
+            summary_depth_tracker: None,
+        };
+        let ids = [12, 41, 5, 6, 8];
+        for current in [Label::Internal, Label::Secret] {
+            for streams in [false, true] {
+                let view = env.build_child_capture_view(&child, &ids, streams);
+                assert_eq!(
+                    view.labels,
+                    [
+                        Label::Confidential,
+                        Label::Public,
+                        current.clone(),
+                        Label::Internal,
+                        Label::Internal
+                    ]
+                );
+                assert_eq!(view.cells, BTreeSet::from([(2, 1), (9, 5), (9, 6)]));
+                let expected = if streams {
+                    BTreeMap::from([
+                        (71, Label::Confidential),
+                        (3, Label::Public),
+                        (55, current.clone()),
+                    ])
+                } else {
+                    BTreeMap::new()
+                };
+                assert_eq!(view.stream_labels, expected);
+            }
+            env.join_label(6, &Label::Secret);
+        }
+        let short = env.build_child_capture_view(&child, &ids[..1], true);
+        assert_eq!(short.cells, BTreeSet::from([(2, 1)]));
+        assert_eq!(
+            short.stream_labels,
+            BTreeMap::from([(71, Label::Confidential)])
+        );
+    }
+
+    #[test]
+    fn child_capture_summary_memo_keeps_labels_and_mapping_validity_separate() {
+        let body = [Ir1Op::LoadBinding { binding_id: 17 }, Ir1Op::Return];
+        let names = [capture_cell_name("x", 4), capture_cell_name("y", 9)];
+        let invalid = [names[0].clone(), capture_cell_name("other", 4)];
+        let unknown = [names[0].clone(), "unmapped".to_owned()];
+        let ids = [17, 18];
+        let provenance = HostIoExceptionProvenance::Unknown;
+        let _scope = FunctionSummaryMemoScope::enter(provenance, true);
+        let summary = |vars: &[String], ids: &[BindingId], labels: Vec<Label>| {
+            summarize_function_body_with_params_tracked(
+                FunctionBodySummaryInput {
+                    param_names: &[],
+                    free_vars: vars,
+                    free_var_ids: ids,
+                    child_captured_locals: &[],
+                    body_ops: &body,
+                },
+                labels,
+                provenance,
+                true,
+                1,
+            )
+        };
+        let public = || vec![Label::Public, Label::Public];
+        assert_eq!(summary(&names, &ids, public()), (Label::Public, 0, false));
+        assert_eq!(
+            summary(&names, &ids, vec![Label::Internal, Label::Secret]).0,
+            Label::Secret
+        );
+        for bad in [&invalid, &unknown] {
+            assert_eq!(summary(bad, &ids, public()).0, Label::TopSecret);
+        }
+        assert_eq!(summary(&names, &[17, 17], public()).0, Label::TopSecret);
+        assert_eq!(summary(&names, &ids[..1], public()).0, Label::TopSecret);
+        assert_eq!(
+            summary(&names, &ids, vec![Label::Public]).0,
+            Label::TopSecret
+        );
+        assert_eq!(summary(&names, &ids, public()), (Label::Public, 0, false));
+    }
 
     #[test]
     fn capture_names_match_local_first_resolution_on_both_sides_of_the_index_cutoff() {

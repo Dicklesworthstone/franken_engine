@@ -3255,6 +3255,30 @@ fn secret_returning_function() -> Ir1Op {
 }
 
 #[test]
+fn factory_return_checks_all_paths_even_with_a_final_closure_pair() {
+    let classify = |ops: &[Ir1Op]| function_body_factory_return_kind(ops, &[]);
+    let closure = secret_returning_function;
+    for ordinary in [
+        vec![],
+        vec![Ir1Op::Return],
+        vec![Ir1Op::LoadThis, Ir1Op::Return],
+        vec![closure(), Ir1Op::Return, Ir1Op::Pop],
+        vec![Ir1Op::LoadThis, Ir1Op::Return, closure(), Ir1Op::Return],
+        vec![Ir1Op::EnterFinally, closure(), Ir1Op::Return],
+    ] {
+        assert_eq!(classify(&ordinary), FactoryReturnKind::None);
+    }
+    assert_eq!(
+        classify(&[closure(), Ir1Op::Return, closure(), Ir1Op::Return]),
+        FactoryReturnKind::SummarizedCallable
+    );
+    assert_eq!(
+        classify(&[closure(), Ir1Op::Pop, closure(), Ir1Op::Return]),
+        FactoryReturnKind::UnsummarizedCallable
+    );
+}
+
+#[test]
 fn canonical_capture_mapping_matches_runtime_frame_slots_bd_qjh7y() {
     let names = vec![
         capture_cell_name("captured", 7),
@@ -17991,7 +18015,6 @@ fn function_summary_depth_independent_memo_preserves_exact_depth_64_cutoff_bd_qz
         .expect("outer function body ops");
 
     let _memo_scope = FunctionSummaryMemoScope::enter(HostIoExceptionProvenance::Unknown, true);
-    let empty_labels = BTreeMap::new();
     let input = || FunctionBodySummaryInput {
         param_names: &[],
         free_vars: &[],
@@ -18004,7 +18027,7 @@ fn function_summary_depth_independent_memo_preserves_exact_depth_64_cutoff_bd_qz
     // Relative nesting depth of `outer` is 2.
     let (label_d1, rel_d1, hit_d1) = summarize_function_body_with_params_tracked(
         input(),
-        &empty_labels,
+        Vec::new(),
         HostIoExceptionProvenance::Unknown,
         true,
         1,
@@ -18014,7 +18037,7 @@ fn function_summary_depth_independent_memo_preserves_exact_depth_64_cutoff_bd_qz
     // Depth 62: 62 + 2 == 64 <= MAX_FUNCTION_SUMMARY_DEPTH -> safe cache hit.
     let (label_d62, rel_d62, hit_d62) = summarize_function_body_with_params_tracked(
         input(),
-        &empty_labels,
+        Vec::new(),
         HostIoExceptionProvenance::Unknown,
         true,
         62,
@@ -18025,7 +18048,7 @@ fn function_summary_depth_independent_memo_preserves_exact_depth_64_cutoff_bd_qz
     // the depth-independent Public cache entry; leaf hits >64 -> TopSecret.
     let (label_d63, _, hit_d63) = summarize_function_body_with_params_tracked(
         input(),
-        &empty_labels,
+        Vec::new(),
         HostIoExceptionProvenance::Unknown,
         true,
         63,
@@ -18036,7 +18059,7 @@ fn function_summary_depth_independent_memo_preserves_exact_depth_64_cutoff_bd_qz
     // Depth 65 directly hits MAX_FUNCTION_SUMMARY_DEPTH.
     let (label_d65, _, hit_d65) = summarize_function_body_with_params_tracked(
         input(),
-        &empty_labels,
+        Vec::new(),
         HostIoExceptionProvenance::Unknown,
         true,
         65,
@@ -18048,7 +18071,7 @@ fn function_summary_depth_independent_memo_preserves_exact_depth_64_cutoff_bd_qz
     // (depth-dependent TopSecret entry must not poison depth-independent cache).
     let (label_d0, rel_d0, hit_d0) = summarize_function_body_with_params_tracked(
         input(),
-        &empty_labels,
+        Vec::new(),
         HostIoExceptionProvenance::Unknown,
         true,
         0,

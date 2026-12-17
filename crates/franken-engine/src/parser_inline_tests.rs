@@ -6527,6 +6527,193 @@ fn assignment_add_assign() {
 }
 
 #[test]
+fn operator_scan_obeys_javascript_precedence_for_every_binary_pair() {
+    // Independent grammar order, loosest first. Check the actual operand
+    // tree even where different groupings could yield the same result.
+    const LEVELS: &[&[&str]] = &[
+        &["??"],
+        &["||"],
+        &["&&"],
+        &["|"],
+        &["^"],
+        &["&"],
+        &["==", "!=", "===", "!=="],
+        &["<", "<=", ">", ">=", "in", "instanceof"],
+        &["<<", ">>", ">>>"],
+        &["+", "-"],
+        &["*", "/", "%"],
+        &["**"],
+    ];
+    let pairs = || {
+        LEVELS
+            .iter()
+            .enumerate()
+            .flat_map(|(level, ops)| ops.iter().map(move |&op| (level, op)))
+    };
+    fn grouping(expr: &Expression) -> String {
+        match expr {
+            Expression::Binary {
+                operator,
+                left,
+                right,
+            } => format!(
+                "({} {} {})",
+                grouping(left),
+                operator.as_str(),
+                grouping(right)
+            ),
+            Expression::Identifier(name) => name.clone(),
+            other => panic!("unexpected operand {other:?}"),
+        }
+    }
+    for (i, a) in pairs() {
+        for (j, b) in pairs() {
+            let source = format!("x {a} y {b} z;");
+            let result = parse_with_recursion_limit(&source, 8);
+            if matches!((a, b), ("??", "||" | "&&") | ("||" | "&&", "??")) {
+                let error = result.expect_err("mixed nullish and logical operators");
+                assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+                assert!(error.message.contains("without parentheses"), "{error}");
+                continue;
+            }
+            let tree = result.unwrap_or_else(|error| panic!("{source}: {error}"));
+            let expected = if i > j || (i == j && a != "**") {
+                format!("((x {a} y) {b} z)")
+            } else {
+                format!("(x {a} (y {b} z))")
+            };
+            assert_eq!(grouping(first_expr(&tree)), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn operator_scan_keeps_flat_literals_inline_and_suspends_nested_templates() {
+    let mut quotes = QuoteState::default();
+    for source in [r#""a😀\"?=""#, "'foo'", "`a?😀=b`"] {
+        assert!(quotes.open(source.as_bytes()[0]));
+        for i in 1..source.len() {
+            assert!(quotes.active(), "{source} at {i}");
+            quotes.advance(source, i);
+        }
+        assert!(!quotes.active(), "{source}");
+        assert_eq!(quotes.outer.capacity(), 0);
+    }
+
+    let regex = "/[?=😀]/u";
+    assert!(quotes.open_regex_at(regex, 0));
+    for (at, ch) in regex.char_indices().skip(1) {
+        assert!(quotes.active());
+        quotes.advance_char(ch, regex, at);
+    }
+    assert!(!quotes.active());
+    assert_eq!(quotes.outer.capacity(), 0);
+
+    let source = r#"`o${`v${x++ / 2}:${/[}]/.test("}")}`}`"#;
+    assert!(quotes.open(source.as_bytes()[0]));
+    let mut depth = 0;
+    for i in 1..source.len() {
+        assert!(quotes.active(), "{source} at {i}");
+        quotes.advance(source, i);
+        depth = depth.max(quotes.outer.len());
+    }
+    assert!(depth >= 3);
+    assert!(!quotes.active());
+    assert!(quotes.outer.is_empty());
+    parse_script(source);
+}
+
+#[test]
+fn operator_scan_restarts_outside_literals_at_the_first_binary_candidate() {
+    for inner in [
+        r#"take("=>", obj?.x, y => y ? z : 1, /[?=]/)"#,
+        r#"`a?=${n ? f("=") : g(x => x)}`"#,
+        r#"(/[?=]/.test("?") ? a : b)"#,
+        r#"obj["?="]"#,
+    ] {
+        assert_eq!(
+            expression_split(inner, true),
+            ExpressionSplit::BinaryStart(None),
+            "{inner}"
+        );
+        let expr = format!("{inner} + x * 2 - 1e-2");
+        assert_eq!(
+            expression_split(&expr, true),
+            ExpressionSplit::BinaryStart(Some(inner.len() + 1))
+        );
+        let tree = parse_script(&expr);
+        let Expression::Binary {
+            operator: BinaryOperator::Subtract,
+            left,
+            right,
+        } = first_expr(&tree)
+        else {
+            panic!("expected outer subtraction: {inner}")
+        };
+        assert!(
+            matches!(right.as_ref(), Expression::FloatLiteral(bits) if *bits == 0.01_f64.to_bits())
+        );
+        assert!(
+            matches!(left.as_ref(), Expression::Binary { operator: BinaryOperator::Add, right, .. }
+            if matches!(right.as_ref(), Expression::Binary { operator: BinaryOperator::Multiply, .. }))
+        );
+    }
+    let tree = parse_script("a?.b === 2 ? x = 1 : y ??= 4");
+    let Expression::Conditional {
+        test,
+        consequent,
+        alternate,
+    } = first_expr(&tree)
+    else {
+        panic!("expected outer conditional")
+    };
+    assert!(matches!(
+        test.as_ref(),
+        Expression::Binary {
+            operator: BinaryOperator::StrictEqual,
+            ..
+        }
+    ));
+    assert!(matches!(
+        consequent.as_ref(),
+        Expression::Assignment {
+            operator: AssignmentOperator::Assign,
+            ..
+        }
+    ));
+    assert!(matches!(
+        alternate.as_ref(),
+        Expression::Assignment {
+            operator: AssignmentOperator::NullishCoalescingAssign,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn operator_scan_bounds_flat_chains_and_refuses_malformed_operands() {
+    let flat = "x == y != z === a !== b";
+    parse_with_recursion_limit(flat, 2).expect("one level for all flat operands");
+    let denied = parse_with_recursion_limit(flat, 1).expect_err("operands still cost one level");
+    assert_eq!(denied.code, ParseErrorCode::BudgetExceeded);
+    assert_eq!(denied.witness.unwrap().max_recursion_observed, 2);
+    for (source, message) in [
+        ("value = ", "assignment requires a target and a value"),
+        (
+            "x === y ?",
+            "conditional expression is missing its matching",
+        ),
+        ("x === y ? : 0", "conditional expression requires a test"),
+        ("x * y +", "binary operator requires a right-hand operand"),
+        ("x ** -1 ** y", "a unary expression cannot be the base"),
+    ] {
+        let err = parse_with_recursion_limit(source, 32).expect_err(source);
+        assert_eq!(err.code, ParseErrorCode::InvalidSyntax, "{source}");
+        assert!(err.message.contains(message), "{source}: {err}");
+    }
+}
+
+#[test]
 fn postfix_updates_keep_token_boundaries_before_comparisons() {
     for (update, expected_update) in [
         ("++", AssignmentOperator::PostIncrementAssign),

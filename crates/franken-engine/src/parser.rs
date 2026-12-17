@@ -2948,6 +2948,7 @@ fn merge_logical_lines_slash_starts_regex(
     last_significant: Option<char>,
     trailing_identifier: &str,
     next_char: Option<char>,
+    before_slash: &str,
 ) -> bool {
     // With nothing before it (a physical line's start), `/=` continues the
     // previous line as division assignment. After `(`, `,`, `=` or another
@@ -2960,6 +2961,7 @@ fn merge_logical_lines_slash_starts_regex(
 
     match last_significant {
         None => true,
+        Some('+' | '-') if slash_follows_postfix_update(before_slash) => false,
         Some(
             '(' | '{' | '[' | ',' | ';' | ':' | '=' | '!' | '?' | '&' | '|' | '^' | '~' | '*' | '%'
             | '+' | '-' | '<' | '>' | '/',
@@ -2969,6 +2971,33 @@ fn merge_logical_lines_slash_starts_regex(
         }
         _ => false,
     }
+}
+
+// A slash after an update operand divides, even when a later slash could
+// close a regexp (`i++ / n / d`). Prefix updates can instead take a regexp
+// member as their target (`return ++ /re/.lastIndex`). Only the token before
+// the update and the line break restriction distinguish the two here.
+fn slash_follows_postfix_update(prefix: &str) -> bool {
+    let update = prefix.trim_end();
+    if !ends_with_postfix_update(update) {
+        return false;
+    }
+    let head = &update[..update.len() - 2];
+    let operand = head.trim_end();
+    if head[operand.len()..].contains(is_ecmascript_line_terminator)
+        || closes_control_statement_head(operand)
+    {
+        return false;
+    }
+    let start = operand
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| is_identifier_continue(*ch))
+        .last()
+        .map_or(operand.len(), |(i, _)| i);
+    let word = &operand[start..];
+    !(merge_logical_lines_keyword_allows_regex(word) || matches!(word, "do" | "else"))
+        || operand[..start].trim_end().ends_with('.')
 }
 
 /// Whether a physical line ends with a `++`/`--` update operator (an even
@@ -3188,8 +3217,9 @@ fn strip_comments_to_whitespace_with(text: &str, html_comments: bool) -> (String
                 }
                 continue;
             }
+            let offset = out.len();
             out.push(ch);
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, &out, offset);
             continue;
         }
         if in_regex_literal {
@@ -3260,6 +3290,7 @@ fn strip_comments_to_whitespace_with(text: &str, html_comments: bool) -> (String
                         last_significant,
                         trailing_identifier.as_str(),
                         next_char.copied(),
+                        &out,
                     ) =>
                 {
                     out.push(ch);
@@ -3366,7 +3397,10 @@ fn strip_comments_to_whitespace_with(text: &str, html_comments: bool) -> (String
 /// Comments inside a substitution are not interpreted.
 #[derive(Debug, Default)]
 struct QuoteState {
-    stack: Vec<QuoteContext>,
+    // An ordinary string, template without substitutions or regexp never
+    // needs stack storage. Only suspended contexts go on the heap.
+    current: Option<QuoteContext>,
+    outer: Vec<QuoteContext>,
     escaped: bool,
     after_dollar: bool,
 }
@@ -3389,10 +3423,20 @@ enum QuoteContext {
 }
 
 impl QuoteState {
+    fn enter(&mut self, context: QuoteContext) {
+        if let Some(previous) = self.current.replace(context) {
+            self.outer.push(previous);
+        }
+    }
+
+    fn leave(&mut self) {
+        self.current = self.outer.pop();
+    }
+
     /// A scanner positioned just after a template's `${`.
     fn in_substitution() -> Self {
         Self {
-            stack: vec![QuoteContext::Substitution { depth: 0, last: 0 }],
+            current: Some(QuoteContext::Substitution { depth: 0, last: 0 }),
             ..Self::default()
         }
     }
@@ -3400,7 +3444,7 @@ impl QuoteState {
     /// Record `byte` as the last significant byte of the innermost
     /// substitution (the top of the stack).
     fn set_substitution_last(&mut self, byte: u8) {
-        if let Some(QuoteContext::Substitution { last, .. }) = self.stack.last_mut() {
+        if let Some(QuoteContext::Substitution { last, .. }) = &mut self.current {
             *last = byte;
         }
     }
@@ -3408,20 +3452,20 @@ impl QuoteState {
     /// Whether the scanner is inside a string, a template, or a template
     /// substitution.
     fn active(&self) -> bool {
-        !self.stack.is_empty()
+        self.current.is_some()
     }
 
     /// Whether the scanner is in a template substitution's code (not in a
     /// string, template text or regex nested in it).
     fn in_substitution_code(&self) -> bool {
-        matches!(self.stack.last(), Some(QuoteContext::Substitution { .. }))
+        matches!(self.current, Some(QuoteContext::Substitution { .. }))
     }
 
     /// Enter a string or template if `b` opens one. Returns whether it did.
     fn open(&mut self, b: u8) -> bool {
         match b {
-            b'\'' | b'"' => self.stack.push(QuoteContext::String(b)),
-            b'`' => self.stack.push(QuoteContext::Template),
+            b'\'' | b'"' => self.enter(QuoteContext::String(b)),
+            b'`' => self.enter(QuoteContext::Template),
             _ => return false,
         }
         self.escaped = false;
@@ -3441,18 +3485,21 @@ impl QuoteState {
         match regex_literal_len_at(s, slash) {
             Some(len) if len > 1 => {
                 self.set_substitution_last(b'"');
-                self.stack.push(QuoteContext::Regex(len - 1));
+                self.enter(QuoteContext::Regex(len - 1));
                 true
             }
             _ => false,
         }
     }
 
-    /// Consume one byte while [`Self::active`].
-    fn advance(&mut self, b: u8) {
-        let Some(&context) = self.stack.last() else {
+    /// Consume one byte while [`Self::active`]. Only a slash inside a
+    /// substitution needs to inspect the preceding tokens. Its ASCII byte
+    /// is always a UTF-8 boundary even for a byte-at-a-time caller.
+    fn advance(&mut self, source: &str, at: usize) {
+        let Some(context) = self.current else {
             return;
         };
+        let b = source.as_bytes()[at];
         match context {
             QuoteContext::Regex(left) => self.consume_regex_bytes(left, 1),
             QuoteContext::RegexStream { in_class } => {
@@ -3461,11 +3508,11 @@ impl QuoteState {
                 } else if b == b'\\' {
                     self.escaped = true;
                 } else if b == b'[' || b == b']' {
-                    *self.stack.last_mut().expect("regex context") = QuoteContext::RegexStream {
+                    self.current = Some(QuoteContext::RegexStream {
                         in_class: b == b'[',
-                    };
+                    });
                 } else if b == b'/' && !in_class {
-                    self.stack.pop();
+                    self.leave();
                 }
             }
             QuoteContext::String(quote) => {
@@ -3474,7 +3521,7 @@ impl QuoteState {
                 } else if b == b'\\' {
                     self.escaped = true;
                 } else if b == quote {
-                    self.stack.pop();
+                    self.leave();
                 }
             }
             QuoteContext::Template => {
@@ -3484,10 +3531,9 @@ impl QuoteState {
                 } else if b == b'\\' {
                     self.escaped = true;
                 } else if b == b'`' {
-                    self.stack.pop();
+                    self.leave();
                 } else if b == b'{' && after_dollar {
-                    self.stack
-                        .push(QuoteContext::Substitution { depth: 0, last: 0 });
+                    self.enter(QuoteContext::Substitution { depth: 0, last: 0 });
                 } else {
                     self.after_dollar = b == b'$';
                 }
@@ -3498,28 +3544,28 @@ impl QuoteState {
                     self.set_substitution_last(b'"');
                     self.open(b);
                 }
-                b'/' if substitution_slash_starts_regex(last) => {
+                b'/' if substitution_slash_starts_regex(last)
+                    && !(matches!(last, b'+' | b'-')
+                        && slash_follows_postfix_update(&source[..at])) =>
+                {
                     self.set_substitution_last(b'"');
                     self.escaped = false;
-                    self.stack
-                        .push(QuoteContext::RegexStream { in_class: false });
+                    self.enter(QuoteContext::RegexStream { in_class: false });
                 }
                 b'{' => {
-                    *self.stack.last_mut().expect("substitution context") =
-                        QuoteContext::Substitution {
-                            depth: depth + 1,
-                            last: b'{',
-                        };
+                    self.current = Some(QuoteContext::Substitution {
+                        depth: depth + 1,
+                        last: b'{',
+                    });
                 }
                 b'}' if depth == 0 => {
-                    self.stack.pop();
+                    self.leave();
                 }
                 b'}' => {
-                    *self.stack.last_mut().expect("substitution context") =
-                        QuoteContext::Substitution {
-                            depth: depth - 1,
-                            last: b'}',
-                        };
+                    self.current = Some(QuoteContext::Substitution {
+                        depth: depth - 1,
+                        last: b'}',
+                    });
                 }
                 b' ' | b'\t' | b'\n' | b'\r' => {}
                 _ => self.set_substitution_last(b),
@@ -3533,26 +3579,26 @@ impl QuoteState {
     fn line_break(&mut self) {
         self.escaped = false;
         self.after_dollar = false;
-        if matches!(self.stack.last(), Some(QuoteContext::RegexStream { .. })) {
-            self.stack.pop();
+        if matches!(self.current, Some(QuoteContext::RegexStream { .. })) {
+            self.leave();
         }
     }
 
-    fn advance_char(&mut self, ch: char) {
+    fn advance_char(&mut self, ch: char, source: &str, at: usize) {
         // A regex literal's extent is in bytes.
-        if let Some(&QuoteContext::Regex(left)) = self.stack.last() {
+        if let Some(QuoteContext::Regex(left)) = self.current {
             self.consume_regex_bytes(left, ch.len_utf8());
             return;
         }
         // Every delimiter is ASCII; any other character is plain content.
-        self.advance(if ch.is_ascii() { ch as u8 } else { 0x80 });
+        self.advance(source, at);
     }
 
     fn consume_regex_bytes(&mut self, left: usize, consumed: usize) {
         if left <= consumed {
-            self.stack.pop();
+            self.leave();
         } else {
-            *self.stack.last_mut().expect("regex context") = QuoteContext::Regex(left - consumed);
+            self.current = Some(QuoteContext::Regex(left - consumed));
         }
     }
 }
@@ -3598,7 +3644,7 @@ fn quoted_byte_mask(s: &str) -> Vec<bool> {
         .enumerate()
         .map(|(index, b)| {
             if quotes.active() {
-                quotes.advance(b);
+                quotes.advance(s, index);
                 true
             } else {
                 (b == b'/' && quotes.open_regex_at(s, index)) || quotes.open(b)
@@ -3616,7 +3662,7 @@ fn literal_text_byte_mask(s: &str) -> Vec<bool> {
         .map(|(index, b)| {
             if quotes.active() {
                 let code = quotes.in_substitution_code();
-                quotes.advance(b);
+                quotes.advance(s, index);
                 !code
             } else {
                 (b == b'/' && quotes.open_regex_at(s, index)) || quotes.open(b)
@@ -3751,7 +3797,7 @@ fn text_after_last_top_level_terminator(statement: &str) -> &str {
     let mut start = 0usize;
     for (index, ch) in statement.char_indices() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, statement, index);
             continue;
         }
         if ch == '/' && quotes.open_regex_at(statement, index) {
@@ -3785,7 +3831,7 @@ fn has_top_level_open_brace(text: &str) -> bool {
     let mut quotes = QuoteState::default();
     for (index, ch) in text.char_indices() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, text, index);
             continue;
         }
         if ch == '/' && quotes.open_regex_at(text, index) {
@@ -4360,17 +4406,17 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
         // A space or line break ends the identifier being read: the next word
         // is a new one (`k in`, `async function`), not a continuation (`kin`).
         let mut trailing_identifier_closed = true;
-        let mut chars = line.chars().peekable();
-        while let Some(ch) = chars.next() {
+        let mut chars = line.char_indices().peekable();
+        while let Some((offset, ch)) = chars.next() {
             if in_block_comment {
-                if ch == '*' && matches!(chars.peek(), Some('/')) {
+                if ch == '*' && matches!(chars.peek(), Some((_, '/'))) {
                     chars.next();
                     in_block_comment = false;
                 }
                 continue;
             }
             if quotes.active() {
-                quotes.advance_char(ch);
+                quotes.advance_char(ch, line, offset);
                 continue;
             }
             if in_regex_literal {
@@ -4401,7 +4447,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 continue;
             }
             match ch {
-                '/' => match chars.peek() {
+                '/' => match chars.peek().map(|&(_, c)| c) {
                     Some('/') => break,
                     Some('*') => {
                         chars.next();
@@ -4412,7 +4458,8 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                         if merge_logical_lines_slash_starts_regex(
                             last_significant,
                             trailing_identifier.as_str(),
-                            next_char.copied(),
+                            next_char,
+                            &line[..offset],
                         ) =>
                     {
                         in_regex_literal = true;
@@ -5358,7 +5405,7 @@ fn visit_statement_segments<'a>(
 
     for (index, ch) in line.char_indices() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, line, index);
             continue;
         }
         // A regex literal's `;` and quotes are pattern text: lodash's
@@ -6968,7 +7015,7 @@ fn find_top_level_eq(source: &str) -> Option<usize> {
 
     for (i, ch) in source.char_indices() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, source, i);
             continue;
         }
         if ch == '/' && quotes.open_regex_at(source, i) {
@@ -7193,7 +7240,7 @@ fn find_top_level_colon_in_pattern(source: &str) -> Option<usize> {
 
     for (i, ch) in source.char_indices() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, source, i);
             continue;
         }
         if ch == '/' && quotes.open_regex_at(source, i) {
@@ -7290,7 +7337,7 @@ fn split_pattern_elements(source: &str) -> Vec<&str> {
 
     for (i, ch) in source.char_indices() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, source, i);
             continue;
         }
         if ch == '/' && quotes.open_regex_at(source, i) {
@@ -7611,27 +7658,44 @@ fn parse_expression_inner(
         return parse_primary_expression(expression, span, context, recursion_depth);
     }
 
-    // Reject impossible splits before walking nested groups and literals.
-    // A marker can occur in a string, template, regex or nested expression:
-    // only the full scanners may accept a split, in precedence order.
-    if expression.as_bytes().contains(&b'=') {
-        if expression.contains("=>")
-            && let Some(result) =
-                try_parse_arrow_function(expression, span, context, recursion_depth)
-        {
-            return result;
-        }
-        if let Some(result) = try_parse_assignment(expression, span, context, recursion_depth) {
-            return result;
-        }
-    }
-
-    // Try ternary conditional: expr ? expr : expr
-    if expression.as_bytes().contains(&b'?')
-        && let Some(result) = try_parse_conditional(expression, span, context, recursion_depth)
+    let has_eq = expression.as_bytes().contains(&b'=');
+    if has_eq
+        && expression.contains("=>")
+        && let Some(result) = try_parse_arrow_function(expression, span, context, recursion_depth)
     {
         return result;
     }
+
+    // A marker inside a string, template, regexp or group is common in
+    // bundles. Find both low-precedence splits in the same walk, remembering
+    // where the binary scanner can resume if neither split applies.
+    let mut binary_start = if has_eq || expression.as_bytes().contains(&b'?') {
+        match expression_split(expression, has_eq) {
+            ExpressionSplit::Assignment { at, op, len } => {
+                return parse_assignment_at(
+                    expression,
+                    at,
+                    op,
+                    len,
+                    span,
+                    context,
+                    recursion_depth,
+                );
+            }
+            ExpressionSplit::Conditional(at) => {
+                if let Some(conditional) =
+                    parse_conditional_at(expression, at, span, context, recursion_depth)?
+                {
+                    return Ok(conditional);
+                }
+                // A leading yield may take the conditional as its operand.
+                Some(0)
+            }
+            ExpressionSplit::BinaryStart(start) => start,
+        }
+    } else {
+        Some(0)
+    };
 
     // Regex literal must win before binary operator scanning or `/.../` gets
     // misclassified as a divide expression. A leading regex literal may also
@@ -7654,7 +7718,13 @@ fn parse_expression_inner(
         // (`/ab/.source || []`, `/a/.source + [1]`); the binary scanner skips
         // regex literals. Taken as one postfix chain, the trailing `[...]`
         // made `/ab/.source ||` a computed member's object.
-        if let Some(result) = try_parse_binary(expression, span, context, recursion_depth) {
+        if let Some(result) = try_parse_binary(
+            expression,
+            binary_start.take(),
+            span,
+            context,
+            recursion_depth,
+        ) {
             return result;
         }
         if (tail.starts_with('.') || tail.starts_with('[') || tail.starts_with('('))
@@ -7673,7 +7743,8 @@ fn parse_expression_inner(
 
     // `await` owns only a UnaryExpression (ES2020 12.5), so the binary
     // scanner must run first: `await p + q` is `(await p) + q`.
-    if let Some(result) = try_parse_binary(expression, span, context, recursion_depth) {
+    if let Some(result) = try_parse_binary(expression, binary_start, span, context, recursion_depth)
+    {
         return result;
     }
 
@@ -8375,7 +8446,7 @@ fn raw_expression_early_error(expression: &str) -> Option<&'static str> {
     let mut chars = expression.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, expression, index);
             continue;
         }
         if ch == '/' && quotes.open_regex_at(expression, index) {
@@ -8453,7 +8524,7 @@ fn strip_trailing_line_comment(expression: &str) -> &str {
     while index + 1 < bytes.len() {
         let byte = bytes[index];
         if quotes.active() {
-            quotes.advance(byte);
+            quotes.advance(expression, index);
             index += 1;
             continue;
         }
@@ -8836,7 +8907,7 @@ fn find_top_level_arrow(s: &str) -> Option<usize> {
     while i + 1 < bytes.len() {
         let b = bytes[i];
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(s, i);
             i += 1;
             continue;
         }
@@ -9092,7 +9163,7 @@ fn parse_template_literal(
                     || !closes_control_statement_head(inner[start..i].trim_end())
                     || !substitution.open_regex_at(&inner[start..], i - start)
                 {
-                    substitution.advance(bytes[i]);
+                    substitution.advance(inner, i);
                 }
                 if !substitution.active() {
                     break;
@@ -9235,159 +9306,145 @@ fn validate_template_unicode_escape(bytes: &[u8], start: usize) -> Result<(), St
 // Assignment parsing
 // ---------------------------------------------------------------------------
 
-/// Try to parse an assignment expression: lhs op= rhs
-fn try_parse_assignment(
+#[derive(Debug, PartialEq, Eq)]
+enum ExpressionSplit {
+    Assignment {
+        at: usize,
+        op: AssignmentOperator,
+        len: usize,
+    },
+    Conditional(usize),
+    // None rules out a binary operator altogether. A candidate still has
+    // to pass the normal sign, precedence, operand and associativity checks.
+    BinaryStart(Option<usize>),
+}
+
+/// Scan only outside groups and literals. Each yielded byte is at depth
+/// zero with an empty quote stack, so a later walk can restart there. Keep
+/// the whole source for context-sensitive slash and keyword decisions.
+fn operator_positions(expr: &str, start: usize) -> impl Iterator<Item = usize> + '_ {
+    let bytes = expr.as_bytes();
+    let mut depth = [0i64; 3];
+    let mut quotes = QuoteState::default();
+    let mut next = start;
+    std::iter::from_fn(move || {
+        while let Some(&b) = bytes.get(next) {
+            let i = next;
+            next += 1;
+            if quotes.active() {
+                quotes.advance(expr, i);
+                continue;
+            }
+            if b == b'/'
+                && let Some(len) = regex_literal_len_at(expr, i)
+            {
+                next = i + len;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' | b'`' => {
+                    quotes.open(b);
+                }
+                b'(' => depth[0] += 1,
+                b')' => depth[0] -= 1,
+                b'[' => depth[1] += 1,
+                b']' => depth[1] -= 1,
+                b'{' => depth[2] += 1,
+                b'}' => depth[2] -= 1,
+                _ if depth != [0; 3] => {}
+                // Consume updates as a whole. In `counter++===0` the
+                // second + cannot start +=. In `a+++b` only the third
+                // + is a binary operator (bd-um9a3).
+                b'+' | b'-' if bytes.get(next) == Some(&b) => next += 1,
+                _ => return Some(i),
+            }
+        }
+        None
+    })
+}
+
+fn expression_split(expr: &str, has_eq: bool) -> ExpressionSplit {
+    let bytes = expr.as_bytes();
+    let mut first_binary = None;
+    for i in operator_positions(expr, 0) {
+        // An assignment after this point belongs to a branch.
+        if is_conditional_question_at(bytes, i) {
+            return ExpressionSplit::Conditional(i);
+        }
+        if has_eq && let Some((op, len)) = match_assignment_operator_at(bytes, i) {
+            return ExpressionSplit::Assignment { at: i, op, len };
+        }
+        if first_binary.is_none() && match_binary_operator_at(expr, i).is_some() {
+            first_binary = Some(i);
+        }
+    }
+    ExpressionSplit::BinaryStart(first_binary)
+}
+
+fn parse_assignment_at(
     expr: &str,
+    at: usize,
+    op: AssignmentOperator,
+    len: usize,
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
-) -> Option<ParseResult<Expression>> {
-    // Scan for assignment operators at top-level (depth 0).
-    let bytes = expr.as_bytes();
-    let mut depth_paren: i64 = 0;
-    let mut depth_bracket: i64 = 0;
-    let mut depth_brace: i64 = 0;
-    let mut quotes = QuoteState::default();
-    let mut i: usize = 0;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quotes.active() {
-            quotes.advance(b);
-            i += 1;
-            continue;
-        }
-        if b == b'/'
-            && let Some(len) = regex_literal_len_at(expr, i)
-        {
-            i += len;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quotes.open(b);
-                i += 1;
-                continue;
-            }
-            b'(' => {
-                depth_paren += 1;
-                i += 1;
-                continue;
-            }
-            b')' => {
-                depth_paren -= 1;
-                i += 1;
-                continue;
-            }
-            b'[' => {
-                depth_bracket += 1;
-                i += 1;
-                continue;
-            }
-            b']' => {
-                depth_bracket -= 1;
-                i += 1;
-                continue;
-            }
-            b'{' => {
-                depth_brace += 1;
-                i += 1;
-                continue;
-            }
-            b'}' => {
-                depth_brace -= 1;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if depth_paren != 0 || depth_bracket != 0 || depth_brace != 0 {
-            i += 1;
-            continue;
-        }
-        // Consume an update token as a whole. In `counter++===0`, the
-        // second `+` cannot start a `+=` assignment across token boundaries.
-        if matches!(b, b'+' | b'-') && bytes.get(i + 1) == Some(&b) {
-            i += 2;
-            continue;
-        }
-        // A conditional `?` ahead of any assignment operator makes this a
-        // ConditionalExpression: an `=` after it belongs to a branch
-        // (`c ? m.x = 1 : 0`, `c ? 0 : m.x = 2`), never to this level, and an
-        // assignment target cannot contain a bare `?`.
-        if is_conditional_question_at(bytes, i) {
-            return None;
-        }
-        // Try matching assignment operators (must check longer ones first).
-        if let Some((op, len)) = match_assignment_operator_at(bytes, i) {
-            // Avoid matching == or === as assignment.
-            let lhs = expr[..i].trim();
-            let rhs = expr[i + len..].trim();
-            if lhs.is_empty() || rhs.is_empty() {
-                let op_span = context
-                    .function_sources
-                    .span_of_slice(&expr[i..i + len])
-                    .unwrap_or(*span);
-                return Some(Err(invalid_syntax_error(
-                    "assignment requires a target and a value",
-                    &op_span,
-                    context,
-                )));
-            }
-            let left =
-                match parse_assignment_target_expression(lhs, span, context, recursion_depth + 1) {
-                    Ok(e) => e,
-                    Err(e) => match web_compat_call_target(lhs, op, span, context, recursion_depth)
-                    {
-                        Some(call) => call,
-                        None => return Some(Err(e)),
-                    },
-                };
-            if assignment_target_has_optional_chain(&left) {
-                let lhs_span = context.function_sources.span_of_slice(lhs).unwrap_or(*span);
-                return Some(Err(ParseError::new(
-                    ParseErrorCode::InvalidSyntax,
-                    "optional chaining cannot be used as an assignment target",
-                    context.source_label.to_string(),
-                    Some(lhs_span),
-                )));
-            }
-            if let Err(error) = reject_strict_eval_arguments_target(&left, span, context) {
-                return Some(refine_error_span(Err(error), lhs, span, context));
-            }
-            // Defaults and rest are elements of a pattern. Neither can be
-            // the complete left hand side. Compound operators require a
-            // reference even when an unparenthesized pattern would fit '='.
-            if matches!(
-                left,
-                Expression::Assignment { .. } | Expression::SpreadElement(_)
-            ) || (op != AssignmentOperator::Assign
-                && matches!(
-                    left,
-                    Expression::ArrayLiteral(_) | Expression::ObjectLiteral(_)
-                ))
-            {
-                let lhs_span = context.function_sources.span_of_slice(lhs).unwrap_or(*span);
-                return Some(Err(invalid_syntax_error(
-                    "invalid assignment target",
-                    &lhs_span,
-                    context,
-                )));
-            }
-            let right = match parse_expression(rhs, span, context, recursion_depth + 1) {
-                Ok(e) => e,
-                Err(e) => return Some(Err(e)),
-            };
-            return Some(Ok(Expression::Assignment {
-                operator: op,
-                left: Box::new(left),
-                right: Box::new(right),
-                assignment_strictness: AssignmentStrictness::from_strict_mode(context.strict_mode),
-            }));
-        }
-        i += 1;
+) -> ParseResult<Expression> {
+    let lhs = expr[..at].trim();
+    let rhs = expr[at + len..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        let op_span = context
+            .function_sources
+            .span_of_slice(&expr[at..at + len])
+            .unwrap_or(*span);
+        return Err(invalid_syntax_error(
+            "assignment requires a target and a value",
+            &op_span,
+            context,
+        ));
     }
-    None
+    let left = parse_assignment_target_expression(lhs, span, context, recursion_depth + 1)
+        .or_else(|error| {
+            web_compat_call_target(lhs, op, span, context, recursion_depth).ok_or(error)
+        })?;
+    if assignment_target_has_optional_chain(&left) {
+        let lhs_span = context.function_sources.span_of_slice(lhs).unwrap_or(*span);
+        return Err(ParseError::new(
+            ParseErrorCode::InvalidSyntax,
+            "optional chaining cannot be used as an assignment target",
+            context.source_label.to_string(),
+            Some(lhs_span),
+        ));
+    }
+    if let Err(error) = reject_strict_eval_arguments_target(&left, span, context) {
+        return refine_error_span(Err(error), lhs, span, context);
+    }
+    // Defaults and rest are elements of a pattern. Neither can be the
+    // complete left hand side. Compound operators require a reference even
+    // when an unparenthesized pattern would fit '='.
+    if matches!(
+        left,
+        Expression::Assignment { .. } | Expression::SpreadElement(_)
+    ) || (op != AssignmentOperator::Assign
+        && matches!(
+            left,
+            Expression::ArrayLiteral(_) | Expression::ObjectLiteral(_)
+        ))
+    {
+        let lhs_span = context.function_sources.span_of_slice(lhs).unwrap_or(*span);
+        return Err(invalid_syntax_error(
+            "invalid assignment target",
+            &lhs_span,
+            context,
+        ));
+    }
+    let right = parse_expression(rhs, span, context, recursion_depth + 1)?;
+    Ok(Expression::Assignment {
+        operator: op,
+        left: Box::new(left),
+        right: Box::new(right),
+        assignment_strictness: AssignmentStrictness::from_strict_mode(context.strict_mode),
+    })
 }
 
 /// Whether the `?` at byte `i` (at depth 0, outside strings) is the
@@ -9465,141 +9522,54 @@ fn match_assignment_operator_at(bytes: &[u8], i: usize) -> Option<(AssignmentOpe
 // Conditional (ternary) parsing
 // ---------------------------------------------------------------------------
 
-fn try_parse_conditional(
+fn parse_conditional_at(
     expr: &str,
+    at: usize,
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
-) -> Option<ParseResult<Expression>> {
-    // Find top-level `?` that is not `?.` (optional chaining) or `??` (nullish).
-    let bytes = expr.as_bytes();
-    let mut depth_paren: i64 = 0;
-    let mut depth_bracket: i64 = 0;
-    let mut depth_brace: i64 = 0;
-    let mut quotes = QuoteState::default();
-    let mut i: usize = 0;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quotes.active() {
-            quotes.advance(b);
-            i += 1;
-            continue;
-        }
-        if b == b'/'
-            && let Some(len) = regex_literal_len_at(expr, i)
-        {
-            i += len;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quotes.open(b);
-                i += 1;
-                continue;
-            }
-            b'(' => {
-                depth_paren += 1;
-                i += 1;
-                continue;
-            }
-            b')' => {
-                depth_paren -= 1;
-                i += 1;
-                continue;
-            }
-            b'[' => {
-                depth_bracket += 1;
-                i += 1;
-                continue;
-            }
-            b']' => {
-                depth_bracket -= 1;
-                i += 1;
-                continue;
-            }
-            b'{' => {
-                depth_brace += 1;
-                i += 1;
-                continue;
-            }
-            b'}' => {
-                depth_brace -= 1;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if depth_paren != 0 || depth_bracket != 0 || depth_brace != 0 {
-            i += 1;
-            continue;
-        }
-        if is_conditional_question_at(bytes, i) {
-            // Found ternary `?`. Now find the matching `:` at the same depth.
-            let test_src = expr[..i].trim();
-            let rest = &expr[i + 1..];
-            if let Some(colon_idx) = find_ternary_colon(rest) {
-                let consequent_src = rest[..colon_idx].trim();
-                let alternate_src = rest[colon_idx + 1..].trim();
-                if test_src.is_empty() || consequent_src.is_empty() || alternate_src.is_empty() {
-                    return Some(Err(invalid_syntax_error(
-                        "conditional expression requires a test and both branches",
-                        span,
-                        context,
-                    )));
-                }
-                let test = match parse_expression(test_src, span, context, recursion_depth + 1) {
-                    Ok(e) => e,
-                    Err(e) => return Some(Err(e)),
-                };
-                // A yield with an operand takes the whole conditional as that
-                // operand: `yield 1 ? a : b` is `yield (1 ? a : b)`, which
-                // the yield path parses. It was refused below as a yield
-                // condition (bd-9vouw.461).
-                if matches!(
-                    test,
-                    Expression::Yield {
-                        argument: Some(_),
-                        ..
-                    }
-                ) && !test_src.starts_with('(')
-                {
-                    return None;
-                }
-                // The condition is a ShortCircuitExpression: `yield ? a : b`
-                // is a SyntaxError, `(yield) ? a : b` is not (bd-9vouw.398).
-                if matches!(test, Expression::Yield { .. }) && !test_src.starts_with('(') {
-                    return Some(Err(invalid_syntax_error(
-                        "a `yield` expression cannot be the condition of `?:`",
-                        span,
-                        context,
-                    )));
-                }
-                let consequent =
-                    match parse_expression(consequent_src, span, context, recursion_depth + 1) {
-                        Ok(e) => e,
-                        Err(e) => return Some(Err(e)),
-                    };
-                let alternate =
-                    match parse_expression(alternate_src, span, context, recursion_depth + 1) {
-                        Ok(e) => e,
-                        Err(e) => return Some(Err(e)),
-                    };
-                return Some(Ok(Expression::Conditional {
-                    test: Box::new(test),
-                    consequent: Box::new(consequent),
-                    alternate: Box::new(alternate),
-                }));
-            }
-            return Some(Err(invalid_syntax_error(
-                "conditional expression is missing its matching `:`",
-                span,
-                context,
-            )));
-        }
-        i += 1;
+) -> ParseResult<Option<Expression>> {
+    let test_src = expr[..at].trim();
+    let rest = &expr[at + 1..];
+    let Some(colon_idx) = find_ternary_colon(rest) else {
+        return Err(invalid_syntax_error(
+            "conditional expression is missing its matching `:`",
+            span,
+            context,
+        ));
+    };
+    let consequent_src = rest[..colon_idx].trim();
+    let alternate_src = rest[colon_idx + 1..].trim();
+    if test_src.is_empty() || consequent_src.is_empty() || alternate_src.is_empty() {
+        return Err(invalid_syntax_error(
+            "conditional expression requires a test and both branches",
+            span,
+            context,
+        ));
     }
-    None
+    let test = parse_expression(test_src, span, context, recursion_depth + 1)?;
+    if let Expression::Yield { argument, .. } = &test
+        && !test_src.starts_with('(')
+    {
+        // A yield with an operand takes the whole conditional as its
+        // operand (bd-9vouw.461). Bare yield is not a ShortCircuitExpression,
+        // so `yield ? a : b` is invalid, unlike `(yield) ? a : b` (bd-9vouw.398).
+        if argument.is_some() {
+            return Ok(None);
+        }
+        return Err(invalid_syntax_error(
+            "a `yield` expression cannot be the condition of `?:`",
+            span,
+            context,
+        ));
+    }
+    let consequent = parse_expression(consequent_src, span, context, recursion_depth + 1)?;
+    let alternate = parse_expression(alternate_src, span, context, recursion_depth + 1)?;
+    Ok(Some(Expression::Conditional {
+        test: Box::new(test),
+        consequent: Box::new(consequent),
+        alternate: Box::new(alternate),
+    }))
 }
 
 /// Find the index of a top-level `:` (not inside nested delimiters or quotes).
@@ -9624,7 +9594,7 @@ fn find_top_level_colon(s: &str) -> Option<usize> {
     let mut quotes = QuoteState::default();
     for (i, &b) in bytes.iter().enumerate() {
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(s, i);
             continue;
         }
         if b == b'/' && quotes.open_regex_at(s, i) {
@@ -9686,7 +9656,7 @@ fn find_ternary_colon(s: &str) -> Option<usize> {
     while i < bytes.len() {
         let b = bytes[i];
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(s, i);
             i += 1;
             continue;
         }
@@ -9759,232 +9729,121 @@ fn is_operator_context_byte(b: u8) -> bool {
 /// top-level operator and recursively parsing left and right operands.
 fn try_parse_binary(
     expr: &str,
+    start: Option<usize>,
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
 ) -> Option<ParseResult<Expression>> {
     let bytes = expr.as_bytes();
-    let mut depth_paren: i64 = 0;
-    let mut depth_bracket: i64 = 0;
-    let mut depth_brace: i64 = 0;
-    let mut quotes = QuoteState::default();
+    let mut best: Option<(usize, usize, BinaryOperator)> = None;
+    // Keep earlier operators only for a left-associative chain at the
+    // current lowest precedence. The common single split allocates nothing.
+    let mut chain = Vec::new();
+    let mut after_operator = 0;
+    for i in operator_positions(expr, start?) {
+        if i < after_operator {
+            continue;
+        }
+        let Some((op, len)) = match_binary_operator_at(expr, i) else {
+            continue;
+        };
+        after_operator = i + len;
+        if let Some((_, _, prev)) = best
+            && (op.precedence() > prev.precedence()
+                || (op.precedence() == prev.precedence() && op.is_right_associative()))
+        {
+            continue;
+        }
 
-    // Track the lowest-precedence operator found at top level.
-    let mut best_op: Option<BinaryOperator> = None;
-    let mut best_pos: usize = 0;
-    let mut best_len: usize = 0;
-    // Every valid top-level split point, for folding a left-associative
-    // chain in one pass (bd-9vouw.85).
-    let mut split_points: Vec<(usize, usize, BinaryOperator)> = Vec::new();
-
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quotes.active() {
-            quotes.advance(b);
-            i += 1;
+        let lhs = expr[..i].trim();
+        let Some(&last) = lhs.as_bytes().last() else {
             continue;
-        }
-        if b == b'/' && quotes.open_regex_at(expr, i) {
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quotes.open(b);
-                i += 1;
-                continue;
-            }
-            b'(' => {
-                depth_paren += 1;
-                i += 1;
-                continue;
-            }
-            b')' => {
-                depth_paren -= 1;
-                i += 1;
-                continue;
-            }
-            b'[' => {
-                depth_bracket += 1;
-                i += 1;
-                continue;
-            }
-            b']' => {
-                depth_bracket -= 1;
-                i += 1;
-                continue;
-            }
-            b'{' => {
-                depth_brace += 1;
-                i += 1;
-                continue;
-            }
-            b'}' => {
-                depth_brace -= 1;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if depth_paren != 0 || depth_bracket != 0 || depth_brace != 0 {
-            i += 1;
-            continue;
-        }
-        // `++`/`--` is one update-operator token (maximal munch), never a
-        // binary `+`/`-`: `a+++b` is `a++ + b`, and `a++ + 2` must not split
-        // at the first `+` of `++` (that parsed as `a + (+(+2))` and dropped
-        // the increment).
-        if matches!(b, b'+' | b'-') && bytes.get(i + 1) == Some(&b) {
-            i += 2;
-            continue;
-        }
-        if let Some((op, len)) = match_binary_operator_at(expr, i) {
-            // For the same precedence, prefer the rightmost for right-associative,
-            // leftmost for left-associative.
-            let dominated = if let Some(ref prev) = best_op {
-                let prev_prec = prev.precedence();
-                let new_prec = op.precedence();
-                if new_prec < prev_prec {
-                    true
-                } else if new_prec == prev_prec {
-                    // Left-associative: split at the rightmost occurrence.
-                    !op.is_right_associative()
-                } else {
-                    false
-                }
-            } else {
-                true
-            };
-            if dominated {
-                // Make sure we have non-empty operands on both sides.
-                let lhs = expr[..i].trim();
-                let rhs = expr[i + len..].trim();
-                // A `+`/`-` in unary position (no left operand, or the
-                // preceding significant byte is itself an operator) is a sign
-                // belonging to the right operand, not a binary split point —
-                // e.g. the `-` in `2 * -3`, `a - -b`, or `2 ** -1`. Skipping it
-                // lets the real binary operator win the split.
-                // After a keyword operator (`typeof -1`, `void +x`, `delete
-                // -x`, `a instanceof -b`, and `await` / `yield` where they are
-                // operators) the sign is unary too (bd-9vouw.390): `typeof -1`
-                // split into an identifier `typeof` minus 1.
-                let unary_sign = matches!(op, BinaryOperator::Add | BinaryOperator::Subtract)
-                    && !ends_with_postfix_update(lhs)
-                    && (lhs
-                        .as_bytes()
-                        .last()
-                        .is_none_or(|&c| is_operator_context_byte(c))
-                        || ends_with_unary_operand_keyword(lhs, context));
-                let exponent_sign = matches!(op, BinaryOperator::Add | BinaryOperator::Subtract)
-                    && is_decimal_exponent_sign(bytes, i);
-                if !lhs.is_empty() && rhs.is_empty() && !unary_sign && !exponent_sign {
-                    return Some(Err(invalid_syntax_error(
-                        "binary operator requires a right-hand operand",
-                        span,
-                        context,
-                    )));
-                }
-                if !lhs.is_empty() && !rhs.is_empty() && !unary_sign && !exponent_sign {
-                    best_op = Some(op);
-                    best_pos = i;
-                    best_len = len;
-                }
-            }
-            if matches!(
-                (op, is_decimal_exponent_sign(bytes, i)),
-                (BinaryOperator::Add | BinaryOperator::Subtract, true)
-            ) {
-                i += len;
-                continue;
-            }
-            let lhs = expr[..i].trim();
-            let rhs = expr[i + len..].trim();
-            let sign = matches!(op, BinaryOperator::Add | BinaryOperator::Subtract)
-                && !ends_with_postfix_update(lhs)
-                && (lhs
-                    .as_bytes()
-                    .last()
-                    .is_none_or(|&c| is_operator_context_byte(c))
+        };
+        // Keep signs with their operands (`a - -b`, `2 ** -1`, `typeof -1`,
+        // `x + 1e-2`). An update immediately before a sign is an operand,
+        // not an operator introducing another unary expression.
+        if matches!(op, BinaryOperator::Add | BinaryOperator::Subtract) {
+            let unary = !ends_with_postfix_update(lhs)
+                && (is_operator_context_byte(last)
                     || ends_with_unary_operand_keyword(lhs, context));
-            if !lhs.is_empty() && !rhs.is_empty() && !sign {
-                split_points.push((i, len, op));
+            if unary || is_decimal_exponent_sign(bytes, i) {
+                continue;
             }
-            i += len;
-            continue;
         }
-        i += 1;
+        if expr[after_operator..].trim_start().is_empty() {
+            return Some(Err(invalid_syntax_error(
+                "binary operator requires a right-hand operand",
+                span,
+                context,
+            )));
+        }
+        if let Some(previous) = best {
+            if previous.2.precedence() == op.precedence() {
+                chain.push(previous);
+            } else {
+                chain.clear();
+            }
+        }
+        best = Some((i, len, op));
     }
 
-    let op = best_op?;
-    // bd-9vouw.85: a left-associative chain (`a + b + ... + z`, `t && t &&
-    // ...`) splits at every top-level operator of the lowest precedence and
-    // folds left, so recursion depth grows with nesting, not with the number
-    // of terms (a 300-term concatenation exceeded the recursion budget).
-    if !op.is_right_associative() {
-        let chain: Vec<(usize, usize, BinaryOperator)> = split_points
-            .into_iter()
-            .filter(|(_, _, candidate)| candidate.precedence() == op.precedence())
-            .collect();
-        if chain.len() > 1 {
-            // Flat left-associative chains charge one nesting level rather than
-            // one level per term (bd-9vouw.85); downstream AST, canonical-value,
-            // static-semantics, and lowering walkers traverse left spines
-            // iteratively so 10,000-term chains evaluate without stack overflow,
-            // while genuinely nested operands still enforce max_recursion_depth.
-            let operand_depth = recursion_depth.saturating_add(1);
-            if op == BinaryOperator::NullishCoalescing {
-                let mut operand_start = 0;
-                for &(position, length, _) in
-                    chain.iter().chain(std::iter::once(&(expr.len(), 0, op)))
-                {
-                    if has_top_level_logical_and_or(&expr[operand_start..position]) {
-                        return Some(Err(mixed_nullish_coalescing_error(span, context)));
-                    }
-                    operand_start = position + length;
+    let (best_pos, best_len, op) = best?;
+    if !chain.is_empty() {
+        chain.push((best_pos, best_len, op));
+        // Flat left-associative chains charge one nesting level rather than
+        // one level per term (bd-9vouw.85); downstream AST, canonical-value,
+        // static-semantics, and lowering walkers traverse left spines
+        // iteratively so 10,000-term chains evaluate without stack overflow,
+        // while genuinely nested operands still enforce max_recursion_depth.
+        let operand_depth = recursion_depth.saturating_add(1);
+        if op == BinaryOperator::NullishCoalescing {
+            let mut operand_start = 0;
+            for &(position, length, _) in chain.iter().chain(std::iter::once(&(expr.len(), 0, op)))
+            {
+                if has_top_level_logical_and_or(&expr[operand_start..position]) {
+                    return Some(Err(mixed_nullish_coalescing_error(span, context)));
                 }
+                operand_start = position + length;
             }
-            let mut start = 0;
-            let mut folded: Option<Expression> = None;
-            let mut pending_op = None;
-            for &(position, length, chain_op) in &chain {
-                let operand_src = expr[start..position].trim();
-                let operand = match parse_expression(operand_src, span, context, operand_depth) {
-                    Ok(e) => e,
-                    Err(e) => return Some(Err(e)),
-                };
-                if let Some(error) =
-                    unparenthesized_yield_binary_operand(operand_src, &operand, span, context)
-                {
-                    return Some(Err(error));
-                }
-                folded = Some(match (folded, pending_op) {
-                    (Some(left), Some(previous)) => Expression::Binary {
-                        operator: previous,
-                        left: Box::new(left),
-                        right: Box::new(operand),
-                    },
-                    _ => operand,
-                });
-                pending_op = Some(chain_op);
-                start = position + length;
-            }
-            let last_src = expr[start..].trim();
-            let last = match parse_expression(last_src, span, context, operand_depth) {
+        }
+        let mut start = 0;
+        let mut folded: Option<Expression> = None;
+        let mut pending_op = None;
+        for &(position, length, chain_op) in &chain {
+            let operand_src = expr[start..position].trim();
+            let operand = match parse_expression(operand_src, span, context, operand_depth) {
                 Ok(e) => e,
                 Err(e) => return Some(Err(e)),
             };
             if let Some(error) =
-                unparenthesized_yield_binary_operand(last_src, &last, span, context)
+                unparenthesized_yield_binary_operand(operand_src, &operand, span, context)
             {
                 return Some(Err(error));
             }
-            return Some(Ok(Expression::Binary {
-                operator: pending_op.expect("a chain has at least two operators"),
-                left: Box::new(folded.expect("a chain has at least two operands")),
-                right: Box::new(last),
-            }));
+            folded = Some(match (folded, pending_op) {
+                (Some(left), Some(previous)) => Expression::Binary {
+                    operator: previous,
+                    left: Box::new(left),
+                    right: Box::new(operand),
+                },
+                _ => operand,
+            });
+            pending_op = Some(chain_op);
+            start = position + length;
         }
+        let last_src = expr[start..].trim();
+        let last = match parse_expression(last_src, span, context, operand_depth) {
+            Ok(e) => e,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Some(error) = unparenthesized_yield_binary_operand(last_src, &last, span, context) {
+            return Some(Err(error));
+        }
+        return Some(Ok(Expression::Binary {
+            operator: pending_op.expect("a chain has at least two operators"),
+            left: Box::new(folded.expect("a chain has at least two operands")),
+            right: Box::new(last),
+        }));
     }
     let lhs_src = expr[..best_pos].trim();
     let rhs_src = expr[best_pos + best_len..].trim();
@@ -10078,7 +9937,7 @@ fn has_top_level_logical_and_or(text: &str) -> bool {
     while i < bytes.len() {
         let b = bytes[i];
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(text, i);
             i += 1;
             continue;
         }
@@ -10866,7 +10725,7 @@ fn scan_postfix_boundaries(expr: &str) -> PostfixBoundaries {
 
     for (i, &b) in bytes.iter().enumerate() {
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(expr, i);
             if !quotes.active()
                 && let Some(start) = open_template.take()
             {
@@ -11679,7 +11538,7 @@ fn find_top_level_template_start(s: &str) -> Option<usize> {
 
     for (index, ch) in s.char_indices() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, s, index);
             continue;
         }
         if ch == '/' && quotes.open_regex_at(s, index) {
@@ -11726,7 +11585,7 @@ fn find_first_top_level_paren_pair(s: &str) -> Option<(usize, usize)> {
     while i < bytes.len() {
         let b = bytes[i];
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(s, i);
             i += 1;
             continue;
         }
@@ -12407,7 +12266,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 
     for (i, &b) in bytes.iter().enumerate() {
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(s, i);
             if !quotes.active() {
                 // The closed literal is an operand: a following `/` divides.
                 last_significant = Some(')');
@@ -12446,6 +12305,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
                         last_significant,
                         trailing_identifier.as_str(),
                         next,
+                        &s[..i],
                     )
                 {
                     in_regex = true;
@@ -13295,6 +13155,7 @@ fn regex_literal_len_at(expr: &str, slash: usize) -> Option<usize> {
             before.chars().next_back(),
             &before[identifier_start..],
             None,
+            before,
         )
     {
         return None;
@@ -14473,7 +14334,7 @@ fn extract_balanced(s: &str, open_char: char, close_char: char) -> Option<(&str,
     let mut quotes = QuoteState::default();
     for (i, &b) in bytes.iter().enumerate() {
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(s, i);
             continue;
         }
         if b == b'/' && quotes.open_regex_at(s, i) {
@@ -15591,7 +15452,7 @@ fn find_top_level_else(s: &str) -> Option<usize> {
     while i < bytes.len() {
         let b = bytes[i];
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(s, i);
             i += 1;
             continue;
         }
@@ -15763,7 +15624,7 @@ fn split_for_header(header: &str) -> Option<(&str, &str, &str)> {
     while i < bytes.len() {
         let b = bytes[i];
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(header, i);
             i += 1;
             continue;
         }
@@ -15813,7 +15674,7 @@ fn has_top_level_in_operator(text: &str) -> bool {
     let mut last_significant = 0u8;
     for (i, &b) in bytes.iter().enumerate() {
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(text, i);
             continue;
         }
         if b == b'/' && quotes.open_regex_at(text, i) {
@@ -15857,7 +15718,7 @@ fn has_top_level_semicolon(text: &str) -> bool {
     let mut quotes = QuoteState::default();
     for (i, &b) in bytes.iter().enumerate() {
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(text, i);
             continue;
         }
         if b == b'/' && quotes.open_regex_at(text, i) {
@@ -16423,7 +16284,7 @@ fn find_for_in_of_keyword(header: &str) -> Option<(&'static str, usize)> {
     let mut quotes = QuoteState::default();
     for (i, &b) in bytes.iter().enumerate() {
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(header, i);
             continue;
         }
         if (b == b'/' && quotes.open_regex_at(header, i)) || quotes.open(b) {
@@ -16480,7 +16341,7 @@ fn find_top_level_keyword(src: &str, keyword: &str) -> Option<usize> {
     while i < bytes.len() {
         let b = bytes[i];
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(src, i);
         } else if !(b == b'/' && quotes.open_regex_at(src, i)) && !quotes.open(b) {
             match b {
                 b'(' => depth_paren += 1,
@@ -16677,7 +16538,7 @@ fn first_top_level_byte(text: &str, target: u8) -> Option<usize> {
     let mut quotes = QuoteState::default();
     for (index, &byte) in bytes.iter().enumerate() {
         if quotes.active() {
-            quotes.advance(byte);
+            quotes.advance(text, index);
             continue;
         }
         if byte == b'/' && quotes.open_regex_at(text, index) {
@@ -17164,7 +17025,7 @@ fn split_at_next_case(s: &str) -> (&str, &str) {
     while i < bytes.len() {
         let b = bytes[i];
         if quotes.active() {
-            quotes.advance(b);
+            quotes.advance(s, i);
             i += 1;
             continue;
         }
@@ -18307,7 +18168,7 @@ fn split_class_field_asi(text: &str) -> (&str, Option<&str>) {
     let mut has_initializer = false;
     for (index, ch) in text.char_indices() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, text, index);
             continue;
         }
         if ch == '/' && quotes.open_regex_at(text, index) {
@@ -18861,7 +18722,7 @@ fn split_class_members(body: &str) -> Vec<&str> {
 
     for (i, ch) in body.char_indices() {
         if quotes.active() {
-            quotes.advance_char(ch);
+            quotes.advance_char(ch, body, i);
             continue;
         }
         if in_identifier_escape {

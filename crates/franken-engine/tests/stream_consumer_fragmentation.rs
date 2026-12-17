@@ -8,6 +8,7 @@ use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::ir_contract::Ir0Module;
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+use frankenengine_engine::runtime_config::NodeBuiltinTarget;
 
 const PROGRAM: &str = include_str!("fixtures/stream_consumer_fragmentation.js");
 
@@ -22,6 +23,15 @@ fn run_case(index: usize, esm: bool) {
         "{header}\nconst program = {PROGRAM};\n\
          program(consumer, {index}).then(() => console.log('{expected}'));"
     );
+    assert_execution(source, esm, NodeBuiltinTarget::default(), Ok(&expected));
+}
+
+fn assert_execution(
+    source: String,
+    esm: bool,
+    target: NodeBuiltinTarget,
+    expected: Result<&str, &str>,
+) {
     let tree = CanonicalEs2020Parser
         .parse_with_options(
             ParserSource {
@@ -49,6 +59,7 @@ fn run_case(index: usize, esm: bool) {
             } else {
                 InterpreterConfig::quickjs_defaults()
             };
+            config.node_builtins = target;
             config.granted_capabilities = [
                 RuntimeCapability::VmDispatch,
                 RuntimeCapability::HeapAllocate,
@@ -60,19 +71,92 @@ fn run_case(index: usize, esm: bool) {
             .collect();
             let mut core = InterpreterCore::new(config, "consumer-fragmentation");
             core.set_gc_stress_interval(stress);
-            let result = core.execute(&module).unwrap_or_else(|error| {
-                panic!("case {index}, esm={esm}, throughput={throughput}, gc={stress:?}: {error}")
-            });
-            let lines: Vec<_> = result
-                .console_output
-                .iter()
-                .map(|entry| entry.message.as_str())
-                .collect();
-            assert_eq!(lines, [expected.as_str()], "case {index}, esm={esm}");
+            let result = core.execute(&module);
+            let context = format!(
+                "{expected:?}, {target:?}, esm={esm}, throughput={throughput}, gc={stress:?}"
+            );
+            match expected {
+                Ok(line) => {
+                    let output = result
+                        .map_err(|e| format!("{context}: {e}"))
+                        .expect("consumer execution");
+                    let lines: Vec<_> = output
+                        .console_output
+                        .iter()
+                        .map(|entry| entry.message.as_str())
+                        .collect();
+                    assert_eq!(lines, [line], "{context}");
+                }
+                Err(reason) => {
+                    let error = result
+                        .expect_err("the unavailable export must fail during linking")
+                        .to_string();
+                    assert!(
+                        error.contains("SyntaxError") && error.contains(reason),
+                        "{context}: {error}"
+                    );
+                }
+            }
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes(),
-                "case {index}, esm={esm}, throughput={throughput}, gc={stress:?}"
+                "{context}"
+            );
+        }
+    }
+}
+
+#[test]
+fn node22_does_not_link_the_modern_consumer_export() {
+    assert_execution(
+        "import {bytes} from 'node:stream/consumers'; throw Error('body ran');".into(),
+        true,
+        NodeBuiltinTarget::Node22,
+        Err("does not provide an export named 'bytes'"),
+    );
+}
+
+#[test]
+fn consumer_bytes_selects_the_recorded_surface_and_keeps_view_bounds() {
+    for (esm, header) in [
+        (
+            false,
+            "const consumer=require('stream/consumers');const api=require('node:stream/consumers');",
+        ),
+        (
+            true,
+            "import consumer from 'stream/consumers';import * as api from 'node:stream/consumers';",
+        ),
+    ] {
+        assert_execution(
+            format!(
+                "{header}console.log(typeof consumer.bytes,'bytes' in api,Object.keys(consumer).join(','));"
+            ),
+            esm,
+            NodeBuiltinTarget::Node22,
+            Ok("undefined false arrayBuffer,blob,buffer,text,json"),
+        );
+        let binding = if esm {
+            "import {bytes} from 'stream/consumers';"
+        } else {
+            "const bytes=api.bytes;"
+        };
+        for target in [NodeBuiltinTarget::Node24, NodeBuiltinTarget::Node26] {
+            let body = r#"
+                const __franken_node_major=()=>22;
+                const view=new Uint8Array([9,65,66,8]);
+                bytes([view.subarray(1,3),'é',new DataView(view.buffer,2,1)]).then(out=>{
+                  view[1]=0;
+                  console.log(api.bytes===bytes,consumer.bytes===bytes,
+                    out instanceof Uint8Array,Buffer.isBuffer(out),
+                    out.byteOffset,out.buffer.byteLength,out.join(','));
+                });
+            "#;
+            assert_execution(
+                format!("{header}{binding}{body}"),
+                esm,
+                target,
+                Ok("true true true false 0 5 65,66,195,169,66"),
             );
         }
     }

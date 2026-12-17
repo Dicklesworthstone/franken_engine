@@ -16531,6 +16531,10 @@ impl InterpreterCore {
         if native == NativeBuiltinModule::UtilTypes && !self.config.node_builtins.has_binary16() {
             names.retain(|name| *name != "isFloat16Array");
         }
+        if native == NativeBuiltinModule::StreamConsumers && self.config.node_builtins.major() < 24
+        {
+            names.retain(|name| *name != "bytes");
+        }
         names
     }
 
@@ -16874,7 +16878,7 @@ impl InterpreterCore {
             ],
             NativeBuiltinModule::StreamPromises => vec!["pipeline", "finished"],
             NativeBuiltinModule::StreamConsumers => {
-                vec!["arrayBuffer", "blob", "buffer", "text", "json"]
+                vec!["arrayBuffer", "blob", "buffer", "bytes", "text", "json"]
             }
             NativeBuiltinModule::StreamWeb => vec![
                 "ReadableStream",

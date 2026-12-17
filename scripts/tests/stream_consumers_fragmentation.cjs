@@ -15,6 +15,7 @@ const source = fs.readFileSync(filename, 'utf8');
 function candidate(Decoder = TextDecoder) {
   const stats = { pushes: 0, joins: 0, maxArrayLength: 0, maxJoinInputUnits: 0, totalJoinInputUnits: 0 };
   const context = vm.createContext({ Blob, Buffer, TextDecoder: Decoder,
+    __franken_node_major: () => Number(process.versions.node.split('.')[0]),
     observePush(length) { stats.pushes++; stats.maxArrayLength = Math.max(stats.maxArrayLength, length); },
     observeJoin(length, units) {
       stats.joins++; stats.totalJoinInputUnits += units; stats.maxJoinInputUnits = Math.max(stats.maxJoinInputUnits, units);
@@ -176,7 +177,8 @@ test('concurrent consumers never share fragments or decoder state', async () => 
   assert.deepEqual(await Promise.all([api.text(a()), api.text(b())]), ['€', 'X😀']);
 });
 test('captured array helpers ignore replacement after initialization', async () => {
-  const context = vm.createContext({ Blob, Buffer, TextDecoder });
+  const context = vm.createContext({ Blob, Buffer, TextDecoder,
+    __franken_node_major: () => Number(process.versions.node.split('.')[0]) });
   const api = vm.runInContext(source, context, { filename });
   vm.runInContext(`Array.prototype.push = Array.prototype.join = function () { throw Error('replaced'); };`, context);
   assert.equal(await api.text(repeated('x', 257)), 'x'.repeat(257));

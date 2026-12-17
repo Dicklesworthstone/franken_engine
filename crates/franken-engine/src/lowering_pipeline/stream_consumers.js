@@ -6,6 +6,7 @@
   const BlobClass = Blob;
   const blobArrayBuffer = BlobClass.prototype.arrayBuffer;
   const BufferClass = Buffer;
+  const Bytes = Uint8Array;
   const bufferFrom = BufferClass.from;
   const Decoder = TextDecoder;
   const decode = Decoder.prototype.decode;
@@ -55,6 +56,12 @@
     // The returned ArrayBuffer is fresh and private; expose its bytes through
     // a Buffer view rather than copying the collected payload a second time.
     return apply(bufferFrom, BufferClass, [await arrayBuffer(stream)]);
+  }
+
+  async function bytes(stream) {
+    // The collector already owns the complete, fresh byte window. Building
+    // a Uint8Array over it preserves the view class with no payload copy.
+    return new Bytes(await arrayBuffer(stream));
   }
 
   async function text(stream) {
@@ -108,5 +115,8 @@
     return parse(await text(stream));
   }
 
+  if (__franken_node_major() >= 24) {
+    return { arrayBuffer: arrayBuffer, blob: blob, buffer: buffer, bytes: bytes, text: text, json: json };
+  }
   return { arrayBuffer: arrayBuffer, blob: blob, buffer: buffer, text: text, json: json };
 })()

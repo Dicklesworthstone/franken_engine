@@ -318,12 +318,14 @@ mod tests {
             "%ForAwaitTypeError",
         ];
         let mut expected_free = expected.clone();
+        expected_free.insert("__franken_node_major".into());
         expected_free.extend(for_await_intrinsics.into_iter().map(str::to_string));
         assert_eq!(
             free_names(&mut parse_module_source(PureModule::StreamConsumers).expect("parses")),
             expected_free
         );
         let mut expected_protected = BTreeSet::from(["globalThis".to_string()]);
+        expected_protected.insert("%NodeBuiltinMajor".into());
         expected_protected.extend(for_await_intrinsics.into_iter().map(str::to_string));
         assert_eq!(
             free_names(

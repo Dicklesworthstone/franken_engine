@@ -337,10 +337,11 @@ const STREAM_PLACEHOLDERS: [(&str, &str); 8] = [
 ];
 
 // These are canonical private dependencies, not ambient require or host I/O.
-const READLINE_PLACEHOLDERS: [(&str, &str); 3] = [
+const PROFILE_PLACEHOLDERS: [(&str, &str); 1] = [("__franken_node_major", "%NodeBuiltinMajor")];
+
+const READLINE_PLACEHOLDERS: [(&str, &str); 2] = [
     ("__franken_readline_events", EVENTS_MODULE_BINDING),
     ("__franken_readline_decoder", STRING_DECODER_MODULE_BINDING),
-    ("__franken_node_major", "%NodeBuiltinMajor"),
 ];
 
 /// Recognize a literal pure-builtin request before resolving the `require`
@@ -516,7 +517,7 @@ const VM_GLOBALS: [&str; 2] = ["EvalError", "TypeError"];
 
 const BUFFER_GLOBALS: [&str; 5] = ["Blob", "Buffer", "File", "TextDecoder", "process"];
 
-const STREAM_CONSUMERS_GLOBALS: [&str; 8] = [
+const STREAM_CONSUMERS_GLOBALS: [&str; 9] = [
     "Array",
     "Blob",
     "Buffer",
@@ -525,6 +526,7 @@ const STREAM_CONSUMERS_GLOBALS: [&str; 8] = [
     "Reflect",
     "Symbol",
     "TextDecoder",
+    "Uint8Array",
 ];
 
 const WEB_STREAMS_GLOBALS: [&str; 27] = [
@@ -1930,6 +1932,7 @@ impl Walk for ModuleRenamer {
                 .chain(ASSERT_PLACEHOLDERS.iter())
                 .chain(TIMERS_PLACEHOLDERS.iter())
                 .chain(STREAM_PLACEHOLDERS.iter())
+                .chain(PROFILE_PLACEHOLDERS.iter())
                 .chain(READLINE_PLACEHOLDERS.iter())
                 .chain(BUFFER_PLACEHOLDERS.iter())
                 .chain(QUERYSTRING_PLACEHOLDERS.iter())

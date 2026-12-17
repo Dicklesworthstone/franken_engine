@@ -39,7 +39,8 @@ const methods = ['text', 'json', 'blob', 'arrayBuffer', 'buffer'];
 const binary = methods.slice(2);
 
 function realm(overrides = {}, initialize = true) {
-  const context = vm.createContext({ Blob, Buffer, TextDecoder, ...overrides });
+  const context = vm.createContext({ Blob, Buffer, TextDecoder,
+    __franken_node_major: () => Number(process.versions.node.split('.')[0]), ...overrides });
   function load() { return vm.runInContext(source, context, { filename: sourcePath }); }
   return { context, load, api: initialize ? load() : undefined };
 }

@@ -19,6 +19,7 @@ fn readline_source_uses_only_declared_globals_and_shared_private_dependencies() 
     let names: BTreeSet<String> = READLINE_GLOBALS.iter().map(|name| (*name).into()).collect();
     let mut expected = names.clone();
     expected.extend(READLINE_PLACEHOLDERS.iter().map(|(name, _)| (*name).into()));
+    expected.extend(PROFILE_PLACEHOLDERS.iter().map(|(name, _)| (*name).into()));
     let mut pristine = parse_module_source(PureModule::Readline).expect("canonical parser");
     assert_eq!(super::tests::free_names(&mut pristine), expected);
     let mut protected = module_source(&names, PureModule::Readline).expect("protect guest globals");

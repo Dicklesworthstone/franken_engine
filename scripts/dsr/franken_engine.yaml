@@ -64,6 +64,7 @@ checks:
     scripts/tests/stream_abort_signal.cjs
     scripts/tests/stream_blob_sources.cjs
     scripts/tests/stream_constructor_signals.cjs
+    scripts/tests/stream_consumers.cjs
     scripts/tests/stream_consumers_fragmentation.cjs
     scripts/tests/stream_consumers_isolation.cjs
     scripts/tests/stream_duplex_pairs.cjs
@@ -97,7 +98,7 @@ checks:
   - bash scripts/e2e/run_all_canonical_demos_offline.sh
   - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo check --locked --workspace --all-targets
   - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
-  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --test m1_check_run_soundness_integration --test fs_direct_calls --test default_host_effect_guardplane_bd_9vouw_7 --test ifc_label_propagation --test causation_graph_schema --test forensic_query_api --test forensic_causation_operator --test workspace_portability_integration --test baseline_interpreter_conformance --test attested_execution_cell_conformance_integration --test attested_execution_cell_integration --test attested_execution_cell_enrichment_integration --test attested_execution_cell_edge_cases --test path_namespace_values --test path_builtin_bd_tu0c3 --test buffer_validation --test fs_file_web_streams --test web_stream_bytes --test for_await_protocol --test frankenctl_run_commonjs_bd_rff5g --test runtime_module_resolver_execution --test stream_pipeline_values --test readline_module --test readline_delimiters --test readline_fragmentation
+  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --test m1_check_run_soundness_integration --test fs_direct_calls --test default_host_effect_guardplane_bd_9vouw_7 --test ifc_label_propagation --test causation_graph_schema --test forensic_query_api --test forensic_causation_operator --test workspace_portability_integration --test baseline_interpreter_conformance --test attested_execution_cell_conformance_integration --test attested_execution_cell_integration --test attested_execution_cell_enrichment_integration --test attested_execution_cell_edge_cases --test path_namespace_values --test path_builtin_bd_tu0c3 --test buffer_validation --test fs_file_web_streams --test web_stream_bytes --test for_await_protocol --test frankenctl_run_commonjs_bd_rff5g --test runtime_module_resolver_execution --test stream_pipeline_values --test readline_module --test readline_delimiters --test readline_fragmentation --test stream_consumer_fragmentation
   - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --features governance-surfaces --test persistence_homology --test frankentui_adapter_similar_incidents --test swarm_execution_queue_runner_conformance_integration --test swarm_execution_queue_runner_integration -j 1
 
 artifact_naming: "${name}-${version}-${os}-${arch}"

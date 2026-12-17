@@ -9,15 +9,38 @@ const vm = require('node:vm');
 const { Readable } = require('node:stream');
 const native = require('node:stream/consumers');
 const source = fs.readFileSync(path.join(__dirname, '../../crates/franken-engine/src/lowering_pipeline/stream_consumers.js'), 'utf8');
-const fresh = () => vm.runInThisContext(source, { filename: 'stream_consumers.js' });
+const [major, minor] = process.versions.node.split('.').map(Number);
+const factory = vm.compileFunction('return ' + source, ['__franken_node_major'], { filename: 'stream_consumers.js' });
+const fresh = (target = major) => factory(() => target);
 const candidate = fresh();
 const lanes = { candidate, node: native };
 const timeout = { timeout: 3000 };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+const originalNames = ['arrayBuffer', 'blob', 'buffer', 'text', 'json'];
+const currentNames = ['arrayBuffer', 'blob', 'buffer', 'bytes', 'text', 'json'];
+// The engine's Node 24 profile tracks the current 24.x line. The native
+// module first added bytes in v24.14.0 and v25.6.0.
+const referenceBytes = major >= 26 || (major === 25 && minor >= 6) || (major === 24 && minor >= 14);
+test('recorded consumer targets have distinct, exact public surfaces', () => {
+  const legacy = fresh(22);
+  assert.deepEqual(Object.keys(legacy), originalNames);
+  assert.equal('bytes' in legacy, false);
+  for (const target of [24, 26]) {
+    const api = fresh(target);
+    assert.deepEqual(Object.keys(api), currentNames);
+    const property = Object.getOwnPropertyDescriptor(api, 'bytes');
+    assert.equal(api.bytes.name, 'bytes');
+    assert.equal(api.bytes.length, 1);
+    assert.deepEqual(property, {value:api.bytes, writable:true, enumerable:true, configurable:true});
+  }
+});
+
 for (const [name, consumers] of Object.entries(lanes)) {
+  const hasBytes = name === 'node' ? referenceBytes : major >= 24;
   test(`${name}: exact public exports and empty results`, timeout, async () => {
-    assert.deepEqual(Object.keys(consumers), ['arrayBuffer', 'blob', 'buffer', 'text', 'json']);
+    assert.deepEqual(Object.keys(consumers), hasBytes ? currentNames : originalNames);
+    if (hasBytes) assert.deepEqual(await consumers.bytes([]), new Uint8Array(0));
     assert.equal((await consumers.arrayBuffer([])).byteLength, 0);
     const blob = await consumers.blob([]);
     assert(blob instanceof Blob); assert.equal(blob.size, 0); assert.equal(blob.type, '');
@@ -33,6 +56,7 @@ for (const [name, consumers] of Object.entries(lanes)) {
     const expected = Buffer.concat([Buffer.from('ABCD'), Buffer.from('\u{1f600}')]);
     assert.deepEqual(Buffer.from(await consumers.arrayBuffer(chunks)), expected);
     assert.deepEqual(await consumers.buffer(chunks), expected);
+    if (hasBytes) assert.deepEqual(await consumers.bytes(chunks), new Uint8Array(expected));
     const result = await consumers.blob(chunks);
     assert.deepEqual(Buffer.from(await result.arrayBuffer()), expected);
     bytes.fill(0);
@@ -45,6 +69,7 @@ for (const [name, consumers] of Object.entries(lanes)) {
       const view = new Type(storage, 8, Type === DataView ? 8 : 8 / Type.BYTES_PER_ELEMENT);
       new Uint8Array(storage).set(Buffer.from('abcdefgh'), 8);
       assert.deepEqual(await consumers.buffer([view]), Buffer.from('abcdefgh'), Type.name);
+      if (hasBytes) assert.deepEqual(await consumers.bytes([view]), new Uint8Array(Buffer.from('abcdefgh')), Type.name);
       assert.equal(await consumers.text([view]), 'abcdefgh', Type.name);
     }
   });
@@ -125,6 +150,32 @@ for (const [name, consumers] of Object.entries(lanes)) {
     assert.equal(await consumers.text(fragmented()), 'a\u00e9'.repeat(count / 2));
   });
 }
+
+test('byte collection owns the selected bytes and propagates the producer error', timeout, async () => {
+  const profiles = [fresh(24), fresh(26)];
+  if (referenceBytes) profiles.push(native);
+  for (const api of profiles) {
+    const input = Uint8Array.of(9,65,66,8);
+    const pieces = [input.subarray(1,3),'é',new DataView(input.buffer,2,1),new Blob(['y'])];
+    const result = await api.bytes(Readable.from(pieces));
+    input.fill(0);
+    assert.deepEqual(result, Uint8Array.of(65,66,195,169,66,121));
+    assert.equal(result.constructor, Uint8Array);
+    assert.equal(Buffer.isBuffer(result), false);
+    assert.equal(result.byteOffset, 0);
+    assert.equal(result.buffer.byteLength, 6);
+    const error = Error('upstream');
+    let closed = 0;
+    async function* source() { try { yield 'partial'; throw error; } finally { closed++; } }
+    await assert.rejects(api.bytes(source()), e=>e===error);
+    assert.equal(closed, 1);
+  }
+});
+test('byte collection does not dispatch through replaceable public consumers', timeout, async () => {
+  const api = fresh(26);
+  api.arrayBuffer = api.blob = api.buffer = () => { throw Error('public method'); };
+  assert.deepEqual(await api.bytes(['abc']), Uint8Array.of(97,98,99));
+});
 
 test('candidate: captured decoder/parser and binary methods survive public replacement', timeout, async () => {
   const consumers = fresh();

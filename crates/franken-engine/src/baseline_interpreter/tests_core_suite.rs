@@ -680,7 +680,7 @@ fn compact_tier1_number_arithmetic_matches_tier_r_bits_and_aliases() {
     ];
     for opcode in [Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Mod] {
         for (left, right) in &pairs {
-            for dst in 0..=2 {
+            for (dst, labelled) in (0..=2).flat_map(|dst| [(dst, false), (dst, true)]) {
                 let module = test_module(vec![
                     compact_number_test_instruction(opcode, dst, 1, 2),
                     Ir3Instruction::Return { value: dst },
@@ -690,6 +690,10 @@ fn compact_tier1_number_arithmetic_matches_tier_r_bits_and_aliases() {
                     let mut core = quickjs_test_core();
                     core.set_reg(1, left.clone());
                     core.set_reg(2, right.clone());
+                    if labelled {
+                        core.set_register_label(1, Label::Internal).unwrap();
+                        core.set_register_label(2, Label::Confidential).unwrap();
+                    }
                     let result = core
                         .execute_with_trace_handoff(
                             &module,
@@ -705,7 +709,13 @@ fn compact_tier1_number_arithmetic_matches_tier_r_bits_and_aliases() {
                 // distinguishes negative zero, not just numeric equality.
                 assert_execution_semantics_equal(&compact, &baseline);
                 let is_nan = matches!(&baseline.value, Value::Float(value) if value.is_nan());
-                let expected_specializations = u64::from(!is_nan);
+                let expected_specializations = u64::from(!is_nan && !labelled);
+                if labelled {
+                    assert_eq!(
+                        compact_core.get_register_label(dst).unwrap(),
+                        &Label::Confidential
+                    );
+                }
                 assert_eq!(
                     compact.tier_i_specialized_instructions_executed, expected_specializations,
                     "{opcode:?}, {left:?}, {right:?}, dst={dst}"
@@ -783,6 +793,7 @@ fn compact_tier1_number_comparisons_and_bitwise_match_tier_r() {
                 if secret {
                     core.set_register_label(2, Label::Secret).unwrap();
                 }
+                assert!(core.compact_number_operands(dst, 1, 2).is_some());
                 let result = core
                     .run_loop_labeled_with_compact_tier1(
                         &module,
@@ -886,6 +897,11 @@ fn compact_tier1_number_labelled_writes_preserve_aliases_and_budget() {
                         if denied {
                             core.config.max_total_memory_bytes = core.estimated_memory_bytes() - 1;
                         }
+                        assert_eq!(
+                            core.compact_number_operands(dst, 1, 2).is_some(),
+                            !denied && dst != 0 && !matches!(&right, Label::Custom { .. }),
+                            "{opcode:?} dst={dst} rhs={right:?} context={context:?}"
+                        );
                         let result = core
                             .run_loop_labeled_with_compact_tier1(&module, compact.then_some(&plan));
                         if denied {
@@ -930,6 +946,118 @@ fn compact_tier1_number_labelled_writes_preserve_aliases_and_budget() {
 }
 
 #[test]
+fn compact_number_write_joins_callback_and_operand_labels_before_aliasing() {
+    let custom = Label::Custom {
+        level: 1,
+        name: "invoice".into(),
+    };
+    let module = test_module(vec![
+        Ir3Instruction::Lt {
+            dst: 2,
+            lhs: 1,
+            rhs: 2,
+        },
+        Ir3Instruction::Return { value: 2 },
+    ]);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    use Label::{Confidential, Internal, Public, Secret, TopSecret};
+    for (left, right, context, winner, eligible) in [
+        (Public, Public, Public, Public, true),
+        (Public, Public, Internal, Internal, true),
+        (Internal, Secret, Confidential, Secret, true),
+        (TopSecret, Internal, Confidential, TopSecret, true),
+        (Confidential, Secret, TopSecret, TopSecret, true),
+        (custom.clone(), Secret, Public, Secret, false),
+        (TopSecret, Public, custom.clone(), TopSecret, false),
+        (Public, Internal, custom.clone(), custom, false),
+    ] {
+        let run = |compact: bool| {
+            let mut core = quickjs_test_core();
+            core.set_reg(1, Value::Int(-2));
+            core.set_reg(2, Value::Float(Float64::new(-1.5)));
+            core.set_register_label(1, left.clone()).unwrap();
+            core.set_register_label(2, right.clone()).unwrap();
+            core.active_inline_callback_context_label = Some(context.clone());
+            core.sync_estimated_memory_bytes().unwrap();
+            if eligible {
+                core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+            }
+            assert_eq!(core.compact_number_operands(2, 1, 2).is_some(), eligible);
+            let result = core
+                .run_loop_labeled_with_compact_tier1(&module, compact.then_some(&plan))
+                .unwrap();
+            assert_eq!(result.value, Value::Bool(true));
+            assert_eq!(result.label, winner);
+            assert_eq!(core.get_register_label(1).unwrap(), &left);
+            assert_eq!(core.get_register_label(2).unwrap(), &winner);
+            assert_eq!(core.tier_i_specialized_instructions_executed, 0);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            core
+        };
+        let compact = run(true);
+        let reference = run(false);
+        assert_eq!(compact.registers.value, reference.registers.value);
+        assert_eq!(compact.register_labels, reference.register_labels);
+        assert_eq!(compact.seed_epoch, reference.seed_epoch);
+        assert_eq!(
+            compact.instructions_executed,
+            reference.instructions_executed
+        );
+        assert_eq!(
+            compact.estimated_memory_bytes(),
+            reference.estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn compact_number_uses_the_active_argument_instead_of_an_adjacent_frame() {
+    let module = test_module(vec![
+        Ir3Instruction::BitXor {
+            dst: 1,
+            lhs: 1,
+            rhs: 8,
+        },
+        Ir3Instruction::Return { value: 1 },
+    ]);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    for compact in [true, false] {
+        let mut core = quickjs_test_core();
+        core.config.max_registers = 8;
+        core.register_base = 3;
+        core.set_reg(1, Value::Int(31));
+        core.set_reg(4, Value::Int(9));
+        core.set_reg(11, Value::Int(100));
+        core.set_register_label(1, Label::Internal).unwrap();
+        assert!(core.compact_number_operands(1, 1, 1).is_some());
+        assert!(core.compact_number_operands(8, 1, 1).is_none());
+        assert!(core.compact_number_operands(1, 1, 8).is_none());
+        assert!(core.compact_number_operands(1, 8, 1).is_none());
+        let missing = Err(InterpreterError::RegisterOutOfBounds {
+            register: 8,
+            max: 8,
+        });
+        assert_eq!(core.read_reg_ref(8), missing);
+        let depth = core.install_argument_overflow(vec![Value::Int(3)], vec![Label::Secret], 0);
+        assert!(core.compact_number_operands(1, 1, 8).is_none());
+        let result = core
+            .run_loop_labeled_with_compact_tier1(&module, compact.then_some(&plan))
+            .unwrap();
+        assert_eq!(result.value, Value::Int(10));
+        assert_eq!(result.label, Label::Secret);
+        assert_eq!(core.registers[1], Value::Int(31));
+        assert_eq!(core.registers[4], Value::Int(10));
+        assert_eq!(core.registers[11], Value::Int(100));
+        assert_eq!(core.tier_i_specialized_instructions_executed, 0);
+        core.restore_argument_overflow(depth);
+        assert_eq!(core.read_reg_ref(8), missing);
+    }
+}
+
+#[test]
 fn compact_tier1_number_staged_array_converts_before_comparison_and_subtraction() {
     let module = test_module(vec![
         Ir3Instruction::Eq {
@@ -955,6 +1083,8 @@ fn compact_tier1_number_staged_array_converts_before_comparison_and_subtraction(
             vec![Label::Internal, Label::Secret],
             0,
         );
+        assert!(core.compact_number_operands(1, 9, 8).is_none());
+        assert!(core.compact_number_operands(2, 8, 9).is_none());
         let result = core
             .run_loop_labeled_with_compact_tier1(&module, compact.then_some(&plan))
             .expect("numeric conversion of a staged singleton array");
@@ -1074,10 +1204,17 @@ fn compact_tier1_number_arithmetic_keeps_accounted_fallbacks() {
             let mut baseline = make_core();
             let before_epoch = compact.seed_epoch;
             let before_registers = compact.registers.value.clone();
-            assert!(
+            // Some(None) would incorrectly admit a Public specialization.
+            // Only the built-in source and the callback allow a labelled
+            // static write. The remaining cases need the full transaction.
+            assert_eq!(
                 compact
-                    .compact_public_number_arithmetic(0, 1, 2, opcode)
-                    .is_none(),
+                    .compact_number_operands(0, 1, 2)
+                    .map(|pair| pair.contextual_label),
+                match fallback {
+                    0 | 4 => Some(Some(&Label::Secret)),
+                    _ => None,
+                },
                 "{opcode:?} fallback {fallback}"
             );
             assert_eq!(compact.seed_epoch, before_epoch);
@@ -1107,6 +1244,54 @@ fn compact_tier1_number_arithmetic_keeps_accounted_fallbacks() {
                 compact.estimated_memory_bytes(),
                 compact.recompute_estimated_memory_bytes()
             );
+        }
+    }
+}
+
+#[test]
+fn compact_labelled_step_preserves_safe_integer_boundaries_and_negative_zero() {
+    for (instruction, input, expected) in [
+        (
+            Ir3Instruction::Inc { dst: 1, src: 1 },
+            Value::Int(7),
+            Value::Int(8),
+        ),
+        (
+            Ir3Instruction::Dec { dst: 1, src: 1 },
+            Value::Int(0),
+            Value::Int(-1),
+        ),
+        (
+            Ir3Instruction::Inc { dst: 1, src: 1 },
+            Value::Int(MAX_SAFE_INTEGER),
+            Value::Float(Float64::new(9_007_199_254_740_992.0)),
+        ),
+        (
+            Ir3Instruction::Dec { dst: 1, src: 1 },
+            Value::Int(MIN_SAFE_INTEGER),
+            Value::Float(Float64::new(-9_007_199_254_740_992.0)),
+        ),
+        (
+            Ir3Instruction::Inc { dst: 1, src: 1 },
+            Value::Float(Float64::new(-0.0)),
+            Value::Int(1),
+        ),
+    ] {
+        let module = test_module(vec![instruction, Ir3Instruction::Return { value: 1 }]);
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        for compact in [true, false] {
+            let mut core = quickjs_test_core();
+            core.set_reg(1, input.clone());
+            core.set_register_label(1, Label::Internal).unwrap();
+            core.active_inline_callback_context_label = Some(Label::Secret);
+            let result = core
+                .run_loop_labeled_with_compact_tier1(&module, compact.then_some(&plan))
+                .unwrap();
+            assert_eq!(result.value, expected);
+            assert_eq!(result.label, Label::Secret);
+            assert_eq!(core.get_register_label(1).unwrap(), &Label::Secret);
+            assert_eq!(core.tier_i_specialized_instructions_executed, 0);
+            assert_eq!(core.instructions_executed, 2);
         }
     }
 }

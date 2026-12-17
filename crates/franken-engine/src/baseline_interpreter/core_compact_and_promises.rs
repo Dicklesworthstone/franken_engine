@@ -406,6 +406,15 @@ enum CompactNumber {
     Float(f64),
 }
 
+/// Borrow the effective label until the operator commits. Only a Public
+/// pair outside a callback or method context counts as a specialization.
+pub(super) struct CompactNumberOperands<'a> {
+    left: CompactNumber,
+    right: CompactNumber,
+    slot: StaticWriteSlot,
+    pub(super) contextual_label: Option<&'a Label>,
+}
+
 impl CompactNumber {
     fn from_value(value: &Value) -> Option<Self> {
         match value {
@@ -516,68 +525,22 @@ impl InterpreterCore {
             Op::GetProperty | Op::GetPropertyStatic => {
                 unreachable!("property reads are checked and committed before scalar operations")
             }
-            Op::Add => {
-                if let Some((result, slot)) =
-                    self.compact_public_number_arithmetic(dst, lhs, rhs, Op::Add)
-                {
-                    self.write_static_slot(slot, result);
-                    self.record_tier_i_specialization();
-                } else {
-                    let _bigint_peak = self.preflight_bigint_add(dst, lhs, rhs)?;
+            opcode @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod) => {
+                if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
+                    Self::compact_number_arithmetic(left, right, opcode)
+                }) {
+                    if opcode == Op::Add {
+                        let _bigint_peak = self.preflight_bigint_add(dst, lhs, rhs)?;
+                    }
                     let result_label = self.binary_operation_label(lhs, rhs)?;
-                    let result = self.eval_add(Some(module), lhs, rhs)?;
-                    self.write_reg_with_label(dst, result, result_label)?;
-                }
-                self.ip += 1;
-            }
-            Op::Sub => {
-                if let Some((result, slot)) =
-                    self.compact_public_number_arithmetic(dst, lhs, rhs, Op::Sub)
-                {
-                    self.write_static_slot(slot, result);
-                    self.record_tier_i_specialization();
-                } else {
-                    let result_label = self.binary_operation_label(lhs, rhs)?;
-                    let result = self.eval_arith(lhs, rhs, "sub")?;
-                    self.write_reg_with_label(dst, result, result_label)?;
-                }
-                self.ip += 1;
-            }
-            Op::Mul => {
-                if let Some((result, slot)) =
-                    self.compact_public_number_arithmetic(dst, lhs, rhs, Op::Mul)
-                {
-                    self.write_static_slot(slot, result);
-                    self.record_tier_i_specialization();
-                } else {
-                    let result_label = self.binary_operation_label(lhs, rhs)?;
-                    let result = self.eval_arith(lhs, rhs, "mul")?;
-                    self.write_reg_with_label(dst, result, result_label)?;
-                }
-                self.ip += 1;
-            }
-            Op::Div => {
-                if let Some((result, slot)) =
-                    self.compact_public_number_arithmetic(dst, lhs, rhs, Op::Div)
-                {
-                    self.write_static_slot(slot, result);
-                    self.record_tier_i_specialization();
-                } else {
-                    let result_label = self.binary_operation_label(lhs, rhs)?;
-                    let result = self.eval_div(lhs, rhs)?;
-                    self.write_reg_with_label(dst, result, result_label)?;
-                }
-                self.ip += 1;
-            }
-            Op::Mod => {
-                if let Some((result, slot)) =
-                    self.compact_public_number_arithmetic(dst, lhs, rhs, Op::Mod)
-                {
-                    self.write_static_slot(slot, result);
-                    self.record_tier_i_specialization();
-                } else {
-                    let result_label = self.binary_operation_label(lhs, rhs)?;
-                    let result = self.eval_mod(lhs, rhs)?;
+                    let result = match opcode {
+                        Op::Add => self.eval_add(Some(module), lhs, rhs)?,
+                        Op::Sub => self.eval_arith(lhs, rhs, "sub")?,
+                        Op::Mul => self.eval_arith(lhs, rhs, "mul")?,
+                        Op::Div => self.eval_div(lhs, rhs)?,
+                        Op::Mod => self.eval_mod(lhs, rhs)?,
+                        _ => unreachable!("compact Number arithmetic opcode"),
+                    };
                     self.write_reg_with_label(dst, result, result_label)?;
                 }
                 self.ip += 1;
@@ -594,22 +557,20 @@ impl InterpreterCore {
                 self.write_reg_with_label(dst, result, result_label)?;
                 self.ip += 1;
             }
-            // `++`/`--` (bd-9vouw.119): a public safe integer steps in place,
+            // `++`/`--` (bd-9vouw.119): a safe integer steps in place,
             // as `x -= -1` did through the Sub fast path; anything else
             // (a BigInt, a float, a string) steps through `eval_step`.
             Op::Inc | Op::Dec => {
                 let delta: i64 = if instruction.opcode == Op::Inc { 1 } else { -1 };
-                let stepped = self
-                    .compact_public_number_operands(dst, lhs, lhs)
-                    .and_then(|(value, _, slot)| match value {
-                        CompactNumber::Int(value) => Some((value.checked_add(delta)?, slot)),
-                        CompactNumber::Float(_) => None,
-                    })
-                    .filter(|(value, _)| (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(value));
-                if let Some((stepped, slot)) = stepped {
-                    self.write_static_slot(slot, Value::Int(stepped));
-                    self.record_tier_i_specialization();
-                } else {
+                if !self.try_write_compact_number_result(dst, lhs, lhs, |value, _| {
+                    let CompactNumber::Int(value) = value else {
+                        return None;
+                    };
+                    let stepped = value.checked_add(delta)?;
+                    (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER)
+                        .contains(&stepped)
+                        .then_some(Value::Int(stepped))
+                }) {
                     let result_label = self.unary_operation_label(lhs)?;
                     let result = self.eval_step(lhs, delta)?;
                     self.write_reg_with_label(dst, result, result_label)?;
@@ -733,15 +694,17 @@ impl InterpreterCore {
             .saturating_add(1);
     }
 
-    /// Prove that both operands are Public Numbers and that a static
-    /// destination write preserves the usual budget, seed and IFC checks.
+    /// Read both Numbers and their labels before any aliased write. All
+    /// three built-in labels and the result cost zero temporary bytes, so
+    /// the pair check also proves the temporary peak fits. Leave even a
+    /// losing Custom label to the fully accounted transaction.
     #[inline(always)]
-    fn compact_public_number_operands(
+    pub(super) fn compact_number_operands(
         &self,
         dst: u32,
         lhs: u32,
         rhs: u32,
-    ) -> Option<(CompactNumber, CompactNumber, StaticWriteSlot)> {
+    ) -> Option<CompactNumberOperands<'_>> {
         if dst >= self.config.max_registers
             || lhs >= self.config.max_registers
             || rhs >= self.config.max_registers
@@ -753,40 +716,74 @@ impl InterpreterCore {
         let actual_rhs = self.register_base.checked_add(rhs as usize)?;
         let left = CompactNumber::from_value(self.registers.get(actual_lhs)?)?;
         let right = CompactNumber::from_value(self.registers.get(actual_rhs)?)?;
-        let labels_public = if self.all_register_labels_public {
-            actual_lhs < self.register_labels.len() && actual_rhs < self.register_labels.len()
+        let operands = if self.all_register_labels_public {
+            if actual_lhs.max(actual_rhs) >= self.register_labels.len() {
+                return None;
+            }
+            &Label::Public
         } else {
-            matches!(self.register_labels.get(actual_lhs), Some(Label::Public))
-                && matches!(self.register_labels.get(actual_rhs), Some(Label::Public))
+            let a = self.register_labels.get(actual_lhs)?;
+            let b = self.register_labels.get(actual_rhs)?;
+            if !Self::static_register_label(a) || !Self::static_register_label(b) {
+                return None;
+            }
+            a.max(b)
         };
-        if !labels_public
-            || !self.static_register_write_eligible(actual_dst, &Value::Undefined, &Label::Public)
-        {
+        let contextual_label = match self.active_execution_context_label() {
+            Some(context) if Self::static_register_label(context) => Some(operands.max(context)),
+            Some(_) => return None,
+            None if matches!(operands, Label::Public) => None,
+            None => Some(operands),
+        };
+        let winner = contextual_label.unwrap_or(&Label::Public);
+        if !self.static_register_pair_fits(actual_dst, &Value::Undefined, winner) {
             return None;
         }
-        Some((left, right, StaticWriteSlot(actual_dst)))
+        Some(CompactNumberOperands {
+            left,
+            right,
+            slot: StaticWriteSlot(actual_dst),
+            contextual_label,
+        })
     }
 
-    /// Borrow Number operands and compute a primitive result only when the
-    /// full value/label write owns no dynamic bytes. This extends compact
-    /// arithmetic to floating and mixed Numbers without cloning `Value`s or
-    /// repeating the canonical label, coercion, and destination checks.
-    ///
-    /// No state changes until the caller consumes the checked slot. Aliased
-    /// operands are read before the write; non-Numbers, non-Public labels,
-    /// callback/method contexts, dynamic destinations and exhausted budgets
-    /// remain on the canonical transaction path.
+    /// The closure performs only primitive operations and can decline a
+    /// result (NaN payload, overflowing step) before any state is changed.
+    /// No guest calls or mutations can invalidate the checked write slot.
     #[inline(always)]
-    pub(super) fn compact_public_number_arithmetic(
-        &self,
+    fn try_write_compact_number_result(
+        &mut self,
         dst: u32,
         lhs: u32,
         rhs: u32,
+        op: impl FnOnce(CompactNumber, CompactNumber) -> Option<Value>,
+    ) -> bool {
+        let Some(operands) = self.compact_number_operands(dst, lhs, rhs) else {
+            return false;
+        };
+        let Some(result) = op(operands.left, operands.right) else {
+            return false;
+        };
+        let slot = operands.slot;
+        if let Some(label) = operands.contextual_label {
+            let label = label.clone();
+            self.commit_static_register_pair(slot.0, result, label);
+        } else {
+            self.write_static_slot(slot, result);
+            self.record_tier_i_specialization();
+        }
+        true
+    }
+
+    /// Preserve integer bits until an operator requires conversion to f64.
+    #[inline(always)]
+    fn compact_number_arithmetic(
+        left: CompactNumber,
+        right: CompactNumber,
         opcode: CompactTier1Opcode,
-    ) -> Option<(Value, StaticWriteSlot)> {
+    ) -> Option<Value> {
         use CompactTier1Opcode as Op;
 
-        let (left, right, slot) = self.compact_public_number_operands(dst, lhs, rhs)?;
         let result = if let (CompactNumber::Int(left), CompactNumber::Int(right)) = (left, right) {
             match opcode {
                 Op::Add => js_int_add(left, right),
@@ -813,7 +810,7 @@ impl InterpreterCore {
         if matches!(&result, Value::Float(value) if value.is_nan()) {
             return None;
         }
-        Some((result, slot))
+        Some(result)
     }
 
     /// `Move dst, src` when the source value and label own no dynamic bytes
@@ -874,7 +871,7 @@ impl InterpreterCore {
         rhs: u32,
         operator: &str,
     ) -> Result<(), InterpreterError> {
-        if let Some((left, right, slot)) = self.compact_public_number_operands(dst, lhs, rhs) {
+        if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
             // Preserve the canonical interpreter's current numeric comparison
             // projection through f64, including its behavior above 2^53.
             let left = left.as_f64();
@@ -886,9 +883,8 @@ impl InterpreterCore {
                 ">=" => left >= right,
                 _ => unreachable!("compact relational opcode is statically validated"),
             };
-            self.write_static_slot(slot, Value::Bool(result));
-            self.record_tier_i_specialization();
-        } else {
+            Some(Value::Bool(result))
+        }) {
             let result_label = self.binary_operation_label(lhs, rhs)?;
             let result = self.eval_relational(lhs, rhs, operator)?;
             self.write_reg_with_label(dst, result, result_label)?;
@@ -906,14 +902,13 @@ impl InterpreterCore {
         strict: bool,
         negate: bool,
     ) -> Result<(), InterpreterError> {
-        if let Some((left, right, slot)) = self.compact_public_number_operands(dst, lhs, rhs) {
+        if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
             let matches = match (left, right) {
                 (CompactNumber::Int(a), CompactNumber::Int(b)) => a == b,
                 _ => left.as_f64() == right.as_f64(),
             };
-            self.write_static_slot(slot, Value::Bool(if negate { !matches } else { matches }));
-            self.record_tier_i_specialization();
-        } else {
+            Some(Value::Bool(if negate { !matches } else { matches }))
+        }) {
             let result_label = self.binary_operation_label(lhs, rhs)?;
             let result = self.eval_equality(lhs, rhs, strict, negate)?;
             self.write_reg_with_label(dst, result, result_label)?;
@@ -930,7 +925,7 @@ impl InterpreterCore {
         rhs: u32,
         operator: &str,
     ) -> Result<(), InterpreterError> {
-        if let Some((left, right, slot)) = self.compact_public_number_operands(dst, lhs, rhs) {
+        if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
             let left = left.to_int32();
             let right = right.to_int32();
             let shift = (right as u32) & 31;
@@ -943,9 +938,8 @@ impl InterpreterCore {
                 ">>>" => (left as u32).wrapping_shr(shift) as i64,
                 _ => unreachable!("compact bitwise opcode is statically validated"),
             };
-            self.write_static_slot(slot, Value::Int(result));
-            self.record_tier_i_specialization();
-        } else {
+            Some(Value::Int(result))
+        }) {
             let result_label = self.binary_operation_label(lhs, rhs)?;
             let result = self.eval_bitwise(lhs, rhs, operator)?;
             self.write_reg_with_label(dst, result, result_label)?;

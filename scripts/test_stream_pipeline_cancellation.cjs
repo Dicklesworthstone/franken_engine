@@ -18,7 +18,7 @@ function section(first, last) {
 }
 // All orchestration, completion, predicates and error handling are production
 // source. Only the transport/queue/AbortSignal primitives are the Node adapter.
-const code = section('  function makeError(', '  function isUint8Array(')
+const code = section('  function deliverError(', '  function isUint8Array(')
   + section('  function aggregateTwoErrors(', '  // ---- buffer list ----')
   + section('  // ---- finished (end-of-stream) ----', '  // ---- module object ----');
 function fixture() {
@@ -26,11 +26,9 @@ function fixture() {
     AbortController, AbortSignal, EventTarget, Reflect, Object, Array, Symbol, Promise, Buffer,
     Error, TypeError, AggregateError,
     Readable: native.Readable, PassThrough: native.PassThrough, Duplex: native.Duplex,
-    nextTick: process.nextTick,
+    __franken_stream_next_tick: process.nextTick,
   };
   const api = vm.runInNewContext(`(function () {
-    const kIsDestroyed = Symbol('kIsDestroyed');
-    function nop() {}
     ${code}
     return {pipeline, pipelinePromise, eos, finishedPromise};
   })()`, context);

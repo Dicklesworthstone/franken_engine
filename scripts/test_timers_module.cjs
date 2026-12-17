@@ -9,6 +9,7 @@ const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
 const timers = require('node:timers');
 const promises = require('node:timers/promises');
+const { promisify } = require('node:util');
 const root = path.resolve(__dirname, '..');
 const source = fs.readFileSync(path.join(root,
   'crates/franken-engine/src/lowering_pipeline/timers_module.js'), 'utf8');
@@ -116,7 +117,12 @@ async function main() {
 
   // Scheduler and promisification share the existing native Promise operations.
   let schedulerContracts = 0;
-  const scheduled = candidate(vm.createContext({}));
+  // Node's callback functions already carry its own custom getters. Give
+  // the shipped installer fresh functions that forward to the real timers.
+  const scheduled = candidate(vm.createContext({}), {
+    setTimeout(...args) { return timers.setTimeout(...args); },
+    setImmediate(...args) { return timers.setImmediate(...args); },
+  });
   assert.equal(typeof scheduled.promises.scheduler.wait, 'function');
   assert.equal(typeof scheduled.promises.scheduler.yield, 'function');
   assert.equal(promisify(scheduled.setTimeout), scheduled.promises.setTimeout);

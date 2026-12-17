@@ -111,9 +111,11 @@ api('large chunk followed by input mutation keeps only copied carry', C => {
 const rust = fs.readFileSync(path.join(root, 'crates/franken-engine/tests/string_decoder_module.rs'), 'utf8');
 const programs = new Map([...rust.matchAll(/const ([A-Z0-9_]+): &str = r#"([\s\S]*?)"#;/g)]
   .map(match => [match[1], match[2]]));
-const cases = [...rust.matchAll(/check\(([A-Z0-9_]+), ("(?:[^"\\]|\\.)*"), ParseGoal::(Script|Module)\);/g)];
+// Rustfmt wraps longer expected outputs and leaves a trailing argument comma.
+const cases = [...rust.matchAll(/\bcheck\(\s*([A-Z0-9_]+),\s*("(?:[^"\\]|\\.)*"),\s*ParseGoal::(Script|Module)\s*,?\s*\);/g)];
 assert.equal(programs.size, 12);
 assert.equal(cases.length, programs.size);
+assert.deepEqual(cases.map(match => match[1]).sort(), [...programs.keys()].sort());
 let sharedFixtures = 0;
 let esmReferenceOnly = 0;
 for (const [, name, expectedText, goal] of cases) {

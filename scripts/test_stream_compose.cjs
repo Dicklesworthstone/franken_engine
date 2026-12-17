@@ -14,15 +14,15 @@ function section(first, last) {
   assert(start >= 0 && end > start, `missing source section ${first}`);
   return source.slice(start, end);
 }
-const code = section('  function makeError(', '  function isUint8Array(')
+const code = section('  function deliverError(', '  function isUint8Array(')
   + section('  function aggregateTwoErrors(', '  // ---- buffer list ----')
   + section('  // ---- finished (end-of-stream) ----', '  // ---- module object ----');
 function fixture() {
   const context = { AbortController, AbortSignal, EventTarget, Reflect, Object, Array, Symbol,
     Buffer, Promise, Error, TypeError, AggregateError, Readable: native.Readable,
-    PassThrough: native.PassThrough, Duplex: native.Duplex, nextTick: process.nextTick };
+    PassThrough: native.PassThrough, Duplex: native.Duplex, __franken_stream_next_tick: process.nextTick };
   return vm.runInNewContext(`(function () {
-    const kIsDestroyed = Symbol('kIsDestroyed'); function nop() {} ${code}
+    ${code}
     return { compose: typeof compose === 'function' ? compose : undefined,
       readableCompose: typeof readableCompose === 'function' ? readableCompose : undefined };
   })()`, context);
@@ -219,18 +219,26 @@ test('the actual module export block installs both composition entry points',opt
  // Isolate public prototype installation from the Node oracle. All stream
  // operations below still use real Node stream state machines as transport.
  class AdapterReadable extends native.Readable {}
+ class AdapterWritable extends native.Writable {}
+ const dispose = native.Writable.prototype[Symbol.asyncDispose];
  Object.defineProperty(AdapterReadable.prototype,'compose',{value:undefined,configurable:true});
  const moduleStart=source.indexOf('  // ---- module object ----');
  const moduleEnd=source.indexOf('  return Stream;',moduleStart);
  assert(moduleStart>=0&&moduleEnd>moduleStart,'missing production export section');
  const context={AbortController,AbortSignal,EventTarget,Reflect,Object,Array,Symbol,Buffer,Promise,
-  Error,TypeError,AggregateError,Readable:AdapterReadable,Writable:native.Writable,
+  Error,TypeError,AggregateError,Readable:AdapterReadable,Writable:AdapterWritable,
   PassThrough:native.PassThrough,Duplex:native.Duplex,Transform:native.Transform,
-  nextTick:process.nextTick,isUint8Array:native._isUint8Array,toBuffer:native._uint8ArrayToBuffer};
- const api=vm.runInNewContext(`(function(){function Stream(){}function nop(){}
-  const kIsDestroyed=Symbol('kIsDestroyed');${code}
+  __franken_stream_next_tick:process.nextTick,isUint8Array:native._isUint8Array,toBuffer:native._uint8ArrayToBuffer};
+ const api=vm.runInNewContext(`(function(){function Stream(){}
+  ${code}
+  ${section('  let byteHighWaterMark = ', '  function getHighWaterMark(')}
   ${source.slice(moduleStart,moduleEnd)}return Stream;})()`,context);
  assert.equal(typeof api.compose,'function');
+ assert.equal(native.Writable.prototype[Symbol.asyncDispose],dispose);
+ const original = native.getDefaultHighWaterMark(true);
+ api.setDefaultHighWaterMark(true, 7);
+ assert.equal(api.getDefaultHighWaterMark(true),7);
+ assert.equal(native.getDefaultHighWaterMark(true),original);
  const descriptor=Object.getOwnPropertyDescriptor(api.Readable.prototype,'compose');
  assert.equal(typeof descriptor.value,'function');assert.equal(descriptor.enumerable,false);
  let read=false;const input=new api.Readable({objectMode:true,read(){if(!read){read=true;this.push(3);this.push(null)}}});

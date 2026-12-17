@@ -2919,6 +2919,36 @@ impl ObjectProperties {
         Some(after)
     }
 
+    /// Install a complete scalar array on a fresh, unpublished JSON object.
+    /// Refuse before touching the view or storage if any word needs a
+    /// different representation. No element can reference the side table.
+    pub(super) fn init_inline_json_array(&mut self, values: &[TaggedVal]) -> Option<(u64, u64)> {
+        if !matches!(self.dense_elems, DenseElems::Empty)
+            || values.is_empty()
+            || values.len() > DENSE_INDEX_LIMIT as usize
+            || values
+                .iter()
+                .any(|tag| !tag.is_inline_str() && !tag.is_null() && tag.as_bool().is_none())
+        {
+            return None;
+        }
+        self.invalidate_view();
+        if values.len() <= INLINE_DENSE_WORDS {
+            let mut tags = [TaggedVal::UNDEFINED; INLINE_DENSE_WORDS];
+            tags[..values.len()].copy_from_slice(values);
+            self.dense_elems = DenseElems::InlineVal {
+                len: values.len() as u8,
+                tags,
+            };
+        } else {
+            self.dense_elems
+                .tagged_deque()
+                .values
+                .extend(values.iter().copied());
+        }
+        Some((0, self.dense_elems.estimated_bytes()))
+    }
+
     /// Append a nonnumeric JSON tag without converting it through a
     /// temporary Value. Numeric inputs retain the ordinary SMI/F64 path.
     /// Return the element storage sizes, leaving names and length alone.
@@ -4322,6 +4352,47 @@ mod tests {
             assert_eq!(stored.as_str().unwrap(), piece.repeat(2));
             assert_eq!(props.estimated_bytes(), after);
         }
+    }
+
+    #[test]
+    fn dense_elems_json_batch_checks_all_words_before_changing_the_view() {
+        let text = TaggedVal::from_inline_str("abcdef").unwrap();
+        let mut props = ObjectProperties::new();
+        let _ = props.view();
+        assert_eq!(props.init_inline_json_array(&[]), None);
+        for invalid in [
+            TaggedVal::from_side_table(0),
+            TaggedVal::UNDEFINED,
+            TaggedVal::from_smi(42),
+        ] {
+            assert_eq!(props.init_inline_json_array(&[text, invalid]), None);
+            assert_eq!(props.get_index_value(0), None);
+            assert_eq!(props.dense_elems.estimated_bytes(), 0);
+        }
+        for len in 1..=8 {
+            let mut props = props.clone();
+            let mut expected = ObjectProperties::new();
+            let tags = [text; 8];
+            let _ = props.view();
+            assert_eq!(
+                props.init_inline_json_array(&tags[..len]),
+                Some((0, 8 * len as u64))
+            );
+            for index in 0..len {
+                expected.insert_index(index as u32, Value::str("abcdef"));
+            }
+            assert_eq!(props.view(), expected.view());
+            assert_eq!(props.estimated_bytes(), expected.estimated_bytes());
+            assert_eq!(props.init_inline_json_array(&[TaggedVal::NULL]), None);
+            props.insert_index(len as u32, Value::str("longer string"));
+            expected.insert_index(len as u32, Value::str("longer string"));
+            assert_eq!(props.view(), expected.view());
+            assert_eq!(props.estimated_bytes(), expected.estimated_bytes());
+        }
+        props.insert_index(7, Value::Bool(true));
+        assert_eq!(props.init_inline_json_array(&[text]), None);
+        assert_eq!(props.get_index_value(7), Some(Value::Bool(true)));
+        assert_eq!(props.get_index_value(0), None);
     }
 
     #[test]

@@ -266,22 +266,40 @@ macro_rules! fixed_instructions {
             }
         }
 
-        fn read_instruction(
+        // Keep the cursor and the destination in one loop. Returning an
+        // Option<Ir3Instruction> across a call boundary for each opcode
+        // copied even the smallest variants through a full-width temporary.
+        fn restore_instructions(
             bytes: &mut &[u8],
-            other: &mut impl Iterator<Item = Ir3Instruction>,
-        ) -> Option<Ir3Instruction> {
-            match u8::read_from(bytes)? {
-                0 => other.next(),
-                63 => Some(Ir3Instruction::HostCall {
-                    capability: CapabilityTag(read_text(bytes)?.to_owned()),
-                    args: RegRange::read_from(bytes)?,
-                    dst: u32::read_from(bytes)?,
-                }),
-                $($tag => Some(Ir3Instruction::$kind {
-                    $($field: CacheOperand::read_from(bytes)?),*
-                }),)+
-                _ => None,
+            count: usize,
+            uncommon: Vec<Ir3Instruction>,
+            instructions: &mut Vec<Ir3Instruction>,
+        ) -> Option<()> {
+            if !instructions.is_empty() || count > instructions.capacity() {
+                return None;
             }
+            let mut other = uncommon.into_iter();
+            let mut stream = *bytes;
+            for _ in 0..count {
+                let op = match u8::read_from(&mut stream)? {
+                    0 => other.next()?,
+                    63 => Ir3Instruction::HostCall {
+                        capability: CapabilityTag(read_text(&mut stream)?.to_owned()),
+                        args: RegRange::read_from(&mut stream)?,
+                        dst: u32::read_from(&mut stream)?,
+                    },
+                    $($tag => Ir3Instruction::$kind {
+                        $($field: CacheOperand::read_from(&mut stream)?),*
+                    },)+
+                    _ => return None,
+                };
+                instructions.push(op);
+            }
+            if !other.as_slice().is_empty() {
+                return None;
+            }
+            *bytes = stream;
+            Some(())
         }
     };
 }
@@ -745,7 +763,6 @@ fn decode_payload(mut payload: &[u8]) -> Option<CompiledNativeProgram> {
     }
     let [ops, strings, functions, caps, proofs] = persisted.capacities;
     let mut available = persisted.retained_bytes;
-    let mut other = persisted.uncommon.into_iter();
     restore_capacity(&mut module.instructions, ops, &mut available)?;
     restore_capacity(&mut module.constant_pool, strings, &mut available)?;
     restore_capacity(&mut module.function_table, functions, &mut available)?;
@@ -755,14 +772,12 @@ fn decode_payload(mut payload: &[u8]) -> Option<CompiledNativeProgram> {
     } else if proofs != 0 {
         return None;
     }
-    for _ in 0..count {
-        module
-            .instructions
-            .push(read_instruction(&mut stream, &mut other)?);
-    }
-    if other.next().is_some() {
-        return None;
-    }
+    restore_instructions(
+        &mut stream,
+        count,
+        persisted.uncommon,
+        &mut module.instructions,
+    )?;
     let constants = read_len(&mut stream)?;
     if constants > module.constant_pool.capacity() {
         return None;
@@ -1153,6 +1168,86 @@ mod tests {
             ),
             Some(base)
         );
+    }
+
+    #[test]
+    fn packed_instruction_loop_consumes_only_the_declared_stream() {
+        // Independent v3 widths for the all-zero operands (including None
+        // for the optional finally target). Do not use the cache encoder to
+        // manufacture the stream or to decide where the next table starts.
+        let widths = [
+            0, 8, 12, 8, 8, 16, 5, 8, 8, 12, 12, 8, 8, 4, 12, 12, 4, 5, 0, 4, 12, 12, 20, 0, 4, 0,
+            12, 12, 4, 4, 4, 8, 12, 12, 12, 12, 12, 12, 12, 12, 12, 9, 12, 8, 8, 0, 4, 0, 8, 4, 12,
+            5, 8, 8, 16, 4, 8, 8, 8, 0, 0, 12, 12, 16,
+        ];
+        let names = "LoadBigInt LoadScoped GetPropertyStatic Move LoadStr Call DeclareBinding \
+            JumpIf InitBinding CreateClosure LoadInt StoreScoped JumpIfNot Jump CreateDataProperty \
+            SetPropertyStatic Return LoadBool ReturnUndefined LoadUndefined StrictNotEq StrictEq \
+            CallMethod PushScope LoadThis PopScope GetProperty SetProperty NewObject LoadNull \
+            NewArray ArrayPush Add Sub Mul Div Mod Lt Lte Gt Gte LoadName LoadFloat LogicalNot \
+            TypeOf Halt Throw EndTry JumpIfNullish PushCapture CreateArrowClosure BeginTry Inc \
+            Dec Construct EnterCatch SpreadIntoObject UnaryNeg AwaitValue EnterFinally EndFinally \
+            DefineMethod Eq HostCall";
+        assert_eq!(names.split_whitespace().count(), widths.len());
+        let uncommon = Ir3Instruction::LoadBigInt {
+            dst: 7,
+            value: "9007199254740993".into(),
+        };
+        let mut stream = Vec::new();
+        for (tag, width) in (0u8..).zip(widths) {
+            stream.push(tag);
+            stream.resize(stream.len() + width, 0);
+        }
+        let count = widths.len();
+        for end in 0..stream.len() {
+            let mut cursor = &stream[..end];
+            let mut ops = Vec::with_capacity(count);
+            assert!(
+                restore_instructions(&mut cursor, count, vec![uncommon.clone()], &mut ops)
+                    .is_none(),
+                "accepted a stream truncated at {end}"
+            );
+            assert_eq!(cursor, &stream[..end]);
+        }
+        let next_table = [1, 0, 0, 0, 1, 0, 0, 0, 0];
+        stream.extend_from_slice(&next_table);
+        let mut cursor = stream.as_slice();
+        let mut ops = Vec::with_capacity(count);
+        let allocation = ops.as_ptr();
+        restore_instructions(&mut cursor, count, vec![uncommon.clone()], &mut ops).unwrap();
+        assert_eq!(ops.as_ptr(), allocation);
+        assert_eq!(cursor, next_table);
+        assert_eq!(ops.len(), count);
+        assert_eq!(ops[0], uncommon);
+        for (op, expected) in ops.iter().zip(names.split_whitespace()) {
+            let value = serde_json::to_value(op).unwrap();
+            assert!(
+                value.as_str() == Some(expected) || value.get(expected).is_some(),
+                "expected {expected}, decoded {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn packed_instruction_loop_rejects_bad_tags_operands_and_reservations() {
+        let rejected = |bytes: &[u8], count, capacity, uncommon| {
+            let mut cursor = bytes;
+            let mut ops = Vec::with_capacity(capacity);
+            assert!(restore_instructions(&mut cursor, count, uncommon, &mut ops).is_none());
+            assert_eq!(cursor, bytes);
+            assert_eq!(ops.capacity(), capacity);
+        };
+        for tag in 64..=u8::MAX {
+            rejected(&[45, tag], 2, 2, vec![]);
+        }
+        rejected(&[45, 45], 2, 1, vec![]);
+        rejected(&[0], 1, 1, vec![]);
+        rejected(&[45], 1, 1, vec![Ir3Instruction::Halt]);
+        rejected(&[51, 0, 0, 0, 0, 2], 1, 1, vec![]);
+        rejected(&[17, 0, 0, 0, 0, 2], 1, 1, vec![]);
+        let mut invalid_text = [0; 18];
+        invalid_text[..6].copy_from_slice(&[63, 1, 0, 0, 0, 0xff]);
+        rejected(&invalid_text, 1, 1, vec![]);
     }
 
     #[test]

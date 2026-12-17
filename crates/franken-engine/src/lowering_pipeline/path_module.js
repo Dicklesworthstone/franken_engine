@@ -97,7 +97,7 @@
     var code = text.charCodeAt(index);
     return code === 47 || code === 92;
   }
-  function winRoot(text) {
+  function winRoot(text, resolving) {
     var length = text.length, end = 0, device = '', absolute = false;
     if (slash(text, 0)) {
       absolute = true; end = 1;
@@ -109,6 +109,11 @@
         var shareEnd = shareStart;
         while (shareEnd < length && !slash(text, shareEnd)) shareEnd++;
         if (serverEnd > 2 && shareEnd > shareStart) {
+          // parse and dirname keep the first component in the root. During
+          // resolution ".." can consume it in a device namespace, unlike a UNC share.
+          if (resolving && serverEnd === 3 && (text[2] === '?' || text[2] === '.')) {
+            return { end: 4, device: '\\\\' + text[2], absolute: true };
+          }
           device = '\\\\' + text.slice(2, serverEnd) + '\\' + text.slice(shareStart, shareEnd);
           end = shareEnd < length ? shareEnd + 1 : shareEnd;
         }
@@ -152,7 +157,7 @@
       var segment = i === -1 ? __franken_path_resolve('') : arguments[i];
       if (typeof segment !== 'string') invalidResolveArgument(i, segment);
       if (segment.length === 0) continue;
-      var root = winRoot(segment);
+      var root = winRoot(segment, true);
       if (root.device.length !== 0) {
         if (device.length !== 0 && device.toLowerCase() !== root.device.toLowerCase()) continue;
         if (device.length === 0) device = root.device;
@@ -165,10 +170,12 @@
     }
     var leading = 0;
     while (leading < tail.length && slash(tail, leading)) leading++;
-    var output = winNormalize(device + (absolute ? '\\' : '') + tail.slice(leading));
-    var minimum = winRoot(output).end;
+    // The device is already resolved. Normalize only the rooted tail so it
+    // cannot be parsed again as part of a different UNC or device root.
+    var output = winNormalize((absolute ? '\\' : '') + tail.slice(leading));
+    var minimum = absolute ? 1 : 0;
     while (output.length > minimum && slash(output, output.length - 1)) output = output.slice(0, -1);
-    return output;
+    return device + output;
   }
   function winIsAbsolute(value) { return __franken_path_win32_is_absolute(value); }
   function winBasename(value, suffix) { return __franken_path_win32_basename(value, suffix); }

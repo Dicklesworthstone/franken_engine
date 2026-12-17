@@ -1280,6 +1280,143 @@ mod lazy_seed_tests {
     }
 
     #[test]
+    fn compact_tier1_ordered_moves_across_blocks_match_dispatch_at_every_cut() {
+        use crate::checkpoint::CancellationToken;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"rotate"), "rotate.js");
+        for _ in 0..53 {
+            for (dst, src) in [(4, 0), (0, 1), (1, 2), (2, 3), (3, 4)] {
+                module.instructions.push(Ir3Instruction::Move { dst, src });
+            }
+        }
+        module
+            .instructions
+            .push(Ir3Instruction::Return { value: 0 });
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        let total = module.instructions.len() as u64;
+        let compare = |budget, cancellation: Option<u64>, context: Option<Label>| {
+            let make_core = || {
+                let mut core = test_core();
+                for (idx, value) in [11, 22, 33, 44].into_iter().enumerate() {
+                    core.set_reg(idx, Value::Int(value));
+                }
+                core.config.instruction_budget = budget;
+                core.active_inline_callback_context_label = context.clone();
+                if let Some(density) = cancellation {
+                    let token = CancellationToken::new();
+                    token.cancel();
+                    core.config.checkpoint_density = density;
+                    core.config.cancellation_token = Some(token);
+                }
+                core
+            };
+            let mut fast = make_core();
+            let mut baseline = make_core();
+            let observed = fast.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+            let expected = baseline.run_loop_labeled_with_compact_tier1(&module, None);
+            assert_eq!(baseline.tier_i_instructions_executed, 0);
+            assert_eq!(
+                observed, expected,
+                "budget {budget}, cancel {cancellation:?}"
+            );
+            assert_eq!(fast.instructions_executed, baseline.instructions_executed);
+            assert_eq!(fast.ip, baseline.ip);
+            assert_eq!(fast.registers.value, baseline.registers.value);
+            assert_eq!(fast.register_labels, baseline.register_labels);
+            assert_eq!(fast.seed_epoch, baseline.seed_epoch);
+            assert_eq!(
+                fast.estimated_memory_bytes(),
+                baseline.estimated_memory_bytes()
+            );
+            if let Some(density) = cancellation {
+                assert_eq!(observed, Err(InterpreterError::Cancelled));
+                assert_eq!(fast.instructions_executed, density);
+                assert_eq!(fast.tier_i_instructions_executed, density - 1);
+            } else if budget == total {
+                assert!(fast.tier_i_instructions_executed >= total - 1);
+                assert_eq!(
+                    observed.unwrap(),
+                    LabeledReturn {
+                        value: Value::Int(22),
+                        label: context.unwrap_or(Label::Public),
+                    }
+                );
+            } else {
+                assert_eq!(
+                    observed,
+                    Err(InterpreterError::BudgetExhausted {
+                        executed: budget,
+                        budget,
+                    })
+                );
+            }
+        };
+        for budget in 0..=total {
+            compare(budget, None, None);
+        }
+        for density in [1, 2, 3, 7, 31, 255, 256, 257, total - 1, total] {
+            compare(total, Some(density), None);
+        }
+        compare(total, None, Some(Label::Secret));
+    }
+
+    #[test]
+    fn compact_tier1_static_move_matches_accounted_context_and_lazy_seed_writes() {
+        for (src, context, expected) in [
+            (Label::Public, Label::Public, Label::Public),
+            (Label::Internal, Label::Secret, Label::Secret),
+            (Label::Secret, Label::Internal, Label::Secret),
+            (
+                Label::Confidential,
+                Label::Confidential,
+                Label::Confidential,
+            ),
+        ] {
+            let make_core = || {
+                let mut core = test_core_with_registers(vec![Value::Int(17), Value::Null]);
+                core.set_register_label(0, src.clone()).unwrap();
+                core.set_register_label(1, Label::TopSecret).unwrap();
+                core.active_inline_callback_context_label = Some(context.clone());
+                core.sync_estimated_memory_bytes().unwrap();
+                core
+            };
+            let mut fast = make_core();
+            let mut accounted = make_core();
+            let fast_seed = fast.capture_execution_seed().unwrap();
+            let reference_seed = accounted.capture_execution_seed().unwrap();
+            assert!(fast.static_move(1, 0));
+            accounted
+                .write_reg_with_label_accounted(1, Value::Int(17), src)
+                .unwrap();
+            assert!(!fast_seed.is_lazy() && !reference_seed.is_lazy());
+            assert_eq!(fast.get_register_label(1).unwrap(), &expected);
+            assert_eq!(fast.registers.value, accounted.registers.value);
+            assert_eq!(fast.register_labels, accounted.register_labels);
+            assert_eq!(fast.seed_epoch, accounted.seed_epoch);
+            assert_eq!(
+                fast.estimated_memory_bytes(),
+                accounted.estimated_memory_bytes()
+            );
+        }
+        let mut core = test_core_with_registers(vec![Value::Int(17), Value::Null]);
+        let custom = Label::Custom {
+            name: "untrusted".into(),
+            level: 8,
+        };
+        core.active_inline_callback_context_label = Some(custom.clone());
+        let epoch = core.seed_epoch;
+        assert!(!core.static_move(1, 0));
+        assert_eq!(core.seed_epoch, epoch);
+        assert_eq!(core.registers[1], Value::Null);
+        core.active_inline_callback_context_label = None;
+        core.set_register_label(0, custom).unwrap();
+        core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+        assert!(!core.static_move(1, 0));
+        assert!(core.unary_operation_label(0).is_err());
+        assert_eq!(core.registers[1], Value::Null);
+    }
+
+    #[test]
     fn static_register_write_matches_accounted_path_and_seed_state() {
         let mut fast = static_register_write_core();
         let mut accounted = static_register_write_core();

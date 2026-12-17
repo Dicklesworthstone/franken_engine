@@ -2642,7 +2642,7 @@ impl InterpreterCore {
     }
 
     #[inline(always)]
-    fn static_register_pair_fits(
+    pub(super) fn static_register_pair_fits(
         &self,
         actual_reg: usize,
         value: &Value,
@@ -2763,6 +2763,28 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Commit an already checked, zero-byte replacement with its effective
+    /// label. Keep the seed snapshot, epoch and dirty extent on the same path
+    /// whether the pair was borrowed from a Move or computed by an operator.
+    #[inline(always)]
+    pub(super) fn commit_static_register_pair(
+        &mut self,
+        actual_reg: usize,
+        value: Value,
+        label: Label,
+    ) {
+        debug_assert!(Self::static_register_value(&value));
+        debug_assert!(Self::static_register_label(&label));
+        self.note_register_written(actual_reg);
+        self.mutate_registers_by_bytes(0, 0, |registers| registers[actual_reg] = value);
+        if !matches!(&label, Label::Public) {
+            self.all_register_labels_public = false;
+        }
+        if !self.all_register_labels_public {
+            let _ = self.register_labels.set(actual_reg, label);
+        }
+    }
+
     #[inline]
     pub(super) fn write_reg_with_label(
         &mut self,
@@ -2791,17 +2813,7 @@ impl InterpreterCore {
             label
         };
         if self.static_register_pair_fits(actual_reg, &value, &label) {
-            // The existing and replacement value/label pairs own zero dynamic
-            // bytes. Keep seed materialization and epoch advancement exact,
-            // then replace both parallel register files as one logical write.
-            self.note_register_written(actual_reg);
-            self.mutate_registers_by_bytes(0, 0, |registers| registers[actual_reg] = value);
-            if !(self.all_register_labels_public && matches!(&label, Label::Public)) {
-                if !matches!(&label, Label::Public) {
-                    self.all_register_labels_public = false;
-                }
-                let _ = self.register_labels.set(actual_reg, label);
-            }
+            self.commit_static_register_pair(actual_reg, value, label);
             return Ok(());
         }
         self.write_reg_with_label_accounted(actual_reg, value, label)

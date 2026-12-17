@@ -854,27 +854,29 @@ impl InterpreterCore {
         }
         let actual_src = self.register_base + src as usize;
         let actual_dst = self.register_base + dst as usize;
-        let (Some(value), Some(label)) = (
-            self.registers.get(actual_src),
-            self.register_labels.get(actual_src),
-        ) else {
+        let Some(value) = self.registers.get(actual_src) else {
             return false;
         };
-        if !Self::static_register_value(value) || !Self::static_register_label(label) {
-            return false;
-        }
-        let (value, label) = (value.clone(), label.clone());
-        if !self.static_register_write_eligible(actual_dst, &value, &label) {
-            return false;
-        }
-        self.note_register_written(actual_dst);
-        self.mutate_registers_by_bytes(0, 0, |registers| registers[actual_dst] = value);
-        if !(self.all_register_labels_public && matches!(&label, Label::Public)) {
-            if !matches!(&label, Label::Public) {
-                self.all_register_labels_public = false;
+        let source = if self.all_register_labels_public && actual_src < self.register_labels.len() {
+            &Label::Public
+        } else {
+            let Some(label) = self.register_labels.get(actual_src) else {
+                return false;
+            };
+            // Even a losing Custom operand needs the temporary clone preflight.
+            if !Self::static_register_label(label) {
+                return false;
             }
-            let _ = self.register_labels.set(actual_dst, label);
+            label
+        };
+        let winner = self
+            .active_execution_context_label()
+            .filter(|&context| context > source)
+            .unwrap_or(source);
+        if !self.static_register_pair_fits(actual_dst, value, winner) {
+            return false;
         }
+        self.commit_static_register_pair(actual_dst, value.clone(), winner.clone());
         true
     }
 
@@ -885,13 +887,8 @@ impl InterpreterCore {
     /// mutation may run between the eligibility check and this write.
     #[inline(always)]
     pub(super) fn write_static_slot(&mut self, slot: StaticWriteSlot, value: Value) {
-        debug_assert!(Self::static_register_value(&value));
         let StaticWriteSlot(actual_reg) = slot;
-        self.note_register_written(actual_reg);
-        self.mutate_registers_by_bytes(0, 0, |registers| registers[actual_reg] = value);
-        if !self.all_register_labels_public {
-            let _ = self.register_labels.set(actual_reg, Label::Public);
-        }
+        self.commit_static_register_pair(actual_reg, value, Label::Public);
     }
 
     #[inline]

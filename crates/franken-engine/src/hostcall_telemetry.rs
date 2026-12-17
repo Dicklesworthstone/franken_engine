@@ -30,8 +30,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::capability::RuntimeCapability;
+use crate::deterministic_serde::CanonicalSink;
 use crate::hash_tiers::ContentHash;
 use crate::security_epoch::SecurityEpoch;
 
@@ -87,7 +89,13 @@ pub enum HostcallType {
 
 impl fmt::Display for HostcallType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
+        f.write_str(self.canonical_name())
+    }
+}
+
+impl HostcallType {
+    fn canonical_name(self) -> &'static str {
+        match self {
             Self::FsRead => "fs-read",
             Self::FsWrite => "fs-write",
             Self::NetworkSend => "network-send",
@@ -103,12 +111,9 @@ impl fmt::Display for HostcallType {
             Self::Builtin => "builtin",
             Self::Promise => "promise",
             Self::ModuleLoad => "module-load",
-        };
-        f.write_str(s)
+        }
     }
-}
 
-impl HostcallType {
     /// Categorise a runtime capability tag (e.g. `"console:log"`, `"promise:all"`,
     /// `"fs:read"`) into the most specific [`HostcallType`] available, defaulting
     /// to [`HostcallType::Builtin`] for unrecognised tags so the runtime never
@@ -290,68 +295,68 @@ impl HostcallTelemetryRecord {
     }
 
     fn content_hash_for_fields(fields: HostcallTelemetryRecordHashFields<'_>) -> ContentHash {
-        ContentHash::compute(&Self::canonical_bytes_from_fields(fields))
+        let mut digest = Sha256::new();
+        Self::write_canonical(&mut digest, fields);
+        ContentHash::from_bytes(digest.finalize().into())
     }
 
-    /// Compute canonical bytes for hashing (all fields except content_hash).
-    fn canonical_bytes_from_fields(fields: HostcallTelemetryRecordHashFields<'_>) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256);
-        append_u64(&mut buf, fields.record_id);
-        append_u64(&mut buf, fields.timestamp_ns);
-        append_len_prefixed(&mut buf, fields.extension_id.as_bytes());
-        append_len_prefixed(&mut buf, fields.hostcall_type.to_string().as_bytes());
-        append_len_prefixed(&mut buf, fields.capability_used.to_string().as_bytes());
-        append_len_prefixed(&mut buf, fields.arguments_hash.as_bytes());
-        append_result_status(&mut buf, fields.result_status);
-        append_u64(&mut buf, fields.duration_ns);
-        buf.extend_from_slice(&fields.resource_delta.memory_bytes.to_le_bytes());
-        buf.extend_from_slice(&fields.resource_delta.fd_count.to_le_bytes());
-        buf.extend_from_slice(&fields.resource_delta.network_bytes.to_le_bytes());
-        append_len_prefixed(&mut buf, fields.flow_label.label_class.as_bytes());
-        append_len_prefixed(&mut buf, fields.flow_label.clearance_class.as_bytes());
+    /// Feed the v1 record directly to SHA-256, including each length prefix.
+    fn write_canonical(
+        buf: &mut impl CanonicalSink,
+        fields: HostcallTelemetryRecordHashFields<'_>,
+    ) {
+        buf.append(&fields.record_id.to_le_bytes());
+        buf.append(&fields.timestamp_ns.to_le_bytes());
+        append_len_prefixed(buf, fields.extension_id.as_bytes());
+        append_len_prefixed(buf, fields.hostcall_type.canonical_name().as_bytes());
+        append_len_prefixed(buf, fields.capability_used.canonical_name().as_bytes());
+        append_len_prefixed(buf, fields.arguments_hash.as_bytes());
+        append_result_status(buf, fields.result_status);
+        buf.append(&fields.duration_ns.to_le_bytes());
+        buf.append(&fields.resource_delta.memory_bytes.to_le_bytes());
+        buf.append(&fields.resource_delta.fd_count.to_le_bytes());
+        buf.append(&fields.resource_delta.network_bytes.to_le_bytes());
+        append_len_prefixed(buf, fields.flow_label.label_class.as_bytes());
+        append_len_prefixed(buf, fields.flow_label.clearance_class.as_bytes());
         if let Some(did) = fields.decision_id {
-            buf.push(1);
-            append_len_prefixed(&mut buf, did.as_bytes());
+            buf.append_byte(1);
+            append_len_prefixed(buf, did.as_bytes());
         } else {
-            buf.push(0);
+            buf.append_byte(0);
         }
-        append_u64(&mut buf, fields.epoch.as_u64());
-        buf
+        buf.append(&fields.epoch.as_u64().to_le_bytes());
     }
 
-    /// Compute canonical bytes for hashing (all fields except content_hash).
+    #[cfg(test)]
     fn canonical_bytes(&self) -> Vec<u8> {
-        Self::canonical_bytes_from_fields(self.hash_fields())
+        let mut bytes = Vec::new();
+        Self::write_canonical(&mut bytes, self.hash_fields());
+        bytes
     }
 
     /// Verify that content_hash matches the record's fields.
     pub fn verify_integrity(&self) -> bool {
-        let computed = ContentHash::compute(&self.canonical_bytes());
-        self.content_hash == computed
+        self.content_hash == Self::content_hash_for_fields(self.hash_fields())
     }
 }
 
-fn append_u64(buf: &mut Vec<u8>, value: u64) {
-    buf.extend_from_slice(&value.to_le_bytes());
+fn append_len_prefixed(buf: &mut impl CanonicalSink, bytes: &[u8]) {
+    buf.append(&(bytes.len() as u64).to_le_bytes());
+    buf.append(bytes);
 }
 
-fn append_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
-    append_u64(buf, bytes.len() as u64);
-    buf.extend_from_slice(bytes);
-}
-
-fn append_result_status(buf: &mut Vec<u8>, status: &HostcallResult) {
+fn append_result_status(buf: &mut impl CanonicalSink, status: &HostcallResult) {
     match status {
-        HostcallResult::Success => buf.push(0),
+        HostcallResult::Success => buf.append_byte(0),
         HostcallResult::Denied { reason } => {
-            buf.push(1);
+            buf.append_byte(1);
             append_len_prefixed(buf, reason.as_bytes());
         }
         HostcallResult::Error { code } => {
-            buf.push(2);
-            buf.extend_from_slice(&code.to_le_bytes());
+            buf.append_byte(2);
+            buf.append(&code.to_le_bytes());
         }
-        HostcallResult::Timeout => buf.push(3),
+        HostcallResult::Timeout => buf.append_byte(3),
     }
 }
 
@@ -624,10 +629,10 @@ impl TelemetryRecorder {
 
         // Update rolling hash.
         if self.config.enable_rolling_hash {
-            let mut rolling_input = Vec::new();
-            rolling_input.extend_from_slice(self.rolling_hash.as_bytes());
-            rolling_input.extend_from_slice(record.content_hash.as_bytes());
-            self.rolling_hash = ContentHash::compute(&rolling_input);
+            self.rolling_hash = ContentHash::compute_parts([
+                self.rolling_hash.as_bytes().as_slice(),
+                record.content_hash.as_bytes().as_slice(),
+            ]);
         }
 
         self.records.push(record);
@@ -1362,6 +1367,54 @@ mod tests {
             ContentHash::compute(&record.canonical_bytes())
         );
         assert!(record.verify_integrity());
+    }
+
+    #[test]
+    fn streamed_records_match_independent_v1_frames_and_chain() {
+        // Python hashlib.sha256 over struct.pack('<QQ', id, tick), four
+        // <Q-length-prefixed byte strings, the tagged result, <Qqiq
+        // duration/deltas, the labels, optional decision and <Q epoch.
+        let mut recorder = test_recorder();
+        recorder.set_epoch(SecurityEpoch::from_raw(42));
+        let cases = [
+            (
+                HostcallResult::Success,
+                "1b53f8189039d0d50ac54b64c9b14017c7ea197085b0b1a4219b89f341d2ac8c",
+            ),
+            (
+                HostcallResult::Denied {
+                    reason: "deny-λ".into(),
+                },
+                "2ed9228fcbb67eb44ce4b7532d9f0bb2ad1cb50d40ee54fc54d6222f1209335b",
+            ),
+            (
+                HostcallResult::Error { code: 0xfedc_ba98 },
+                "c483eedce685b2fb2f1e7305cecd174da41bcf5772adbd6417844a3f84b3f45e",
+            ),
+            (
+                HostcallResult::Timeout,
+                "904a4c8bf346b867968ec64834900d998ac269099bc150a2eddf3ebf40dda885",
+            ),
+        ];
+        for (i, (result_status, expected)) in cases.into_iter().enumerate() {
+            let input = RecordInput {
+                result_status,
+                resource_delta: ResourceDelta {
+                    memory_bytes: -100,
+                    fd_count: 4,
+                    network_bytes: 0x1234_5678_8765_4321,
+                },
+                flow_label: FlowLabel::new("secret", "internal"),
+                decision_id: (i % 2 == 1).then(|| "decision".into()),
+                ..test_input("guest/π", HostcallType::FsRead)
+            };
+            recorder.record(0x1_0000_0001 + i as u64, input).unwrap();
+            assert_eq!(recorder.records()[i].content_hash.to_hex(), expected);
+        }
+        assert_eq!(
+            recorder.rolling_hash().to_hex(),
+            "d5d8b81ea8280873d4909fbf674ac5f36ff5e030c293d9460c32a5027da055f1"
+        );
     }
 
     #[test]

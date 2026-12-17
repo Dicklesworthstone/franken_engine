@@ -161,7 +161,13 @@ pub enum RuntimeCapability {
 
 impl fmt::Display for RuntimeCapability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
+        f.write_str(self.canonical_name())
+    }
+}
+
+impl RuntimeCapability {
+    pub(crate) fn canonical_name(&self) -> &'static str {
+        match self {
             Self::VmDispatch => "vm_dispatch",
             Self::GcInvoke => "gc_invoke",
             Self::IrLowering => "ir_lowering",
@@ -184,12 +190,9 @@ impl fmt::Display for RuntimeCapability {
             Self::Builtin => "builtin",
             Self::Declassify => "declassify",
             Self::RandomRead => "random_read",
-        };
-        f.write_str(name)
+        }
     }
-}
 
-impl RuntimeCapability {
     /// Every runtime capability variant in canonical declaration order.
     pub const ALL: [Self; 22] = [
         Self::VmDispatch,

@@ -3123,30 +3123,8 @@ impl InterpreterCore {
         // deliberately charge Vec length, so shortening the backing vectors
         // would change a later callback's memory-budget refusal boundary.
         let physical_frame_end = frame_start + self.config.max_registers as usize;
-        let released_value_bytes = self
-            .registers
-            .get(frame_start..frame_end.min(self.registers.len()))
-            .unwrap_or(&[])
-            .iter()
-            .fold(0u64, |total, value| {
-                total.saturating_add(Self::estimate_value_bytes(value))
-            });
-        self.mutate_registers_by_bytes(released_value_bytes, 0, |registers| {
-            if physical_frame_end > registers.len() {
-                registers.resize_with(physical_frame_end, || Value::Undefined);
-            }
-            // A clear past one window (registers an earlier, deeper frame
-            // left, bd-9vouw.499) stops at the file's end. Only a register
-            // that holds something is written: `fill` cloned `Undefined` into
-            // and dropped every slot of the window on every call
-            // (bd-9vouw.504).
-            let end = frame_end.min(registers.len());
-            for register in &mut registers[frame_start..end] {
-                if !matches!(register, Value::Undefined) {
-                    *register = Value::Undefined;
-                }
-            }
-        });
+        let released_value_bytes =
+            self.mutate_registers_clearing_range(frame_start..frame_end, physical_frame_end);
         if physical_frame_end > self.register_labels.len() {
             self.register_labels.resize_public(physical_frame_end);
         }

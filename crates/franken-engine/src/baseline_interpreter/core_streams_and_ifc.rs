@@ -7399,6 +7399,36 @@ impl InterpreterCore {
         result
     }
 
+    /// Charge and drop each value in the dirty part of a stacked frame in
+    /// one visit. A previous deeper call can leave values past the current
+    /// physical window. Freshly grown slots are already clear.
+    #[inline]
+    pub(super) fn mutate_registers_clearing_range(
+        &mut self,
+        dirty: std::ops::Range<usize>,
+        physical_end: usize,
+    ) -> u64 {
+        let cached = self.registers_value_bytes.get();
+        self.before_seed_surface_write();
+        let values = &mut self.registers.value;
+        let end = dirty.end.min(values.len());
+        let mut released = 0u64;
+        if dirty.start < end {
+            for value in &mut values[dirty.start..end] {
+                if !matches!(value, Value::Undefined) {
+                    released = released.saturating_add(Self::estimate_value_bytes(value));
+                    *value = Value::Undefined;
+                }
+            }
+        }
+        if physical_end > values.len() {
+            values.resize_with(physical_end, || Value::Undefined);
+        }
+        self.registers_value_bytes
+            .set(cached.map(|bytes| bytes.saturating_sub(released)));
+        released
+    }
+
     /// Install a whole register file whose [`Self::registers_memory_bytes`]
     /// is `value_bytes` when the caller knows it (a fresh file of
     /// `Undefined` is 0; a restored snapshot carries its own), else `None`.

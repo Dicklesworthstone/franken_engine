@@ -585,6 +585,74 @@ mod dynamic_value_label_tests {
     }
 
     #[test]
+    fn mutation_label_winners_preserve_equal_level_order_and_seed_admission() {
+        let tenant = |name: &str| Label::Custom {
+            name: name.to_owned(),
+            level: 3,
+        };
+        let mut core = test_core();
+        let target = core.alloc_object_with_prototype(None).unwrap();
+        let baseline = core.estimated_memory_bytes();
+        for (incoming, expected) in [
+            (Label::Public, None),
+            (Label::Secret, Some(Label::Secret)),
+            (tenant("east"), Some(tenant("east"))),
+            (tenant("west"), Some(tenant("west"))),
+            (tenant("north"), Some(tenant("west"))),
+            (Label::Secret, Some(tenant("west"))),
+            (Label::Public, Some(tenant("west"))),
+        ] {
+            let epoch = core.seed_epoch;
+            core.join_direct_object_mutation_label(target, &incoming)
+                .unwrap();
+            assert_eq!(core.object_mutation_labels.get(&target), expected.as_ref());
+            assert_eq!(core.seed_epoch, epoch.wrapping_add(1));
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+        let seed = core.capture_execution_seed().unwrap();
+        let epoch = core.seed_epoch;
+        core.last_post_run_epoch = Some(epoch);
+        let exact = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = exact - 1;
+        let refusal = core.join_direct_object_mutation_label(target, &tenant("west"));
+        assert!(matches!(
+            refusal,
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.seed_epoch, epoch);
+        assert_eq!(core.last_post_run_epoch, Some(epoch));
+        assert!(seed.is_lazy());
+        assert_eq!(core.estimated_memory_bytes(), exact);
+        core.config.max_total_memory_bytes = exact;
+        core.join_direct_object_mutation_label(target, &tenant("west"))
+            .unwrap();
+        assert!(!seed.is_lazy());
+        assert_eq!(core.seed_epoch, epoch.wrapping_add(1));
+        assert_eq!(core.last_post_run_epoch, None);
+        seed.inspect(|saved| match saved {
+            ExecutionSeed::Materialized {
+                weak_collection_labels,
+                ..
+            } => {
+                assert_eq!(weak_collection_labels.get(&target), Some(&tenant("west")));
+            }
+            ExecutionSeed::Lazy { .. } => panic!("a successful join must capture pre-write state"),
+        });
+        drop(seed);
+        // A noncanonical Public entry must be normalized even if the
+        // incoming label is also Public, with its old charge released.
+        core.object_mutation_labels.insert(target, Label::Public);
+        core.sync_estimated_memory_bytes().unwrap();
+        core.join_direct_object_mutation_label(target, &Label::Public)
+            .unwrap();
+        assert!(!core.object_mutation_labels.contains_key(&target));
+        assert_eq!(core.estimated_memory_bytes(), baseline);
+    }
+
+    #[test]
     fn borrowed_binary_and_mutation_labels_keep_full_custom_order_and_identity() {
         let custom = |name: &str, level| Label::Custom {
             name: name.to_string(),
@@ -2941,6 +3009,66 @@ mod lazy_seed_tests {
         core.reset_execution_state_from_seed(&seed)
             .expect("matching-epoch lazy seed must reset cleanly");
         assert!(seed.is_lazy());
+    }
+
+    #[test]
+    fn stacked_clear_accounts_owned_values_once_and_materializes_before_growth() {
+        let shared = std::sync::Arc::new(Value::str("shared accessor"));
+        let original = vec![
+            Value::str("caller"),
+            Value::Undefined,
+            Value::Accessor {
+                get: Some(shared.clone()),
+                set: Some(shared),
+            },
+            Value::BigInt("123456789012345678901234".into()),
+            Value::str("nested callee"),
+        ];
+        for populated in [false, true] {
+            let mut core = test_core_with_registers(original.clone());
+            core.register_base = 1;
+            core.sync_estimated_memory_bytes().unwrap();
+            let seed = core.capture_execution_seed().unwrap();
+            let epoch = core.seed_epoch;
+            if populated {
+                assert!(core.registers_memory_bytes() > 0);
+            } else {
+                core.registers_value_bytes.set(None);
+            }
+            core.clear_current_register_frame_width(3);
+            assert_eq!(core.seed_epoch, epoch.wrapping_add(1));
+            seed.inspect(|saved| match saved {
+                ExecutionSeed::Materialized { registers, .. } => assert_eq!(registers, &original),
+                ExecutionSeed::Lazy { .. } => {
+                    panic!("callee must preserve the previous register file")
+                }
+            });
+            assert_eq!(core.registers[0], original[0]);
+            assert!(
+                core.registers[1..4]
+                    .iter()
+                    .all(|v| matches!(v, Value::Undefined))
+            );
+            assert_eq!(core.registers[4], original[4]);
+            assert_eq!(core.registers.len(), 33);
+            assert_eq!(core.registers_value_bytes.get().is_some(), populated);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            core.clear_current_register_frame_width(99);
+            assert_eq!(core.registers.len(), 33);
+            assert_eq!(core.registers[0], original[0]);
+            assert!(
+                core.registers[1..]
+                    .iter()
+                    .all(|v| matches!(v, Value::Undefined))
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
     }
 
     #[test]

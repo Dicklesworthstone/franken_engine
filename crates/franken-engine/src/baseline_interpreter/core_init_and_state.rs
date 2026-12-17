@@ -1708,25 +1708,33 @@ impl InterpreterCore {
         object_id: ObjectId,
         label: &Label,
     ) -> Result<(), InterpreterError> {
-        let previous_bytes = self
-            .object_mutation_labels
-            .get(&object_id)
-            .map_or(0, Self::estimate_object_mutation_label_entry_bytes);
-        let next = self
-            .object_mutation_labels
-            .get(&object_id)
-            .map_or_else(|| label.clone(), |current| current.join(label));
-        let next_bytes = if next == Label::Public {
+        let current = self.object_mutation_labels.get(&object_id);
+        let previous_bytes = current.map_or(0, Self::estimate_object_mutation_label_entry_bytes);
+        // A parser can initialize many fields of the same object under the
+        // same label. The join is a maximum under the full Ord, including
+        // custom names. Keep the existing winner in place, but still admit
+        // the delta and materialize any pending seed in the original order.
+        // An explicitly stored Public entry must still be removed.
+        let unchanged = match current {
+            Some(existing) => *existing != Label::Public && existing >= label,
+            None => *label == Label::Public,
+        };
+        let next_bytes = if unchanged {
+            previous_bytes
+        } else if *label == Label::Public {
             0
         } else {
-            Self::estimate_object_mutation_label_entry_bytes(&next)
+            Self::estimate_object_mutation_label_entry_bytes(label)
         };
         self.apply_memory_component_delta(previous_bytes, next_bytes)?;
         self.before_seed_surface_write();
-        if next == Label::Public {
+        if unchanged {
+            return Ok(());
+        }
+        if *label == Label::Public {
             self.object_mutation_labels.remove(&object_id);
         } else {
-            self.object_mutation_labels.insert(object_id, next);
+            self.object_mutation_labels.insert(object_id, label.clone());
         }
         Ok(())
     }

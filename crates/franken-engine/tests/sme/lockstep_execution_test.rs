@@ -1,12 +1,10 @@
 use std::collections::BTreeSet;
 
-use frankenengine_engine::secure_multi_execution_kernel::{
-    HostcallInvocation, SecurityLevel, SmeHostcallKind,
-};
-use frankenengine_engine::security_epoch::SecurityEpoch;
-use frankenengine_engine::sme::lockstep_coordinator::{
+use crate::secure_multi_execution_kernel::{HostcallInvocation, SecurityLevel, SmeHostcallKind};
+use crate::sme::lockstep_coordinator::{
     LockstepBarrierKind, LockstepInstruction, SmeLockstepCoordinator, SmeLockstepError,
 };
+use frankenengine_engine::security_epoch::SecurityEpoch;
 
 fn instruction(id: &str) -> LockstepInstruction {
     LockstepInstruction::new(id, format!("opcode:{id}").as_bytes(), b"shared-input")

@@ -2986,11 +2986,50 @@ impl InterpreterCore {
         function_index: u32,
     ) -> Result<(), InterpreterError> {
         let max_registers = self.config.max_registers;
-        let requested_clear_width = compact_tier1
+        if let Some(width) = compact_tier1
             .and_then(|program| program.callee_frame_clear_width(function_index, max_registers))
             .or_else(|| self.entry_frame_width(module, function_index))
-            .unwrap_or(max_registers as usize);
-        self.enter_stacked_register_frame_width(requested_clear_width)
+        {
+            return self.enter_stacked_register_frame_width(width);
+        }
+
+        // A large imported program can spend nearly all its time outside
+        // the compact dispatcher. Its stride must still be max_registers:
+        // changing nested bases would alter stack limits and the lengths
+        // charged for captured activations. Narrow only the dirty prefix
+        // after clearing all previous values and labels. Wider runtime
+        // writes still raise the bound through note_register_written.
+        self.enter_stacked_register_frame_width(max_registers as usize)?;
+        if let Some(width) = self.retained_frame_prefix(module, function_index) {
+            self.register_dirty_end = self.register_base + width;
+        }
+        Ok(())
+    }
+
+    fn retained_frame_prefix(&mut self, module: &Ir3Module, function_index: u32) -> Option<usize> {
+        const MAX_OWNERS: usize = 16;
+        let width = module
+            .function_table
+            .get(function_index as usize)?
+            .frame_size;
+        if width == 0 || width >= self.config.max_registers {
+            return None;
+        }
+        // Check the whole program once, on actual use. A Weak pins allocation
+        // identity even if the record is replaced or Arc::make_mut detaches.
+        // Never key this by source label, function index or digest alone.
+        for (owner, verified) in &self.module_state.frame_checks {
+            if std::ptr::eq(owner.as_ptr(), module) {
+                return verified.then_some(width as usize);
+            }
+        }
+        if self.module_state.frame_checks.len() >= MAX_OWNERS {
+            return None;
+        }
+        let owner = Arc::downgrade(self.retained_cfg_owner(module)?);
+        let valid = CompactTier1Program::verified_function_frame_clear_width(module).is_some();
+        self.module_state.frame_checks.push((owner, valid));
+        valid.then_some(width as usize)
     }
 
     /// `function_index`'s verified frame width when `module` is the module the

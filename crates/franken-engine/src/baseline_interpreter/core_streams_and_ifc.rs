@@ -11062,6 +11062,7 @@ impl InterpreterCore {
         self.gc_remembered_set.clear();
         self.module_state.native_callbacks.clear();
         self.module_state.imported_loops.clear();
+        self.module_state.frame_checks.clear();
         self.module_state.modules.clear();
         self.module_state.retained_program_bytes = 0;
         self.module_state.wasm_modules.clear();

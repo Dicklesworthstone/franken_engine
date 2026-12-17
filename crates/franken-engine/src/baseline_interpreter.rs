@@ -14008,6 +14008,9 @@ struct ModuleState {
     /// File imports cannot register as builtins or exhaust their table.
     /// Only the synchronous foreign call boundary consults this table.
     imported_loops: Vec<RetainedCallbackPlan>,
+    /// Full register-window verification for an exact retained program.
+    /// Host metadata only. No dispatch plan or borrowed entry widths.
+    frame_checks: Vec<(std::sync::Weak<Ir3Module>, bool)>,
     /// Owned Wasm state is shared across module/callback snapshots, never
     /// copied or rolled back after a trapped invocation.
     wasm_modules: BTreeMap<String, Rc<wasm_modules::JsWasmModule>>,
@@ -14034,6 +14037,7 @@ impl ModuleState {
             modules: BTreeMap::new(),
             native_callbacks: Vec::new(),
             imported_loops: Vec::new(),
+            frame_checks: Vec::new(),
             wasm_modules: BTreeMap::new(),
             retained_wasm_bytes: 0,
             wasm_work_pool: None,
@@ -20553,7 +20557,7 @@ pub struct InterpreterCore {
     native_run_loop_depth: usize,
     /// Every register at or past this physical index holds `Undefined` with
     /// a Public label (bd-9vouw.499). A frame entry clears its window and
-    /// every register up to here, then sets it to its window's end; every
+    /// every register up to here, then marks its addressable prefix dirty. Every
     /// write past it (a register write, a label write, a restored or widened
     /// window, an installed file) raises it. It replaced a monotonic
     /// high-water mark of the widest frame ever entered, which every later
@@ -20573,7 +20577,8 @@ pub struct InterpreterCore {
     /// `execute` recurses as deep as the planned path. Held for the whole
     /// call, event loop included, and restored on return; frames of any
     /// other module (a required module, a generated function) keep
-    /// `max_registers` windows.
+    /// `max_registers` windows. A retained program can independently prove
+    /// a shorter dirty prefix without changing the stack layout.
     entry_frame_widths: Option<(EntryModuleIdentity, Arc<[u32]>)>,
     /// Stack of active try/catch frames for exception unwinding.
     catch_frames: Vec<CatchFrame>,

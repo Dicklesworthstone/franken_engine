@@ -232,6 +232,107 @@ fn explicit_reference_execution_restores_an_outer_plan_after_success_or_error() 
 }
 
 #[test]
+fn retained_frame_prefix_preserves_stride_clearing_and_snapshot_charges() {
+    let mut module = test_module_with_functions(
+        vec![
+            Ir3Instruction::LoadInt { dst: 1, value: 7 },
+            Ir3Instruction::Return { value: 1 },
+        ],
+        vec![Ir3FunctionDesc {
+            entry: 0,
+            arity: 0,
+            frame_size: 2,
+            name: Some("method".to_owned()),
+            is_generator: false,
+            rest_param_index: None,
+        }],
+    );
+    module.header.source_label = "/pkg/method.js".to_owned();
+    for config in [test_quickjs_config(), test_v8_config()] {
+        let mut core = InterpreterCore::new(config, "retained-frame");
+        let width = core.config.max_registers as usize;
+        core.ensure_module_record(&module, &module.header.source_label)
+            .unwrap();
+        let owner = core.module_state.modules[&module.header.source_label]
+            .compiled_module
+            .clone()
+            .unwrap();
+        core.write_reg_with_label(1, Value::str("caller"), Label::Secret)
+            .unwrap();
+        core.sync_estimated_memory_bytes().unwrap();
+        let enter = |core: &mut InterpreterCore, module: &Ir3Module| {
+            core.enter_stacked_register_frame_for_function(module, None, 0)
+                .unwrap();
+            assert_eq!(core.register_width, width);
+        };
+        enter(&mut core, &owner);
+        assert_eq!(core.register_base, width);
+        assert_eq!(core.register_dirty_end, width + 2);
+        assert_eq!(core.registers.len(), width * 2);
+        assert_eq!(core.register_labels.len(), width * 2);
+        core.write_reg_with_label(1, Value::str("child"), Label::Secret)
+            .unwrap();
+        // A runtime write beyond the verified bytecode operands widens
+        // the live range. A deeper call must not overlap it.
+        let last = u32::try_from(width - 1).unwrap();
+        core.write_reg_with_label(last, Value::Int(9), Label::Confidential)
+            .unwrap();
+        assert_eq!(core.register_dirty_end, width * 2);
+        enter(&mut core, &owner);
+        assert_eq!(core.register_base, width * 2);
+        assert_eq!(core.registers[width * 2 - 1], Value::Int(9));
+        assert_eq!(core.register_labels[width * 2 - 1], Label::Confidential);
+        core.write_reg_with_label(0, Value::str("grandchild"), Label::TopSecret)
+            .unwrap();
+        let seed = core.capture_execution_seed().unwrap();
+        core.register_base = 0;
+        enter(&mut core, &owner);
+        assert_eq!(core.registers.len(), width * 3);
+        assert_eq!(core.register_labels.len(), width * 3);
+        assert_eq!(core.register_dirty_end, width + 2);
+        assert_eq!(core.registers[1], Value::str("caller"));
+        assert_eq!(core.register_labels[1], Label::Secret);
+        assert!(
+            core.registers[width..]
+                .iter()
+                .all(|v| matches!(v, Value::Undefined))
+        );
+        assert!(core.register_labels.is_range_public(width..width * 3));
+        seed.inspect(|saved| match saved {
+            ExecutionSeed::Materialized { registers, .. } => {
+                assert_eq!(registers[width * 2], Value::str("grandchild"));
+            }
+            ExecutionSeed::Lazy { .. } => panic!("a clear must capture its preimage"),
+        });
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        assert_eq!(core.module_state.frame_checks.len(), 1);
+        // Even a byte-identical copy at a different address has no proof.
+        core.register_base = 0;
+        enter(&mut core, &module);
+        assert_eq!(core.register_dirty_end, width * 2);
+        // Replace the retained program while the original is still live.
+        // The name and descriptor stay identical but a target escapes.
+        let mut changed = module.clone();
+        changed.instructions[0] = Ir3Instruction::Jump { target: 2 };
+        let changed = Arc::new(changed);
+        core.module_state
+            .modules
+            .get_mut(&module.header.source_label)
+            .unwrap()
+            .compiled_module = Some(Arc::clone(&changed));
+        core.register_base = 0;
+        enter(&mut core, &changed);
+        assert_eq!(core.register_dirty_end, width * 2);
+        assert_eq!(core.module_state.frame_checks.len(), 2);
+        core.reset_repeat_execution_state().unwrap();
+        assert!(core.module_state.frame_checks.is_empty());
+    }
+}
+
+#[test]
 fn only_the_exact_retained_owner_inherits_plan_and_frame_widths() {
     let module = test_module_with_functions(
         vec![

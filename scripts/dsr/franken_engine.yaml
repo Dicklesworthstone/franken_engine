@@ -34,7 +34,7 @@ checks:
   - git diff --check
   - cargo metadata --manifest-path Cargo.toml --locked --format-version 1 >/dev/null
   - bash scripts/e2e/readme_cli_workflow_smoke.sh
-  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators scripts.tests.test_release_cli
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" TEST262_RUNNER_BIN="${CARGO_TARGET_DIR:-target}/release/franken_test262_runner" python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators scripts.tests.test_release_cli scripts.tests.test_test262_real_corpus
   - FRANKEN_BIN_DIR="${CARGO_TARGET_DIR:-target}/release" bash scripts/e2e/workspace_portability_and_skew_smoke.sh
   - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/benchmarks/test_compare_external_runtimes.py --require-live -v
   - node scripts/tests/stream_buffering.cjs
@@ -42,7 +42,7 @@ checks:
   - bash scripts/run_claim_to_proof_matrix_gate.sh ci
   - bash scripts/run_execution_truth_ledger_gate.sh check
   - bash scripts/run_executable_output_truth_gate.sh ci
-  - bash scripts/run_test262_es2020_gate.sh ci
+  - TEST262_RUNNER_BIN="${CARGO_TARGET_DIR:-target}/release/franken_test262_runner" bash scripts/run_test262_es2020_gate.sh ci
   - bash scripts/run_fe_claim_016_021_promotion_gate.sh ci
   - bash scripts/run_dsr_claim_recert.sh --all --verify-only
   - python3 scripts/check_evidence_drift.py --fail-on-drift

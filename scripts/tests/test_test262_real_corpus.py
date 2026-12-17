@@ -20,6 +20,7 @@ HELPER = ROOT / "scripts/lib/test262_pinned_tree.sh"
 DRIVER = ROOT / "scripts/run_test262_real_corpus_pass_rate.sh"
 AUDIT = ROOT / "scripts/audit_test262_yaml_differential.py"
 RATCHET = ROOT / "scripts/run_test262_ratchet_gate.sh"
+PACKAGED_GATE = ROOT / "scripts/run_test262_es2020_gate.sh"
 CONFIG = Path("crates/franken-engine/tests")
 
 
@@ -205,6 +206,39 @@ class Test262Corpus(unittest.TestCase):
         self.assertIn(str(other / "franken_test262_runner"), proc.stderr)
         self.assertEqual(list(self.runs.glob("*/test262_real_corpus_pass_rate_v1.json")), [sample])
         self.assertFalse(self.out.exists())
+
+    def test_packaged_gate_uses_selected_runner_and_retains_failures(self):
+        release = self.base / "relocated target" / "release"
+        release.mkdir(parents=True)
+        runner = release / "franken_test262_runner"
+        runner.symlink_to(self.binary())
+
+        def verify(folder, selected_cli):
+            root = self.base / folder
+            env = {**self.env, "CARGO_TARGET_DIR": str(release.parent), "TEST262_RUNNER_BIN": "",
+                   "FRANKENCTL_BIN": str(selected_cli), "TEST262_GATE_ARTIFACT_ROOT": str(root)}
+            proc = subprocess.run(["bash", PACKAGED_GATE, "live"], cwd=self.base, env=env,
+                                  text=True, capture_output=True, timeout=60)
+            path, = root.glob("*/run_manifest.json")
+            return proc, json.loads(path.read_bytes())
+
+        failed, failure = verify("missing runner", self.base / "absent/frankenctl")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(failure["outcome"], "fail")
+        self.assertIn("absent/franken_test262_runner", Path(failure["failed_log"]).read_text())
+
+        proc, manifest = verify("valid release", release / "frankenctl")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(manifest["outcome"], "pass")
+        self.assertEqual(manifest["targets"], ["franken_test262_runner"])
+        paths = {key: Path(path) for key, path in manifest["runner_artifacts"].items()}
+        self.assertEqual(paths["canonical_high_water_mark"].read_bytes(),
+                         paths["runner_high_water_mark"].read_bytes())
+        rows = list(map(json.loads, paths["runner_case_execution"].read_bytes().splitlines()))
+        expected = list(map(json.loads, (ROOT / CONFIG / "test262_case_vectors.jsonl").read_bytes().splitlines()))
+        self.assertEqual(len(expected), 6)
+        self.assertCountEqual([(r["test_id"], r["observed_value"], r["outcome"]) for r in rows],
+                              [(r["test_id"], r["expected_value"], "pass") for r in expected])
 
     def test_live_blocked_run_and_clean_prefix_keep_distinct_evidence(self):
         proc = self.measure()

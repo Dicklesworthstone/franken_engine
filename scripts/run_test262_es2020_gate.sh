@@ -5,12 +5,13 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" | head -n 1)"
 toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
-target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_test262_gate}"
+target_dir="${CARGO_TARGET_DIR:-$root_dir/target}"
 artifact_root="${TEST262_GATE_ARTIFACT_ROOT:-artifacts/test262_es2020_gate}"
 timestamp="$(date -u +"%Y%m%dT%H%M%SZ")"
-run_dir="${artifact_root}/${timestamp}"
+mkdir -p "$artifact_root"
+run_dir="$(mktemp -d "${artifact_root}/${timestamp}.XXXXXXXX")"
 manifest_path="${run_dir}/run_manifest.json"
 events_path="${run_dir}/test262_gate_events.jsonl"
 commands_path="${run_dir}/commands.txt"
@@ -32,38 +33,22 @@ canonical_hwm_path="${run_dir}/test262_hwm.json"
 
 mkdir -p "$logs_dir"
 
-use_local_ci_runner=false
-if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
-    use_local_ci_runner=true
-  fi
-fi
-
 run_rch() {
   local -a timeout_prefix=()
   if command -v timeout >/dev/null 2>&1; then
     timeout_prefix=(timeout "${rch_timeout_seconds}")
   fi
-  if command -v rch >/dev/null 2>&1; then
-    ${timeout_prefix[@]+"${timeout_prefix[@]}"} rch exec --require-remote -- env \
-      "RUSTUP_TOOLCHAIN=${toolchain}" \
-      "CARGO_TARGET_DIR=${target_dir}" \
-      "CARGO_INCREMENTAL=0" \
-      "CARGO_PROFILE_DEV_DEBUG=0" \
-      "CARGO_PROFILE_TEST_DEBUG=0" \
-      "$@"
-  elif [[ "$use_local_ci_runner" == true ]]; then
-    ${timeout_prefix[@]+"${timeout_prefix[@]}"} env \
-      "RUSTUP_TOOLCHAIN=${toolchain}" \
-      "CARGO_TARGET_DIR=${target_dir}" \
-      "CARGO_INCREMENTAL=0" \
-      "CARGO_PROFILE_DEV_DEBUG=0" \
-      "CARGO_PROFILE_TEST_DEBUG=0" \
-      "$@"
-  else
+  if ! command -v rch >/dev/null 2>&1; then
     echo "rch is required for test262 ES2020 gate heavy commands" >&2
     return 2
   fi
+  CARGO_TARGET_DIR="$target_dir" RCH_REQUIRE_REMOTE=1 \
+    "${timeout_prefix[@]}" rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
 }
 
 rch_reject_local_fallback() {
@@ -102,10 +87,13 @@ run_step() {
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
-  set +e
-  "$@" 2>&1 | tee "$log_path"
-  pipeline_status=("${PIPESTATUS[@]}")
-  set -e
+  if [[ "$1" == run_rch ]]; then
+    run_rch "${@:2}" 2>&1 | tee "$log_path"
+    pipeline_status=("${PIPESTATUS[@]}")
+  else
+    "$@" 2>&1 | tee "$log_path"
+    pipeline_status=("${PIPESTATUS[@]}")
+  fi
   run_status="${pipeline_status[0]:-1}"
   tee_status="${pipeline_status[1]:-1}"
 
@@ -116,17 +104,12 @@ run_step() {
   fi
 
   if [[ "$run_status" -ne 0 ]]; then
-    if [[ "$use_local_ci_runner" != true ]] && rg -q "Remote command finished: exit=0" "$log_path"; then
-      echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
-        | tee -a "$log_path"
-    else
-      failed_command="$command_text"
-      failed_log_path="$log_path"
-      return "$run_status"
-    fi
+    failed_command="$command_text"
+    failed_log_path="$log_path"
+    return "$run_status"
   fi
 
-  if [[ "$use_local_ci_runner" != true ]] && ! rch_reject_local_fallback "$log_path"; then
+  if [[ "$1" == run_rch ]] && ! rch_reject_local_fallback "$log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
     failed_log_path="$log_path"
     return 1
@@ -135,78 +118,134 @@ run_step() {
   return 0
 }
 
-run_check() {
-  run_step "cargo check -p frankenengine-engine --test test262_release_gate" \
-    run_rch cargo check -p frankenengine-engine --test test262_release_gate
-  run_step "cargo check -p frankenengine-engine --bin franken_test262_runner" \
-    run_rch cargo check -p frankenengine-engine --bin franken_test262_runner
+run_cargo() {
+  local -a command=(cargo "$1" --locked -p frankenengine-engine --test test262_release_gate
+                    --test p2_conformance_eval_isolation_integration --bin franken_test262_runner)
+  if [[ "$1" == clippy ]]; then
+    command+=(-- -D warnings)
+  fi
+  run_step "${command[*]}" run_rch "${command[@]}"
 }
 
-run_test() {
-  run_step "cargo test -p frankenengine-engine --test test262_release_gate" \
-    run_rch cargo test -p frankenengine-engine --test test262_release_gate
-  run_step "cargo test -p frankenengine-engine --bin franken_test262_runner" \
-    run_rch cargo test -p frankenengine-engine --bin franken_test262_runner
-  run_step "cargo run -p frankenengine-engine --bin franken_test262_runner -- --pins ${pins_path} --profile ${profile_path} --waivers ${waivers_path} --case-vectors ${case_vectors_path} --output-root ${runner_output_root} --high-water-mark ${canonical_hwm_path} --run-date ${run_date}" \
-    run_rch cargo run -p frankenengine-engine --bin franken_test262_runner -- \
-      --pins "${pins_path}" \
-      --profile "${profile_path}" \
-      --waivers "${waivers_path}" \
-      --case-vectors "${case_vectors_path}" \
-      --output-root "${runner_output_root}" \
-      --high-water-mark "${canonical_hwm_path}" \
-      --run-date "${run_date}"
+verify_live_vectors() {
+  python3 - "$1" "$runner_output_root" "$case_vectors_path" "$canonical_hwm_path" "$2" <<'PY'
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import sys
 
+log, output, vectors, canonical = map(Path, sys.argv[1:5])
+status = int(sys.argv[5])
+def unique(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise SystemExit(f"Duplicate Test262 field {key!r}")
+        values[key] = value
+    return values
+
+def decode(data):
+    return json.loads(data, object_pairs_hook=unique)
+
+def rows(path):
+    return [decode(line) for line in path.read_bytes().splitlines()]
+
+summary = unique(re.findall(r"^test262 (\w+)=(.*)$", log.read_text(), re.M))
+run_id = summary.get("run_id", "")
+if not re.fullmatch(r"test262-[0-9a-f]+", run_id) or summary.get("execution_mode") != "live_case_vectors":
+    raise SystemExit("Expected a live Test262 run")
+root = output / run_id
+paths = {"run_manifest": root / "run_manifest.json", "evidence": root / "test262_evidence.jsonl",
+         "case_execution": root / "test262_case_execution.jsonl",
+         "high_water_mark": root / "test262_hwm.json", "canonical_high_water_mark": canonical}
+for key, path in paths.items():
+    if root.is_symlink() or path.is_symlink() or not path.is_file() or Path(summary[key]) != path:
+        raise SystemExit(f"Missing or unexpected Test262 {key} at {path}")
+manifest = decode(paths["run_manifest"].read_bytes())
+header, *events = rows(paths["evidence"])
+expected = unique((v["test_id"], v["expected_value"]) for v in rows(vectors))
+if not expected or manifest["run_id"] != run_id or header["run_id"] != run_id:
+    raise SystemExit("Wrong Test262 run or empty vector selection")
+outcomes = unique((e["test_id"], e["outcome"]) for e in events)
+counts = Counter(outcomes.values())
+blocked = counts["fail"] + counts["timeout"] + counts["crash"]
+if (summary["blocked"] != str(bool(blocked)).lower() or status != int(bool(blocked))
+        or counts["pass"] + blocked != len(expected)):
+    raise SystemExit("Unexpected Test262 exit status or skipped vector")
+for key, count in (("total_profile_tests", len(expected)), ("passed", counts["pass"]),
+                   ("failed", counts["fail"]), ("waived", 0), ("timed_out", counts["timeout"]),
+                   ("crashed", counts["crash"]), ("blocked_failures", blocked)):
+    if (summary[key] != str(count) or type(manifest[key]) is not int or manifest[key] != count
+            or type(header[key]) is not int or header[key] != count):
+        raise SystemExit(f"Test262 {key} disagrees with packaged vectors")
+cases = rows(paths["case_execution"])
+if (outcomes.keys() != expected.keys()
+        or unique((c["test_id"], c["outcome"]) for c in cases) != outcomes
+        or any(c["observed_value"] != expected[c["test_id"]] for c in cases if c["outcome"] == "pass")):
+    raise SystemExit("Test262 observations disagree with packaged vectors")
+hwm = decode(canonical.read_bytes())
+if hwm != decode(paths["high_water_mark"].read_bytes()) or hwm["pass_count"] != counts["pass"]:
+    raise SystemExit("Test262 high water marks disagree with the live run")
+print(run_id)
+PY
+}
+
+run_live() {
+  local runner="${TEST262_RUNNER_BIN:-}" run_id command_text
+  if [[ -z "$runner" && -n "${FRANKENCTL_BIN:-}" ]]; then
+    runner="$(python3 -c 'from pathlib import Path
+import sys
+print(Path(sys.argv[1]).resolve().with_name("franken_test262_runner"))' "$FRANKENCTL_BIN")" || return
+  elif [[ -z "$runner" && "$mode" == live ]]; then
+    runner="$target_dir/release/franken_test262_runner"
+  elif [[ -z "$runner" ]]; then
+    # Retrieve the executable through RCH. A remote cargo run would leave
+    # the result files in the worker's private source directory.
+    local -a build=(cargo build --locked -p frankenengine-engine --bin franken_test262_runner)
+    run_step "${build[*]}" run_rch "${build[@]}" || return
+    runner="$target_dir/debug/franken_test262_runner"
+  fi
+
+  local -a args=("$runner" --pins "$pins_path" --profile "$profile_path" --waivers "$waivers_path"
+                 --case-vectors "$case_vectors_path" --output-root "$runner_output_root"
+                 --high-water-mark "$canonical_hwm_path" --run-date "$run_date")
+  printf -v command_text '%q ' "${args[@]}"
+  local status=0
+  run_step "$command_text" "${args[@]}" || status=$?
   local runner_log_path="${command_logs[$(( ${#command_logs[@]} - 1 ))]}"
-  runner_manifest_path="$(rg -o 'test262 run_manifest=.*' "$runner_log_path" | tail -n 1 | sed 's/.*test262 run_manifest=//')"
-  runner_evidence_path="$(rg -o 'test262 evidence=.*' "$runner_log_path" | tail -n 1 | sed 's/.*test262 evidence=//')"
-  runner_hwm_path="$(rg -o 'test262 high_water_mark=.*' "$runner_log_path" | tail -n 1 | sed 's/.*test262 high_water_mark=//')"
-  runner_canonical_hwm_path="$(rg -o 'test262 canonical_high_water_mark=.*' "$runner_log_path" | tail -n 1 | sed 's/.*test262 canonical_high_water_mark=//')"
-  runner_case_execution_path="$(rg -o 'test262 case_execution=.*' "$runner_log_path" | tail -n 1 | sed 's/.*test262 case_execution=//')"
-  if [[ -n "$runner_canonical_hwm_path" ]]; then
-    canonical_hwm_path="$runner_canonical_hwm_path"
+  if (( status != 0 )) && ! grep -Fxq 'test262 blocked=true' "$runner_log_path"; then
+    return "$status"
   fi
-
-  # Check gate result for release blocking
-  local gate_blocked
-  gate_blocked="$(rg -o 'test262 blocked=.*' "$runner_log_path" | tail -n 1 | sed 's/.*test262 blocked=//')"
-  if [[ "$gate_blocked" == "true" ]]; then
-    echo "==> RELEASE BLOCKED: test262 ES2020 conformance gate failed" >&2
-    echo "==> See gate output in: ${runner_log_path}" >&2
+  if ! run_id="$(verify_live_vectors "$runner_log_path" "$status")"; then
+    failed_command="$command_text (invalid live results)"
+    failed_log_path="$runner_log_path"
     return 1
   fi
-
-  if [[ -z "$runner_manifest_path" || -z "$runner_evidence_path" || -z "$runner_hwm_path" ]]; then
-    echo "runner artifact discovery failed from ${runner_log_path}" >&2
-    return 1
-  fi
-}
-
-run_clippy() {
-  run_step "cargo clippy -p frankenengine-engine --test test262_release_gate -- -D warnings" \
-    run_rch cargo clippy -p frankenengine-engine --test test262_release_gate -- -D warnings
-  run_step "cargo clippy -p frankenengine-engine --bin franken_test262_runner -- -D warnings" \
-    run_rch cargo clippy -p frankenengine-engine --bin franken_test262_runner -- -D warnings
+  runner_manifest_path="$runner_output_root/$run_id/run_manifest.json"
+  runner_evidence_path="$runner_output_root/$run_id/test262_evidence.jsonl"
+  runner_hwm_path="$runner_output_root/$run_id/test262_hwm.json"
+  runner_canonical_hwm_path="$canonical_hwm_path"
+  runner_case_execution_path="$runner_output_root/$run_id/test262_case_execution.jsonl"
+  return "$status"
 }
 
 run_mode() {
   case "$mode" in
-    check)
-      run_check
+    check|clippy)
+      run_cargo "$mode"
       ;;
     test)
-      run_test
+      run_cargo test && run_live
       ;;
-    clippy)
-      run_clippy
+    live)
+      run_live
       ;;
     ci)
-      run_check
-      run_test
-      run_clippy
+      run_cargo check && run_cargo test && run_live && run_cargo clippy
       ;;
     *)
-      echo "usage: $0 [check|test|clippy|ci]" >&2
+      echo "usage: $0 [check|test|live|clippy|ci]" >&2
       return 2
       ;;
   esac
@@ -216,6 +255,8 @@ write_manifest() {
   local exit_code="${1:-0}"
   local outcome error_code failed_log_json runner_manifest_json runner_evidence_json
   local runner_hwm_json canonical_hwm_json runner_case_execution_json idx comma
+  local manifest_display
+  manifest_display="$(json_escape "$manifest_path")"
 
   if [[ "$exit_code" -eq 0 ]]; then
     outcome="pass"
@@ -321,11 +362,14 @@ JSONL
     done
     echo '  ],';
     echo '  "targets": [';
-    echo '    "test262_release_gate",';
+    if [[ "$mode" != live ]]; then
+      echo '    "test262_release_gate",';
+      echo '    "p2_conformance_eval_isolation_integration",';
+    fi
     echo '    "franken_test262_runner"';
     echo '  ],';
     echo '  "operator_verification": [';
-    echo "    \"cat $(json_escape "$manifest_path")\",";
+    echo "    \"cat $manifest_display\",";
     echo "    \"cat $(json_escape "$events_path")\",";
     echo "    \"cat $(json_escape "$commands_path")\",";
     echo "    \"find $(json_escape "$runner_output_root") -maxdepth 2 -type f | sort\",";

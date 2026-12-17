@@ -10541,6 +10541,63 @@ pub(super) fn process_spawn_request_label(inputs: &[FlowValue]) -> Label {
     .unwrap_or(Label::Public)
 }
 
+// Standalone function summaries use scope zero, just like module roots.
+// Neither scope nor binding is trusted as an allocation size.
+const fn root_cell_slot((scope, binding): CanonicalCell) -> Option<usize> {
+    if scope == 0 && binding < u128::BITS {
+        Some(binding as usize)
+    } else {
+        None
+    }
+}
+
+/// Keep the common binding range directly addressable across fixpoint passes.
+/// A missing label is distinct from an explicit Public label: inserting the
+/// latter must still report a change and invalidate dependent summaries.
+#[derive(Default)]
+pub(super) struct CellLabels {
+    root: Vec<Option<Label>>,
+    sparse: BTreeMap<CanonicalCell, Label>,
+}
+
+impl CellLabels {
+    pub(super) fn get(&self, cell: &CanonicalCell) -> Option<&Label> {
+        match root_cell_slot(*cell) {
+            Some(index) => self.root.get(index)?.as_ref(),
+            None => self.sparse.get(cell),
+        }
+    }
+
+    fn get_mut(&mut self, cell: &CanonicalCell) -> Option<&mut Label> {
+        match root_cell_slot(*cell) {
+            Some(index) => self.root.get_mut(index)?.as_mut(),
+            None => self.sparse.get_mut(cell),
+        }
+    }
+
+    fn insert(&mut self, cell: CanonicalCell, label: Label) {
+        if let Some(index) = root_cell_slot(cell) {
+            if self.root.len() <= index {
+                self.root.resize_with(index + 1, || None);
+            }
+            self.root[index] = Some(label);
+        } else {
+            self.sparse.insert(cell, label);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn ordered(&self) -> BTreeMap<CanonicalCell, Label> {
+        let mut all = self.sparse.clone();
+        for (binding, slot) in self.root.iter().enumerate() {
+            if let Some(label) = slot {
+                assert!(all.insert((0, binding as u32), label.clone()).is_none());
+            }
+        }
+        all
+    }
+}
+
 /// Whole-program alias and containment graph over canonical binding cells
 /// (bd-cx8gb). Distinguishes direct aliases (`alias = box`) from container
 /// membership (`arr = [box]`, `obj.k = box`, `events.push(item)`) so mutating
@@ -10576,26 +10633,18 @@ pub(super) struct CellAliasGraph {
 }
 
 impl CellAliasGraph {
-    const fn root_slot((scope, binding): CanonicalCell) -> Option<usize> {
-        if scope == 0 && binding < u128::BITS {
-            Some(binding as usize)
-        } else {
-            None
-        }
-    }
-
     fn cell_id(&self, cell: CanonicalCell) -> Option<u32> {
-        match Self::root_slot(cell) {
+        match root_cell_slot(cell) {
             Some(index) => self.root_ids.get(index).copied().flatten(),
             None => self.sparse_ids.get(&cell).copied(),
         }
     }
 
-    fn intern(&mut self, cell: CanonicalCell, labels: &BTreeMap<CanonicalCell, Label>) -> u32 {
+    fn intern(&mut self, cell: CanonicalCell, labels: &CellLabels) -> u32 {
         let next_id = || {
             u32::try_from(self.id_to_cell.len()).expect("alias graph cell count exceeds u32::MAX")
         };
-        let id = if let Some(index) = Self::root_slot(cell) {
+        let id = if let Some(index) = root_cell_slot(cell) {
             if self.root_ids.len() <= index {
                 self.root_ids.resize(index + 1, None);
             }
@@ -10722,7 +10771,7 @@ impl CellAliasGraph {
         &mut self,
         container: CanonicalCell,
         member: CanonicalCell,
-        labels: &BTreeMap<CanonicalCell, Label>,
+        labels: &CellLabels,
     ) -> bool {
         if container == member {
             return false;
@@ -10759,7 +10808,7 @@ impl CellAliasGraph {
         &mut self,
         a: CanonicalCell,
         b: CanonicalCell,
-        labels: &BTreeMap<CanonicalCell, Label>,
+        labels: &CellLabels,
     ) -> bool {
         if a == b {
             return false;
@@ -10845,7 +10894,7 @@ impl CellAliasGraph {
         target_origins: &BTreeSet<CanonicalCell>,
         target_contained: &BTreeSet<CanonicalCell>,
         label: &Label,
-        cell_labels: &mut BTreeMap<CanonicalCell, Label>,
+        cell_labels: &mut CellLabels,
     ) -> bool {
         if target_origins.is_empty() && target_contained.is_empty() {
             return false;
@@ -10934,7 +10983,7 @@ impl CellAliasGraph {
 }
 
 pub(super) fn join_cell_label(
-    cell_labels: &mut BTreeMap<CanonicalCell, Label>,
+    cell_labels: &mut CellLabels,
     cell: CanonicalCell,
     label: &Label,
 ) -> bool {
@@ -11435,7 +11484,7 @@ pub(super) fn summarize_function_body_uncached(
         return (Label::TopSecret, 0, false);
     }
 
-    let mut body_binding_labels = BTreeMap::<BindingId, Label>::new();
+    let mut cell_labels = CellLabels::default();
     let mut capture_label = Label::Public;
     for origin in capture_origins {
         // A closure can be created before the captured binding's first store.
@@ -11446,7 +11495,7 @@ pub(super) fn summarize_function_body_uncached(
             .cloned()
             .unwrap_or(Label::Internal);
         capture_label = capture_label.join(&origin_label);
-        body_binding_labels.insert(origin.body_id, origin_label);
+        cell_labels.insert((0, origin.body_id), origin_label);
     }
 
     let Ok(catch_region_events) = ir2_catch_region_events(body_ops) else {
@@ -11464,10 +11513,6 @@ pub(super) fn summarize_function_body_uncached(
     // Persist canonical cells, alias edges, and opaque-external marks across
     // passes so monotonicity terminates cleanly once every alias and label has
     // converged (bd-cx8gb).
-    let mut cell_labels = body_binding_labels
-        .into_iter()
-        .map(|(bid, label)| ((0usize, bid), label))
-        .collect::<BTreeMap<_, _>>();
     let mut alias_graph = CellAliasGraph::default();
     let mut opaque_external_cells = BTreeSet::new();
     let mut global_root_cells = BTreeSet::new();
@@ -12347,7 +12392,7 @@ struct FlowSimEnv<'a, 'ir> {
     /// static-vs-runtime IFC checks stay unchanged (bd-cx8gb).
     propagate_heap_mutations: bool,
     capture_names: Option<&'a CaptureNames<'ir>>,
-    cell_labels: &'a mut BTreeMap<CanonicalCell, Label>,
+    cell_labels: &'a mut CellLabels,
     alias_graph: &'a mut CellAliasGraph,
     opaque_external_cells: &'a mut BTreeSet<CanonicalCell>,
     global_root_cells: &'a mut BTreeSet<CanonicalCell>,
@@ -15804,7 +15849,7 @@ impl ScalarFlowGraph {
         Some(graph)
     }
 
-    fn propagate(mut self, cell_labels: &mut BTreeMap<CanonicalCell, Label>) {
+    fn propagate(mut self, cell_labels: &mut CellLabels) {
         for (&binding_id, &node) in &self.bindings {
             self.labels[node] = cell_labels
                 .get(&(0, binding_id))
@@ -16097,7 +16142,7 @@ impl DirectBindingFlowGraph {
         }
     }
 
-    fn propagate(mut self, cell_labels: &mut BTreeMap<CanonicalCell, Label>) -> usize {
+    fn propagate(mut self, cell_labels: &mut CellLabels) -> usize {
         for (&cell, &node) in &self.cells {
             if let Some(label) = cell_labels.get(&cell) {
                 self.labels[node] = label.clone();
@@ -16415,7 +16460,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
         &mut postorder,
     )?;
 
-    let mut cell_labels = BTreeMap::<CanonicalCell, Label>::new();
+    let mut cell_labels = CellLabels::default();
     for scope in &scopes {
         for binding_id in own_external_binding_reads(
             scope.body_ops,
@@ -16803,10 +16848,10 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
         host_io_exception_provenance,
         allow_legacy_string_hostcall_markers,
     );
-    let mut cell_labels = binding_labels
-        .into_iter()
-        .map(|(bid, label)| ((0usize, bid), label))
-        .collect::<BTreeMap<_, _>>();
+    let mut cell_labels = CellLabels::default();
+    for (binding, label) in binding_labels {
+        cell_labels.insert((0, binding), label);
+    }
     let mut alias_graph = CellAliasGraph::default();
     let mut opaque_external_cells = BTreeSet::new();
     let mut global_root_cells = BTreeSet::new();
@@ -21114,9 +21159,66 @@ mod cell_alias_graph_tests {
     }
 
     #[test]
+    fn cell_alias_label_joins_preserve_absence_and_scope_across_the_index_boundary() {
+        let mut labels = CellLabels::default();
+        let mut reference = BTreeMap::<CanonicalCell, Label>::new();
+        let sparse = [(0, 128), (0, 129), (0, u32::MAX), (1, 0), (usize::MAX, 127)];
+        let direct = [
+            (0, 127),
+            (0, 0),
+            (0, 63),
+            (0, 64),
+            (0, 1),
+            (0, 15),
+            (0, 126),
+        ];
+        for cell in sparse {
+            assert!(join_cell_label(&mut labels, cell, &Label::Public));
+            reference.insert(cell, Label::Public);
+        }
+        assert!(labels.root.is_empty());
+        assert!(join_cell_label(&mut labels, direct[0], &Label::Internal));
+        reference.insert(direct[0], Label::Internal);
+        assert_eq!(labels.get(&(0, 0)), None);
+        assert_eq!(labels.get(&(1, 0)), Some(&Label::Public));
+        assert_eq!(labels.get(&(usize::MAX, 127)), Some(&Label::Public));
+        let palette = [
+            Label::Public,
+            Label::Custom {
+                name: "beta".to_owned(),
+                level: 2,
+            },
+            Label::Confidential,
+            Label::Custom {
+                name: "alpha".to_owned(),
+                level: 2,
+            },
+            Label::Secret,
+            Label::Internal,
+            Label::TopSecret,
+        ];
+        for round in 0..palette.len() {
+            for (index, cell) in direct.into_iter().chain(sparse).enumerate() {
+                let incoming = &palette[(round + index) % palette.len()];
+                let expected = reference
+                    .get(&cell)
+                    .map_or_else(|| incoming.clone(), |old| old.join(incoming));
+                let changed = reference.get(&cell) != Some(&expected);
+                reference.insert(cell, expected);
+                assert_eq!(join_cell_label(&mut labels, cell, incoming), changed);
+                assert_eq!(labels.get(&cell), reference.get(&cell));
+                assert_eq!(labels.ordered(), reference);
+            }
+        }
+        assert_eq!(labels.root.len(), 128);
+        assert_eq!(labels.sparse.len(), sparse.len());
+        assert_eq!(labels.get(&(0, 62)), None);
+    }
+
+    #[test]
     fn cell_alias_indexes_preserve_sparse_scope_and_ordered_directed_edges() {
         let mut graph = CellAliasGraph::default();
-        let labels = BTreeMap::new();
+        let labels = CellLabels::default();
         let mut cells = vec![
             (usize::MAX, u32::MAX),
             (0, 127),
@@ -21168,7 +21270,7 @@ mod cell_alias_graph_tests {
     #[test]
     fn cell_alias_cross_index_mutations_reach_ancestors_but_not_siblings() {
         let mut graph = CellAliasGraph::default();
-        let mut labels = BTreeMap::new();
+        let mut labels = CellLabels::default();
         let none = BTreeSet::new();
         let container = (0, 127);
         let sibling = (0, 128);
@@ -21197,7 +21299,7 @@ mod cell_alias_graph_tests {
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Public, &mut labels));
         assert!(graph.taint_mutated_pair(&none, &target, &Label::Secret, &mut labels));
         assert_eq!(
-            labels,
+            labels.ordered(),
             BTreeMap::from([
                 (container, Label::Secret),
                 (alias, Label::Secret),
@@ -21211,7 +21313,8 @@ mod cell_alias_graph_tests {
     fn cell_alias_graph_joining_initialized_aliases_preserves_the_component_floor() {
         let mut graph = CellAliasGraph::default();
         let root = (0, 0);
-        let mut labels = BTreeMap::from([(root, Label::Internal)]);
+        let mut labels = CellLabels::default();
+        labels.insert(root, Label::Internal);
         let none = BTreeSet::new();
         let mut previous = root;
         // Model InitializeBinding, add_exact_alias, SetProperty for a chain
@@ -21236,8 +21339,9 @@ mod cell_alias_graph_tests {
         assert!(graph.add_contains(observer, previous, &labels));
         let target = BTreeSet::from([root]);
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
-        assert_eq!(labels[&observer], Label::Internal);
+        assert_eq!(labels.get(&observer), Some(&Label::Internal));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Confidential, &mut labels));
+        let labels = labels.ordered();
         assert_eq!(labels.len(), 4098);
         assert!(labels.values().all(|l| *l == Label::Confidential));
     }
@@ -21248,7 +21352,7 @@ mod cell_alias_graph_tests {
         let (a, b, parent, later) = ((0, 0), (0, 1), (1, 0), (2, 0));
         let target = BTreeSet::from([a]);
         let none = BTreeSet::new();
-        let mut labels = BTreeMap::new();
+        let mut labels = CellLabels::default();
         // A separate store raises this existing cell without establishing
         // a mutation floor. A freshly interned parent would already have one.
         graph.intern(parent, &labels);
@@ -21267,7 +21371,7 @@ mod cell_alias_graph_tests {
         assert_eq!(graph.propagated_taint[a_id], Some(Label::Internal));
         assert!(graph.add_contains(later, b, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
-        assert_eq!(labels[&later], Label::Internal);
+        assert_eq!(labels.get(&later), Some(&Label::Internal));
     }
 
     #[test]
@@ -21276,7 +21380,7 @@ mod cell_alias_graph_tests {
         let (left, right, child, peer) = ((0, 0), (0, 1), (1, 0), (1, 1));
         let target = BTreeSet::from([child]);
         let none = BTreeSet::new();
-        let mut labels = BTreeMap::new();
+        let mut labels = CellLabels::default();
         assert!(graph.add_exact_alias(left, right, &labels));
         assert!(graph.add_exact_alias(child, peer, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Secret, &mut labels));
@@ -21287,11 +21391,11 @@ mod cell_alias_graph_tests {
         assert!(graph.add_contains((130, 0), right, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Secret, &mut labels));
         for owner in 2..=130 {
-            assert_eq!(labels[&(owner, 0)], Label::Secret);
+            assert_eq!(labels.get(&(owner, 0)), Some(&Label::Secret));
         }
         assert!(graph.add_contains((131, 0), left, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Secret, &mut labels));
-        assert_eq!(labels[&(131, 0)], Label::Secret);
+        assert_eq!(labels.get(&(131, 0)), Some(&Label::Secret));
     }
 }
 
@@ -21393,10 +21497,10 @@ mod scalar_flow_graph_tests {
         legacy: bool,
     ) -> (Vec<Label>, BTreeMap<CanonicalCell, Label>) {
         let catch_events = ir2_catch_region_events(ops).expect("catch metadata");
-        let mut cell_labels = initial
-            .into_iter()
-            .map(|(binding, label)| ((0, binding), label))
-            .collect();
+        let mut cell_labels = CellLabels::default();
+        for (binding, label) in initial {
+            cell_labels.insert((0, binding), label);
+        }
         let mut alias_graph = CellAliasGraph::default();
         let mut opaque_external_cells = BTreeSet::new();
         let mut global_root_cells = BTreeSet::new();
@@ -21437,7 +21541,7 @@ mod scalar_flow_graph_tests {
             .expect("reference flow simulation");
             assert!(catches.is_empty() && hmacs.is_empty());
             if !changed {
-                return (labels, cell_labels);
+                return (labels, cell_labels.ordered());
             }
         }
         panic!("scalar reference failed to converge");

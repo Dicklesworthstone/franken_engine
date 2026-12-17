@@ -17699,6 +17699,21 @@ fn buffer_static_summary_fails_high_on_indirect_global_mutations_and_accessors()
 
 #[test]
 fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_qzf31() {
+    // Keep both the storage and the join logic independent of the indexed
+    // implementation. The first write of Public is observable as a change.
+    fn naive_join(
+        labels: &mut BTreeMap<CanonicalCell, Label>,
+        cell: CanonicalCell,
+        incoming: &Label,
+    ) -> bool {
+        let next = labels
+            .get(&cell)
+            .map_or_else(|| incoming.clone(), |current| current.join(incoming));
+        let changed = labels.get(&cell) != Some(&next);
+        labels.insert(cell, next);
+        changed
+    }
+
     #[derive(Default)]
     struct NaiveAliasGraph {
         contains: BTreeMap<CanonicalCell, BTreeSet<CanonicalCell>>,
@@ -17769,7 +17784,7 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
         ) -> bool {
             let mut changed = false;
             for cell in self.reachable_for_mutation(target_origins, target_contained) {
-                changed |= join_cell_label(cell_labels, cell, label);
+                changed |= naive_join(cell_labels, cell, label);
             }
             changed
         }
@@ -17797,7 +17812,7 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
     {
         let mut opt = CellAliasGraph::default();
         let mut naive = NaiveAliasGraph::default();
-        let mut opt_labels = BTreeMap::new();
+        let mut opt_labels = CellLabels::default();
         let mut naive_labels = BTreeMap::new();
         let (c, m, k) = ((0, 1), (0, 2), (0, 3));
         assert_eq!(
@@ -17810,7 +17825,7 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
             opt.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut opt_labels),
             naive.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut naive_labels),
         );
-        assert_eq!(opt_labels, naive_labels);
+        assert_eq!(opt_labels.ordered(), naive_labels);
         assert_eq!(
             opt.add_contains(c, m, &opt_labels),
             naive.add_contains(c, m)
@@ -17820,7 +17835,7 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
             opt.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut opt_labels),
             naive.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut naive_labels),
         );
-        assert_eq!(opt_labels, naive_labels);
+        assert_eq!(opt_labels.ordered(), naive_labels);
         assert_eq!(opt_labels.get(&c), Some(&Label::Public));
     }
 
@@ -17836,7 +17851,7 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
     for trial in 0..120usize {
         let mut opt = CellAliasGraph::default();
         let mut naive = NaiveAliasGraph::default();
-        let mut opt_labels = BTreeMap::new();
+        let mut opt_labels = CellLabels::default();
         let mut naive_labels = BTreeMap::new();
         let cell_count = 12u32;
         for step in 0..50usize {
@@ -17845,7 +17860,7 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
                 let label = &palette[(next_u32() as usize) % palette.len()];
                 assert_eq!(
                     join_cell_label(&mut opt_labels, cell, label),
-                    join_cell_label(&mut naive_labels, cell, label)
+                    naive_join(&mut naive_labels, cell, label)
                 );
             }
             let op_kind = next_u32() % 5;
@@ -17889,7 +17904,8 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
                         "trial={trial} step={step} changed flag mismatch"
                     );
                     assert_eq!(
-                        opt_labels, naive_labels,
+                        opt_labels.ordered(),
+                        naive_labels,
                         "trial={trial} step={step} cell_labels mismatch"
                     );
                     let expected_reach = naive.reachable_for_mutation(&origins, &contained);

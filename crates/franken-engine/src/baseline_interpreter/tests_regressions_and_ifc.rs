@@ -1191,7 +1191,7 @@ mod lazy_seed_tests {
                 let mut reference = make_guard(token.clone());
                 token.cancel();
                 let limit = budget.min(density - 1).min(moves.len() as u64) as usize;
-                let count = fast.compact_move_prefix(&plan, block, &mut guard);
+                let count = fast.compact_assignment_prefix(&plan, block, &mut guard);
                 assert_eq!(count, if limit < 2 { 0 } else { limit });
                 for &(dst, src) in &moves[..count] {
                     scalar.charge_compact_step(&mut reference).unwrap();
@@ -1244,26 +1244,26 @@ mod lazy_seed_tests {
         for register in 1..=5 {
             let mut core = make_core();
             core.set_reg(register, Value::str("owned"));
-            let got = core.compact_move_prefix(&plan, block, &mut None);
+            let got = core.compact_assignment_prefix(&plan, block, &mut None);
             assert_eq!(got, if register > 2 { register - 1 } else { 0 });
             assert_eq!(core.registers[register], Value::str("owned"));
         }
         let mut core = make_core();
         core.active_inline_callback_context_label = Some(Label::Secret);
-        assert_eq!(core.compact_move_prefix(&plan, block, &mut None), 0);
+        assert_eq!(core.compact_assignment_prefix(&plan, block, &mut None), 0);
         core.active_inline_callback_context_label = None;
         core.set_register_label(2, Label::Confidential).unwrap();
-        assert_eq!(core.compact_move_prefix(&plan, block, &mut None), 0);
+        assert_eq!(core.compact_assignment_prefix(&plan, block, &mut None), 0);
         assert_eq!(core.registers[2], Value::Int(3));
         let mut core = make_core();
         let seed = core.capture_execution_seed().unwrap();
-        assert_eq!(core.compact_move_prefix(&plan, block, &mut None), 0);
+        assert_eq!(core.compact_assignment_prefix(&plan, block, &mut None), 0);
         assert!(seed.is_lazy());
         assert!(core.static_move(1, 0));
         assert!(!seed.is_lazy());
         let mut core = make_core();
         core.config.max_total_memory_bytes = 0;
-        assert_eq!(core.compact_move_prefix(&plan, block, &mut None), 0);
+        assert_eq!(core.compact_assignment_prefix(&plan, block, &mut None), 0);
 
         module
             .instructions
@@ -1272,7 +1272,7 @@ mod lazy_seed_tests {
         assert!(plan.loops.get(3).is_some());
         let mut core = make_core();
         assert_eq!(
-            core.compact_move_prefix(&plan, plan.block_slice_at(0).unwrap(), &mut None),
+            core.compact_assignment_prefix(&plan, plan.block_slice_at(0).unwrap(), &mut None),
             3
         );
         assert_eq!(core.registers[3], Value::Int(1));
@@ -1280,9 +1280,84 @@ mod lazy_seed_tests {
     }
 
     #[test]
-    fn compact_tier1_ordered_moves_across_blocks_match_dispatch_at_every_cut() {
-        use crate::checkpoint::CancellationToken;
+    fn compact_tier1_scalar_assignments_read_updated_slots_and_stop_before_owned_values() {
+        use Ir3Instruction as I;
 
+        let mut module = Ir3Module::new(ContentHash::compute(b"assignments"), "assign.js");
+        module.instructions = vec![
+            I::LoadFloat {
+                dst: 1,
+                bits: (-0.0f64).to_bits(),
+            },
+            I::Move { dst: 0, src: 1 },
+            I::LoadInt {
+                dst: 1,
+                value: i64::MAX,
+            },
+            I::Move { dst: 2, src: 1 },
+            I::LoadInt {
+                dst: 1,
+                value: MIN_SAFE_INTEGER,
+            },
+            I::LoadBool {
+                dst: 3,
+                value: true,
+            },
+            I::LoadNull { dst: 4 },
+            I::LoadUndefined { dst: 5 },
+            I::LoadStr {
+                dst: 0,
+                pool_index: 0,
+            },
+            I::Move { dst: 3, src: 0 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        let block = plan.block_slice_at(0).unwrap();
+        let make_core = || {
+            let mut core = test_core_with_registers((0..7).map(Value::Int).collect());
+            core.register_base = 1;
+            core.seed_epoch = u64::MAX - 2;
+            core.active_inline_callback_context_label = Some(Label::Public);
+            core
+        };
+        let mut core = make_core();
+        let before = core.estimated_memory_bytes();
+        assert_eq!(core.compact_assignment_prefix(&plan, block, &mut None), 8);
+        assert_eq!(core.ip, 8);
+        assert_eq!(core.instructions_executed, 8);
+        assert_eq!(core.tier_i_instructions_executed, 8);
+        assert_eq!(core.seed_epoch, 5);
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(
+            core.registers.value,
+            [
+                Value::Int(0),
+                Value::Float(Float64::new(-0.0)),
+                Value::Int(MIN_SAFE_INTEGER),
+                Value::Float(Float64::new(i64::MAX as f64)),
+                Value::Bool(true),
+                Value::Null,
+                Value::Undefined,
+            ]
+        );
+        let mut core = make_core();
+        core.set_reg(6, Value::str("owned"));
+        assert_eq!(core.compact_assignment_prefix(&plan, block, &mut None), 7);
+        assert_eq!(core.registers[6], Value::str("owned"));
+        for bad in [I::Move { dst: 2, src: 6 }, I::LoadNull { dst: 6 }] {
+            module.instructions[3] = bad;
+            let plan = CompactTier1Program::compile(&module).unwrap();
+            let mut core = make_core();
+            assert_eq!(
+                core.compact_assignment_prefix(&plan, plan.block_slice_at(0).unwrap(), &mut None),
+                3
+            );
+            assert_eq!(core.registers[3], Value::Int(3));
+        }
+    }
+
+    #[test]
+    fn compact_tier1_ordered_moves_across_blocks_match_dispatch_at_every_cut() {
         let mut module = Ir3Module::new(ContentHash::compute(b"rotate"), "rotate.js");
         for _ in 0..53 {
             for (dst, src) in [(4, 0), (0, 1), (1, 2), (2, 3), (3, 4)] {
@@ -1292,7 +1367,49 @@ mod lazy_seed_tests {
         module
             .instructions
             .push(Ir3Instruction::Return { value: 0 });
-        let plan = CompactTier1Program::compile(&module).unwrap();
+        compare_assignment_dispatch_at_every_cut(&module, Value::Int(22));
+    }
+
+    #[test]
+    fn compact_tier1_mixed_assignments_match_dispatch_at_every_cut() {
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"mixed"), "mixed.js");
+        for round in 0..24 {
+            module.instructions.extend([
+                I::LoadInt {
+                    dst: 2,
+                    value: i64::MIN + round,
+                },
+                I::Move { dst: 1, src: 2 },
+                I::LoadInt {
+                    dst: 0,
+                    value: MAX_SAFE_INTEGER - round,
+                },
+                I::Move { dst: 2, src: 0 },
+                I::LoadBool {
+                    dst: 1,
+                    value: round % 2 == 0,
+                },
+                I::LoadNull { dst: 3 },
+                I::Move { dst: 0, src: 1 },
+                I::LoadFloat {
+                    dst: 1,
+                    bits: (-0.0f64).to_bits(),
+                },
+                I::Move { dst: 3, src: 1 },
+                I::LoadUndefined { dst: 1 },
+                I::Move { dst: 0, src: 2 },
+            ]);
+        }
+        module.instructions.push(I::Return { value: 0 });
+        compare_assignment_dispatch_at_every_cut(&module, Value::Int(MAX_SAFE_INTEGER - 23));
+    }
+
+    fn compare_assignment_dispatch_at_every_cut(module: &Ir3Module, result: Value) {
+        use crate::checkpoint::CancellationToken;
+
+        let plan = CompactTier1Program::compile(module).unwrap();
         let total = module.instructions.len() as u64;
         let compare = |budget, cancellation: Option<u64>, context: Option<Label>| {
             let make_core = || {
@@ -1312,8 +1429,8 @@ mod lazy_seed_tests {
             };
             let mut fast = make_core();
             let mut baseline = make_core();
-            let observed = fast.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
-            let expected = baseline.run_loop_labeled_with_compact_tier1(&module, None);
+            let observed = fast.run_loop_labeled_with_compact_tier1(module, Some(&plan));
+            let expected = baseline.run_loop_labeled_with_compact_tier1(module, None);
             assert_eq!(baseline.tier_i_instructions_executed, 0);
             assert_eq!(
                 observed, expected,
@@ -1322,6 +1439,7 @@ mod lazy_seed_tests {
             assert_eq!(fast.instructions_executed, baseline.instructions_executed);
             assert_eq!(fast.ip, baseline.ip);
             assert_eq!(fast.registers.value, baseline.registers.value);
+            assert_eq!(fast.register_dirty_end, baseline.register_dirty_end);
             assert_eq!(fast.register_labels, baseline.register_labels);
             assert_eq!(fast.seed_epoch, baseline.seed_epoch);
             assert_eq!(
@@ -1337,7 +1455,7 @@ mod lazy_seed_tests {
                 assert_eq!(
                     observed.unwrap(),
                     LabeledReturn {
-                        value: Value::Int(22),
+                        value: result.clone(),
                         label: context.unwrap_or(Label::Public),
                     }
                 );
@@ -1354,9 +1472,10 @@ mod lazy_seed_tests {
         for budget in 0..=total {
             compare(budget, None, None);
         }
-        for density in [1, 2, 3, 7, 31, 255, 256, 257, total - 1, total] {
+        for density in 1..=total {
             compare(total, Some(density), None);
         }
+        compare(total, None, Some(Label::Public));
         compare(total, None, Some(Label::Secret));
     }
 

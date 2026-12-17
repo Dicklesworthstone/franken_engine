@@ -17893,6 +17893,44 @@ impl CompactTier1Instruction {
         Some(Self::new(opcode, u16::try_from(dst).ok()?, 0, 0, payload))
     }
 
+    /// Only these assignments can write a static value without consulting
+    /// the constant pool, performing coercion, or allocating. A Move also
+    /// requires the source slot to pass the runtime ownership check.
+    #[inline]
+    fn is_static_assignment(self) -> bool {
+        use CompactTier1Opcode as Op;
+        matches!(
+            self.opcode,
+            Op::Move
+                | Op::LoadInt
+                | Op::LoadFloat
+                | Op::LoadBool
+                | Op::LoadNull
+                | Op::LoadUndefined
+        )
+    }
+
+    /// Decode scalar loads identically in single-step and block dispatch.
+    #[inline]
+    fn scalar_literal(self) -> Value {
+        use CompactTier1Opcode as Op;
+        match self.opcode {
+            Op::LoadInt => {
+                let value = self.payload as i64;
+                if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value) {
+                    Value::Int(value)
+                } else {
+                    Value::Float(Float64::new(value as f64))
+                }
+            }
+            Op::LoadFloat => Value::Float(Float64::new(f64::from_bits(self.payload))),
+            Op::LoadBool => Value::Bool(self.payload != 0),
+            Op::LoadNull => Value::Null,
+            Op::LoadUndefined => Value::Undefined,
+            _ => unreachable!("only scalar loads carry an inline literal"),
+        }
+    }
+
     fn with_unary(opcode: CompactTier1Opcode, dst: u32, src: u32) -> Option<Self> {
         Some(Self::new(
             opcode,

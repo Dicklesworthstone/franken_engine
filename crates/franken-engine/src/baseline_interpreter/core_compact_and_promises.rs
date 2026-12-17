@@ -490,21 +490,8 @@ impl InterpreterCore {
         self.charge_compact_step(checkpoint_guard)?;
         match instruction.opcode {
             Op::Baseline => unreachable!("baseline cells never enter compact dispatch"),
-            Op::LoadInt => {
-                let value = instruction.payload as i64;
-                let val = if value >= MIN_SAFE_INTEGER && value <= MAX_SAFE_INTEGER {
-                    Value::Int(value)
-                } else {
-                    Value::Float(Float64::new(value as f64))
-                };
-                self.write_reg(dst, val)?;
-                self.ip += 1;
-            }
-            Op::LoadFloat => {
-                self.write_reg(
-                    dst,
-                    Value::Float(Float64::new(f64::from_bits(instruction.payload))),
-                )?;
+            Op::LoadInt | Op::LoadFloat | Op::LoadBool | Op::LoadNull | Op::LoadUndefined => {
+                self.write_reg(dst, instruction.scalar_literal())?;
                 self.ip += 1;
             }
             Op::LoadStr => {
@@ -516,18 +503,6 @@ impl InterpreterCore {
                     },
                 )?;
                 self.write_reg(dst, Value::Str(value.clone()))?;
-                self.ip += 1;
-            }
-            Op::LoadBool => {
-                self.write_reg(dst, Value::Bool(instruction.payload != 0))?;
-                self.ip += 1;
-            }
-            Op::LoadNull => {
-                self.write_reg(dst, Value::Null)?;
-                self.ip += 1;
-            }
-            Op::LoadUndefined => {
-                self.write_reg(dst, Value::Undefined)?;
                 self.ip += 1;
             }
             Op::Move => {

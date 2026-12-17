@@ -13666,12 +13666,12 @@ impl InterpreterCore {
         Ok(())
     }
 
-    /// Copy an ordered prefix of a compact block. Static Public moves cannot
-    /// allocate, change the control stack, or make a GC threshold due. The
+    /// Execute an ordered prefix of a compact block. Static Public assignments
+    /// cannot allocate, change the control stack, or make a GC threshold due. The
     /// caller checks the block's fuel, debugger and GC boundaries. Leave the
     /// checkpoint instruction itself to charge_dispatch_step, including its
     /// cancellation-before-write behavior.
-    pub(super) fn compact_move_prefix(
+    pub(super) fn compact_assignment_prefix(
         &mut self,
         program: &CompactTier1Program,
         block: &[CompactTier1Instruction],
@@ -13712,11 +13712,12 @@ impl InterpreterCore {
         for cell in block.iter().take(room.min(block.len() as u64) as usize) {
             let src = usize::from(cell.lhs);
             let dst = usize::from(cell.dst);
-            if cell.opcode != CompactTier1Opcode::Move
-                || src.max(dst) >= width
+            if !cell.is_static_assignment()
+                || dst >= width
                 || (count != 0 && program.loops.get(self.ip + count).is_some())
-                || !Self::static_register_value(&self.registers[base + src])
                 || !Self::static_register_value(&self.registers[base + dst])
+                || (cell.opcode == CompactTier1Opcode::Move
+                    && (src >= width || !Self::static_register_value(&self.registers[base + src])))
             {
                 break;
             }
@@ -13732,8 +13733,12 @@ impl InterpreterCore {
         let steps = count as u64;
         self.mutate_registers_by_bytes(0, 0, |registers| {
             for cell in &block[..count] {
-                registers[base + usize::from(cell.dst)] =
-                    registers[base + usize::from(cell.lhs)].clone();
+                registers[base + usize::from(cell.dst)] = if cell.opcode == CompactTier1Opcode::Move
+                {
+                    registers[base + usize::from(cell.lhs)].clone()
+                } else {
+                    cell.scalar_literal()
+                };
             }
         });
         self.seed_epoch = self.seed_epoch.wrapping_add(steps - 1);
@@ -13948,15 +13953,14 @@ impl InterpreterCore {
                     {
                         break;
                     }
-                    if cell.opcode == CompactTier1Opcode::Move
-                        && tail
-                            .first()
-                            .is_some_and(|next| next.opcode == CompactTier1Opcode::Move)
+                    if cell.is_static_assignment()
+                        && tail.first().is_some_and(|next| next.is_static_assignment())
                     {
-                        let moved = self.compact_move_prefix(program, pending, checkpoint_guard);
-                        if moved != 0 {
+                        let count =
+                            self.compact_assignment_prefix(program, pending, checkpoint_guard);
+                        if count != 0 {
                             ran_any = true;
-                            pending = &pending[moved..];
+                            pending = &pending[count..];
                             continue;
                         }
                     }

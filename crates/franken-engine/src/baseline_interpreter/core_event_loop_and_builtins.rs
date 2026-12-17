@@ -9131,7 +9131,7 @@ impl InterpreterCore {
             units.push(u16::from(b'"'));
         }
         units.push(u16::from(b'>'));
-        units.extend(text.encode_utf16());
+        text.append_code_units_to(&mut units);
         units.extend(format!("</{tag}>").encode_utf16());
         self.check_string_limit(units.len())?;
         Ok(Value::Str(JsString::from_code_units(&units)))

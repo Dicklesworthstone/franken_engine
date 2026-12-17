@@ -813,7 +813,28 @@ impl JsString {
 
     /// Exact UTF-16 code units, collected.
     pub fn code_units_vec(&self) -> Vec<u16> {
-        self.encode_utf16().collect()
+        let mut out = Vec::with_capacity(self.utf16_len());
+        self.append_code_units_to(&mut out);
+        out
+    }
+
+    /// Append the exact UTF-16 units without joining pending concatenations
+    /// or substituting the UTF-8 projection for unpaired surrogates.
+    pub fn append_code_units_to(&self, out: &mut Vec<u16>) {
+        let units = self.encode_utf16();
+        out.reserve(units.len());
+        match units.inner {
+            // These flat iterators have exact lengths. Widen ASCII in a
+            // single pass or copy the original units, including lone ones.
+            CodeUnitsInner::Ascii(bytes) => out.extend(bytes.copied().map(u16::from)),
+            CodeUnitsInner::Exact(exact) => out.extend(exact),
+            _ => {
+                // Vec::extend drives CodeUnits::next once per unit. The
+                // consuming fold dispatches once and streams entire leaves
+                // without publishing a joined string for a rope.
+                units.for_each(|unit| out.push(unit));
+            }
+        }
     }
 
     /// Apply a scalar Unicode transform without replacing lone surrogates.
@@ -1017,14 +1038,8 @@ impl JsString {
                     && right.first().copied().is_some_and(is_low_surrogate)
         );
         let mut units: Vec<u16> = Vec::with_capacity(self.utf16_len() + other.utf16_len());
-        match self.utf8.exact_units() {
-            Some(left) => units.extend_from_slice(left),
-            None => units.extend(self.encode_utf16()),
-        }
-        match other.utf8.exact_units() {
-            Some(right) => units.extend_from_slice(right),
-            None => units.extend(other.encode_utf16()),
-        }
+        self.append_code_units_to(&mut units);
+        other.append_code_units_to(&mut units);
         if boundary_heals {
             return Self::normalize_code_units(Cow::Owned(units));
         }
@@ -1811,6 +1826,57 @@ mod tests {
 
     const HIGH: u16 = 0xD83D;
     const LOW: u16 = 0xDE00;
+
+    #[test]
+    fn code_units_vec_keeps_every_unit_and_leaves_shared_ropes_unjoined() {
+        let all: Vec<_> = (0..=u16::MAX).collect();
+        let exact = JsString::from_code_units(&all);
+        assert!(!exact.is_well_formed());
+        assert_eq!(exact.code_units_vec(), all);
+
+        for piece in ["A\u{0}~\u{7f}", "é山😀\u{fffd}"] {
+            let flat = piece.repeat(521);
+            let expected: Vec<_> = flat.encode_utf16().collect();
+            let leaf = JsString::from(flat.as_str());
+            assert_eq!(leaf.code_units_vec(), expected);
+            let pair = leaf.concat(&JsString::from("!"));
+            let root = pair.concat(&pair);
+            let joined = format!("{flat}!");
+            let expected: Vec<_> = joined.repeat(2).encode_utf16().collect();
+            assert!(root.unjoined_concat_children().is_some());
+            assert_eq!(root.code_units_vec(), expected);
+            assert!(root.unjoined_concat_children().is_some());
+            assert!(pair.unjoined_concat_children().is_some());
+            // Publish a shared child first. The parent still has two edges
+            // to it, and collecting must emit both in order.
+            assert_eq!(pair.as_str(), Some(joined.as_str()));
+            assert_eq!(root.code_units_vec(), expected);
+            assert!(root.unjoined_concat_children().is_some());
+            assert_eq!(root.as_str(), Some(joined.repeat(2).as_str()));
+            assert_eq!(root.code_units_vec(), expected);
+        }
+    }
+
+    #[test]
+    fn append_code_units_to_reuses_admitted_space_and_preserves_surrogate_boundaries() {
+        let mut out = Vec::with_capacity(11);
+        out.push(0x20);
+        let start = out.as_ptr();
+        for value in [
+            JsString::empty(),
+            JsString::from_code_units(&[HIGH]),
+            JsString::from_code_units(&[LOW, LOW]),
+            JsString::from("A😀"),
+            JsString::from("text"),
+        ] {
+            value.append_code_units_to(&mut out);
+        }
+        assert_eq!(out.as_ptr(), start);
+        assert_eq!(
+            out,
+            [0x20, HIGH, LOW, LOW, 65, HIGH, LOW, 116, 101, 120, 116]
+        );
+    }
 
     #[test]
     fn well_formed_from_str_has_no_units() {

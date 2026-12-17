@@ -2398,9 +2398,9 @@ impl InterpreterCore {
             let mut units: Vec<u16> = Vec::new();
             for (idx, part) in parts.iter().enumerate() {
                 if idx > 0 {
-                    units.extend(separator.encode_utf16());
+                    separator.append_code_units_to(&mut units);
                 }
-                units.extend(part.encode_utf16());
+                part.append_code_units_to(&mut units);
             }
             Ok(JsString::from_code_units(&units))
         }

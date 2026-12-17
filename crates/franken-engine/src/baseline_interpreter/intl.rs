@@ -2920,7 +2920,7 @@ impl InterpreterCore {
                         for _ in 0..part.utf16_len().div_ceil(256) {
                             self.json_charge_work()?;
                         }
-                        text.extend(part.encode_utf16());
+                        part.append_code_units_to(&mut text);
                     }
                     let text = JsString::from_code_units(&text);
                     // Adjacent unpaired elements can heal across an empty

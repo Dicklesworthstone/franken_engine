@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=484
-unique=467
+total=485
+unique=468
 shared=17
 
 builtin:AggregateError
@@ -218,6 +218,7 @@ builtin:NetIsIPv4
 builtin:NetIsIPv6
 builtin:NetSocket
 builtin:NetSocketInstanceOf
+builtin:NodeBuiltinMajor
 builtin:Number
 builtin:NumberIsFinite
 builtin:NumberIsInteger

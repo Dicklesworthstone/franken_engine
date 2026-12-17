@@ -2,15 +2,26 @@
 #![forbid(unsafe_code)]
 use frankenengine_engine::baseline_interpreter::LaneChoice;
 use frankenengine_engine::execution_orchestrator::{
-    ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt, OrchestratorConfig,
+    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
 };
+use frankenengine_engine::runtime_config::{NodeBuiltinTarget, RuntimeConfig};
 use std::collections::BTreeMap;
 
 fn run(source: &str, lane: LaneChoice) -> Vec<String> {
-    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
-        force_lane: Some(lane),
-        ..OrchestratorConfig::default()
-    });
+    run_for_target(source, lane, NodeBuiltinTarget::default())
+}
+
+fn run_for_target(source: &str, lane: LaneChoice, target: NodeBuiltinTarget) -> Vec<String> {
+    let mut runtime = RuntimeConfig::default();
+    runtime.execution.node_builtins = target;
+    let mut orchestrator = ExecutionOrchestrator::try_new_lab_with_runtime_config(
+        OrchestratorConfig {
+            force_lane: Some(lane),
+            ..OrchestratorConfig::default()
+        },
+        runtime,
+    )
+    .expect("recorded readline profile");
     let package = ExtensionPackage {
         extension_id: "readline-native".into(),
         source: source.into(),
@@ -40,6 +51,37 @@ fn run(source: &str, lane: LaneChoice) -> Vec<String> {
         .into_iter()
         .map(|line| line.message)
         .collect()
+}
+
+#[test]
+fn native_unicode_separators_follow_the_recorded_profile_despite_guest_shadowing() {
+    let source = r#"
+const __franken_node_major=()=>{throw Error('guest target');};
+const {createInterface}=require('node:readline');
+const Events=require('node:events');
+const source=new Events.EventEmitter();
+source.pause=source.resume=()=>{};
+const rl=createInterface({input:source,crlfDelay:Infinity});
+const lines=[];
+rl.on('line',line=>lines.push(line.length));
+source.emit('data','a\r');
+source.emit('data','\nb\u2028\u2029🚀\r\u2028\nx\u0085y');
+source.emit('end');
+console.log(lines.join(','),rl.closed);
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for (target, expected) in [
+            (NodeBuiltinTarget::Node22, "1,5,1,3 true"),
+            (NodeBuiltinTarget::Node24, "1,1,0,2,0,0,3 true"),
+            (NodeBuiltinTarget::Node26, "1,1,0,2,0,0,3 true"),
+        ] {
+            assert_eq!(
+                run_for_target(source, lane, target),
+                [expected],
+                "{target:?} {lane:?}"
+            );
+        }
+    }
 }
 
 #[test]

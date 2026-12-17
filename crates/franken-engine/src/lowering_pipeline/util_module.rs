@@ -191,6 +191,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%StreamNextTick" => Some("builtin:ProcessNextTick"),
         "%StreamPreserveChunks" => Some("builtin:StreamPreserveChunks"),
         "%StreamDeferIdleEof" => Some("builtin:StreamDeferIdleEof"),
+        "%NodeBuiltinMajor" => Some("builtin:NodeBuiltinMajor"),
         "%StreamReadPrefix" => Some("builtin:StreamReadPrefix"),
         "%StreamTextTail" => Some("builtin:StringPrototypeSlice"),
         "%StreamPlainTextSlice" => Some("builtin:StreamPlainTextSlice"),
@@ -336,9 +337,10 @@ const STREAM_PLACEHOLDERS: [(&str, &str); 8] = [
 ];
 
 // These are canonical private dependencies, not ambient require or host I/O.
-const READLINE_PLACEHOLDERS: [(&str, &str); 2] = [
+const READLINE_PLACEHOLDERS: [(&str, &str); 3] = [
     ("__franken_readline_events", EVENTS_MODULE_BINDING),
     ("__franken_readline_decoder", STRING_DECODER_MODULE_BINDING),
+    ("__franken_node_major", "%NodeBuiltinMajor"),
 ];
 
 /// Recognize a literal pure-builtin request before resolving the `require`

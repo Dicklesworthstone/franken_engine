@@ -15,11 +15,12 @@ const source = fs.readFileSync(process.env.READLINE_SOURCE || path.join(root,
 const fixtureSource = fs.readFileSync(path.join(root,
   'crates/franken-engine/tests/fixtures/readline_delimiters.js'), 'utf8');
 
-function candidate(observe = false) {
+function candidate(observe = false, major = 22) {
   const calls = [], clock = { time: 1000 };
   const context = vm.createContext({
     __franken_readline_events: E,
     __franken_readline_decoder: require('node:string_decoder'),
+    __franken_node_major: () => major,
     AbortController, AbortSignal, Symbol,
     Date: { now() { return clock.time; } },
     record(kind, length, needle, from, result) { calls.push({ kind, length, needle, from, result }); },
@@ -138,6 +139,22 @@ test('mixed delimiters scan each directional cursor monotonically', () => {
   parity(c.api, [text]);
   assert.ok(examined(c.calls) <= 2 * text.length);
 });
+test('modern separator searches exhaust once and do not rescan another cursor’s suffix', () => {
+  for (const major of [24, 26]) {
+    for (const [separator, width] of [['\u2028', 1], ['\u2029', 1], ['\r\n', 2]]) {
+      const c = candidate(true, major), text = ('é🚀' + separator).repeat(4096);
+      assert.deepEqual(collect(c.api, [text]), Array(4096).fill('é🚀'));
+      assert.equal(text.length, (3 + width) * 4096);
+      for (const needle of ['\n','\r','\u2028','\u2029']) {
+        const calls = c.calls.filter(x => x.needle === needle);
+        assert.equal(calls.length, separator.includes(needle) ? 4097 : 1);
+        assert.equal(calls.filter(x => x.result === -1).length, 1);
+        for (let i = 1; i < calls.length; i++) assert.ok(calls[i].from > calls[i - 1].result);
+      }
+      assert.ok(examined(c.calls) <= 4 * text.length);
+    }
+  }
+});
 test('CRLF delay boundaries preserve the old clock rule', () => {
   for (const [delay, elapsed, expected] of [[100, 99, ['a', 'b']], [100, 100, ['a', 'b']],
     [100, 101, ['a', '', 'b']], [Infinity, 1000000, ['a', 'b']]]) {
@@ -224,6 +241,7 @@ function publicationCandidate() {
   const context = vm.createContext({
     __franken_readline_events: E,
     __franken_readline_decoder: require('node:string_decoder'),
+    __franken_node_major: () => 22,
     AbortController, AbortSignal, Symbol, WeakMap: ObservedWeakMap,
     observeRecord() { metrics.records++; },
     observeArray(value) { arrays.push(value); },

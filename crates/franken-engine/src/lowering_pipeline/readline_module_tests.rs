@@ -27,7 +27,8 @@ fn readline_source_uses_only_declared_globals_and_shared_private_dependencies() 
         [
             "globalThis",
             EVENTS_MODULE_BINDING,
-            STRING_DECODER_MODULE_BINDING
+            STRING_DECODER_MODULE_BINDING,
+            "%NodeBuiltinMajor"
         ]
         .into_iter()
         .map(str::to_string)
@@ -78,6 +79,11 @@ fn readline_aliases_and_promises_share_one_lazy_factory() {
     assert!(rewrite_util_requires(&rewritten).unwrap().is_none());
     assert_eq!(intrinsic_capability(READLINE_MODULE_BINDING), None);
     assert_eq!(intrinsic_capability("__franken_readline_events"), None);
+    assert_eq!(intrinsic_capability("__franken_node_major"), None);
+    assert_eq!(
+        intrinsic_capability("%NodeBuiltinMajor"),
+        Some("builtin:NodeBuiltinMajor")
+    );
 }
 
 #[test]

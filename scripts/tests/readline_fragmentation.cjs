@@ -25,6 +25,7 @@ function candidate() {
   const context = vm.createContext({
     __franken_readline_events: E,
     __franken_readline_decoder: require('node:string_decoder'),
+    __franken_node_major: () => Number(process.versions.node.split('.')[0]),
     AbortController, AbortSignal, Symbol, WeakMap: ObservedWeakMap,
     observeCreate(prototype) { if (prototype === null) metrics.nullRecords++; },
     observeJoin(parts) {

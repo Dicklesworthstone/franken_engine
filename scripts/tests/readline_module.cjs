@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const events = require('node:events');
 const decoder = require('node:string_decoder');
 const { PassThrough, Readable, Writable } = require('node:stream');
@@ -12,10 +13,13 @@ const reference = require('node:readline');
 const sourcePath = process.env.READLINE_TEST_SOURCE || path.join(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/readline_module.js');
 const text = fs.readFileSync(sourcePath, 'utf8');
-function candidate(overrides = {}) {
+const referenceMajor = Number(process.versions.node.split('.')[0]);
+function candidate(overrides = {}, major = referenceMajor, eventApi = events, decoderApi = decoder) {
   const names = Object.keys(overrides);
-  return Function('__franken_readline_events', '__franken_readline_decoder', ...names,
-    'return ' + text)(events, decoder, ...names.map(name => overrides[name]));
+  const factory = vm.compileFunction('return ' + text,
+    ['__franken_readline_events', '__franken_readline_decoder', '__franken_node_major', ...names],
+    { filename: sourcePath });
+  return factory(eventApi, decoderApi, () => major, ...names.map(name => overrides[name]));
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const testOptions = { timeout: 10000 };
@@ -59,9 +63,29 @@ test('truncated EOF preserves the already decoded suffix as Node readline does',
     await both(api => linesFor(api, bytes.map(byte => Buffer.from([byte]))));
   }
 });
-test('string chunks preserve UTF-16 and do not treat Unicode separators as newline', testOptions, async () => {
-  const result = await both(api => linesFor(api, ['\ud83d', '\ude80\u2028x\u2029', '\r', '', '\n', 'tail']));
-  assert.deepEqual(result.out, ['🚀\u2028x\u2029', '', 'tail']);
+test('string chunks preserve UTF-16 and use the recorded line separator profile', testOptions, async () => {
+  const chunks = ['\ud83d', '\ude80\u2028x\u2029', '\r', '', '\n', 'tail'];
+  await both(api => linesFor(api, chunks));
+  assert.deepEqual(linesFor(candidate({}, 22), chunks).out, ['🚀\u2028x\u2029', '', 'tail']);
+  for (const major of [24, 26]) {
+    assert.deepEqual(linesFor(candidate({}, major), chunks).out, ['🚀', 'x', '', '', 'tail']);
+  }
+});
+test('every byte boundary keeps CRLF distinct from Unicode and non-line whitespace', testOptions, () => {
+  const fixture = '\r\n\u2028é\u2029🚀\r\u2028\nx\u0085y\v\f\u2029';
+  const bytes = Buffer.from(fixture);
+  const api = candidate();
+  for (let split = 0; split <= bytes.length; split++) {
+    const chunks = [bytes.subarray(0, split), bytes.subarray(split)];
+    assert.deepEqual(linesFor(api, chunks), linesFor(reference, chunks), 'split '+split);
+  }
+  const textChunks = [fixture];
+  assert.deepEqual(linesFor(candidate({}, 22), textChunks).out,
+    ['', '\u2028é\u2029🚀', '\u2028', 'x\u0085y\v\f\u2029']);
+  for (const major of [24, 26]) {
+    assert.deepEqual(linesFor(candidate({}, major), textChunks).out,
+      ['', '', 'é', '🚀', '', '', 'x\u0085y\v\f']);
+  }
 });
 test('all deterministic byte splits match reference independently', testOptions, () => {
   const api = candidate();
@@ -239,15 +263,29 @@ test('write, explicit prompts, callable/new/subclass Interface constructors', te
 });
 test('long fragmented lines do not repeatedly scan their accumulated prefix', testOptions, () => {
   let visits = 0;
+  const examined = new Map();
   const StringProbe = function (s) { return String(s); };
   StringProbe.prototype = Object.create(String.prototype);
   StringProbe.prototype.charCodeAt = function (at) { visits++; return String.prototype.charCodeAt.call(this, at); };
-  const api = candidate({ String: StringProbe });
+  StringProbe.prototype.indexOf = function (needle, start) {
+    assert.ok(this.length <= 16, 'search input includes an earlier fragment');
+    const found = String.prototype.indexOf.call(this, needle, start);
+    const width = (found < 0 ? this.length : found + 1) - start;
+    assert.ok(width >= 0);
+    examined.set(needle, (examined.get(needle) || 0) + width);
+    return found;
+  };
   const chunks = Array.from({ length: 4096 }, () => 'x'.repeat(16)); chunks.push('\n');
-  const result = linesFor(api, chunks);
-  assert.deepEqual(result.out, ['x'.repeat(65536)]);
-  assert.equal(visits, 65537);
-  assert.deepEqual(linesFor(reference, chunks), result);
+  const expected = linesFor(reference, chunks);
+  for (const major of [22, 24, 26]) {
+    examined.clear();
+    const result = linesFor(candidate({ String: StringProbe }, major), chunks);
+    assert.deepEqual(result.out, ['x'.repeat(65536)]);
+    assert.equal(visits, 0, 'no interpreted per-code-unit scan');
+    const delimiters = major === 22 ? ['\n', '\r'] : ['\n', '\r', '\u2028', '\u2029'];
+    assert.deepEqual(examined, new Map(delimiters.map(needle => [needle, 65537])));
+    assert.deepEqual(expected, result);
+  }
 });
 test('line iterator applies the shared event queue backpressure', testOptions, async () => {
   const api = candidate(), source = new PassThrough({ highWaterMark: 8 });
@@ -335,7 +373,7 @@ test('late iterator acquisition is complete after close and adds no new listener
 test('replaced public decoder methods cannot intercept an initialized readline factory', () => {
   const LocalDecoder = function (encoding) { this.inner = new decoder.StringDecoder(encoding); };
   LocalDecoder.prototype.write = function (bytes) { return this.inner.write(bytes); };
-  const api = Function('__franken_readline_events', '__franken_readline_decoder', 'return ' + text)(events, { StringDecoder: LocalDecoder });
+  const api = candidate({}, referenceMajor, events, { StringDecoder: LocalDecoder });
   LocalDecoder.prototype.write = function () { throw Error('replacement'); };
   assert.deepEqual(linesFor(api, [Buffer.from([0xc3]),Buffer.from([0xa9,10])]).out, ['é']);
 });
@@ -358,8 +396,7 @@ function sharedCandidate() {
   assert.notEqual(sharedEvents.addAbortListener, events.addAbortListener);
   assert.notEqual(sharedDecoder.StringDecoder, decoder.StringDecoder);
   assert.equal(Object.hasOwn(sharedEvents, 'on'), true);
-  const api = Function('__franken_readline_events', '__franken_readline_decoder',
-    'return ' + text)(sharedEvents, sharedDecoder);
+  const api = candidate({}, referenceMajor, sharedEvents, sharedDecoder);
   return { api, sharedEvents, sharedDecoder };
 }
 

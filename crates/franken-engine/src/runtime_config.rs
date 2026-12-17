@@ -94,6 +94,15 @@ pub enum NodeBuiltinTarget {
 }
 
 impl NodeBuiltinTarget {
+    /// Major selected by the embedding host and fixed for the entire replay.
+    pub(crate) const fn major(self) -> u8 {
+        match self {
+            Self::Node22 => 22,
+            Self::Node24 => 24,
+            Self::Node26 => 26,
+        }
+    }
+
     pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }

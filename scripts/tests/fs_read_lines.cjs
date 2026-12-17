@@ -19,7 +19,8 @@ function createHarness(options = {}) {
   const streams = compileStream(readSource('stream_module.js'))(
     events, decoder, process.nextTick);
   const readline = new Function('__franken_readline_events', '__franken_readline_decoder',
-    'return ' + readSource('readline_module.js'))(events, decoder);
+    '__franken_node_major', 'return ' + readSource('readline_module.js'))(
+      events, decoder, () => Number(process.versions.node.split('.')[0]));
   const native = Object.fromEntries(['openSync', 'closeSync', 'readSync', 'writeSync', 'fsyncSync',
     'readFileSync', 'writeFileSync'].map(name => [name, fs[name]]));
   function effect(authority, tag, ...args) {

@@ -10618,6 +10618,15 @@ impl InterpreterCore {
                 }
                 Ok(Value::Bool(self.stream_plain_text_slice()))
             }
+            "builtin:NodeBuiltinMajor" => {
+                if args.count != 0 {
+                    return Err(InterpreterError::TypeError {
+                        expected: "zero Node target arguments".to_string(),
+                        got: format!("{} arguments", args.count),
+                    });
+                }
+                Ok(Value::Int(i64::from(self.config.node_builtins.major())))
+            }
             "builtin:StreamPreserveChunks" | "builtin:StreamDeferIdleEof" => {
                 if args.count != 0 {
                     return Err(InterpreterError::TypeError {

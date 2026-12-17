@@ -5,6 +5,7 @@
   // No host filesystem, process reader, evaluation fallback or terminal mode.
   const E = __franken_readline_events;
   const Decoder = __franken_readline_decoder.StringDecoder;
+  const unicodeSeparators = __franken_node_major() >= 24;
   const apply = Reflect.apply;
   const call = apply.call;
   const callFn = call.bind(call);
@@ -229,7 +230,9 @@
     const idx = indexOf;
     let lf = idx(text, '\n', start);
     let cr = idx(text, '\r', start);
-    if (lf === -1 && cr === -1) {
+    let ls = unicodeSeparators ? idx(text, '\u2028', start) : -1;
+    let ps = unicodeSeparators ? idx(text, '\u2029', start) : -1;
+    if (lf === -1 && cr === -1 && ls === -1 && ps === -1) {
       if (start === 0) appendFragment(s, text);
       else appendFragment(s, slice(text, start));
       return;
@@ -239,7 +242,7 @@
     const sl = slice, em = emit;
     let firstLine, lines, lineCount = 0;
     let hasFragments = s.head !== undefined || s.pending.length !== 0;
-    if (cr === -1 && !hasFragments) {
+    if (cr === -1 && ls === -1 && ps === -1 && !hasFragments) {
       if (lf === start) firstLine = ''; else firstLine = sl(text, start, lf);
       start = lf + 1;
       lf = idx(text, '\n', start);
@@ -254,10 +257,12 @@
         } while (lf !== -1);
       }
     } else {
-      let at, carriage, line;
-      while (lf !== -1 || cr !== -1) {
-        if (cr !== -1 && (lf === -1 || cr < lf)) { at = cr; carriage = true; }
-        else { at = lf; carriage = false; }
+      let at, line;
+      while (lf !== -1 || cr !== -1 || ls !== -1 || ps !== -1) {
+        at = lf;
+        if (cr !== -1 && (at === -1 || cr < at)) at = cr;
+        if (ls !== -1 && (at === -1 || ls < at)) at = ls;
+        if (ps !== -1 && (at === -1 || ps < at)) at = ps;
         if (!hasFragments) {
           // A complete line in this chunk needs no fragment node, batch join
           // or replacement scratch array. Slicing still preserves exact UTF-16.
@@ -273,7 +278,7 @@
           lines[lineCount] = line;
           lineCount++;
         }
-        if (carriage) {
+        if (at === cr) {
           if (lf === at + 1) at++;
           else if (at + 1 === len) {
             syncUnits(s);
@@ -285,6 +290,8 @@
         start = at + 1;
         if (lf !== -1 && lf < start) lf = idx(text, '\n', start);
         if (cr !== -1 && cr < start) cr = idx(text, '\r', start);
+        if (ls !== -1 && ls < start) ls = idx(text, '\u2028', start);
+        if (ps !== -1 && ps < start) ps = idx(text, '\u2029', start);
       }
     }
     if (start < len) appendFragment(s, sl(text, start));

@@ -1642,10 +1642,11 @@ impl InterpreterCore {
                                     };
                                     // In particular, a symbol tag can make a
                                     // module namespace depend on non-heap state.
-                                    if !obj.has_no_rare_slots() {
+                                    let has_rare = !obj.has_no_rare_slots();
+                                    if has_rare {
                                         reusable = None;
                                     }
-                                    let has_rare_blocker = !obj.has_no_rare_slots()
+                                    let has_rare_blocker = has_rare
                                         && (obj.brand().is_some()
                                             || obj.primitive_value().is_some()
                                             || obj.blob().is_some()
@@ -1660,19 +1661,24 @@ impl InterpreterCore {
                                         || obj.typed_array.is_some()
                                         || obj.data_view.is_some()
                                         || obj.is_import_meta
-                                        || obj.properties.exact_len() != obj.properties.len()
+                                        // Symbols (including the module tag) and exact-only
+                                        // keys require the fallback map. A shaped or packed
+                                        // carrier cannot be a tagged module namespace.
+                                        || (obj.properties.is_ordinary_fallback()
+                                            && (obj.properties.has_exact_only_keys()
+                                                || self.is_module_namespace(oid)))
                                         || self.object_mutation_labels.contains_key(&oid)
-                                        || self.is_module_namespace(oid)
                                         || (!host_tables_empty
                                             && !self.object_is_free_of_host_tables(oid))
                                         || (!self.mapped_argument_bindings.is_empty()
                                             && self.mapped_argument_bindings.contains_key(&oid))
-                                        || obj.properties.contains_key("toJSON")
                                     {
                                         break;
                                     }
                                     if obj.is_array {
-                                        if obj.prototype.is_some() && obj.prototype != array_proto {
+                                        if (obj.prototype.is_some() && obj.prototype != array_proto)
+                                            || obj.properties.contains_key("toJSON")
+                                        {
                                             break;
                                         }
                                         let Some(len) = obj.cached_dense_length else {
@@ -1699,7 +1705,19 @@ impl InterpreterCore {
                                         if prop_count > 2048 {
                                             break;
                                         }
-                                        Err(prop_count)
+                                        // Only an already admitted descriptor at this depth
+                                        // certifies immutable keys and flags. IDs, slot counts
+                                        // and key prefixes cannot identify that descriptor.
+                                        let same_shape = matches!(
+                                            slots.get(depth),
+                                            Some(FastContainer::Shaped { shape, .. })
+                                                if obj.properties.shape_descriptor()
+                                                    .is_some_and(|s| Arc::ptr_eq(s, shape))
+                                        );
+                                        if !same_shape && obj.properties.contains_key("toJSON") {
+                                            break;
+                                        }
+                                        Err((prop_count, same_shape))
                                     }
                                 };
                                 self.json_charge_work()?;
@@ -1738,36 +1756,34 @@ impl InterpreterCore {
                                             depth += 1;
                                         }
                                     }
-                                    Err(prop_count) => {
+                                    Err((prop_count, same_shape)) => {
+                                        let Some(obj) = self.heap.get(oid.0 as usize) else {
+                                            break;
+                                        };
+                                        let default_attrs = obj.property_attributes_is_empty();
                                         // Zero-allocation fast path for plain leaf objects
                                         // (<= 16 default-enumerable properties, all primitive
                                         // values): avoids per-object Vec, String, and Value clones.
-                                        let leaf = if prop_count <= 16 {
-                                            self.heap.get(oid.0 as usize).and_then(|obj| {
-                                                if !obj.property_attributes_is_empty() {
-                                                    return None;
-                                                }
-                                                // A nested sibling has already needed a frame
-                                                // here. Probe live tags before decoding strings
-                                                // or sizing a leaf that cannot be emitted. Shape
-                                                // identity alone says nothing about the values.
-                                                if matches!(
-                                                    slots.get(depth),
-                                                    Some(FastContainer::Shaped { .. })
-                                                ) && json_shape_slots(&obj.properties)
-                                                    .is_some_and(|(tags, _)| {
-                                                        tags.iter()
-                                                            .any(|tag| tag.as_object_id().is_some())
-                                                    })
-                                                {
-                                                    return None;
-                                                }
+                                        let leaf = if prop_count <= 16 && default_attrs {
+                                            // Check live tags even on identical shapes. A
+                                            // nested sibling can be followed by a scalar leaf.
+                                            let nested = matches!(
+                                                slots.get(depth),
+                                                Some(FastContainer::Shaped { .. })
+                                            ) && json_shape_slots(&obj.properties)
+                                                .is_some_and(|(tags, _)| {
+                                                    tags.iter()
+                                                        .any(|tag| tag.as_object_id().is_some())
+                                                });
+                                            if nested {
+                                                None
+                                            } else {
                                                 try_append_json_leaf(
                                                     &obj.properties,
                                                     &mut out,
                                                     max_string_size,
                                                 )
-                                            })
+                                            }
                                         } else {
                                             None
                                         };
@@ -1795,32 +1811,25 @@ impl InterpreterCore {
                                                 }
                                                 out.push(b'}');
                                             }
-                                        } else if let Some(shape) = self
-                                            .heap
-                                            .get(oid.0 as usize)
-                                            .filter(|obj| {
-                                                obj.property_attributes_is_empty()
-                                                    && !obj.properties.has_index_keys()
-                                            })
-                                            .and_then(|obj| obj.properties.shape_descriptor())
-                                            .filter(|shape| {
-                                                shape.keys.len() == prop_count
-                                                    && shape.flags.iter().all(|flags| {
-                                                        flags & dense_elems::SHAPE_FLAG_ENUMERABLE
-                                                            != 0
-                                                    })
-                                            })
+                                        } else if default_attrs
+                                            && !obj.properties.has_index_keys()
+                                            && let Some(shape) = obj.properties.shape_descriptor()
+                                            && shape.keys.len() == prop_count
+                                            && (same_shape
+                                                || shape.flags.iter().all(|flags| {
+                                                    flags & dense_elems::SHAPE_FLAG_ENUMERABLE != 0
+                                                }))
                                         {
                                             // Shape keys follow insertion order. Keep the
                                             // immutable keys only on exact descriptor identity.
                                             // All values come from the new object's live slots.
                                             if let Some(FastContainer::Shaped {
                                                 object,
-                                                shape: previous,
                                                 next,
                                                 emitted,
+                                                ..
                                             }) = slots.get_mut(depth)
-                                                && Arc::ptr_eq(previous, shape)
+                                                && same_shape
                                             {
                                                 *object = oid;
                                                 *next = 0;
@@ -1851,7 +1860,6 @@ impl InterpreterCore {
                                             let Some(obj) = self.heap.get(oid.0 as usize) else {
                                                 break;
                                             };
-                                            let default_attrs = obj.property_attributes_is_empty();
                                             let mut entries = Vec::with_capacity(prop_count);
                                             for (k, v) in obj.properties.iter() {
                                                 if !default_attrs
@@ -2964,6 +2972,92 @@ mod tests {
             .unwrap();
         assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
         assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_descriptor_reuse_keeps_per_object_attributes_and_labels_live() {
+        let mut core = core();
+        let child = core.alloc_array_from_values(&[Value::Int(7)]).unwrap();
+        let mut row = |n| {
+            core.alloc_object_with_properties(&[("a", Value::Object(child)), ("b", Value::Int(n))])
+                .unwrap()
+        };
+        let first = row(1);
+        let second = row(2);
+        let key = RuntimePropertyKey::String(JsString::from("b"));
+        core.set_own_property_attributes(second, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)
+            .unwrap();
+        let shape = |id: ObjectId| {
+            core.heap[id.0 as usize]
+                .properties
+                .shape_descriptor()
+                .unwrap()
+        };
+        assert!(Arc::ptr_eq(shape(first), shape(second)));
+        let root = core
+            .alloc_array_from_values(&[Value::Object(first), Value::Object(second)])
+            .unwrap();
+        let input = Value::Object(root);
+        let start = core.instructions_executed;
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(Value::str(r#"[{"a":[7],"b":1},{"a":[7]}]"#))
+        );
+        assert_eq!(core.instructions_executed, start + 6);
+        assert_accounted(&core);
+
+        core.set_own_property_attributes(second, &key, PropertyAttributes::DEFAULT)
+            .unwrap();
+        let visible = Value::str(r#"[{"a":[7],"b":1},{"a":[7],"b":2}]"#);
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(visible.clone())
+        );
+        core.set_own_runtime_property_label(second, &key, &Label::Secret)
+            .unwrap();
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        core.seed_register(0, input).unwrap();
+        assert_eq!(stringify(&mut core).unwrap(), visible);
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_sibling_rechecks_hooks_and_exact_keys_before_charging() {
+        for (key, expected) in [
+            (
+                JsString::from("toJSON"),
+                r#"[{"a":[],"b":1},{"a":[],"toJSON":2}]"#,
+            ),
+            (
+                JsString::from_code_units(&[0xd800]),
+                r#"[{"a":[],"b":1},{"a":[],"\ud800":2}]"#,
+            ),
+        ] {
+            let mut core = core();
+            let child = core.alloc_array_from_values(&[]).unwrap();
+            let first = core
+                .alloc_object_with_properties(&[("a", Value::Object(child)), ("b", Value::Int(1))])
+                .unwrap();
+            let other = core
+                .alloc_object_with_properties(&[("a", Value::Object(child))])
+                .unwrap();
+            core.set_object_runtime_property(other, RuntimePropertyKey::String(key), Value::Int(2))
+                .unwrap();
+            let root = core
+                .alloc_array_from_values(&[Value::Object(first), Value::Object(other)])
+                .unwrap();
+            let input = Value::Object(root);
+            let start = core.instructions_executed;
+            assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+            // Entry, root, first sibling and its child. Neither hook nor
+            // exact-only key is eligible for a plain-object visit.
+            assert_eq!(core.instructions_executed, start + 4);
+            assert_accounted(&core);
+            core.seed_register(0, input).unwrap();
+            assert_eq!(stringify(&mut core).unwrap(), Value::str(expected));
+            assert_accounted(&core);
+        }
     }
 
     #[test]

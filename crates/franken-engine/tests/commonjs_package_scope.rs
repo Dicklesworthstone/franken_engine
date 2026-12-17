@@ -506,6 +506,40 @@ fn self_reference_rejects_symlink_targets_outside_the_module_root() {
 }
 
 #[test]
+fn node_condition_keywords_select_code_without_enabling_native_addons_bd_4dme3() {
+    assert_output(
+        &[
+            (
+                "package.json",
+                r##"{"imports":{"#value":{"node-addons":"./selected.cjs","require":"./wrong.cjs"}}}"##,
+            ),
+            ("selected.cjs", "module.exports = 'addon branch';"),
+            ("wrong.cjs", "module.exports = 'wrong';"),
+            (
+                "node_modules/dual/package.json",
+                r#"{"exports":{".":{"module-sync":"./sync.mjs","require":"./wrong.cjs"},"./addon":{"node-addons":"./addon.node","default":"./wrong.cjs"},"./late":{"require":"./first.cjs","module-sync":"./sync.mjs"}}}"#,
+            ),
+            ("node_modules/dual/sync.mjs", "export const x = 7;"),
+            ("node_modules/dual/first.cjs", "module.exports = 'first';"),
+            ("node_modules/dual/wrong.cjs", "module.exports = 'wrong';"),
+            (
+                "node_modules/dual/addon.node",
+                "throw new Error('an addon must never execute');",
+            ),
+            (
+                "app.cjs",
+                r#"
+                console.log(require('dual').x, require('dual/late'), require('#value'));
+                try { require('dual/addon'); } catch (e) { console.log(e.code); }
+            "#,
+            ),
+        ],
+        "app.cjs",
+        &["7 first addon branch", "ERR_DLOPEN_DISABLED"],
+    );
+}
+
+#[test]
 fn private_imports_share_condition_pattern_selection_and_module_identity() {
     assert_output(
         &[

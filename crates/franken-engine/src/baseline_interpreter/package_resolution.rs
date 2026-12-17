@@ -74,12 +74,21 @@ pub(crate) fn is_node_core_module_specifier(specifier: &str) -> bool {
     specifier.starts_with("node:") || NODE_CORE_MODULE_NAMES.contains(&specifier)
 }
 
-/// Conditions a CommonJS `require` matches in an `exports` map. `default`
-/// always matches as well.
+/// The Node profile and load style occupy two slots. Matching also recognizes
+/// the Node profile's built-in keywords, without growing the condition list.
 const REQUIRE_EXPORT_CONDITIONS: &[&str] = &["node", "require"];
 
 /// Conditions an ES module `import` matches (bd-mgfhs); `default` as well.
 const IMPORT_EXPORT_CONDITIONS: &[&str] = &["node", "import"];
+
+fn package_condition_matches(condition: &str, conditions: &[&str]) -> bool {
+    // Both Node loaders match these branches in package.json order. This
+    // selects a path, not execution authority: .node files still fail at
+    // admission, and require must reject a graph with top-level await.
+    condition == "default"
+        || conditions.contains(&condition)
+        || (matches!(condition, "module-sync" | "node-addons") && conditions.contains(&"node"))
+}
 
 /// PACKAGE_RESOLVE selects one package and exact subpaths. The legacy
 /// CommonJS search may probe extensions/directories and keep walking upward.
@@ -599,7 +608,7 @@ fn resolve_package_target_with<T>(
                 ));
             }
             for (condition, value) in entries {
-                if condition != "default" && !conditions.contains(&condition.as_str()) {
+                if !package_condition_matches(condition, conditions) {
                     continue;
                 }
                 match resolve_package_target_with(
@@ -3120,6 +3129,38 @@ mod tests {
             REQUIRE_EXPORT_CONDITIONS,
         )
         .map_err(|reason| reason.to_string())
+    }
+
+    #[test]
+    fn node_condition_keywords_follow_the_document_order_for_both_load_styles() {
+        let package = Path::new("/pkg");
+        for keyword in ["node-addons", "module-sync"] {
+            let first = exports(&format!(
+                r#"{{"{keyword}":"./selected.js","require":"./cjs.cjs","import":"./esm.mjs","default":"./web.js"}}"#
+            ));
+            let last = exports(&format!(
+                r#"{{"default":"./fallback.js","{keyword}":"./late.js"}}"#
+            ));
+            for conditions in [REQUIRE_EXPORT_CONDITIONS, IMPORT_EXPORT_CONDITIONS] {
+                assert_eq!(
+                    resolve_package_exports(package, ".", &first, conditions).unwrap(),
+                    package.join("selected.js")
+                );
+                assert_eq!(
+                    resolve_package_exports(package, ".", &last, conditions).unwrap(),
+                    package.join("fallback.js")
+                );
+            }
+            for (conditions, expected) in [
+                (["browser", "require"], "cjs.cjs"),
+                (["browser", "import"], "esm.mjs"),
+            ] {
+                assert_eq!(
+                    resolve_package_exports(package, ".", &first, &conditions).unwrap(),
+                    package.join(expected)
+                );
+            }
+        }
     }
 
     #[test]

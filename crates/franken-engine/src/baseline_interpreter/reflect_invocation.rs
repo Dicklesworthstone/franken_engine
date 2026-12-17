@@ -608,21 +608,7 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         let mut current = object;
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-            self.json_charge_work()?;
-            // A secret definition key can label the owner's shape without
-            // labelling its stored value. Inherited reads must retain that
-            // shape floor as well as the eventual property's value label.
-            let shape = self
-                .object_mutation_labels
-                .get(&current)
-                .into_iter()
-                .chain(self.binary_storage_label_ref(current))
-                .max();
-            if let Some(shape) = shape {
-                self.check_temporary_memory_budget(Self::estimate_label_bytes(shape))?;
-                let shape = shape.clone();
-                self.json_observe_label(shape)?;
-            }
+            self.reflect_observe_property_shape(current)?;
             match self.proxy_record(current)? {
                 Some((target, _, false)) => current = target,
                 // Revocation is still checked by the requested internal
@@ -665,6 +651,25 @@ impl InterpreterCore {
         object: ObjectId,
         stored_label: &Label,
     ) -> Result<(), InterpreterError> {
+        self.reflect_observe_property_shape(object)?;
+        if self
+            .active_inline_callback_context_label
+            .as_ref()
+            .is_some_and(|current| current >= stored_label)
+        {
+            return Ok(());
+        }
+        self.json_observe_label(stored_label.clone())
+    }
+
+    /// A secret definition key can label the shape without labelling the
+    /// stored value. Charge and observe every visited object in order, even
+    /// when a later owner's stored label will dominate all earlier ones.
+    #[inline]
+    pub(super) fn reflect_observe_property_shape(
+        &mut self,
+        object: ObjectId,
+    ) -> Result<(), InterpreterError> {
         self.json_charge_work()?;
         let mutation_label = if self.object_mutation_labels.is_empty() {
             None
@@ -682,14 +687,7 @@ impl InterpreterCore {
             let shape = shape.clone();
             self.json_observe_label(shape)?;
         }
-        if self
-            .active_inline_callback_context_label
-            .as_ref()
-            .is_some_and(|current| current >= stored_label)
-        {
-            return Ok(());
-        }
-        self.json_observe_label(stored_label.clone())
+        Ok(())
     }
 
     pub(super) fn reflect_admit_mutation_label(

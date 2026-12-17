@@ -1,5 +1,16 @@
 use super::*;
 
+/// One immediately consumed selection. Each id before the owner contributes
+/// a shape label and a work charge inside a callback. Keep short explicit
+/// chains on the stack and leave longer or implicit ones to [[Get]].
+pub(super) struct InheritedDataRead {
+    pub(super) prefix: [ObjectId; 8],
+    pub(super) depth: usize,
+    pub(super) owner: ObjectId,
+    pub(super) value: Value,
+    pub(super) label: Label,
+}
+
 #[cfg(test)]
 mod split_resource_tests {
     use super::*;
@@ -7358,6 +7369,62 @@ impl InterpreterCore {
             RuntimePropertyKey::Symbol(_) => self.own_stored_runtime_property_label(object_id, key),
         };
         Some((value, Some(label)))
+    }
+
+    /// Resolve a named data property through explicit ordinary prototype
+    /// links once. No user code, hook, witness or work charge runs here. A
+    /// miss must leave the entire generic read available, including its
+    /// partial errors and Proxy, getter and namespace semantics.
+    pub(super) fn ordinary_inherited_data_read(
+        &self,
+        receiver: ObjectId,
+        key: &RuntimePropertyKey,
+    ) -> Option<InheritedDataRead> {
+        let RuntimePropertyKey::String(name) = key else {
+            return None;
+        };
+        let text = name.as_str()?;
+        if text == "__proto__" || is_legacy_regexp_static(text) {
+            return None;
+        }
+        let mut current = receiver;
+        let mut object = self.ordinary_own_property_read_storage(current)?;
+        object.prototype?;
+        if object.contains_own_runtime_property(key) {
+            return None;
+        }
+        let mut prefix = [receiver; 8];
+        for depth in 1..=prefix.len() {
+            // Explicit links exclude implicit array methods and linked
+            // namespaces. A registered prototype may supply a virtual
+            // getter or method ahead of the next stored property.
+            if object.is_array
+                || object.brand().is_some()
+                || self.builtin_prototype_name(current).is_some()
+            {
+                return None;
+            }
+            prefix[depth - 1] = current;
+            current = object.prototype?;
+            object = self.ordinary_own_property_read_storage(current)?;
+            let Some(value) = object.properties.get_exact_value(name) else {
+                continue;
+            };
+            if matches!(value, Value::Accessor { .. }) {
+                return None;
+            }
+            // A repeated id could not have a data property now after
+            // missing it earlier in this same immutable walk. Cycles
+            // therefore always fall through to the generic cycle guard.
+            return Some(InheritedDataRead {
+                prefix,
+                depth,
+                owner: current,
+                value,
+                label: self.own_stored_runtime_property_label(current, key),
+            });
+        }
+        None
     }
 
     /// A Number's canonical array index, without ToString or allocation.

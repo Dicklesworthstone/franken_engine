@@ -16064,6 +16064,34 @@ impl InterpreterCore {
                                     oid,
                                     &property_key,
                                 )?;
+                                // Keep this after the receiver's full label
+                                // preflight. A stream further up the chain
+                                // can contribute even past the data owner.
+                                if let Some(read) =
+                                    self.ordinary_inherited_data_read(oid, &property_key)
+                                {
+                                    if self.active_inline_callback_context_label.is_some() {
+                                        for &id in &read.prefix[..read.depth] {
+                                            self.reflect_observe_property_shape(id)?;
+                                        }
+                                        self.reflect_observe_own_data_property(
+                                            read.owner,
+                                            &read.label,
+                                        )?;
+                                    }
+                                    self.capture_property_resolution_found(
+                                        &property_key,
+                                        read.owner,
+                                        read.depth as u32,
+                                    );
+                                    self.commit_property_read(
+                                        dst,
+                                        read.value,
+                                        result_label,
+                                        |_| Some(read.label),
+                                    )?;
+                                    break 'get;
+                                }
                                 if property_key.as_str() == Some("__proto__")
                                     && self.proto_key_reaches_accessor(oid)
                                 {

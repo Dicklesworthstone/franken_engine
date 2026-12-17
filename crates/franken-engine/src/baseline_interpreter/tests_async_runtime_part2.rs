@@ -12911,6 +12911,146 @@ fn ordinary_own_property_fast_path_excludes_proto_proxy_and_missing_keys() {
 }
 
 #[test]
+fn ordinary_inherited_data_preserves_owner_witness_labels_and_every_work_cut() {
+    use crate::deterministic_replay::WitnessMode;
+
+    let mut module = test_module_with_functions(
+        vec![
+            Ir3Instruction::GetPropertyStatic {
+                obj: 0,
+                key_pool_index: 0,
+                dst: 2,
+            },
+            Ir3Instruction::Halt,
+        ],
+        vec![],
+    );
+    module.constant_pool.push("parse".into());
+    let key = RuntimePropertyKey::String("parse".into());
+    for mode in [
+        WitnessMode::CanonicalPropertyResolution,
+        WitnessMode::ComposableV1,
+        WitnessMode::CompactDiagnosticTuple,
+        WitnessMode::BoundaryOnly,
+    ] {
+        for with_stream in [false, true] {
+            for budget in 0..=6 {
+                let run = |generic| {
+                    let mut core = test_interpreter();
+                    core.config.witness_mode = mode;
+                    let tail = core.alloc_object_with_prototype(None).unwrap();
+                    let owner = core.alloc_object_with_prototype(Some(tail)).unwrap();
+                    let middle = core.alloc_object_with_prototype(Some(owner)).unwrap();
+                    let receiver = core.alloc_object_with_prototype(Some(middle)).unwrap();
+                    core.set_object_runtime_property(owner, key.clone(), Value::Int(17))
+                        .unwrap();
+                    core.set_own_runtime_property_label(owner, &key, &Label::Confidential)
+                        .unwrap();
+                    core.join_object_mutation_label(middle, &Label::Secret)
+                        .unwrap();
+                    if with_stream {
+                        core.readable_terminal_states.insert(
+                            tail,
+                            ReadableTerminalState {
+                                lifecycle_label: Label::TopSecret,
+                            },
+                        );
+                    }
+                    core.mutate_registers(|registers| {
+                        registers[0] = Value::Object(receiver);
+                        registers[2] = Value::Int(-1);
+                    });
+                    core.active_inline_callback_context_label = Some(Label::Internal);
+                    core.sync_estimated_memory_bytes().unwrap();
+                    core.config.instruction_budget = budget;
+                    let selected = core.ordinary_inherited_data_read(receiver, &key).unwrap();
+                    assert_eq!(&selected.prefix[..selected.depth], &[receiver, middle]);
+                    assert_eq!(selected.owner, owner);
+                    assert_eq!(selected.value, Value::Int(17));
+                    assert_eq!(selected.label, Label::Confidential);
+                    FORCE_GENERIC_OWN_PROPERTY_READS.with(|force| force.set(generic));
+                    let result = core.run_loop(&module);
+                    FORCE_GENERIC_OWN_PROPERTY_READS.with(|force| force.set(false));
+                    if budget == 6 {
+                        assert_eq!(result, Err(InterpreterError::Halted));
+                        assert_eq!(core.read_reg(2).unwrap(), Value::Int(17));
+                        let floor = if with_stream {
+                            Label::TopSecret
+                        } else {
+                            Label::Secret
+                        };
+                        assert_eq!(core.get_register_label(2).unwrap(), &floor);
+                    }
+                    if (1..=3).contains(&budget) {
+                        assert!(matches!(
+                            result,
+                            Err(InterpreterError::BudgetExhausted { .. })
+                        ));
+                        assert_eq!(core.read_reg(2).unwrap(), Value::Int(-1));
+                    }
+                    (
+                        result,
+                        core.instructions_executed,
+                        core.ip,
+                        core.read_reg(2).unwrap(),
+                        core.get_register_label(2).unwrap().clone(),
+                        core.active_inline_callback_context_label.clone(),
+                        core.estimated_memory_bytes(),
+                        core.nondeterminism_trace_ref().clone(),
+                    )
+                };
+                assert_eq!(
+                    run(false),
+                    run(true),
+                    "{mode:?} stream={with_stream} budget={budget}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_inherited_data_rechecks_shadows_accessors_proxies_and_depth() {
+    let mut core = test_interpreter();
+    let owner = core
+        .alloc_object_with_properties(&[("read", Value::Int(42))])
+        .unwrap();
+    let key = RuntimePropertyKey::String("read".into());
+    let mut child = owner;
+    for depth in 1..=9 {
+        child = core.alloc_object_with_prototype(Some(child)).unwrap();
+        let selection = core.ordinary_inherited_data_read(child, &key);
+        assert_eq!(
+            selection.map(|read| read.depth),
+            (depth <= 8).then_some(depth)
+        );
+    }
+    let middle = core.alloc_object_with_prototype(Some(owner)).unwrap();
+    let receiver = core.alloc_object_with_prototype(Some(middle)).unwrap();
+    let read = core.ordinary_inherited_data_read(receiver, &key).unwrap();
+    assert_eq!((read.owner, read.value), (owner, Value::Int(42)));
+    core.set_object_runtime_property(middle, key.clone(), Value::Int(19))
+        .unwrap();
+    let shadow = core.ordinary_inherited_data_read(receiver, &key).unwrap();
+    assert_eq!((shadow.owner, shadow.value), (middle, Value::Int(19)));
+    core.set_object_runtime_property(
+        middle,
+        key.clone(),
+        Value::Accessor {
+            get: None,
+            set: None,
+        },
+    )
+    .unwrap();
+    assert!(core.ordinary_inherited_data_read(receiver, &key).is_none());
+    core.mutate_heap(|heap| heap[receiver.0 as usize].prototype = Some(receiver));
+    assert!(core.ordinary_inherited_data_read(receiver, &key).is_none());
+    core.mutate_heap(|heap| heap[receiver.0 as usize].prototype = Some(owner));
+    core.set_object_brand(owner, PROXY_TYPE_TAG).unwrap();
+    assert!(core.ordinary_inherited_data_read(receiver, &key).is_none());
+}
+
+#[test]
 fn ordinary_own_property_callback_keeps_exact_keys_labels_and_partial_traces() {
     use crate::deterministic_replay::WitnessMode;
     for mode in [

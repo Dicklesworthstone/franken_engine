@@ -1280,6 +1280,7 @@ impl InterpreterCore {
             preparing_execution: false,
             state_capture_tick: None,
             state_capture_result: None,
+            state_capture_batch: None,
             host_io: None,
             host_io_recorder: None,
             process_spawn: None,

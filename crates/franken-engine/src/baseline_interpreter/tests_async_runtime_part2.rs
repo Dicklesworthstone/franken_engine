@@ -10759,6 +10759,115 @@ fn state_capture_at_tick_zero_observes_registers_and_labels() {
     assert_eq!(reg0.label, crate::ifc_artifacts::Label::Secret);
 }
 
+#[test]
+fn state_capture_batch_matches_individual_seeks_and_releases_each_projection() {
+    let module = lower_module_graph_entry_bd_yn3lv(
+        Path::new("batch.mjs"),
+        "const summary = { amount: 0 }; for (let i=0; i<3; i++) { summary.amount += 17; performance.now(); } console.log(summary.amount);",
+    );
+    let fresh = || {
+        let mut core = test_interpreter();
+        core.config.granted_capabilities.extend([
+            RuntimeCapability::Builtin,
+            RuntimeCapability::Timer,
+            RuntimeCapability::Console,
+        ]);
+        core
+    };
+    let mut baseline = fresh();
+    let plain = baseline.execute(&module).expect("unobserved execution");
+    assert_eq!(baseline.nondeterminism_event_count(), 3);
+    for stop_at in [None, Some(1)] {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut core = fresh();
+        core.arm_state_capture_at_tick(1);
+        let result = core
+            .execute_with_state_captures(
+                &module,
+                BTreeSet::from([3, 0, 1, 1, 2, u64::MAX]),
+                move |state| {
+                    let tick = state.tick;
+                    sender.send(state).expect("live observer");
+                    stop_at != Some(tick)
+                },
+            )
+            .expect("observed execution");
+        assert_eq!(plain.console_output, result.console_output);
+        assert_eq!(plain.instructions_executed, result.instructions_executed);
+        assert_eq!(plain.nondeterminism_trace, result.nondeterminism_trace);
+        assert!(core.state_capture_tick.is_none());
+        assert!(core.state_capture_batch.is_none());
+        assert!(core.take_captured_state().is_none());
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            baseline.estimated_memory_bytes()
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        for tick in 0..=stop_at.unwrap_or(3) {
+            let mut reference = fresh();
+            reference.arm_state_capture_at_tick(tick);
+            reference.execute(&module).expect("individual seek");
+            let observed = receiver.try_recv().expect("requested boundary");
+            assert_eq!(observed.tick, tick);
+            assert_eq!(Some(observed), reference.take_captured_state());
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+}
+
+#[test]
+fn state_capture_batch_skips_missing_boundaries_and_disarms_on_error() {
+    // Two clock reads without an intervening instruction boundary. The first
+    // requested tick never existed as an observable interpreter state.
+    let mut core = test_interpreter();
+    let _ = core.deterministic_performance_now();
+    let _ = core.deterministic_performance_now();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    core.state_capture_tick = Some(1);
+    core.state_capture_batch = Some(Box::new(StateCaptureBatch {
+        pending: BTreeSet::from([2, 4]).into_iter(),
+        observe: Box::new(move |state| sender.send(state.tick).is_ok()),
+    }));
+    core.check_state_capture_boundary();
+    assert_eq!(receiver.try_recv(), Ok(2));
+    assert_eq!(core.state_capture_tick, Some(4));
+    core.check_state_capture_boundary();
+    assert!(receiver.try_recv().is_err());
+    let _ = core.deterministic_performance_now();
+    let _ = core.deterministic_performance_now();
+    core.mutate_registers(|registers| registers[0] = Value::Int(17));
+    core.sync_estimated_memory_bytes().expect("clock reads");
+    let before = core.estimated_memory_bytes();
+    core.config.max_total_memory_bytes = before;
+    core.check_state_capture_boundary();
+    assert!(core.state_capture_tick.is_none());
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(core.estimated_memory_bytes(), before);
+
+    let module = test_module_with_functions(vec![Ir3Instruction::Halt], vec![]);
+    let mut denied = test_interpreter();
+    denied
+        .config
+        .granted_capabilities
+        .remove(&RuntimeCapability::VmDispatch);
+    let result = denied.execute_with_state_captures(&module, BTreeSet::from([0, 1]), |_| {
+        panic!("no state before dispatch authority")
+    });
+    assert!(matches!(
+        result,
+        Err(InterpreterError::CapabilityDenied { .. })
+    ));
+    assert!(denied.state_capture_tick.is_none());
+    assert!(denied.state_capture_batch.is_none());
+    assert!(denied.take_captured_state().is_none());
+}
+
 /// bd-fqlfw.3.5.5: a capture armed beyond the final nondeterminism tick
 /// never fires; the caller fails closed on the missing observation.
 #[test]

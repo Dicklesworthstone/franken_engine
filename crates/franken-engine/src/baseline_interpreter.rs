@@ -20181,6 +20181,13 @@ impl ConformanceEvalToken {
     }
 }
 
+/// Host-owned inspection plan. The interpreter lends no live references to
+/// the sink and retains at most one projected observation while executing.
+struct StateCaptureBatch {
+    pending: std::collections::btree_set::IntoIter<u64>,
+    observe: Box<dyn FnMut(CapturedInterpreterState) -> bool + Send + Sync>,
+}
+
 pub struct InterpreterCore {
     config: InterpreterConfig,
     test262_async_completion: Option<Test262AsyncCompletion>,
@@ -20212,6 +20219,7 @@ pub struct InterpreterCore {
     /// The observation produced by the armed capture, taken via
     /// [`InterpreterCore::take_captured_state`].
     state_capture_result: Option<CapturedInterpreterState>,
+    state_capture_batch: Option<Box<StateCaptureBatch>>,
     /// Optional sandboxed host-I/O provider (bd-f5b04.2.7). When set, authorized
     /// `fs:` hostcalls dispatch to real host effects through the algebraic-effects
     /// handler stack instead of returning `undefined`. `None` preserves the

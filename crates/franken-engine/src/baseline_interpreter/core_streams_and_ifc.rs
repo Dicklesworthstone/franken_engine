@@ -10280,6 +10280,33 @@ impl InterpreterCore {
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released_bytes);
     }
 
+    /// Run once and deliver the first exact instruction boundary for each
+    /// requested nondeterminism tick, in increasing order. Missing boundaries
+    /// and projections outside the VM memory budget produce no observation.
+    /// Returning false stops observation without interrupting guest execution.
+    ///
+    /// The host must bound its plan and retained output. Observations are
+    /// provisional until execution completes and the caller verifies the
+    /// resulting trace, effects and output. Replaces any single armed capture.
+    pub fn execute_with_state_captures(
+        &mut self,
+        module: &Ir3Module,
+        ticks: BTreeSet<u64>,
+        observe: impl FnMut(CapturedInterpreterState) -> bool + Send + Sync + 'static,
+    ) -> Result<ExecutionResult, InterpreterError> {
+        drop(self.take_captured_state());
+        let mut pending = ticks.into_iter();
+        self.state_capture_tick = pending.next();
+        self.state_capture_batch = Some(Box::new(StateCaptureBatch {
+            pending,
+            observe: Box::new(observe),
+        }));
+        let result = self.execute(module);
+        self.state_capture_tick = None;
+        self.state_capture_batch = None;
+        result
+    }
+
     /// Take the observation produced by an armed state capture, if the
     /// boundary landed exactly on the requested tick.
     pub fn take_captured_state(&mut self) -> Option<CapturedInterpreterState> {
@@ -10309,19 +10336,26 @@ impl InterpreterCore {
     /// out of line (bd-9vouw.329).
     #[inline]
     pub(super) fn check_state_capture_boundary(&mut self) {
-        if let Some(requested) = self.state_capture_tick {
-            self.capture_state_at_armed_boundary(requested);
+        if let Some(requested) = self.state_capture_tick
+            && self.nondeterminism_event_count() >= requested
+        {
+            self.capture_state_at_armed_boundary();
         }
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn capture_state_at_armed_boundary(&mut self, requested: u64) {
+    fn capture_state_at_armed_boundary(&mut self) {
         let seen = self.nondeterminism_event_count();
-        if seen < requested {
-            return;
+        // A single instruction may have emitted several events. Skip only
+        // the unreachable ticks, including when the next one is this boundary.
+        if self.state_capture_tick.is_some_and(|tick| tick < seen) {
+            self.state_capture_tick = self
+                .state_capture_batch
+                .as_mut()
+                .and_then(|batch| batch.pending.find(|&tick| tick >= seen));
         }
-        if seen == requested {
+        if self.state_capture_tick == Some(seen) {
             let projection_working_bytes = self.capture_label_projection_working_bytes();
             if self
                 .check_temporary_memory_budget(projection_working_bytes)
@@ -10342,13 +10376,25 @@ impl InterpreterCore {
                         captured_bytes,
                         Self::estimate_captured_state_bytes(&captured)
                     );
-                    self.state_capture_result = Some(captured);
+                    if let Some(batch) = &mut self.state_capture_batch {
+                        // Transfer the owned copy to the host without charging
+                        // the next guest instruction for past observations.
+                        self.estimated_memory_bytes =
+                            self.estimated_memory_bytes.saturating_sub(captured_bytes);
+                        if !(batch.observe)(captured) {
+                            self.state_capture_tick = None;
+                            return;
+                        }
+                    } else {
+                        self.state_capture_result = Some(captured);
+                    }
                 }
             }
+            self.state_capture_tick = self
+                .state_capture_batch
+                .as_mut()
+                .and_then(|batch| batch.pending.next());
         }
-        // seen > requested: no boundary landed exactly on the tick — stay
-        // uncaptured (fail-closed). Either way the request is satisfied.
-        self.state_capture_tick = None;
     }
 
     /// Snapshot registers (value + label) and live heap objects (with

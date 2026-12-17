@@ -2259,6 +2259,7 @@ impl InterpreterCore {
             state_capture_tick: _,
             // A capture is a self-contained copy returned to the caller.
             state_capture_result: _,
+            state_capture_batch: _,
             host_io: _,
             host_io_recorder: _,
             process_spawn: _,

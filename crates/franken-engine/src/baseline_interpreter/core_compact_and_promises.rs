@@ -460,7 +460,23 @@ impl InterpreterCore {
             let Some((object_id, value)) =
                 self.compact_own_data_property_read(&instruction, module)
             else {
-                return Ok(false);
+                let Some(value) = self.compact_string_data_property(&instruction, module) else {
+                    return Ok(false);
+                };
+                // There is no heap owner (or property-resolution witness)
+                // for a string's own units, length or virtual methods. The
+                // usual commit still joins seeds, context and live operands.
+                self.charge_compact_step(checkpoint_guard)?;
+                self.clear_pending_hostcall_result_label();
+                self.legacy_regexp_read_label = None;
+                let label = if instruction.opcode == Op::GetPropertyStatic {
+                    self.unary_operation_label(lhs)?
+                } else {
+                    self.binary_operation_label(lhs, rhs)?
+                };
+                self.commit_property_read(dst, value, label, |_| None)?;
+                self.record_tier_i_specialization();
+                return Ok(true);
             };
             // Only instruction accounting and the cancellation check
             // separate this read from publication. Neither can mutate the
@@ -4857,24 +4873,9 @@ impl InterpreterCore {
     }
 
     pub(super) fn string_property_value(receiver: &JsString, key: &str) -> Value {
-        // String primitives expose indexed own properties over their exact
-        // UTF-16 code units. Reuse the canonical array-index parser so
-        // non-canonical keys such as `"01"` remain ordinary missing
-        // properties, while supplementary characters still occupy two
-        // independently observable indices and lone surrogates survive
-        // without being projected through U+FFFD.
-        // code_unit_at reads ASCII text directly (bd-9vouw.467).
-        if let Some(index) = Self::canonical_array_index_property(key, receiver.utf16_len()) {
-            return receiver
-                .code_unit_at(index)
-                .map_or(Value::Undefined, |unit| {
-                    Value::Str(JsString::from_code_units(&[unit]))
-                });
-        }
-        if key == "length" {
-            return Value::Int(i64::try_from(receiver.utf16_len()).unwrap_or(i64::MAX));
-        }
-        Self::string_prototype_method(key).unwrap_or(Value::Undefined)
+        Self::string_own_property_value(receiver, key)
+            .or_else(|| Self::string_prototype_method(key))
+            .unwrap_or(Value::Undefined)
     }
 
     /// `String.prototype` methods; receiver-independent (the receiver is
@@ -6209,8 +6210,20 @@ impl InterpreterCore {
     }
 
     pub(super) fn string_own_property_value(receiver: &JsString, key: &str) -> Option<Value> {
-        Self::string_has_own_property(receiver, key)
-            .then(|| Self::string_property_value(receiver, key))
+        if key == "length" {
+            return Some(Value::Int(
+                i64::try_from(receiver.utf16_len()).unwrap_or(i64::MAX),
+            ));
+        }
+        // Parse just once. Keys like "01" are ordinary names, and a
+        // supplementary character occupies two independently visible units.
+        let index = Self::canonical_array_index_key(key)?;
+        Self::string_own_index(receiver, index)
+    }
+
+    fn string_own_index(receiver: &JsString, index: u32) -> Option<Value> {
+        let unit = receiver.code_unit_at(index as usize)?;
+        Some(Value::Str(JsString::from_code_units(&[unit])))
     }
 
     /// ES2020 6.2.4.8 GetValue on a primitive base: [[Get]] on ToObject(base)
@@ -7237,6 +7250,60 @@ impl InterpreterCore {
             _ => return None,
         };
         (index != u32::MAX).then_some(index)
+    }
+
+    /// Resolve only keys that require no coercion, heap lookup or observer.
+    /// Missing indices can inherit a getter, and touching String.prototype
+    /// can replace or delete a virtual method. Recheck that boundary on each
+    /// read, even at the same IP in a loop.
+    pub(super) fn compact_string_data_property(
+        &self,
+        compact: &CompactTier1Instruction,
+        module: &Ir3Module,
+    ) -> Option<Value> {
+        let base = self.register_base;
+        if u32::from(compact.lhs) >= self.config.max_registers {
+            return None;
+        }
+        let Value::Str(text) = self
+            .registers
+            .get(base.checked_add(usize::from(compact.lhs))?)?
+        else {
+            return None;
+        };
+        if self
+            .hook
+            .as_ref()
+            .is_some_and(|hook| hook.instruction_hooks_enabled())
+        {
+            return None;
+        }
+        let key = if compact.opcode == CompactTier1Opcode::GetPropertyStatic {
+            module
+                .constant_pool
+                .get(compact.payload as usize)?
+                .as_str()?
+        } else {
+            if u32::from(compact.rhs) >= self.config.max_registers {
+                return None;
+            }
+            match self
+                .registers
+                .get(base.checked_add(usize::from(compact.rhs))?)?
+            {
+                Value::Str(key) => key.as_str()?,
+                value => {
+                    return Self::string_own_index(text, Self::compact_numeric_array_index(value)?);
+                }
+            }
+        };
+        if let Some(value) = Self::string_own_property_value(text, key) {
+            return Some(value);
+        }
+        if self.builtin_prototypes.contains_key("String") {
+            return None;
+        }
+        Self::string_prototype_method(key)
     }
 
     /// Check an own data property only when its read is entirely static.

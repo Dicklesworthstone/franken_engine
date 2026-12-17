@@ -87,6 +87,119 @@ fn assert_property_outcomes_match(
 }
 
 #[test]
+fn compact_string_reads_preserve_utf16_key_labels_and_seeded_destinations() {
+    let text = JsString::from_code_units(&[65, 0xd83d, 0xde00, 0xd800]);
+    let unit = |index| Value::Str(JsString::from_code_units(&[index]));
+    for (key, value) in [
+        (Value::str("length"), Value::Int(4)),
+        (Value::Float(Float64::new(-0.0)), Value::str("A")),
+        (Value::Int(1), unit(0xd83d)),
+        (Value::str("2"), unit(0xde00)),
+        (Value::Float(Float64::new(3.0)), unit(0xd800)),
+        (
+            Value::str("charCodeAt"),
+            Value::BuiltinFunction(BuiltinFunction::string_char_code_at()),
+        ),
+    ] {
+        for dst in 0..=2 {
+            let mut cases = vec![(false, read_module(dst))];
+            if let Value::Str(name) = &key {
+                cases.push((true, static_read_module(dst, name.clone())));
+            }
+            for (pooled, module) in cases {
+                let plan = CompactTier1Program::compile(&module).expect("string property plan");
+                for config in [test_quickjs_config(), test_v8_config()] {
+                    let start = || {
+                        let mut core = InterpreterCore::new(config.clone(), "string property");
+                        core.set_reg(1, Value::Str(text.clone()));
+                        core.set_reg(2, key.clone());
+                        core.set_register_label(0, Label::TopSecret).unwrap();
+                        core.set_register_label(1, Label::Internal).unwrap();
+                        core.set_register_label(2, Label::Secret).unwrap();
+                        core.active_inline_callback_context_label = Some(Label::Confidential);
+                        core.replace_pending_hostcall_result_label(Some(Label::TopSecret))
+                            .unwrap();
+                        core.legacy_regexp_read_label = Some(Label::TopSecret);
+                        core.sync_estimated_memory_bytes().unwrap();
+                        core
+                    };
+                    let mut compact = start();
+                    let mut baseline = start();
+                    let actual = compact
+                        .run_loop_labeled_with_compact_tier1(&module, Some(&plan))
+                        .unwrap();
+                    assert_eq!(actual, baseline.run_loop_labeled(&module).unwrap());
+                    assert_eq!(actual.value, value);
+                    let expected = match dst {
+                        0 => Label::TopSecret,
+                        1 if pooled => Label::Confidential,
+                        _ => Label::Secret,
+                    };
+                    assert_eq!(actual.label, expected);
+                    assert_eq!(compact.tier_i_specialized_instructions_executed, 1);
+                    assert_property_state_matches(&compact, &baseline);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_string_reads_preserve_cancellation_limits_and_observers() {
+    let module = read_module(0);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    for case in ["cancel", "insufficient memory", "observer"] {
+        let start = || {
+            let mut config = test_quickjs_config();
+            if case == "cancel" {
+                let token = CancellationToken::new();
+                token.cancel();
+                config.cancellation_token = Some(token);
+                config.checkpoint_density = 1;
+            }
+            let mut core = InterpreterCore::new(config, "index read");
+            let hook = Arc::new(RecordingHook::allow_all());
+            if case == "observer" {
+                core.set_hook(hook.clone());
+            }
+            core.set_reg(1, Value::str("fall"));
+            core.set_reg(2, Value::Int(2));
+            core.replace_pending_hostcall_result_label(Some(Label::Secret))
+                .unwrap();
+            core.sync_estimated_memory_bytes().unwrap();
+            if case == "insufficient memory" {
+                core.config.max_total_memory_bytes = core.estimated_memory_bytes() - 1;
+            }
+            (core, hook)
+        };
+        let (mut compact, hook) = start();
+        let (mut baseline, reference_hook) = start();
+        let actual = compact.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+        assert_eq!(actual, baseline.run_loop_labeled(&module));
+        match case {
+            "cancel" => {
+                assert_eq!(actual, Err(InterpreterError::Cancelled));
+                assert_eq!(compact.pending_hostcall_result_label, Some(Label::Secret));
+            }
+            "insufficient memory" => {
+                assert!(matches!(
+                    actual,
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+                assert_eq!(compact.read_reg(0).unwrap(), Value::Undefined);
+            }
+            _ => {
+                assert_eq!(actual.unwrap().value, Value::str("l"));
+                assert_eq!(hook.records(), reference_hook.records());
+                assert_eq!(compact.tier_i_instructions_executed, 0);
+            }
+        }
+        assert_eq!(compact.tier_i_specialized_instructions_executed, 0);
+        assert_property_state_matches(&compact, &baseline);
+    }
+}
+
+#[test]
 fn compact_own_property_reads_preserve_exact_keys_values_and_aliases_in_both_lanes() {
     let keys = [
         JsString::from("data"),
@@ -602,6 +715,18 @@ fn compact_property_guards_recheck_receivers_inside_blocks_and_loops() {
 #[test]
 fn compact_property_fallbacks_in_real_programs_run_guest_effects_once() {
     let cases = [
+        (
+            "let n=0, s='abc'; Object.defineProperty(String.prototype,'1',{get(){++n;return 'bad'}}); Object.defineProperty(String.prototype,'3',{get(){++n;return 'outside'}}); console.log(s[1],s[3],n);",
+            "b outside 1",
+        ),
+        (
+            "let n=0, s='abc'; const key={toString(){++n;return '01'}}; String.prototype['01']='extra'; console.log(s[key],s['1'],n);",
+            "extra b 1",
+        ),
+        (
+            "const s='ABC'; let hits=0, sum=0; for(let i=0;i<5;i++){if(i===2)Object.defineProperty(String.prototype,'charCodeAt',{get(){++hits;return () => 10}}); sum+=s.charCodeAt(1);} console.log(sum,hits);",
+            "162 3",
+        ),
         (
             "let calls = 0; const o = {get x() { calls++; return 7; }}; let total = 0; for (let i = 0; i < 4; i++) total += o.x; console.log(total, calls);",
             "28 4",

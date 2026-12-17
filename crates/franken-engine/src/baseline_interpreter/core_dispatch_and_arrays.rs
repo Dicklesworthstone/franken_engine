@@ -9896,7 +9896,7 @@ impl InterpreterCore {
     /// change its owner's label, so read that label after resolving the
     /// value and its method metadata. Plain data reads already have it.
     #[inline]
-    fn commit_property_read(
+    pub(super) fn commit_property_read(
         &mut self,
         dst: u32,
         prop: Value,

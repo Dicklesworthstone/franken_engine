@@ -133,6 +133,29 @@ class ReleaseCLI(unittest.TestCase):
         self.assertTrue(receipt["passed"], receipt["errors"])
         self.check_output(self.execute("run.js", source, *token_limit, *byte_limit), "7")
 
+    def test_buffer_validation_completes_at_default_budget_and_replays(self):
+        source = """const {Buffer,isAscii,isUtf8}=require('node:buffer');
+const bytes=Buffer.alloc(1048576,65);
+const results=[isAscii(bytes),isUtf8(bytes)];
+bytes[bytes.length-1]=255;
+results.push(isAscii(bytes),isUtf8(bytes));
+bytes[bytes.length-2]=195;bytes[bytes.length-1]=169;
+results.push(isAscii(bytes),isUtf8(bytes));
+console.log(results.join(','));
+"""
+        for target in ("node22", "node24", "node26"):
+            with self.subTest(target=target):
+                name = target + ".cjs"
+                report = self.execute(name, source, "--node-builtins", target, goal="commonjs")
+                self.check_output(report, "true,true,false,false,false,true")
+                self.assertLessEqual(report["instructions_executed"], 100000)
+                self.invoke("replay", "run", "--mode", "strict", "--trace", name + ".json",
+                            "--out", target + "-replay.json")
+                replay = self.read(target + "-replay.json")
+                self.assertEqual(replay["divergence_count"], 0)
+                self.assertIs(replay["complete"], True)
+                self.assertIs(replay["unsigned_execution_content_match"], True)
+
     def test_querystring_array_under_memory_pressure(self):
         source = """const qs = require('node:querystring');
 const a = [];

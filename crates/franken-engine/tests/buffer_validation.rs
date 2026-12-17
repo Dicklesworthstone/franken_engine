@@ -39,6 +39,48 @@ console.log('BYTE_VALIDATION_COMPLETE');
 }
 
 #[test]
+fn detached_storage_is_rejected_while_empty_views_validate() {
+    let lines = run(r#"
+const {isUtf8,isAscii}=require('node:buffer');
+const raw=new ArrayBuffer(16);const input=new Uint8Array(raw,4,8);input.fill(255);
+structuredClone(raw,{transfer:[raw]});
+function observe(fn,src){try{return String(fn(src))}catch(e){return e.name+':'+e.code}}
+console.log(observe(isUtf8,raw),observe(isAscii,raw));
+console.log(observe(isUtf8,input),observe(isAscii,input));
+console.log(isUtf8(new ArrayBuffer(0)),isAscii(new Uint8Array(0)));
+"#);
+    assert_eq!(
+        lines,
+        [
+            "Error:ERR_INVALID_STATE Error:ERR_INVALID_STATE",
+            "Error:ERR_INVALID_STATE Error:ERR_INVALID_STATE",
+            "true true",
+        ]
+    );
+}
+
+#[test]
+fn long_byte_validation_handles_partial_scalars_against_real_view_bounds() {
+    let lines = run(r#"
+const {isAscii,isUtf8}=require('node:buffer');
+const data=new Uint8Array(521).fill(65);
+data[2]=255;data[518]=255;
+const part=data.subarray(3,518);
+console.log(isAscii(part),isUtf8(part));
+data.set([240,159,167,169],258);
+console.log(isAscii(part),isUtf8(part),isUtf8(part.subarray(0,258)));
+data[261]=65;
+console.log(isUtf8(part));
+data[261]=169;
+console.log(isUtf8(data),isUtf8(part));
+"#);
+    assert_eq!(
+        lines,
+        ["true true", "false true false", "false", "false true"]
+    );
+}
+
+#[test]
 fn input_metadata_cannot_change_which_bytes_are_validated() {
     let lines = run(r#"
 const buffer=require('buffer');

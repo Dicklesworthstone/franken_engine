@@ -176,6 +176,10 @@ impl InterpreterCore {
                 "TypeError",
                 BuiltinFunction::standard_constructor("TypeError"),
             ),
+            (
+                "validateBytes",
+                BuiltinFunction::static_hostcall("builtin:BufferValidateBytes"),
+            ),
             ("atob", BuiltinFunction::static_hostcall("builtin:Atob")),
             ("btoa", BuiltinFunction::static_hostcall("builtin:Btoa")),
         ];

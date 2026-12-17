@@ -11,6 +11,7 @@
   var typedLength = primordials.typedLength;
   var arrayBufferLength = primordials.bufferLength;
   var isView = primordials.isView;
+  var validateBytes = primordials.validateBytes;
   var ByteView = primordials.Uint8Array;
   var WordView = primordials.DataView;
   var readWord = primordials.readWord;
@@ -155,6 +156,7 @@
   function isUtf8(input) {
     var bytes = bytesOf('input', input);
     var length = apply(typedLength, bytes, []);
+    if (length >= 256 && validateBytes !== undefined) return validateBytes(bytes, false);
     var index = 0;
     var words;
     // Validate bytes directly: no decoder, input-sized string or replacement
@@ -199,6 +201,7 @@
   function isAscii(input) {
     var bytes = bytesOf('input', input);
     var length = apply(typedLength, bytes, []);
+    if (length >= 256 && validateBytes !== undefined) return validateBytes(bytes, true);
     var index = 0;
     // Check a short prefix first: invalid prefixes and tiny inputs need no
     // word-reader allocation, regardless of the full backing-buffer size.

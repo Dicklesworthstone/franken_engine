@@ -16,7 +16,7 @@ mod records;
 // checkpoints inside an unpublished parse transaction.
 #[cfg(test)]
 thread_local! {
-    static CANCEL_BEFORE_JSON_WORK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    pub(super) static CANCEL_BEFORE_JSON_WORK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Which edges a reachable-label walk follows.

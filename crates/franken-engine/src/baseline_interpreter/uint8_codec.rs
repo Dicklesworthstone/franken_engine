@@ -377,6 +377,81 @@ fn wrong_type(expected: &str, value: &Value) -> InterpreterError {
 }
 
 impl InterpreterCore {
+    /// The retained Buffer module has already constructed an exact Uint8Array
+    /// window with the realm's private constructor. Authenticate it here too,
+    /// including the backing store. Neither public bounds nor guest callbacks
+    /// may redirect a native scan.
+    pub(super) fn buffer_validate_bytes(
+        &mut self,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        if args.count != 2 {
+            return Err(InterpreterError::TypeError {
+                expected: "a byte view and an ASCII flag".to_string(),
+                got: format!("{} argument(s)", args.count),
+            });
+        }
+        let last = args
+            .start
+            .checked_add(1)
+            .ok_or(InterpreterError::RegisterOutOfBounds {
+                register: args.start,
+                max: self.config.max_registers,
+            })?;
+        let observation = self.begin_property_observation(args.start..=last)?;
+        let result = (|| {
+            let flag = self.arg_or_undefined(args, 1)?;
+            let Value::Bool(ascii) = flag else {
+                return Err(wrong_type("a boolean validation flag", &flag));
+            };
+            let input = self.arg_or_undefined(args, 0)?;
+            let (id, view) = self.typed_array_receiver_view(input, "validateBytes")?;
+            self.observe_binary_source_object(id)?;
+            if self.buffer_resizability(view.buffer)?.1 {
+                return Err(InterpreterError::TypeError {
+                    expected: "an attached byte view".to_string(),
+                    got: "detached storage".to_string(),
+                });
+            }
+            self.validate_byte_window(&view, ascii).map(Value::Bool)
+        })();
+        self.finish_property_read_observation(observation, result)
+    }
+
+    fn validate_byte_window(
+        &mut self,
+        view: &TypedArrayView,
+        ascii: bool,
+    ) -> Result<bool, InterpreterError> {
+        // Check the whole range and element kind even for empty input. Borrow
+        // the backing again after each work charge. No payload-sized copy,
+        // decoded string, or unmetered linear lookahead is needed.
+        let len = self.typed_array_view_bytes(view)?.len();
+        let mut start = 0usize;
+        while start < len {
+            self.json_charge_work()?;
+            let end = start.saturating_add(256).min(len);
+            let chunk = &self.typed_array_view_bytes(view)?[start..end];
+            if ascii {
+                if !chunk.is_ascii() {
+                    return Ok(false);
+                }
+            } else if let Err(error) = std::str::from_utf8(chunk) {
+                if error.error_len().is_some() || end == len {
+                    return Ok(false);
+                }
+                // A scalar straddles the work boundary. Its prefix occupies
+                // at most three bytes of this full window. Retry from its
+                // lead byte only after the next cancellation and fuel check.
+                debug_assert!(error.valid_up_to() >= chunk.len() - 3);
+                start += error.valid_up_to();
+                continue;
+            }
+            start = end;
+        }
+        Ok(true)
+    }
+
     pub(super) fn uint8_codec(
         &mut self,
         module: &Ir3Module,
@@ -627,6 +702,142 @@ mod tests {
             .granted_capabilities
             .insert(RuntimeCapability::HeapAllocate);
         InterpreterCore::new(config, "byte-codec")
+    }
+
+    #[test]
+    fn byte_validation_checks_utf8_at_every_window_split_and_truncated_tail() {
+        let mut core = core();
+        let samples: &[(&[u8], bool)] = &[
+            (b"A", true),
+            ("é".as_bytes(), true),
+            ("文".as_bytes(), true),
+            ("🧩".as_bytes(), true),
+            (&[0xf4, 0x8f, 0xbf, 0xbf], true),
+            (&[0x80], false),
+            (&[0xc0, 0xaf], false),
+            (&[0xe0, 0x9f, 0x80], false),
+            (&[0xed, 0xa0, 0x80], false),
+            (&[0xf0, 0x90, 0x80, 0x40], false),
+            (&[0xf4, 0x90, 0x80, 0x80], false),
+        ];
+        let id = core.alloc_fresh_buffer_object(780, None, 0).unwrap();
+        let mut view = core.typed_array_view_for_object(id).unwrap().unwrap();
+        view.byte_offset = 3;
+        let before = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = before;
+        for &(sample, valid) in samples {
+            for offset in (252..=258).chain(508..=514) {
+                for n in 0..=sample.len() {
+                    core.with_array_buffer_bytes_mut(view.buffer, |data| {
+                        data.fill(0xff);
+                        data[3..3 + offset].fill(b'x');
+                        data[3 + offset..3 + offset + n].copy_from_slice(&sample[..n]);
+                    })
+                    .unwrap();
+                    view.byte_length = offset + n;
+                    view.length = view.byte_length;
+                    assert_eq!(
+                        core.validate_byte_window(&view, false).unwrap(),
+                        n == 0 || (valid && n == sample.len()),
+                        "UTF-8 at {offset} for {sample:x?} truncated to {n}"
+                    );
+                    assert_eq!(
+                        core.validate_byte_window(&view, true).unwrap(),
+                        n == 0 || sample == b"A"
+                    );
+                }
+            }
+        }
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+    }
+
+    #[test]
+    fn byte_validation_rechecks_cancellation_and_budget_before_every_window() {
+        use super::super::json_parse::CANCEL_BEFORE_JSON_WORK;
+        use crate::checkpoint::CancellationToken;
+        for ascii in [false, true] {
+            let mut input = [b'a'; 1024];
+            if !ascii {
+                input[255..259].copy_from_slice("🧩".as_bytes());
+            }
+            // In UTF-8 mode the second window starts at 255 so the
+            // unfinished lead byte is checked together with its suffix.
+            let windows = if ascii { 4 } else { 5 };
+            for cut in 0..=windows {
+                for cancel in [false, true] {
+                    let mut core = core();
+                    let id = core
+                        .alloc_fresh_buffer_object(input.len(), Some(&input), 0)
+                        .unwrap();
+                    let view = core.typed_array_view_for_object(id).unwrap().unwrap();
+                    let before = core.instructions_executed;
+                    let token = CancellationToken::new();
+                    core.config.cancellation_token = Some(token.clone());
+                    if cancel {
+                        CANCEL_BEFORE_JSON_WORK.set(Some(before + cut));
+                    } else {
+                        core.config.instruction_budget = before + cut;
+                    }
+                    let result = core.validate_byte_window(&view, ascii);
+                    CANCEL_BEFORE_JSON_WORK.set(None);
+                    assert_eq!(core.instructions_executed, before + cut);
+                    assert_eq!(token.is_cancelled(), cancel && cut < windows);
+                    if cut == windows {
+                        assert!(result.unwrap());
+                    } else if cancel {
+                        assert!(matches!(result, Err(InterpreterError::Cancelled)));
+                    } else {
+                        assert!(matches!(result, Err(InterpreterError::BudgetExhausted {
+                            executed, budget,
+                        }) if executed == before + cut && budget == executed));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn byte_validation_keeps_storage_labels_and_rejects_non_byte_or_detached_views() {
+        let mut core = core();
+        let args = RegRange { start: 1, count: 2 };
+        let id = core.alloc_fresh_buffer_object(512, None, 0).unwrap();
+        let storage = core.array_buffer_id_for_object(id).unwrap();
+        let alias = core
+            .alloc_typed_array_view_object(TypedArrayKind::Uint8, storage, 7, 300, 300)
+            .unwrap();
+        let other = core
+            .alloc_typed_array_view_object(TypedArrayKind::Int8, storage, 0, 0, 0)
+            .unwrap();
+        core.write_reg(1, Value::Object(alias)).unwrap();
+        core.write_reg(2, Value::Bool(false)).unwrap();
+        core.join_binary_storage_label(id, &Label::Secret).unwrap();
+        assert_eq!(core.buffer_validate_bytes(args).unwrap(), Value::Bool(true));
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        core.with_array_buffer_bytes_mut(storage, |bytes| bytes[306] = 0xff)
+            .unwrap();
+        assert_eq!(
+            core.buffer_validate_bytes(args).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        core.write_reg(1, Value::Object(other)).unwrap();
+        assert!(matches!(
+            core.buffer_validate_bytes(args),
+            Err(InterpreterError::TypeError { .. })
+        ));
+        core.write_reg(1, Value::Object(alias)).unwrap();
+        core.detach_array_buffer(storage).unwrap();
+        assert!(matches!(
+            core.buffer_validate_bytes(args),
+            Err(InterpreterError::TypeError { .. })
+        ));
     }
 
     #[test]

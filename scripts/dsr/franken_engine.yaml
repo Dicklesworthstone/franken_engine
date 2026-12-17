@@ -47,6 +47,7 @@ checks:
     NODE_ENV=production node --test --test-concurrency=2
     scripts/tests/atomics_notify_queue.cjs
     scripts/tests/buffer_files.cjs
+    scripts/tests/buffer_validation.cjs
     scripts/tests/duplex_from.cjs
     scripts/tests/duplex_pair.cjs
     scripts/tests/fs_callbacks.cjs

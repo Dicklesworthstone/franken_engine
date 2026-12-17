@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=486
-unique=469
+total=487
+unique=470
 shared=17
 
 builtin:AggregateError
@@ -68,6 +68,7 @@ builtin:BufferIsBuffer
 builtin:BufferIsEncoding
 builtin:BufferObjectReadUInt32LE
 builtin:BufferObjectToString
+builtin:BufferValidateBytes
 builtin:ClassDefineField
 builtin:ClassInitStaticFields
 builtin:ClassMembersNonEnumerable

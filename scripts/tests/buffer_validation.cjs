@@ -25,7 +25,8 @@ function load(overrides = {}) {
     DataView, readWord: DataView.prototype.getUint32, Error, TypeError, atob, btoa,
   };
   const names = Object.keys(overrides);
-  return new Function('__franken_buffer_primordials', ...names, 'return ' + source)(
+  return vm.compileFunction('return ' + source, ['__franken_buffer_primordials', ...names],
+    { filename: sourcePath })(
     primordials, ...names.map(name => overrides[name]));
 }
 const candidate = load();
@@ -142,7 +143,20 @@ if (require.main === module) {
     assert.equal(calls,0);
   });
   test('detached raw ArrayBuffers report invalid state instead of valid empty text', () => {
-    const input=new ArrayBuffer(8);structuredClone(input,{transfer:[input]});compare(input);
+    // Node changed both validators in 24.21 and 26.8. Pin our rejection
+    // independently so that a host upgrade cannot turn it into success.
+    const [major,minor]=process.versions.node.split('.').map(Number);
+    const empty=(major===24 && minor>=21) || (major===26 && minor>=8) || major>26;
+    for(const input of [new ArrayBuffer(8),vm.runInNewContext('new ArrayBuffer(8)')]){
+      new Uint8Array(input).fill(255);
+      structuredClone(input,{transfer:[input]});
+      for(const name of ['isUtf8','isAscii']){
+        assert.throws(()=>candidate[name](input),{name:'Error',code:'ERR_INVALID_STATE'});
+        if(empty)assert.equal(reference[name](input),true);
+        else assert.throws(()=>reference[name](input),{name:'Error',code:'ERR_INVALID_STATE'});
+        assert.equal(candidate[name](new ArrayBuffer(0)),true);
+      }
+    }
   });
   test('candidate safety distinction: detached typed-array storage is rejected, not accepted as empty', () => {
     const input=new Uint8Array(8);structuredClone(input.buffer,{transfer:[input.buffer]});

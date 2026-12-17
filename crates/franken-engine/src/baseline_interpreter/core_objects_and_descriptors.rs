@@ -13022,6 +13022,7 @@ impl InterpreterCore {
                 }
                 self.native_binary_primordials()
             }
+            "builtin:BufferValidateBytes" => self.buffer_validate_bytes(args),
             "builtin:NativeBufferConstructor" | "builtin:NativeBlobConstructor" => {
                 if args.count != 0 {
                     return Err(InterpreterError::TypeError {

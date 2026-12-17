@@ -69,7 +69,7 @@ fn meas(tr: &SoftwareTrustRoot) -> MeasurementDigest {
 }
 
 fn fresh_quote(tr: &SoftwareTrustRoot, m: &MeasurementDigest, nonce: [u8; 32]) -> AttestationQuote {
-    tr.attest(m, nonce, 1_000_000_000, 1_000)
+    tr.attest(m, nonce, 1_000_000_000, 200)
 }
 
 /// Drive a cell all the way to Active, returning its string ID.
@@ -85,8 +85,9 @@ fn drive_to_active(
     let m = meas(tr);
     reg.measure_cell(&cid_s, m.clone(), 200, ep(1)).unwrap();
     let q = fresh_quote(tr, &m, [1u8; 32]);
-    reg.attest_cell(&cid_s, q, 300, ep(1)).unwrap();
-    reg.activate_cell(&cid_s, 400, ep(1)).unwrap();
+    reg.attest_cell(&cid_s, q, tr, &[1; 32], 300, ep(1))
+        .unwrap();
+    reg.activate_cell(&cid_s, tr, &[1; 32], 400, ep(1)).unwrap();
     cid_s
 }
 
@@ -719,12 +720,14 @@ fn full_lifecycle_provisioning_to_decommissioned() {
 
     // Measured -> Attested
     let q = fresh_quote(&tr, &m, [5u8; 32]);
-    reg.attest_cell(&cid_s, q, 300, ep(1)).unwrap();
+    reg.attest_cell(&cid_s, q, &tr, &[5; 32], 300, ep(1))
+        .unwrap();
     assert_eq!(reg.get(&cid_s).unwrap().lifecycle, CellLifecycle::Attested);
     assert!(reg.get(&cid_s).unwrap().attestation.is_some());
 
     // Attested -> Active
-    reg.activate_cell(&cid_s, 400, ep(1)).unwrap();
+    reg.activate_cell(&cid_s, &tr, &[5; 32], 400, ep(1))
+        .unwrap();
     assert_eq!(reg.get(&cid_s).unwrap().lifecycle, CellLifecycle::Active);
     assert!(reg.get(&cid_s).unwrap().lifecycle.is_operational());
 
@@ -757,11 +760,13 @@ fn suspend_and_reattest_then_reactivate() {
     // Suspended -> Attested (re-attest)
     let m = meas(&tr);
     let q2 = tr.attest(&m, [9u8; 32], 1_000_000_000, 600);
-    reg.attest_cell(&cid_s, q2, 700, ep(2)).unwrap();
+    reg.attest_cell(&cid_s, q2, &tr, &[9; 32], 700, ep(2))
+        .unwrap();
     assert_eq!(reg.get(&cid_s).unwrap().lifecycle, CellLifecycle::Attested);
 
     // Attested -> Active
-    reg.activate_cell(&cid_s, 800, ep(2)).unwrap();
+    reg.activate_cell(&cid_s, &tr, &[9; 32], 800, ep(2))
+        .unwrap();
     assert_eq!(reg.get(&cid_s).unwrap().lifecycle, CellLifecycle::Active);
 }
 
@@ -797,7 +802,7 @@ fn invalid_transition_provisioning_to_active() {
         .unwrap();
     let s = format!("{cid}");
     assert!(matches!(
-        reg.activate_cell(&s, 200, ep(1)),
+        reg.activate_cell(&s, &root("k1", 10), &[1; 32], 200, ep(1)),
         Err(CellError::InvalidTransition { .. })
     ));
 }
@@ -838,7 +843,7 @@ fn invalid_transition_measured_to_active() {
     let s = format!("{cid}");
     reg.measure_cell(&s, meas(&tr), 200, ep(1)).unwrap();
     assert!(matches!(
-        reg.activate_cell(&s, 300, ep(1)),
+        reg.activate_cell(&s, &tr, &[1; 32], 300, ep(1)),
         Err(CellError::InvalidTransition { .. })
     ));
 }
@@ -854,7 +859,7 @@ fn invalid_transition_attested_to_suspended() {
     let m = meas(&tr);
     reg.measure_cell(&s, m.clone(), 200, ep(1)).unwrap();
     let q = fresh_quote(&tr, &m, [1u8; 32]);
-    reg.attest_cell(&s, q, 300, ep(1)).unwrap();
+    reg.attest_cell(&s, q, &tr, &[1; 32], 300, ep(1)).unwrap();
     assert!(matches!(
         reg.suspend_cell(&s, "r", 400, ep(1)),
         Err(CellError::InvalidTransition { .. })
@@ -877,12 +882,12 @@ fn invalid_transition_decommissioned_to_anything() {
     let m = meas(&tr);
     let q = fresh_quote(&tr, &m, [1u8; 32]);
     assert!(matches!(
-        reg.attest_cell(&cid_s, q, 700, ep(1)),
+        reg.attest_cell(&cid_s, q, &tr, &[1; 32], 700, ep(1)),
         Err(CellError::InvalidTransition { .. })
     ));
     // Cannot activate
     assert!(matches!(
-        reg.activate_cell(&cid_s, 800, ep(1)),
+        reg.activate_cell(&cid_s, &tr, &[1; 32], 800, ep(1)),
         Err(CellError::InvalidTransition { .. })
     ));
     // Cannot suspend
@@ -908,11 +913,11 @@ fn not_found_errors_for_missing_cell() {
         Err(CellError::NotFound { .. })
     ));
     assert!(matches!(
-        reg.attest_cell("bogus", q, 100, ep(1)),
+        reg.attest_cell("bogus", q, &tr, &[1; 32], 100, ep(1)),
         Err(CellError::NotFound { .. })
     ));
     assert!(matches!(
-        reg.activate_cell("bogus", 100, ep(1)),
+        reg.activate_cell("bogus", &tr, &[1; 32], 100, ep(1)),
         Err(CellError::NotFound { .. })
     ));
     assert!(matches!(
@@ -1135,7 +1140,8 @@ fn reattestation_event_emitted_on_suspended_to_attested() {
 
     let m = meas(&tr);
     let q2 = tr.attest(&m, [9u8; 32], 1_000_000_000, 600);
-    reg.attest_cell(&cid_s, q2, 700, ep(1)).unwrap();
+    reg.attest_cell(&cid_s, q2, &tr, &[9; 32], 700, ep(1))
+        .unwrap();
 
     let last = reg.events().last().unwrap();
     assert!(matches!(
@@ -1361,10 +1367,10 @@ fn epoch_updates_on_transitions() {
     assert_eq!(reg.get(&s).unwrap().epoch, ep(2));
 
     let q = fresh_quote(&tr, &m, [1u8; 32]);
-    reg.attest_cell(&s, q, 300, ep(3)).unwrap();
+    reg.attest_cell(&s, q, &tr, &[1; 32], 300, ep(3)).unwrap();
     assert_eq!(reg.get(&s).unwrap().epoch, ep(3));
 
-    reg.activate_cell(&s, 400, ep(4)).unwrap();
+    reg.activate_cell(&s, &tr, &[1; 32], 400, ep(4)).unwrap();
     assert_eq!(reg.get(&s).unwrap().epoch, ep(4));
 
     reg.suspend_cell(&s, "test", 500, ep(5)).unwrap();
@@ -1399,7 +1405,8 @@ fn attestation_records_on_cell() {
     let m = meas(&tr);
     reg.measure_cell(&s, m.clone(), 200, ep(1)).unwrap();
     let q = fresh_quote(&tr, &m, [7u8; 32]);
-    reg.attest_cell(&s, q.clone(), 300, ep(1)).unwrap();
+    reg.attest_cell(&s, q.clone(), &tr, &[7; 32], 300, ep(1))
+        .unwrap();
 
     let cell = reg.get(&s).unwrap();
     assert_eq!(cell.attestation.as_ref().unwrap(), &q);

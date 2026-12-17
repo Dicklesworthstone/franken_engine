@@ -90,8 +90,10 @@ fn activate_cell(
     let m = measure(root);
     reg.measure_cell(&cid, m.clone(), base_ts + 1, ep).unwrap();
     let q = quote_at(root, &m, [7u8; 32], base_ts + 1, 10_000_000);
-    reg.attest_cell(&cid, q, base_ts + 2, ep).unwrap();
-    reg.activate_cell(&cid, base_ts + 3, ep).unwrap();
+    reg.attest_cell(&cid, q, root, &[7; 32], base_ts + 2, ep)
+        .unwrap();
+    reg.activate_cell(&cid, root, &[7; 32], base_ts + 3, ep)
+        .unwrap();
     cid
 }
 
@@ -888,7 +890,7 @@ fn registry_attest_from_provisioning_fails() {
     let m = measure(&root);
     let q = quote_at(&root, &m, [1u8; 32], 1000, 10_000_000);
     // Still in Provisioning — cannot attest.
-    let result = reg.attest_cell(&cid, q, 2000, ep);
+    let result = reg.attest_cell(&cid, q, &root, &[1; 32], 2000, ep);
     assert!(matches!(result, Err(CellError::InvalidTransition { .. })));
 }
 
@@ -906,7 +908,7 @@ fn registry_activate_from_measured_fails() {
     let cid = format!("{id}");
     reg.measure_cell(&cid, measure(&root), 2000, ep).unwrap();
     // Measured — cannot activate without attest.
-    let result = reg.activate_cell(&cid, 3000, ep);
+    let result = reg.activate_cell(&cid, &root, &[1; 32], 3000, ep);
     assert!(matches!(result, Err(CellError::InvalidTransition { .. })));
 }
 
@@ -1230,14 +1232,14 @@ fn registry_attest_not_found() {
     let root = make_root("k1", 1);
     let m = measure(&root);
     let q = root.attest(&m, [1u8; 32], 1_000_000, 0);
-    let result = reg.attest_cell("ghost", q, 1000, epoch(1));
+    let result = reg.attest_cell("ghost", q, &root, &[1; 32], 1000, epoch(1));
     assert!(matches!(result, Err(CellError::NotFound { .. })));
 }
 
 #[test]
 fn registry_activate_not_found() {
     let mut reg = CellRegistry::new();
-    let result = reg.activate_cell("ghost", 1000, epoch(1));
+    let result = reg.activate_cell("ghost", &make_root("k1", 1), &[1; 32], 1000, epoch(1));
     assert!(matches!(result, Err(CellError::NotFound { .. })));
 }
 
@@ -1285,11 +1287,12 @@ fn integration_full_lifecycle_with_reattestation() {
     // Re-attest from Suspended.
     let m = measure(&root);
     let q2 = quote_at(&root, &m, [99u8; 32], 5000, 10_000_000);
-    reg.attest_cell(&cid, q2, 6000, ep).unwrap();
+    reg.attest_cell(&cid, q2, &root, &[99; 32], 6000, ep)
+        .unwrap();
     assert_eq!(reg.get(&cid).unwrap().lifecycle, CellLifecycle::Attested);
 
     // Re-activate.
-    reg.activate_cell(&cid, 7000, ep).unwrap();
+    reg.activate_cell(&cid, &root, &[99; 32], 7000, ep).unwrap();
     assert!(reg.get(&cid).unwrap().lifecycle.is_operational());
 
     // Receipts: Prov→Meas, Meas→Att, Att→Act, Act→Susp, Susp→Att, Att→Act = 6.
@@ -1349,11 +1352,22 @@ fn integration_revoke_then_reattest_and_reactivate() {
     assert_eq!(suspended.len(), 1);
     assert_eq!(reg.get(&cid).unwrap().lifecycle, CellLifecycle::Suspended);
 
-    // Re-attest with new quote.
+    // A fresh quote from the revoked signer cannot restore authority.
     let m = measure(&root);
     let q = quote_at(&root, &m, [50u8; 32], 5000, 10_000_000);
-    reg.attest_cell(&cid, q, 6000, ep).unwrap();
-    reg.activate_cell(&cid, 7000, ep).unwrap();
+    assert_eq!(
+        reg.attest_cell(&cid, q, &root, &[50; 32], 6000, ep),
+        Err(CellError::TrustRootRevoked {
+            key_id: "k1".to_owned()
+        })
+    );
+    assert_eq!(reg.get(&cid).unwrap().lifecycle, CellLifecycle::Suspended);
+    let replacement = make_root("k2", 2);
+    let q = quote_at(&replacement, &m, [51; 32], 6000, 10_000_000);
+    reg.attest_cell(&cid, q, &replacement, &[51; 32], 6000, ep)
+        .unwrap();
+    reg.activate_cell(&cid, &replacement, &[51; 32], 7000, ep)
+        .unwrap();
     assert!(reg.get(&cid).unwrap().lifecycle.is_operational());
 }
 

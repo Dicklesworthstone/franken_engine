@@ -445,6 +445,10 @@ name = "ifc_label_propagation"
 path = "../../tests/ifc_label_propagation.rs"
 
 [[test]]
+name = "attested_execution_cell_conformance_integration"
+path = "../../tests/attested_execution_cell_conformance_integration.rs"
+
+[[test]]
 name = "persistence_homology"
 path = "../../tests/integration/persistence_homology.rs"
 required-features = ["governance-surfaces"]

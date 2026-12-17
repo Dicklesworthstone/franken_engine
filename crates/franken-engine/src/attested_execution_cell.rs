@@ -85,6 +85,17 @@ impl CellLifecycle {
     pub fn allows_reattestation(&self) -> bool {
         matches!(self, Self::Suspended | Self::Measured)
     }
+
+    fn allows_transition(self, to: Self) -> bool {
+        match to {
+            Self::Provisioning => false,
+            Self::Measured => matches!(self, Self::Provisioning | Self::Suspended),
+            Self::Attested => self.allows_reattestation(),
+            Self::Active => self == Self::Attested,
+            Self::Suspended => self == Self::Active,
+            Self::Decommissioned => matches!(self, Self::Active | Self::Suspended),
+        }
+    }
 }
 
 impl fmt::Display for CellLifecycle {
@@ -247,10 +258,12 @@ impl AttestationQuote {
 
     /// Whether this quote is still fresh at the given timestamp.
     pub fn is_fresh_at(&self, current_ns: u64) -> bool {
-        current_ns <= self.issued_at_ns.saturating_add(self.validity_window_ns)
+        current_ns
+            .checked_sub(self.issued_at_ns)
+            .is_some_and(|age| age <= self.validity_window_ns)
     }
 
-    /// Whether this quote has expired at the given timestamp.
+    /// Whether this timestamp lies outside the quote's validity interval.
     pub fn is_expired_at(&self, current_ns: u64) -> bool {
         !self.is_fresh_at(current_ns)
     }
@@ -277,6 +290,11 @@ pub enum VerificationResult {
     },
     /// Quote signature verification failed.
     SignatureInvalid,
+    /// The signed validity interval has not begun.
+    NotYetValid {
+        issued_at_ns: u64,
+        checked_at_ns: u64,
+    },
     /// Quote has expired.
     Expired {
         issued_at_ns: u64,
@@ -302,6 +320,7 @@ impl fmt::Display for VerificationResult {
             Self::Valid => f.write_str("valid"),
             Self::MeasurementMismatch { .. } => f.write_str("measurement-mismatch"),
             Self::SignatureInvalid => f.write_str("signature-invalid"),
+            Self::NotYetValid { .. } => f.write_str("not-yet-valid"),
             Self::Expired { .. } => f.write_str("expired"),
             Self::NonceMismatch => f.write_str("nonce-mismatch"),
             Self::SignerRevoked { key_id } => write!(f, "signer-revoked({key_id})"),
@@ -515,7 +534,13 @@ impl TrustRootBackend for SoftwareTrustRoot {
             return VerificationResult::SignatureInvalid;
         }
 
-        // Check freshness.
+        // Check both ends of the signed interval after authentication.
+        if current_ns < quote.issued_at_ns {
+            return VerificationResult::NotYetValid {
+                issued_at_ns: quote.issued_at_ns,
+                checked_at_ns: current_ns,
+            };
+        }
         if quote.is_expired_at(current_ns) {
             return VerificationResult::Expired {
                 issued_at_ns: quote.issued_at_ns,
@@ -529,13 +554,12 @@ impl TrustRootBackend for SoftwareTrustRoot {
             return VerificationResult::NonceMismatch;
         }
 
-        // Check measurement.
-        let expected_composite = expected_measurement.composite_hash();
-        let actual_composite = quote.measurement.composite_hash();
-        if expected_composite != actual_composite {
+        // The signed measurement contains every field. Avoid allocating
+        // and hashing two identical encodings on the successful path.
+        if expected_measurement != &quote.measurement {
             return VerificationResult::MeasurementMismatch {
-                expected: expected_composite,
-                actual: actual_composite,
+                expected: expected_measurement.composite_hash(),
+                actual: quote.measurement.composite_hash(),
             };
         }
 
@@ -719,6 +743,9 @@ pub struct CellRegistry {
     events: Vec<CellEvent>,
     /// Next event sequence number.
     next_seq: u64,
+    /// A registry-wide revocation outlives suspension and a snapshot round trip.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    revoked_signers: BTreeSet<String>,
 }
 
 /// Audit event types for cell operations.
@@ -766,6 +793,7 @@ impl CellRegistry {
             zone_index: BTreeMap::new(),
             events: Vec::new(),
             next_seq: 0,
+            revoked_signers: BTreeSet::new(),
         }
     }
 
@@ -841,7 +869,7 @@ impl CellRegistry {
         Ok(cell_id)
     }
 
-    /// Record the measurement of a cell (transitions Provisioning → Measured).
+    /// Measure a provisioned cell or replace a suspended cell's measurement.
     pub fn measure_cell(
         &mut self,
         cell_id: &str,
@@ -856,7 +884,7 @@ impl CellRegistry {
                 cell_id: cell_id.to_string(),
             })?;
 
-        if cell.lifecycle != CellLifecycle::Provisioning {
+        if !cell.lifecycle.allows_transition(CellLifecycle::Measured) {
             return Err(CellError::InvalidTransition {
                 from: cell.lifecycle,
                 to: CellLifecycle::Measured,
@@ -864,6 +892,7 @@ impl CellRegistry {
         }
 
         cell.measurement = Some(measurement);
+        cell.attestation = None;
         let receipt = LifecycleReceipt {
             from_state: cell.lifecycle,
             to_state: CellLifecycle::Measured,
@@ -887,11 +916,53 @@ impl CellRegistry {
         Ok(())
     }
 
-    /// Record attestation of a cell (transitions Measured → Attested).
+    fn verify_quote(
+        cell: &ExecutionCell,
+        quote: &AttestationQuote,
+        backend: &dyn TrustRootBackend,
+        expected_nonce: &[u8; 32],
+        timestamp_ns: u64,
+        revoked_signers: &BTreeSet<String>,
+    ) -> Result<(), CellError> {
+        let measurement = cell.measurement.as_ref().ok_or(CellError::NotMeasured)?;
+        let verification = backend.verify(quote, measurement, expected_nonce, timestamp_ns);
+        match verification {
+            VerificationResult::Valid => {}
+            VerificationResult::SignerRevoked { key_id } => {
+                return Err(CellError::TrustRootRevoked { key_id });
+            }
+            other => {
+                return Err(CellError::AttestationFailed {
+                    reason: other.to_string(),
+                });
+            }
+        }
+        if revoked_signers.contains(&quote.signer_key_id) {
+            return Err(CellError::TrustRootRevoked {
+                key_id: quote.signer_key_id.clone(),
+            });
+        }
+        if quote.platform != backend.platform()
+            || measurement.platform != quote.platform
+            || quote.trust_level != backend.trust_level()
+            || quote.trust_level < cell.trust_level
+        {
+            return Err(CellError::AttestationFailed {
+                reason: "incompatible attestation platform or trust level".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Authenticate a measured or suspended cell before publishing its quote.
+    /// The caller supplies the trusted verifier and independently issued
+    /// challenge. Neither may be selected from fields of the received quote.
     pub fn attest_cell(
         &mut self,
         cell_id: &str,
         quote: AttestationQuote,
+        backend: &dyn TrustRootBackend,
+        expected_nonce: &[u8; 32],
         timestamp_ns: u64,
         epoch: SecurityEpoch,
     ) -> Result<(), CellError> {
@@ -902,13 +973,21 @@ impl CellRegistry {
                 cell_id: cell_id.to_string(),
             })?;
 
-        if cell.lifecycle != CellLifecycle::Measured && cell.lifecycle != CellLifecycle::Suspended {
+        if !cell.lifecycle.allows_transition(CellLifecycle::Attested) {
             return Err(CellError::InvalidTransition {
                 from: cell.lifecycle,
                 to: CellLifecycle::Attested,
             });
         }
 
+        Self::verify_quote(
+            cell,
+            &quote,
+            backend,
+            expected_nonce,
+            timestamp_ns,
+            &self.revoked_signers,
+        )?;
         let from_state = cell.lifecycle;
         cell.attestation = Some(quote);
         let receipt = LifecycleReceipt {
@@ -940,10 +1019,13 @@ impl CellRegistry {
         Ok(())
     }
 
-    /// Activate a cell (transitions Attested → Active).
+    /// Check the original challenge again at activation. A recorded quote
+    /// can expire or be revoked while the cell waits to become active.
     pub fn activate_cell(
         &mut self,
         cell_id: &str,
+        backend: &dyn TrustRootBackend,
+        expected_nonce: &[u8; 32],
         timestamp_ns: u64,
         epoch: SecurityEpoch,
     ) -> Result<(), CellError> {
@@ -954,13 +1036,27 @@ impl CellRegistry {
                 cell_id: cell_id.to_string(),
             })?;
 
-        if cell.lifecycle != CellLifecycle::Attested {
+        if !cell.lifecycle.allows_transition(CellLifecycle::Active) {
             return Err(CellError::InvalidTransition {
                 from: cell.lifecycle,
                 to: CellLifecycle::Active,
             });
         }
 
+        let quote = cell
+            .attestation
+            .as_ref()
+            .ok_or_else(|| CellError::AttestationFailed {
+                reason: "missing attestation quote".into(),
+            })?;
+        Self::verify_quote(
+            cell,
+            quote,
+            backend,
+            expected_nonce,
+            timestamp_ns,
+            &self.revoked_signers,
+        )?;
         let receipt = LifecycleReceipt {
             from_state: cell.lifecycle,
             to_state: CellLifecycle::Active,
@@ -999,7 +1095,7 @@ impl CellRegistry {
                 cell_id: cell_id.to_string(),
             })?;
 
-        if cell.lifecycle != CellLifecycle::Active {
+        if !cell.lifecycle.allows_transition(CellLifecycle::Suspended) {
             return Err(CellError::InvalidTransition {
                 from: cell.lifecycle,
                 to: CellLifecycle::Suspended,
@@ -1046,7 +1142,10 @@ impl CellRegistry {
                 cell_id: cell_id.to_string(),
             })?;
 
-        if cell.lifecycle != CellLifecycle::Active && cell.lifecycle != CellLifecycle::Suspended {
+        if !cell
+            .lifecycle
+            .allows_transition(CellLifecycle::Decommissioned)
+        {
             return Err(CellError::InvalidTransition {
                 from: cell.lifecycle,
                 to: CellLifecycle::Decommissioned,
@@ -1078,40 +1177,28 @@ impl CellRegistry {
         Ok(())
     }
 
-    /// Suspend all cells bound to a revoked trust root key.
+    /// Remember a signer revocation and suspend its currently active cells.
     pub fn revoke_trust_root(
         &mut self,
         revoked_key_id: &str,
         timestamp_ns: u64,
         epoch: SecurityEpoch,
     ) -> Vec<String> {
-        let mut suspended = Vec::new();
-        let cell_ids: Vec<String> = self.cells.keys().cloned().collect();
-
-        for cell_id in cell_ids {
-            let should_suspend = {
-                let cell = &self.cells[&cell_id];
+        self.revoked_signers.insert(revoked_key_id.to_owned());
+        let mut suspended: Vec<_> = self
+            .cells
+            .iter()
+            .filter(|(_, cell)| {
                 cell.lifecycle == CellLifecycle::Active
                     && cell
                         .attestation
                         .as_ref()
                         .is_some_and(|q| q.signer_key_id == revoked_key_id)
-            };
-
-            if should_suspend
-                && self
-                    .suspend_cell(
-                        &cell_id,
-                        &format!("trust root revoked: {revoked_key_id}"),
-                        timestamp_ns,
-                        epoch,
-                    )
-                    .is_ok()
-            {
-                suspended.push(cell_id);
-            }
-        }
-
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let reason = format!("trust root revoked: {revoked_key_id}");
+        suspended.retain(|id| self.suspend_cell(id, &reason, timestamp_ns, epoch).is_ok());
         suspended
     }
 
@@ -1752,7 +1839,7 @@ mod tests {
         let nonce = [7u8; 32];
         let quote = root.attest(&measurement, nonce, 10_000_000, 2_000);
         // SAFETY: attest_cell cannot fail with valid test inputs
-        reg.attest_cell(&cid, quote, 3_000, epoch)
+        reg.attest_cell(&cid, quote, &root, &nonce, 3_000, epoch)
             .expect("operation should succeed for valid inputs");
         // SAFETY: get cannot fail for existing cell ID
         assert_eq!(
@@ -1764,7 +1851,7 @@ mod tests {
 
         // Activate.
         // SAFETY: activate_cell cannot fail with valid test inputs
-        reg.activate_cell(&cid, 4_000, epoch)
+        reg.activate_cell(&cid, &root, &nonce, 4_000, epoch)
             .expect("operation should succeed for valid inputs");
         // SAFETY: get cannot fail for existing cell ID
         assert_eq!(
@@ -1820,10 +1907,10 @@ mod tests {
             .expect("operation should succeed for valid inputs");
         let q = root.attest(&m, [1u8; 32], 10_000_000, 2_000);
         // SAFETY: attest_cell cannot fail with valid test inputs
-        reg.attest_cell(&cid, q, 3_000, epoch)
+        reg.attest_cell(&cid, q, &root, &[1; 32], 3_000, epoch)
             .expect("operation should succeed for valid inputs");
         // SAFETY: activate_cell cannot fail with valid test inputs
-        reg.activate_cell(&cid, 4_000, epoch)
+        reg.activate_cell(&cid, &root, &[1; 32], 4_000, epoch)
             .expect("operation should succeed for valid inputs");
 
         // Suspend.
@@ -1841,7 +1928,7 @@ mod tests {
         // Re-attest from Suspended.
         let q2 = root.attest(&m, [2u8; 32], 10_000_000, 5_000);
         // SAFETY: attest_cell cannot fail with valid test inputs
-        reg.attest_cell(&cid, q2, 6_000, epoch)
+        reg.attest_cell(&cid, q2, &root, &[2; 32], 6_000, epoch)
             .expect("operation should succeed for valid inputs");
         // SAFETY: get cannot fail for existing cell ID
         assert_eq!(
@@ -1853,7 +1940,7 @@ mod tests {
 
         // Re-activate.
         // SAFETY: activate_cell cannot fail with valid test inputs
-        reg.activate_cell(&cid, 7_000, epoch)
+        reg.activate_cell(&cid, &root, &[2; 32], 7_000, epoch)
             .expect("operation should succeed for valid inputs");
         // SAFETY: get cannot fail for existing cell ID
         assert_eq!(
@@ -1873,7 +1960,7 @@ mod tests {
             .expect("operation should succeed for valid inputs");
         let cid = format!("{cell_id}");
         assert!(matches!(
-            reg.activate_cell(&cid, 2_000, test_epoch()),
+            reg.activate_cell(&cid, &test_trust_root(), &[1; 32], 2_000, test_epoch()),
             Err(CellError::InvalidTransition { .. })
         ));
     }
@@ -1889,7 +1976,7 @@ mod tests {
         reg.measure_cell(&cid, test_measurement(&root), 2_000, test_epoch())
             .expect("operation should succeed for valid inputs");
         assert!(matches!(
-            reg.activate_cell(&cid, 3_000, test_epoch()),
+            reg.activate_cell(&cid, &root, &[1; 32], 3_000, test_epoch()),
             Err(CellError::InvalidTransition { .. })
         ));
     }
@@ -1924,10 +2011,10 @@ mod tests {
             .expect("operation should succeed for valid inputs");
         let q = root.attest(&m, [1u8; 32], 10_000_000, 2_000);
         // SAFETY: Test-only unwrap with valid cell ID and attestation
-        reg.attest_cell(&cid, q, 3_000, epoch)
+        reg.attest_cell(&cid, q, &root, &[1; 32], 3_000, epoch)
             .expect("operation should succeed for valid inputs");
         // SAFETY: Test-only unwrap with valid cell ID
-        reg.activate_cell(&cid, 4_000, epoch)
+        reg.activate_cell(&cid, &root, &[1; 32], 4_000, epoch)
             .expect("operation should succeed for valid inputs");
         // SAFETY: Test-only unwrap with valid cell ID
         reg.suspend_cell(&cid, "test", 5_000, epoch)
@@ -1978,10 +2065,10 @@ mod tests {
             .expect("operation should succeed for valid inputs");
         let q = root.attest(&m, [1u8; 32], 10_000_000, 2_000);
         // SAFETY: Test-only unwrap with valid cell ID and attestation
-        reg.attest_cell(&cid, q, 3_000, epoch)
+        reg.attest_cell(&cid, q, &root, &[1; 32], 3_000, epoch)
             .expect("operation should succeed for valid inputs");
         // SAFETY: Test-only unwrap with valid cell ID
-        reg.activate_cell(&cid, 4_000, epoch)
+        reg.activate_cell(&cid, &root, &[1; 32], 4_000, epoch)
             .expect("operation should succeed for valid inputs");
 
         // Revoke trust root.
@@ -2010,9 +2097,9 @@ mod tests {
         reg.measure_cell(&cid, m.clone(), 2_000, epoch)
             .expect("operation should succeed for valid inputs");
         let q = root.attest(&m, [1u8; 32], 10_000_000, 2_000);
-        reg.attest_cell(&cid, q, 3_000, epoch)
+        reg.attest_cell(&cid, q, &root, &[1; 32], 3_000, epoch)
             .expect("operation should succeed for valid inputs");
-        reg.activate_cell(&cid, 4_000, epoch)
+        reg.activate_cell(&cid, &root, &[1; 32], 4_000, epoch)
             .expect("operation should succeed for valid inputs");
 
         let suspended = reg.revoke_trust_root("other-key", 5_000, epoch);
@@ -2092,10 +2179,10 @@ mod tests {
             .expect("operation should succeed for valid inputs");
         let q = root.attest(&m, [1u8; 32], 10_000_000, 2_000);
         // SAFETY: attest_cell cannot fail with valid test inputs
-        reg.attest_cell(&cid, q, 3_000, epoch)
+        reg.attest_cell(&cid, q, &root, &[1; 32], 3_000, epoch)
             .expect("operation should succeed for valid inputs");
         // SAFETY: activate_cell cannot fail with valid test inputs
-        reg.activate_cell(&cid, 4_000, epoch)
+        reg.activate_cell(&cid, &root, &[1; 32], 4_000, epoch)
             .expect("operation should succeed for valid inputs");
 
         // Create a second cell that stays in Provisioning.
@@ -2124,9 +2211,9 @@ mod tests {
         reg.measure_cell(&cid, m.clone(), 2_000, epoch)
             .expect("operation should succeed for valid inputs");
         let q = root.attest(&m, [1u8; 32], 10_000_000, 2_000);
-        reg.attest_cell(&cid, q, 3_000, epoch)
+        reg.attest_cell(&cid, q, &root, &[1; 32], 3_000, epoch)
             .expect("operation should succeed for valid inputs");
-        reg.activate_cell(&cid, 4_000, epoch)
+        reg.activate_cell(&cid, &root, &[1; 32], 4_000, epoch)
             .expect("operation should succeed for valid inputs");
 
         assert_eq!(reg.events().len(), 4);
@@ -2159,16 +2246,16 @@ mod tests {
         reg.measure_cell(&cid, m.clone(), 2_000, epoch)
             .expect("operation should succeed for valid inputs");
         let q = root.attest(&m, [1u8; 32], 10_000_000, 2_000);
-        reg.attest_cell(&cid, q, 3_000, epoch)
+        reg.attest_cell(&cid, q, &root, &[1; 32], 3_000, epoch)
             .expect("operation should succeed for valid inputs");
-        reg.activate_cell(&cid, 4_000, epoch)
+        reg.activate_cell(&cid, &root, &[1; 32], 4_000, epoch)
             .expect("operation should succeed for valid inputs");
         reg.suspend_cell(&cid, "test", 5_000, epoch)
             .expect("operation should succeed for valid inputs");
 
         // Re-attest from suspended.
         let q2 = root.attest(&m, [2u8; 32], 10_000_000, 5_000);
-        reg.attest_cell(&cid, q2, 6_000, epoch)
+        reg.attest_cell(&cid, q2, &root, &[2; 32], 6_000, epoch)
             .expect("operation should succeed for valid inputs");
 
         let events = reg.events();
@@ -2677,7 +2764,7 @@ mod tests {
     /// - Revocation and tampering detection
     /// - Lifecycle transition legality
     /// - Safe-mode fallback semantics
-    fn assert_trust_root_backend_contract<T: TrustRootBackend + Clone>(backend: T) {
+    fn assert_trust_root_backend_contract<T: TrustRootBackend>(backend: T) {
         // Test deterministic measurement
         assert_measurement_determinism(&backend);
 
@@ -2699,7 +2786,8 @@ mod tests {
         // Test signature tampering detection
         assert_signature_tampering_detection(&backend);
 
-        // Test revocation enforcement (if supported)
+        // The registry must honor a revoked signer even if the backend
+        // has not yet received that revocation.
         assert_revocation_enforcement(&backend);
     }
 
@@ -2970,19 +3058,47 @@ mod tests {
         );
     }
 
-    fn assert_revocation_enforcement<T: TrustRootBackend + Clone>(backend: &T) {
-        // This test is backend-specific since not all backends support revocation
-        // For SoftwareTrustRoot, we can test revocation directly
-        // For other backends, this would need to be adapted based on their revocation mechanisms
-        if backend.trust_level() == TrustLevel::SoftwareOnly {
-            // We can safely assume this is a SoftwareTrustRoot for revocation testing
-            // This is a limitation of the generic harness approach
-            // In practice, each backend would have specific revocation tests
-        }
+    fn assert_revocation_enforcement<T: TrustRootBackend>(backend: &T) {
+        let mut registry = CellRegistry::new();
+        let epoch = test_epoch();
+        let id = registry
+            .create_cell(
+                CreateCellInput {
+                    trust_level: backend.trust_level(),
+                    ..default_cell_input()
+                },
+                0,
+            )
+            .unwrap()
+            .to_string();
+        let measurement = backend.measure(b"code", b"config", b"policy", b"schema", "1.0");
+        let nonce = [6; 32];
+        let quote = backend.attest(&measurement, nonce, 100, 1);
+        let key = quote.signer_key_id.clone();
+        registry.measure_cell(&id, measurement, 1, epoch).unwrap();
+        registry
+            .attest_cell(&id, quote, backend, &nonce, 2, epoch)
+            .unwrap();
+        let mut permitted = registry.clone();
+        permitted
+            .activate_cell(&id, backend, &nonce, 3, epoch)
+            .unwrap();
+        // This cell is attested but not yet active. There is nothing to
+        // suspend, yet the pending activation must observe the revocation.
+        assert!(registry.revoke_trust_root(&key, 3, epoch).is_empty());
+        let restored = serde_json::to_vec(&registry).unwrap();
+        let mut registry: CellRegistry = serde_json::from_slice(&restored).unwrap();
+        assert_eq!(
+            registry.activate_cell(&id, backend, &nonce, 4, epoch),
+            Err(CellError::TrustRootRevoked { key_id: key })
+        );
+        assert_eq!(serde_json::to_vec(&registry).unwrap(), restored);
+        assert!(registry.active_cells().is_empty());
     }
 
     /// Test lifecycle state transition legality.
     fn assert_lifecycle_transition_contract() {
+        let is_valid_transition = CellLifecycle::allows_transition;
         // Valid forward transitions
         assert!(is_valid_transition(
             CellLifecycle::Provisioning,
@@ -3011,9 +3127,9 @@ mod tests {
             CellLifecycle::Measured
         ));
         assert!(is_valid_transition(
-            CellLifecycle::Measured,
+            CellLifecycle::Suspended,
             CellLifecycle::Attested
-        )); // Re-attestation
+        ));
 
         // Invalid backward transitions
         assert!(!is_valid_transition(
@@ -3050,29 +3166,6 @@ mod tests {
         assert!(CellLifecycle::Suspended.allows_reattestation());
         assert!(!CellLifecycle::Active.allows_reattestation());
         assert!(!CellLifecycle::Decommissioned.allows_reattestation());
-    }
-
-    fn is_valid_transition(from: CellLifecycle, to: CellLifecycle) -> bool {
-        use CellLifecycle::*;
-        match (from, to) {
-            // Forward progression
-            (Provisioning, Measured) => true,
-            (Measured, Attested) => true,
-            (Attested, Active) => true,
-            (Active, Suspended) => true,
-            (Suspended, Decommissioned) => true,
-
-            // Re-attestation paths
-            (Suspended, Measured) => true,
-
-            // Direct decommissioning
-            (Active, Decommissioned) => true,
-            (Attested, Decommissioned) => true,
-            (Measured, Decommissioned) => true,
-            (Provisioning, Decommissioned) => true,
-
-            _ => false,
-        }
     }
 
     #[test]

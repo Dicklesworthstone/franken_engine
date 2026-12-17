@@ -62,7 +62,7 @@ fn meas(tr: &SoftwareTrustRoot) -> MeasurementDigest {
 }
 
 fn fresh_quote(tr: &SoftwareTrustRoot, m: &MeasurementDigest, nonce: [u8; 32]) -> AttestationQuote {
-    tr.attest(m, nonce, 1_000_000_000, 1_000)
+    tr.attest(m, nonce, 1_000_000_000, 200)
 }
 
 fn drive_to_active(
@@ -77,8 +77,9 @@ fn drive_to_active(
     let m = meas(tr);
     reg.measure_cell(&cid_s, m.clone(), 200, ep(1)).unwrap();
     let q = fresh_quote(tr, &m, [1u8; 32]);
-    reg.attest_cell(&cid_s, q, 300, ep(1)).unwrap();
-    reg.activate_cell(&cid_s, 400, ep(1)).unwrap();
+    reg.attest_cell(&cid_s, q, tr, &[1; 32], 300, ep(1))
+        .unwrap();
+    reg.activate_cell(&cid_s, tr, &[1; 32], 400, ep(1)).unwrap();
     cid_s
 }
 
@@ -513,7 +514,13 @@ fn enrichment_registry_invalid_transition_error() {
         .unwrap();
     let cid_s = format!("{cid}");
     // Cannot activate a provisioning cell
-    let result = reg.activate_cell(&cid_s, 200, ep(1));
+    let result = reg.activate_cell(
+        &cid_s,
+        &SoftwareTrustRoot::new("k1", 10),
+        &[1; 32],
+        200,
+        ep(1),
+    );
     assert!(matches!(result, Err(CellError::InvalidTransition { .. })));
 }
 

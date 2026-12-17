@@ -8,13 +8,17 @@
 //! - Lifecycle transitions follow documented state machine
 //! - Safe-mode fallback semantics
 
-use std::collections::{BTreeMap, BTreeSet};
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
 
 use frankenengine_engine::attested_execution_cell::{
-    AttestationQuote, CellFunction, CellLifecycle, CreateCellInput, MeasurementDigest,
-    PlatformKind, SoftwareTrustRoot, TrustLevel, TrustRootBackend, VerificationResult,
+    CellError, CellFunction, CellLifecycle, CellRegistry, CreateCellInput, PlatformKind,
+    SoftwareTrustRoot, TrustLevel, TrustRootBackend, VerificationResult,
 };
 use frankenengine_engine::security_epoch::SecurityEpoch;
+
+const HOUR_NS: u64 = 3_600_000_000_000;
 
 // ---------------------------------------------------------------------------
 // Generic TrustRootBackend contract tests
@@ -212,8 +216,13 @@ fn test_measurement_sensitivity<T: TrustRootBackend>(backend: &T) {
     for (i, measurement1) in measurements.iter().enumerate() {
         for (j, measurement2) in measurements.iter().enumerate() {
             if i != j {
-                assert_ne!(measurement1.composite_hash(), measurement2.composite_hash(),
-                         "Different inputs should produce different composite hashes (measurement {} vs {})", i, j);
+                assert_ne!(
+                    measurement1.composite_hash(),
+                    measurement2.composite_hash(),
+                    "Different inputs should produce different composite hashes (measurement {} vs {})",
+                    i,
+                    j
+                );
             }
         }
     }
@@ -222,14 +231,14 @@ fn test_measurement_sensitivity<T: TrustRootBackend>(backend: &T) {
 fn test_attest_verify_success<T: TrustRootBackend>(backend: &T) {
     let measurement = backend.measure(b"code", b"config", b"policy", b"schema", "1.0.0");
     let nonce = [1u8; 32];
-    let validity_window_ns = 3600_000_000_000; // 1 hour
+    let validity_window_ns = HOUR_NS;
     let issued_at_ns = 1_000_000_000_000; // Fixed timestamp
 
     // Create attestation quote
     let quote = backend.attest(&measurement, nonce, validity_window_ns, issued_at_ns);
 
     // Verify attestation should succeed with matching parameters
-    let verification_time = issued_at_ns + 1800_000_000_000; // 30 minutes later (within validity)
+    let verification_time = issued_at_ns + HOUR_NS / 2;
     let result = backend.verify(&quote, &measurement, &nonce, verification_time);
 
     assert_eq!(
@@ -276,6 +285,20 @@ fn test_attest_verify_success<T: TrustRootBackend>(backend: &T) {
         quote.is_fresh_at(issued_at_ns),
         "Quote should be fresh at issuance time"
     );
+    assert!(!quote.is_fresh_at(issued_at_ns - 1));
+    assert_eq!(
+        backend.verify(&quote, &measurement, &nonce, issued_at_ns - 1),
+        VerificationResult::NotYetValid {
+            issued_at_ns,
+            checked_at_ns: issued_at_ns - 1
+        }
+    );
+    for boundary in [issued_at_ns, issued_at_ns + validity_window_ns] {
+        assert_eq!(
+            backend.verify(&quote, &measurement, &nonce, boundary),
+            VerificationResult::Valid
+        );
+    }
     assert!(
         quote.is_fresh_at(verification_time),
         "Quote should be fresh within validity window"
@@ -294,7 +317,7 @@ fn test_nonce_mismatch_fails<T: TrustRootBackend>(backend: &T) {
     let measurement = backend.measure(b"code", b"config", b"policy", b"schema", "1.0.0");
     let correct_nonce = [1u8; 32];
     let wrong_nonce = [2u8; 32];
-    let validity_window_ns = 3600_000_000_000; // 1 hour
+    let validity_window_ns = HOUR_NS;
     let issued_at_ns = 1_000_000_000_000;
 
     // Create quote with correct nonce
@@ -306,7 +329,7 @@ fn test_nonce_mismatch_fails<T: TrustRootBackend>(backend: &T) {
     );
 
     // Verify with wrong nonce should fail
-    let verification_time = issued_at_ns + 1800_000_000_000; // 30 minutes later
+    let verification_time = issued_at_ns + HOUR_NS / 2;
     let result = backend.verify(&quote, &measurement, &wrong_nonce, verification_time);
 
     assert_eq!(
@@ -319,7 +342,7 @@ fn test_nonce_mismatch_fails<T: TrustRootBackend>(backend: &T) {
 fn test_expired_quote_fails<T: TrustRootBackend>(backend: &T) {
     let measurement = backend.measure(b"code", b"config", b"policy", b"schema", "1.0.0");
     let nonce = [1u8; 32];
-    let validity_window_ns = 3600_000_000_000; // 1 hour
+    let validity_window_ns = HOUR_NS;
     let issued_at_ns = 1_000_000_000_000;
 
     // Create quote
@@ -329,30 +352,14 @@ fn test_expired_quote_fails<T: TrustRootBackend>(backend: &T) {
     let expired_verification_time = issued_at_ns + validity_window_ns + 1; // 1 ns past expiration
     let result = backend.verify(&quote, &measurement, &nonce, expired_verification_time);
 
-    match result {
+    assert_eq!(
+        result,
         VerificationResult::Expired {
-            issued_at_ns: issued,
-            validity_window_ns: window,
-            checked_at_ns: checked,
-        } => {
-            assert_eq!(
-                issued, quote.issued_at_ns,
-                "Expired result should report correct issued time"
-            );
-            assert_eq!(
-                window, quote.validity_window_ns,
-                "Expired result should report correct validity window"
-            );
-            assert_eq!(
-                checked, expired_verification_time,
-                "Expired result should report correct check time"
-            );
+            issued_at_ns: quote.issued_at_ns,
+            validity_window_ns: quote.validity_window_ns,
+            checked_at_ns: expired_verification_time,
         }
-        _ => panic!(
-            "Verification should fail with Expired for expired quote, got: {:?}",
-            result
-        ),
-    }
+    );
 
     // Test that expired quote reports as expired
     assert!(
@@ -368,7 +375,7 @@ fn test_expired_quote_fails<T: TrustRootBackend>(backend: &T) {
 fn test_signature_verification<T: TrustRootBackend>(backend: &T) {
     let measurement = backend.measure(b"code", b"config", b"policy", b"schema", "1.0.0");
     let nonce = [1u8; 32];
-    let validity_window_ns = 3600_000_000_000; // 1 hour
+    let validity_window_ns = HOUR_NS;
     let issued_at_ns = 1_000_000_000_000;
 
     // Create quote
@@ -377,85 +384,120 @@ fn test_signature_verification<T: TrustRootBackend>(backend: &T) {
     // Test with different measurement (should fail)
     let different_measurement =
         backend.measure(b"different-code", b"config", b"policy", b"schema", "1.0.0");
-    let verification_time = issued_at_ns + 1800_000_000_000; // 30 minutes later
+    let verification_time = issued_at_ns + HOUR_NS / 2;
     let result = backend.verify(&quote, &different_measurement, &nonce, verification_time);
 
-    match result {
-        VerificationResult::MeasurementMismatch { expected, actual } => {
-            assert_eq!(expected, different_measurement.composite_hash(), "Expected should match different measurement hash");
-            assert_eq!(actual, quote.measurement.composite_hash(), "Actual should match quote measurement hash");
+    assert_eq!(
+        result,
+        VerificationResult::MeasurementMismatch {
+            expected: different_measurement.composite_hash(),
+            actual: quote.measurement.composite_hash(),
         }
-        _ => panic!("Verification should fail with MeasurementMismatch for different measurement, got: {:?}", result),
-    }
+    );
+    let mut invalid = quote;
+    invalid.signature_bytes[0] ^= 1;
+    assert_eq!(
+        backend.verify(&invalid, &measurement, &nonce, verification_time),
+        VerificationResult::SignatureInvalid
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Lifecycle state machine contract tests
 // ---------------------------------------------------------------------------
 
-fn test_lifecycle_transitions() {
-    // Test valid transitions
-    let valid_transitions = [
-        (CellLifecycle::Provisioning, CellLifecycle::Measured),
-        (CellLifecycle::Measured, CellLifecycle::Attested),
-        (CellLifecycle::Attested, CellLifecycle::Active),
-        (CellLifecycle::Active, CellLifecycle::Suspended),
-        (CellLifecycle::Suspended, CellLifecycle::Attested), // Re-attestation
-        (CellLifecycle::Measured, CellLifecycle::Attested),  // Re-attestation from measured
-        (CellLifecycle::Active, CellLifecycle::Decommissioned),
-        (CellLifecycle::Suspended, CellLifecycle::Decommissioned),
-    ];
-
-    for (from, to) in valid_transitions {
-        assert!(
-            is_valid_transition(from, to),
-            "Transition {} -> {} should be valid per documented contract",
-            from,
-            to
-        );
-    }
-
-    // Test invalid transitions
-    let invalid_transitions = [
-        (CellLifecycle::Provisioning, CellLifecycle::Attested), // Skip measured
-        (CellLifecycle::Provisioning, CellLifecycle::Active),   // Skip intermediate states
-        (CellLifecycle::Measured, CellLifecycle::Active),       // Skip attested
-        (CellLifecycle::Attested, CellLifecycle::Suspended),    // Must go through active
-        (CellLifecycle::Decommissioned, CellLifecycle::Active), // No transitions from decommissioned
-        (CellLifecycle::Decommissioned, CellLifecycle::Measured),
-        (CellLifecycle::Active, CellLifecycle::Provisioning), // No backwards transitions except suspension
-        (CellLifecycle::Active, CellLifecycle::Measured),
-    ];
-
-    for (from, to) in invalid_transitions {
-        assert!(
-            !is_valid_transition(from, to),
-            "Transition {} -> {} should be invalid per documented contract",
-            from,
-            to
-        );
-    }
+fn provision(trust_level: TrustLevel) -> (CellRegistry, String) {
+    let mut registry = CellRegistry::new();
+    let id = registry
+        .create_cell(
+            CreateCellInput {
+                label: "receipt-signer".to_owned(),
+                function: CellFunction::DecisionReceiptSigner,
+                zone: "test-zone".to_owned(),
+                epoch: SecurityEpoch::from_raw(1),
+                trust_level,
+                authority_envelope: BTreeSet::from(["sign".to_owned()]),
+            },
+            1,
+        )
+        .unwrap();
+    (registry, id.to_string())
 }
 
-/// Helper function defining valid lifecycle transitions per the documented contract
-fn is_valid_transition(from: CellLifecycle, to: CellLifecycle) -> bool {
-    match (from, to) {
-        // Forward progression
-        (CellLifecycle::Provisioning, CellLifecycle::Measured) => true,
-        (CellLifecycle::Measured, CellLifecycle::Attested) => true,
-        (CellLifecycle::Attested, CellLifecycle::Active) => true,
-
-        // Suspension and recovery
-        (CellLifecycle::Active, CellLifecycle::Suspended) => true,
-        (CellLifecycle::Suspended, CellLifecycle::Attested) => true, // Re-attestation
-        (CellLifecycle::Measured, CellLifecycle::Attested) => true,  // Re-attestation from measured
-
-        // Decommissioning
-        (CellLifecycle::Active, CellLifecycle::Decommissioned) => true,
-        (CellLifecycle::Suspended, CellLifecycle::Decommissioned) => true,
-
-        // All other transitions are invalid
-        _ => false,
+fn test_lifecycle_transitions() {
+    use CellLifecycle::*;
+    let root = SoftwareTrustRoot::new("lifecycle", 43);
+    let measurement = root.measure(b"code", b"config", b"policy", b"schema", "1.0");
+    let epoch = SecurityEpoch::from_raw(1);
+    let challenge = [17; 32];
+    let (mut registry, id) = provision(TrustLevel::SoftwareOnly);
+    let change = |state: &mut CellRegistry, to, timestamp| match to {
+        Measured => state.measure_cell(&id, measurement.clone(), timestamp, epoch),
+        Attested => state.attest_cell(
+            &id,
+            root.attest(&measurement, challenge, 100, timestamp),
+            &root,
+            &challenge,
+            timestamp,
+            epoch,
+        ),
+        Active => state.activate_cell(&id, &root, &challenge, timestamp, epoch),
+        Suspended => state.suspend_cell(&id, "pause", timestamp, epoch),
+        Decommissioned => state.decommission_cell(&id, "retire", timestamp, epoch),
+        Provisioning => unreachable!("creation is a separate operation"),
+    };
+    // Visit every state through the public registry then attempt all five
+    // transitions on independent copies. A rejected operation must leave
+    // the cell, its receipts and the event sequence unchanged.
+    let route = [
+        Provisioning,
+        Measured,
+        Attested,
+        Active,
+        Suspended,
+        Decommissioned,
+    ];
+    for (time, from) in route.into_iter().enumerate() {
+        let timestamp = 2 + time as u64;
+        if from != Provisioning {
+            change(&mut registry, from, timestamp).unwrap();
+        }
+        let current = registry.get(&id).unwrap();
+        assert_eq!(current.lifecycle, from);
+        assert_eq!(registry.active_cells().len(), usize::from(from == Active));
+        for to in [Measured, Attested, Active, Suspended, Decommissioned] {
+            let mut probe = registry.clone();
+            let result = change(&mut probe, to, timestamp + 1);
+            let accepted = matches!(
+                (from, to),
+                (Provisioning, Measured)
+                    | (Measured, Attested)
+                    | (Attested, Active)
+                    | (Active, Suspended | Decommissioned)
+                    | (Suspended, Measured | Attested | Decommissioned)
+            );
+            if accepted {
+                result.unwrap();
+                let next = probe.get(&id).unwrap();
+                assert_eq!(next.lifecycle, to);
+                assert_eq!(probe.events().len(), registry.events().len() + 1);
+                assert_eq!(
+                    next.transition_receipts.len(),
+                    current.transition_receipts.len() + 1
+                );
+                let receipt = next.transition_receipts.last().unwrap();
+                assert_eq!((receipt.from_state, receipt.to_state), (from, to));
+                if to == Measured {
+                    assert!(next.attestation.is_none());
+                }
+            } else {
+                assert_eq!(result, Err(CellError::InvalidTransition { from, to }));
+                assert_eq!(probe.get(&id), Some(current));
+                assert_eq!(probe.events(), registry.events());
+            }
+        }
+        // No transition from an existing cell may recreate it.
+        assert_eq!(registry.cell_count(), 1);
     }
 }
 
@@ -518,14 +560,14 @@ fn test_revocation_semantics() {
     let mut root = SoftwareTrustRoot::new("test-key", 12345);
     let measurement = root.measure(b"code", b"config", b"policy", b"schema", "1.0.0");
     let nonce = [1u8; 32];
-    let validity_window_ns = 3600_000_000_000;
+    let validity_window_ns = HOUR_NS;
     let issued_at_ns = 1_000_000_000_000;
 
     // Create quote before revocation
     let quote = root.attest(&measurement, nonce, validity_window_ns, issued_at_ns);
 
     // Verify should succeed before revocation
-    let verification_time = issued_at_ns + 1800_000_000_000;
+    let verification_time = issued_at_ns + HOUR_NS / 2;
     let result = root.verify(&quote, &measurement, &nonce, verification_time);
     assert_eq!(
         result,
@@ -538,18 +580,12 @@ fn test_revocation_semantics() {
 
     // Verify should fail after revocation
     let result = root.verify(&quote, &measurement, &nonce, verification_time);
-    match result {
-        VerificationResult::SignerRevoked { key_id } => {
-            assert_eq!(
-                key_id, "test-key",
-                "Revocation result should report correct key ID"
-            );
+    assert_eq!(
+        result,
+        VerificationResult::SignerRevoked {
+            key_id: "test-key".to_owned()
         }
-        _ => panic!(
-            "Verification should fail with SignerRevoked after key revocation, got: {:?}",
-            result
-        ),
-    }
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -635,7 +671,7 @@ fn test_platform_consistency() {
 
     // Quotes should include correct platform and trust level
     let nonce = [1u8; 32];
-    let quote = root.attest(&measurement, nonce, 3600_000_000_000, 1_000_000_000_000);
+    let quote = root.attest(&measurement, nonce, HOUR_NS, 1_000_000_000_000);
     assert_eq!(
         quote.platform,
         PlatformKind::Software,
@@ -691,24 +727,121 @@ fn platform_behavior_conformance() {
 
 #[test]
 fn measurement_consistency_across_backends() {
-    // When additional backends are implemented, this test should verify that
-    // identical inputs produce semantically equivalent measurements (even if
-    // the exact bytes differ due to platform-specific details)
-
     let root = SoftwareTrustRoot::new("consistency-test", 77777);
+    let other = SoftwareTrustRoot::new("second-signer", 88888);
     let measurement = root.measure(b"code", b"config", b"policy", b"schema", "1.0.0");
 
-    // For now, just verify the measurement is internally consistent
     assert_eq!(measurement.platform, PlatformKind::Software);
-    assert!(!measurement.runtime_version.is_empty());
-
-    // When additional backends are added, this test should create measurements
-    // with identical inputs across all backends and verify semantic consistency
+    assert_eq!(measurement.runtime_version, "1.0.0");
+    let independent = other.measure(b"code", b"config", b"policy", b"schema", "1.0.0");
+    assert_eq!(independent, measurement);
+    let nonce = [12; 32];
+    let quote = root.attest(&measurement, nonce, HOUR_NS, 100);
+    assert_eq!(
+        other.verify(&quote, &independent, &nonce, 101),
+        VerificationResult::SignatureInvalid
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Golden fixture tests for regression detection
 // ---------------------------------------------------------------------------
+
+#[test]
+fn rejected_quotes_never_publish_an_attested_or_active_cell() {
+    let mut root = SoftwareTrustRoot::new("signer", 27);
+    let nonce = [42; 32];
+    let measurement = root.measure(b"application", b"cfg", b"policy", b"schema", "1.0");
+    let other = root.measure(b"other", b"cfg", b"policy", b"schema", "1.0");
+    let epoch = SecurityEpoch::from_raw(1);
+    let (mut registry, id) = provision(TrustLevel::SoftwareOnly);
+    registry
+        .measure_cell(&id, measurement.clone(), 2, epoch)
+        .unwrap();
+    let quote = root.attest(&measurement, nonce, 10, 4);
+    let mut damaged = quote.clone();
+    damaged.signature_bytes[0] ^= 1;
+    let wrong = root.attest(&other, nonce, 10, 4);
+    let prior = serde_json::to_vec(&registry).unwrap();
+    for (candidate, challenge, checked, error) in [
+        (quote.clone(), nonce, 3, "not-yet-valid"),
+        (quote.clone(), nonce, 15, "expired"),
+        (quote.clone(), [5; 32], 5, "nonce-mismatch"),
+        (damaged, nonce, 5, "signature-invalid"),
+        (wrong, nonce, 5, "measurement-mismatch"),
+    ] {
+        assert_eq!(
+            registry.attest_cell(&id, candidate, &root, &challenge, checked, epoch),
+            Err(CellError::AttestationFailed {
+                reason: error.to_owned()
+            })
+        );
+        assert_eq!(serde_json::to_vec(&registry).unwrap(), prior);
+    }
+
+    let (mut stronger, strong_id) = provision(TrustLevel::Hardware);
+    stronger
+        .measure_cell(&strong_id, measurement.clone(), 2, epoch)
+        .unwrap();
+    assert!(matches!(
+        stronger.attest_cell(&strong_id, quote.clone(), &root, &nonce, 4, epoch),
+        Err(CellError::AttestationFailed { .. })
+    ));
+    assert_eq!(
+        stronger.get(&strong_id).unwrap().lifecycle,
+        CellLifecycle::Measured
+    );
+
+    registry
+        .attest_cell(&id, quote, &root, &nonce, 4, epoch)
+        .unwrap();
+    let prior = serde_json::to_vec(&registry).unwrap();
+    assert_eq!(
+        registry.activate_cell(&id, &root, &[3; 32], 5, epoch),
+        Err(CellError::AttestationFailed {
+            reason: "nonce-mismatch".into()
+        })
+    );
+    assert_eq!(
+        registry.activate_cell(&id, &root, &nonce, 15, epoch),
+        Err(CellError::AttestationFailed {
+            reason: "expired".into()
+        })
+    );
+    assert_eq!(serde_json::to_vec(&registry).unwrap(), prior);
+    let mut valid = registry.clone();
+    valid.activate_cell(&id, &root, &nonce, 14, epoch).unwrap();
+    assert_eq!(valid.active_cells().len(), 1);
+    root.revoke_key("signer");
+    assert_eq!(
+        registry.activate_cell(&id, &root, &nonce, 14, epoch),
+        Err(CellError::TrustRootRevoked {
+            key_id: "signer".to_owned()
+        })
+    );
+    assert_eq!(serde_json::to_vec(&registry).unwrap(), prior);
+    assert!(registry.active_cells().is_empty());
+}
+
+#[test]
+fn signed_validity_intervals_handle_extreme_timestamps() {
+    let root = SoftwareTrustRoot::new("boundaries", 13);
+    let measurement = root.measure(b"app", b"cfg", b"policy", b"schema", "1.0");
+    let challenge = [99; 32];
+    for (issue, window) in [(0, 0), (1, 0), (u64::MAX - 2, 8), (u64::MAX, u64::MAX)] {
+        let quote = root.attest(&measurement, challenge, window, issue);
+        for checked in [0, 1, 2, u64::MAX - 3, u64::MAX - 2, u64::MAX] {
+            let expected =
+                checked >= issue && u128::from(checked) <= u128::from(issue) + u128::from(window);
+            assert_eq!(quote.is_fresh_at(checked), expected);
+            assert_eq!(
+                root.verify(&quote, &measurement, &challenge, checked)
+                    .is_valid(),
+                expected
+            );
+        }
+    }
+}
 
 #[test]
 fn golden_measurement_regression_detection() {
@@ -727,13 +860,18 @@ fn golden_measurement_regression_detection() {
     let canonical = measurement.canonical_bytes();
     let composite = measurement.composite_hash();
 
-    // The specific hash values depend on the implementation details, but they
-    // should be deterministic. In a real deployment, these would be golden
-    // reference values to detect measurement algorithm changes.
-    assert!(!canonical.is_empty(), "Canonical bytes should not be empty");
+    // Four SHA-256 digests, the big-endian byte length and version, then
+    // the software platform discriminant. Independently computed from
+    // the fixture inputs and this layout with Python hashlib.sha256.
+    assert_eq!(&canonical[128..136], &5u64.to_be_bytes());
+    assert_eq!(&canonical[136..], b"1.2.3\x03");
+    assert_eq!(
+        composite.to_hex(),
+        "2339f75dea826cb2cf001bd6dd4abae14f4804c0865109e75c311c71129a70ca"
+    );
     assert_eq!(
         canonical.len(),
-        32 + 32 + 32 + 32 + 5 + 1,
+        32 + 32 + 32 + 32 + 8 + 5 + 1,
         "Canonical bytes should have expected length"
     );
 

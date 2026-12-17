@@ -7,11 +7,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
 const reference = require('node:util');
+const major = Number(process.versions.node.split('.')[0]);
 const sourcePath = process.env.MIME_SOURCE || path.resolve(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/util_mime.js');
 const source = fs.readFileSync(sourcePath, 'utf8');
 function load() {
-  const context = vm.createContext({});
+  const context = vm.createContext({ __franken_node_major: () => major });
   vm.runInContext('globalThis.api = (' + source + ')({});', context);
   return { api: context.api, context };
 }
@@ -50,7 +51,7 @@ test('essences, HTTP whitespace and legal token punctuation', () => {
     '\t\r\nTEXT/HTML\n\t', '!#$%&\'*+-.^_`|~/x', '*/*', 'x/y;',
     '', '/', 'x', 'x/', '/x', 'x/y/z', 'x /y', '\fx/y', 'x/é', 'x/y\0']) compare(input);
 });
-test('first duplicate wins, parsed names lowercase, case-sensitive mutation', () => {
+test('first duplicate wins and mutations follow the selected name rules', () => {
   for (const input of ['text/html;CHARSET=utf-8;charset=latin1',
     'x/y;a=;a=second', 'x/y;a="";a=second', 'x/y;bad name=z;ok=x',
     'x/y;__proto__=x;constructor=y;toString=z']) compare(input);
@@ -68,10 +69,27 @@ test('quoted strings, escapes and unterminated values', () => {
     'x/y;a=" v "', 'x/y;a="a\tb"', 'x/y;a="a\rb";ok=yes']) compare(input);
 });
 test('Node-specific missing-separator and trailing-quote recovery is explicit', () => {
-  // Node 22.16 differs from the WHATWG discard-until-semicolon step and
-  // retains trailing whitespace inside unterminated quoted values.
+  // Current 26.x discards junk to the next semicolon and trims the end
+  // of the input before parsing a possibly unterminated quote.
   for (const input of ['x/y;a="v" z=q','x/y;a="v"z=q','x/y;a="v"\\z=q',
-    'x/y;a="tail ', 'x/y;a="tail\t', 'x/y;a="tail\r']) compare(input);
+    'x/y;a="tail ', 'x/y;a="tail\t', 'x/y;a="tail\r', 'x/y;a="tail\\ \r\n',
+    'x/y;a="v" ignored=x;b=c', 'x/y;a="q" extra="v;k=1";y=z']) compare(input);
+  assert.equal(String(new candidate.MIMEType('x/y;a="v" z=q;b="tail ')),
+    major >= 26 ? 'x/y;a=v;b=tail' : 'x/y;a=v;z=q;b="tail "');
+});
+test('Unicode case mapping cannot turn an illegal parameter name into an ASCII token', () => {
+  for (const key of ['\u212A', '\u212Aelvin', '\u0130', '\ud800']) {
+    compare('x/y;' + key + '=v;z=ok');
+    for (const api of [candidate, reference]) {
+      const p = new api.MIMEParams();
+      p.set('k', 'ascii');
+      assert.equal(p.get(key), null);
+      assert.equal(p.has(key), false);
+      assert.throws(() => p.set(key, 'v'), { code: 'ERR_INVALID_MIME_SYNTAX' });
+      p.delete(key);
+      assert.equal(String(p), 'k=ascii');
+    }
+  }
 });
 test('all Latin-1 units across type, subtype, names and quoted values', () => {
   for(let code=0;code<256;code++) {
@@ -113,7 +131,7 @@ test('parameter set validates both converted arguments before mutation', () => {
     }
   }
 });
-test('parameter lookup keeps raw keys while set coerces exactly once', () => {
+test('lookup key conversion follows the profile and set coerces exactly once', () => {
   function run(api) {
     const p=new api.MIMEParams('ignored');let calls=0;
     const key={toString(){calls++;return 'x';}};
@@ -244,12 +262,29 @@ test('iterator return is terminal and conversion failures preserve original iden
     assert.equal(p.get('x'),null);
   }
 });
-test('omitted and non-string lookup keys are not implicitly stringified', () => {
+test('omitted and non-string lookup keys follow the recorded profile', () => {
   for(const api of [candidate,reference]) {
     const p=new api.MIMEParams();p.set('undefined','u');p.set('null','n');p.set('5','v');
-    for(const key of [undefined,null,5,Symbol('x'),{toString(){throw new Error('unexpected conversion');}}]) {
-      assert.equal(p.get(key),null);assert.equal(p.has(key),false);assert.equal(p.delete(key),undefined);
+    const reason = new Error('key');
+    const throwing = { toString() { throw reason; } };
+    if (major < 24) {
+      for (const key of [undefined, null, 5, Symbol('x'), throwing]) {
+        assert.equal(p.get(key),null);assert.equal(p.has(key),false);assert.equal(p.delete(key),undefined);
+      }
+      assert.equal(String(p),'undefined=u;null=n;5=v');
+    } else {
+      for (const method of ['get', 'has', 'delete']) {
+        assert.throws(() => p[method](Symbol('x')), { name: 'TypeError' });
+        assert.throws(() => p[method](throwing), error => error === reason);
+      }
+      assert.equal(p.get(), 'u');
+      for (const [key, value] of [[undefined, 'u'], [null, 'n'], [5, 'v']]) {
+        assert.equal(p.get(key), value);
+        assert.equal(p.has(key), true);
+        assert.equal(p.delete(key), undefined);
+        assert.equal(p.get(key), null);
+      }
+      assert.equal(String(p), '');
     }
-    assert.equal(String(p),'undefined=u;null=n;5=v');
   }
 });

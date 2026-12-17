@@ -1,5 +1,6 @@
 //! Install MIME records on the canonical, first-use util module object.
-//! This adds no hostcall, authority, loader or separate module instance.
+//! Parameters read the recorded Node target at first construction. This
+//! grants no new authority and preserves the shared module identity.
 
 use std::collections::BTreeSet;
 
@@ -96,7 +97,9 @@ mod tests {
         let mut source = INSTALLER.expression().expect("native parser");
         let pristine = source.clone();
         let globals: BTreeSet<String> = GLOBALS.iter().map(|name| (*name).into()).collect();
-        assert_eq!(free_names(&mut source), globals);
+        let mut names = globals.clone();
+        names.insert("__franken_node_major".into());
+        assert_eq!(free_names(&mut source), names);
         ModuleRenamer {
             through_global_object: globals,
         }
@@ -104,7 +107,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             free_names(&mut source),
-            BTreeSet::from(["globalThis".into()])
+            BTreeSet::from(["globalThis".into(), "%NodeBuiltinMajor".into()])
         );
         assert_eq!(INSTALLER.expression().unwrap(), pristine);
     }

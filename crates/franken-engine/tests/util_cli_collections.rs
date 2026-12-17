@@ -4,6 +4,10 @@
 use std::process::Command;
 
 fn run_util_program(preamble: &str, goal: &str, body: &str) -> Vec<String> {
+    run_util_target(preamble, goal, body, None)
+}
+
+fn run_util_target(preamble: &str, goal: &str, body: &str, target: Option<&str>) -> Vec<String> {
     let root = tempfile::tempdir().expect("temp dir");
     let entry = root.path().join(if goal == "module" {
         "entry.mjs"
@@ -12,8 +16,14 @@ fn run_util_program(preamble: &str, goal: &str, body: &str) -> Vec<String> {
     });
     std::fs::write(&entry, format!("{preamble}\n{body}")).expect("write source");
     let report_path = root.path().join("report.json");
-    let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
-        .args(["run", "--input"])
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_frankenctl"));
+    if let Some(target) = target {
+        cli.args(["run", "--node-builtins", target]);
+    } else {
+        cli.arg("run");
+    }
+    let output = cli
+        .arg("--input")
         .arg(&entry)
         .args([
             "--goal",
@@ -132,6 +142,113 @@ console.log('assert-shared-util');
         ),
     ] {
         assert_eq!(run_util_program(preamble, goal, body), expected);
+    }
+}
+
+#[test]
+fn native_mime_profile() {
+    let body = r#"
+const __franken_node_major = () => 0;
+const mime = new MIMEType('X/Y;Ab=one;AB=ignored;quoted="q" extra=z;end="tail ');
+const p = mime.params;
+console.log(mime.toString());
+const calls = [];
+const key = { toString() { calls.push('name'); return 'AB'; } };
+console.log(p.get(key), p.has(key));
+p.set('AB', 'changed');
+console.log(p.get('ab'), p.get('AB'));
+p.delete(key);
+console.log(mime.toString(), calls.length);
+const q = new MIMEParams();
+q.set('k', 'ascii');
+console.log(q.get('\u212a'));
+try { console.log(q.get(Symbol('x'))); } catch (e) { console.log(e.name); }
+"#;
+    for (preamble, goal) in [
+        (
+            "const { MIMEType, MIMEParams } = require('util');",
+            "script",
+        ),
+        (
+            "import { MIMEType, MIMEParams } from 'node:util';",
+            "module",
+        ),
+    ] {
+        for (target, expected) in [
+            (
+                "node22",
+                [
+                    r#"x/y;ab=one;quoted=q;extra=z;end="tail ""#,
+                    "null false",
+                    "one changed",
+                    r#"x/y;ab=one;quoted=q;extra=z;end="tail ";AB=changed 0"#,
+                    "null",
+                    "null",
+                ],
+            ),
+            (
+                "node24",
+                [
+                    r#"x/y;ab=one;quoted=q;extra=z;end="tail ""#,
+                    "one true",
+                    "changed changed",
+                    r#"x/y;quoted=q;extra=z;end="tail " 3"#,
+                    "null",
+                    "TypeError",
+                ],
+            ),
+            (
+                "node26",
+                [
+                    "x/y;ab=one;quoted=q;end=tail",
+                    "one true",
+                    "changed changed",
+                    "x/y;quoted=q;end=tail 3",
+                    "null",
+                    "TypeError",
+                ],
+            ),
+        ] {
+            assert_eq!(
+                run_util_target(preamble, goal, body, Some(target)),
+                expected,
+                "{goal} {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_parse_env_publishes_to_the_recorded_node_target() {
+    let body = r#"
+const __franken_node_major = () => 0;
+const calls = [];
+Object.defineProperty(Object.prototype, 'ENV_INHERITED', {
+  configurable: true, set(value) { calls.push(value); }
+});
+const data = parse('Z=last\n__proto__=mine\nA=first\nENV_INHERITED=a\nENV_INHERITED=b');
+console.log(Object.getPrototypeOf(data) === null);
+console.log(Object.keys(data).join(','));
+console.log(Object.prototype.hasOwnProperty.call(data, '__proto__') ? data.__proto__ : 'missing');
+console.log(calls.length + ':' + calls.join(','));
+console.log(Object.getPrototypeOf(parse('')) === null);
+"#;
+    for (preamble, goal) in [
+        ("const { parseEnv: parse } = require('util');", "script"),
+        ("import { parseEnv as parse } from 'node:util';", "module"),
+    ] {
+        for target in ["node22", "node24", "node26"] {
+            let expected = if target == "node26" {
+                ["true", "A,ENV_INHERITED,Z,__proto__", "mine", "0:", "true"]
+            } else {
+                ["false", "A,Z", "missing", "1:b", "false"]
+            };
+            assert_eq!(
+                run_util_target(preamble, goal, body, Some(target)),
+                expected,
+                "{goal} {target}"
+            );
+        }
     }
 }
 

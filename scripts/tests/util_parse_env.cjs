@@ -6,14 +6,22 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const util = require('node:util');
+const vm = require('node:vm');
+const major = Number(process.versions.node.split('.')[0]);
+const prototype = major >= 26 ? null : Object.prototype;
+function record(fields) {
+  return Object.assign(Object.create(prototype), fields);
+}
 const sourcePath = process.argv[2] || path.resolve(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/util_module.js');
 const source = fs.readFileSync(sourcePath, 'utf8');
-const implementation = Function('__franken_util_inspect', '__franken_util_format',
-  '__franken_util_type_tag', 'return ' + source)(
+const implementation = vm.compileFunction('return ' + source, [
+  '__franken_util_inspect', '__franken_util_format', '__franken_util_type_tag', '__franken_node_major'
+], { filename: sourcePath })(
   (value, depth) => util.inspect(value, { depth }),
   args => util.format(...args),
-  () => { throw new Error('parseEnv must not call the type-tag intrinsic'); }
+  () => { throw new Error('parseEnv must not call the type-tag intrinsic'); },
+  () => major
 );
 assert.equal(typeof implementation.parseEnv, 'function', 'util.parseEnv must be exported');
 assert.equal(implementation.parseEnv.length, 1);
@@ -27,7 +35,7 @@ function compare(content, label = JSON.stringify(content)) {
   const expected = outcome(util.parseEnv, content);
   assert.deepStrictEqual(actual, expected, label);
   if (actual.value) {
-    assert.equal(Object.getPrototypeOf(actual.value), Object.prototype, label + ' prototype');
+    assert.equal(Object.getPrototypeOf(actual.value), prototype, label + ' prototype');
     assert.deepStrictEqual(Object.keys(actual.value), Object.keys(expected.value), label + ' key order');
     assert.ok(Object.values(actual.value).every(value => typeof value === 'string'));
   }
@@ -60,13 +68,16 @@ for (const value of [undefined, null, true, false, 0, -0, 3.5, NaN, Infinity, 1n
 // Independent expectations cover useful application behavior, not just equality
 // with an incumbent that might also be wrong.
 assert.deepStrictEqual(implementation.parseEnv('export APP = "hello # world"\nAPP=override\nPORT=3000'),
-  { APP: 'override', PORT: '3000' });
+  record({ APP: 'override', PORT: '3000' }));
 const untrusted = implementation.parseEnv('__proto__=not-an-object\nconstructor=ordinary-value');
-assert.equal(Object.getPrototypeOf(untrusted), Object.prototype);
-assert.equal(Object.hasOwn(untrusted, '__proto__'), false);
+assert.equal(Object.getPrototypeOf(untrusted), prototype);
+assert.equal(Object.hasOwn(untrusted, '__proto__'), major >= 26);
+assert.deepStrictEqual(Object.getOwnPropertyDescriptor(untrusted, '__proto__'), major >= 26
+  ? { value: 'not-an-object', writable: true, enumerable: true, configurable: true }
+  : undefined);
 assert.equal(untrusted.constructor, 'ordinary-value');
 assert.deepStrictEqual(implementation.parseEnv('LITERAL=${HOME}\nSHELL=$(exit 1)'),
-  { LITERAL: '${HOME}', SHELL: '$(exit 1)' });
+  record({ LITERAL: '${HOME}', SHELL: '$(exit 1)' }));
 checks += 3;
 let seed = 572993;
 function random(n) { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) % n; }
@@ -90,16 +101,15 @@ for (let i = 0; i < 30000; i++) {
 const savedEnvironment = { ...process.env };
 const first = implementation.parseEnv('ONLY=first');
 first.ONLY = 'changed';
-assert.deepStrictEqual(implementation.parseEnv('ONLY=second'), { ONLY: 'second' });
-assert.deepStrictEqual(implementation.parseEnv('OTHER=next'), { OTHER: 'next' });
+assert.deepStrictEqual(implementation.parseEnv('ONLY=second'), record({ ONLY: 'second' }));
+assert.deepStrictEqual(implementation.parseEnv('OTHER=next'), record({ OTHER: 'next' }));
 assert.deepStrictEqual({ ...process.env }, savedEnvironment);
 let coerced = false;
 const nonString = { toString() { coerced = true; throw new Error('coercion must not run'); } };
 compare(nonString, 'non-string is not coerced');
 assert.equal(coerced, false);
 checks += 3;
-// Node publishes into an ordinary object using Set, so inherited setters are
-// observable; do not silently claim a null-prototype/DefineOwnProperty result.
+// The same key exercises inherited Set on 22/24 and own storage on 26.
 function inheritedSetter(parse) {
   const values = [];
   const old = Object.getOwnPropertyDescriptor(Object.prototype, 'FRANKEN_ENV_SETTER');
@@ -114,7 +124,10 @@ function inheritedSetter(parse) {
     else delete Object.prototype.FRANKEN_ENV_SETTER;
   }
 }
-assert.deepStrictEqual(inheritedSetter(implementation.parseEnv), inheritedSetter(util.parseEnv));
+const inherited = inheritedSetter(implementation.parseEnv);
+assert.deepStrictEqual(inherited, inheritedSetter(util.parseEnv));
+assert.deepStrictEqual(inherited.values, major >= 26 ? [] : ['two']);
+assert.equal(inherited.own, major >= 26);
 checks++;
 compare(Array.from({ length: 20000 }, (_, i) => 'PACKAGE_' + i + '=version-' + i).reverse().join('\n'),
   'large package environment');
@@ -140,7 +153,7 @@ for (const size of [1024, 8192, 65536]) {
       sliceSpan += result.length;
       return result;
     };
-    try { assert.deepStrictEqual(implementation.parseEnv(content), { VALID: 'last' }); }
+    try { assert.deepStrictEqual(implementation.parseEnv(content), record({ VALID: 'last' })); }
     finally { String.prototype.indexOf = indexOf; String.prototype.slice = slice; }
     assert.ok(searchSpan <= content.length * 3, 'separator recovery must not rescan line suffixes');
     assert.ok(sliceSpan <= content.length * 3, 'separator recovery must not copy line suffixes');

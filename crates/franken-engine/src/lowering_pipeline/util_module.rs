@@ -2624,6 +2624,7 @@ mod tests {
         let mut expected: BTreeSet<String> =
             MODULE_GLOBALS.iter().map(|name| name.to_string()).collect();
         expected.extend(PLACEHOLDERS.iter().map(|(name, _)| name.to_string()));
+        expected.insert("__franken_node_major".into());
         expected.insert("arguments".to_string());
         let free = free_names(&mut parse_module_source(PureModule::Util).expect("parses"));
         assert_eq!(free, expected);
@@ -2643,6 +2644,8 @@ mod tests {
             "{free:?}"
         );
         assert!(free.contains("%UtilInspect"), "{free:?}");
+        assert!(free.contains("%NodeBuiltinMajor"), "{free:?}");
+        assert!(!free.contains("__franken_node_major"), "{free:?}");
     }
 
     /// VM_SOURCE reads only VM_GLOBALS (bd-9vouw.303), and with all of them

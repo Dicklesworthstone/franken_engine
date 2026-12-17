@@ -327,12 +327,12 @@
       }
       entries[key] = value;
     }
-    var result = {};
+    // Node 26 publishes own keys on a null-prototype object. In older
+    // profiles Set on an ordinary object invokes inherited setters, even
+    // for __proto__. Publish once per distinct key after ordering it.
+    var result = __franken_node_major() >= 26 ? Object.create(null) : {};
     var keys = Object.keys(entries).sort(envKeyOrder);
     for (var i = 0; i < keys.length; i++) {
-      // Ordinary property assignment is intentional: Node's returned object
-      // has Object.prototype and observes inherited setters. The private
-      // collection above never does, and all published values are strings.
       result[keys[i]] = entries[keys[i]];
     }
     return result;

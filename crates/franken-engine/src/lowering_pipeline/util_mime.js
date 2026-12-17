@@ -25,7 +25,7 @@
   const weakSet = WeakMap.prototype.set;
   const Type = TypeError;
   const iterator = Symbol.iterator;
-  let mimeStates, parameterStates;
+  let mimeStates, parameterStates, nodeMajor;
 
   function property(object, key, value) {
     const descriptor = create(null);
@@ -70,6 +70,13 @@
     if (state === undefined) throw new Type('Invalid MIMEParams receiver');
     return state;
   }
+  function lookupKey(name) {
+    if (nodeMajor < 24) return name;
+    const text = `${name}`;
+    // Only ASCII tokens enter the map. Unicode lowercasing could otherwise
+    // turn an invalid name such as the Kelvin sign into an existing key.
+    return validToken(text) ? asciiLower(text) : text;
+  }
   function parametersString(map) {
     const output = parts();
     const entries = apply(mapEntries, map, []);
@@ -98,20 +105,24 @@
   }
   class MIMEParams {
     constructor() {
-      if (parameterStates === undefined) parameterStates = new Weak();
+      if (parameterStates === undefined) {
+        nodeMajor = __franken_node_major();
+        parameterStates = new Weak();
+      }
       apply(weakSet, parameterStates, [this, new Maps()]);
     }
-    delete(name) { const map = parameterState(this); apply(mapDelete, map, [name]); }
+    delete(name) { const map = parameterState(this); apply(mapDelete, map, [lookupKey(name)]); }
     get(name) {
-      const map = parameterState(this), key = name;
-      return apply(mapHas, map, [key]) ? apply(mapGet, map, [key]) : null;
+      const map = parameterState(this);
+      const value = apply(mapGet, map, [lookupKey(name)]);
+      return value === undefined ? null : value;
     }
-    has(name) { return apply(mapHas, parameterState(this), [name]); }
+    has(name) { return apply(mapHas, parameterState(this), [lookupKey(name)]); }
     set(name, value) {
       const map = parameterState(this), key = `${name}`, text = `${value}`;
       if (!validToken(key)) throw syntax('parameter name');
       if (!validValue(text)) throw syntax('parameter value');
-      apply(mapSet, map, [key, text]);
+      apply(mapSet, map, [nodeMajor >= 24 ? asciiLower(key) : key, text]);
     }
     *entries() {
       const iterator = apply(mapEntries, parameterState(this), []);
@@ -144,12 +155,15 @@
     const subtype = textPart(input, start, subtypeEnd);
     if (!validToken(subtype)) throw syntax('subtype');
     const params = new MIMEParams(), map = parameterState(params);
+    if (nodeMajor >= 26) {
+      while (end > position && whitespace(input[end - 1])) end--;
+    }
     while (position < end) {
       position++; // The semicolon at the end of the preceding component.
       while (position < end && whitespace(input[position])) position++;
       start = position;
       while (position < end && input[position] !== ';' && input[position] !== '=') position++;
-      const name = asciiLower(textPart(input, start, position));
+      const rawName = textPart(input, start, position);
       if (position === end) break;
       if (input[position] === ';') continue;
       if (++position === end) break;
@@ -172,8 +186,11 @@
           fragments[fragments.length] = value; value = apply(join, fragments, ['']);
         }
         if (position < end) position++;
-        // Node's MIMEParams parser resumes at the next character after a
-        // quoted value, even when the following separator is not ';'.
+        // The current 26.x parser discards junk after the closing quote.
+        // Earlier profiles resume after a single separator character.
+        if (nodeMajor >= 26) {
+          while (position < end && input[position] !== ';') position++;
+        }
       } else {
         start = position;
         while (position < end && input[position] !== ';') position++;
@@ -182,8 +199,9 @@
         value = textPart(input, start, valueEnd);
         if (value.length === 0) continue;
       }
-      if (validToken(name) && validValue(value) && !apply(mapHas, map, [name])) {
-        apply(mapSet, map, [name, value]);
+      if (validToken(rawName) && validValue(value)) {
+        const name = asciiLower(rawName);
+        if (!apply(mapHas, map, [name])) apply(mapSet, map, [name, value]);
       }
     }
     return { type: asciiLower(type), subtype: asciiLower(subtype), params: params };

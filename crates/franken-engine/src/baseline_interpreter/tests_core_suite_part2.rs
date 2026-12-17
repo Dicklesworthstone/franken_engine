@@ -9,19 +9,21 @@ use crate::ir_contract::{
 #[allow(unused_imports)]
 use std::sync::{Arc, Mutex};
 
+fn serde_hostcall_frame(count: u32, values: &[Value]) -> Vec<u8> {
+    let mut frame = b"hostcall-args/v1\n".to_vec();
+    frame.extend_from_slice(&count.to_le_bytes());
+    for value in values {
+        let wire = serde_json::to_vec(value).unwrap();
+        frame.extend_from_slice(&(wire.len() as u64).to_le_bytes());
+        frame.extend_from_slice(&wire);
+    }
+    frame
+}
+
 #[test]
 fn hostcall_arguments_hash_matches_the_complete_serde_frame_at_all_boundaries() {
-    fn reference(values: &[Value]) -> ContentHash {
-        let mut frame = b"hostcall-args/v1\n".to_vec();
-        frame.extend_from_slice(&(values.len() as u32).to_le_bytes());
-        for value in values {
-            let wire = serde_json::to_vec(value).unwrap();
-            frame.extend_from_slice(&(wire.len() as u64).to_le_bytes());
-            frame.extend_from_slice(&wire);
-        }
-        ContentHash::compute(&frame)
-    }
-
+    let reference =
+        |values: &[Value]| ContentHash::compute(&serde_hostcall_frame(values.len() as u32, values));
     let mut core = quickjs_test_core();
     core.register_base = 2;
     let start = 1u32;
@@ -93,6 +95,159 @@ fn hostcall_arguments_hash_matches_the_complete_serde_frame_at_all_boundaries() 
             core.hostcall_arguments_hash(RegRange { start, count }),
             invalid
         );
+    }
+}
+
+#[test]
+fn hostcall_arguments_hash_resumes_every_string_block_suffix() {
+    let mut core = quickjs_test_core();
+    core.register_base = 5;
+    let range = RegRange { start: 2, count: 2 };
+    for ending in ["x", "\"", "\\", "\t", "\u{1b}", "🍁", "水", "☕\n\\\0"] {
+        let mut visited = [false; 64];
+        for pad in 0..64 {
+            let body = format!("{}{}", "a".repeat(4096 + pad), ending.repeat(64));
+            let (text, _) = JsString::from(body).with_weak_handle();
+            let mut args = [Value::Str(text.clone()), Value::str("utf8")];
+            core.write_reg(2, args[0].clone()).unwrap();
+            core.write_reg(3, args[1].clone()).unwrap();
+            let initial = core.hostcall_arguments_hash(range);
+            assert_eq!(
+                initial,
+                ContentHash::compute(&serde_hostcall_frame(2, &args))
+            );
+            let prefix = serde_hostcall_frame(2, &args[..1]);
+            visited[prefix.len() % 64] = true;
+            let resumed = core.heap.hostcall_prefix.resume(&text, 2).unwrap();
+            assert_eq!(
+                ContentHash::from_bytes(resumed.finalize().into()),
+                ContentHash::compute(&prefix)
+            );
+            assert!(core.heap.hostcall_prefix.resume(&text, 1).is_none());
+            args[1] = Value::Int(-7);
+            core.write_reg(3, args[1].clone()).unwrap();
+            let updated = core.hostcall_arguments_hash(range);
+            assert_ne!(initial, updated);
+            assert_eq!(
+                updated,
+                ContentHash::compute(&serde_hostcall_frame(2, &args))
+            );
+        }
+        assert!(visited.into_iter().all(|seen| seen));
+    }
+}
+
+#[test]
+fn hostcall_arguments_hash_rechecks_owner_arity_and_live_arguments() {
+    // Independent Python hashlib + compact json.dumps(ensure_ascii=False)
+    // over the v1 length-delimited frame. Include both arity and tail changes.
+    let mut core = quickjs_test_core();
+    let source = "☕\u{1b}\"\\\n🍁".repeat(521);
+    let text = JsString::from(source.as_str());
+    let observer = text.weak_handle().unwrap();
+    core.write_reg(1, Value::Str(text.clone())).unwrap();
+    core.write_reg(3, Value::str("accepted")).unwrap();
+    for (count, tail, expected) in [
+        (
+            1,
+            "utf16le",
+            "e8a1d4cbd8410fb181d0e78d7073dabe41786601028e4684cbbb18897e62155a",
+        ),
+        (
+            2,
+            "utf16le",
+            "b467432ebba456d23b0cdcd7cac4961a9849a6bedbda7f6a629b3ce88aba890a",
+        ),
+        (
+            2,
+            "latin1",
+            "046676ad6dbb5e1a847fae980fbe9f6f83825a7c6c6bc6860aa501886e6126c5",
+        ),
+        (
+            3,
+            "utf16le",
+            "a1aeac49b74ce37d13e9aa853050feedbd133d11db7c6b4a757a5323ff8ae0dc",
+        ),
+    ] {
+        core.write_reg(2, Value::str(tail)).unwrap();
+        let range = RegRange { start: 1, count };
+        assert_eq!(core.hostcall_arguments_hash(range).to_hex(), expected);
+        assert!(core.heap.hostcall_prefix.resume(&text, count).is_some());
+        assert_eq!(core.hostcall_arguments_hash(range).to_hex(), expected);
+    }
+    let same_content = JsString::from(source);
+    assert!(core.heap.hostcall_prefix.resume(&same_content, 3).is_none());
+    assert!(core.heap.clone().hostcall_prefix.resume(&text, 3).is_none());
+    assert_eq!(
+        core.hostcall_arguments_hash(RegRange {
+            start: 1,
+            count: u32::MAX
+        }),
+        ContentHash::compute(b"hostcall-args/unreadable")
+    );
+    core.write_reg(1, Value::Str(same_content)).unwrap();
+    drop(text);
+    assert!(observer.upgrade().is_none());
+}
+
+#[test]
+fn hostcall_arguments_hash_tracks_assembled_ascii_only_with_headroom() {
+    let text = "next\tentry\\\n".repeat(512);
+    let mut core = quickjs_test_core();
+    core.sync_estimated_memory_bytes().unwrap();
+    let initial = core.estimated_memory_bytes();
+    let mut output = StringOutputBuffer::default();
+    output.push_text(&mut core, &text).unwrap();
+    let ordinary =
+        core.estimated_memory_bytes() + text.len() as u64 + MEMORY_ESTIMATE_STRING_BASE_BYTES;
+    core.config.max_total_memory_bytes = ordinary - 1;
+    assert!(output.finish(&mut core).is_err());
+    core.config.max_total_memory_bytes = ordinary;
+    let plain = output.finish(&mut core).unwrap();
+    assert!(plain.weak_handle().is_none());
+    core.config.max_total_memory_bytes += frankenengine_core::js_string::CONCAT_NODE_BYTES as u64;
+    let tracked = output.finish(&mut core).unwrap();
+    assert_eq!(plain, tracked);
+    assert_eq!(tracked.as_str(), Some(text.as_str()));
+    assert!(tracked.weak_handle().is_some());
+    output.release(&mut core);
+    assert_eq!(core.estimated_memory_bytes(), initial);
+
+    core.config.max_total_memory_bytes = u64::MAX;
+    core.alloc_object_with_prototype(None).unwrap();
+    let args = RegRange { start: 0, count: 1 };
+    core.write_reg(0, Value::Str(plain)).unwrap();
+    let expected = core.hostcall_arguments_hash(args);
+    assert!(core.heap.hostcall_prefix.resume(&tracked, 1).is_none());
+    core.write_reg_with_label(0, Value::Str(tracked.clone()), Label::Secret)
+        .unwrap();
+    assert_eq!(core.hostcall_arguments_hash(args), expected);
+    assert!(core.heap.hostcall_prefix.resume(&tracked, 1).is_some());
+    assert_eq!(core.get_register_label(0).unwrap(), &Label::Secret);
+    core.mutate_heap(|heap| heap.sweep(|_| true, |_, _| {}));
+    assert!(core.heap.hostcall_prefix.resume(&tracked, 1).is_none());
+    assert_eq!(core.hostcall_arguments_hash(args), expected);
+    assert!(core.heap.hostcall_prefix.resume(&tracked, 1).is_some());
+    assert!(core.mutate_heap(Heap::pop).is_some());
+    assert!(core.heap.hostcall_prefix.resume(&tracked, 1).is_none());
+}
+
+#[test]
+fn hostcall_arguments_hash_uses_exact_serde_for_ropes_and_unpaired_units() {
+    let mut core = quickjs_test_core();
+    let left = JsString::from("a".repeat(5000));
+    let right = JsString::from("b".repeat(5000));
+    let rope = left.concat(&right);
+    assert_ne!(rope.concat_parts().nodes, 0);
+    let exact = JsString::from_code_units(&[0xd800; 2000]);
+    assert!(exact.as_str().is_none());
+    for text in [left, rope, exact, JsString::from("λ".repeat(64))] {
+        let value = Value::Str(text.clone());
+        let expected = ContentHash::compute(&serde_hostcall_frame(1, std::slice::from_ref(&value)));
+        core.write_reg(0, value).unwrap();
+        let args = RegRange { start: 0, count: 1 };
+        assert_eq!(core.hostcall_arguments_hash(args), expected);
+        assert!(core.heap.hostcall_prefix.resume(&text, 1).is_none());
     }
 }
 

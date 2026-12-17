@@ -675,6 +675,15 @@ impl fmt::Debug for JsString {
 }
 
 impl JsString {
+    /// Observe an existing header without allocating one or pinning a flat
+    /// ASCII buffer. An untracked string remains untracked on this path.
+    pub fn weak_handle(&self) -> Option<WeakJsString> {
+        match &self.utf8 {
+            Text::Ascii(_) => None,
+            Text::Complex(header) => Some(WeakJsString(Arc::downgrade(header))),
+        }
+    }
+
     /// Return the string and a weak observer without copying or joining it.
     /// Only the returned owner and its clones keep the observer live for a
     /// previously inline ASCII string. Other representations reuse their
@@ -2792,6 +2801,10 @@ mod tests {
         let bytes = Arc::<str>::from(body.as_str());
         let original = JsString::from(Arc::clone(&bytes));
         let (owner, observer) = original.clone().with_weak_handle();
+        assert!(original.weak_handle().is_none());
+        let borrowed = owner.weak_handle().unwrap();
+        assert!(borrowed.is_owner(&owner));
+        assert!(!borrowed.is_owner(&original));
         assert_eq!(Arc::strong_count(&bytes), 3);
         assert_eq!(Arc::weak_count(&bytes), 0);
         assert!(observer.is_owner(&owner));
@@ -2809,6 +2822,7 @@ mod tests {
         assert!(observer.is_owner(&recovered));
         drop(recovered);
         assert!(observer.upgrade().is_none());
+        assert!(borrowed.upgrade().is_none());
         assert_eq!(Arc::strong_count(&bytes), 2);
         assert_eq!(Arc::weak_count(&bytes), 0);
     }

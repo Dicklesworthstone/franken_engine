@@ -928,6 +928,23 @@ impl StringOutputBuffer {
         core.check_temporary_memory_budget(temporary)?;
         Ok(match &self.units {
             Some(units) => JsString::from_code_units(units),
+            // A large flat result may cross the host boundary repeatedly.
+            // Non-ASCII results already have an observable header. For
+            // ASCII, add one only if the entire extra allocation fits.
+            None if self.text.len() >= core_math_and_registers::HOSTCALL_STRING_WINDOW
+                && self.unit_len == self.projection_bytes
+                && core
+                    .check_temporary_memory_budget(
+                        temporary.saturating_add(
+                            frankenengine_core::js_string::CONCAT_NODE_BYTES as u64,
+                        ),
+                    )
+                    .is_ok() =>
+            {
+                JsString::from_well_formed_ascii(&self.text)
+                    .with_weak_handle()
+                    .0
+            }
             None => JsString::from(self.text.as_str()),
         })
     }
@@ -9595,6 +9612,7 @@ pub struct Heap {
     // is derived state, absent from equality, serialization and guest charges.
     storage_labels: HeapStorageLabels,
     json_reuse: RefCell<json_stringify::PlainJsonReuse>,
+    hostcall_prefix: core_math_and_registers::HostcallStringCache,
 }
 
 #[inline(never)]
@@ -10992,6 +11010,7 @@ impl Heap {
         let index = self.len.checked_sub(1)?;
         // A rollback may reuse the same logical ID for a different object.
         *self.json_reuse.get_mut() = Default::default();
+        self.hostcall_prefix = Default::default();
         let chunk_index = index / HEAP_CHUNK_SLOTS;
         let chunk = self.chunks.get_mut(chunk_index)?;
         if chunk.is_none() {
@@ -11062,6 +11081,7 @@ impl Heap {
         mut reclaimed: impl FnMut(&HeapObject, u64),
     ) {
         *self.json_reuse.get_mut() = Default::default();
+        self.hostcall_prefix = Default::default();
         let total = self.measured_bytes.get_mut();
         for (chunk_index, entry) in self.chunks.iter_mut().enumerate() {
             let Some(chunk) = entry else {

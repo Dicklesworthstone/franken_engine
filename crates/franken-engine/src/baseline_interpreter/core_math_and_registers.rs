@@ -1,5 +1,86 @@
 use super::*;
 
+pub(super) const HOSTCALL_STRING_WINDOW: usize = 4096;
+
+/// One heap-local prefix of the v1 argument frame. The state contains only
+/// completed SHA-256 blocks. Its fresh input buffer holds no raw guest bytes.
+/// The immutable string owner and count determine the domain, count, length
+/// and first value. Each call still hashes every later argument in order.
+#[derive(Debug)]
+struct HostcallStringBlocks {
+    owner: frankenengine_core::js_string::WeakJsString,
+    count: u32,
+    blocks: Sha256,
+    remaining: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct HostcallStringCache(RefCell<Option<Box<HostcallStringBlocks>>>);
+
+impl Clone for HostcallStringCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl HostcallStringCache {
+    fn remember(
+        &self,
+        owner: frankenengine_core::js_string::WeakJsString,
+        count: u32,
+        hash: &Sha256,
+    ) {
+        // Even a partially consumed RustCrypto buffer can contain an old
+        // block. Keep neither that block nor the live uncompressed suffix.
+        let (core, buffer) = hash.clone().decompose();
+        let saved = HostcallStringBlocks {
+            owner,
+            count,
+            blocks: Sha256::from_core(core),
+            remaining: buffer.get_pos(),
+        };
+        let mut slot = self.0.borrow_mut();
+        if let Some(previous) = slot.as_deref_mut() {
+            *previous = saved;
+        } else {
+            *slot = Some(Box::new(saved));
+        }
+    }
+
+    pub(super) fn resume(&self, text: &JsString, count: u32) -> Option<Sha256> {
+        let slot = self.0.borrow();
+        let saved = slot.as_ref()?;
+        if count != saved.count || !saved.owner.is_owner(text) {
+            return None;
+        }
+        let mut hash = saved.blocks.clone();
+        // Only the last 0..63 encoded bytes precede the next argument. Walk
+        // backwards from the closing quote and brace, including a partial
+        // escape or UTF-8 scalar when a block cut through it. The opening
+        // tag never intersects this suffix of a window-sized string.
+        let mut suffix = [0u8; 64];
+        let start = suffix.len().checked_sub(saved.remaining)?;
+        let mut pos = suffix.len() - 2;
+        suffix[pos..].copy_from_slice(b"\"}");
+        let mut bytes = text.as_str()?.as_bytes().iter().rev();
+        while pos > start {
+            let byte = *bytes.next()?;
+            if json_stringify::json_needs_escape(byte) {
+                let mut scratch = [0; 6];
+                let escaped = json_stringify::json_byte_escape(byte, &mut scratch);
+                let len = (pos - start).min(escaped.len());
+                suffix[pos - len..pos].copy_from_slice(&escaped[escaped.len() - len..]);
+                pos -= len;
+            } else {
+                pos -= 1;
+                suffix[pos] = byte;
+            }
+        }
+        hash.update(&suffix[start..]);
+        Some(hash)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum NumberFormat {
     Radix,
@@ -16205,7 +16286,25 @@ impl InterpreterCore {
             });
         }
         let mut scratch = Vec::new();
-        for value in values {
+        let remaining = if let [Value::Str(text), rest @ ..] = values
+            && text.len() >= HOSTCALL_STRING_WINDOW
+            && text.concat_parts().nodes == 0
+            && let Some(s) = text.as_str()
+        {
+            let cache = &self.heap.hostcall_prefix;
+            if let Some(resumed) = cache.resume(text, args.count) {
+                digest = resumed;
+            } else {
+                Self::hash_flat_hostcall_string(&mut digest, s.as_bytes(), &mut scratch);
+                if let Some(owner) = text.weak_handle() {
+                    cache.remember(owner, args.count, &digest);
+                }
+            }
+            rest
+        } else {
+            values
+        };
+        for value in remaining {
             // The v1 argument frame contains the length of the externally
             // tagged serde value, followed by its exact compact JSON. Borrow
             // a contiguous payload directly, escaping only bounded windows.
@@ -16238,7 +16337,7 @@ impl InterpreterCore {
     ) {
         const OPEN: &[u8] = b"{\"Str\":\"";
         const CLOSE: &[u8] = b"\"}";
-        const WINDOW: usize = 4096;
+        const WINDOW: usize = HOSTCALL_STRING_WINDOW;
         // A zero second byte marks an ordinary byte. Only long control
         // escapes start with \u. Derive both from the renderer's alphabet.
         const PREFIX: [[u8; 2]; 256] = {

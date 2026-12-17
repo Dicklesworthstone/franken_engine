@@ -231,7 +231,7 @@ if [[ -n "${FE_CLAIM_010_PUBLIC_KEY_HEX:-}" ]]; then
   options+=(--public-key "$FE_CLAIM_010_PUBLIC_KEY_HEX")
 fi
 live_score="$(python3 scripts/verify_section14_score.py "$score_path" \
-  "${FRANKENCTL_BIN:-target/release/frankenctl}" "${options[@]}")"
+  "${FRANKENCTL_BIN:-${CARGO_TARGET_DIR:-target}/release/frankenctl}" "${options[@]}")"
 has_repro_lock="$(jq -r '.has_repro_lock' <<<"$live_score")"
 
 # Promotion decision.

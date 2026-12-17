@@ -29,7 +29,8 @@
 #   TEST262_SAMPLE_COUNT   deterministic file cap before variant expansion (default: all)
 #   TEST262_ARTIFACT_ROOT  parent directory for unique run directories
 #   TEST262_OUT_ARTIFACT   full run output override. Samples stay in their run directory.
-#   TEST262_RUNNER_BIN     runner binary (default: target/release/franken_test262_runner)
+#   TEST262_RUNNER_BIN     explicit runner, otherwise the sibling of FRANKENCTL_BIN
+#                          or the release binary under CARGO_TARGET_DIR (default target)
 #   TEST262_WORKER_COUNT   runner worker threads (default: 8)
 #
 set -euo pipefail
@@ -43,7 +44,13 @@ cd "$PROJECT_ROOT" || exit 2
 # `built-ins/*`, which is unrepresentative). Set TEST262_SAMPLE_COUNT to cap it.
 SUITE_PATH="${TEST262_SUITE_PATH:-${1:-/data/projects/test262_corpus}}"
 SAMPLE_COUNT="${TEST262_SAMPLE_COUNT:-}"
-RUNNER_BIN="${TEST262_RUNNER_BIN:-$PROJECT_ROOT/target/release/franken_test262_runner}"
+RUNNER_BIN="${TEST262_RUNNER_BIN:-}"
+if [[ -z "$RUNNER_BIN" && -n "${FRANKENCTL_BIN:-}" ]]; then
+    RUNNER_BIN="$(python3 -c 'from pathlib import Path
+import sys
+print(Path(sys.argv[1]).resolve().with_name("franken_test262_runner"))' "$FRANKENCTL_BIN")"
+fi
+RUNNER_BIN="${RUNNER_BIN:-${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}/release/franken_test262_runner}"
 WORKER_COUNT="${TEST262_WORKER_COUNT:-8}"
 PINS="$PROJECT_ROOT/crates/franken-engine/tests/test262_conformance_pins.toml"
 PROFILE="$PROJECT_ROOT/crates/franken-engine/tests/test262_es2020_profile.toml"

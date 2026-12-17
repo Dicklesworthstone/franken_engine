@@ -12,7 +12,7 @@ input_path="${2:-}"
 artifact_root="${REPLAY_COVERAGE_METRIC_ARTIFACT_ROOT:-artifacts/replay_coverage_metric}"
 run_dir="${REPLAY_COVERAGE_METRIC_RUN_DIR:-}"
 code_revision="$(git rev-parse HEAD)"
-binary="${FRANKENCTL_BIN:-target/release/frankenctl}"
+binary="${FRANKENCTL_BIN:-${CARGO_TARGET_DIR:-target}/release/frankenctl}"
 inventory_pin="${REPLAY_COVERAGE_INVENTORY_SHA256:-}"
 driver=(python3 scripts/replay_coverage.py "$binary" "$code_revision")
 

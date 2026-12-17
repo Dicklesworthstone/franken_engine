@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -13,7 +14,8 @@ from scripts.replay_coverage import snapshot_pin
 
 ROOT = Path(__file__).resolve().parents[2]
 GATE = ROOT / "scripts/run_replay_coverage_metric_gate.sh"
-BINARY = ROOT / "target/release/frankenctl"
+RELEASE = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target") / "release/frankenctl"
+BINARY = Path(os.environ.get("FRANKENCTL_BIN") or RELEASE).resolve()
 FIXTURE = ROOT / "crates/franken-engine/tests/fixtures/replay_coverage_metric_input_v1.json"
 ALLOW = "allow-extension-read"
 DENY = "deny-ambient-write"
@@ -30,11 +32,16 @@ def fresh():
     return Path(tempfile.mkdtemp(dir=base, prefix="probe with spaces "))
 
 
-def run_gate(mode, inventory=None, pin=""):
+def run_gate(mode, inventory=None, pin="", *, target=None):
     out = fresh()
     env = os.environ.copy()
-    env.update(FRANKENCTL_BIN=str(BINARY), REPLAY_COVERAGE_METRIC_RUN_DIR=str(out),
+    env.update(REPLAY_COVERAGE_METRIC_RUN_DIR=str(out),
                REPLAY_COVERAGE_INVENTORY_SHA256=pin)
+    if target is None:
+        env["FRANKENCTL_BIN"] = str(BINARY)
+    else:
+        env.pop("FRANKENCTL_BIN", None)
+        env["CARGO_TARGET_DIR"] = str(target)
     argv = [GATE, mode]
     if inventory:
         argv.append(inventory)
@@ -45,11 +52,15 @@ def run_gate(mode, inventory=None, pin=""):
 
 
 class Coverage(unittest.TestCase):
-    def capture(self):
-        out, proc = run_gate("ci")
+    def capture(self, *, target=None):
+        out, proc = run_gate("ci", target=target)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.check_report(out / "pass", set())
         self.check_report(out / "fail_closed", {ALLOW})
+        selected = BINARY if target is None else target / "release/frankenctl"
+        for variant in ("pass", "fail_closed"):
+            command = (out / variant / "commands.txt").read_text().splitlines()[0]
+            self.assertEqual(shlex.split(command)[0], f"FRANKENCTL_BIN={selected}")
         bad = json.loads((out / "fail_closed/events.jsonl").read_text().splitlines()[0])
         self.assertEqual(bad["reason"], "strict_replay_failed")
         self.assertEqual(bad["exit_code"], 2)
@@ -205,7 +216,10 @@ class Coverage(unittest.TestCase):
         self.assertEqual(events[1]["reason"], "reexecution_report_mismatch")
 
     def test_restart_and_changed_bytes(self):
-        inv = self.capture()
+        target = fresh()
+        (target / "release").mkdir()
+        (target / "release/frankenctl").symlink_to(BINARY)
+        inv = self.capture(target=target)
         self.verify(inv, set())
         self.verify(inv, {ALLOW, DENY, ESCALATE}, "")
         self.verify(inv, {ALLOW, DENY, ESCALATE}, "0" * 64)

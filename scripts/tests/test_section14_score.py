@@ -114,7 +114,8 @@ class Section14(unittest.TestCase):
         base.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(dir=base, prefix="two scores "))
         gate = ROOT / "scripts/run_fe_claim_010_promotion_gate.sh"
-        binary = ROOT / "target/release/frankenctl"
+        release = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target") / "release/frankenctl"
+        binary = Path(os.environ.get("FRANKENCTL_BIN") or release).resolve(strict=True)
         env = os.environ.copy()
         env.pop("FE_CLAIM_010_SCORE_PATH", None)
         env.pop("FE_CLAIM_010_PUBLIC_KEY_HEX", None)
@@ -130,6 +131,12 @@ class Section14(unittest.TestCase):
             return decision["live_score"]
 
         for name in ("first", "second"):
+            if name == "second":
+                target = work / "relocated target"
+                (target / "release").mkdir(parents=True)
+                (target / "release/frankenctl").symlink_to(binary)
+                env.pop("FRANKENCTL_BIN")
+                env["CARGO_TARGET_DIR"] = str(target)
             (work / f"{name}.json").write_text(json.dumps(self.original))
             proc = subprocess.run([binary, "benchmark", "score", "--input", f"{name}.json",
                                    "--trace-id", name, "--output", f"{name}-score.json"],
@@ -138,6 +145,14 @@ class Section14(unittest.TestCase):
             result = inspect(work / f"{name}-score.json")
             self.assertEqual(result["blockers"], ["missing_operator_public_key"])
             self.assertTrue(result["bundle_verified"])
+        # A good bundle cannot be verified by a different checkout's default
+        # frankenctl when the selected target has no executable.
+        missing = work / "absent target"
+        env["CARGO_TARGET_DIR"] = str(missing)
+        refused = inspect(work / "second-score.json")
+        self.assertFalse(refused["bundle_verified"])
+        self.assertIn(str(missing / "release/frankenctl"), " ".join(refused["blockers"]))
+        env["CARGO_TARGET_DIR"] = str(target)
         first, second = (work / f"{name}-score.bundle" for name in ("first", "second"))
         for newer, older in [(first, second), (second, first)]:
             os.utime(newer / "results.json")

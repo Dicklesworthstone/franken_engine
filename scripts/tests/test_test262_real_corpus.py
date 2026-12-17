@@ -113,16 +113,40 @@ class Test262Corpus(unittest.TestCase):
         env = {**self.env, "TEST262_WORKER_COUNT": "1", "TEST262_ARTIFACT_ROOT": str(self.runs),
                "TEST262_SAMPLE_COUNT": sample, "TEST262_OUT_ARTIFACT": str(self.out),
                "TEST262_SUITE_PATH": str(self.suite),
-               "TEST262_RUNNER_BIN": str(runner or self.binary())}
+               "TEST262_RUNNER_BIN": str(self.binary() if runner is None else runner)}
         proc = subprocess.run(["bash", scripts / DRIVER.name], cwd=self.base, env=env,
                               text=True, capture_output=True, timeout=60)
         self.assertEqual(proc.returncode, expected, proc.stderr)
         return proc
 
     def binary(self):
-        binary = Path(os.environ.get("TEST262_RUNNER_BIN", ROOT / "target/release/franken_test262_runner")).resolve()
+        release = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target") / "release/frankenctl"
+        cli = Path(os.environ.get("FRANKENCTL_BIN") or release).resolve()
+        binary = Path(os.environ.get("TEST262_RUNNER_BIN") or cli.with_name("franken_test262_runner")).resolve()
         self.assertTrue(os.access(binary, os.X_OK), f"executable required: {binary}")
         return binary
+
+    def test_driver_honors_relocated_target_and_refuses_a_missing_cli_sibling(self):
+        target = self.base / "relocated target"
+        release = target / "release"
+        release.mkdir(parents=True)
+        binary = self.binary()
+        (release / "franken_test262_runner").symlink_to(binary)
+        self.env.update(CARGO_TARGET_DIR=str(target), FRANKENCTL_BIN="")
+        self.measure("1", runner="")
+        sample, = self.runs.glob("*/test262_real_corpus_pass_rate_v1.json")
+        report = json.loads(sample.read_bytes())
+        self.assertEqual(report["runner_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
+        self.assertEqual((report["selected_files"], report["denominator"], report["passed"]), (1, 1, 1))
+
+        # A stale runner is still available under CARGO_TARGET_DIR. Once a CLI
+        # is selected the gate must fail if its own runner is absent.
+        other = self.base / "another release"
+        self.env["FRANKENCTL_BIN"] = str(other / "frankenctl")
+        proc = self.measure("1", runner="", expected=2)
+        self.assertIn(str(other / "franken_test262_runner"), proc.stderr)
+        self.assertEqual(list(self.runs.glob("*/test262_real_corpus_pass_rate_v1.json")), [sample])
+        self.assertFalse(self.out.exists())
 
     def test_live_blocked_run_and_clean_prefix_keep_distinct_evidence(self):
         proc = self.measure()

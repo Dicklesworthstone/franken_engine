@@ -13674,6 +13674,39 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// The checkpoint cell itself must still pass through charge_dispatch_step
+    /// so cancellation can be observed after the charge and before the write.
+    #[inline]
+    pub(super) fn compact_prefix_room(&self, length: usize, guarded: bool) -> usize {
+        let mut room = self
+            .config
+            .instruction_budget
+            .saturating_sub(self.instructions_executed);
+        if guarded {
+            let density = self.config.checkpoint_density;
+            let Some(elapsed) = self.instructions_executed.checked_rem(density) else {
+                return 0;
+            };
+            room = room.min(density - 1 - elapsed);
+        }
+        room.min(length as u64) as usize
+    }
+
+    #[inline]
+    pub(super) fn charge_compact_prefix(
+        &mut self,
+        count: usize,
+        guard: &mut Option<CheckpointGuard>,
+    ) {
+        let steps = count as u64;
+        self.instructions_executed += steps;
+        self.tier_i_instructions_executed = self.tier_i_instructions_executed.saturating_add(steps);
+        if let Some(guard) = guard {
+            guard.advance_steps(steps);
+        }
+        self.ip += count;
+    }
+
     /// Execute an ordered prefix of a compact block. Static Public assignments
     /// cannot allocate, change the control stack, or make a GC threshold due. The
     /// caller checks the block's fuel, debugger and GC boundaries. Leave the
@@ -13697,17 +13730,7 @@ impl InterpreterCore {
         {
             return 0;
         }
-        let mut room = self
-            .config
-            .instruction_budget
-            .saturating_sub(self.instructions_executed);
-        if guard.is_some() {
-            let density = self.config.checkpoint_density;
-            let Some(elapsed) = self.instructions_executed.checked_rem(density) else {
-                return 0;
-            };
-            room = room.min(density - 1 - elapsed);
-        }
+        let room = self.compact_prefix_room(block.len(), guard.is_some());
         let base = self.register_base;
         let width = self
             .registers
@@ -13717,7 +13740,7 @@ impl InterpreterCore {
             .min(self.config.max_registers as usize);
         let mut count = 0;
         let mut dirty_end = self.register_dirty_end;
-        for cell in block.iter().take(room.min(block.len() as u64) as usize) {
+        for cell in &block[..room] {
             let src = usize::from(cell.lhs);
             let dst = usize::from(cell.dst);
             if !cell.is_static_assignment()
@@ -13738,7 +13761,6 @@ impl InterpreterCore {
 
         // Each earlier write leaves its slot static. A later source may be
         // that very slot, so a snapshot or a parallel copy would be wrong.
-        let steps = count as u64;
         self.mutate_registers_by_bytes(0, 0, |registers| {
             for cell in &block[..count] {
                 registers[base + usize::from(cell.dst)] = if cell.opcode == CompactTier1Opcode::Move
@@ -13749,14 +13771,9 @@ impl InterpreterCore {
                 };
             }
         });
-        self.seed_epoch = self.seed_epoch.wrapping_add(steps - 1);
+        self.seed_epoch = self.seed_epoch.wrapping_add(count as u64 - 1);
         self.register_dirty_end = dirty_end;
-        self.instructions_executed += steps;
-        self.tier_i_instructions_executed = self.tier_i_instructions_executed.saturating_add(steps);
-        if let Some(guard) = guard {
-            guard.advance_steps(steps);
-        }
-        self.ip += count;
+        self.charge_compact_prefix(count, guard);
         count
     }
 
@@ -13985,6 +14002,19 @@ impl InterpreterCore {
                         && program.loops.get(self.ip).is_some()
                     {
                         break;
+                    }
+                    if pc_depth != 0
+                        && cell.opcode.is_number_operation()
+                        && tail
+                            .first()
+                            .is_some_and(|next| next.opcode.is_number_operation())
+                    {
+                        let count = self.compact_labeled_number_prefix(pending, checkpoint_guard);
+                        if count != 0 {
+                            ran_any = true;
+                            pending = &pending[count..];
+                            continue;
+                        }
                     }
                     if pc_depth == 0
                         && cell.is_static_assignment()

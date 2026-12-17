@@ -1640,6 +1640,346 @@ mod lazy_seed_tests {
     }
 
     #[test]
+    fn compact_labeled_number_prefix_matches_single_steps_at_every_cut() {
+        use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"packet"), "packet.js");
+        module.instructions = vec![
+            I::BitXor {
+                dst: 0,
+                lhs: 0,
+                rhs: 1,
+            },
+            I::Mul {
+                dst: 0,
+                lhs: 0,
+                rhs: 5,
+            },
+            I::Ushr {
+                dst: 0,
+                lhs: 0,
+                rhs: 3,
+            },
+            I::Shl {
+                dst: 0,
+                lhs: 0,
+                rhs: 3,
+            },
+            I::Shr {
+                dst: 0,
+                lhs: 0,
+                rhs: 3,
+            },
+            I::BitAnd {
+                dst: 0,
+                lhs: 0,
+                rhs: 5,
+            },
+            I::BitOr {
+                dst: 0,
+                lhs: 0,
+                rhs: 3,
+            },
+            I::Add {
+                dst: 0,
+                lhs: 0,
+                rhs: 2,
+            },
+            I::Sub {
+                dst: 1,
+                lhs: 1,
+                rhs: 0,
+            },
+            I::Div {
+                dst: 1,
+                lhs: 1,
+                rhs: 2,
+            },
+            I::Mod {
+                dst: 1,
+                lhs: 1,
+                rhs: 3,
+            },
+            I::Inc { dst: 1, src: 1 },
+            I::Dec { dst: 0, src: 0 },
+            I::Mul {
+                dst: 4,
+                lhs: 4,
+                rhs: 2,
+            },
+            I::Div {
+                dst: 3,
+                lhs: 3,
+                rhs: 4,
+            },
+            I::Div {
+                dst: 4,
+                lhs: 4,
+                rhs: 4,
+            },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        let flow = core_streams_and_ifc::DispatchControlFlow::new(&module);
+        let make_core = || {
+            let mut core = test_core_with_registers(
+                [71, 72, 1, 31, -2, 3, 0, MAX_SAFE_INTEGER]
+                    .into_iter()
+                    .map(Value::Int)
+                    .collect(),
+            );
+            core.register_base = 2;
+            for reg in [0, 1] {
+                core.set_register_label(reg, Label::Secret).unwrap();
+            }
+            for reg in [3, 4] {
+                core.set_register_label(reg, Label::Internal).unwrap();
+            }
+            core.pc_label_stack.push(PcLabelFrame {
+                reconvergence_ip: 16,
+                call_depth: 0,
+                label: Label::Internal,
+            });
+            core.register_dirty_end = 2;
+            core.seed_epoch = u64::MAX - 2;
+            core.tier_i_instructions_executed = u64::MAX - 3;
+            core
+        };
+        let make_guard = |token| {
+            Some(CheckpointGuard::new(
+                LoopSite::BytecodeDispatch,
+                "packet",
+                "packet",
+                DensityConfig::default(),
+                token,
+            ))
+        };
+        for (budget, density) in (0..=17).flat_map(|cut| [(cut, 18), (18, cut + 1)]) {
+            let mut fast = make_core();
+            let mut scalar = make_core();
+            for core in [&mut fast, &mut scalar] {
+                core.config.instruction_budget = budget;
+                core.config.checkpoint_density = density;
+            }
+            let token = CancellationToken::new();
+            let mut guard = make_guard(token.clone());
+            let mut reference = make_guard(token.clone());
+            token.cancel();
+            let block = fast.compact_fallthrough_block(&plan).unwrap();
+            let count = fast.compact_labeled_number_prefix(block, &mut guard);
+            // The final -0 / -0 must use ordinary NaN projection.
+            let limit = budget.min(density - 1).min(15) as usize;
+            assert_eq!(count, if limit < 2 { 0 } else { limit });
+            for cell in &block[..count] {
+                assert!(
+                    scalar
+                        .try_execute_compact_tier1_instruction(&flow, *cell, &mut reference)
+                        .unwrap()
+                );
+            }
+            assert_eq!(fast.ip, scalar.ip);
+            assert_eq!(fast.registers.value, scalar.registers.value);
+            assert_eq!(fast.register_labels, scalar.register_labels);
+            assert_eq!(fast.register_dirty_end, scalar.register_dirty_end);
+            assert_eq!(fast.seed_epoch, scalar.seed_epoch);
+            assert_eq!(fast.instructions_executed, scalar.instructions_executed);
+            assert_eq!(
+                fast.tier_i_instructions_executed,
+                scalar.tier_i_instructions_executed
+            );
+            assert_eq!(fast.tier_i_specialized_instructions_executed, 0);
+            assert_eq!(
+                fast.estimated_memory_bytes(),
+                scalar.estimated_memory_bytes()
+            );
+            assert_eq!(guard.as_ref().unwrap().total_iterations(), count as u64);
+            assert_eq!(guard.as_ref().unwrap().virtual_time(), count as u64);
+            assert_eq!(&fast.registers[..2], &[Value::Int(71), Value::Int(72)]);
+            if count == 15 {
+                assert_eq!(fast.read_reg(0).unwrap(), Value::Int(-4));
+                assert_eq!(fast.read_reg(1).unwrap(), Value::Int(-1));
+                assert_eq!(
+                    fast.read_reg(3).unwrap(),
+                    Value::Float(Float64::new(f64::NEG_INFINITY))
+                );
+                assert_eq!(fast.read_reg(4).unwrap(), Value::Float(Float64::new(-0.0)));
+            }
+            if count as u64 + 1 == density && budget >= density {
+                assert_eq!(
+                    fast.try_execute_compact_tier1_instruction(&flow, block[count], &mut guard),
+                    Err(InterpreterError::Cancelled)
+                );
+                assert_eq!(fast.registers.value, scalar.registers.value);
+                assert_eq!(fast.ip, count);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_labeled_number_prefix_yields_before_changed_labels_or_effects() {
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"prefix"), "prefix.js");
+        module.instructions = vec![
+            I::Inc { dst: 0, src: 0 },
+            I::Dec { dst: 0, src: 0 },
+            I::Add {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            I::Inc { dst: 2, src: 2 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        let make_core = || {
+            let mut core =
+                test_core_with_registers(vec![Value::Int(3), Value::Int(6), Value::Null]);
+            core.set_register_label(0, Label::Internal).unwrap();
+            core.set_register_label(2, Label::Internal).unwrap();
+            core.pc_label_stack.push(PcLabelFrame {
+                reconvergence_ip: 4,
+                call_depth: 0,
+                label: Label::Internal,
+            });
+            core
+        };
+        let run = |core: &mut InterpreterCore| {
+            let block = core.compact_fallthrough_block(&plan).unwrap();
+            core.compact_labeled_number_prefix(block, &mut None)
+        };
+        let mut core = make_core();
+        assert_eq!(run(&mut core), 4);
+        assert_eq!(core.registers[2], Value::Int(10));
+
+        for label in [
+            Label::Secret,
+            Label::Custom {
+                name: "private".to_owned(),
+                level: 2,
+            },
+        ] {
+            let mut core = make_core();
+            core.set_register_label(1, label.clone()).unwrap();
+            assert_eq!(run(&mut core), 2);
+            assert_eq!(core.ip, 2);
+            assert_eq!(core.registers[2], Value::Null);
+            let flow = core_streams_and_ifc::DispatchControlFlow::new(&module);
+            assert!(
+                core.try_execute_compact_tier1_instruction(
+                    &flow,
+                    plan.instruction_at(2).unwrap(),
+                    &mut None,
+                )
+                .unwrap()
+            );
+            assert_eq!(core.read_reg(2).unwrap(), Value::Int(9));
+            assert_eq!(core.get_register_label(2).unwrap(), &label);
+        }
+        let mut core = make_core();
+        core.set_register_label(2, Label::TopSecret).unwrap();
+        assert_eq!(run(&mut core), 2, "stale higher label must be replaced");
+        let mut core = make_core();
+        core.set_reg(1, Value::str("7"));
+        assert_eq!(run(&mut core), 2, "leave concatenation to JS");
+        let mut core = make_core();
+        core.set_reg(2, Value::str("owned"));
+        assert_eq!(run(&mut core), 2);
+        assert_eq!(core.registers[2], Value::str("owned"));
+        let mut core = make_core();
+        core.set_reg(0, Value::Int(MAX_SAFE_INTEGER));
+        assert_eq!(run(&mut core), 0);
+        let mut core = make_core();
+        core.active_inline_callback_context_label = Some(Label::Secret);
+        assert_eq!(run(&mut core), 0);
+        let mut core = make_core();
+        core.config.max_total_memory_bytes = 0;
+        assert_eq!(run(&mut core), 0);
+        let mut core = make_core();
+        let seed = core.capture_execution_seed().unwrap();
+        assert_eq!(run(&mut core), 0);
+        assert!(seed.is_lazy());
+        assert_eq!(core.ip, 0);
+        assert_eq!(core.instructions_executed, 0);
+    }
+
+    #[test]
+    fn compact_labeled_number_prefix_rejoins_tier_r_at_the_control_boundary() {
+        use crate::checkpoint::CancellationToken;
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"pc math"), "join.js");
+        module.instructions = vec![
+            I::JumpIf { cond: 0, target: 5 },
+            I::Inc { dst: 1, src: 1 },
+            I::Mul {
+                dst: 1,
+                lhs: 1,
+                rhs: 2,
+            },
+            I::Sub {
+                dst: 1,
+                lhs: 1,
+                rhs: 2,
+            },
+            I::Dec { dst: 1, src: 1 },
+            I::Add {
+                dst: 1,
+                lhs: 2,
+                rhs: 2,
+            },
+            I::Return { value: 1 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        for (budget, density) in (0..=7)
+            .map(|cut| (cut, 0))
+            .chain((1..=7).map(|cut| (7, cut)))
+        {
+            let make_core = || {
+                let mut core = test_core();
+                core.set_reg(0, Value::Bool(false));
+                core.set_reg(1, Value::Int(15));
+                core.set_reg(2, Value::Int(3));
+                core.set_register_label(0, Label::Internal).unwrap();
+                core.config.instruction_budget = budget;
+                if density > 0 {
+                    let token = CancellationToken::new();
+                    token.cancel();
+                    core.config.cancellation_token = Some(token);
+                    core.config.checkpoint_density = density;
+                }
+                core
+            };
+            let mut fast = make_core();
+            let mut baseline = make_core();
+            let actual = fast.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+            let expected = baseline.run_loop_labeled_with_compact_tier1(&module, None);
+            assert_eq!(actual, expected, "budget {budget} density {density}");
+            assert_eq!(fast.instructions_executed, baseline.instructions_executed);
+            assert_eq!(fast.ip, baseline.ip);
+            assert_eq!(fast.registers.value, baseline.registers.value);
+            assert_eq!(fast.register_labels, baseline.register_labels);
+            assert_eq!(fast.pc_label_stack, baseline.pc_label_stack);
+            assert_eq!(fast.seed_epoch, baseline.seed_epoch);
+            assert_eq!(fast.register_dirty_end, baseline.register_dirty_end);
+            if density > 0 {
+                assert_eq!(actual, Err(InterpreterError::Cancelled));
+                assert_eq!(fast.instructions_executed, density);
+            } else if budget == 5 {
+                assert_eq!(fast.read_reg(1).unwrap(), Value::Int(44));
+                assert_eq!(fast.get_register_label(1).unwrap(), &Label::Internal);
+            } else if budget == 7 {
+                assert_eq!(
+                    actual.unwrap(),
+                    LabeledReturn {
+                        value: Value::Int(6),
+                        label: Label::Public,
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn compact_tier1_pc_window_stops_at_this_frames_first_join() {
         use Ir3Instruction as I;
 

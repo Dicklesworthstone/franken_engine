@@ -439,6 +439,29 @@ impl CompactNumber {
     }
 }
 
+impl CompactTier1Opcode {
+    #[inline]
+    pub(super) fn is_number_operation(self) -> bool {
+        use CompactTier1Opcode as Op;
+        matches!(
+            self,
+            Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Inc
+                | Op::Dec
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr
+        )
+    }
+}
+
 impl InterpreterCore {
     /// False returns the same IP to the ordinary handler without charging
     /// the instruction. A successful guard can be followed by cancellation
@@ -543,7 +566,7 @@ impl InterpreterCore {
             }
             opcode @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod) => {
                 if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
-                    Self::compact_number_arithmetic(left, right, opcode)
+                    Self::compact_number_result(left, right, opcode)
                 }) {
                     if opcode == Op::Add {
                         let _bigint_peak = self.preflight_bigint_add(dst, lhs, rhs)?;
@@ -578,14 +601,8 @@ impl InterpreterCore {
             // (a BigInt, a float, a string) steps through `eval_step`.
             Op::Inc | Op::Dec => {
                 let delta: i64 = if instruction.opcode == Op::Inc { 1 } else { -1 };
-                if !self.try_write_compact_number_result(dst, lhs, lhs, |value, _| {
-                    let CompactNumber::Int(value) = value else {
-                        return None;
-                    };
-                    let stepped = value.checked_add(delta)?;
-                    (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER)
-                        .contains(&stepped)
-                        .then_some(Value::Int(stepped))
+                if !self.try_write_compact_number_result(dst, lhs, lhs, |left, right| {
+                    Self::compact_number_result(left, right, instruction.opcode)
                 }) {
                     let result_label = self.unary_operation_label(lhs)?;
                     let result = self.eval_step(lhs, delta)?;
@@ -647,23 +664,24 @@ impl InterpreterCore {
             Op::StrictNotEq => {
                 self.execute_compact_equality(dst, lhs, rhs, true, true)?;
             }
-            Op::BitAnd => {
-                self.execute_compact_bitwise(dst, lhs, rhs, "&")?;
-            }
-            Op::BitOr => {
-                self.execute_compact_bitwise(dst, lhs, rhs, "|")?;
-            }
-            Op::BitXor => {
-                self.execute_compact_bitwise(dst, lhs, rhs, "^")?;
-            }
-            Op::Shl => {
-                self.execute_compact_bitwise(dst, lhs, rhs, "<<")?;
-            }
-            Op::Shr => {
-                self.execute_compact_bitwise(dst, lhs, rhs, ">>")?;
-            }
-            Op::Ushr => {
-                self.execute_compact_bitwise(dst, lhs, rhs, ">>>")?;
+            opcode @ (Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr) => {
+                if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
+                    Self::compact_number_result(left, right, opcode)
+                }) {
+                    let operator = match opcode {
+                        Op::BitAnd => "&",
+                        Op::BitOr => "|",
+                        Op::BitXor => "^",
+                        Op::Shl => "<<",
+                        Op::Shr => ">>",
+                        Op::Ushr => ">>>",
+                        _ => unreachable!("compact bitwise opcode"),
+                    };
+                    let result_label = self.binary_operation_label(lhs, rhs)?;
+                    let result = self.eval_bitwise(lhs, rhs, operator)?;
+                    self.write_reg_with_label(dst, result, result_label)?;
+                }
+                self.ip += 1;
             }
             Op::Jump => {
                 self.compact_tier1_jump(instruction.payload as u32);
@@ -793,13 +811,40 @@ impl InterpreterCore {
 
     /// Preserve integer bits until an operator requires conversion to f64.
     #[inline(always)]
-    fn compact_number_arithmetic(
+    fn compact_number_result(
         left: CompactNumber,
         right: CompactNumber,
         opcode: CompactTier1Opcode,
     ) -> Option<Value> {
         use CompactTier1Opcode as Op;
 
+        match opcode {
+            Op::Inc | Op::Dec => {
+                let CompactNumber::Int(value) = left else {
+                    return None;
+                };
+                let stepped = value.checked_add(if opcode == Op::Inc { 1 } else { -1 })?;
+                return (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER)
+                    .contains(&stepped)
+                    .then_some(Value::Int(stepped));
+            }
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr => {
+                let left = left.to_int32();
+                let right = right.to_int32();
+                let shift = (right as u32) & 31;
+                return Some(Value::Int(match opcode {
+                    Op::BitAnd => (left & right) as i64,
+                    Op::BitOr => (left | right) as i64,
+                    Op::BitXor => (left ^ right) as i64,
+                    Op::Shl => left.wrapping_shl(shift) as i64,
+                    Op::Shr => left.wrapping_shr(shift) as i64,
+                    Op::Ushr => (left as u32).wrapping_shr(shift) as i64,
+                    _ => unreachable!("compact bitwise opcode"),
+                }));
+            }
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {}
+            _ => return None,
+        }
         let result = if let (CompactNumber::Int(left), CompactNumber::Int(right)) = (left, right) {
             match opcode {
                 Op::Add => js_int_add(left, right),
@@ -827,6 +872,84 @@ impl InterpreterCore {
             return None;
         }
         Some(result)
+    }
+
+    /// Execute Numbers only in the current fallthrough window. The caller
+    /// stops that window at the first PC join. No step here can push a label,
+    /// invoke guest code, allocate, or change a GC threshold. Recompute the
+    /// join on every step, even for an aliased source. A change to a label
+    /// belongs to the ordinary handler at the first uncommitted IP.
+    pub(super) fn compact_labeled_number_prefix(
+        &mut self,
+        block: &[CompactTier1Instruction],
+        guard: &mut Option<CheckpointGuard>,
+    ) -> usize {
+        use CompactTier1Opcode as Op;
+
+        let room = self.compact_prefix_room(block.len(), guard.is_some());
+        if room < 2
+            || self.all_register_labels_public
+            || !self.pending_lazy_seeds.is_empty()
+            || self.memory_request_exceeds_budget(
+                self.estimated_memory_bytes,
+                self.config.max_total_memory_bytes,
+            )
+        {
+            return 0;
+        }
+        let Some(context) = self.active_execution_context_label() else {
+            return 0;
+        };
+        if matches!(context, Label::Public | Label::Custom { .. }) {
+            return 0;
+        }
+        let context = context.clone();
+        let base = self.register_base;
+        let width = self
+            .registers
+            .len()
+            .saturating_sub(base)
+            .min(self.config.max_registers as usize);
+        let mut count = 0;
+        for cell in &block[..room] {
+            let dst = usize::from(cell.dst);
+            let lhs = usize::from(cell.lhs);
+            let rhs = if matches!(cell.opcode, Op::Inc | Op::Dec) {
+                lhs
+            } else {
+                usize::from(cell.rhs)
+            };
+            if dst.max(lhs).max(rhs) >= width || !cell.opcode.is_number_operation() {
+                break;
+            }
+            let (dst, lhs, rhs) = (base + dst, base + lhs, base + rhs);
+            let (Some(left), Some(right)) = (
+                CompactNumber::from_value(&self.registers[lhs]),
+                CompactNumber::from_value(&self.registers[rhs]),
+            ) else {
+                break;
+            };
+            let (Some(a), Some(b)) = (self.register_labels.get(lhs), self.register_labels.get(rhs))
+            else {
+                break;
+            };
+            if !Self::static_register_label(a)
+                || !Self::static_register_label(b)
+                || self.register_labels.get(dst) != Some(a.max(b).max(&context))
+                || !Self::static_register_value(&self.registers[dst])
+            {
+                break;
+            }
+            let Some(value) = Self::compact_number_result(left, right, cell.opcode) else {
+                break;
+            };
+            self.note_register_written(dst);
+            self.mutate_registers_by_bytes(0, 0, |registers| registers[dst] = value);
+            count += 1;
+        }
+        // Contextual writes never count as Public specializations.
+        self.charge_compact_prefix(count, guard);
+        count
     }
 
     /// `Move dst, src` when the source value and label own no dynamic bytes
@@ -927,37 +1050,6 @@ impl InterpreterCore {
         }) {
             let result_label = self.binary_operation_label(lhs, rhs)?;
             let result = self.eval_equality(lhs, rhs, strict, negate)?;
-            self.write_reg_with_label(dst, result, result_label)?;
-        }
-        self.ip += 1;
-        Ok(())
-    }
-
-    #[inline]
-    pub(super) fn execute_compact_bitwise(
-        &mut self,
-        dst: u32,
-        lhs: u32,
-        rhs: u32,
-        operator: &str,
-    ) -> Result<(), InterpreterError> {
-        if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
-            let left = left.to_int32();
-            let right = right.to_int32();
-            let shift = (right as u32) & 31;
-            let result = match operator {
-                "&" => (left & right) as i64,
-                "|" => (left | right) as i64,
-                "^" => (left ^ right) as i64,
-                "<<" => left.wrapping_shl(shift) as i64,
-                ">>" => left.wrapping_shr(shift) as i64,
-                ">>>" => (left as u32).wrapping_shr(shift) as i64,
-                _ => unreachable!("compact bitwise opcode is statically validated"),
-            };
-            Some(Value::Int(result))
-        }) {
-            let result_label = self.binary_operation_label(lhs, rhs)?;
-            let result = self.eval_bitwise(lhs, rhs, operator)?;
             self.write_reg_with_label(dst, result, result_label)?;
         }
         self.ip += 1;

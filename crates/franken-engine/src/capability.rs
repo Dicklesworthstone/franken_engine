@@ -411,6 +411,9 @@ pub const UTIL_PROCESS_ARGV_CAPABILITY: &str = "builtin:UtilProcessArgv";
 /// Private native-util read of optional realm launch flags. An absent field
 /// retains the embedder's ordinary `[runtime, script, ...arguments]` layout.
 pub const UTIL_PROCESS_EXEC_ARGV_CAPABILITY: &str = "builtin:UtilProcessExecArgv";
+/// A realm-local readable at EOF. Never consult a descriptor or a host
+/// provider. Like the argument getters, each read checks the live shape grant.
+pub const PROCESS_STDIN_CAPABILITY: &str = "builtin:ProcessStdin";
 
 /// Resolve one exact HostCall tag to its authority, IFC result contract, and
 /// production dispatcher. Unknown tags return `None`, which makes both the
@@ -476,6 +479,13 @@ pub fn hostcall_registry_row(tag: &str) -> Option<HostcallRegistryRow<'_>> {
         ),
         UTIL_PROCESS_ARGV_CAPABILITY | UTIL_PROCESS_EXEC_ARGV_CAPABILITY => (
             Some(RuntimeCapability::Builtin),
+            HostcallResultContract::SourceFloor(Label::Internal),
+            HostcallDispatchBinding::Builtin,
+        ),
+        // Even a disconnected stream can schedule guest callbacks. Require
+        // the same scheduling authority as the stream and process modules.
+        PROCESS_STDIN_CAPABILITY => (
+            Some(RuntimeCapability::Timer),
             HostcallResultContract::SourceFloor(Label::Internal),
             HostcallDispatchBinding::Builtin,
         ),

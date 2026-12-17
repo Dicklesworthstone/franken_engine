@@ -3977,6 +3977,14 @@ fn prepare_function_body_bindings(
     }
 
     let pre_lower_names = body_lookup.keys().cloned().collect::<BTreeSet<_>>();
+    // The grant belongs to the source unit, including its nested bodies
+    // and parameter defaults. Carry only the exact lowering marker, never
+    // the receiver or a guest binding. MentionedNames includes descendants.
+    if mentioned.names.contains("process")
+        && outer_lookup.contains_key(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL)
+    {
+        body_lookup.insert(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL.to_string(), 0);
+    }
     for prefix in [
         LEXICAL_BINDING_SENTINEL_PREFIX,
         CAPTURE_ORIGIN_SENTINEL_PREFIX,
@@ -17044,6 +17052,9 @@ fn required_effect_for_ambient_authority(
 /// `process` object's *shape* (as opposed to an env-value read like `env` or an
 /// authority-exercising surface like `exit`/`kill`/`chdir`).
 ///
+/// `stdin` is the realm's disconnected, initially empty readable. No file
+/// descriptor or access to the caller's input accompanies that object.
+///
 /// These are the only `process` members a trusted top-level eval may read
 /// through the [`AmbientAuthorityGrant::TrustedProcessShape`] profile; anything
 /// not listed here keeps its `EnvRead` classification and stays denied even in
@@ -17061,6 +17072,7 @@ fn is_benign_process_shape_member(member: &str) -> bool {
             | "ppid"
             | "execPath"
             | "title"
+            | "stdin"
     )
 }
 
@@ -17212,8 +17224,8 @@ fn lower_typeof_operand_suppressing_ambient(
 /// etc.) to thread a unit-wide lowering fact through the already-threaded
 /// `binding_lookup` map without touching 100+ call sites. Presence = trusted;
 /// absence = untrusted deny-all (the fail-closed default for extension
-/// lowering). It is inserted once at the unit's root in
-/// [`lower_ir0_to_ir1_with_ambient_grant`] and never bound to a real
+/// lowering). It originates at the unit's root in
+/// [`lower_ir0_to_ir1_with_ambient_grant`] and is never bound to a real
 /// [`ResolvedBinding`], so it never reaches emitted IR.
 const TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL: &str = "\0ambient_grant\0trusted_process_shape";
 

@@ -12526,6 +12526,7 @@ impl InterpreterCore {
             previous_scope_bytes.saturating_sub(self.scope_chain_memory_bytes());
         self.realm_global_object = None;
         self.process_global_object = None;
+        self.process_stdin = None;
         self.generated_function_realm_generation = next_generation;
         self.estimated_memory_bytes = self
             .estimated_memory_bytes
@@ -12630,6 +12631,12 @@ impl InterpreterCore {
         {
             self.process_global_object = None;
         }
+        if self
+            .process_stdin
+            .is_some_and(|stdin| stdin.0 as usize >= heap_checkpoint)
+        {
+            self.process_stdin = None;
+        }
         // The first injection also roots the original console for core-module
         // imports. A failed attempt must not retain its truncated heap id.
         if self
@@ -12717,14 +12724,29 @@ impl InterpreterCore {
         // a positive synthetic sentinel, never the nondeterministic host PID.
         // No env VALUES are exposed (env stays empty and env reads stay denied
         // at lowering).
-        self.alloc_object_with_properties(&[
+        let process = self.alloc_object_with_properties(&[
             ("argv", argv),
             ("execArgv", exec_argv),
             ("env", env),
             ("platform", Value::str(NODE_OS_PLATFORM)),
             ("arch", Value::str(NODE_OS_ARCH)),
             ("pid", Value::Int(1)),
-        ])
+        ])?;
+        if self.config.process_shape_read_allowed {
+            self.set_object_property(
+                process,
+                "stdin".to_string(),
+                Value::Accessor {
+                    get: Some(Arc::new(Value::BuiltinFunction(
+                        BuiltinFunction::static_hostcall(
+                            crate::capability::PROCESS_STDIN_CAPABILITY,
+                        ),
+                    ))),
+                    set: None,
+                },
+            )?;
+        }
+        Ok(process)
     }
 
     pub(super) fn inject_non_process_runtime_globals(

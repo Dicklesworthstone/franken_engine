@@ -2465,12 +2465,20 @@ fn generated_code_fault_code(err: &InterpreterError) -> &'static str {
 /// retained. Microtask enqueues additionally commit their exact callable and
 /// execution position to the IR4 witness; Timer authority remains mandatory.
 fn hostcall_is_effect_free(tag: &str) -> bool {
-    tag != crate::capability::UTIL_PROCESS_ARGV_CAPABILITY
-        && tag != crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY
+    !is_process_shape_getter(tag)
         && (tag == "builtin:QueueMicrotask"
             || hostcall_registry_row(tag).is_some_and(|row| {
                 matches!(row.authority, None | Some(RuntimeCapability::Builtin))
             }))
+}
+
+fn is_process_shape_getter(tag: &str) -> bool {
+    matches!(
+        tag,
+        crate::capability::UTIL_PROCESS_ARGV_CAPABILITY
+            | crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY
+            | crate::capability::PROCESS_STDIN_CAPABILITY
+    )
 }
 
 /// Shared capability gate logic for both Call and HostCall instructions.
@@ -2521,11 +2529,8 @@ fn check_hostcall_capability_gate_with_revalidation(
     // classification (fail-closed per-call fallback). A cached allow must
     // still fit the current grant: generated-code entry can narrow it after
     // the table was built. Witness and decision emission share both paths.
-    let base_capability_denied = (matches!(
-        operation_tag,
-        crate::capability::UTIL_PROCESS_ARGV_CAPABILITY
-            | crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY
-    ) && !interpreter.config.process_shape_read_allowed)
+    let base_capability_denied = (is_process_shape_getter(operation_tag)
+        && !interpreter.config.process_shape_read_allowed)
         || match interpreter
             .pruned_hostcall_dispatch
             .as_ref()
@@ -8080,12 +8085,13 @@ fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static s
         // by canonical_static_hostcall_tag for global static reconstruction.
         // `require('events').once` (bd-9vouw.210).
         .or_else(|| (tag == "builtin:EventsOnce").then_some(("events", "once")))
-        // Realm argument getters have no global static-value spelling.
+        // Realm process getters have no global static-value spelling.
         .or(match tag {
             crate::capability::UTIL_PROCESS_ARGV_CAPABILITY => Some(("process", "get argv")),
             crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY => {
                 Some(("process", "get execArgv"))
             }
+            crate::capability::PROCESS_STDIN_CAPABILITY => Some(("process", "get stdin")),
             _ => None,
         })
         // Native `Readable.from` kernel read as a static hostcall value (bd-305gi.2).
@@ -20684,6 +20690,9 @@ pub struct InterpreterCore {
     /// object and is shared by module scopes. This root also lets the private
     /// util argv reader ignore guest bindings named `process`.
     process_global_object: Option<ObjectId>,
+    /// The disconnected byte stream is created only on the first permitted
+    /// read. Keep its identity after close until the realm itself is reset.
+    process_stdin: Option<ObjectId>,
     /// Engine-owned sanitized outer environment for `Function`-constructor
     /// artifacts. Binding cells persist for one top-level realm, while every
     /// invocation receives fresh frame structure that shares only these

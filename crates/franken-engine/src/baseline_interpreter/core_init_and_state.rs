@@ -1481,6 +1481,7 @@ impl InterpreterCore {
             script_realm_lexicals: BTreeMap::new(),
             realm_global_object: None,
             process_global_object: None,
+            process_stdin: None,
             generated_function_realm_globals: None,
             generated_function_global_object: None,
             generated_function_realm_generation: 0,
@@ -11599,6 +11600,7 @@ impl InterpreterCore {
     /// release the exact resident state/reservation charges and shared event
     /// records keyed by those ids.
     pub(super) fn clear_readable_execution_state(&mut self) {
+        self.process_stdin = None;
         self.active_readable_listener_target = None;
         self.clear_readable_pipe_links();
 
@@ -12099,6 +12101,23 @@ impl InterpreterCore {
                 _ => None,
             }
         };
+        self.allocate_push_readable(
+            object_mode,
+            high_water_mark,
+            read_callback,
+            lifecycle_label,
+            false,
+        )
+    }
+
+    pub(super) fn allocate_push_readable(
+        &mut self,
+        object_mode: bool,
+        high_water_mark: i64,
+        read_callback: Option<Value>,
+        lifecycle_label: Label,
+        at_eof: bool,
+    ) -> Result<Value, InterpreterError> {
         let state = ReadableFromState {
             source: Value::Undefined,
             iterator_is_async: false,
@@ -12108,9 +12127,9 @@ impl InterpreterCore {
             read_callback,
             buffer: VecDeque::new(),
             buffered_length: 0,
-            eof_requested: false,
+            eof_requested: at_eof,
             data_readable_pending: false,
-            eof_readable_pending: false,
+            eof_readable_pending: at_eof,
             read_callback_active: false,
             decode_utf8: false,
             utf8_pending: Vec::new(),

@@ -17176,6 +17176,84 @@ fn bd_xewby_trusted_eval_lowers_process_argv_shape_read() {
 }
 
 #[test]
+fn native_process_grant_reaches_nested_unit_bodies_but_never_raw_bindings() {
+    let granted = AmbientAuthorityGrant::TrustedProcessShape;
+    for source in [
+        "function usage() { return process.argv[1]; }",
+        "const name = function () { return process.argv[2]; };",
+        "function nested() { return () => process.stdin; }",
+        "class Cli { read() { return process.platform; } }",
+        "function flag(arg = process.argv[2]) { return arg; }",
+    ] {
+        lower_script_with_grant_bd_xewby(source, granted).expect("unit-wide process grant");
+        assert!(
+            matches!(
+                lower_script_with_grant_bd_xewby(source, AmbientAuthorityGrant::DenyAll),
+                Err(LoweringPipelineError::AmbientAuthorityViolation {
+                    required_effect: EffectKind::ProcessShapeRead,
+                    ..
+                })
+            ),
+            "{source}"
+        );
+    }
+    for source in [
+        "function usage() { return process; }",
+        "function nested() { return () => process['argv']; }",
+        "class Cli { read() { return process.env; } }",
+        "function flag(arg = process.stdout) { return arg; }",
+    ] {
+        assert!(
+            matches!(
+                lower_script_with_grant_bd_xewby(source, granted),
+                Err(LoweringPipelineError::AmbientAuthorityViolation { .. })
+            ),
+            "{source}"
+        );
+    }
+    lower_script_with_grant_bd_xewby(
+        "function local(process) { return () => process['stdin']; }",
+        AmbientAuthorityGrant::DenyAll,
+    )
+    .expect("closure over a local process parameter");
+}
+
+#[test]
+fn native_process_stdin_requires_a_static_granted_receiver() {
+    let granted = AmbientAuthorityGrant::TrustedProcessShape;
+    let source = "process.stdin.resume(); process.stdin.on('end', function () {});";
+    lower_script_with_grant_bd_xewby(source, granted).expect("static guest stream");
+    assert!(matches!(
+        lower_script_with_grant_bd_xewby(source, AmbientAuthorityGrant::DenyAll),
+        Err(LoweringPipelineError::AmbientAuthorityViolation {
+            required_effect: EffectKind::ProcessShapeRead,
+            ..
+        })
+    ));
+    for denied in [
+        "process['stdin'];",
+        "const p = process; p.stdin;",
+        "const {stdin} = process; stdin.resume();",
+        "process.stdin; process.env;",
+        "globalThis.process.stdin;",
+        "process.stdin; process.stdout;",
+    ] {
+        assert!(
+            matches!(
+                lower_script_with_grant_bd_xewby(denied, granted),
+                Err(LoweringPipelineError::AmbientAuthorityViolation { .. })
+            ),
+            "{denied}"
+        );
+    }
+    lower_script_with_grant_bd_xewby(
+        "const process = { stdin: 'local' }; process.stdin;",
+        AmbientAuthorityGrant::DenyAll,
+    )
+    .expect("local process binding");
+}
+
+#[test]
 fn bd_xewby_untrusted_lowering_rejects_process_argv() {
     // The SAME read is rejected under the deny-all default (untrusted
     // extension / red-team lowering), carrying the `ProcessShapeRead` effect.

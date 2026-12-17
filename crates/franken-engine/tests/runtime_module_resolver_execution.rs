@@ -9370,6 +9370,74 @@ console.log(Object.getPrototypeOf(stream.Stream.prototype) === constructor.proto
 }
 
 #[test]
+fn delivered_process_stdin_is_one_disconnected_stream_per_realm() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for grant in [
+            AmbientAuthorityGrant::DenyAll,
+            AmbientAuthorityGrant::TrustedProcessShape,
+        ] {
+            let syntax = ModuleSyntax::CommonJs;
+            let resolver = Arc::new(OpaqueResolver::new(vec![
+                (
+                    "entry.cjs",
+                    definition(
+                        syntax,
+                        r#"
+                            const input = require('./input.cjs');
+                            input.resume();
+                            input.on('data', function () { console.log('unexpected data'); });
+                            input.on('end', function () {
+                                console.log('end', input.readableEnded, input === process.stdin);
+                            });
+                            console.log('start', input.readableObjectMode);
+                        "#,
+                    )
+                    .with_dependency(ModuleDependency::new("./input.cjs", ImportStyle::Require)),
+                ),
+                (
+                    "input.cjs",
+                    definition(
+                        syntax,
+                        "function source() { return process.stdin; } module.exports = source();",
+                    ),
+                ),
+            ]));
+            let source = entry(&resolver, "entry.cjs", syntax);
+            let installed = ExecutionModuleResolver::new(
+                &source.module.record.id,
+                resolver,
+                Arc::new(AllowAllPolicy),
+            );
+            let mut engine =
+                ExecutionOrchestrator::try_new_lab_with_runtime_config_and_ambient_authority_grant(
+                    OrchestratorConfig {
+                        force_lane: Some(lane),
+                        parse_goal: ParseGoal::Script,
+                        commonjs_entry: true,
+                        policy_id: "runtime-source-policy".to_string(),
+                        ..OrchestratorConfig::default()
+                    },
+                    RuntimeConfig::default(),
+                    grant,
+                )
+                .unwrap();
+            let result =
+                engine.execute_resolved_entry_with_resolver(&package(), &source, installed);
+            if grant == AmbientAuthorityGrant::TrustedProcessShape {
+                assert_eq!(
+                    lines(&result.expect("the guest stream must drain")),
+                    ["start false", "end true true"]
+                );
+            } else {
+                let error = result.expect_err("the guest stream requires a grant");
+                assert!(error.to_string().contains("process.stdin"), "{error}");
+                assert!(engine.last_failed_console_output().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn delivered_transitive_dependencies_preserve_the_explicit_process_shape_grant() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         for syntax in [ModuleSyntax::CommonJs, ModuleSyntax::EsModule] {

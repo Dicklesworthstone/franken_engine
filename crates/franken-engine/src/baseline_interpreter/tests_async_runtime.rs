@@ -385,6 +385,81 @@ fn native_process_arguments_recheck_the_live_realm_grant_bd_3lxyg() {
 }
 
 #[test]
+fn native_process_stdin_is_lazy_bounded_and_rechecks_live_grants() {
+    let tag = crate::capability::PROCESS_STDIN_CAPABILITY;
+    assert_eq!(canonical_static_hostcall_tag(tag), None);
+    let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
+    let mut core = test_interpreter();
+    core.config.process_shape_read_allowed = true;
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Builtin);
+    core.inject_runtime_globals().unwrap();
+    let receiver = core.process_global_object.unwrap();
+    let Some(Value::Accessor {
+        get: Some(getter),
+        set: None,
+    }) = core.heap[receiver.0 as usize]
+        .properties
+        .get("stdin")
+        .cloned()
+    else {
+        panic!("stdin must be a read-only getter");
+    };
+    let Value::BuiltinFunction(getter) = getter.as_ref() else {
+        panic!("native stdin getter");
+    };
+    let read = |core: &mut InterpreterCore| {
+        core.dispatch_builtin_function(&module, getter, RegRange { start: 0, count: 0 }, None, None)
+    };
+    assert!(matches!(read(&mut core),
+        Err(InterpreterError::CapabilityDenied { capability }) if capability == tag));
+    assert_eq!(core.process_stdin, None);
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Timer);
+    let initial = core.estimated_memory_bytes();
+    let budget = core.config.max_total_memory_bytes;
+    core.config.max_total_memory_bytes = initial;
+    assert!(matches!(
+        read(&mut core),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(core.process_stdin, None);
+    assert!(core.readable_from_streams.is_empty());
+    assert_eq!(core.estimated_memory_bytes(), initial);
+    core.config.max_total_memory_bytes = budget;
+    core.active_inline_callback_context_label = Some(Label::Secret);
+    let Value::Object(stdin) = read(&mut core).unwrap() else {
+        panic!("granted guest stream");
+    };
+    core.active_inline_callback_context_label = None;
+    let stream = &core.readable_from_streams[&stdin];
+    assert!(stream.eof_requested && stream.buffer.is_empty());
+    assert!(!stream.object_mode);
+    assert_eq!(stream.lifecycle_label, Label::Secret);
+    assert!(core.pending_readable_from_pumps.is_empty());
+    assert!(core.heap[stdin.0 as usize].properties.get("fd").is_none());
+    assert_eq!(read(&mut core).unwrap(), Value::Object(stdin));
+    core.config.process_shape_read_allowed = false;
+    assert!(matches!(read(&mut core),
+        Err(InterpreterError::CapabilityDenied { capability }) if capability == tag));
+    core.config.process_shape_read_allowed = true;
+    core.config
+        .granted_capabilities
+        .remove(&RuntimeCapability::Timer);
+    assert!(matches!(read(&mut core),
+        Err(InterpreterError::CapabilityDenied { capability }) if capability == tag));
+    core.clear_readable_execution_state();
+    assert_eq!(core.process_stdin, None);
+    assert!(core.readable_from_streams.is_empty());
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn native_process_namespace_checks_the_live_argument_graph_without_reading_it() {
     let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
     for change in [

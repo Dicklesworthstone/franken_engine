@@ -11038,6 +11038,21 @@ impl InterpreterCore {
                 self.event_loop.microtasks.async_frame = frame;
                 Ok(Value::Undefined)
             }
+            crate::capability::PROCESS_STDIN_CAPABILITY => {
+                // The worker's actual stdin carries private control frames.
+                // Never open, duplicate or poll it. A disconnected guest
+                // stream starts with EOF requested and stays idle until
+                // consumed through the normal Readable scheduler.
+                if let Some(stdin) = self.process_stdin {
+                    return Ok(Value::Object(stdin));
+                }
+                let label = self.writable_invocation_label(args)?.join(&Label::Internal);
+                let stream = self.allocate_push_readable(false, 65_536, None, label, true)?;
+                if let Value::Object(stdin) = stream {
+                    self.process_stdin = Some(stdin);
+                }
+                Ok(stream)
+            }
             crate::capability::UTIL_PROCESS_ARGV_CAPABILITY
             | crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY => {
                 // The shared capability gate checked process_shape_read_allowed

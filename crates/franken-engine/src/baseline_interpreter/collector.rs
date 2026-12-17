@@ -2374,6 +2374,7 @@ impl InterpreterCore {
             script_realm_lexicals,
             realm_global_object,
             process_global_object,
+            process_stdin,
             generated_function_realm_globals,
             generated_function_global_object,
             generated_function_realm_generation: _,
@@ -2606,6 +2607,9 @@ impl InterpreterCore {
             }
             if let Some(process) = process_global_object {
                 m.object(*process);
+            }
+            if let Some(stdin) = process_stdin {
+                m.object(*stdin);
             }
         }
         if let Some((_, value, _)) = pending_arguments_object {
@@ -4641,9 +4645,19 @@ mod tests {
         // A lexical process shadow must not make the private util reader's
         // actual process object collectible. No register or binding owns it.
         core.process_global_object = Some(process);
+        let Value::Object(stdin) = core
+            .allocate_push_readable(false, 65_536, None, Label::Internal, true)
+            .expect("private guest stream")
+        else {
+            panic!("expected Readable");
+        };
+        // After the close event, no stream table keeps this object alive.
+        core.clear_readable_execution_state();
+        core.process_stdin = Some(stdin);
         let garbage = core.alloc_object_with_prototype(None).expect("garbage");
         core.collect_garbage();
         assert!(core.heap.get(process.0 as usize).is_some());
+        assert!(!core.heap.is_reclaimed(stdin.0 as usize));
         assert!(core.heap.get(argv.0 as usize).is_some());
         assert!(core.heap.is_reclaimed(garbage.0 as usize));
         assert_eq!(

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod build_fingerprint;
+
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -96,14 +98,19 @@ fn compute_build_fingerprint(
     digest.update(abi_version.as_bytes());
     digest.update(native_facade_digest);
 
-    for rel_path in ["Cargo.toml", "src/bin/frankenctl.rs"] {
-        let path = Path::new(rel_path);
-        println!("cargo:rerun-if-changed={rel_path}");
-        let bytes = std::fs::read(path)?;
-        digest.update((rel_path.len() as u64).to_le_bytes());
-        digest.update(rel_path.as_bytes());
-        digest.update((bytes.len() as u64).to_le_bytes());
-        digest.update(&bytes);
+    // The CLI and facades can stay byte-identical across runtime and
+    // operator changes. Bind their actual sources even without a Git SHA.
+    build_fingerprint::update(&mut digest, Path::new("../.."), |path| {
+        println!("cargo:rerun-if-changed={}", path.display());
+    })?;
+    let mut features: Vec<_> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| name.starts_with("CARGO_FEATURE_"))
+        .collect();
+    features.sort_unstable();
+    for feature in features {
+        digest.update((feature.len() as u64).to_le_bytes());
+        digest.update(feature.as_bytes());
     }
 
     println!("cargo:rerun-if-env-changed=FRANKENENGINE_GIT_SHA");

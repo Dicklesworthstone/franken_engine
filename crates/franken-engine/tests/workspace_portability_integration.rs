@@ -13,6 +13,10 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../build_fingerprint.rs"]
+mod build_fingerprint;
+
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -26,6 +30,57 @@ use frankenengine_engine::workspace_locator::{
 use frankenengine_engine::zero_placeholder_scan::{
     PORTABILITY_MANIFEST_DIR_RULE_CODE, scan_production_source_placeholders,
 };
+
+#[test]
+fn operator_identity_binds_runtime_and_helper_sources_across_relocation() {
+    let runtime = "crates/franken-engine/src/baseline_interpreter.rs";
+    let helper = "crates/franken-engine/src/bin/franken_lockstep_runner.rs";
+    let core = "crates/franken-core/src/parser.rs";
+    let make = |changed: &str, reverse: bool| {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        for name in build_fingerprint::RUNTIME_CRATES {
+            let dir = root.join("crates").join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("Cargo.toml"), name).unwrap();
+        }
+        fs::create_dir(root.join("crates/franken-engine/src/bin")).unwrap();
+        let mut files = [
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/franken-engine/build.rs",
+            "crates/franken-engine/build_fingerprint.rs",
+            "crates/franken-engine/src/bin/frankenctl.rs",
+            runtime,
+            helper,
+            core,
+        ];
+        if reverse {
+            files.reverse();
+        }
+        for file in files {
+            fs::write(root.join(file), if file == changed { "new" } else { "old" }).unwrap();
+        }
+        let mut digest = Sha256::new();
+        let mut watched = Vec::new();
+        build_fingerprint::update(&mut digest, root, |input| {
+            watched.push(input.to_owned());
+        })
+        .unwrap();
+        for file in files {
+            assert!(
+                watched.iter().any(|path| root.join(file).starts_with(path)),
+                "{file}"
+            );
+        }
+        digest.finalize()
+    };
+    let original = make("", false);
+    assert_eq!(original, make("", true));
+    for changed in [runtime, helper, core, "Cargo.lock"] {
+        assert_ne!(original, make(changed, true), "{changed}");
+    }
+}
 
 fn create_synthetic_workspace(root: &Path) {
     fs::create_dir_all(root.join("crates/franken-engine/src")).expect("create src dir");

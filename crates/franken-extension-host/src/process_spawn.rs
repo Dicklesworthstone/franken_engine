@@ -58,6 +58,8 @@ use std::os::unix::process::CommandExt;
 
 #[cfg(target_os = "linux")]
 mod trusted_system;
+#[cfg(target_os = "linux")]
+pub use trusted_system::TrustedSystemSnapshot;
 
 /// Capability a caller must present for every process operation.
 ///
@@ -913,6 +915,7 @@ impl ProcessSpawnPolicy {
                 None,
                 self.limits.max_executable_bytes,
                 &UnrestrictedProcessSpawnControl,
+                None,
             )?;
             self.allowed_executables
                 .insert(canonical_string.clone(), digest);
@@ -1178,6 +1181,8 @@ type ChildMap = BTreeMap<String, LifecycleChild>;
 /// even if the guest never sends `wait` or `kill`.
 pub struct NativeProcessSpawn {
     policy: ProcessSpawnPolicy,
+    #[cfg(target_os = "linux")]
+    system_ownership: Option<trusted_system::WorkerOwnership>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     cwd_root: File,
     scope: String,
@@ -1229,6 +1234,8 @@ impl NativeProcessSpawn {
             let cwd_root = open_working_directory_root(Path::new(&policy.jailed_cwd_root))?;
             Ok(Self {
                 policy,
+                #[cfg(target_os = "linux")]
+                system_ownership: None,
                 cwd_root,
                 scope: fresh_scope(),
                 next_handle: AtomicU64::new(0),
@@ -1237,6 +1244,19 @@ impl NativeProcessSpawn {
                 children: Arc::new(Mutex::new(BTreeMap::new())),
             })
         }
+    }
+
+    /// Install host ownership observations received on an authenticated
+    /// supervisor channel. Never accept this snapshot from guest inputs or
+    /// a policy file. Every launch rechecks the full path and signed digest.
+    #[cfg(target_os = "linux")]
+    pub fn new_with_host_snapshot(
+        policy: ProcessSpawnPolicy,
+        snapshot: TrustedSystemSnapshot,
+    ) -> Result<Self, ProcessSpawnError> {
+        let mut provider = Self::new(policy)?;
+        provider.system_ownership = Some(snapshot.activate(&provider.policy)?);
+        Ok(provider)
     }
 
     #[must_use]
@@ -1521,6 +1541,7 @@ impl NativeProcessSpawn {
                 Some(expected_digest),
                 self.policy.limits.max_executable_bytes,
                 control,
+                self.system_ownership.as_ref(),
             )?
             .0
         } else {

@@ -9795,16 +9795,9 @@ impl Heap {
         let Some(slot) = HeapChunk::slot_mut(&mut self.chunks, index) else {
             return false;
         };
-        if slot.object.properties.is_shaped() {
-            return slot
-                .object
-                .properties
-                .overwrite_ordinary_slot_static_ref(prop_slot, value);
-        }
-        let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
-            return false;
-        };
-        overwrite_static_slot_from_ref(existing, value)
+        slot.object
+            .properties
+            .overwrite_ordinary_slot_static_ref(prop_slot, value)
     }
 
     /// Single-lookup shape check + in-place static overwrite of an existing
@@ -9825,17 +9818,11 @@ impl Heap {
         if slot.shape_id.get() != expected_shape_id {
             return None;
         }
-        if slot.object.properties.is_shaped() {
-            return Some(
-                slot.object
-                    .properties
-                    .overwrite_ordinary_slot_static_ref(prop_slot, value),
-            );
-        }
-        let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
-            return Some(false);
-        };
-        Some(overwrite_static_slot_from_ref(existing, value))
+        Some(
+            slot.object
+                .properties
+                .overwrite_ordinary_slot_static_ref(prop_slot, value),
+        )
     }
 
     /// Overwrite an existing ordinary own-property slot in place (supporting

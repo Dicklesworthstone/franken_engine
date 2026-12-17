@@ -21,6 +21,7 @@
 //!   for cold/test callers via an on-demand `OnceLock` view invalidated on every
 //!   `&mut self` mutation.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -2303,6 +2304,17 @@ impl ObjectProperties {
         }
     }
 
+    /// Global IC hits usually read directly from an ordinary dictionary.
+    /// Keep its live value borrowed until the register writer actually needs
+    /// ownership. A shaped hit decodes just one slot, never the object's view.
+    #[inline(always)]
+    pub(super) fn read_ordinary_slot(&self, slot: usize) -> Option<Cow<'_, Value>> {
+        match &self.ordinary {
+            OrdinaryProps::Fallback(map) => map.get_ordinary_slot(slot).map(Cow::Borrowed),
+            _ => self.get_ordinary_slot_value(slot).map(Cow::Owned),
+        }
+    }
+
     /// Zero-branch 8-byte tagged read for shaped ordinary slots (returns `None`
     /// if the slot is in overflow or `Fallback`, letting caller fall back to
     /// `get_ordinary_slot_value`).
@@ -2488,7 +2500,10 @@ impl ObjectProperties {
                     false
                 }
             }
-            OrdinaryProps::Empty | OrdinaryProps::Fallback(_) => false,
+            OrdinaryProps::Fallback(map) => map
+                .get_ordinary_slot_mut(slot)
+                .is_some_and(|existing| super::overwrite_static_slot_from_ref(existing, value)),
+            OrdinaryProps::Empty => false,
         }
     }
 
@@ -4036,6 +4051,47 @@ mod tests {
             keys.iter().map(|k| Arc::new((*k).into())).collect(),
             vec![SHAPE_FLAG_DEFAULT_DATA; keys.len()],
         )
+    }
+
+    #[test]
+    fn dictionary_slot_reads_borrow_and_static_writes_refresh_the_combined_view() {
+        let text = Value::str("a string that cannot fit in a tagged word");
+        let child = Value::Object(super::super::ObjectId(17));
+        let mut props = ObjectProperties::with_ordinary_capacity(2);
+        assert_eq!(props.insert("first".into(), Value::Int(7)), None);
+        assert_eq!(props.insert("other".into(), text.clone()), None);
+        assert_eq!(props.insert_index(0, Value::Int(23)), None);
+        assert_eq!(props.view().get("first"), Some(&Value::Int(7)));
+        assert!(props.is_materialized_view_cached());
+        let OrdinaryProps::Fallback(map) = &props.ordinary else {
+            panic!("expected dictionary properties");
+        };
+        for slot in 0..2 {
+            let Some(Cow::Borrowed(live)) = props.read_ordinary_slot(slot) else {
+                panic!("slot {slot} was copied");
+            };
+            assert!(std::ptr::eq(live, map.get_ordinary_slot(slot).unwrap()));
+        }
+        assert!(props.read_ordinary_slot(2).is_none());
+        assert!(props.overwrite_ordinary_slot_static_ref(0, &child));
+        assert!(!props.is_materialized_view_cached());
+        assert_eq!(props.view().get("first"), Some(&child));
+        assert_eq!(props.view().get("0"), Some(&Value::Int(23)));
+        assert!(!props.overwrite_ordinary_slot_static_ref(1, &child));
+        assert!(!props.overwrite_ordinary_slot_static_ref(0, &text));
+        assert!(!props.overwrite_ordinary_slot_static_ref(2, &Value::Bool(true)));
+        assert_eq!(props.read_ordinary_slot(0).as_deref(), Some(&child));
+        assert_eq!(props.read_ordinary_slot(1).as_deref(), Some(&text));
+
+        let shaped = ObjectProperties::from_shaped_batch(
+            data_shape(&["first", "other"]),
+            &[("first", child.clone()), ("other", text.clone())],
+        )
+        .unwrap();
+        assert_eq!(shaped.read_ordinary_slot(0).as_deref(), Some(&child));
+        assert_eq!(shaped.read_ordinary_slot(1).as_deref(), Some(&text));
+        assert!(shaped.read_ordinary_slot(2).is_none());
+        assert!(!shaped.is_materialized_view_cached());
     }
 
     #[test]

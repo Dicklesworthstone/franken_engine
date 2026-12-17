@@ -5701,9 +5701,9 @@ impl InterpreterCore {
                             if let Some((cur_shape, obj)) =
                                 self.heap.value.get_with_shape(gid.0 as usize)
                                 && cur_shape == *global_shape_id
-                                && let Some(v_owned) = obj.properties.get_ordinary_slot_value(*slot)
+                                && let Some(value) = obj.properties.read_ordinary_slot(*slot)
                             {
-                                if write_scalar_from_ref!(dst, &v_owned) {
+                                if write_scalar_from_ref!(dst, value.as_ref()) {
                                     witness.fold_into_mode(witness_mode, &mut det_witness);
                                     // Global LoadName = 1 dispatch + 2 reflect_observe_selected_property ticks.
                                     exec_ticks += 3;
@@ -5711,9 +5711,9 @@ impl InterpreterCore {
                                     ip += 1;
                                     continue;
                                 }
-                                if fast_name_value(&v_owned) {
+                                if fast_name_value(value.as_ref()) {
                                     witness.fold_into_mode(witness_mode, &mut read_witness);
-                                    Some(v_owned)
+                                    Some(value.into_owned())
                                 } else {
                                     None
                                 }
@@ -18682,6 +18682,25 @@ mod tests {
              for(var i=0;i<32;i++){n+=v^i;}n;",
             Value::Int(-528),
             100_000,
+        );
+    }
+
+    #[test]
+    fn fast_tarjan_global_slot_reads_survive_value_changes_and_budget_exits() {
+        // The same LoadName site sees an integer, a string with owned
+        // storage, then an object. None of the writes adds a property.
+        assert_quantum_budgets(
+            r#"var x = 7, alias, result = 0, target = {value: 23};
+               for (var i = 0; i < 180; i++) {
+                   if (i === 50) x = "outside the inline string range";
+                   if (i === 110) x = target;
+                   alias = x;
+                   if (alias === 7) result += 1;
+                   else if (alias === target) result += alias.value;
+                   else result += alias.length;
+               }
+               result;"#,
+            50 + 60 * 31 + 70 * 23,
         );
     }
 

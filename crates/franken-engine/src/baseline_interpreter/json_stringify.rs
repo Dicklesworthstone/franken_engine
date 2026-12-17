@@ -54,14 +54,115 @@ struct RenderedGraph {
     scratch: u64,
     text: frankenengine_core::js_string::WeakJsString,
     single_string_frame: std::cell::OnceCell<ContentHash>,
+    parsed: Option<ParsedGraph>,
+}
+
+/// A fresh parse has its own layout, work and output reservations. Learn
+/// those only after actually rendering an untouched copy and comparing every
+/// byte with its source. Subsequent copies must come from the same live
+/// string and the same public, reviver-free ASCII parser.
+#[derive(Debug)]
+struct ParsedGraph {
+    root: PlainJsonRoot,
+    count: usize,
+    cost: Option<(u64, u64)>,
+}
+
+impl ParsedGraph {
+    fn unchanged(&self, heap: &Heap) -> bool {
+        let start = self.root.object.0 as usize;
+        let end = start + self.count;
+        let chunks = start / HEAP_CHUNK_SLOTS..=(end - 1) / HEAP_CHUNK_SLOTS;
+        heap.chunks.get(chunks).is_some_and(|range| {
+            range.iter().all(|slot| {
+                slot.as_ref()
+                    .is_some_and(|chunk| chunk.json_watch.get().is_some())
+            })
+        }) && (start..end).all(|index| {
+            // A full shape table can select a fallback representation on
+            // a later parse. That renderer can reserve different scratch
+            // and stop at different byte boundaries. Never reuse its cost.
+            heap.get(index).is_some_and(|object| {
+                let props = &object.properties;
+                if object.is_array {
+                    object.cached_dense_length.is_some() && !props.is_dense_sparse()
+                } else {
+                    !props.has_index_keys() && (props.is_shaped() || props.is_plain_empty())
+                }
+            })
+        })
+    }
 }
 
 impl Heap {
+    pub(super) fn watch_json_parse(
+        &self,
+        text: &JsString,
+        object: ObjectId,
+        start: usize,
+        (object_proto, array_proto): (ObjectId, ObjectId),
+        max_string_size: usize,
+    ) {
+        // The parser appends its complete tree after materializing the two
+        // prototypes. It never uses an existing object for a child. A pop
+        // or sweep invalidates the entire proof before any ID can be reused.
+        let count = self.len().saturating_sub(start);
+        if object.0 as usize != start
+            || !(1..=16_384).contains(&count)
+            || !(1024..=256 * 1024).contains(&text.len())
+        {
+            return;
+        }
+        let mut reuse = self.json_reuse.borrow_mut();
+        let Some(saved) = reuse.0.as_mut().filter(|saved| saved.text.is_owner(text)) else {
+            return;
+        };
+        let root = PlainJsonRoot {
+            object,
+            object_proto: Some(object_proto),
+            array_proto: Some(array_proto),
+            max_string_size,
+        };
+        let cost = saved.parsed.as_ref().and_then(|previous| {
+            let config = PlainJsonRoot {
+                object,
+                ..previous.root
+            };
+            if previous.count == count && config == root {
+                previous.cost
+            } else {
+                None
+            }
+        });
+        let end = self.len() - 1;
+        for index in start / HEAP_CHUNK_SLOTS..=end / HEAP_CHUNK_SLOTS {
+            let Some(chunk) = &self.chunks[index] else {
+                return;
+            };
+            let base = index * HEAP_CHUNK_SLOTS;
+            let mut lo = start.saturating_sub(base) as u16;
+            let hi = (end - base).min(HEAP_CHUNK_SLOTS - 1) as u16;
+            if saved.chunks.contains(&index) {
+                // Only the original tail chunk may overlap. Never re-arm a
+                // cleared watch: the original could already have changed.
+                let Some((original, _)) = chunk.json_watch.get() else {
+                    return;
+                };
+                lo = original;
+            }
+            chunk.json_watch.set(Some((lo, hi)));
+        }
+        saved.parsed = Some(ParsedGraph { root, count, cost });
+    }
+
     fn live_json_render(&self, root: PlainJsonRoot) -> Option<(JsString, u64, u64)> {
         let reuse = self.json_reuse.borrow();
         let saved = reuse.0.as_ref()?;
         if saved.root != root {
-            return None;
+            let parsed = saved.parsed.as_ref().filter(|parsed| parsed.root == root)?;
+            let (work, scratch) = parsed.cost?;
+            let text = saved.text.upgrade()?;
+            return parsed.unchanged(self).then_some((text, work, scratch));
         }
         let text = saved.text.upgrade()?;
         // All reachable IDs belonged to the heap at render time. A chunk
@@ -95,7 +196,7 @@ impl Heap {
         // Large results can be observed through a weak header too. Keep
         // the existing cap on comparing freshly rendered bytes across roots.
         let (text, weak, single_string_frame) = if rendered.len() <= 256 * 1024
-            && let Some(saved) = &reuse.0
+            && let Some(saved) = &mut reuse.0
             && saved.root != root
             && let Some(previous) = saved.text.upgrade()
             && previous.as_str() == Some(rendered.as_str())
@@ -106,6 +207,12 @@ impl Heap {
             // limit information. Only the text and its digest are shared:
             // the new graph needs its own range, work and scratch charges.
             if saved.root.object.0 < root.object.0 {
+                if let Some(parsed) = &mut saved.parsed
+                    && parsed.root == root
+                    && parsed.unchanged(self)
+                {
+                    parsed.cost = Some((work, scratch));
+                }
                 return previous;
             }
             (
@@ -133,6 +240,7 @@ impl Heap {
             scratch,
             text: weak,
             single_string_frame,
+            parsed: None,
         });
         text
     }
@@ -3787,6 +3895,235 @@ mod tests {
         let fresh = core.hostcall_arguments_hash(args);
         assert_ne!(fresh, digest);
         assert_eq!(fresh, oracle(&updated));
+        assert_accounted(&core);
+    }
+
+    fn parse_copy(core: &mut InterpreterCore, source: &JsString) -> ObjectId {
+        core.seed_register(0, Value::Str(source.clone())).unwrap();
+        let Value::Object(object) = core
+            .json_parse_builtin(None, RegRange { start: 0, count: 1 })
+            .expect("public JSON parse")
+        else {
+            panic!("expected an object");
+        };
+        object
+    }
+
+    fn plain_copy_fixture(
+        core: &mut InterpreterCore,
+        rows: usize,
+    ) -> (ObjectId, JsString, u64, u64) {
+        let row = r#"{"rate":7,"flags":["held",false],"amount":0.25}"#;
+        let expected = format!("[{}]", vec![row; rows].join(","));
+        let original = parse_copy(core, &JsString::from(expected.as_str()));
+        let Some(Value::Str(text)) = core
+            .try_fast_json_stringify_plain(&Value::Object(original))
+            .unwrap()
+        else {
+            panic!("plain source should render");
+        };
+        assert_eq!(text.as_str(), Some(expected.as_str()));
+        let copy = parse_copy(core, &text);
+        assert_ne!(original, copy);
+        {
+            let reuse = core.heap.json_reuse.borrow();
+            let parsed = reuse.0.as_ref().unwrap().parsed.as_ref().unwrap();
+            assert_eq!(parsed.root.object, copy);
+            assert!(parsed.cost.is_none());
+            assert!(core.heap.live_json_render(parsed.root).is_none());
+        }
+        let before = core.instructions_executed;
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&Value::Object(copy))
+                .unwrap(),
+            Some(Value::Str(text.clone()))
+        );
+        let reuse = core.heap.json_reuse.borrow();
+        let parsed = reuse.0.as_ref().unwrap().parsed.as_ref().unwrap();
+        let (work, scratch) = parsed.cost.expect("measured on an untouched parsed copy");
+        assert_eq!(work, core.instructions_executed - before);
+        assert!(scratch >= text.len() as u64);
+        (original, text, work, scratch)
+    }
+
+    #[test]
+    fn plain_json_fresh_parse_watches_all_new_slots_across_chunks() {
+        let mut core = core();
+        let (original, wire, work, scratch) = plain_copy_fixture(&mut core, 617);
+        let copy = parse_copy(&mut core, &wire);
+        let root = {
+            let reuse = core.heap.json_reuse.borrow();
+            reuse.0.as_ref().unwrap().parsed.as_ref().unwrap().root
+        };
+        assert_eq!(root.object, copy);
+        assert_eq!(
+            core.heap.live_json_render(root),
+            Some((wire.clone(), work, scratch))
+        );
+        let before = core.instructions_executed;
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&Value::Object(copy))
+                .unwrap(),
+            Some(Value::Str(wire.clone()))
+        );
+        assert_eq!(core.instructions_executed - before, work);
+        let Some(Value::Object(last)) = core.heap[copy.0 as usize].properties.get_index_value(616)
+        else {
+            panic!("last row missing");
+        };
+        core.mutate_heap(|heap| {
+            assert!(heap.overwrite_plain_ordinary_slot(last.0 as usize, 0, &Value::Int(8)));
+        });
+        assert!(core.heap.live_json_render(root).is_none());
+        let mut expected = wire.as_str().unwrap().to_string();
+        let last_amount = expected.rfind("\"rate\":7").unwrap() + 7;
+        expected.replace_range(last_amount..last_amount + 1, "8");
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&Value::Object(copy))
+                .unwrap(),
+            Some(Value::str(expected))
+        );
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&Value::Object(original))
+                .unwrap(),
+            Some(Value::Str(wire))
+        );
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_fresh_parse_handles_shared_chunks_labels_and_live_prototypes() {
+        let mut core = core();
+        let (original, wire, _, _) = plain_copy_fixture(&mut core, 27);
+        let copy = parse_copy(&mut core, &wire);
+        assert_eq!(
+            copy.0 as usize / HEAP_CHUNK_SLOTS,
+            original.0 as usize / HEAP_CHUNK_SLOTS
+        );
+        let root = core.heap.json_reuse.borrow().0.as_ref().unwrap().root;
+        assert!(core.heap.live_json_render(root).is_some());
+        core.mutate_heap(|heap| {
+            assert!(heap.overwrite_plain_dense_index(original.0 as usize, 0, Value::Null));
+        });
+        assert!(core.heap.live_json_render(root).is_none());
+        let next = parse_copy(&mut core, &wire);
+        assert_ne!(copy, next);
+        assert!(core.heap.live_json_render(root).is_none());
+        let expected = wire.as_str().unwrap().replacen(
+            r#"{"rate":7,"flags":["held",false],"amount":0.25}"#,
+            "null",
+            1,
+        );
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&Value::Object(original))
+                .unwrap(),
+            Some(Value::str(expected))
+        );
+
+        let (_, text, _, _) = plain_copy_fixture(&mut core, 31);
+        let fresh = parse_copy(&mut core, &text);
+        let input = Value::Object(fresh);
+        core.seed_register(0, input.clone()).unwrap();
+        core.set_register_label(0, Label::Secret).unwrap();
+        assert_eq!(stringify(&mut core).unwrap(), Value::Str(text.clone()));
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        core.set_register_label(0, Label::Public).unwrap();
+        core.clear_pending_hostcall_result_label();
+        let proto = core.ensure_builtin_prototype("Object").unwrap();
+        core.set_object_property(proto, "toJSON".into(), Value::Undefined)
+            .unwrap();
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        core.mutate_heap(|heap| heap.sweep(|_| true, |_, _| {}));
+        assert!(core.heap.json_reuse.borrow().0.is_none());
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_fresh_parse_requires_the_same_live_source_and_untouched_first_copy() {
+        let mut core = core();
+        let raw = format!("[{}]", vec!["7"; 600].join(","));
+        let original = parse_copy(&mut core, &JsString::from(raw.as_str()));
+        let Some(Value::Str(text)) = core
+            .try_fast_json_stringify_plain(&Value::Object(original))
+            .unwrap()
+        else {
+            panic!("expected plain array text");
+        };
+        let detached = parse_copy(&mut core, &JsString::from(raw.as_str()));
+        assert_ne!(detached, original);
+        {
+            let reuse = core.heap.json_reuse.borrow();
+            assert!(reuse.0.as_ref().unwrap().parsed.is_none());
+        }
+        let changed = parse_copy(&mut core, &text);
+        core.mutate_heap(|heap| {
+            assert!(heap.overwrite_plain_dense_index(changed.0 as usize, 2, Value::Int(3)));
+            assert!(heap.overwrite_plain_dense_index(changed.0 as usize, 2, Value::Int(7)));
+        });
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&Value::Object(changed))
+                .unwrap(),
+            Some(Value::Str(text.clone()))
+        );
+        {
+            let reuse = core.heap.json_reuse.borrow();
+            let copy = reuse.0.as_ref().unwrap().parsed.as_ref().unwrap();
+            assert_eq!(copy.root.object, changed);
+            assert!(copy.cost.is_none());
+        }
+        let fresh = parse_copy(&mut core, &text);
+        let weak = {
+            let reuse = core.heap.json_reuse.borrow();
+            reuse.0.as_ref().unwrap().text.clone()
+        };
+        core.seed_register(0, Value::Object(fresh)).unwrap();
+        drop(text);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(stringify(&mut core).unwrap(), Value::str(raw));
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_fresh_parse_preserves_every_work_cut_and_temporary_admission() {
+        use crate::baseline_interpreter::json_parse::CANCEL_BEFORE_JSON_WORK;
+
+        let mut core = core();
+        let (_, text, work, scratch) = plain_copy_fixture(&mut core, 25);
+        let value = Value::Object(parse_copy(&mut core, &text));
+        let saved_limit = core.config.instruction_budget;
+        for cut in 0..work {
+            let before = core.instructions_executed;
+            core.config.instruction_budget = before + cut;
+            assert!(matches!(
+                core.try_fast_json_stringify_plain(&value),
+                Err(InterpreterError::BudgetExhausted { executed, budget })
+                    if executed == before + cut && budget == executed
+            ));
+            core.config.instruction_budget = saved_limit;
+            let before = core.instructions_executed;
+            core.config.cancellation_token = Some(CancellationToken::new());
+            CANCEL_BEFORE_JSON_WORK.set(Some(before + cut));
+            let result = core.try_fast_json_stringify_plain(&value);
+            CANCEL_BEFORE_JSON_WORK.set(None);
+            core.config.cancellation_token = None;
+            assert_eq!(result, Err(InterpreterError::Cancelled));
+            assert_eq!(core.instructions_executed, before + cut);
+            assert_accounted(&core);
+        }
+        let limit = core.estimated_memory_bytes() + scratch + text.len() as u64;
+        core.config.max_total_memory_bytes = limit;
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&value).unwrap(),
+            Some(Value::Str(text.clone()))
+        );
+        core.config.max_total_memory_bytes = limit - 1;
+        let before = core.instructions_executed;
+        assert_eq!(core.try_fast_json_stringify_plain(&value).unwrap(), None);
+        let spent = core.instructions_executed - before;
+        *core.heap.json_reuse.borrow_mut() = PlainJsonReuse::default();
+        let before = core.instructions_executed;
+        assert_eq!(core.try_fast_json_stringify_plain(&value).unwrap(), None);
+        assert_eq!(core.instructions_executed - before, spent);
         assert_accounted(&core);
     }
 

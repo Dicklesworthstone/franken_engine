@@ -283,7 +283,20 @@ impl InterpreterCore {
             let heap_checkpoint = self.heap.len();
             let memory_checkpoint = self.estimated_memory_bytes;
             match self.try_json_parse_ascii_document(ascii_text, protos) {
-                Ok(Some(value)) => return Ok(value),
+                Ok(Some(value)) => {
+                    if let Value::Object(object) = &value
+                        && let Some(prototypes) = protos
+                    {
+                        self.heap.watch_json_parse(
+                            &text,
+                            *object,
+                            heap_checkpoint,
+                            prototypes,
+                            self.config.max_string_size,
+                        );
+                    }
+                    return Ok(value);
+                }
                 Ok(None) => {
                     self.rollback_json_parse(heap_checkpoint, memory_checkpoint);
                 }

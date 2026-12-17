@@ -10547,9 +10547,14 @@ pub(super) fn process_spawn_request_label(inputs: &[FlowValue]) -> Label {
 /// unrelated siblings inside the same container.
 #[derive(Clone, Debug, Default)]
 pub(super) struct CellAliasGraph {
-    cell_to_id: BTreeMap<CanonicalCell, u32>,
+    // Flow passes revisit the same low-numbered root bindings and arcs.
+    // Keep these lookups direct without allocating by an untrusted ID.
+    // Only the indexes are split: all traversals still follow insertion order.
+    root_ids: Vec<Option<u32>>,
+    sparse_ids: BTreeMap<CanonicalCell, u32>,
     id_to_cell: Vec<CanonicalCell>,
-    edges: BTreeSet<(u32, u32)>,
+    edge_rows: Vec<u128>,
+    sparse_edges: BTreeSet<(u32, u32)>,
     contains: Vec<Vec<u32>>,
     contained_by: Vec<Vec<u32>>,
     /// Downward-closed monotonic propagation floor: when
@@ -10570,14 +10575,41 @@ pub(super) struct CellAliasGraph {
 }
 
 impl CellAliasGraph {
+    const fn root_slot((scope, binding): CanonicalCell) -> Option<usize> {
+        if scope == 0 && binding < u128::BITS {
+            Some(binding as usize)
+        } else {
+            None
+        }
+    }
+
+    fn cell_id(&self, cell: CanonicalCell) -> Option<u32> {
+        match Self::root_slot(cell) {
+            Some(index) => self.root_ids.get(index).copied().flatten(),
+            None => self.sparse_ids.get(&cell).copied(),
+        }
+    }
+
     fn intern(&mut self, cell: CanonicalCell, labels: &BTreeMap<CanonicalCell, Label>) -> u32 {
-        let entry = match self.cell_to_id.entry(cell) {
-            std::collections::btree_map::Entry::Occupied(entry) => return *entry.get(),
-            std::collections::btree_map::Entry::Vacant(entry) => entry,
+        let next_id = || {
+            u32::try_from(self.id_to_cell.len()).expect("alias graph cell count exceeds u32::MAX")
         };
-        let id =
-            u32::try_from(self.id_to_cell.len()).expect("alias graph cell count exceeds u32::MAX");
-        entry.insert(id);
+        let id = if let Some(index) = Self::root_slot(cell) {
+            if self.root_ids.len() <= index {
+                self.root_ids.resize(index + 1, None);
+            }
+            if let Some(id) = self.root_ids[index] {
+                return id;
+            }
+            let id = next_id();
+            self.root_ids[index] = Some(id);
+            id
+        } else {
+            match self.sparse_ids.entry(cell) {
+                std::collections::btree_map::Entry::Occupied(entry) => return *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(next_id()),
+            }
+        };
         self.id_to_cell.push(cell);
         self.contains.push(Vec::new());
         self.contained_by.push(Vec::new());
@@ -10700,7 +10732,20 @@ impl CellAliasGraph {
     }
 
     fn add_edge(&mut self, c_id: u32, m_id: u32) -> bool {
-        if !self.edges.insert((c_id, m_id)) {
+        // These are interned IDs, independent of binding number and scope.
+        // Allocate at most 128 rows (2 KiB) and never truncate a sparse ID.
+        if c_id < u128::BITS && m_id < u128::BITS {
+            let index = c_id as usize;
+            if self.edge_rows.len() <= index {
+                self.edge_rows.resize(index + 1, 0);
+            }
+            let row = &mut self.edge_rows[index];
+            let bit = 1_u128 << m_id;
+            if *row & bit != 0 {
+                return false;
+            }
+            *row |= bit;
+        } else if !self.sparse_edges.insert((c_id, m_id)) {
             return false;
         }
         self.contains[c_id as usize].push(m_id);
@@ -10741,7 +10786,7 @@ impl CellAliasGraph {
             if predicate(cell) {
                 return true;
             }
-            if let Some(&id) = self.cell_to_id.get(&cell) {
+            if let Some(id) = self.cell_id(cell) {
                 let stamp = *down_stamp.get_or_insert_with(|| self.next_visit_stamp());
                 if self.visit_marks[id as usize] != stamp {
                     self.visit_marks[id as usize] = stamp;
@@ -10808,7 +10853,7 @@ impl CellAliasGraph {
         let mut down_queue = Vec::new();
         let mut down_stamp: Option<u32> = None;
         for &cell in target_origins.iter().chain(target_contained.iter()) {
-            let Some(&id) = self.cell_to_id.get(&cell) else {
+            let Some(id) = self.cell_id(cell) else {
                 changed |= join_cell_label(cell_labels, cell, label);
                 continue;
             };
@@ -20972,6 +21017,100 @@ mod cell_alias_graph_tests {
     }
 
     #[test]
+    fn cell_alias_indexes_preserve_sparse_scope_and_ordered_directed_edges() {
+        let mut graph = CellAliasGraph::default();
+        let labels = BTreeMap::new();
+        let mut cells = vec![
+            (usize::MAX, u32::MAX),
+            (0, 127),
+            (0, 128),
+            (0, u32::MAX),
+            (3, 0),
+            (3, 127),
+        ];
+        cells.extend((0..127).rev().map(|binding| (0, binding)));
+        cells.extend((0..19).map(|binding| (1, binding)));
+        for (index, &cell) in cells.iter().enumerate() {
+            assert_eq!(graph.cell_id(cell), None);
+            assert_eq!(graph.intern(cell, &labels) as usize, index);
+        }
+        assert_eq!(graph.id_to_cell, cells);
+        assert_eq!(graph.root_ids.len(), 128);
+        assert_eq!(graph.sparse_ids.len(), cells.len() - 128);
+
+        // A separate ordered set models membership. A permuted visit order
+        // catches changes to traversal, including both 127 -> 128 and its
+        // reverse, and sparse bindings interned *before* low-numbered ones.
+        let mut seen = BTreeSet::new();
+        let mut forward = vec![Vec::new(); cells.len()];
+        let mut reverse = forward.clone();
+        for pass in 0..2 {
+            for i in 0..cells.len() {
+                for step in 0..cells.len() {
+                    let j = (i + step * 53 + pass) % cells.len();
+                    let expected = i != j && seen.insert((i, j));
+                    assert_eq!(
+                        graph.add_contains(cells[i], cells[j], &labels),
+                        expected,
+                        "pass {pass}, arc {i} -> {j}"
+                    );
+                    if expected {
+                        forward[i].push(u32::try_from(j).unwrap());
+                        reverse[j].push(u32::try_from(i).unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(graph.edge_rows.len(), 128);
+        assert_eq!(graph.sparse_edges.len(), seen.len() - 128 * 127);
+        assert_eq!(graph.contains, forward);
+        assert_eq!(graph.contained_by, reverse);
+        assert_eq!(graph.id_to_cell, cells);
+    }
+
+    #[test]
+    fn cell_alias_cross_index_mutations_reach_ancestors_but_not_siblings() {
+        let mut graph = CellAliasGraph::default();
+        let mut labels = BTreeMap::new();
+        let none = BTreeSet::new();
+        let container = (0, 127);
+        let sibling = (0, 128);
+        let alias = (usize::MAX, 127);
+        let child = (0, u32::MAX);
+        let observer = (3, 0);
+        for id in 0..125 {
+            graph.intern((2, id), &labels);
+        }
+        assert!(graph.add_contains(container, sibling, &labels));
+        assert!(graph.add_exact_alias(alias, child, &labels));
+        assert_eq!(graph.cell_id(alias), Some(127));
+        assert_eq!(graph.cell_id(child), Some(128));
+        assert!(graph.add_contains(container, child, &labels));
+        assert!(!graph.add_exact_alias(child, alias, &labels));
+        let target = BTreeSet::from([alias]);
+        let mut visited = BTreeSet::new();
+        assert!(!graph.reachable_for_mutation_any(&target, &none, |cell| {
+            visited.insert(cell);
+            false
+        }));
+        assert_eq!(visited, BTreeSet::from([container, child, alias]));
+        assert!(graph.taint_mutated_pair(&target, &none, &Label::Public, &mut labels));
+        assert!(!graph.taint_mutated_pair(&target, &none, &Label::Public, &mut labels));
+        assert!(graph.add_contains(observer, alias, &labels));
+        assert!(graph.taint_mutated_pair(&target, &none, &Label::Public, &mut labels));
+        assert!(graph.taint_mutated_pair(&none, &target, &Label::Secret, &mut labels));
+        assert_eq!(
+            labels,
+            BTreeMap::from([
+                (container, Label::Secret),
+                (alias, Label::Secret),
+                (child, Label::Secret),
+                (observer, Label::Secret),
+            ])
+        );
+    }
+
+    #[test]
     fn cell_alias_graph_joining_initialized_aliases_preserves_the_component_floor() {
         let mut graph = CellAliasGraph::default();
         let root = (0, 0);
@@ -21020,7 +21159,7 @@ mod cell_alias_graph_tests {
         assert!(graph.add_exact_alias(a, b, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
         assert!(graph.add_contains(parent, b, &labels));
-        let a_id = graph.cell_to_id[&a] as usize;
+        let a_id = graph.cell_id(a).expect("interned alias") as usize;
         assert_eq!(graph.clamp_marks[a_id], 1);
         assert_eq!(graph.propagated_taint[a_id], None);
 

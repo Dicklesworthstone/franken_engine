@@ -28,6 +28,7 @@ thread_local! {
     static RUN_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static MIXED_RECORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static MIXED_SCALARS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
+    static MIXED_CHILD_ARRAYS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static LITERAL_KEYS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
 }
 
@@ -85,8 +86,24 @@ fn match_literal_json_key<'a>(text: &'a str, pos: &mut usize, key: &str) -> Opti
 }
 
 // Only one unpublished row can hold a batch, regardless of nesting depth.
-// Descendants use the regular frames, including their original work charges.
+// Descendants other than complete short arrays use regular frames.
 type MixedRecord = (ObjectId, ShapeSlotsOverflow);
+
+struct MemberPrediction<'a> {
+    literal_keys: Option<&'a ShapeDescriptor>,
+    // Absent when a child would have to grow the ordinary frame stack.
+    array_proto: Option<ObjectId>,
+}
+
+#[cfg(test)]
+fn count_short_array(direct: bool, values: &[TaggedVal]) {
+    if direct {
+        DIRECT_ARRAYS.set(DIRECT_ARRAYS.get().map(|n| n + 1));
+    }
+    if !values.iter().any(|tag| tag.is_smi() || tag.is_f64()) {
+        INLINE_ARRAYS.set(INLINE_ARRAYS.get().map(|n| n + 1));
+    }
+}
 
 enum Container {
     Array {
@@ -174,7 +191,7 @@ impl InterpreterCore {
                         let (object, ready) = if direct_array
                             && let Some((next, len)) = array_run
                             && let Some(id) =
-                                self.try_alloc_short_json_array(array_proto, &fields[..len])?
+                                self.try_alloc_short_json_array(array_proto, &fields[..len], false)?
                         {
                             (id, Some(next))
                         } else if array {
@@ -261,14 +278,7 @@ impl InterpreterCore {
                                     }
                                 }
                                 #[cfg(test)]
-                                {
-                                    if ready.is_some() {
-                                        DIRECT_ARRAYS.set(DIRECT_ARRAYS.get().map(|n| n + 1));
-                                    }
-                                    if !values.iter().any(|tag| tag.is_smi() || tag.is_f64()) {
-                                        INLINE_ARRAYS.set(INLINE_ARRAYS.get().map(|n| n + 1));
-                                    }
-                                }
+                                count_short_array(ready.is_some(), values);
                                 pos = next;
                                 Inline(TaggedVal::from_object_id(object))
                             } else if let Some((shape, false)) = record_shape.as_ref()
@@ -310,13 +320,19 @@ impl InterpreterCore {
                                     let mut fields = ShapeSlotsOverflow::for_batch(Arc::clone(
                                         &shape.descriptor,
                                     ));
-                                    let Some(pending) = self.consume_mixed_json_scalars(
+                                    // The row itself has reserved but not yet
+                                    // pushed its frame. A child needs one more.
+                                    let spare = frames.len() + 1 < frames.capacity();
+                                    let Some(pending) = self.consume_mixed_json_members(
                                         text,
                                         &mut pos,
                                         &mut retained,
                                         key,
                                         &mut fields,
-                                        literal_keys,
+                                        MemberPrediction {
+                                            literal_keys,
+                                            array_proto: spare.then_some(array_proto),
+                                        },
                                     )?
                                     else {
                                         return Ok(None);
@@ -494,13 +510,18 @@ impl InterpreterCore {
                                     return Ok(None);
                                 };
                                 if let Some((_, fields)) = active {
-                                    let Some(pending) = self.consume_mixed_json_scalars(
+                                    let Some(pending) = self.consume_mixed_json_members(
                                         text,
                                         &mut pos,
                                         &mut retained,
                                         next_key,
                                         fields,
-                                        literal_keys,
+                                        MemberPrediction {
+                                            literal_keys,
+                                            array_proto: protos
+                                                .filter(|_| room_for_child)
+                                                .map(|p| p.1),
+                                        },
                                     )?
                                     else {
                                         return Ok(None);
@@ -659,27 +680,30 @@ impl InterpreterCore {
         Some((JsonRecordShape::learn(Arc::clone(shape)), mixed))
     }
 
-    /// Stay in the unpublished row for adjacent primitive values. The last
-    /// member, child containers, decoded keys and any layout change resume at
-    /// the ordinary frame with its pending key and original input position.
-    fn consume_mixed_json_scalars<'a>(
+    /// Keep adjacent primitives and complete short arrays in the unpublished
+    /// row. Leave the last member, unrecognized children, decoded keys and
+    /// layout changes at the pending key for ordinary frame traversal.
+    fn consume_mixed_json_members<'a>(
         &mut self,
         text: &'a str,
         pos: &mut usize,
         retained: &mut u64,
         mut key: Cow<'a, str>,
         fields: &mut ShapeSlotsOverflow,
-        literal_keys: Option<&ShapeDescriptor>,
+        prediction: MemberPrediction<'_>,
     ) -> Result<Option<Cow<'a, str>>, InterpreterError> {
         #[cfg(test)]
         if MIXED_SCALARS.get().is_none() {
             return Ok(Some(key));
         }
-        let bytes = text.as_bytes();
         let max_mem = self.config.max_total_memory_bytes;
         // A failed prediction cannot scan an arbitrarily large value twice.
         // Require the comma inside this same window before committing a field.
-        let probe = &bytes[..pos.saturating_add(INLINE_RECORD_BYTES).min(bytes.len())];
+        let Some(window) = text.get(..pos.saturating_add(INLINE_RECORD_BYTES).min(text.len()))
+        else {
+            return Ok(Some(key));
+        };
+        let probe = window.as_bytes();
         while let Cow::Borrowed(name) = key {
             let index = fields.slots.len();
             if index + 1 >= fields.shape.len() || fields.shape.key_at(index) != Some(name) {
@@ -687,6 +711,39 @@ impl InterpreterCore {
             }
             let mut end = *pos;
             let value = match probe.get(end) {
+                Some(b'[') => {
+                    #[cfg(test)]
+                    if MIXED_CHILD_ARRAYS.get().is_none() || DIRECT_ARRAYS.get().is_none() {
+                        break;
+                    }
+                    let Some(prototype) = prediction.array_proto else {
+                        break;
+                    };
+                    let mut tags = [TaggedVal::UNDEFINED; INLINE_RECORD_FIELDS];
+                    let Some((next, len)) =
+                        Self::match_inline_json_array(window, end + 1, &mut tags)
+                    else {
+                        break;
+                    };
+                    if probe.get(next) != Some(&b',') {
+                        break;
+                    }
+                    let Some(values) = tags.get(..len) else {
+                        break;
+                    };
+                    let Some(child) = self.try_alloc_short_json_array(prototype, values, true)?
+                    else {
+                        break;
+                    };
+                    for _ in 0..len {
+                        self.json_charge_work()?;
+                        self.json_charge_work()?;
+                    }
+                    #[cfg(test)]
+                    count_short_array(true, values);
+                    end = next;
+                    Value::Object(child)
+                }
                 Some(b'"') => {
                     let Some(raw) = Self::json_parse_ascii_raw_str(text, probe, &mut end) else {
                         break;
@@ -707,9 +764,12 @@ impl InterpreterCore {
                 }
                 _ => break,
             };
-            // Same visit and attachment checkpoints as the frame path. Keep
-            // both the conservative admission and exact overflow byte check.
-            self.json_charge_work()?;
+            // The array path already charged its visit before allocation.
+            // Its attachment still belongs to this record, just like a scalar.
+            let scalar = !matches!(value, Value::Object(_));
+            if scalar {
+                self.json_charge_work()?;
+            }
             self.json_charge_work()?;
             let peak = json_member_admission_bytes(Self::estimate_value_bytes(&value));
             if self.memory_request_exceeds_budget(
@@ -726,9 +786,15 @@ impl InterpreterCore {
                 return Ok(None);
             }
             #[cfg(test)]
-            MIXED_SCALARS.set(MIXED_SCALARS.get().map(|n| n + 1));
+            if scalar {
+                MIXED_SCALARS.set(MIXED_SCALARS.get().map(|n| n + 1));
+            } else {
+                MIXED_CHILD_ARRAYS.set(MIXED_CHILD_ARRAYS.get().map(|n| n + 1));
+            }
             *pos = end + 1;
-            let expected = literal_keys.and_then(|shape| shape.key_at(fields.slots.len()));
+            let expected = prediction
+                .literal_keys
+                .and_then(|shape| shape.key_at(fields.slots.len()));
             let Some(next) = self.json_parse_ascii_member_key(text, pos, retained, expected)?
             else {
                 return Ok(None);
@@ -2305,6 +2371,134 @@ mod tests {
     fn short_arrays_poll_every_visit_and_attachment_and_roll_back_at_limits() {
         let text = r#"[true,false,null,"a","b","abcdef","c",""]"#;
         assert_json_scalar_limits(&INLINE_ARRAYS, text, 2 + 2 * 8, 1);
+    }
+
+    #[test]
+    fn mixed_child_arrays_preserve_visits_and_allocation_order() {
+        let text =
+            r#"[{"x":[1,2],"y":false,"z":[0],"q":9},{"x":[2,1],"y":null,"z":["b",-0],"q":true}]"#;
+        // Two row allocations, four members per row, seven array elements.
+        assert_json_scalar_limits(&MIXED_CHILD_ARRAYS, text, 2 + 2 * (2 + 8) + 2 * 7, 2);
+        for additional in 0..=7 {
+            let (core, result, hits) = compare_records(
+                &MIXED_CHILD_ARRAYS,
+                text,
+                u64::MAX,
+                u64::MAX,
+                None,
+                |core| {
+                    core.config.max_heap_objects = core.heap_object_count_u32() + additional;
+                    core.profiling_data = Some(crate::profiling::Profiler::new(Default::default()));
+                },
+            );
+            let stats = core
+                .profiling_data
+                .as_ref()
+                .unwrap()
+                .generate_report("nested members".into())
+                .memory_stats;
+            assert_eq!(
+                stats.total_bytes_allocated,
+                u64::from(additional) * MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+            );
+            if additional < 7 {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(hits, 2);
+                assert_eq!(stats.objects_allocated, 2);
+                assert_eq!(stats.arrays_allocated, 5);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_child_arrays_keep_distinct_mutable_slots_and_overflow_fields() {
+        let text = r#"[{"name":"first item","a":[1],"b":[2],"n":1},{"name":"second item","a":[0.5,-0],"b":[0.5,-0],"n":2}]"#;
+        let (mut core, result, hits) =
+            compare_records(&MIXED_CHILD_ARRAYS, text, u64::MAX, u64::MAX, None, |_| {});
+        assert_eq!(hits, 2);
+        let Value::Object(root) = result.unwrap() else {
+            panic!("expected rows");
+        };
+        let rows = &core.heap[root.0 as usize].properties;
+        let Some(Value::Object(second)) = rows.get_index_value(1) else {
+            panic!("expected second row");
+        };
+        let row = &core.heap[second.0 as usize].properties;
+        assert_eq!(row.get_value("name"), Some(Value::str("second item")));
+        assert_eq!(row.get_value("n"), Some(Value::Int(2)));
+        let (Some(Value::Object(a)), Some(Value::Object(b))) =
+            (row.get_value("a"), row.get_value("b"))
+        else {
+            panic!("missing array members");
+        };
+        assert_eq!(a.0, second.0 + 1);
+        assert_eq!(b.0, a.0 + 1);
+        core.set_object_property(a, "1".into(), Value::Int(5))
+            .unwrap();
+        assert_eq!(
+            core.heap[a.0 as usize].properties.get_index_value(1),
+            Some(Value::Int(5))
+        );
+        let sibling = &core.heap[b.0 as usize].properties;
+        assert_eq!(sibling.get_value("length"), Some(Value::Int(2)));
+        let Some(Value::Float(value)) = sibling.get_index_value(1) else {
+            panic!("mutation leaked to sibling");
+        };
+        assert!(value.is_negative_zero());
+    }
+
+    #[test]
+    fn mixed_child_arrays_resume_on_growth_and_noncompact_values() {
+        let first = r#"{"x":[0],"y":1}"#;
+        for (next, expected) in [
+            (r#"{"x":[1,2],"y":2}"#, 1),
+            (r#"{"x":[1,2],"x":7,"y":false}"#, 1),
+            (r#"{"x":[],"y":true}"#, 0),
+            (r#"{"x":[1.0,3],"y":null}"#, 0),
+            (r#"{"x":[1, 2],"y":3}"#, 0),
+            (r#"{"x":[1] ,"y":3}"#, 0),
+            (r#"{"x":["\u0031"],"y":2}"#, 0),
+            (r#"{"x":[[1]],"y":2}"#, 0),
+            (r#"{"x":[1,2,3,4,5,6,7,8,9],"y":3}"#, 0),
+            (r#"{"x":[1]}"#, 0),
+        ] {
+            let text = format!("[{first},{next}]");
+            let (_, result, hits) =
+                compare_records(&MIXED_CHILD_ARRAYS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok(), "{text}: {result:?}");
+            assert_eq!(hits, expected, "{text}");
+        }
+        // With six additional frames the child needs slot nine. Its visits
+        // must stay on the ordinary path until frame growth is admitted.
+        for (depth, expected) in [(5, 1), (6, 0), (7, 1)] {
+            let text = format!(
+                "[{first},{}{first}{}]",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            );
+            let (_, result, hits) =
+                compare_records(&MIXED_CHILD_ARRAYS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok(), "{text}");
+            assert_eq!(hits, expected, "{text}");
+        }
+        for (tail, from_end, hits) in [("[2,]", 3, 0), ("[2]x", 3, 0), ("[2],\"y\":", 2, 1)] {
+            let text = format!("[{first},{{\"x\":{tail}}}]");
+            let (_, result, actual) = compare_records(
+                &MIXED_CHILD_ARRAYS,
+                &text,
+                u64::MAX,
+                u64::MAX,
+                Some(text.len() - from_end),
+                |_| {},
+            );
+            assert!(result.is_err());
+            assert_eq!(actual, hits, "{text}");
+        }
     }
 
     #[test]

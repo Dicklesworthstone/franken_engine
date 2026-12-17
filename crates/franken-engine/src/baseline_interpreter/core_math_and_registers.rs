@@ -8383,6 +8383,7 @@ impl InterpreterCore {
         &mut self,
         prototype: ObjectId,
         values: &[TaggedVal],
+        visit_pending: bool,
     ) -> Result<Option<ObjectId>, InterpreterError> {
         let Some(shape) = self.shape_table.cached_dense_array_with_length() else {
             return Ok(None);
@@ -8414,6 +8415,13 @@ impl InterpreterCore {
             return Ok(None);
         };
         debug_assert_eq!(properties.estimated_bytes(), field_bytes);
+        // The document loop charged its visit before matching '['. A
+        // speculative record member must wait until no refusal is possible,
+        // then poll immediately before the same allocation. Errors after
+        // this point abort the document, never retry the member.
+        if visit_pending {
+            self.json_charge_work()?;
+        }
         self.alloc_plain_slot(true, field_bytes, |heap| {
             heap.push_slot_with(|| {
                 let mut object = HeapObject::new_plain(properties, Some(prototype), None, true);

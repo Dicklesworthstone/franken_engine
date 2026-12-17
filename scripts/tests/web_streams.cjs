@@ -714,6 +714,148 @@ test('writable start, strategy and lock failures do not fabricate success', asyn
     const s=new api.WritableStream(),writer=s.getWriter();assert.throws(()=>s.getWriter(),TypeError);await assert.rejects(s.close(),TypeError);await assert.rejects(s.abort(),TypeError);writer.releaseLock();await s.close();
   }
 });
+test('stream requests do not depend on the public Promise.withResolvers static', async () => {
+  const context = vm.createContext({AbortController, AbortSignal, EventTarget});
+  vm.runInContext(`Object.defineProperty(Promise, 'withResolvers', {
+    get() { throw new Error('unexpected promise factory lookup'); }
+  })`, context);
+  const api = vm.runInContext(source, context);
+  let push;
+  const reader = new api.ReadableStream({ start(c) { push = c; } }).getReader();
+  const next = reader.read();
+  push.enqueue(14);
+  push.close();
+  const values = [];
+  const writer = new api.WritableStream({ write(n) { values.push(n); } }).getWriter();
+  await writer.write((await next).value);
+  await writer.close();
+  assert.equal((await reader.read()).done, true);
+  assert.deepEqual(values, [14]);
+  reader.releaseLock();
+  writer.releaseLock();
+});
+test('writer.ready survives unobserved pressure cycles, close and a replacement writer', async () => {
+  for (const api of [reference, candidate()]) {
+    const pending = [], events = [];
+    const sink = {
+      write(value, controller) {
+        assert.equal(this, sink);
+        assert.equal(arguments.length, 2);
+        assert(controller instanceof api.WritableStreamDefaultController);
+        const step = deferred();
+        pending.push(step);
+        events.push(value);
+        return step.promise;
+      },
+    };
+    Object.defineProperty(sink.write, 'call', {get() { throw Error('unexpected .call'); }});
+    const stream = new api.WritableStream(sink);
+    const first = stream.getWriter();
+    const initial = first.ready;
+    await initial;
+    const a = first.write(undefined);
+    const pressure = first.ready;
+    assert.notEqual(pressure, initial);
+    assert.equal(first.ready, pressure);
+    pending[0].resolve();
+    await Promise.all([pressure, a]);
+    assert.equal(first.ready, pressure);
+
+    const b = first.write(2);
+    pending[1].resolve();
+    await b;
+    const after = first.ready;
+    assert.notEqual(after, pressure);
+    assert.equal(first.ready, after);
+    await after;
+
+    const c = first.write(3);
+    first.releaseLock();
+    await assert.rejects(first.ready, TypeError);
+    await assert.rejects(first.closed, TypeError);
+    const replacement = stream.getWriter();
+    let free = false;
+    const ready = replacement.ready.then(() => { free = true; });
+    await ticks();
+    assert.equal(free, false);
+    pending[2].resolve();
+    await Promise.all([c, ready]);
+    assert.equal(free, true);
+    const d = replacement.write(4);
+    const closing = replacement.close();
+    const final = replacement.ready;
+    assert.equal(final, replacement.ready);
+    await final;
+    pending[3].resolve();
+    await Promise.all([d, closing, replacement.closed]);
+    replacement.releaseLock();
+    assert.deepEqual(events, [undefined, 2, 3, 4]);
+    assert.equal(stream.locked, false);
+  }
+});
+test('late ready observation keeps an error even if the current write succeeds', async () => {
+  for (const api of [reference, candidate()]) {
+    const failure = { reason: 'downstream close' };
+    const finished = deferred();
+    let controller;
+    const stream = new api.WritableStream({
+      write(chunk, control) { controller = control; return finished.promise; },
+    });
+    const w = stream.getWriter();
+    await w.ready;
+    const write = w.write('drain');
+    controller.error(failure);
+    const ready = w.ready;
+    assert.equal(w.ready, ready);
+    await assert.rejects(ready, e => e === failure);
+    finished.resolve();
+    await write;
+    await assert.rejects(w.closed, e => e === failure);
+    assert.equal(w.ready, ready);
+    w.releaseLock();
+  }
+});
+test('pull and write respect callback receivers, arity, and callable thenables', async () => {
+  for (const api of [reference, candidate()]) {
+    const events = [];
+    function result(label) {
+      function action() { throw Error('thenable invoked instead of adopted'); }
+      action.then = function (resolve) {
+        assert.equal(this, action);
+        events.push(label);
+        resolve();
+      };
+      return action;
+    }
+    let n = 0;
+    const source = {
+      pull(c) {
+        assert.equal(this, source);
+        assert.equal(arguments.length, 1);
+        if (++n === 3) { c.close(); return null; }
+        c.enqueue(n);
+        return result('pull' + n);
+      }
+    };
+    Object.defineProperty(source.pull, 'call', {get() { throw Error('unexpected .call'); }});
+    const sink = {
+      write(n, c) {
+        assert.equal(this, sink);
+        assert.equal(arguments.length, 2);
+        assert(c instanceof api.WritableStreamDefaultController);
+        return result('write' + n);
+      }
+    };
+    const reader = new api.ReadableStream(source, { highWaterMark: 0 }).getReader();
+    const writer = new api.WritableStream(sink).getWriter();
+    for (let i = 0; i < 2; i++) await writer.write((await reader.read()).value);
+    assert.equal((await reader.read()).done, true);
+    await writer.close();
+    assert.deepEqual(events, ['pull1', 'write1', 'pull2', 'write2']);
+    reader.releaseLock();
+    writer.releaseLock();
+  }
+});
 test('thousands of queued writes finish without overlapping sink callbacks', async () => {
   assert.deepEqual(await both(async api => {
     let count=0,sum=0;const s=new api.WritableStream({async write(n){await Promise.resolve();count++;sum+=n;}});

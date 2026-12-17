@@ -165,6 +165,45 @@ const it = E.on(e, 'data', {close: ['end']});
 """
         self.check_default_budget_replay(source, "130816 true 0 0")
 
+    def test_web_stream_pull_write_at_default_budget_and_replay(self):
+        source = """const { ReadableStream, WritableStream } = require('node:stream/web');
+(async function () {
+  const count = 64;
+  let pulls = 0, writes = 0, sum = 0, closed = 0, adopted = 0;
+  const source = new ReadableStream({
+    pull(c) {
+      if (++pulls > count) { c.close(); return; }
+      c.enqueue(pulls);
+      if (pulls % 11 === 0) return { then(resolve) { adopted++; resolve(); } };
+      return pulls;
+    }
+  });
+  const sink = new WritableStream({
+    write(value) {
+      if (value !== ++writes) throw Error('write order');
+      sum += value;
+      if (writes % 13 === 0) return Promise.resolve(writes);
+      return false;
+    },
+    close() { closed++; }
+  });
+  const reader = source.getReader();
+  const writer = sink.getWriter();
+  while (true) {
+    const item = await reader.read();
+    if (item.done) break;
+    await writer.write(item.value);
+  }
+  await writer.close();
+  await writer.closed;
+  await reader.closed;
+  reader.releaseLock();
+  writer.releaseLock();
+  console.log(pulls, writes, sum, closed, adopted, source.locked, sink.locked);
+})();
+"""
+        self.check_default_budget_replay(source, "65 64 2080 1 5 false false")
+
     def test_preaborted_delivery_and_disposal_replay_on_recorded_target(self):
         source = """'use strict';
 const {addAbortListener} = require('node:events');

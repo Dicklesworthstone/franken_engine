@@ -54,6 +54,66 @@ fn shared_readable_module_drains_real_promises_without_filesystem_authority() {
 }
 
 #[test]
+fn pressure_after_unobserved_writes_tracks_the_current_lock() {
+    let source = r#"
+const {WritableStream}=require('node:stream/web');
+(async function() {
+  let finish;
+  const calls=[];
+  const sink={
+    write(chunk, controller) {
+      calls.push(chunk+':'+(this===sink)+':'+arguments.length+':'+(controller!==undefined));
+      return new Promise(resolve=>{finish=resolve;});
+    }
+  };
+  Object.defineProperty(sink.write,'call',{get(){throw Error('replaced call');}});
+  const stream=new WritableStream(sink);
+  const a=stream.getWriter();
+  const first=a.ready;
+  await first;
+  const one=a.write(1);
+  finish();
+  await one;
+  const second=a.ready;
+  await second;
+  console.log('READY',first!==second,second===a.ready);
+  const two=a.write(2);
+  a.releaseLock();
+  const released=await a.ready.then(()=>false,e=>e instanceof TypeError);
+  const b=stream.getWriter();
+  let resumed=false;
+  const ready=b.ready.then(()=>{resumed=true;});
+  await Promise.resolve();
+  console.log('BLOCKED',released,resumed,b.desiredSize);
+  finish();
+  await two;
+  await ready;
+  const three=b.write(3);
+  const closing=b.close();
+  await b.ready;
+  console.log('DRAIN',resumed,calls.join(','));
+  finish();
+  await three;
+  await closing;
+  await b.closed;
+  b.releaseLock();
+  console.log('DONE',stream.locked);
+})();
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run(source, lane),
+            [
+                "READY true true",
+                "BLOCKED true false 0",
+                "DRAIN true 1:true:2:true,2:true:2:true,3:true:2:true",
+                "DONE false",
+            ]
+        );
+    }
+}
+
+#[test]
 fn reader_release_preserves_source_and_cancellation_is_exactly_once() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let lines = run(

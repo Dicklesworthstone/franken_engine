@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 
 use crate::capability_witness::{CapabilityEscrowReceiptRecord, ProofKind, WitnessReplayJoinRow};
-use crate::persistence_homology::{PersistenceDiagram, WassersteinDistance, wasserstein_distance};
+use crate::persistence_homology::{
+    PersistenceDiagram, WassersteinDistance, WassersteinReference, shared_feature_count,
+};
 use crate::slot_registry::{
     PromotionStatus, PromotionTransition, ReplacementProgressEvent, ReplacementProgressSnapshot,
     SlotEntry, SlotRegistry,
@@ -2227,41 +2229,48 @@ pub fn find_similar_incidents(
     distance_order: u8,
 ) -> Result<SimilarIncidentsView, crate::persistence_homology::PersistenceError> {
     let start_time = std::time::Instant::now();
-    let mut candidates = Vec::new();
-
-    // Compute Wasserstein distances for all incidents in corpus
-    for (incident_id, scenario_name, diagram) in incident_corpus {
-        if incident_id == &reference_incident_id {
-            continue; // Skip self-comparison
+    let reference = WassersteinReference::new(reference_diagram, distance_order)?;
+    let mut analyzed = 0u32;
+    let mut nearest = BinaryHeap::new();
+    for (index, (id, _, diagram)) in incident_corpus.iter().enumerate() {
+        if id == &reference_incident_id {
+            continue;
         }
-
-        let distance = wasserstein_distance(reference_diagram, diagram, distance_order)?;
-        let similarity_score = compute_similarity_score(&distance);
-
-        candidates.push(SimilarIncidentEntry {
-            incident_id: incident_id.clone(),
-            scenario_name: scenario_name.clone(),
-            wasserstein_distance_millionths: distance.millionths as u64,
-            similarity_score_millionths: similarity_score,
-            shared_features_count: count_shared_features(reference_diagram, diagram),
-            replay_bundle_ref: format!("bundle-{}", incident_id),
-            incident_timestamp_unix_ms: 0, // Would be populated from actual incident data
-        });
+        let candidate = (reference.distance_to(diagram)?, index);
+        analyzed = analyzed.saturating_add(1);
+        // The corpus index keeps ties stable even at the result boundary.
+        // Never allocate from an untrusted limit or skip validating a diagram.
+        if nearest.len() < max_results {
+            nearest.push(candidate);
+        } else if let Some(mut worst) = nearest.peek_mut()
+            && candidate < *worst
+        {
+            *worst = candidate;
+        }
     }
 
-    // Sort by distance (ascending - smaller distance = more similar)
-    candidates.sort_by_key(|entry| entry.wasserstein_distance_millionths);
-
-    // Limit to max_results
-    if candidates.len() > max_results {
-        candidates.truncate(max_results);
-    }
+    let candidates = nearest
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(distance, index)| {
+            let (incident_id, scenario_name, diagram) = &incident_corpus[index];
+            SimilarIncidentEntry {
+                incident_id: incident_id.clone(),
+                scenario_name: scenario_name.clone(),
+                wasserstein_distance_millionths: u64::from(distance.millionths),
+                similarity_score_millionths: compute_similarity_score(&distance),
+                shared_features_count: shared_feature_count(reference_diagram, diagram, 100_000),
+                replay_bundle_ref: format!("bundle-{incident_id}"),
+                incident_timestamp_unix_ms: 0, // No timestamp in the corpus input.
+            }
+        })
+        .collect();
 
     let computation_time_ms = start_time.elapsed().as_millis() as u64;
 
     let analysis_metadata = SimilarityAnalysisMetadata {
-        candidates_analyzed: incident_corpus.len() as u32,
-        corpus_size: incident_corpus.len() as u32,
+        candidates_analyzed: analyzed,
+        corpus_size: u32::try_from(incident_corpus.len()).unwrap_or(u32::MAX),
         distance_order,
         algorithm_version: "NN.3-v1.0".to_string(),
         computation_time_ms,
@@ -2289,35 +2298,6 @@ fn compute_similarity_score(distance: &WassersteinDistance) -> u64 {
     } else {
         1_000_000_000_000u64 / (1_000_000 + distance_millionths)
     }
-}
-
-/// Count shared topological features between two persistence diagrams.
-fn count_shared_features(diagram1: &PersistenceDiagram, diagram2: &PersistenceDiagram) -> u32 {
-    // Simple heuristic: count bars with similar birth/death ranges
-    let mut shared_count = 0;
-    const TOLERANCE_MILLIONTHS: u64 = 100_000; // 10% tolerance
-
-    for bar1 in &diagram1.bars {
-        for bar2 in &diagram2.bars {
-            if bar1.dimension == bar2.dimension {
-                let birth_diff = u64::from(bar1.birth.millionths.abs_diff(bar2.birth.millionths));
-                let death_similar = match (bar1.death, bar2.death) {
-                    (None, None) => true, // Both infinite
-                    (Some(d1), Some(d2)) => {
-                        u64::from(d1.millionths.abs_diff(d2.millionths)) <= TOLERANCE_MILLIONTHS
-                    }
-                    _ => false, // One finite, one infinite
-                };
-
-                if birth_diff <= TOLERANCE_MILLIONTHS && death_similar {
-                    shared_count += 1;
-                    break; // Avoid double-counting
-                }
-            }
-        }
-    }
-
-    shared_count
 }
 
 impl CapabilityDeltaDashboardView {

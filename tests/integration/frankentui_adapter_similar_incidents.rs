@@ -7,22 +7,27 @@
 
 use std::collections::BTreeMap;
 
+use frankenengine_engine::causation_graph_schema::{EdgeId, InfluenceWeight, NodeId};
 use frankenengine_engine::frankentui_adapter::{
-    SimilarIncidentsView, SimilarIncidentEntry, SimilarityAnalysisMetadata,
-    find_similar_incidents, FrankentuiViewPayload, AdapterStream, AdapterEnvelope, UpdateKind,
+    AdapterEnvelope, AdapterStream, FrankentuiViewPayload, SimilarIncidentEntry,
+    SimilarIncidentsView, SimilarityAnalysisMetadata, UpdateKind, find_similar_incidents,
 };
+use frankenengine_engine::hash_tiers::{AuthenticityHash, ContentHash};
 use frankenengine_engine::persistence_homology::{
-    PersistenceDiagram, PersistenceBar, FilterValue, FeatureRepresentative, ComputationMetadata,
+    ComputationMetadata, FeatureRepresentative, FilterValue, PersistenceBar, PersistenceDiagram,
+    PersistenceError,
 };
-use frankenengine_engine::causation_graph_schema::{InfluenceWeight, NodeId};
-use frankenengine_engine::hash_tiers::{ContentHash, AuthenticityHash};
 
 // ---------------------------------------------------------------------------
 // Test Helpers
 // ---------------------------------------------------------------------------
 
 /// Create a test persistence diagram with given bars.
-fn create_test_diagram(bars: Vec<(u64, Option<u64>, u8)>) -> PersistenceDiagram {
+fn create_test_diagram(bars: Vec<(u32, Option<u32>, u8)>) -> PersistenceDiagram {
+    let mut feature_counts = BTreeMap::new();
+    for &(_, _, dimension) in &bars {
+        *feature_counts.entry(dimension).or_insert(0) += 1;
+    }
     let persistence_bars: Vec<PersistenceBar> = bars
         .into_iter()
         .enumerate()
@@ -30,9 +35,17 @@ fn create_test_diagram(bars: Vec<(u64, Option<u64>, u8)>) -> PersistenceDiagram 
             birth: FilterValue { millionths: birth },
             death: death.map(|d| FilterValue { millionths: d }),
             dimension,
-            representative: FeatureRepresentative::NodeSet(vec![
-                NodeId { id: format!("node-{}", i) }
-            ]),
+            representative: if dimension == 0 {
+                FeatureRepresentative::Component {
+                    root_node: NodeId(i as u64),
+                    nodes: vec![NodeId(i as u64)],
+                }
+            } else {
+                FeatureRepresentative::Cycle {
+                    edges: vec![EdgeId(i as u64)],
+                    cycle_weight: InfluenceWeight::from_millionths(500_000),
+                }
+            },
             feature_weight: InfluenceWeight::from_millionths(500_000),
         })
         .collect();
@@ -44,11 +57,12 @@ fn create_test_diagram(bars: Vec<(u64, Option<u64>, u8)>) -> PersistenceDiagram 
         content_hash: ContentHash::compute(b"test-diagram"),
         authenticity_hash: AuthenticityHash::compute_keyed(b"test-diagram", b"test-key"),
         computation_metadata: ComputationMetadata {
-            algorithm_version: "test-v1".to_string(),
-            computation_time_ms: 100,
+            algorithm: "test-v1".to_string(),
+            computation_time_us: 100_000,
             node_count: 10,
             edge_count: 15,
-            filter_type: frankenengine_engine::persistence_homology::FilterType::Distance,
+            feature_counts,
+            filter_range: (FilterValue::ZERO, FilterValue::from_millionths(1_000_000)),
         },
     }
 }
@@ -123,8 +137,22 @@ fn test_find_similar_incidents_basic() {
     assert_eq!(view.analysis_metadata.distance_order, 2);
     assert_eq!(view.analysis_metadata.algorithm_version, "NN.3-v1.0");
 
-    // Should have at most 3 results
-    assert!(view.similar_incidents.len() <= 3);
+    assert_eq!(view.similar_incidents.len(), 3);
+    assert_eq!(
+        view.similar_incidents
+            .iter()
+            .map(|entry| (
+                entry.incident_id.as_str(),
+                entry.wasserstein_distance_millionths,
+                entry.shared_features_count
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("incident-1", 40_000, 2),
+            ("incident-2", 60_000, 2),
+            ("incident-4", 290_860, 1),
+        ]
+    );
 
     // Results should be sorted by distance (ascending)
     for i in 1..view.similar_incidents.len() {
@@ -135,10 +163,11 @@ fn test_find_similar_incidents_basic() {
     }
 
     // Should not include self-reference
-    assert!(view
-        .similar_incidents
-        .iter()
-        .all(|incident| incident.incident_id != "reference-incident"));
+    assert!(
+        view.similar_incidents
+            .iter()
+            .all(|incident| incident.incident_id != "reference-incident")
+    );
 }
 
 #[test]
@@ -160,13 +189,111 @@ fn test_find_similar_incidents_identical_reference() {
     let view = result.unwrap();
 
     // Should exclude self from results
-    assert!(view
-        .similar_incidents
-        .iter()
-        .all(|incident| incident.incident_id != "incident-1"));
+    assert!(
+        view.similar_incidents
+            .iter()
+            .all(|incident| incident.incident_id != "incident-1")
+    );
 
     // Should have corpus size - 1 results (excluding self)
     assert_eq!(view.similar_incidents.len(), 3);
+    assert_eq!(view.analysis_metadata.corpus_size, 4);
+    assert_eq!(view.analysis_metadata.candidates_analyzed, 3);
+}
+
+#[test]
+fn search_limits_preserve_ties_and_validate_every_input() {
+    let reference = create_test_diagram(vec![(0, Some(250_000), 0)]);
+    let mut corpus = vec![
+        (
+            "distant".to_owned(),
+            "D".to_owned(),
+            create_test_diagram(vec![]),
+        ),
+        (
+            "last-alphabetically".to_owned(),
+            "A".to_owned(),
+            reference.clone(),
+        ),
+        (
+            "first-alphabetically".to_owned(),
+            "B".to_owned(),
+            reference.clone(),
+        ),
+        ("self".to_owned(), "C".to_owned(), reference.clone()),
+    ];
+    let search = |corpus: &[(String, String, PersistenceDiagram)], limit, order| {
+        find_similar_incidents(&reference, "self".into(), "C".into(), corpus, limit, order)
+    };
+    let all = search(&corpus, usize::MAX, 2).unwrap();
+    assert_eq!(all.analysis_metadata.candidates_analyzed, 3);
+    assert_eq!(
+        all.similar_incidents
+            .iter()
+            .map(|row| row.scenario_name.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B", "D"]
+    );
+    assert_eq!(
+        all.similar_incidents[0].similarity_score_millionths,
+        1_000_000
+    );
+    assert_eq!(
+        all.similar_incidents[2].similarity_score_millionths,
+        800_000
+    );
+    for limit in 0..=4 {
+        let view = search(&corpus, limit, 2).unwrap();
+        assert_eq!(view.similar_incidents, all.top_k_similar(limit));
+        assert_eq!(view.analysis_metadata.candidates_analyzed, 3);
+    }
+    assert!(matches!(
+        search(&[], 1, 0),
+        Err(PersistenceError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        search(&corpus[3..], 0, 0),
+        Err(PersistenceError::InvalidConfig(_))
+    ));
+    corpus.push((
+        "invalid".to_owned(),
+        "bad".to_owned(),
+        create_test_diagram(vec![(10, Some(9), 0)]),
+    ));
+    for limit in [0, 1, 5] {
+        assert!(matches!(
+            search(&corpus, limit, 2),
+            Err(PersistenceError::InvalidGraph(_))
+        ));
+    }
+}
+
+#[test]
+fn shared_features_require_distinct_matches_in_both_directions() {
+    let shared = |a: &PersistenceDiagram, b: &PersistenceDiagram| {
+        let corpus = [("other".to_owned(), "test".to_owned(), b.clone())];
+        find_similar_incidents(a, "self".into(), "test".into(), &corpus, 1, 2)
+            .unwrap()
+            .similar_incidents[0]
+            .shared_features_count
+    };
+    let repeated = create_test_diagram(vec![(0, Some(500_000), 0); 4]);
+    let one = create_test_diagram(vec![
+        (0, Some(600_000), 0),
+        (0, None, 0),
+        (0, Some(500_000), 1),
+    ]);
+    assert_eq!(shared(&repeated, &one), 1);
+    assert_eq!(shared(&one, &repeated), 1);
+    // Both reference bars can use the first candidate. Only the first
+    // can use the second, so reassigning it is necessary for cardinality 2.
+    let a = create_test_diagram(vec![
+        (100_000, Some(500_000), 0),
+        (200_000, Some(550_000), 0),
+    ]);
+    let b = create_test_diagram(vec![(150_000, Some(500_000), 0), (0, Some(500_000), 0)]);
+    assert_eq!(shared(&a, &b), 2);
+    assert_eq!(shared(&b, &a), 2);
 }
 
 #[test]
@@ -292,7 +419,15 @@ fn test_frankentui_adapter_envelope_with_similar_incidents() {
 
     // Should contain the similar incidents payload
     assert!(json_str.contains("similar_incidents"));
-    assert!(json_str.contains("SimilarIncidents"));
+    let wire: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(wire["stream"], "similar_incidents");
+    assert_eq!(
+        wire["payload"]["similar_incidents"]["reference_incident_id"],
+        "ref-incident"
+    );
+    let decoded: AdapterEnvelope = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(decoded, envelope);
+    assert_eq!(decoded.encode_json().unwrap(), json_str.as_bytes());
     assert!(json_str.contains("ref-incident"));
     assert!(json_str.contains("empty-scenario"));
 }
@@ -354,7 +489,10 @@ fn test_find_similar_incidents_different_distance_orders() {
     assert_eq!(view_l2.analysis_metadata.distance_order, 2);
 
     // Both should find the same incidents but potentially in different order
-    assert_eq!(view_l1.similar_incidents.len(), view_l2.similar_incidents.len());
+    assert_eq!(
+        view_l1.similar_incidents.len(),
+        view_l2.similar_incidents.len()
+    );
 }
 
 #[test]

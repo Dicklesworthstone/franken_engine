@@ -2,248 +2,119 @@
 
 use std::collections::BTreeMap;
 
-use frankenengine_engine::persistence_homology::*;
 use frankenengine_engine::causation_graph_schema::*;
-use frankenengine_engine::minimal_causal_set_inference::{CausalDependency, DecisionFactor, FactorType};
-use frankenengine_engine::hash_tiers::{ContentHash, AuthenticityHash};
+use frankenengine_engine::hash_tiers::{AuthenticityHash, ContentHash};
+use frankenengine_engine::minimal_causal_set_inference::{CausalDependency, DecisionFactor};
+use frankenengine_engine::persistence_homology::*;
 
-/// Create a test causation graph with known topological structure.
+const START: u64 = 1_640_995_200_000_000_000;
+const SECOND: u64 = 1_000_000_000;
+
+fn evidence(id: u64, confidence: u32) -> CausationNode {
+    let evidence_hash = ContentHash::compute(format!("evidence_{id}").as_bytes());
+    let content_hash = ContentHash::compute(format!("node_{id}").as_bytes());
+    CausationNode {
+        id: NodeId(id),
+        node_type: NodeType::EvidenceAtom {
+            dependency: CausalDependency {
+                evidence_atom_id: format!("atom-{id}"),
+                evidence_type: "policy".to_owned(),
+                influenced_factor: DecisionFactor::GuardrailActivation,
+                influence_magnitude_millionths: i64::from(confidence),
+                evidence_content_hash: evidence_hash,
+            },
+            evidence_hash,
+            confidence_millionths: confidence,
+        },
+        content_hash,
+        authenticity_hash: AuthenticityHash::compute_keyed(b"node", content_hash.as_bytes()),
+        timestamp_ns: START + (id - 1) * 10 * SECOND,
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn edge(id: u64, source: u64, target: u64, weight: u32) -> CausationEdge {
+    CausationEdge {
+        id: EdgeId(id),
+        source: NodeId(source),
+        target: NodeId(target),
+        weight: InfluenceWeight::from_millionths(weight),
+        causation_type: CausationType::Direct,
+        content_hash: ContentHash::compute(format!("edge_{id}").as_bytes()),
+        timestamp_ns: START + (13 + id * 2) * SECOND,
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn evidence_graph(count: u64, confidence: u32) -> CausationGraph {
+    let mut graph = CausationGraph::new();
+    for id in 1..=count {
+        graph.add_node(evidence(id, confidence)).unwrap();
+    }
+    graph
+}
+
 fn create_test_graph() -> CausationGraph {
     let mut graph = CausationGraph::new();
-
-    // Create nodes
-    let node1 = CausationNode {
-        id: NodeId(1),
-        node_type: NodeType::EvidenceAtom {
-            dependency: CausalDependency {
-                factor_type: FactorType::SecurityPolicy,
-                description: "Auth policy check".to_string(),
-                confidence_millionths: 900_000,
+    graph.add_node(evidence(1, 900_000)).unwrap();
+    graph.add_node(evidence(2, 800_000)).unwrap();
+    graph
+        .add_node(CausationNode {
+            node_type: NodeType::Decision {
+                decision_id: "decision_1".to_owned(),
+                factor: DecisionFactor::GuardrailActivation,
+                context_hash: ContentHash::compute(b"decision_context"),
+                outcome: DecisionOutcome::Allow,
             },
-            evidence_hash: ContentHash::compute(b"evidence_1"),
-            confidence_millionths: 900_000,
-        },
-        content_hash: ContentHash::compute(b"node_1"),
-        authenticity_hash: AuthenticityHash::placeholder(),
-        timestamp_ns: 1640995200_000_000_000,
-        metadata: BTreeMap::new(),
-    };
-
-    let node2 = CausationNode {
-        id: NodeId(2),
-        node_type: NodeType::EvidenceAtom {
-            dependency: CausalDependency {
-                factor_type: FactorType::UserAction,
-                description: "User login attempt".to_string(),
-                confidence_millionths: 800_000,
-            },
-            evidence_hash: ContentHash::compute(b"evidence_2"),
-            confidence_millionths: 800_000,
-        },
-        content_hash: ContentHash::compute(b"node_2"),
-        authenticity_hash: AuthenticityHash::placeholder(),
-        timestamp_ns: 1640995210_000_000_000,
-        metadata: BTreeMap::new(),
-    };
-
-    let node3 = CausationNode {
-        id: NodeId(3),
-        node_type: NodeType::Decision {
-            decision_id: "decision_1".to_string(),
-            factor: DecisionFactor {
-                factor_id: "auth_factor".to_string(),
-                factor_type: FactorType::SecurityPolicy,
-                description: "Authentication decision".to_string(),
-                influence_weight: 800_000,
-                confidence: 900_000,
-                evidence_refs: vec!["evidence_1".to_string(), "evidence_2".to_string()],
-            },
-            context_hash: ContentHash::compute(b"decision_context"),
-            outcome: DecisionOutcome::Allow,
-        },
-        content_hash: ContentHash::compute(b"node_3"),
-        authenticity_hash: AuthenticityHash::placeholder(),
-        timestamp_ns: 1640995220_000_000_000,
-        metadata: BTreeMap::new(),
-    };
-
-    // Add nodes to graph
-    graph.add_node(node1).unwrap();
-    graph.add_node(node2).unwrap();
-    graph.add_node(node3).unwrap();
-
-    // Create edges
-    let edge1 = CausationEdge {
-        id: EdgeId(1),
-        source: NodeId(1),
-        target: NodeId(3),
-        weight: InfluenceWeight::from_millionths(700_000),
-        causation_type: CausationType::Direct,
-        content_hash: ContentHash::compute(b"edge_1"),
-        timestamp_ns: 1640995215_000_000_000,
-        metadata: BTreeMap::new(),
-    };
-
-    let edge2 = CausationEdge {
-        id: EdgeId(2),
-        source: NodeId(2),
-        target: NodeId(3),
-        weight: InfluenceWeight::from_millionths(600_000),
-        causation_type: CausationType::Direct,
-        content_hash: ContentHash::compute(b"edge_2"),
-        timestamp_ns: 1640995217_000_000_000,
-        metadata: BTreeMap::new(),
-    };
-
-    // Add edges to graph
-    graph.add_edge(edge1).unwrap();
-    graph.add_edge(edge2).unwrap();
-
+            ..evidence(3, 900_000)
+        })
+        .unwrap();
+    graph.add_edge(edge(1, 1, 3, 700_000)).unwrap();
+    graph.add_edge(edge(2, 2, 3, 600_000)).unwrap();
     graph
 }
 
-/// Create a larger test graph with multiple components.
 fn create_multi_component_graph() -> CausationGraph {
-    let mut graph = CausationGraph::new();
-
-    // First component
-    for i in 1..=3 {
-        let node = CausationNode {
-            id: NodeId(i),
-            node_type: NodeType::EvidenceAtom {
-                dependency: CausalDependency {
-                    factor_type: FactorType::SecurityPolicy,
-                    description: format!("Evidence {}", i),
-                    confidence_millionths: 800_000,
-                },
-                evidence_hash: ContentHash::compute(&format!("evidence_{}", i).as_bytes()),
-                confidence_millionths: 800_000,
-            },
-            content_hash: ContentHash::compute(&format!("node_{}", i).as_bytes()),
-            authenticity_hash: AuthenticityHash::placeholder(),
-            timestamp_ns: 1640995200_000_000_000 + (i as u64 * 1_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph.add_node(node).unwrap();
-    }
-
-    // Second component (isolated)
-    for i in 4..=6 {
-        let node = CausationNode {
-            id: NodeId(i),
-            node_type: NodeType::EvidenceAtom {
-                dependency: CausalDependency {
-                    factor_type: FactorType::UserAction,
-                    description: format!("Evidence {}", i),
-                    confidence_millionths: 700_000,
-                },
-                evidence_hash: ContentHash::compute(&format!("evidence_{}", i).as_bytes()),
-                confidence_millionths: 700_000,
-            },
-            content_hash: ContentHash::compute(&format!("node_{}", i).as_bytes()),
-            authenticity_hash: AuthenticityHash::placeholder(),
-            timestamp_ns: 1640995200_000_000_000 + (i as u64 * 1_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph.add_node(node).unwrap();
-    }
-
-    // Add edges within first component
-    let edge1 = CausationEdge {
-        id: EdgeId(1),
-        source: NodeId(1),
-        target: NodeId(2),
-        weight: InfluenceWeight::from_millionths(500_000),
-        causation_type: CausationType::Direct,
-        content_hash: ContentHash::compute(b"edge_1"),
-        timestamp_ns: 1640995205_000_000_000,
-        metadata: BTreeMap::new(),
-    };
-
-    let edge2 = CausationEdge {
-        id: EdgeId(2),
-        source: NodeId(2),
-        target: NodeId(3),
-        weight: InfluenceWeight::from_millionths(600_000),
-        causation_type: CausationType::Direct,
-        content_hash: ContentHash::compute(b"edge_2"),
-        timestamp_ns: 1640995210_000_000_000,
-        metadata: BTreeMap::new(),
-    };
-
-    // Add edges within second component
-    let edge3 = CausationEdge {
-        id: EdgeId(3),
-        source: NodeId(4),
-        target: NodeId(5),
-        weight: InfluenceWeight::from_millionths(400_000),
-        causation_type: CausationType::Indirect,
-        content_hash: ContentHash::compute(b"edge_3"),
-        timestamp_ns: 1640995215_000_000_000,
-        metadata: BTreeMap::new(),
-    };
-
-    graph.add_edge(edge1).unwrap();
-    graph.add_edge(edge2).unwrap();
-    graph.add_edge(edge3).unwrap();
-
+    let mut graph = evidence_graph(6, 800_000);
+    graph.add_edge(edge(1, 1, 2, 500_000)).unwrap();
+    graph.add_edge(edge(2, 2, 3, 600_000)).unwrap();
+    graph
+        .add_edge(CausationEdge {
+            causation_type: CausationType::Indirect,
+            ..edge(3, 4, 5, 400_000)
+        })
+        .unwrap();
     graph
 }
 
-/// Create a test graph with a cycle (for 1-dimensional feature testing).
 fn create_cyclic_graph() -> CausationGraph {
-    let mut graph = CausationGraph::new();
+    // The undirected 1-skeleton has a cycle. The causal graph must stay a DAG.
+    let mut graph = evidence_graph(3, 800_000);
+    graph.add_edge(edge(1, 1, 2, 700_000)).unwrap();
+    graph.add_edge(edge(2, 2, 3, 710_000)).unwrap();
+    assert_eq!(
+        graph.add_edge(edge(3, 3, 1, 720_000)),
+        Err(GraphError::CycleDetected(NodeId(3), NodeId(1)))
+    );
+    graph.add_edge(edge(3, 1, 3, 720_000)).unwrap();
+    graph
+}
 
-    // Create a triangle of nodes
-    for i in 1..=3 {
-        let node = CausationNode {
-            id: NodeId(i),
-            node_type: NodeType::EvidenceAtom {
-                dependency: CausalDependency {
-                    factor_type: FactorType::SecurityPolicy,
-                    description: format!("Cycle node {}", i),
-                    confidence_millionths: 900_000,
-                },
-                evidence_hash: ContentHash::compute(&format!("cycle_evidence_{}", i).as_bytes()),
-                confidence_millionths: 900_000,
-            },
-            content_hash: ContentHash::compute(&format!("cycle_node_{}", i).as_bytes()),
-            authenticity_hash: AuthenticityHash::placeholder(),
-            timestamp_ns: 1640995200_000_000_000 + (i as u64 * 1_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph.add_node(node).unwrap();
+fn chain(count: u64) -> CausationGraph {
+    let mut graph = evidence_graph(count, 800_000);
+    for id in 1..count {
+        graph
+            .add_edge(edge(id, id, id + 1, 500_000 + id as u32 * 10_000))
+            .unwrap();
     }
-
-    // Create edges forming a cycle: 1 -> 2 -> 3 -> 1
-    let edges = vec![
-        (EdgeId(1), NodeId(1), NodeId(2)),
-        (EdgeId(2), NodeId(2), NodeId(3)),
-        (EdgeId(3), NodeId(3), NodeId(1)),
-    ];
-
-    for (i, (edge_id, source, target)) in edges.into_iter().enumerate() {
-        let edge = CausationEdge {
-            id: edge_id,
-            source,
-            target,
-            weight: InfluenceWeight::from_millionths(700_000 + (i as u32 * 10_000)),
-            causation_type: CausationType::Direct,
-            content_hash: ContentHash::compute(&format!("cycle_edge_{}", edge_id.0).as_bytes()),
-            timestamp_ns: 1640995205_000_000_000 + (i as u64 * 2_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph.add_edge(edge).unwrap();
-    }
-
     graph
 }
 
 #[test]
 fn test_persistence_computer_creation() {
     let computer = PersistenceComputer::new();
-    assert_eq!(computer.config.max_dimension, 1);
-    assert_eq!(computer.config.filter_type, FilterType::InfluenceWeight);
+    assert_eq!(computer.config().max_dimension, 1);
+    assert_eq!(computer.config().filter_type, FilterType::InfluenceWeight);
 
     let custom_config = PersistenceConfig {
         max_dimension: 2,
@@ -253,7 +124,7 @@ fn test_persistence_computer_creation() {
     };
 
     let custom_computer = PersistenceComputer::with_config(custom_config.clone());
-    assert_eq!(custom_computer.config, custom_config);
+    assert_eq!(custom_computer.config(), &custom_config);
 }
 
 #[test]
@@ -285,11 +156,26 @@ fn test_multi_component_persistence() {
     let diagram = computer.compute_diagram(&graph).unwrap();
 
     // Should have multiple 0-dimensional features (connected components)
-    let zero_dim_bars: Vec<_> = diagram.bars.iter()
+    let zero_dim_bars: Vec<_> = diagram
+        .bars
+        .iter()
         .filter(|bar| bar.dimension == 0)
         .collect();
 
-    assert!(!zero_dim_bars.is_empty());
+    assert_eq!(zero_dim_bars.len(), 6);
+    let mut survivors = BTreeMap::new();
+    for bar in zero_dim_bars.iter().filter(|bar| bar.is_infinite()) {
+        let FeatureRepresentative::Component { root_node, nodes } = &bar.representative else {
+            panic!("wrong representative for H0");
+        };
+        let mut members: Vec<_> = nodes.iter().map(|n| n.0).collect();
+        members.sort_unstable();
+        assert!(survivors.insert(root_node.0, members).is_none());
+    }
+    assert_eq!(
+        survivors,
+        BTreeMap::from([(1, vec![1, 2, 3]), (4, vec![4, 5]), (6, vec![6])])
+    );
 
     // Verify metadata
     assert_eq!(diagram.computation_metadata.node_count, 6);
@@ -315,16 +201,29 @@ fn test_cyclic_graph_persistence() {
     let diagram = computer.compute_diagram(&graph).unwrap();
 
     // Should detect cycles (1-dimensional features)
-    let one_dim_bars: Vec<_> = diagram.bars.iter()
+    let one_dim_bars: Vec<_> = diagram
+        .bars
+        .iter()
         .filter(|bar| bar.dimension == 1)
         .collect();
 
-    // May or may not have cycles depending on the filtration order
-    // At minimum should have 0-dimensional features
-    let zero_dim_bars: Vec<_> = diagram.bars.iter()
+    assert_eq!(one_dim_bars.len(), 1);
+    assert_eq!(one_dim_bars[0].birth.millionths, 300_000);
+    assert!(one_dim_bars[0].is_infinite());
+    assert_eq!(
+        one_dim_bars[0].representative,
+        FeatureRepresentative::Cycle {
+            edges: vec![EdgeId(3), EdgeId(2), EdgeId(1)],
+            cycle_weight: InfluenceWeight::from_millionths(2_130_000),
+        }
+    );
+    let zero_dim_bars: Vec<_> = diagram
+        .bars
+        .iter()
         .filter(|bar| bar.dimension == 0)
         .collect();
-    assert!(!zero_dim_bars.is_empty());
+    assert_eq!(zero_dim_bars.len(), 3);
+    assert_eq!(zero_dim_bars.iter().filter(|b| b.is_infinite()).count(), 1);
 
     assert_eq!(diagram.computation_metadata.node_count, 3);
     assert_eq!(diagram.computation_metadata.edge_count, 3);
@@ -341,7 +240,7 @@ fn test_persistence_bar_properties() {
         assert!(bar.birth <= bar.death.unwrap_or(FilterValue::MAX));
 
         if let Some(persistence) = bar.persistence() {
-            assert!(persistence >= FilterValue::ZERO);
+            assert!(persistence >= computer.config().persistence_threshold);
         }
 
         let midpoint = bar.midpoint();
@@ -352,11 +251,14 @@ fn test_persistence_bar_properties() {
             FeatureRepresentative::Component { root_node, nodes } => {
                 assert!(nodes.contains(root_node));
                 assert!(!nodes.is_empty());
-            },
-            FeatureRepresentative::Cycle { edges, cycle_weight } => {
+            }
+            FeatureRepresentative::Cycle {
+                edges,
+                cycle_weight,
+            } => {
                 assert!(!edges.is_empty());
                 assert!(cycle_weight.millionths > 0);
-            },
+            }
         }
     }
 }
@@ -427,8 +329,9 @@ fn test_persistence_threshold_filtering() {
     let high_computer = PersistenceComputer::with_config(high_threshold_config);
     let high_diagram = high_computer.compute_diagram(&graph).unwrap();
 
-    // Low threshold should have at least as many bars as high threshold
-    assert!(low_diagram.bars.len() >= high_diagram.bars.len());
+    assert_eq!(low_diagram.bars.len(), 3);
+    assert_eq!(high_diagram.bars.len(), 1);
+    assert!(high_diagram.bars[0].is_infinite());
 }
 
 #[test]
@@ -466,27 +369,95 @@ fn test_empty_graph_handling() {
 }
 
 #[test]
-fn test_single_node_graph() {
-    let mut graph = CausationGraph::new();
-
-    let node = CausationNode {
-        id: NodeId(1),
-        node_type: NodeType::EvidenceAtom {
-            dependency: CausalDependency {
-                factor_type: FactorType::SecurityPolicy,
-                description: "Isolated evidence".to_string(),
-                confidence_millionths: 900_000,
-            },
-            evidence_hash: ContentHash::compute(b"isolated_evidence"),
-            confidence_millionths: 900_000,
-        },
-        content_hash: ContentHash::compute(b"isolated_node"),
-        authenticity_hash: AuthenticityHash::placeholder(),
-        timestamp_ns: 1640995200_000_000_000,
-        metadata: BTreeMap::new(),
+fn component_elders_survive_rank_changes_and_threshold_filtering() {
+    let mut graph = evidence_graph(5, 800_000);
+    // Node 3 becomes a rank-one root, then attaches to the older 2 and 1.
+    // It must never become the persistent representative of those merges.
+    for (id, (a, b)) in [(3, 4), (2, 3), (1, 4), (1, 5)].into_iter().enumerate() {
+        graph
+            .add_edge(edge(id as u64 + 1, a, b, 950_000 - 50_000 * id as u32))
+            .unwrap();
+    }
+    let diagram = PersistenceComputer::with_config(PersistenceConfig {
+        persistence_threshold: FilterValue::from_millionths(150_000),
+        ..Default::default()
+    })
+    .compute_diagram(&graph)
+    .unwrap();
+    assert_eq!(diagram.bars.len(), 3);
+    let members = |bar: &PersistenceBar| {
+        let FeatureRepresentative::Component { root_node, nodes } = &bar.representative else {
+            panic!("chain has no cycle");
+        };
+        let mut ids: Vec<_> = nodes.iter().map(|n| n.0).collect();
+        ids.sort_unstable();
+        (root_node.0, ids, bar.death.map(|d| d.millionths))
     };
+    assert_eq!(members(&diagram.bars[0]), (1, vec![1, 2, 3, 4, 5], None));
+    assert_eq!(members(&diagram.bars[1]), (2, vec![2, 3, 4], Some(150_000)));
+    assert_eq!(members(&diagram.bars[2]), (5, vec![5], Some(200_000)));
+}
 
-    graph.add_node(node).unwrap();
+#[test]
+fn filtration_respects_endpoints_order_and_dimension_limit() {
+    let compute = |graph: &CausationGraph, filter_type, max_dimension, detect_cycles| {
+        PersistenceComputer::with_config(PersistenceConfig {
+            filter_type,
+            max_dimension,
+            detect_cycles,
+            persistence_threshold: FilterValue::ZERO,
+        })
+        .compute_diagram(graph)
+    };
+    let graph = create_test_graph();
+    let points = |filter| {
+        compute(&graph, filter, 1, true)
+            .unwrap()
+            .bars
+            .into_iter()
+            .map(|bar| (bar.birth.millionths, bar.death.map(|d| d.millionths)))
+            .collect::<Vec<_>>()
+    };
+    // Both earlier observations refer to a decision at the last timestamp.
+    assert_eq!(
+        points(FilterType::Temporal),
+        [
+            (0, None),
+            (500_000, Some(1_000_000)),
+            (1_000_000, Some(1_000_000))
+        ]
+    );
+    assert_eq!(
+        points(FilterType::GraphDistance),
+        [(0, None), (0, Some(1_000_000)), (500_000, Some(1_000_000))]
+    );
+    assert_eq!(
+        points(FilterType::Combined),
+        [
+            (0, None),
+            (166_666, Some(750_000)),
+            (500_000, Some(683_333))
+        ]
+    );
+    let triangle = create_cyclic_graph();
+    for (dimension, cycles) in [(0, true), (1, false)] {
+        let diagram = compute(&triangle, FilterType::InfluenceWeight, dimension, cycles).unwrap();
+        assert_eq!(
+            diagram.computation_metadata.feature_counts,
+            BTreeMap::from([(0, 3)])
+        );
+    }
+    let mut invalid = graph;
+    invalid.edges.get_mut(&EdgeId(1)).unwrap().target = NodeId(42);
+    assert!(matches!(
+        compute(&invalid, FilterType::InfluenceWeight, 1, true),
+        Err(PersistenceError::InvalidGraph(_))
+    ));
+}
+
+#[test]
+fn test_single_node_graph() {
+    let graph = evidence_graph(1, 800_000);
 
     let computer = PersistenceComputer::new();
     let diagram = computer.compute_diagram(&graph).unwrap();
@@ -496,10 +467,8 @@ fn test_single_node_graph() {
     assert_eq!(diagram.computation_metadata.node_count, 1);
     assert_eq!(diagram.computation_metadata.edge_count, 0);
 
-    let zero_dim_count = diagram.bars.iter()
-        .filter(|bar| bar.dimension == 0)
-        .count();
-    assert!(zero_dim_count >= 1);
+    let zero_dim_count = diagram.bars.iter().filter(|bar| bar.dimension == 0).count();
+    assert_eq!(zero_dim_count, 1);
 }
 
 #[test]
@@ -521,7 +490,7 @@ fn test_computation_metadata() {
 
     // Filter range should be valid
     let (min_val, max_val) = metadata.filter_range;
-    assert!(min_val <= max_val);
+    assert_eq!((min_val.millionths, max_val.millionths), (0, 400_000));
 }
 
 #[test]
@@ -537,9 +506,7 @@ fn test_bar_ordering_determinism() {
 
         // Should be ordered by (birth, death, dimension)
         assert!(
-            prev.birth <= curr.birth ||
-            (prev.birth == curr.birth && prev.death <= curr.death) ||
-            (prev.birth == curr.birth && prev.death == curr.death && prev.dimension <= curr.dimension)
+            (prev.birth, prev.death, prev.dimension) <= (curr.birth, curr.death, curr.dimension)
         );
     }
 }
@@ -560,11 +527,13 @@ fn test_infinite_persistence_bars() {
     let diagram = computer.compute_diagram(&graph).unwrap();
 
     // Check if any bars are infinite
-    let infinite_bars: Vec<_> = diagram.bars.iter()
+    let infinite_bars: Vec<_> = diagram
+        .bars
+        .iter()
         .filter(|bar| bar.is_infinite())
         .collect();
 
-    // All bars might be infinite or finite depending on the graph structure
+    assert_eq!(infinite_bars.len(), 1);
     for bar in &infinite_bars {
         assert!(bar.is_infinite());
         assert!(bar.persistence().is_none());
@@ -574,7 +543,7 @@ fn test_infinite_persistence_bars() {
 
 #[test]
 fn test_feature_representative_types() {
-    let graph = create_test_graph();
+    let graph = create_cyclic_graph();
     let computer = PersistenceComputer::new();
     let diagram = computer.compute_diagram(&graph).unwrap();
 
@@ -587,17 +556,19 @@ fn test_feature_representative_types() {
                 has_component = true;
                 assert!(!nodes.is_empty());
                 assert!(nodes.contains(root_node));
-            },
-            FeatureRepresentative::Cycle { edges, cycle_weight } => {
+            }
+            FeatureRepresentative::Cycle {
+                edges,
+                cycle_weight,
+            } => {
                 has_cycle = true;
                 assert!(!edges.is_empty());
                 assert!(cycle_weight.millionths > 0);
-            },
+            }
         }
     }
 
-    // Should have at least component features
-    assert!(has_component);
+    assert!(has_component && has_cycle);
 }
 
 #[test]
@@ -644,44 +615,7 @@ fn test_persistence_config_validation() {
 
 #[test]
 fn test_large_graph_performance() {
-    // Create a larger graph to test performance
-    let mut graph = CausationGraph::new();
-
-    // Create 10 nodes
-    for i in 1..=10 {
-        let node = CausationNode {
-            id: NodeId(i),
-            node_type: NodeType::EvidenceAtom {
-                dependency: CausalDependency {
-                    factor_type: FactorType::SecurityPolicy,
-                    description: format!("Performance test node {}", i),
-                    confidence_millionths: 800_000,
-                },
-                evidence_hash: ContentHash::compute(&format!("perf_evidence_{}", i).as_bytes()),
-                confidence_millionths: 800_000,
-            },
-            content_hash: ContentHash::compute(&format!("perf_node_{}", i).as_bytes()),
-            authenticity_hash: AuthenticityHash::placeholder(),
-            timestamp_ns: 1640995200_000_000_000 + (i as u64 * 1_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph.add_node(node).unwrap();
-    }
-
-    // Create edges to form a connected graph
-    for i in 1..10 {
-        let edge = CausationEdge {
-            id: EdgeId(i),
-            source: NodeId(i),
-            target: NodeId(i + 1),
-            weight: InfluenceWeight::from_millionths(500_000 + (i as u32 * 10_000)),
-            causation_type: CausationType::Direct,
-            content_hash: ContentHash::compute(&format!("perf_edge_{}", i).as_bytes()),
-            timestamp_ns: 1640995205_000_000_000 + (i as u64 * 1_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph.add_edge(edge).unwrap();
-    }
+    let graph = chain(10);
 
     let computer = PersistenceComputer::new();
     let start = std::time::Instant::now();
@@ -742,14 +676,8 @@ fn test_wasserstein_distance_vs_empty_graph() {
     let distance = wasserstein_distance(&diagram, &empty_diagram, 2).unwrap();
     assert!(distance > WassersteinDistance::ZERO);
 
-    // Distance should be equal to sum of all persistence in the non-empty diagram
-    let expected_distance = diagram.bars.iter()
-        .map(|bar| bar.persistence().unwrap_or(FilterValue::from_millionths(1_000_000)).millionths)
-        .sum::<u32>();
-
-    // The actual distance should be related to this sum (but may differ due to Lp norm)
-    assert!(distance.millionths > 0);
-    assert!(distance.millionths <= expected_distance + 100_000); // Allow some tolerance
+    // Lifetime vector [0.3, 0.4, 1] has squared length 1.25.
+    assert_eq!(distance.millionths, 1_118_033);
 }
 
 #[test]
@@ -762,7 +690,7 @@ fn test_wasserstein_distance_cyclic_vs_acyclic() {
     let acyclic_diagram = computer.compute_diagram(&acyclic_graph).unwrap();
 
     let distance = wasserstein_distance(&cyclic_diagram, &acyclic_diagram, 2).unwrap();
-    assert!(distance >= WassersteinDistance::ZERO);
+    assert_eq!(distance.millionths, 1_006_230);
 }
 
 #[test]
@@ -778,12 +706,10 @@ fn test_wasserstein_distance_different_orders() {
     let distance_l2 = wasserstein_distance(&diagram1, &diagram2, 2).unwrap();
     let distance_l3 = wasserstein_distance(&diagram1, &diagram2, 3).unwrap();
 
-    // All distances should be non-negative
-    assert!(distance_l1 >= WassersteinDistance::ZERO);
-    assert!(distance_l2 >= WassersteinDistance::ZERO);
-    assert!(distance_l3 >= WassersteinDistance::ZERO);
-
-    // Generally L1 >= L2 >= L∞, but this depends on the specific data
+    // Sorted, zero-padded lifetime deltas are 0.4, 0.5, 0.6, 0.7, 0.6 and 0.
+    assert_eq!(distance_l1.millionths, 2_800_000);
+    assert_eq!(distance_l2.millionths, 1_272_792);
+    assert_eq!(distance_l3.millionths, 987_853);
 }
 
 #[test]
@@ -853,92 +779,22 @@ fn test_wasserstein_distance_filtration_types() {
 
     // Compare diagrams from different filtrations
     for i in 0..diagrams.len() {
-        for j in i+1..diagrams.len() {
+        for j in i + 1..diagrams.len() {
             let distance = wasserstein_distance(&diagrams[i], &diagrams[j], 2);
             assert!(distance.is_ok());
 
             let dist_val = distance.unwrap();
-            assert!(dist_val >= WassersteinDistance::ZERO);
+            assert!(dist_val > WassersteinDistance::ZERO);
         }
     }
 }
 
 #[test]
 fn test_wasserstein_distance_large_graphs() {
-    // Create two different large graphs
-    let mut graph1 = CausationGraph::new();
-    let mut graph2 = CausationGraph::new();
-
-    // First graph: chain structure
-    for i in 1..=8 {
-        let node = CausationNode {
-            id: NodeId(i),
-            node_type: NodeType::EvidenceAtom {
-                dependency: CausalDependency {
-                    factor_type: FactorType::SecurityPolicy,
-                    description: format!("Chain node {}", i),
-                    confidence_millionths: 800_000,
-                },
-                evidence_hash: ContentHash::compute(&format!("chain_evidence_{}", i).as_bytes()),
-                confidence_millionths: 800_000,
-            },
-            content_hash: ContentHash::compute(&format!("chain_node_{}", i).as_bytes()),
-            authenticity_hash: AuthenticityHash::compute_keyed(b"test_key", &format!("chain_{}", i).as_bytes()),
-            timestamp_ns: 1640995200_000_000_000 + (i as u64 * 1_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph1.add_node(node).unwrap();
-    }
-
-    // Connect nodes in a chain
-    for i in 1..8 {
-        let edge = CausationEdge {
-            id: EdgeId(i),
-            source: NodeId(i),
-            target: NodeId(i + 1),
-            weight: InfluenceWeight::from_millionths(500_000 + (i as u32 * 10_000)),
-            causation_type: CausationType::Direct,
-            content_hash: ContentHash::compute(&format!("chain_edge_{}", i).as_bytes()),
-            timestamp_ns: 1640995205_000_000_000 + (i as u64 * 1_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph1.add_edge(edge).unwrap();
-    }
-
-    // Second graph: star structure
-    for i in 1..=8 {
-        let node = CausationNode {
-            id: NodeId(i),
-            node_type: NodeType::EvidenceAtom {
-                dependency: CausalDependency {
-                    factor_type: FactorType::UserAction,
-                    description: format!("Star node {}", i),
-                    confidence_millionths: 750_000,
-                },
-                evidence_hash: ContentHash::compute(&format!("star_evidence_{}", i).as_bytes()),
-                confidence_millionths: 750_000,
-            },
-            content_hash: ContentHash::compute(&format!("star_node_{}", i).as_bytes()),
-            authenticity_hash: AuthenticityHash::compute_keyed(b"test_key", &format!("star_{}", i).as_bytes()),
-            timestamp_ns: 1640995200_000_000_000 + (i as u64 * 1_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph2.add_node(node).unwrap();
-    }
-
-    // Connect all nodes to center (node 1)
-    for i in 2..=8 {
-        let edge = CausationEdge {
-            id: EdgeId(i - 1),
-            source: NodeId(1),
-            target: NodeId(i),
-            weight: InfluenceWeight::from_millionths(600_000),
-            causation_type: CausationType::Direct,
-            content_hash: ContentHash::compute(&format!("star_edge_{}", i).as_bytes()),
-            timestamp_ns: 1640995205_000_000_000 + (i as u64 * 1_000_000_000),
-            metadata: BTreeMap::new(),
-        };
-        graph2.add_edge(edge).unwrap();
+    let graph1 = chain(8);
+    let mut graph2 = evidence_graph(8, 750_000);
+    for id in 2..=8 {
+        graph2.add_edge(edge(id - 1, 1, id, 600_000)).unwrap();
     }
 
     let computer = PersistenceComputer::new();
@@ -952,8 +808,7 @@ fn test_wasserstein_distance_large_graphs() {
     // Should complete in reasonable time
     assert!(duration.as_millis() < 500); // Less than 0.5 seconds
 
-    // Chain vs star should have non-zero distance
-    assert!(distance > WassersteinDistance::ZERO);
+    assert_eq!(distance.millionths, 167_332);
 }
 
 #[test]
@@ -986,26 +841,21 @@ fn test_wasserstein_distance_known_values() {
     let distance = wasserstein_distance(&simple_diagram1, &simple_diagram2, 2).unwrap();
 
     // Distance between (0.1,0.3) and (0.2,0.4) = sqrt((0.1)^2 + (0.1)^2) = sqrt(0.02) ≈ 0.141421
-    let expected_distance = (0.02_f64.sqrt() * 1_000_000.0) as u32;
-    let tolerance = 10_000; // Allow 0.01 tolerance
-
-    assert!(
-        distance.millionths.abs_diff(expected_distance) <= tolerance,
-        "Expected ~{}, got {}", expected_distance, distance.millionths
-    );
+    assert_eq!(distance.millionths, 141_421);
 }
 
 #[test]
 fn test_wasserstein_distance_pairwise_comparison() {
     // Create multiple different graphs for pairwise comparison
-    let graphs = vec![
+    let graphs = [
         create_test_graph(),
         create_multi_component_graph(),
         create_cyclic_graph(),
     ];
 
     let computer = PersistenceComputer::new();
-    let diagrams: Vec<_> = graphs.iter()
+    let diagrams: Vec<_> = graphs
+        .iter()
         .map(|g| computer.compute_diagram(g).unwrap())
         .collect();
 
@@ -1019,10 +869,58 @@ fn test_wasserstein_distance_pairwise_comparison() {
                 assert_eq!(distance, WassersteinDistance::ZERO);
             } else {
                 // Distance between different diagrams should be positive
-                assert!(distance >= WassersteinDistance::ZERO);
+                assert!(distance > WassersteinDistance::ZERO);
             }
         }
     }
+}
+
+#[test]
+fn transport_beats_greedy_and_respects_partial_matching_and_dimensions() {
+    let make = create_simple_persistence_diagram;
+    let a = make(vec![(0, Some(100)), (0, Some(104))]);
+    let mut b = make(vec![(0, Some(110)), (1, Some(103))]);
+    // Greedy chooses (104, 103), leaving (100, 110). The optimal pairs
+    // cost 1 + 3 + 6 under L1, and 1 + 9 + 36 before the L2 root.
+    assert_eq!(wasserstein_distance(&a, &b, 1).unwrap().millionths, 10);
+    assert_eq!(wasserstein_distance(&a, &b, 2).unwrap().millionths, 6);
+    b.bars.reverse();
+    assert_eq!(wasserstein_distance(&b, &a, 1).unwrap().millionths, 10);
+
+    let small = make(vec![(100, Some(103))]);
+    let far = make(vec![(200, Some(204))]);
+    assert_eq!(wasserstein_distance(&small, &far, 2).unwrap().millionths, 5);
+    let mut higher = small.clone();
+    higher.bars[0].dimension = 7;
+    assert_eq!(
+        wasserstein_distance(&small, &higher, 1).unwrap().millionths,
+        6
+    );
+    let malformed = make(vec![(200, Some(199))]);
+    assert!(matches!(
+        wasserstein_distance(&malformed, &malformed, 2),
+        Err(PersistenceError::InvalidGraph(_))
+    ));
+}
+
+#[test]
+fn distance_matches_distinct_features_after_the_old_ten_bar_cutoff() {
+    let mut a = create_simple_persistence_diagram(vec![(0, Some(900_000)); 24]);
+    let mut b = a.clone();
+    b.bars[23].death = Some(FilterValue::from_millionths(500_000));
+    for p in [1, 2, 4, 10, 255] {
+        assert_eq!(wasserstein_distance(&a, &b, p).unwrap().millionths, 400_000);
+        assert_eq!(wasserstein_distance(&b, &a, p).unwrap().millionths, 400_000);
+    }
+    a.bars[0].birth = FilterValue::from_millionths(u32::MAX - 2);
+    a.bars[0].death = Some(FilterValue::MAX);
+    assert_eq!(a.bars[0].midpoint().millionths, u32::MAX - 1);
+    let high = create_simple_persistence_diagram(vec![(u32::MAX, None)]);
+    let empty = create_simple_persistence_diagram(Vec::new());
+    assert_eq!(
+        wasserstein_distance(&high, &empty, 4).unwrap().millionths,
+        1_000_000
+    );
 }
 
 // Helper functions for Wasserstein distance tests
@@ -1030,18 +928,16 @@ fn test_wasserstein_distance_pairwise_comparison() {
 fn create_test_persistence_diagram_for_wasserstein() -> PersistenceDiagram {
     PersistenceDiagram {
         schema_version: PERSISTENCE_DIAGRAM_SCHEMA_VERSION.to_string(),
-        bars: vec![
-            PersistenceBar {
-                birth: FilterValue::from_millionths(100_000),
-                death: Some(FilterValue::from_millionths(300_000)),
-                dimension: 0,
-                representative: FeatureRepresentative::Component {
-                    root_node: NodeId(1),
-                    nodes: vec![NodeId(1)],
-                },
-                feature_weight: InfluenceWeight::from_millionths(200_000),
+        bars: vec![PersistenceBar {
+            birth: FilterValue::from_millionths(100_000),
+            death: Some(FilterValue::from_millionths(300_000)),
+            dimension: 0,
+            representative: FeatureRepresentative::Component {
+                root_node: NodeId(1),
+                nodes: vec![NodeId(1)],
             },
-        ],
+            feature_weight: InfluenceWeight::from_millionths(200_000),
+        }],
         source_graph_hash: ContentHash::compute(b"wasserstein_test_graph"),
         content_hash: ContentHash::compute(b"wasserstein_test_diagram"),
         authenticity_hash: AuthenticityHash::compute_keyed(b"test_key", b"wasserstein_test"),
@@ -1055,7 +951,10 @@ fn create_test_persistence_diagram_for_wasserstein() -> PersistenceDiagram {
                 counts.insert(0, 1);
                 counts
             },
-            filter_range: (FilterValue::from_millionths(100_000), FilterValue::from_millionths(300_000)),
+            filter_range: (
+                FilterValue::from_millionths(100_000),
+                FilterValue::from_millionths(300_000),
+            ),
         },
     }
 }
@@ -1063,21 +962,22 @@ fn create_test_persistence_diagram_for_wasserstein() -> PersistenceDiagram {
 fn create_different_persistence_diagram_for_wasserstein() -> PersistenceDiagram {
     PersistenceDiagram {
         schema_version: PERSISTENCE_DIAGRAM_SCHEMA_VERSION.to_string(),
-        bars: vec![
-            PersistenceBar {
-                birth: FilterValue::from_millionths(150_000),
-                death: Some(FilterValue::from_millionths(400_000)),
-                dimension: 0,
-                representative: FeatureRepresentative::Component {
-                    root_node: NodeId(2),
-                    nodes: vec![NodeId(2)],
-                },
-                feature_weight: InfluenceWeight::from_millionths(250_000),
+        bars: vec![PersistenceBar {
+            birth: FilterValue::from_millionths(150_000),
+            death: Some(FilterValue::from_millionths(400_000)),
+            dimension: 0,
+            representative: FeatureRepresentative::Component {
+                root_node: NodeId(2),
+                nodes: vec![NodeId(2)],
             },
-        ],
+            feature_weight: InfluenceWeight::from_millionths(250_000),
+        }],
         source_graph_hash: ContentHash::compute(b"different_wasserstein_graph"),
         content_hash: ContentHash::compute(b"different_wasserstein_diagram"),
-        authenticity_hash: AuthenticityHash::compute_keyed(b"test_key", b"different_wasserstein_test"),
+        authenticity_hash: AuthenticityHash::compute_keyed(
+            b"test_key",
+            b"different_wasserstein_test",
+        ),
         computation_metadata: ComputationMetadata {
             algorithm: "test".to_string(),
             node_count: 1,
@@ -1088,14 +988,20 @@ fn create_different_persistence_diagram_for_wasserstein() -> PersistenceDiagram 
                 counts.insert(0, 1);
                 counts
             },
-            filter_range: (FilterValue::from_millionths(150_000), FilterValue::from_millionths(400_000)),
+            filter_range: (
+                FilterValue::from_millionths(150_000),
+                FilterValue::from_millionths(400_000),
+            ),
         },
     }
 }
 
 fn create_simple_persistence_diagram(bars_data: Vec<(u32, Option<u32>)>) -> PersistenceDiagram {
-    let bars = bars_data.into_iter().enumerate().map(|(i, (birth, death))| {
-        PersistenceBar {
+    let bars = bars_data
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, (birth, death))| PersistenceBar {
             birth: FilterValue::from_millionths(birth),
             death: death.map(FilterValue::from_millionths),
             dimension: 0,
@@ -1103,9 +1009,11 @@ fn create_simple_persistence_diagram(bars_data: Vec<(u32, Option<u32>)>) -> Pers
                 root_node: NodeId(i as u64 + 1),
                 nodes: vec![NodeId(i as u64 + 1)],
             },
-            feature_weight: InfluenceWeight::from_millionths(death.unwrap_or(birth + 100_000) - birth),
-        }
-    }).collect();
+            feature_weight: InfluenceWeight::from_millionths(
+                death.map_or(1_000_000, |value| value.saturating_sub(birth)),
+            ),
+        })
+        .collect();
 
     PersistenceDiagram {
         schema_version: PERSISTENCE_DIAGRAM_SCHEMA_VERSION.to_string(),
@@ -1123,7 +1031,10 @@ fn create_simple_persistence_diagram(bars_data: Vec<(u32, Option<u32>)>) -> Pers
                 counts.insert(0, bars_data.len() as u32);
                 counts
             },
-            filter_range: (FilterValue::from_millionths(100_000), FilterValue::from_millionths(500_000)),
+            filter_range: (
+                FilterValue::from_millionths(100_000),
+                FilterValue::from_millionths(500_000),
+            ),
         },
     }
 }

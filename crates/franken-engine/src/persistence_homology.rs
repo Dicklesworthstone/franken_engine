@@ -26,12 +26,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::ops::{Add, AddAssign, Sub, SubAssign};
 
+use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 
-use crate::causation_graph_schema::{
-    CausationEdge, CausationGraph, CausationNode, EdgeId, InfluenceWeight, NodeId,
-};
+use crate::causation_graph_schema::{CausationGraph, EdgeId, InfluenceWeight, NodeId};
 use crate::hash_tiers::{AuthenticityHash, ContentHash};
 
 // ---------------------------------------------------------------------------
@@ -98,7 +98,7 @@ impl PersistenceBar {
     pub fn midpoint(&self) -> FilterValue {
         match self.death {
             Some(death) => FilterValue {
-                millionths: (self.birth.millionths + death.millionths) / 2,
+                millionths: self.birth.millionths.midpoint(death.millionths),
             },
             None => self.birth, // For infinite bars, use birth time
         }
@@ -221,11 +221,11 @@ impl Default for PersistenceConfig {
 pub enum FilterType {
     /// Filter by influence weight (default).
     InfluenceWeight,
-    /// Filter by temporal ordering.
+    /// Scale timestamps from the earliest to the latest observation.
     Temporal,
-    /// Filter by graph distance.
+    /// Longest causal path from a root, reserving one final step for edges.
     GraphDistance,
-    /// Combined filter using multiple criteria.
+    /// Equal parts inverse influence, elapsed time and graph distance.
     Combined,
 }
 
@@ -240,6 +240,11 @@ impl PersistenceComputer {
     /// Create a persistence computer with custom configuration.
     pub fn with_config(config: PersistenceConfig) -> Self {
         Self { config }
+    }
+
+    /// Configuration used for subsequent diagram computations.
+    pub fn config(&self) -> &PersistenceConfig {
+        &self.config
     }
 
     /// Compute persistence diagram from a causation graph.
@@ -291,75 +296,105 @@ impl PersistenceComputer {
 
     /// Build filtration from causation graph.
     fn build_filtration(&self, graph: &CausationGraph) -> Result<Filtration, PersistenceError> {
-        let mut filtration = Filtration::new(self.config.filter_type);
-
-        // Add all nodes to the filtration
-        for node in graph.nodes.values() {
-            let filter_value = self.compute_node_filter_value(node, graph)?;
-            filtration.add_node(node.id, filter_value);
+        let kind = self.config.filter_type;
+        let mut filtration = Filtration::new(kind);
+        let mut depths = BTreeMap::<NodeId, u64>::new();
+        let mut depth_span = 1;
+        if matches!(kind, FilterType::GraphDistance | FilterType::Combined) {
+            for id in &graph.topological_order {
+                let mut depth = 0;
+                for incoming in graph.reverse_adjacency.get(id).into_iter().flatten() {
+                    let parent = graph
+                        .edges
+                        .get(incoming)
+                        .filter(|edge| edge.target == *id)
+                        .and_then(|edge| depths.get(&edge.source))
+                        .ok_or_else(|| {
+                            PersistenceError::InvalidGraph(
+                                "invalid causal order or incoming edge".to_owned(),
+                            )
+                        })?;
+                    depth = depth.max(parent + 1);
+                }
+                depth_span = depth_span.max(depth + 1);
+                if !graph.nodes.contains_key(id) || depths.insert(*id, depth).is_some() {
+                    return Err(PersistenceError::InvalidGraph(
+                        "invalid causal order".to_owned(),
+                    ));
+                }
+            }
+            if depths.len() != graph.nodes.len() {
+                return Err(PersistenceError::InvalidGraph(
+                    "missing node in causal order".to_owned(),
+                ));
+            }
         }
 
-        // Add all edges to the filtration
-        for edge in graph.edges.values() {
-            let filter_value = self.compute_edge_filter_value(edge, graph)?;
-            filtration.add_edge(edge.id, edge.source, edge.target, filter_value, edge.weight);
-        }
+        let (start, end) = if matches!(kind, FilterType::Temporal | FilterType::Combined) {
+            graph
+                .nodes
+                .values()
+                .map(|n| n.timestamp_ns)
+                .chain(graph.edges.values().map(|e| e.timestamp_ns))
+                .fold((u64::MAX, 0), |(lo, hi), t| (lo.min(t), hi.max(t)))
+        } else {
+            (0, 0)
+        };
+        let scaled = |value: u64, span: u64| {
+            (u128::from(value) * 1_000_000 / u128::from(span.max(1))) as u32
+        };
+        let value = |time: u64, depth: u64, inverse: u32| {
+            let temporal = || scaled(time - start, end - start);
+            let level = || scaled(depth, depth_span);
+            FilterValue::from_millionths(match kind {
+                FilterType::InfluenceWeight => inverse,
+                FilterType::Temporal => temporal(),
+                FilterType::GraphDistance => level(),
+                FilterType::Combined => (inverse + temporal() + level()) / 3,
+            })
+        };
 
-        // Sort by filter value for ripser algorithm
+        // A face must be present no later than its coface. Equal times are
+        // safe because stable sorting retains node-before-edge order.
+        let mut births = BTreeMap::new();
+        for (id, node) in &graph.nodes {
+            if node.id != *id {
+                return Err(PersistenceError::InvalidGraph(
+                    "inconsistent node id".to_owned(),
+                ));
+            }
+            let depth = depths.get(id).copied().unwrap_or_default();
+            let birth = value(node.timestamp_ns, depth, 0);
+            filtration.add_node(*id, birth);
+            births.insert(*id, (birth, depth));
+        }
+        for (id, edge) in &graph.edges {
+            let endpoint = |node| {
+                births.get(&node).copied().ok_or_else(|| {
+                    PersistenceError::InvalidGraph(format!("missing endpoint {node:?}"))
+                })
+            };
+            let (source, a) = endpoint(edge.source)?;
+            let (target, b) = endpoint(edge.target)?;
+            if *id != edge.id || (!depths.is_empty() && a >= b) {
+                return Err(PersistenceError::InvalidGraph(
+                    "inconsistent causal edge".to_owned(),
+                ));
+            }
+            let inverse = InfluenceWeight::MAX
+                .millionths
+                .saturating_sub(edge.weight.millionths);
+            let when = value(edge.timestamp_ns, a.max(b) + 1, inverse);
+            filtration.add_edge(
+                *id,
+                edge.source,
+                edge.target,
+                when.max(source).max(target),
+                edge.weight,
+            );
+        }
         filtration.sort();
-
         Ok(filtration)
-    }
-
-    /// Compute filter value for a node.
-    fn compute_node_filter_value(
-        &self,
-        node: &CausationNode,
-        _graph: &CausationGraph,
-    ) -> Result<FilterValue, PersistenceError> {
-        match self.config.filter_type {
-            FilterType::InfluenceWeight => {
-                // For nodes, use a base filter value
-                Ok(FilterValue::from_millionths(0))
-            }
-            FilterType::Temporal => {
-                // Use normalized timestamp
-                let normalized_time = (node.timestamp_ns / 1_000_000) % 1_000_000; // Convert to milliseconds mod 1 second
-                Ok(FilterValue::from_millionths(normalized_time as u32))
-            }
-            FilterType::GraphDistance => {
-                // Use node degree as proxy for importance
-                Ok(FilterValue::from_millionths(10_000)) // Default value
-            }
-            FilterType::Combined => {
-                // Combine multiple criteria
-                Ok(FilterValue::from_millionths(50_000))
-            }
-        }
-    }
-
-    /// Compute filter value for an edge.
-    fn compute_edge_filter_value(
-        &self,
-        edge: &CausationEdge,
-        _graph: &CausationGraph,
-    ) -> Result<FilterValue, PersistenceError> {
-        match self.config.filter_type {
-            FilterType::InfluenceWeight => {
-                // Use the inverse of influence weight (higher influence = earlier in filtration)
-                let inverted = InfluenceWeight::MAX
-                    .millionths
-                    .saturating_sub(edge.weight.millionths);
-                Ok(FilterValue::from_millionths(inverted))
-            }
-            FilterType::Temporal => {
-                let normalized_time = (edge.timestamp_ns / 1_000_000) % 1_000_000;
-                Ok(FilterValue::from_millionths(normalized_time as u32))
-            }
-            FilterType::GraphDistance | FilterType::Combined => {
-                Ok(FilterValue::from_millionths(edge.weight.millionths))
-            }
-        }
     }
 
     /// Compute persistence bars using the reduction algorithm.
@@ -369,6 +404,11 @@ impl PersistenceComputer {
     ) -> Result<Vec<PersistenceBar>, PersistenceError> {
         let mut bars = Vec::new();
         let mut union_find = UnionFind::new();
+        // Union by rank can choose a different root than the oldest
+        // component. Keep its live bar separately from the tree shape.
+        let mut active = BTreeMap::new();
+        let cycles = self.config.detect_cycles && self.config.max_dimension >= 1;
+        let mut forest_weights = BTreeMap::new();
         // Adjacency of the spanning forest accumulated as components merge.
         // Each undirected entry records the `EdgeId` that linked two nodes, so
         // that when a later edge closes a cycle we can reconstruct the unique
@@ -382,7 +422,7 @@ impl PersistenceComputer {
                 Simplex::Node { id, filter_value } => {
                     // Birth of a 0-dimensional feature (connected component)
                     union_find.make_set(*id);
-                    spanning_adj.entry(*id).or_default();
+                    active.insert(*id, bars.len());
 
                     let bar = PersistenceBar {
                         birth: *filter_value,
@@ -407,15 +447,43 @@ impl PersistenceComputer {
                     let root_target = union_find.find(*target);
 
                     if root_source != root_target {
-                        // Merge two connected components - death of one component
-                        if let Some(bar) = bars.iter_mut().find(|b| {
-                            b.dimension == 0 && b.death.is_none() &&
-                            matches!(&b.representative, FeatureRepresentative::Component { root_node, .. } if *root_node == root_target)
-                        }) {
-                            bar.death = Some(*filter_value);
+                        let missing = || {
+                            PersistenceError::InvalidGraph(
+                                "edge encountered before its endpoint".to_owned(),
+                            )
+                        };
+                        let a = active.remove(&root_source).ok_or_else(missing)?;
+                        let b = active.remove(&root_target).ok_or_else(missing)?;
+                        // The filtration is ordered by birth then node ID.
+                        // The older bar survives regardless of edge direction.
+                        let (older, younger) = bars.split_at_mut(a.max(b));
+                        let survivor = &mut older[a.min(b)];
+                        let ending = &mut younger[0];
+                        ending.death = Some(*filter_value);
+                        let keep = ending.persistence() >= Some(self.config.persistence_threshold);
+                        if let (
+                            FeatureRepresentative::Component { nodes, .. },
+                            FeatureRepresentative::Component { nodes: merged, .. },
+                        ) = (&mut survivor.representative, &mut ending.representative)
+                        {
+                            // Copy a component at death only if we actually
+                            // return that snapshot. Otherwise reuse its storage.
+                            let mut members = if keep {
+                                merged.clone()
+                            } else {
+                                std::mem::take(merged)
+                            };
+                            if members.len() > nodes.len() {
+                                std::mem::swap(nodes, &mut members);
+                            }
+                            nodes.append(&mut members);
                         }
-
                         union_find.union(root_source, root_target);
+                        active.insert(union_find.find(root_source), a.min(b));
+                        if !cycles {
+                            continue;
+                        }
+                        forest_weights.insert(*id, weight.millionths);
                         // This edge is a spanning-forest edge; record it in both
                         // directions so cycle reconstruction can walk the tree.
                         spanning_adj
@@ -426,12 +494,16 @@ impl PersistenceComputer {
                             .entry(*target)
                             .or_default()
                             .push((*source, *id));
-                    } else if self.config.detect_cycles {
+                    } else if cycles {
                         // Cycle detected - birth of a 1-dimensional feature. The
                         // representative cycle is the unique spanning-tree path
                         // between the endpoints plus this closing edge.
                         let mut cycle_edges =
                             spanning_tree_path_edges(&spanning_adj, *source, *target);
+                        let total_weight =
+                            cycle_edges.iter().fold(weight.millionths, |sum, edge| {
+                                sum.saturating_add(forest_weights[edge])
+                            });
                         cycle_edges.push(*id);
 
                         let cycle_bar = PersistenceBar {
@@ -440,7 +512,7 @@ impl PersistenceComputer {
                             dimension: 1,
                             representative: FeatureRepresentative::Cycle {
                                 edges: cycle_edges,
-                                cycle_weight: *weight,
+                                cycle_weight: InfluenceWeight::from_millionths(total_weight),
                             },
                             feature_weight: *weight,
                         };
@@ -801,7 +873,9 @@ impl std::error::Error for PersistenceError {}
 ///
 /// # Returns
 ///
-/// The p-th order Wasserstein distance as a deterministic fixed-point value.
+/// The p-th order Wasserstein distance in millionths, rounded down once at
+/// the end and capped at u32::MAX. An unmatched feature costs its lifetime.
+/// Infinite bars use the existing one-unit lifetime convention.
 ///
 /// # Examples
 ///
@@ -816,341 +890,291 @@ pub fn wasserstein_distance(
     diagram2: &PersistenceDiagram,
     p: u8,
 ) -> Result<WassersteinDistance, PersistenceError> {
-    if p == 0 {
-        return Err(PersistenceError::InvalidConfig(
-            "Wasserstein order p must be >= 1".to_string(),
-        ));
-    }
-
-    // Extract bars and separate by dimension
-    let bars1 = extract_bars_by_dimension(&diagram1.bars);
-    let bars2 = extract_bars_by_dimension(&diagram2.bars);
-
-    let mut total_distance_millionths: u64 = 0;
-
-    // Compute distance for each dimension separately
-    for dimension in 0..=2 {
-        let dim_bars1 = bars1.get(&dimension).cloned().unwrap_or_default();
-        let dim_bars2 = bars2.get(&dimension).cloned().unwrap_or_default();
-
-        let dim_distance = compute_dimension_wasserstein_distance(&dim_bars1, &dim_bars2, p)?;
-
-        // Add to total distance (p-th power for p-Wasserstein distance)
-        let dim_distance_p = if p == 1 {
-            dim_distance.millionths as u64
-        } else {
-            let base = dim_distance.millionths as u64;
-            power_u64(base, p as u32)
-        };
-
-        total_distance_millionths = total_distance_millionths.saturating_add(dim_distance_p);
-    }
-
-    // Take p-th root to get final distance
-    let final_distance_millionths = if p == 1 {
-        total_distance_millionths
-    } else {
-        nth_root_u64(total_distance_millionths, p as u32)
-    };
-
-    Ok(WassersteinDistance::from_millionths(
-        final_distance_millionths.min(u32::MAX as u64) as u32,
-    ))
+    WassersteinReference::new(diagram1, p)?.distance_to(diagram2)
 }
 
-/// Compute Wasserstein distance for bars of a specific dimension.
-fn compute_dimension_wasserstein_distance(
-    bars1: &[&PersistenceBar],
-    bars2: &[&PersistenceBar],
-    p: u8,
-) -> Result<WassersteinDistance, PersistenceError> {
-    if bars1.is_empty() && bars2.is_empty() {
-        return Ok(WassersteinDistance::ZERO);
-    }
-
-    // If one diagram is empty, distance is sum of all persistence in the other
-    if bars1.is_empty() {
-        let total_persistence = sum_total_persistence(bars2, p)?;
-        return Ok(total_persistence);
-    }
-    if bars2.is_empty() {
-        let total_persistence = sum_total_persistence(bars1, p)?;
-        return Ok(total_persistence);
-    }
-
-    // Convert bars to point representation for matching
-    let points1 = bars_to_points(bars1);
-    let points2 = bars_to_points(bars2);
-
-    // Compute optimal matching using Hungarian algorithm approximation
-    let matching_cost = compute_optimal_matching(&points1, &points2, p)?;
-
-    Ok(WassersteinDistance::from_millionths(matching_cost))
+/// Validate and prepare the reference just once when searching many incidents.
+pub(crate) struct WassersteinReference {
+    groups: BTreeMap<u8, Vec<WassersteinPoint>>,
+    order: u8,
 }
 
-/// Extract bars grouped by dimension.
-fn extract_bars_by_dimension(bars: &[PersistenceBar]) -> BTreeMap<u8, Vec<&PersistenceBar>> {
-    let mut by_dimension = BTreeMap::new();
-
-    for bar in bars {
-        by_dimension
-            .entry(bar.dimension)
-            .or_insert_with(Vec::new)
-            .push(bar);
-    }
-
-    by_dimension
-}
-
-/// Compute sum of all persistence values (for empty diagram comparison).
-fn sum_total_persistence(
-    bars: &[&PersistenceBar],
-    p: u8,
-) -> Result<WassersteinDistance, PersistenceError> {
-    let mut total_millionths: u64 = 0;
-
-    for bar in bars {
-        let persistence = if let Some(pers) = bar.persistence() {
-            pers.millionths as u64
-        } else {
-            // Infinite bars contribute a large but finite value
-            1_000_000u64 // 1.0 in millionths
-        };
-
-        let contribution = if p == 1 {
-            persistence
-        } else {
-            power_u64(persistence, p as u32)
-        };
-
-        total_millionths = total_millionths.saturating_add(contribution);
-    }
-
-    let final_value = if p == 1 {
-        total_millionths
-    } else {
-        nth_root_u64(total_millionths, p as u32)
-    };
-
-    Ok(WassersteinDistance::from_millionths(
-        final_value.min(u32::MAX as u64) as u32,
-    ))
-}
-
-/// Convert persistence bars to 2D points (birth, death) for matching.
-fn bars_to_points(bars: &[&PersistenceBar]) -> Vec<WassersteinPoint> {
-    bars.iter()
-        .map(|bar| {
-            let birth = bar.birth.millionths as f64 / 1_000_000.0;
-            let death = bar
-                .death
-                .map(|d| d.millionths as f64 / 1_000_000.0)
-                .unwrap_or(birth + 1.0); // Infinite bars
-
-            WassersteinPoint { birth, death }
-        })
-        .collect()
-}
-
-/// Compute optimal matching cost between two sets of points.
-fn compute_optimal_matching(
-    points1: &[WassersteinPoint],
-    points2: &[WassersteinPoint],
-    p: u8,
-) -> Result<u32, PersistenceError> {
-    // For small datasets, use exact matching; for larger ones, use greedy approximation
-    if points1.len() <= 10 && points2.len() <= 10 {
-        exact_matching_cost(points1, points2, p)
-    } else {
-        greedy_matching_cost(points1, points2, p)
-    }
-}
-
-/// Exact optimal matching using brute force (for small datasets).
-fn exact_matching_cost(
-    points1: &[WassersteinPoint],
-    points2: &[WassersteinPoint],
-    p: u8,
-) -> Result<u32, PersistenceError> {
-    let n = points1.len().max(points2.len());
-
-    // Create balanced sets by adding diagonal points
-    let mut balanced1 = points1.to_vec();
-    let mut balanced2 = points2.to_vec();
-
-    // Add diagonal points to balance the sets
-    while balanced1.len() < n {
-        balanced1.push(WassersteinPoint {
-            birth: 0.5,
-            death: 0.5,
-        }); // Diagonal point
-    }
-    while balanced2.len() < n {
-        balanced2.push(WassersteinPoint {
-            birth: 0.5,
-            death: 0.5,
-        }); // Diagonal point
-    }
-
-    // Compute all pairwise distances
-    let mut costs = Vec::new();
-    for p1 in &balanced1 {
-        for p2 in &balanced2 {
-            let cost = point_distance(p1, p2, p);
-            costs.push(cost);
+impl WassersteinReference {
+    pub(crate) fn new(diagram: &PersistenceDiagram, order: u8) -> Result<Self, PersistenceError> {
+        if order == 0 {
+            return Err(PersistenceError::InvalidConfig(
+                "Wasserstein order p must be >= 1".to_string(),
+            ));
         }
+        let groups = extract_bars_by_dimension(&diagram.bars)
+            .into_iter()
+            .map(|(dim, bars)| Ok((dim, bars_to_points(&bars)?)))
+            .collect::<Result<_, PersistenceError>>()?;
+        Ok(Self { groups, order })
     }
 
-    // For small n, use simple greedy matching
-    // In practice, this should use Hungarian algorithm, but greedy works for small sets
-    greedy_assignment(&costs, n)
+    pub(crate) fn distance_to(
+        &self,
+        diagram: &PersistenceDiagram,
+    ) -> Result<WassersteinDistance, PersistenceError> {
+        // Include every represented dimension and round only once.
+        let mut total = BigUint::default();
+        let mut right = extract_bars_by_dimension(&diagram.bars);
+        for (dim, a) in &self.groups {
+            let b = right.remove(dim).unwrap_or_default();
+            total += dimension_cost(a, &bars_to_points(&b)?, self.order);
+        }
+        for b in right.values() {
+            total += dimension_cost(&[], &bars_to_points(b)?, self.order);
+        }
+        Ok(distance_from_power(total, self.order))
+    }
 }
 
-/// Greedy matching approximation for larger datasets.
-fn greedy_matching_cost(
-    points1: &[WassersteinPoint],
-    points2: &[WassersteinPoint],
-    p: u8,
-) -> Result<u32, PersistenceError> {
-    let mut total_cost: u64 = 0;
-    let mut used2 = vec![false; points2.len()];
+fn extract_bars_by_dimension(bars: &[PersistenceBar]) -> BTreeMap<u8, Vec<&PersistenceBar>> {
+    let mut groups = BTreeMap::<u8, Vec<_>>::new();
+    for bar in bars {
+        groups.entry(bar.dimension).or_default().push(bar);
+    }
+    groups
+}
 
-    // Greedy matching: for each point in points1, find nearest unused point in points2
-    for p1 in points1 {
-        let mut min_cost = f64::INFINITY;
-        let mut best_match = None;
+fn bars_to_points(bars: &[&PersistenceBar]) -> Result<Vec<WassersteinPoint>, PersistenceError> {
+    let mut points = Vec::new();
+    points
+        .try_reserve_exact(bars.len())
+        .map_err(|_| PersistenceError::OutOfMemory)?;
+    for bar in bars {
+        let birth = u64::from(bar.birth.millionths);
+        let death = bar
+            .death
+            .map_or(birth + 1_000_000, |d| u64::from(d.millionths));
+        if death < birth {
+            return Err(PersistenceError::InvalidGraph(
+                "persistence feature dies before its birth".to_owned(),
+            ));
+        }
+        points.push(WassersteinPoint { birth, death });
+    }
+    points.sort_unstable();
+    Ok(points)
+}
 
-        for (i, p2) in points2.iter().enumerate() {
-            if !used2[i] {
-                let cost = point_distance(p1, p2, p);
-                if cost < min_cost {
-                    min_cost = cost;
-                    best_match = Some(i);
+fn distance_from_power(cost: BigUint, p: u8) -> WassersteinDistance {
+    let root = if p == 1 {
+        cost
+    } else {
+        cost.nth_root(u32::from(p))
+    };
+    WassersteinDistance::from_millionths(u32::try_from(root).unwrap_or(u32::MAX))
+}
+
+/// Coordinates include the one-unit projection for infinite features. Even
+/// squared coordinates summed over an addressable slice of bars fit u128.
+/// Higher orders use the engine's existing arbitrary-precision arithmetic.
+fn dimension_cost(a: &[WassersteinPoint], b: &[WassersteinPoint], p: u8) -> BigUint {
+    if a == b {
+        return BigUint::default();
+    }
+    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    match p {
+        1 => powered_assignment(a, b, u128::from).into(),
+        2 => powered_assignment(a, b, |d| u128::from(d).pow(2)).into(),
+        _ => powered_assignment(a, b, |d| BigUint::from(d).pow(u32::from(p))),
+    }
+}
+
+/// Minimize the p-powered Lp transport cost with a full lifetime charged
+/// for each unmatched feature. Sorted rows are the smaller side.
+fn powered_assignment<T>(
+    rows: &[WassersteinPoint],
+    cols: &[WassersteinPoint],
+    power: impl Fn(u64) -> T,
+) -> T
+where
+    T: Default + Clone + Ord + Add<Output = T> + Sub<Output = T> + AddAssign + SubAssign,
+{
+    let mut total = T::default();
+    let Some(first) = rows.first() else {
+        for point in cols {
+            total += power(point.death - point.birth);
+        }
+        return total;
+    };
+    // Default influence filtrations have a common birth for every H0 bar.
+    // Convex one-dimensional costs are minimized in sorted order. Padding
+    // the shorter sorted lifetime list with zeroes gives the exact unmatched
+    // cost, with no quadratic table or general assignment search.
+    if rows
+        .iter()
+        .chain(cols)
+        .all(|point| point.birth == first.birth)
+    {
+        let missing = cols.len() - rows.len();
+        for point in &cols[..missing] {
+            total += power(point.death - point.birth);
+        }
+        for (a, b) in rows.iter().zip(&cols[missing..]) {
+            total += power(a.death.abs_diff(b.death));
+        }
+        return total;
+    }
+
+    // Equal-size sets of infinite cycles are also one-dimensional when
+    // neither endpoint can be cheaper to leave unmatched. Here the two
+    // coordinate deltas coincide and every pair beats two deletions.
+    let span = first.death - first.birth;
+    if rows.len() == cols.len()
+        && rows.iter().chain(cols).all(|x| x.death - x.birth == span)
+        && rows.last().unwrap().birth.max(cols.last().unwrap().birth)
+            - first.birth.min(cols[0].birth)
+            <= span
+    {
+        for (a, b) in rows.iter().zip(cols) {
+            let cost = power(a.birth.abs_diff(b.birth));
+            total += cost.clone() + cost;
+        }
+        return total;
+    }
+
+    let lifetime = |x: &WassersteinPoint| power(x.death - x.birth);
+    let left: Vec<_> = rows.iter().map(lifetime).collect();
+    let right: Vec<_> = cols.iter().map(lifetime).collect();
+    let max_right = right.iter().max().expect("nonempty columns").clone();
+    for penalty in &right {
+        total += penalty.clone();
+    }
+    // Start by charging every column as unmatched. Match each row to a
+    // distinct column, refunding its initial charge. Either transport both
+    // points or leave both unmatched. Adding the same max_right per row
+    // makes every edge cost nonnegative, so potentials can remain unsigned.
+    total += minimum_assignment(rows.len(), cols.len(), |i, j| {
+        let transport = power(rows[i].birth.abs_diff(cols[j].birth))
+            + power(rows[i].death.abs_diff(cols[j].death));
+        transport.min(left[i].clone() + right[j].clone()) + (max_right.clone() - right[j].clone())
+    });
+    for _ in rows {
+        total -= max_right.clone();
+    }
+    total
+}
+
+/// Maximum number of distinct pairs within both coordinate tolerances.
+/// Infinite features can only match other infinite features of the same
+/// dimension. A single candidate cannot explain several reference bars.
+pub(crate) fn shared_feature_count(
+    left: &PersistenceDiagram,
+    right: &PersistenceDiagram,
+    tolerance: u32,
+) -> u32 {
+    let group = |diagram: &PersistenceDiagram| {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for bar in &diagram.bars {
+            groups
+                .entry((bar.dimension, bar.is_infinite()))
+                .or_default()
+                .push((bar.birth.millionths, bar.death.map_or(0, |d| d.millionths)));
+        }
+        groups
+    };
+    let mut right = group(right);
+    let mut count = 0;
+    for (key, mut a) in group(left) {
+        let Some(mut b) = right.remove(&key) else {
+            continue;
+        };
+        if a.len() > b.len() {
+            std::mem::swap(&mut a, &mut b);
+        }
+        // All infinite cycles and common-birth components reduce to a
+        // sorted interval search. Pair the earliest feasible coordinates.
+        if key.1 || a.iter().chain(&b).all(|x| x.0 == a[0].0) {
+            let coordinate = |x: &(u32, u32)| if key.1 { x.0 } else { x.1 };
+            a.sort_unstable_by_key(coordinate);
+            b.sort_unstable_by_key(coordinate);
+            let mut j = 0;
+            for x in a {
+                let value = coordinate(&x);
+                while j < b.len() && coordinate(&b[j]) < value.saturating_sub(tolerance) {
+                    j += 1;
+                }
+                if j < b.len() && value.abs_diff(coordinate(&b[j])) <= tolerance {
+                    count += 1;
+                    j += 1;
                 }
             }
-        }
-
-        if let Some(match_idx) = best_match {
-            used2[match_idx] = true;
-            total_cost = total_cost.saturating_add((min_cost * 1_000_000.0) as u64);
         } else {
-            // No match found, add to diagonal (cost = persistence)
-            let persistence = (p1.death - p1.birth).abs();
-            total_cost = total_cost.saturating_add((persistence * 1_000_000.0) as u64);
+            // A zero-cost pair is a valid match. Minimizing the number
+            // of disallowed pairs maximizes the cardinality of the rest.
+            count += a.len()
+                - minimum_assignment(a.len(), b.len(), |i, j| {
+                    usize::from(
+                        a[i].0.abs_diff(b[j].0) > tolerance || a[i].1.abs_diff(b[j].1) > tolerance,
+                    )
+                });
         }
     }
-
-    // Add cost for unmatched points in points2
-    for (i, p2) in points2.iter().enumerate() {
-        if !used2[i] {
-            let persistence = (p2.death - p2.birth).abs();
-            total_cost = total_cost.saturating_add((persistence * 1_000_000.0) as u64);
-        }
-    }
-
-    Ok((total_cost.min(u32::MAX as u64)) as u32)
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// Greedy assignment for small balanced matching.
-fn greedy_assignment(costs: &[f64], n: usize) -> Result<u32, PersistenceError> {
-    let mut total_cost = 0.0;
-    let mut used_rows = vec![false; n];
-    let mut used_cols = vec![false; n];
-
-    for _ in 0..n {
-        let mut min_cost = f64::INFINITY;
-        let mut best_assignment = None;
-
-        for i in 0..n {
-            if used_rows[i] {
-                continue;
-            }
-            for j in 0..n {
-                if used_cols[j] {
+/// Rectangular Hungarian assignment in O(rows² × columns) time and linear
+/// space. Column zero is the unmatched root of each augmenting path. The
+/// stored column potentials are negated so all reduced costs stay unsigned.
+fn minimum_assignment<T>(rows: usize, cols: usize, cost: impl Fn(usize, usize) -> T) -> T
+where
+    T: Default + Clone + Ord + Add<Output = T> + Sub<Output = T> + AddAssign + SubAssign,
+{
+    debug_assert!(rows <= cols);
+    let mut row_price = vec![T::default(); rows + 1];
+    let mut column_credit = vec![T::default(); cols + 1];
+    let mut owner = vec![0; cols + 1];
+    let mut previous = vec![0; cols + 1];
+    let mut reached = vec![false; cols + 1];
+    let mut slack = vec![None::<T>; cols + 1];
+    for row in 1..=rows {
+        owner[0] = row;
+        reached.fill(false);
+        slack.fill(None);
+        let mut j = 0;
+        loop {
+            reached[j] = true;
+            let i = owner[j];
+            let mut next = 0;
+            for k in 1..=cols {
+                if reached[k] {
                     continue;
                 }
-                let cost = costs[i * n + j];
-                if cost < min_cost {
-                    min_cost = cost;
-                    best_assignment = Some((i, j));
+                let candidate =
+                    cost(i - 1, k - 1) + column_credit[k].clone() - row_price[i].clone();
+                if slack[k].as_ref().is_none_or(|old| &candidate < old) {
+                    slack[k] = Some(candidate);
+                    previous[k] = j;
+                }
+                if next == 0 || slack[k] < slack[next] {
+                    next = k;
                 }
             }
-        }
-
-        if let Some((i, j)) = best_assignment {
-            used_rows[i] = true;
-            used_cols[j] = true;
-            total_cost += min_cost;
-        }
-    }
-
-    Ok((total_cost * 1_000_000.0) as u32)
-}
-
-/// Compute distance between two points in persistence diagram space.
-fn point_distance(p1: &WassersteinPoint, p2: &WassersteinPoint, p: u8) -> f64 {
-    let birth_diff = (p1.birth - p2.birth).abs();
-    let death_diff = (p1.death - p2.death).abs();
-
-    if p == 1 {
-        birth_diff + death_diff // L1 distance
-    } else if p == 2 {
-        (birth_diff * birth_diff + death_diff * death_diff).sqrt() // L2 distance
-    } else {
-        // Lp distance
-        (birth_diff.powi(p as i32) + death_diff.powi(p as i32)).powf(1.0 / (p as f64))
-    }
-}
-
-/// Compute integer power of u64 with overflow protection.
-fn power_u64(base: u64, exp: u32) -> u64 {
-    if exp == 0 {
-        return 1;
-    }
-    if exp == 1 {
-        return base;
-    }
-
-    let mut result = base;
-    for _ in 1..exp {
-        if let Some(new_result) = result.checked_mul(base) {
-            result = new_result;
-        } else {
-            return u64::MAX; // Overflow protection
-        }
-    }
-    result
-}
-
-/// Compute integer nth root of u64 with approximation.
-fn nth_root_u64(value: u64, n: u32) -> u64 {
-    if n == 1 {
-        return value;
-    }
-    if value == 0 {
-        return 0;
-    }
-
-    // Use binary search to find the nth root
-    let mut low = 0u64;
-    let mut high = value;
-
-    while low <= high {
-        let mid = low + (high - low) / 2;
-
-        match power_u64(mid, n).cmp(&value) {
-            std::cmp::Ordering::Equal => return mid,
-            std::cmp::Ordering::Less => low = mid + 1,
-            std::cmp::Ordering::Greater => {
-                if mid == 0 {
-                    break;
+            let delta = slack[next].as_ref().expect("a free column remains").clone();
+            for k in 0..=cols {
+                if reached[k] {
+                    row_price[owner[k]] += delta.clone();
+                    column_credit[k] += delta.clone();
+                } else if let Some(value) = &mut slack[k] {
+                    *value -= delta.clone();
                 }
-                high = mid - 1;
+            }
+            j = next;
+            if owner[j] == 0 {
+                break;
             }
         }
+        while j != 0 {
+            let from = previous[j];
+            owner[j] = owner[from];
+            j = from;
+        }
     }
-
-    high
+    column_credit.swap_remove(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,12 +1221,12 @@ impl fmt::Display for WassersteinDistance {
 }
 
 /// Point in persistence diagram space for Wasserstein distance computation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct WassersteinPoint {
     /// Birth time.
-    birth: f64,
+    birth: u64,
     /// Death time.
-    death: f64,
+    death: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,6 +1236,7 @@ struct WassersteinPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::causation_graph_schema::{CausationEdge, CausationNode};
 
     #[test]
     fn test_persistence_bar_ordering() {
@@ -1425,10 +1450,10 @@ mod tests {
         let distance_l1 = wasserstein_distance(&diagram1, &diagram2, 1).unwrap();
         let distance_l2 = wasserstein_distance(&diagram1, &diagram2, 2).unwrap();
 
-        // L1 and L2 distances should generally be different (unless special case)
-        // Both should be non-negative
-        assert!(distance_l1 >= WassersteinDistance::ZERO);
-        assert!(distance_l2 >= WassersteinDistance::ZERO);
+        // Matched H0 coordinate deltas of 0.05 and 0.1 plus an unmatched
+        // H1 lifetime of 0.3. Take a single root over all dimensions.
+        assert_eq!(distance_l1.millionths, 450_000);
+        assert_eq!(distance_l2.millionths, 320_156);
     }
 
     #[test]
@@ -1481,22 +1506,18 @@ mod tests {
 
     #[test]
     fn test_point_distance_calculations() {
-        let p1 = WassersteinPoint {
-            birth: 0.1,
-            death: 0.3,
-        };
-        let p2 = WassersteinPoint {
-            birth: 0.2,
-            death: 0.4,
-        };
-
-        let l1_dist = point_distance(&p1, &p2, 1);
-        let l2_dist = point_distance(&p1, &p2, 2);
-
-        // |0.1-0.2| + |0.3-0.4| = 0.1 + 0.1 = 0.2 (compared with tolerance:
-        // 0.3_f64 - 0.4_f64 is not exactly -0.1, so the sum is 0.20000000000000004)
-        assert!((l1_dist - 0.2).abs() < 1e-10);
-        assert!((l2_dist - ((0.1_f64.powi(2) + 0.1_f64.powi(2)).sqrt())).abs() < 1e-10);
+        let p1 = [WassersteinPoint {
+            birth: 100_000,
+            death: 300_000,
+        }];
+        let p2 = [WassersteinPoint {
+            birth: 200_000,
+            death: 400_000,
+        }];
+        assert_eq!(dimension_cost(&p1, &p2, 1), BigUint::from(200_000_u64));
+        let squared = dimension_cost(&p1, &p2, 2);
+        assert_eq!(squared, BigUint::from(20_000_000_000_u64));
+        assert_eq!(distance_from_power(squared, 2).millionths, 141_421);
     }
 
     #[test]
@@ -1513,26 +1534,87 @@ mod tests {
         }];
 
         let bar_refs: Vec<&PersistenceBar> = bars.iter().collect();
-        let points = bars_to_points(&bar_refs);
+        let points = bars_to_points(&bar_refs).unwrap();
         assert_eq!(points.len(), 1);
-        assert!((points[0].birth - 0.1).abs() < 1e-10);
-        assert!((points[0].death - 0.3).abs() < 1e-10);
+        assert_eq!(points[0].birth, 100_000);
+        assert_eq!(points[0].death, 300_000);
     }
 
     #[test]
     fn test_power_and_root_functions() {
-        assert_eq!(power_u64(2, 3), 8);
-        assert_eq!(power_u64(10, 2), 100);
-        assert_eq!(power_u64(1, 100), 1);
-        assert_eq!(power_u64(0, 5), 0);
+        for (size, order, expected) in [(2, 3, 8), (10, 2, 100), (1, 100, 1), (0, 5, 0), (1, 10, 1)]
+        {
+            let input = [WassersteinPoint {
+                birth: 0,
+                death: size,
+            }];
+            let cost = dimension_cost(&input, &[], order);
+            assert_eq!(cost, BigUint::from(expected as u64));
+            assert_eq!(u64::from(distance_from_power(cost, order).millionths), size);
+        }
+        let largest = [WassersteinPoint {
+            birth: 0,
+            death: u64::from(u32::MAX),
+        }];
+        for order in [2, 10, 255] {
+            let cost = dimension_cost(&largest, &[], order);
+            assert_eq!(cost, BigUint::from(u32::MAX).pow(u32::from(order)));
+            assert_eq!(distance_from_power(cost, order), WassersteinDistance::MAX);
+        }
+    }
 
-        assert_eq!(nth_root_u64(8, 3), 2);
-        assert_eq!(nth_root_u64(100, 2), 10);
-        assert_eq!(nth_root_u64(1, 10), 1);
-        assert_eq!(nth_root_u64(0, 5), 0);
-
-        // Test overflow protection
-        assert_eq!(power_u64(u32::MAX as u64, 10), u64::MAX);
+    #[test]
+    fn exact_transport_matches_all_partial_assignments_of_small_diagrams() {
+        // Independent, exponential reference. At each row, enumerate both
+        // deletion and every free column, charging leftover columns at the end.
+        fn brute(a: &[WassersteinPoint], b: &mut [WassersteinPoint], p: u32) -> u128 {
+            let cost = |d: u64| u128::from(d).pow(p);
+            let Some((x, rest)) = a.split_first() else {
+                return b.iter().map(|y| cost(y.death - y.birth)).sum();
+            };
+            let mut best = cost(x.death - x.birth) + brute(rest, b, p);
+            for j in 0..b.len() {
+                b.swap(0, j);
+                let candidate = cost(x.birth.abs_diff(b[0].birth))
+                    + cost(x.death.abs_diff(b[0].death))
+                    + brute(rest, &mut b[1..], p);
+                b.swap(0, j);
+                best = best.min(candidate);
+            }
+            best
+        }
+        let mut state = 0xc422_d011_a70e_f3d3_u64;
+        let mut draw = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state >> 32
+        };
+        for shared_birth in [false, true] {
+            let mut make = |n| {
+                let mut points = Vec::new();
+                for _ in 0..n {
+                    let birth = if shared_birth { 12 } else { draw() % 35 };
+                    points.push(WassersteinPoint {
+                        birth,
+                        death: birth + draw() % 29,
+                    });
+                }
+                points.sort_unstable();
+                points
+            };
+            for n in 0..=5 {
+                for m in 0..=5 {
+                    for _ in 0..4 {
+                        let a = make(n);
+                        let mut b = make(m);
+                        for p in [1, 2, 3, 5] {
+                            let expected = BigUint::from(brute(&a, &mut b, u32::from(p)));
+                            assert_eq!(dimension_cost(&a, &b, p), expected, "{a:?} {b:?} p={p}");
+                            assert_eq!(dimension_cost(&b, &a, p), expected);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1618,12 +1700,13 @@ mod tests {
         ];
 
         let bar_refs: Vec<&PersistenceBar> = bars.iter().collect();
-        let total_l1 = sum_total_persistence(&bar_refs, 1).unwrap();
+        let points = bars_to_points(&bar_refs).unwrap();
+        let total_l1 = distance_from_power(dimension_cost(&points, &[], 1), 1);
         assert_eq!(total_l1.millionths, 500_000); // 200_000 + 300_000
 
-        let total_l2 = sum_total_persistence(&bar_refs, 2).unwrap();
+        let total_l2 = distance_from_power(dimension_cost(&points, &[], 2), 2);
         // sqrt(200_000^2 + 300_000^2) = sqrt(130_000_000_000) ≈ 360_555
-        assert!(total_l2.millionths > 350_000 && total_l2.millionths < 370_000);
+        assert_eq!(total_l2.millionths, 360_555);
     }
 
     #[test]
@@ -1640,7 +1723,8 @@ mod tests {
         }];
 
         let bar_refs: Vec<&PersistenceBar> = bars.iter().collect();
-        let total = sum_total_persistence(&bar_refs, 2).unwrap();
+        let points = bars_to_points(&bar_refs).unwrap();
+        let total = distance_from_power(dimension_cost(&points, &[], 2), 2);
         assert_eq!(total.millionths, 1_000_000); // Infinite bars contribute 1.0
     }
 

@@ -445,6 +445,16 @@ name = "ifc_label_propagation"
 path = "../../tests/ifc_label_propagation.rs"
 
 [[test]]
+name = "persistence_homology"
+path = "../../tests/integration/persistence_homology.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "frankentui_adapter_similar_incidents"
+path = "../../tests/integration/frankentui_adapter_similar_incidents.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
 name = "buffer_value_bd_9vouw_104"
 path = "tests/buffer_value_bd_9vouw_104.rs"
 required-features = ["__moved_to_frankenengine_control_plane_integration_tests"]

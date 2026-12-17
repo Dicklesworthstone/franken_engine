@@ -662,6 +662,34 @@ impl InterpreterCore {
         let data_without_hosts = edges == ReachableEdges::Data
             && self.all_host_property_tables_empty()
             && self.crypto_objects.is_empty();
+        let before = self.instructions_executed;
+        let mut watching = match root {
+            ReachableNode::Object(object)
+                if data_without_hosts
+                    && self.object_mutation_labels.is_empty()
+                    && self.mapped_argument_bindings.is_empty() =>
+            {
+                self.heap.watched_json_data(object)
+            }
+            _ => None,
+        };
+        if let Some((_, work)) = &watching
+            && *work != 0
+        {
+            // Each pop can own one sparse entry (64 bytes). Even during
+            // bitmap migration we admit at most another 64 per ID. The
+            // doubling frontier holds at most twice the total pushes. Use
+            // a sufficient bound only: at a tight limit run the real walk
+            // to preserve its first refusal and exact instruction count.
+            let bound = work.saturating_mul(128 + 2 * size_of::<ObjectId>() as u64);
+            if self.check_temporary_memory_budget(bound).is_ok() {
+                for _ in 0..*work {
+                    self.json_charge_work()?;
+                }
+                return Ok(());
+            }
+            watching = None;
+        }
         let mut pending = ReachablePending::default();
         let mut visited = ReachableVisited::default();
         // Promise handles and heap IDs have independent arenas. Reuse the
@@ -768,6 +796,11 @@ impl InterpreterCore {
                     && obj.data_view.is_none()
                     && !self.object_mutation_labels.contains_key(&object)
                 {
+                    if let Some((slots, _)) = &watching
+                        && !slots.contains(&(object.0 as usize))
+                    {
+                        watching = None;
+                    }
                     let committed = pending.bytes;
                     visit_data_objects(&obj.properties, |child| {
                         pending.push(self, child, committed)
@@ -779,6 +812,9 @@ impl InterpreterCore {
                     }
                     continue;
                 }
+                // A rare slot, missing object, backing store or other label
+                // source cannot be proved public by an ordinary slot watch.
+                watching = None;
                 let label = if function_backing {
                     self.object_mutation_labels
                         .get(&object)
@@ -920,6 +956,13 @@ impl InterpreterCore {
         drop(promise_visited);
         self.json_release_temporary(visited_bytes + promise_visited_bytes);
         self.json_release_temporary(charged);
+        if outcome.is_ok()
+            && watching.is_some()
+            && let ReachableNode::Object(object) = root
+        {
+            self.heap
+                .remember_json_data_work(object, self.instructions_executed - before);
+        }
         outcome
     }
 }

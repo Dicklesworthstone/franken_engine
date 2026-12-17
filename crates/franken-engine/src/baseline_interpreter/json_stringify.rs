@@ -49,12 +49,32 @@ struct PlainJsonRoot {
 #[derive(Debug)]
 struct RenderedGraph {
     root: PlainJsonRoot,
-    chunks: std::ops::RangeInclusive<usize>,
+    slots: std::ops::RangeInclusive<usize>,
+    /// Popped data edges, including the root and every alias. Zero until
+    /// the ordinary provenance walk has checked this exact interval.
+    data_work: u64,
     work: u64,
     scratch: u64,
     text: frankenengine_core::js_string::WeakJsString,
     single_string_frame: std::cell::OnceCell<ContentHash>,
     parsed: Option<ParsedGraph>,
+}
+
+impl RenderedGraph {
+    fn chunks(&self) -> std::ops::RangeInclusive<usize> {
+        *self.slots.start() / HEAP_CHUNK_SLOTS..=*self.slots.end() / HEAP_CHUNK_SLOTS
+    }
+
+    fn watched(&self, heap: &Heap) -> bool {
+        // A chunk absent at render time cannot contain a live ID. A later
+        // sweep or pop drops the entire proof before any ID can be reused.
+        heap.chunks.get(self.chunks()).is_some_and(|range| {
+            range
+                .iter()
+                .flatten()
+                .all(|chunk| chunk.json_watch.get().is_some())
+        })
+    }
 }
 
 /// A fresh parse has its own layout, work and output reservations. Learn
@@ -65,36 +85,79 @@ struct RenderedGraph {
 struct ParsedGraph {
     root: PlainJsonRoot,
     count: usize,
+    data_work: u64,
     cost: Option<(u64, u64)>,
 }
 
 impl ParsedGraph {
-    fn unchanged(&self, heap: &Heap) -> bool {
+    fn slots(&self) -> std::ops::RangeInclusive<usize> {
         let start = self.root.object.0 as usize;
-        let end = start + self.count;
-        let chunks = start / HEAP_CHUNK_SLOTS..=(end - 1) / HEAP_CHUNK_SLOTS;
+        start..=start + self.count - 1
+    }
+
+    fn watched(&self, heap: &Heap) -> bool {
+        let slots = self.slots();
+        let chunks = *slots.start() / HEAP_CHUNK_SLOTS..=*slots.end() / HEAP_CHUNK_SLOTS;
         heap.chunks.get(chunks).is_some_and(|range| {
             range.iter().all(|slot| {
                 slot.as_ref()
                     .is_some_and(|chunk| chunk.json_watch.get().is_some())
             })
-        }) && (start..end).all(|index| {
-            // A full shape table can select a fallback representation on
-            // a later parse. That renderer can reserve different scratch
-            // and stop at different byte boundaries. Never reuse its cost.
-            heap.get(index).is_some_and(|object| {
-                let props = &object.properties;
-                if object.is_array {
-                    object.cached_dense_length.is_some() && !props.is_dense_sparse()
-                } else {
-                    !props.has_index_keys() && (props.is_shaped() || props.is_plain_empty())
-                }
-            })
         })
+    }
+
+    fn unchanged(&self, heap: &Heap) -> bool {
+        self.watched(heap)
+            && self.slots().all(|index| {
+                // A full shape table can select a fallback representation on
+                // a later parse. That renderer can reserve different scratch
+                // and stop at different byte boundaries. Never reuse its cost.
+                heap.get(index).is_some_and(|object| {
+                    let props = &object.properties;
+                    if object.is_array {
+                        object.cached_dense_length.is_some() && !props.is_dense_sparse()
+                    } else {
+                        !props.has_index_keys() && (props.is_shaped() || props.is_plain_empty())
+                    }
+                })
+            })
     }
 }
 
 impl Heap {
+    /// The rendered interval can be narrower than the reachable data graph
+    /// (for example a non-enumerable property can hold an object). A first
+    /// walk must check every reached ID against these exact slot bounds.
+    pub(super) fn watched_json_data(
+        &self,
+        object: ObjectId,
+    ) -> Option<(std::ops::RangeInclusive<usize>, u64)> {
+        let reuse = self.json_reuse.borrow();
+        let saved = reuse.0.as_ref()?;
+        if saved.root.object == object {
+            return saved
+                .watched(self)
+                .then(|| (saved.slots.clone(), saved.data_work));
+        }
+        let parsed = saved.parsed.as_ref().filter(|p| p.root.object == object)?;
+        parsed
+            .watched(self)
+            .then(|| (parsed.slots(), parsed.data_work))
+    }
+
+    pub(super) fn remember_json_data_work(&self, object: ObjectId, work: u64) {
+        let mut reuse = self.json_reuse.borrow_mut();
+        if let Some(saved) = &mut reuse.0 {
+            if saved.root.object == object {
+                saved.data_work = work;
+            } else if let Some(parsed) = &mut saved.parsed
+                && parsed.root.object == object
+            {
+                parsed.data_work = work;
+            }
+        }
+    }
+
     pub(super) fn watch_json_parse(
         &self,
         text: &JsString,
@@ -123,18 +186,23 @@ impl Heap {
             array_proto: Some(array_proto),
             max_string_size,
         };
-        let cost = saved.parsed.as_ref().and_then(|previous| {
+        let previous = saved.parsed.as_ref().filter(|previous| {
             let config = PlainJsonRoot {
                 object,
                 ..previous.root
             };
-            if previous.count == count && config == root {
-                previous.cost
-            } else {
-                None
-            }
+            previous.count == count && config == root
         });
+        let cost = previous.and_then(|p| p.cost);
+        // A public, reviver-free ASCII parse creates a tree of fresh
+        // containers, never aliases. Transfer only an observed full tree:
+        // the same immutable bytes produced one visit per allocation. A
+        // different storage tier can change render scratch, not data edges.
+        let data_work = previous
+            .filter(|p| p.data_work == count as u64)
+            .map_or(0, |p| p.data_work);
         let end = self.len() - 1;
+        let original = saved.chunks();
         for index in start / HEAP_CHUNK_SLOTS..=end / HEAP_CHUNK_SLOTS {
             let Some(chunk) = &self.chunks[index] else {
                 return;
@@ -142,7 +210,7 @@ impl Heap {
             let base = index * HEAP_CHUNK_SLOTS;
             let mut lo = start.saturating_sub(base) as u16;
             let hi = (end - base).min(HEAP_CHUNK_SLOTS - 1) as u16;
-            if saved.chunks.contains(&index) {
+            if original.contains(&index) {
                 // Only the original tail chunk may overlap. Never re-arm a
                 // cleared watch: the original could already have changed.
                 let Some((original, _)) = chunk.json_watch.get() else {
@@ -152,7 +220,12 @@ impl Heap {
             }
             chunk.json_watch.set(Some((lo, hi)));
         }
-        saved.parsed = Some(ParsedGraph { root, count, cost });
+        saved.parsed = Some(ParsedGraph {
+            root,
+            count,
+            data_work,
+            cost,
+        });
     }
 
     fn live_json_render(&self, root: PlainJsonRoot) -> Option<(JsString, u64, u64)> {
@@ -165,15 +238,8 @@ impl Heap {
             return parsed.unchanged(self).then_some((text, work, scratch));
         }
         let text = saved.text.upgrade()?;
-        // All reachable IDs belonged to the heap at render time. A chunk
-        // that was already absent cannot contain such an ID. A later sweep
-        // or pop drops the proof. A mutable borrow within the interval
-        // clears its chunk's watch even if shape and byte count stay fixed.
-        self.chunks
-            .get(saved.chunks.clone())?
-            .iter()
-            .flatten()
-            .all(|chunk| chunk.json_watch.get().is_some())
+        saved
+            .watched(self)
             .then_some((text, saved.work, saved.scratch))
     }
 
@@ -225,7 +291,7 @@ impl Heap {
             (text, weak, std::cell::OnceCell::new())
         };
         let chunks = *visited.start() / HEAP_CHUNK_SLOTS..=*visited.end() / HEAP_CHUNK_SLOTS;
-        for index in chunks.clone() {
+        for index in chunks {
             if let Some(chunk) = &self.chunks[index] {
                 let base = index * HEAP_CHUNK_SLOTS;
                 let lo = visited.start().saturating_sub(base);
@@ -235,7 +301,8 @@ impl Heap {
         }
         reuse.0 = Some(RenderedGraph {
             root,
-            chunks,
+            slots: visited,
+            data_work: 0,
             work,
             scratch,
             text: weak,
@@ -3944,6 +4011,202 @@ mod tests {
         assert_eq!(work, core.instructions_executed - before);
         assert!(scratch >= text.len() as u64);
         (original, text, work, scratch)
+    }
+
+    #[test]
+    fn plain_json_data_watch_counts_aliases_and_observes_late_labels() {
+        let mut core = core();
+        let leaf = core
+            .alloc_object_with_properties(&[("amount", Value::Int(17))])
+            .unwrap();
+        let item = core
+            .alloc_array_from_values(&[Value::Object(leaf), Value::Object(leaf)])
+            .unwrap();
+        let rows = core
+            .alloc_array_from_values(&vec![Value::Object(item); 80])
+            .unwrap();
+        let input = Value::Object(rows);
+        core.seed_register(0, input.clone()).unwrap();
+        let original = stringify(&mut core).unwrap();
+        let row = r#"[{"amount":17},{"amount":17}]"#;
+        assert_eq!(
+            original,
+            Value::str(format!("[{}]", vec![row; 80].join(",")))
+        );
+        assert_eq!(core.heap.watched_json_data(rows).unwrap().1, 0);
+        // The root has 80 edges. Its one distinct child has two more.
+        // The renderer, unlike this walk, emits that child 80 times.
+        for _ in 0..3 {
+            let start = core.instructions_executed;
+            core.json_observe_reachable_value(&input).unwrap();
+            assert_eq!(core.instructions_executed - start, 83);
+            assert_eq!(core.heap.watched_json_data(rows).unwrap().1, 83);
+        }
+        assert_eq!(core.heap.clone().watched_json_data(rows), None);
+        core.join_direct_object_mutation_label(leaf, &Label::Secret)
+            .unwrap();
+        // A sidecar label need not borrow a mutable slot. The live guard
+        // must reject an otherwise intact interval.
+        assert_eq!(core.heap.watched_json_data(rows).unwrap().1, 83);
+        assert_eq!(stringify(&mut core).unwrap(), original);
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_data_watch_does_not_cover_named_array_edges_outside_render() {
+        let mut core = core();
+        let array = core
+            .alloc_array_from_values(&vec![Value::Bool(true); 260])
+            .unwrap();
+        let outside = core
+            .alloc_object_with_properties(&[("id", Value::Int(9))])
+            .unwrap();
+        core.set_object_property(array, "owner".into(), Value::Object(outside))
+            .unwrap();
+        // The named write invalidates dense length. A normal length
+        // assignment restores it without dropping the named property.
+        core.set_object_property(array, "length".into(), Value::Int(260))
+            .unwrap();
+        let value = Value::Object(array);
+        core.seed_register(0, value.clone()).unwrap();
+        let encoded = stringify(&mut core).unwrap();
+        assert_eq!(
+            encoded,
+            Value::str(format!("[{}]", vec!["true"; 260].join(",")))
+        );
+        for _ in 0..2 {
+            let start = core.instructions_executed;
+            core.json_observe_reachable_value(&value).unwrap();
+            assert_eq!(core.instructions_executed - start, 2);
+            let (slots, learned) = core.heap.watched_json_data(array).unwrap();
+            assert!(!slots.contains(&(outside.0 as usize)));
+            assert_eq!(learned, 0);
+        }
+        core.set_own_runtime_property_label(
+            outside,
+            &RuntimePropertyKey::String(JsString::from("id")),
+            &Label::Secret,
+        )
+        .unwrap();
+        assert_eq!(stringify(&mut core).unwrap(), encoded);
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_data_watch_transfers_only_clean_trees_and_rechecks_writes() {
+        let mut core = core();
+        let (_, text, _, _) = plain_copy_fixture(&mut core, 617);
+        let first = parse_copy(&mut core, &text);
+        assert_eq!(core.heap.watched_json_data(first).unwrap().1, 0);
+        core.console_observe_reachable_value(&Value::Object(first))
+            .unwrap();
+        assert_eq!(core.heap.watched_json_data(first).unwrap().1, 0);
+        core.json_observe_reachable_value(&Value::Object(first))
+            .unwrap();
+        let visits = 1 + 2 * 617;
+        assert_eq!(core.heap.watched_json_data(first).unwrap().1, visits);
+        let second = parse_copy(&mut core, &text);
+        assert_eq!(core.heap.watched_json_data(first), None);
+        assert_eq!(core.heap.watched_json_data(second).unwrap().1, visits);
+        let before = core.instructions_executed;
+        core.json_observe_reachable_value(&Value::Object(second))
+            .unwrap();
+        assert_eq!(core.instructions_executed - before, visits);
+        let last = core.heap[second.0 as usize]
+            .properties
+            .get_index_value(616)
+            .unwrap();
+        core.set_object_property(second, "616".into(), Value::Null)
+            .unwrap();
+        core.set_object_property(second, "616".into(), last.clone())
+            .unwrap();
+        assert_eq!(core.heap.watched_json_data(second), None);
+        let Value::Object(row) = last else {
+            panic!("expected a row");
+        };
+        core.set_own_runtime_property_label(
+            row,
+            &RuntimePropertyKey::String(JsString::from("rate")),
+            &Label::Secret,
+        )
+        .unwrap();
+        core.json_observe_reachable_value(&Value::Object(second))
+            .unwrap();
+        assert_eq!(
+            core.active_inline_callback_context_label,
+            Some(Label::Secret)
+        );
+        core.mutate_heap(|heap| heap.sweep(|_| true, |_, _| {}));
+        assert!(core.heap.json_reuse.borrow().0.is_none());
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_data_watch_preserves_work_cancellation_and_memory_cuts() {
+        use crate::baseline_interpreter::json_parse::CANCEL_BEFORE_JSON_WORK;
+
+        let mut core = core();
+        let (original, _text, _, _) = plain_copy_fixture(&mut core, 33);
+        let input = Value::Object(original);
+        let saved_budget = core.config.instruction_budget;
+        let start = core.instructions_executed;
+        core.config.instruction_budget = start + 53;
+        assert!(matches!(
+            core.json_observe_reachable_value(&input),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(core.heap.watched_json_data(original).unwrap().1, 0);
+        core.config.instruction_budget = saved_budget;
+        core.json_observe_reachable_value(&input).unwrap();
+        assert_eq!(core.heap.watched_json_data(original).unwrap().1, 67);
+        for cut in 0..67 {
+            let start = core.instructions_executed;
+            core.config.instruction_budget = start + cut;
+            assert!(matches!(
+                core.json_observe_reachable_value(&input),
+                Err(InterpreterError::BudgetExhausted { executed, budget })
+                    if executed == start + cut && budget == executed
+            ));
+            core.config.instruction_budget = saved_budget;
+            let start = core.instructions_executed;
+            core.config.cancellation_token = Some(CancellationToken::new());
+            CANCEL_BEFORE_JSON_WORK.set(Some(start + cut));
+            let outcome = core.json_observe_reachable_value(&input);
+            CANCEL_BEFORE_JSON_WORK.set(None);
+            core.config.cancellation_token = None;
+            assert_eq!(outcome, Err(InterpreterError::Cancelled));
+            assert_eq!(core.instructions_executed - start, cut);
+            assert_accounted(&core);
+        }
+        // Compare both sides of the frontier growth and bitmap migration
+        // with ordinary traversal under an existing caller reservation.
+        let base = core.estimated_memory_bytes();
+        core.json_reserve_temporary(149).unwrap();
+        let run = |core: &mut InterpreterCore| {
+            let mut rows = Vec::new();
+            for room in [
+                0, 3, 4, 67, 68, 127, 128, 319, 320, 511, 4095, 4351, 4352, 4360, 4608, 10_000,
+            ] {
+                core.config.max_total_memory_bytes = base + 149 + room;
+                let start = core.instructions_executed;
+                let result = core.json_observe_reachable_value(&input);
+                assert_eq!(core.json_parse_temporary_bytes, 149);
+                rows.push((result, core.instructions_executed - start));
+            }
+            rows
+        };
+        let warm = run(&mut core);
+        *core.heap.json_reuse.borrow_mut() = PlainJsonReuse::default();
+        assert_eq!(run(&mut core), warm);
+        assert!(matches!(
+            warm[0].0,
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(warm.last().unwrap(), &(Ok(()), 67));
+        core.json_release_temporary(149);
+        assert_accounted(&core);
     }
 
     #[test]

@@ -3585,6 +3585,79 @@ fn backward_binding_dependency_reaches_fixed_point_bd_bscab() {
 }
 
 #[test]
+fn property_flow_keeps_key_and_object_labels_separate_from_assignment_results() {
+    let static_key = Ir1PropertyKey::Static("value".into());
+    let dynamic = Ir1PropertyKey::Dynamic;
+    let public = || Ir1Op::LoadLiteral {
+        value: Ir1Literal::Integer(42),
+    };
+    let secret = secret_string_op;
+    let object = || Ir1Op::NewObject { count: 0 };
+    let get_static = Ir1Op::GetProperty {
+        key: static_key.clone(),
+    };
+    let set_static = Ir1Op::SetProperty {
+        key: static_key,
+        strict: false,
+    };
+    let get = Ir1Op::GetProperty {
+        key: dynamic.clone(),
+    };
+    let delete = Ir1Op::DeleteProperty {
+        key: dynamic.clone(),
+    };
+    let set = Ir1Op::SetProperty {
+        key: dynamic.clone(),
+        strict: true,
+    };
+    let define = Ir1Op::DefineMethod {
+        key: dynamic.clone(),
+    };
+    let accessor = Ir1Op::DefineAccessor {
+        key: dynamic,
+        kind: crate::ir_contract::AccessorKind::Get,
+    };
+    for (mut ops, expected) in [
+        (vec![object(), get_static.clone()], Label::Public),
+        (vec![secret(), get_static], Label::Secret),
+        (vec![object(), secret(), set_static], Label::Secret),
+        (vec![object(), secret(), get], Label::Secret),
+        (vec![object(), secret(), delete], Label::Secret),
+        (
+            vec![object(), secret(), public(), set.clone()],
+            Label::Public,
+        ),
+        (vec![object(), public(), secret(), set], Label::Secret),
+        (vec![object(), secret(), public(), define], Label::Secret),
+        (vec![object(), secret(), public(), accessor], Label::Secret),
+    ] {
+        let mut ir1 = Ir1Module::new(ContentHash::compute(b"property-flow"), "property-flow.js");
+        // Each prefix operand pushes one value. Drop each possible number
+        // of them and check the property operation itself reports underflow.
+        for start in 1..ops.len() {
+            ir1.ops = ops[start..].to_vec();
+            assert!(
+                matches!(
+                    lower_ir1_to_ir2(&ir1),
+                    Err(LoweringPipelineError::ValueStackUnderflow)
+                ),
+                "{:?}",
+                ir1.ops
+            );
+        }
+        ops.push(Ir1Op::HostCall {
+            capability: "console:log".into(),
+            arg_count: 1,
+        });
+        ir1.ops = ops;
+        let ir2 = lower_ir1_to_ir2(&ir1).expect("well-formed stack").module;
+        let flow = hostcall_flow(&ir2, "console:log").expect("observable result");
+        assert_eq!(flow.data_label, expected, "{:?}", ir1.ops);
+        assert_eq!(flow.declassification_required, expected == Label::Secret);
+    }
+}
+
+#[test]
 fn malformed_hostcall_operand_shape_fails_closed_bd_bscab() {
     let mut ir1 = Ir1Module::new(ContentHash::compute(b"flow-underflow"), "flow_underflow.js");
     ir1.ops.push(Ir1Op::LoadLiteral {

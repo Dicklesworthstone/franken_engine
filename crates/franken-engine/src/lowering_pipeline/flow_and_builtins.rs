@@ -11143,10 +11143,10 @@ pub(super) fn function_body_factory_return_kind(
                     pure_summarizable = false;
                 }
             }
-            Ir1Op::Return => {
-                if index == 0 || !matches!(body_ops[index - 1], Ir1Op::CreateFunction { .. }) {
-                    return FactoryReturnKind::None;
-                }
+            Ir1Op::Return
+                if index == 0 || !matches!(body_ops[index - 1], Ir1Op::CreateFunction { .. }) =>
+            {
+                return FactoryReturnKind::None;
             }
             _ => {}
         }

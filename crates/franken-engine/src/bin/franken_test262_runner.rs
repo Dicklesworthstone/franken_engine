@@ -49,23 +49,24 @@ const DEVELOPMENT_SAMPLE_TEST_IDS: &[&str] = &[
     "language/expressions/template-literals/basic.js",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CaseInput {
+    Vectors(PathBuf),
+    Suite(PathBuf),
+    Precomputed(PathBuf),
+}
+
 #[derive(Debug, Clone)]
 struct CliArgs {
     rerun_executable: PathBuf,
     pins_path: PathBuf,
     profile_path: PathBuf,
     waivers_path: PathBuf,
-    case_vectors_path: PathBuf,
-    /// A real tc39/test262 checkout. When set, case vectors are generated live
-    /// from this checkout (via `Test262Harness`) instead of read from
-    /// `case_vectors_path`, so the runner measures a real corpus denominator.
-    suite_path: Option<PathBuf>,
-    /// Cap on the number of cases drawn from `suite_path` (deterministic prefix of
+    input: CaseInput,
+    /// Cap on the number of cases drawn from a live suite (deterministic prefix of
     /// the path-sorted profile-selected set). `None` runs the whole profile.
     sample_count: Option<usize>,
     node_builtins: NodeBuiltinTarget,
-    observed_results_path: Option<PathBuf>,
-    allow_precomputed_observed: bool,
     single_test_id: Option<String>,
     output_root: PathBuf,
     high_water_mark_path: Option<PathBuf>,
@@ -260,36 +261,6 @@ where
         );
     }
 
-    let needs_default_asset = pins_path.is_none()
-        || profile_path.is_none()
-        || waivers_path.is_none()
-        || case_vectors_path.is_none()
-        || (allow_precomputed_observed && observed_results_path.is_none());
-    let resolved_workspace: Option<WorkspaceRootResolution> =
-        if needs_default_asset || workspace_root.is_some() {
-            Some(resolve_workspace_root(workspace_root.as_deref()).map_err(|err| err.to_string())?)
-        } else {
-            None
-        };
-
-    let resolve_default = |rel: &str| -> PathBuf {
-        resolve_asset_in_resolution(
-            resolved_workspace
-                .as_ref()
-                .expect("workspace resolved whenever any default asset is requested"),
-            Path::new(rel),
-        )
-    };
-
-    let pins_path = pins_path.unwrap_or_else(|| resolve_default(DEFAULT_PINS_REL));
-    let profile_path = profile_path.unwrap_or_else(|| resolve_default(DEFAULT_PROFILE_REL));
-    let waivers_path = waivers_path.unwrap_or_else(|| resolve_default(DEFAULT_WAIVERS_REL));
-    let case_vectors_path =
-        case_vectors_path.unwrap_or_else(|| resolve_default(DEFAULT_CASE_VECTORS_REL));
-
-    if allow_precomputed_observed && observed_results_path.is_none() {
-        observed_results_path = Some(resolve_default(DEFAULT_OBSERVED_RESULTS_REL));
-    }
     if allow_precomputed_observed && (suite_path.is_some() || single_test_id.is_some()) {
         return Err("precomputed observations cannot select a live suite or test".into());
     }
@@ -303,17 +274,42 @@ where
         return Err("--single-test-id must not be empty".to_string());
     }
 
+    // Validate an explicit root even when all assets are supplied. Otherwise
+    // discover a workspace only on first use of a default. In particular a
+    // live suite outside a checkout needs no packaged case vectors.
+    let mut resolved: Option<WorkspaceRootResolution> = workspace_root
+        .as_deref()
+        .map(|path| resolve_workspace_root(Some(path)))
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    let mut asset = |provided: Option<PathBuf>, relative: &str| -> Result<PathBuf, String> {
+        if let Some(path) = provided {
+            return Ok(path);
+        }
+        let workspace = match &mut resolved {
+            Some(root) => root,
+            None => resolved.insert(resolve_workspace_root(None).map_err(|err| err.to_string())?),
+        };
+        Ok(resolve_asset_in_resolution(workspace, Path::new(relative)))
+    };
+    let pins_path = asset(pins_path, DEFAULT_PINS_REL)?;
+    let profile_path = asset(profile_path, DEFAULT_PROFILE_REL)?;
+    let waivers_path = asset(waivers_path, DEFAULT_WAIVERS_REL)?;
+    let input = if allow_precomputed_observed {
+        CaseInput::Precomputed(asset(observed_results_path, DEFAULT_OBSERVED_RESULTS_REL)?)
+    } else if let Some(suite) = suite_path {
+        CaseInput::Suite(suite)
+    } else {
+        CaseInput::Vectors(asset(case_vectors_path, DEFAULT_CASE_VECTORS_REL)?)
+    };
     Ok(CliArgs {
         rerun_executable: rerun_executable(std::env::current_exe().map_err(|e| e.to_string())?),
         pins_path,
         profile_path,
         waivers_path,
-        case_vectors_path,
-        suite_path,
+        input,
         sample_count,
         node_builtins,
-        observed_results_path,
-        allow_precomputed_observed,
         single_test_id,
         output_root,
         high_water_mark_path,
@@ -748,17 +744,25 @@ fn alternate_target(target: NodeBuiltinTarget) -> Option<&'static str> {
 }
 
 fn rerun_command_for_case(args: &CliArgs, test_id: &str) -> String {
-    let input = match &args.suite_path {
-        Some(path) => format!("--suite-path {}", shell_quote(&path.display().to_string())),
-        None => format!(
-            "--case-vectors {}",
-            shell_quote(&args.case_vectors_path.display().to_string())
+    let live = |flag: &str, path: &Path| {
+        format!(
+            "{flag} {} --single-test-id {}",
+            shell_quote(&path.display().to_string()),
+            shell_quote(test_id)
+        )
+    };
+    let input = match &args.input {
+        CaseInput::Vectors(path) => live("--case-vectors", path),
+        CaseInput::Suite(path) => live("--suite-path", path),
+        CaseInput::Precomputed(path) => format!(
+            "--allow-precomputed-observed --observed-results {}",
+            shell_quote(&path.display().to_string())
         ),
     };
     let target = alternate_target(args.node_builtins)
         .map_or_else(String::new, |name| format!(" --node-builtins {name}"));
     format!(
-        "out=$(mktemp -d {}) && {} --pins {} --profile {} --waivers {} {input} --single-test-id {} --output-root \"$out\" --run-date {} --worker-count {} --trace-prefix {} --policy-id {}{target}",
+        "out=$(mktemp -d {}) && {} --pins {} --profile {} --waivers {} {input} --output-root \"$out\" --run-date {} --worker-count {} --trace-prefix {} --policy-id {}{target}",
         shell_quote(
             &args
                 .output_root
@@ -770,7 +774,6 @@ fn rerun_command_for_case(args: &CliArgs, test_id: &str) -> String {
         shell_quote(&args.pins_path.display().to_string()),
         shell_quote(&args.profile_path.display().to_string()),
         shell_quote(&args.waivers_path.display().to_string()),
-        shell_quote(test_id),
         shell_quote(&args.run_date),
         args.worker_count,
         shell_quote(&args.trace_prefix),
@@ -1088,14 +1091,20 @@ fn execute_live_case_vectors(
     Vec<Test262ObservedResult>,
     Vec<Test262CaseExecutionArtifact>,
 )> {
-    let all_vectors = match args.suite_path.as_ref() {
-        Some(suite) => vectors_from_suite(suite, args)?,
-        None => {
+    let all_vectors = match &args.input {
+        CaseInput::Suite(suite) => vectors_from_suite(suite, args)?,
+        CaseInput::Vectors(path) => {
             let mut bodies = BTreeSet::new();
-            load_case_vectors(&args.case_vectors_path)?
+            load_case_vectors(path)?
                 .into_iter()
                 .map(|case| LiveCase::prepare(case, &mut bodies))
                 .collect::<io::Result<_>>()?
+        }
+        CaseInput::Precomputed(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "precomputed observations are not live cases",
+            ));
         }
     };
     let selected: Vec<LiveCase> = match args.single_test_id.as_ref() {
@@ -1269,10 +1278,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let profile = Test262Profile::load_toml(&args.profile_path)?;
     let waivers = Test262WaiverSet::load_toml(&args.waivers_path)?;
     let (observed, execution_mode, mut case_execution_artifacts) =
-        if args.allow_precomputed_observed {
-            let observed_path = args.observed_results_path.as_ref().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "missing observed path")
-            })?;
+        if let CaseInput::Precomputed(observed_path) = &args.input {
             (
                 load_observed_results(observed_path)?,
                 "precomputed_observed_results",
@@ -1342,7 +1348,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("test262 run_id={}", run.run_id);
     println!("test262 execution_mode={execution_mode}");
-    if !args.allow_precomputed_observed {
+    if !matches!(args.input, CaseInput::Precomputed(_)) {
         println!(
             "test262 node_builtins={}",
             alternate_target(args.node_builtins).unwrap_or("node22")
@@ -1605,11 +1611,44 @@ mod tests {
     #[test]
     fn parse_args_defaults_observed_results_path_when_allowed() {
         let args = parse_cli_args(&["--allow-precomputed-observed"]).expect("args parse");
-        assert!(args.allow_precomputed_observed);
-        assert_eq!(
-            args.observed_results_path,
-            Some(default_observed_results_path())
-        );
+        let observed = resolve_workspace_root(None)
+            .unwrap()
+            .crate_dir
+            .join("tests/test262_observed_results.jsonl");
+        assert!(observed.is_file());
+        assert_eq!(args.input, CaseInput::Precomputed(observed));
+        assert!(matches!(
+            execute_live_case_vectors(&args),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        let command = rerun_command_for_case(&args, "unused");
+        assert!(command.contains("--allow-precomputed-observed --observed-results "));
+        assert!(!command.contains("--single-test-id"));
+    }
+
+    #[test]
+    fn explicit_live_suite_overrides_packaged_vectors_but_still_checks_an_explicit_root() {
+        let mut flags = vec![
+            "--pins",
+            "pins",
+            "--profile",
+            "profile",
+            "--waivers",
+            "waivers",
+            "--case-vectors",
+            "packaged.jsonl",
+        ];
+        let vectors = parse_cli_args(&flags).unwrap();
+        assert_eq!(vectors.input, CaseInput::Vectors("packaged.jsonl".into()));
+        flags.extend(["--suite-path", "suite dir"]);
+        let args = parse_cli_args(&flags).unwrap();
+        assert_eq!(args.input, CaseInput::Suite("suite dir".into()));
+        let command = rerun_command_for_case(&args, "test.js");
+        assert!(command.contains("--suite-path 'suite dir' --single-test-id 'test.js'"));
+        assert!(!command.contains("packaged.jsonl"));
+        let empty = tempfile::tempdir().unwrap();
+        flags.extend(["--workspace-root", empty.path().to_str().unwrap()]);
+        assert!(parse_cli_args(&flags).is_err());
     }
 
     #[test]
@@ -1829,10 +1868,11 @@ mod tests {
         fs::write(dir.join("assert.js"), "var order = typeof guest;").unwrap();
         fs::write(dir.join("sta.js"), "order += ':sta';").unwrap();
         fs::write(dir.join("extra.js"), "order += ':é'; // no newline").unwrap();
+        let defaults = parse_cli_args(&[]).unwrap();
         let harness = Test262Harness::new(
             tmp.path().to_owned(),
-            Test262PinSet::load_toml(default_pins_path()).unwrap(),
-            Test262Profile::load_toml(default_profile_path()).unwrap(),
+            Test262PinSet::load_toml(&defaults.pins_path).unwrap(),
+            Test262Profile::load_toml(&defaults.profile_path).unwrap(),
         );
         let test = Test262TestCase {
             file_path: "language/order.js".into(),

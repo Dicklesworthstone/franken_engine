@@ -1034,7 +1034,7 @@ fn nested_projection_keeps_proof_indices_and_sibling_guards_bd_gl81a() {
         Err(LoweringPipelineError::InvariantViolation { .. })
     ));
 
-    let emitted = lower_ir2_to_ir3_with_input_hash_and_fixpoint(
+    let (emitted, digest) = lower_ir2_to_ir3_with_input_hash_and_fixpoint(
         ir2,
         provenance,
         false,
@@ -1045,6 +1045,12 @@ fn nested_projection_keeps_proof_indices_and_sibling_guards_bd_gl81a() {
     )
     .expect("emit nested functions");
     let standalone = lower_ir2_to_ir3(ir2).expect("standalone emission");
+    assert_eq!(
+        digest,
+        ContentHash::compute(&standalone.module.canonical_bytes())
+    );
+    assert_eq!(emitted.witness.output_hash, hash_string(&digest));
+    assert_eq!(emitted.ledger_entry.output_hash, hash_string(&digest));
     assert_eq!(
         emitted.module.canonical_bytes(),
         standalone.module.canonical_bytes()

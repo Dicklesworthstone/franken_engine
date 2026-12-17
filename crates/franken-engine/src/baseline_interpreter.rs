@@ -13925,6 +13925,7 @@ struct GeneratedFunctionStore {
 #[derive(Debug, Clone)]
 struct RetainedCallbackPlan {
     owner: std::sync::Weak<Ir3Module>,
+    ir3_hash: ContentHash,
     cold_entries: Cell<u8>,
     program: std::cell::OnceCell<Option<Arc<CompactTier1Program>>>,
 }
@@ -13934,7 +13935,13 @@ impl RetainedCallbackPlan {
     // shouldn't compile an entire library. Only repeated re-entry pays for it.
     const NATIVE_WARMUP: u8 = 32;
 
-    fn register(plans: &mut Vec<Self>, module: &Arc<Ir3Module>, cold_entries: u8, max_rows: usize) {
+    fn register(
+        plans: &mut Vec<Self>,
+        module: &Arc<Ir3Module>,
+        ir3_hash: ContentHash,
+        cold_entries: u8,
+        max_rows: usize,
+    ) {
         // Bound both the linear lookup and the total size of the instruction-
         // and function-indexed host tables. A miss remains Tier R.
         const MAX_PROGRAMS: usize = 8;
@@ -13960,6 +13967,7 @@ impl RetainedCallbackPlan {
         if total <= max_rows {
             plans.push(Self {
                 owner: Arc::downgrade(module),
+                ir3_hash,
                 cold_entries: Cell::new(cold_entries),
                 program: std::cell::OnceCell::new(),
             });
@@ -13978,7 +13986,10 @@ impl RetainedCallbackPlan {
         self.program
             .get_or_init(|| {
                 crate::ir_contract::verify_ir3_specialization(module).ok()?;
-                let program = CompactTier1Program::compile(module)?;
+                // The digest may have travelled through a disk cache. Treat
+                // it as an expectation only. Rehash the actual owner and
+                // check the noncanonical ABI before publishing any plan.
+                let program = CompactTier1Program::compile_cells(module, Some(self.ir3_hash))?;
                 program.validate_module(module).ok()?;
                 Some(Arc::new(program))
             })
@@ -14031,16 +14042,17 @@ impl ModuleState {
         }
     }
 
-    fn register_native_callbacks(&mut self, module: &Arc<Ir3Module>) {
+    fn register_native_callbacks(&mut self, module: &Arc<Ir3Module>, ir3_hash: ContentHash) {
         RetainedCallbackPlan::register(
             &mut self.native_callbacks,
             module,
+            ir3_hash,
             RetainedCallbackPlan::NATIVE_WARMUP,
             65_536,
         );
     }
 
-    fn register_imported_loops(&mut self, module: &Arc<Ir3Module>) {
+    fn register_imported_loops(&mut self, module: &Arc<Ir3Module>, ir3_hash: ContentHash) {
         // A single call can execute a long loop. Restrict first-call
         // compilation to small programs with a real backward edge. Initial
         // module evaluation and straight-line dependencies pay no compile cost.
@@ -14058,7 +14070,7 @@ impl ModuleState {
                     _ => false,
                 })
         {
-            RetainedCallbackPlan::register(&mut self.imported_loops, module, 0, MAX_ROWS);
+            RetainedCallbackPlan::register(&mut self.imported_loops, module, ir3_hash, 0, MAX_ROWS);
         }
     }
 }
@@ -18017,7 +18029,9 @@ impl CompactTier1Program {
     /// remain explicit baseline cells; compilation itself never changes module
     /// admission or execution semantics.
     pub(crate) fn compile(module: &Ir3Module) -> Option<Self> {
-        Self::compile_with_known_hash(module, None)
+        let program = Self::compile_cells(module, None)?;
+        debug_assert_eq!(program.source_module_hash, module.content_hash());
+        Some(program)
     }
 
     /// [`Self::compile`] given `module`'s content hash when the caller already
@@ -18028,13 +18042,12 @@ impl CompactTier1Program {
         module: &Ir3Module,
         source_hash: ContentHash,
     ) -> Option<Self> {
-        Self::compile_with_known_hash(module, Some(source_hash))
+        let program = Self::compile_cells(module, Some(source_hash))?;
+        debug_assert_eq!(program.source_module_hash, module.content_hash());
+        Some(program)
     }
 
-    fn compile_with_known_hash(
-        module: &Ir3Module,
-        source_hash: Option<ContentHash>,
-    ) -> Option<Self> {
+    fn compile_cells(module: &Ir3Module, source_hash: Option<ContentHash>) -> Option<Self> {
         let verified_function_frame_clear_width = Self::verified_function_frame_clear_width(module);
         let verified_function_frame_clear_widths = if verified_function_frame_clear_width.is_some()
         {
@@ -18099,7 +18112,6 @@ impl CompactTier1Program {
         );
         let instructions: Arc<[CompactTier1Instruction]> = cells.into();
         let source_module_hash = source_hash.unwrap_or_else(|| module.content_hash());
-        debug_assert_eq!(source_module_hash, module.content_hash());
         Some(Self {
             source_module_hash,
             witness_folds: shape_ic::WitnessFolds::default(),

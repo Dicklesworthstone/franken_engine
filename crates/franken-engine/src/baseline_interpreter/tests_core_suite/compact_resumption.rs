@@ -292,8 +292,8 @@ fn native_callback_plan_is_bound_to_one_retained_allocation() {
     let owner = Arc::new(lower_entry("const x = 1; x + 2;", ParseGoal::Script, false));
     let same_ir = Arc::new(owner.as_ref().clone());
     let mut state = ModuleState::new();
-    state.register_native_callbacks(&owner);
-    state.register_native_callbacks(&owner);
+    state.register_native_callbacks(&owner, owner.content_hash());
+    state.register_native_callbacks(&owner, owner.content_hash());
     assert_eq!(state.native_callbacks.len(), 1);
     let candidate = &state.native_callbacks[0];
     for _ in 0..RetainedCallbackPlan::NATIVE_WARMUP {
@@ -306,7 +306,7 @@ fn native_callback_plan_is_bound_to_one_retained_allocation() {
     assert!(candidate.for_owner(&same_ir).is_none());
     drop(owner);
     assert!(candidate.owner.upgrade().is_none());
-    state.register_native_callbacks(&same_ir);
+    state.register_native_callbacks(&same_ir, same_ir.content_hash());
     assert_eq!(state.native_callbacks.len(), 1);
     assert!(state.native_callbacks[0].for_owner(&same_ir).is_none());
 }
@@ -779,12 +779,12 @@ fn imported_loop_candidates_are_bounded_by_live_owners_and_combined_table_size()
         false,
     );
     let mut state = ModuleState::new();
-    state.register_imported_loops(&straight);
+    state.register_imported_loops(&straight, straight.content_hash());
     assert!(state.imported_loops.is_empty());
     let owners: Vec<_> = (0..9).map(|_| Arc::new(looping.clone())).collect();
     for owner in &owners {
-        state.register_imported_loops(owner);
-        state.register_imported_loops(owner);
+        state.register_imported_loops(owner, looping.content_hash());
+        state.register_imported_loops(owner, looping.content_hash());
     }
     assert_eq!(state.imported_loops.len(), 8);
     assert!(state.imported_loops.iter().all(|candidate| {
@@ -796,15 +796,15 @@ fn imported_loop_candidates_are_bounded_by_live_owners_and_combined_table_size()
     full.instructions
         .resize(8192 - full.function_table.len(), Ir3Instruction::Halt);
     let full = Arc::new(full);
-    state.register_imported_loops(&full);
-    state.register_imported_loops(&small);
+    state.register_imported_loops(&full, full.content_hash());
+    state.register_imported_loops(&small, small.content_hash());
     assert_eq!(state.imported_loops.len(), 1);
     assert!(std::ptr::eq(
         state.imported_loops[0].owner.as_ptr(),
         Arc::as_ptr(&full)
     ));
     drop(full);
-    state.register_imported_loops(&small);
+    state.register_imported_loops(&small, small.content_hash());
     assert_eq!(state.imported_loops.len(), 1);
     assert!(state.imported_loops[0].for_owner(&small).is_some());
 }
@@ -848,7 +848,8 @@ fn isolated_imported_loop_retains_secret_context_and_defers_to_observers() {
             .compiled_module
             .clone()
             .unwrap();
-        core.module_state.register_imported_loops(&retained);
+        core.module_state
+            .register_imported_loops(&retained, retained.content_hash());
         core.closures.push(ClosureValue {
             function_index: 0,
             captured_env: core.scope_chain.snapshot(),

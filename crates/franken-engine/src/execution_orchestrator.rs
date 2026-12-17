@@ -84,7 +84,7 @@ use crate::ifc_provenance_index::{FlowDecision, FlowEventRecord, IfcProvenanceIn
 use crate::ir_contract::{ExecutionOutcome, Ir0Module, Ir3Module, Ir4Module, verify_ir4_linkage};
 use crate::lowering_pipeline::{
     AmbientAuthorityGrant, Ir2FlowProofArtifact, LoweringContext, LoweringEvent,
-    LoweringPipelineError, LoweringPipelineOutput, PassWitness, lower_ir0_to_ir3,
+    LoweringPipelineError, LoweringPipelineOutput, PassWitness, lower_ir0_to_ir3_with_hash,
 };
 use crate::module_resolver::{
     CapabilityPolicyHook, DeliveredModuleReplayInputs, ExecutionModuleResolver,
@@ -1978,6 +1978,7 @@ struct PreparedLoweringOutput {
     source_label: String,
     source_ingestion: SourceIngestionSummary,
     lowering_output: LoweringPipelineOutput,
+    ir3_hash: ContentHash,
     /// The entry's flow label ceiling, for import edges that cycle back to
     /// the entry (bd-j8f7q).
     entry_flow_label_ceiling: Label,
@@ -5014,6 +5015,7 @@ impl ExecutionOrchestrator {
             source_label,
             source_ingestion,
             lowering_output,
+            ir3_hash,
             entry_flow_label_ceiling,
         } = prepared;
 
@@ -5068,6 +5070,7 @@ impl ExecutionOrchestrator {
             let adaptive_routing_context = self.adaptive_routing_context(
                 package,
                 &lowering_output.ir3,
+                ir3_hash,
                 &trace_id,
                 &decision_id,
             );
@@ -6440,7 +6443,7 @@ impl ExecutionOrchestrator {
         } else {
             lowering_ctx
         };
-        let lowering_output = lower_ir0_to_ir3(&ir0, &lowering_ctx)?;
+        let (lowering_output, ir3_hash) = lower_ir0_to_ir3_with_hash(&ir0, &lowering_ctx, false)?;
         let entry_flow_label_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
             &lowering_output.ir2,
             host_io_exception_provenance,
@@ -6449,6 +6452,7 @@ impl ExecutionOrchestrator {
             source_label: ir0_source_label.to_string(),
             source_ingestion,
             lowering_output,
+            ir3_hash,
             entry_flow_label_ceiling,
         })
     }
@@ -6724,16 +6728,18 @@ impl ExecutionOrchestrator {
         &self,
         package: &ExtensionPackage,
         ir3: &Ir3Module,
+        ir3_hash: ContentHash,
         trace_id: &str,
         decision_id: &str,
     ) -> AdaptiveRoutingContext {
+        debug_assert_eq!(ir3_hash, ir3.content_hash());
         let (static_lane, static_reason) = self.static_lane_for_ir3(ir3);
         AdaptiveRoutingContext {
             trace_id: trace_id.to_string(),
             decision_id: decision_id.to_string(),
             extension_id: package.extension_id.clone(),
             policy_epoch: self.config.epoch,
-            ir3_content_hash: ir3.content_hash(),
+            ir3_content_hash: ir3_hash,
             forced_lane: if self.safe_mode {
                 if self.runtime_config.orchestrator.adaptive_routing_enabled {
                     None
@@ -11477,6 +11483,7 @@ mod tests {
                 let context = orchestrator.adaptive_routing_context(
                     &package,
                     &probe.lowering_output.ir3,
+                    probe.ir3_hash,
                     "bd-wftp1-probe",
                     "bd-wftp1-probe",
                 );
@@ -11565,8 +11572,13 @@ mod tests {
         let context = orchestrator.adaptive_routing_context(
             &package,
             &prepared.lowering_output.ir3,
+            prepared.ir3_hash,
             &result.trace_id,
             &result.decision_id,
+        );
+        assert_eq!(
+            context.ir3_content_hash,
+            ContentHash::compute(&prepared.lowering_output.ir3.canonical_bytes())
         );
         result
             .adaptive_routing_decision
@@ -11622,6 +11634,7 @@ mod tests {
         let context = orchestrator.adaptive_routing_context(
             &package,
             &prepared.lowering_output.ir3,
+            prepared.ir3_hash,
             "bd-wftp1-fallback",
             "bd-wftp1-fallback",
         );
@@ -11668,6 +11681,7 @@ mod tests {
         let context = orchestrator.adaptive_routing_context(
             &package,
             &prepared.lowering_output.ir3,
+            prepared.ir3_hash,
             "bd-wftp1-state",
             "bd-wftp1-state",
         );

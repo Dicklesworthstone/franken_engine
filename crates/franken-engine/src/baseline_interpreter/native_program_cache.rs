@@ -1,7 +1,7 @@
 //! Bounded reuse of successfully lowered, engine-owned module factories.
 //!
-//! Only immutable code, static flow ceilings, and deterministic CommonJS export
-//! scan summaries cross realm or process boundaries. Live exports, closures,
+//! Only immutable code, its digest, static flow ceilings and deterministic
+//! CommonJS export scan summaries cross realm or process boundaries. Live exports, closures,
 //! module records, grants and lowering receipts never do. Admission,
 //! import-flow checks, CommonJS export work/memory charges and the full
 //! per-realm memory charge still run on every load. A miss, poisoned lock,
@@ -33,7 +33,9 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PERSISTED_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const PERSISTENT_FRAME_MAGIC: &[u8; 12] = b"FRKNCIR3\x03\x00\x00\x00";
 const PERSISTENT_HEADER_LEN: usize = 12 + 32 + 32 + 8;
-const PERSISTENT_CACHE_SCHEMA_VERSION: &str = "franken-engine.native-ir3-cache.v3";
+// Keep the v3 packed frame. Separate keys that require the final compiler
+// digest in the private metadata from entries written without it.
+const PERSISTENT_CACHE_SCHEMA_VERSION: &str = "franken-engine.native-ir3-cache.v3.ir3-hash";
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -149,6 +151,7 @@ impl NativeProgramKey {
 #[derive(Clone)]
 pub(super) struct CompiledNativeProgram {
     pub(super) module: Arc<Ir3Module>,
+    pub(super) ir3_hash: ContentHash,
     pub(super) flow_ceiling: Label,
     pub(super) static_bounded_ceiling: Option<Label>,
     pub(super) cjs_scan_summary: CjsExportScanSummary,
@@ -158,6 +161,7 @@ pub(super) struct CompiledNativeProgram {
 #[serde(deny_unknown_fields)]
 struct PersistedNativeProgramPayload<U = Vec<Ir3Instruction>> {
     module: Ir3Module,
+    ir3_hash: ContentHash,
     uncommon: U,
     instruction_count: u32,
     source_ranges: Vec<[u32; 4]>,
@@ -610,6 +614,7 @@ fn encode_payload(program: &CompiledNativeProgram) -> Option<Vec<u8>> {
     let stream_len = u32::try_from(payload.len() - 4).ok()?;
     payload[..4].copy_from_slice(&stream_len.to_le_bytes());
     let metadata = PersistedNativeProgramPayload {
+        ir3_hash: program.ir3_hash,
         module: Ir3Module {
             header: original.header.clone(),
             instructions: Vec::new(),
@@ -799,6 +804,7 @@ fn decode_payload(mut payload: &[u8]) -> Option<CompiledNativeProgram> {
     }
     Some(CompiledNativeProgram {
         module: Arc::new(module),
+        ir3_hash: persisted.ir3_hash,
         flow_ceiling: persisted.flow_ceiling,
         static_bounded_ceiling: persisted.static_bounded_ceiling,
         cjs_scan_summary: persisted.cjs_scan_summary,
@@ -1015,11 +1021,10 @@ mod tests {
     }
 
     fn program() -> CompiledNativeProgram {
+        let module = Ir3Module::new(ContentHash::compute(b"cache-probe"), "probe");
         CompiledNativeProgram {
-            module: Arc::new(Ir3Module::new(
-                ContentHash::compute(b"cache-probe"),
-                "probe",
-            )),
+            ir3_hash: module.content_hash(),
+            module: Arc::new(module),
             flow_ceiling: Label::Internal,
             static_bounded_ceiling: None,
             cjs_scan_summary: CjsExportScanSummary::default(),
@@ -1299,6 +1304,7 @@ mod tests {
             },
             Ir3Instruction::ReturnUndefined,
         ];
+        compiled.ir3_hash = module.content_hash();
         let payload = encode_payload(&compiled).unwrap();
         // Little-endian LoadBool, the metadata marker, then LoadFloat.
         assert_eq!(&payload[4..12], &[17, 7, 0, 0, 0, 1, 0, 42]);
@@ -1355,6 +1361,7 @@ mod tests {
         module.record_instruction_location(0, 1, 7, 9);
         module.record_instruction_location(1, 3, 10, 4);
         let charge = InterpreterCore::retained_module_program_bytes(module, "node:stream");
+        compiled.ir3_hash = module.content_hash();
         let payload = encode_payload(&compiled).unwrap();
         // The first four bytes delimit all packed fields. Read the tags and
         // widths directly so encoder and decoder cannot drift in lockstep.
@@ -1434,6 +1441,7 @@ mod tests {
             .function_sources
             .insert(3, FunctionSourceText::from(text));
         let expected = InterpreterCore::retained_module_program_bytes(module, "node:fs");
+        compiled.ir3_hash = module.content_hash();
         let payload = encode_payload(&compiled).unwrap();
         let decoded = decode_payload(&payload).unwrap();
         let sources = &decoded.module.function_sources;
@@ -1524,12 +1532,15 @@ mod tests {
                     Err(crate::lowering_pipeline::LoweringPipelineError::UnauthorizedFlow { .. })
                 ));
             }
-            let lowered = lower_ir0_to_ir3(&input, &context).unwrap();
+            let (lowered, ir3_hash) =
+                crate::lowering_pipeline::lower_ir0_to_ir3_with_hash(&input, &context, false)
+                    .unwrap();
             let flow_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
                 &lowered.ir2,
                 context.host_io_exception_provenance,
             );
             let compiled = CompiledNativeProgram {
+                ir3_hash,
                 module: Arc::new(lowered.ir3),
                 flow_ceiling,
                 static_bounded_ceiling: None,
@@ -1557,6 +1568,11 @@ mod tests {
             assert_eq!(hit.flow_ceiling, compiled.flow_ceiling);
             assert_eq!(&hit.module, original);
             assert_eq!(hit.module.content_hash(), original.content_hash());
+            assert_eq!(
+                hit.ir3_hash,
+                ContentHash::compute(&original.canonical_bytes())
+            );
+            assert_eq!(disk.ir3_hash, hit.ir3_hash);
             assert_eq!(hit.module.function_sources, original.function_sources);
             assert_eq!(
                 hit.module.instruction_locations,
@@ -1578,6 +1594,7 @@ mod tests {
         // inner IR would discard spare vector capacity before encoding.
         let original = Arc::new(lowered.ir3);
         let compiled = CompiledNativeProgram {
+            ir3_hash: original.content_hash(),
             module: Arc::clone(&original),
             flow_ceiling: Label::Internal,
             static_bounded_ceiling: Some(Label::Public),
@@ -1607,6 +1624,7 @@ mod tests {
             load_from_disk_in_dir(dir.path(), &key, &exe_fp).expect("persisted entry must load");
         assert_eq!(reloaded.module.as_ref(), original.as_ref());
         assert_eq!(reloaded.module.content_hash(), original.content_hash());
+        assert_eq!(reloaded.ir3_hash, original.content_hash());
         assert_eq!(
             InterpreterCore::retained_module_program_bytes(&reloaded.module, "node:fs"),
             InterpreterCore::retained_module_program_bytes(&original, "node:fs"),
@@ -1668,6 +1686,54 @@ mod tests {
     }
 
     #[test]
+    fn stale_factory_digest_cannot_install_a_retained_callback_plan() {
+        use crate::baseline_interpreter::{ModuleState, RetainedCallbackPlan};
+        use crate::lowering_pipeline::lower_ir0_to_ir3_with_hash;
+
+        let syntax = ir0("function add(x) { return x + 2; } add(40);");
+        let (output, expected) = lower_ir0_to_ir3_with_hash(&syntax, &context(), false).unwrap();
+        let other = ir0("function add(x) { return x + 3; } add(40);");
+        let stale = lower_ir0_to_ir3(&other, &context()).unwrap().ir3;
+        assert_eq!(stale.instructions.len(), output.ir3.instructions.len());
+        assert_ne!(stale.content_hash(), expected);
+        let module = Arc::new(output.ir3);
+        let key = key("function add(x) { return x + 2; } add(40);");
+        let fingerprint = ContentHash::compute(b"callback-probe");
+        for (ir3_hash, admitted) in [(expected, true), (stale.content_hash(), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let compiled = CompiledNativeProgram {
+                module: Arc::clone(&module),
+                ir3_hash,
+                flow_ceiling: Label::Internal,
+                static_bounded_ceiling: None,
+                cjs_scan_summary: CjsExportScanSummary::default(),
+            };
+            // Both envelopes have a matching outer checksum. Only the
+            // hot path compares the expected digest to the actual code.
+            store_to_disk_in_dir(dir.path(), &key, &compiled, &fingerprint);
+            let hit = load_from_disk_in_dir(dir.path(), &key, &fingerprint).unwrap();
+            assert_eq!(hit.module, module);
+            assert_eq!(hit.ir3_hash, ir3_hash);
+            let mut state = ModuleState::new();
+            state.register_native_callbacks(&hit.module, hit.ir3_hash);
+            let candidate = &state.native_callbacks[0];
+            for _ in 0..RetainedCallbackPlan::NATIVE_WARMUP {
+                assert!(candidate.for_owner(&hit.module).is_none());
+            }
+            let first = candidate.for_owner(&hit.module);
+            assert_eq!(first.is_some(), admitted);
+            if let Some(first) = first {
+                let next = candidate.for_owner(&hit.module).expect("retained plan");
+                assert!(Arc::ptr_eq(&first, &next));
+            } else {
+                assert!(matches!(candidate.program.get(), Some(None)));
+                assert!(candidate.for_owner(&hit.module).is_none());
+            }
+            assert!(candidate.for_owner(&module).is_none());
+        }
+    }
+
+    #[test]
     fn cached_code_matches_fresh_lowering_with_distinct_receipt_ids() {
         let syntax = ir0("function add(x) { return x + 2; } add(40);");
         let first = lower_ir0_to_ir3(&syntax, &context()).expect("first compile");
@@ -1684,6 +1750,7 @@ mod tests {
             fresh.ir2_flow_proof_artifact.trace_id
         );
         let compiled = CompiledNativeProgram {
+            ir3_hash: first.ir3.content_hash(),
             module: Arc::new(first.ir3),
             flow_ceiling: Label::Internal,
             static_bounded_ceiling: None,

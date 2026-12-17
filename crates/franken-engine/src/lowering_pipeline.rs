@@ -1080,6 +1080,20 @@ pub fn lower_ir0_to_ir3(
     ir0: &Ir0Module,
     context: &LoweringContext,
 ) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
+    lower_ir0_to_ir3_with_hash(ir0, context, false).map(|(output, _)| output)
+}
+
+/// Return the digest with the exact IR3 that produced the final witness.
+/// Only use it before modifying the module. A caller-supplied pipeline
+/// result or serialized witness cannot provide this pairing.
+pub(crate) fn lower_ir0_to_ir3_with_hash(
+    ir0: &Ir0Module,
+    context: &LoweringContext,
+    bounded_importer: bool,
+) -> Result<(LoweringPipelineOutput, ContentHash), LoweringPipelineError> {
+    if bounded_importer && ir0_has_bounded_import(ir0) {
+        return lower_ir0_to_ir3_unit(ir0, context, true, false);
+    }
     match lower_ir0_to_ir3_unit(ir0, context, false, false) {
         // bd-j8f7q: an opaque local import raises the unit's ceiling to
         // TopSecret, so every value computed by imported code is refused at a
@@ -1106,7 +1120,7 @@ pub(crate) fn lower_ir0_to_ir3_with_conformance_eval(
     context: &LoweringContext,
     _token: crate::baseline_interpreter::ConformanceEvalToken,
 ) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
-    lower_ir0_to_ir3_unit(ir0, context, false, true)
+    lower_ir0_to_ir3_unit(ir0, context, false, true).map(|(output, _)| output)
 }
 
 /// Lower a module that an importer under the bounded-imports contract loads
@@ -1122,11 +1136,7 @@ pub fn lower_bounded_import_ir0_to_ir3(
     ir0: &Ir0Module,
     context: &LoweringContext,
 ) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
-    if ir0_has_bounded_import(ir0) {
-        lower_ir0_to_ir3_unit(ir0, context, true, false)
-    } else {
-        lower_ir0_to_ir3(ir0, context)
-    }
+    lower_ir0_to_ir3_with_hash(ir0, context, true).map(|(output, _)| output)
 }
 
 /// Whether the unit imports a module the bounded contract covers: statically
@@ -1181,7 +1191,7 @@ fn lower_ir0_to_ir3_unit(
     context: &LoweringContext,
     bounded_imports: bool,
     conformance_eval: bool,
-) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
+) -> Result<(LoweringPipelineOutput, ContentHash), LoweringPipelineError> {
     let mut events = Vec::<LoweringEvent>::new();
 
     let runtime_module_loads = if context.preserve_runtime_module_loads {
@@ -1292,7 +1302,7 @@ fn lower_ir0_to_ir3_unit(
         }
     };
 
-    let ir3_result = match lower_ir2_to_ir3_with_input_hash_and_fixpoint(
+    let (ir3_result, ir3_hash) = match lower_ir2_to_ir3_with_input_hash_and_fixpoint(
         &ir2_result.module,
         context.host_io_exception_provenance,
         context.authenticated_commonjs_runtime_bindings,
@@ -1315,7 +1325,7 @@ fn lower_ir0_to_ir3_unit(
         }
     };
 
-    Ok(LoweringPipelineOutput {
+    let output = LoweringPipelineOutput {
         ir1: ir1_result.module,
         ir2: ir2_result.module,
         ir3: ir3_result.module,
@@ -1327,7 +1337,8 @@ fn lower_ir0_to_ir3_unit(
             ir3_result.ledger_entry,
         ],
         events,
-    })
+    };
+    Ok((output, ir3_hash))
 }
 
 /// In module code a top-level function declaration is a lexically declared
@@ -9869,6 +9880,7 @@ fn lower_ir2_to_ir3_with_input_hash(
         script_realm_lexicals,
         None,
     )
+    .map(|(result, _)| result)
 }
 
 fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
@@ -9879,7 +9891,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
     allow_legacy_string_hostcall_markers: bool,
     script_realm_lexicals: bool,
     precomputed_fixpoint: Option<&WholeProgramFlowFixpoint>,
-) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
+) -> Result<(LoweringPassResult<Ir3Module>, ContentHash), LoweringPipelineError> {
     verify_schema_version(&ir2.header).map_err(lowering_error_from_ir_error)?;
     // The full pipeline already owns the converged annotations used in the
     // proof. Standalone IR2 lowering must establish the same bound and cells.
@@ -15555,7 +15567,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
     ensure_checks_pass(&checks, "IR3 invariants failed")?;
 
     let ir3_hash = ir3.content_hash();
-    Ok(LoweringPassResult {
+    let result = LoweringPassResult {
         ledger_entry: IsomorphismLedgerEntry {
             pass_id: "ir2_to_ir3".to_string(),
             input_hash: hash_string(&ir2_hash),
@@ -15571,7 +15583,8 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
             invariant_checks: checks,
         },
         module: ir3,
-    })
+    };
+    Ok((result, ir3_hash))
 }
 
 // Helper function to create unified authority lattice from separate components

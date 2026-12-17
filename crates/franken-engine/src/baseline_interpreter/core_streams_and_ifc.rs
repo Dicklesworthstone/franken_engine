@@ -14632,15 +14632,12 @@ impl InterpreterCore {
                     }
                     let mut ir0 = Ir0Module::from_syntax_tree(syntax_tree, resolved);
                     ir0.script_strict = Some(script_strict);
-                    let lowered = if import_bound.is_some() {
-                        crate::lowering_pipeline::lower_bounded_import_ir0_to_ir3(
-                            &ir0,
-                            &lowering_ctx,
-                        )
-                    } else {
-                        lower_ir0_to_ir3(&ir0, &lowering_ctx)
-                    };
-                    let lowering_output = match lowered {
+                    let lowered = crate::lowering_pipeline::lower_ir0_to_ir3_with_hash(
+                        &ir0,
+                        &lowering_ctx,
+                        import_bound.is_some(),
+                    );
+                    let (lowering_output, ir3_hash) = match lowered {
                         Ok(output) => output,
                         Err(error) => {
                             return Err(match error {
@@ -14672,6 +14669,7 @@ impl InterpreterCore {
                     };
                     let compiled = native_program_cache::CompiledNativeProgram {
                         module: Arc::new(lowering_output.ir3),
+                        ir3_hash,
                         flow_ceiling,
                         static_bounded_ceiling,
                         cjs_scan_summary,
@@ -14853,12 +14851,12 @@ impl InterpreterCore {
             };
             // bd-j8f7q: a bounded importer's module bounds its own imports
             // too.
-            let lowered = if import_bound.is_some() {
-                crate::lowering_pipeline::lower_bounded_import_ir0_to_ir3(&ir0, &lowering_ctx)
-            } else {
-                lower_ir0_to_ir3(&ir0, &lowering_ctx)
-            };
-            let lowering_output = match lowered {
+            let lowered = crate::lowering_pipeline::lower_ir0_to_ir3_with_hash(
+                &ir0,
+                &lowering_ctx,
+                import_bound.is_some(),
+            );
+            let (lowering_output, ir3_hash) = match lowered {
                 Ok(output) => output,
                 Err(error) => {
                     return Err(match error {
@@ -14889,6 +14887,7 @@ impl InterpreterCore {
             };
             let compiled = native_program_cache::CompiledNativeProgram {
                 module: Arc::new(lowering_output.ir3),
+                ir3_hash,
                 flow_ceiling,
                 static_bounded_ceiling,
                 cjs_scan_summary: native_program_cache::CjsExportScanSummary::default(),
@@ -14916,9 +14915,10 @@ impl InterpreterCore {
         if self.retained_cfg_owner(&compiled.module).is_some() {
             if factory.is_some() {
                 self.module_state
-                    .register_native_callbacks(&compiled.module);
+                    .register_native_callbacks(&compiled.module, compiled.ir3_hash);
             } else if self.top_level_compact_tier1.is_some() {
-                self.module_state.register_imported_loops(&compiled.module);
+                self.module_state
+                    .register_imported_loops(&compiled.module, compiled.ir3_hash);
             }
         }
         self.module_state

@@ -7555,7 +7555,16 @@ fn parse_expression_inner(
         ));
     }
 
-    let expression = strip_trailing_line_comment(expression.trim()).trim();
+    let expression = expression.trim();
+    // A single unescaped name legal even in a module is an ordinary
+    // reference in every expression context. Keep keywords, escaped names,
+    // and contextual await/yield in the grammar below. The caller still
+    // refines source spans and the depth check above still charges this leaf.
+    if is_unescaped_identifier(expression) && !is_disallowed_module_binding_name(expression) {
+        return Ok(Expression::Identifier(expression.to_owned()));
+    }
+
+    let expression = strip_trailing_line_comment(expression).trim_end();
     if expression.is_empty() {
         return Err(ParseError::new(
             ParseErrorCode::InvalidSyntax,
@@ -7602,18 +7611,25 @@ fn parse_expression_inner(
         return parse_primary_expression(expression, span, context, recursion_depth);
     }
 
-    // Arrow function: lowest precedence (lower than assignment).
-    if let Some(result) = try_parse_arrow_function(expression, span, context, recursion_depth) {
-        return result;
-    }
-
-    // Try assignment first (lowest precedence apart from comma).
-    if let Some(result) = try_parse_assignment(expression, span, context, recursion_depth) {
-        return result;
+    // Reject impossible splits before walking nested groups and literals.
+    // A marker can occur in a string, template, regex or nested expression:
+    // only the full scanners may accept a split, in precedence order.
+    if expression.as_bytes().contains(&b'=') {
+        if expression.contains("=>")
+            && let Some(result) =
+                try_parse_arrow_function(expression, span, context, recursion_depth)
+        {
+            return result;
+        }
+        if let Some(result) = try_parse_assignment(expression, span, context, recursion_depth) {
+            return result;
+        }
     }
 
     // Try ternary conditional: expr ? expr : expr
-    if let Some(result) = try_parse_conditional(expression, span, context, recursion_depth) {
+    if expression.as_bytes().contains(&b'?')
+        && let Some(result) = try_parse_conditional(expression, span, context, recursion_depth)
+    {
         return result;
     }
 
@@ -7993,19 +8009,7 @@ fn parse_primary_expression(
         // genuine sequence expression. The synthetic `__seq_*` parameters cannot
         // collide with the operands: operands are evaluated as arguments in the
         // enclosing scope, never inside the arrow body.
-        if split_top_level_commas(inner).len() > 1 {
-            let operands = parse_comma_separated_exprs(
-                inner,
-                span,
-                context,
-                recursion_depth + 1,
-                ExpressionSite::Value,
-            )?;
-            if operands.len() > 1 {
-                return Ok(build_sequence_expression(operands, span));
-            }
-        }
-        return parse_expression(inner, span, context, recursion_depth + 1);
+        return parse_expression_allowing_sequence(inner, span, context, recursion_depth + 1);
     }
 
     // Array literal: [a, b, c]
@@ -8439,6 +8443,9 @@ fn is_unseparated_expression_sequence(expression: &str) -> bool {
 }
 
 fn strip_trailing_line_comment(expression: &str) -> &str {
+    if !expression.contains("//") {
+        return expression;
+    }
     let bytes = expression.as_bytes();
     let mut quotes = QuoteState::default();
     let mut index = 0usize;
@@ -12379,6 +12386,9 @@ fn try_parse_object_method(
 /// Split a string by top-level commas (not inside delimiters or quotes).
 fn split_top_level_commas(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
+    if !bytes.contains(&b',') {
+        return vec![s];
+    }
     let mut depth_paren: i64 = 0;
     let mut depth_bracket: i64 = 0;
     let mut depth_brace: i64 = 0;
@@ -12487,8 +12497,22 @@ fn parse_comma_separated_exprs(
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
+    if !trimmed.as_bytes().contains(&b',') {
+        return parse_expression_at(trimmed, span, context, recursion_depth + 1, site)
+            .map(|expr| vec![expr]);
+    }
     let parts = split_top_level_commas(trimmed);
-    let mut exprs = Vec::with_capacity(4);
+    parse_expression_parts(&parts, span, context, recursion_depth, site)
+}
+
+fn parse_expression_parts(
+    parts: &[&str],
+    span: &SourceSpan,
+    context: &mut ParseExecutionContext<'_>,
+    recursion_depth: u64,
+    site: ExpressionSite,
+) -> ParseResult<Vec<Expression>> {
+    let mut exprs = Vec::with_capacity(parts.len().min(4));
     for (index, part) in parts.iter().enumerate() {
         let p = part.trim();
         if p.is_empty() {
@@ -15706,15 +15730,16 @@ fn parse_expression_allowing_sequence(
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
 ) -> ParseResult<Expression> {
-    if split_top_level_commas(src).len() > 1 {
-        let operands = parse_comma_separated_exprs(
-            src,
-            span,
-            context,
-            recursion_depth,
-            ExpressionSite::Value,
-        )?;
-        if operands.len() > 1 {
+    if src.as_bytes().contains(&b',') {
+        let parts = split_top_level_commas(src.trim());
+        if parts.len() > 1 {
+            let operands = parse_expression_parts(
+                &parts,
+                span,
+                context,
+                recursion_depth,
+                ExpressionSite::Value,
+            )?;
             return Ok(build_sequence_expression(operands, span));
         }
     }

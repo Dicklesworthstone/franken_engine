@@ -828,6 +828,115 @@ fn identifier_expression_parsed() {
 }
 
 #[test]
+fn ordinary_reference_leaves_preserve_identifier_grammar_and_recursion_witnesses() {
+    let parser = CanonicalEs2020Parser;
+    for (spelling, resolved) in [
+        ("instanceof2", "instanceof2"),
+        ("_0x1f", "_0x1f"),
+        ("NaN", "NaN"),
+        ("café", "café"),
+        ("a\u{200d}z", "a\u{200d}z"),
+        (r"caf\u00e9", "café"),
+        ("$index", "$index"),
+    ] {
+        let statement = format!("{spelling}; // a = b ? x => y : z");
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            let tree = parser.parse(statement.as_str(), goal).expect("reference");
+            assert_eq!(first_expr(&tree), &Expression::Identifier(resolved.into()));
+        }
+    }
+    for source in [
+        "'use strict'; const bad = private;",
+        "'use strict'; const bad = yield;",
+        r"const bad = \u0069f;",
+        "const bad = import;",
+        "async function f() { return await; }",
+        "class C { static { const v = await; } }",
+    ] {
+        let error = parser.parse(source, ParseGoal::Script).expect_err(source);
+        assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+        assert!(error.span.is_some(), "{source}");
+    }
+    let err = parse_with_recursion_limit("!price", 1).expect_err("the leaf costs a level");
+    assert_eq!(err.code, ParseErrorCode::BudgetExceeded);
+    let witness = err.witness.expect("depth witness");
+    assert_eq!(witness.budget_kind, Some(ParseBudgetKind::RecursionDepth));
+    assert_eq!(witness.max_recursion_observed, 2);
+    let tree = parse_with_recursion_limit("!price", 2).expect("exact depth");
+    assert!(matches!(
+        first_expr(&tree),
+        Expression::Unary { argument, .. }
+            if matches!(argument.as_ref(), Expression::Identifier(name) if name == "price")
+    ));
+}
+
+#[test]
+fn expression_markers_preserve_nested_precedence_and_list_boundaries() {
+    let tree =
+        parse_script("write = x => x ? format('=>?//,=', x) : fallback(x); // ignored = ? => ,");
+    let Expression::Assignment { left, right, .. } = first_expr(&tree) else {
+        panic!("the assignment must bind outside the arrow");
+    };
+    assert!(matches!(left.as_ref(), Expression::Identifier(name) if name == "write"));
+    let Expression::ArrowFunction {
+        body: ArrowBody::Expression(body),
+        ..
+    } = right.as_ref()
+    else {
+        panic!("expected an expression-bodied arrow");
+    };
+    let Expression::Conditional {
+        test,
+        consequent,
+        alternate,
+    } = body.as_ref()
+    else {
+        panic!("the conditional must be inside the arrow");
+    };
+    assert!(matches!(test.as_ref(), Expression::Identifier(name) if name == "x"));
+    let Expression::Call {
+        arguments, span, ..
+    } = consequent.as_ref()
+    else {
+        panic!("expected a two-argument call");
+    };
+    assert_eq!(span.as_ref().expect("call provenance").start_line, 1);
+    assert!(matches!(
+        arguments.as_slice(),
+        [Expression::StringLiteral(marker), Expression::Identifier(name)]
+            if marker.as_str() == Some("=>?//,=") && name == "x"
+    ));
+    assert!(
+        matches!(alternate.as_ref(), Expression::Call { arguments, .. } if arguments.len() == 1)
+    );
+    for (source, arity) in [
+        ("emit((a, b), c)", 2),
+        ("emit(/[,=>?]/, a,)", 2),
+        ("emit(...records)", 1),
+        ("emit()", 0),
+    ] {
+        assert!(
+            matches!(first_expr(&parse_script(source)), Expression::Call { arguments, .. } if arguments.len() == arity)
+        );
+    }
+    for source in [
+        "emit(,x)",
+        "emit(a,,b)",
+        "(a,)",
+        "x = ",
+        "a ? : b",
+        "async\n(x) => x",
+    ] {
+        assert!(
+            CanonicalEs2020Parser
+                .parse(source, ParseGoal::Script)
+                .is_err(),
+            "accepted {source}"
+        );
+    }
+}
+
+#[test]
 fn underscore_prefix_is_valid_identifier() {
     let parser = CanonicalEs2020Parser;
     let tree = parser.parse("_private", ParseGoal::Script).expect("parse");

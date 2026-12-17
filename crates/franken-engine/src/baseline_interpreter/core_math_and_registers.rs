@@ -16177,6 +16177,24 @@ impl InterpreterCore {
         const OPEN: &[u8] = b"{\"Str\":\"";
         const CLOSE: &[u8] = b"\"}";
         const WINDOW: usize = 4096;
+        // A zero second byte marks an ordinary byte. Only long control
+        // escapes start with \u. Derive both from the renderer's alphabet.
+        const PREFIX: [[u8; 2]; 256] = {
+            let mut table = [[0; 2]; 256];
+            let mut i = 0;
+            while i < table.len() {
+                let byte = i as u8;
+                table[i] = if matches!(byte, 0..=31 | b'"' | b'\\') {
+                    let mut buf = [0; 6];
+                    let escaped = json_stringify::json_byte_escape(byte, &mut buf);
+                    [escaped[0], escaped[1]]
+                } else {
+                    [byte, 0]
+                };
+                i += 1;
+            }
+            table
+        };
         let frame_len = bytes.len() as u64 + (OPEN.len() + CLOSE.len()) as u64;
         if Self::plain_json_argument(bytes) {
             digest.update(frame_len.to_le_bytes());
@@ -16206,31 +16224,40 @@ impl InterpreterCore {
         digest.update(OPEN);
         scratch.clear();
         let width = bytes.len().min(WINDOW);
-        scratch.reserve_exact(width + expansion.min((width * 5) as u64) as usize);
+        // Reserve once for all windows. A final ordinary byte writes one
+        // unused byte of padding. Even that pair fits the six-times bound:
+        // each preceding input byte cost at most six bytes.
+        let bound = width + expansion.saturating_add(1).min((width * 5) as u64) as usize;
+        scratch.reserve_exact(bound);
+        scratch.resize(bound, 0);
         for window in bytes.chunks(WINDOW) {
             if window.len() == WINDOW && Self::plain_json_argument(window) {
                 digest.update(window);
                 continue;
             }
-            scratch.clear();
-            // Don't push an entire window one byte at a time for a single
-            // escape. Quotes and backslashes have a fixed two-byte form,
-            // so even dense quoted documents avoid a variable-size copy.
+            let mut used = 0;
             for block in window.chunks(32) {
                 if block.len() == 32 && Self::plain_json_argument(block) {
-                    scratch.extend_from_slice(block);
+                    scratch[used..used + 32].copy_from_slice(block);
+                    used += 32;
                     continue;
                 }
                 for &byte in block {
-                    match byte {
-                        b'"' | b'\\' => scratch.extend_from_slice(&[b'\\', byte]),
-                        0..=31 => scratch
-                            .extend_from_slice(json_stringify::json_byte_escape(byte, &mut [0; 6])),
-                        _ => scratch.push(byte),
+                    let pair = PREFIX[usize::from(byte)];
+                    if pair[1] == b'u' {
+                        let mut buf = [0; 6];
+                        let escaped = json_stringify::json_byte_escape(byte, &mut buf);
+                        scratch[used..used + 6].copy_from_slice(escaped);
+                        used += 6;
+                    } else {
+                        // Overwrite the padding on the next step. No Vec
+                        // growth check or quote branch per ordinary byte.
+                        scratch[used..used + 2].copy_from_slice(&pair);
+                        used += 1 + usize::from(pair[1] != 0);
                     }
                 }
             }
-            digest.update(&*scratch);
+            digest.update(&scratch[..used]);
         }
         digest.update(CLOSE);
     }

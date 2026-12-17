@@ -97,10 +97,38 @@ fn hostcall_arguments_hash_matches_the_complete_serde_frame_at_all_boundaries() 
 }
 
 #[test]
+fn hostcall_arguments_hash_excludes_padding_and_stale_bytes_from_short_windows() {
+    // Independent Python vector: json.dumps({"Str": s}, ensure_ascii=False,
+    // separators=(',', ':')).encode(), framed with the v1 domain, LE u32
+    // count and LE u64 byte lengths, then hashlib.sha256. The emoji
+    // straddles the 4096-byte window. Another window ends with a plain
+    // byte after 4095 six-byte escapes. The next argument has a plain middle
+    // window followed by a short tail, reusing the same scratch allocation.
+    let input = [
+        String::new(),
+        format!("{}🤖\"\0\n\\/{}", "u".repeat(4094), "x".repeat(64)),
+        format!("{}z{}u", "\u{1f}".repeat(4095), "\0".repeat(4096)),
+        format!("\x02{}\tu", "x".repeat(8192)),
+        (0..=127u8).map(char::from).collect::<String>().repeat(33),
+    ];
+    let mut core = quickjs_test_core();
+    for (i, text) in input.into_iter().enumerate() {
+        core.write_reg(i as u32, Value::Str(text.into())).unwrap();
+    }
+    let args = RegRange { start: 0, count: 5 };
+    assert_eq!(
+        core.hostcall_arguments_hash(args).to_hex(),
+        "9dc42e63c4403d0a703d8ccb3cfc41f6de5df9ed9b6c986204465abec9a7bc55"
+    );
+}
+
+#[test]
 fn hostcall_string_frame_has_bounded_scratch_for_large_escaped_arguments() {
     let mut scratch = Vec::new();
     for (text, escaped) in [
         ("平文/💎".repeat(40960), false),
+        (format!("{}z", "\u{1f}".repeat(4095)), true),
+        (format!("{}u", "\\".repeat(4095)), true),
         ("\u{1f}".repeat(8193), true),
         ("\0".repeat(256 * 1024 + 17), true),
         ("{\"key\":\"line\\two\"}\n".repeat(16384), true),

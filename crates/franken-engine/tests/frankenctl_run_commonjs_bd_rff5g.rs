@@ -306,6 +306,112 @@ fn run_tree(name: &str, files: &[(&str, &str)]) -> Vec<String> {
     console_messages(&report)
 }
 
+/// Node 24.22 and 26.15 reject the entire static graph before any module
+/// executes. An ESM import of that same graph remains valid.
+#[test]
+fn commonjs_async_graph_is_refused_before_effects_but_import_remains_live_bd_4dme3() {
+    let lines = run_tree(
+        "fe_cjs_async_graph",
+        &[
+            ("early.mjs", "console.log('early');"),
+            (
+                "leaf.mjs",
+                "console.log('leaf'); export const n = await Promise.resolve(7);",
+            ),
+            (
+                "root.mjs",
+                "import './early.mjs'; export {n} from './leaf.mjs'; console.log('root');",
+            ),
+            (
+                "app.js",
+                r#"
+function attempt() {
+    try { require('./root.mjs'); console.log('unexpected'); }
+    catch (e) { console.log(e.name, e.code); }
+}
+attempt();
+attempt();
+console.log('before import');
+import('./root.mjs').then(ns => {
+    console.log('import', ns.n);
+    attempt();
+    try { require('./leaf.mjs'); } catch (e) { console.log('leaf', e.code); }
+});
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        lines,
+        [
+            "Error ERR_REQUIRE_ASYNC_MODULE",
+            "Error ERR_REQUIRE_ASYNC_MODULE",
+            "before import",
+            "early",
+            "leaf",
+            "root",
+            "import 7",
+            "Error ERR_REQUIRE_ASYNC_MODULE",
+            "leaf ERR_REQUIRE_ASYNC_MODULE",
+        ]
+    );
+}
+
+#[test]
+fn commonjs_async_graph_checks_static_cycles_and_excludes_deferred_await_bd_4dme3() {
+    let lines = run_tree(
+        "fe_cjs_async_cycle",
+        &[
+            ("a.mjs", "import './b.mjs'; console.log('a ran');"),
+            (
+                "b.mjs",
+                "import './a.mjs'; if (false) { await 0; } console.log('b ran');",
+            ),
+            ("x.mjs", "import './y.mjs'; export const n = 17;"),
+            ("y.mjs", "import './x.mjs'; console.log('y');"),
+            (
+                "nested.mjs",
+                "export async function go() { return await 8; } export const n = 'await'; export const lazy = () => import('./b.mjs');",
+            ),
+            (
+                "app.js",
+                r#"
+try { require('./a.mjs'); } catch (e) { console.log(e.code); }
+console.log(require('./x.mjs').n);
+console.log(require('./nested.mjs').n);
+console.log(require('./x.mjs').n);
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        lines,
+        ["ERR_REQUIRE_ASYNC_MODULE", "y", "17", "await", "17"]
+    );
+}
+
+#[test]
+fn commonjs_async_graph_reports_link_errors_before_await_bd_4dme3() {
+    let lines = run_tree(
+        "fe_cjs_async_link",
+        &[
+            ("dep.mjs", "console.log('dep'); export const x = 4;"),
+            (
+                "bad.mjs",
+                "import {missing} from './dep.mjs'; export const x = await 3;",
+            ),
+            (
+                "app.js",
+                r#"
+try { require('./bad.mjs'); } catch (e) { console.log(e.name); }
+console.log(require('./dep.mjs').x);
+"#,
+            ),
+        ],
+    );
+    assert_eq!(lines, ["SyntaxError", "dep", "4"]);
+}
+
 /// A function of one module, called while another module evaluates, reads
 /// the wrapper bindings of its own module (bd-9vouw.180). Every scope push
 /// had declared the evaluating module's `module` and `exports` on top of the

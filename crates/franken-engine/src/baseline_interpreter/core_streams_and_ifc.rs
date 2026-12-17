@@ -13762,6 +13762,7 @@ impl InterpreterCore {
                 star_sources: BTreeSet::new(),
                 static_dependencies: BTreeSet::new(),
                 static_dependencies_recorded: false,
+                require_async: None,
                 prelinked_delivered_imports: BTreeMap::new(),
                 flow_label_ceiling: None,
                 static_bounded_ceiling: None,
@@ -14202,6 +14203,21 @@ impl InterpreterCore {
             if let Some(bound) = import_bound {
                 let allow_deferred_link = matches!(load_kind, ModuleLoadKind::Link(_));
                 self.verify_cached_module_import_flow_bound(resolved, bound, allow_deferred_link)?;
+            }
+            // A successful import (even one whose promise has settled) does
+            // not make an async ESM graph eligible for synchronous require.
+            if matches!(load_kind, ModuleLoadKind::Require)
+                && self
+                    .module_state
+                    .modules
+                    .get(resolved)
+                    .is_some_and(|record| {
+                        record.linkage_complete
+                            && record.cjs_module_object.is_none()
+                            && record.compiled_module.is_some()
+                    })
+            {
+                self.check_synchronous_require(resolved)?;
             }
             let record = &self.module_state.modules[resolved];
             let namespace = record.namespace_object;
@@ -14821,10 +14837,18 @@ impl InterpreterCore {
         for_import: bool,
     ) -> Result<Value, InterpreterError> {
         let namespace_object = self.module_state.modules[resolved].namespace_object;
+        let linkage = if is_cjs {
+            Ok(())
+        } else {
+            self.link_module_graph(program, resolved)
+        };
+        // Link errors precede the async check. Refusing require is not an
+        // evaluation failure: leave the whole graph ready for a later import().
+        if linkage.is_ok() && !is_cjs && !for_import {
+            self.check_synchronous_require(resolved)?;
+        }
         let eval_result = (|| {
-            if !is_cjs {
-                self.link_module_graph(program, resolved)?;
-            }
+            linkage?;
             self.module_state
                 .modules
                 .get_mut(resolved)
@@ -15418,29 +15442,12 @@ impl InterpreterCore {
                     }
                     return Err(refusal.clone());
                 }
-                let batch_bytes: u64 = rec
-                    .static_dependencies
-                    .iter()
-                    .filter(|dep| !visited.contains(dep.as_str()))
-                    .fold(0u64, |acc, dep| {
-                        acc.saturating_add(
-                            Self::estimate_string_bytes(dep)
-                                .saturating_add(128)
-                                .saturating_mul(2),
-                        )
-                    });
-                if batch_bytes > 0 {
-                    self.json_reserve_temporary(batch_bytes)?;
-                    temporary_bytes = temporary_bytes.saturating_add(batch_bytes);
-                    if let Some(rec) = self.module_state.modules.get(&current) {
-                        for dep in &rec.static_dependencies {
-                            if !visited.contains(dep.as_str()) {
-                                visited.insert(dep.clone());
-                                worklist.push(dep.clone());
-                            }
-                        }
-                    }
-                }
+                self.enqueue_static_dependencies(
+                    &current,
+                    &mut visited,
+                    &mut worklist,
+                    &mut temporary_bytes,
+                )?;
             }
             Ok(())
         })();

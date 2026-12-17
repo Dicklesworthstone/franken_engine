@@ -306,6 +306,107 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// CommonJS must not execute even the first synchronous sibling of an
+    /// async module. Walk only static edges already authorized by linking,
+    /// including re-exports, and leave the module cache unpoisoned on refusal.
+    pub(super) fn check_synchronous_require(&mut self, root: &str) -> Result<(), InterpreterError> {
+        let record = &self.module_state.modules[root];
+        let asynchronous = match record.require_async {
+            Some(value) => value,
+            None if matches!(record.status, ModuleRuntimeStatus::AsyncEvaluating) => true,
+            None if record.static_dependencies.is_empty() => false,
+            None => self.static_graph_requires_await(root)?,
+        };
+        if asynchronous {
+            return Err(self.throw_module_error_with_code(
+                "Error",
+                "require() cannot be used on an ESM graph with top-level await. Use import() instead.".to_owned(),
+                "ERR_REQUIRE_ASYNC_MODULE",
+            ));
+        }
+        Ok(())
+    }
+
+    fn static_graph_requires_await(&mut self, root: &str) -> Result<bool, InterpreterError> {
+        let mut temporary_bytes = 0;
+        self.reserve_module_link_key(root, &mut temporary_bytes)?;
+        let mut visited = BTreeSet::from([root.to_owned()]);
+        let mut pending = vec![root.to_owned()];
+        let mut complete = true;
+        let result = (|| -> Result<bool, InterpreterError> {
+            while let Some(current) = pending.pop() {
+                self.json_charge_work()?;
+                let record = self.module_state.modules.get(&current).ok_or_else(|| {
+                    InterpreterError::ModuleEvaluationFailed {
+                        specifier: current.clone(),
+                        reason: "linked dependency missing during synchronous require".to_owned(),
+                    }
+                })?;
+                if matches!(record.status, ModuleRuntimeStatus::AsyncEvaluating)
+                    || record.require_async == Some(true)
+                {
+                    return Ok(true);
+                }
+                if record.require_async == Some(false) {
+                    continue;
+                }
+                complete &= record.linkage_complete && !record.linkage_opaque;
+                self.enqueue_static_dependencies(
+                    &current,
+                    &mut visited,
+                    &mut pending,
+                    &mut temporary_bytes,
+                )?;
+            }
+            Ok(false)
+        })();
+        drop(pending);
+        drop(visited);
+        self.json_release_temporary(temporary_bytes);
+        let asynchronous = result?;
+        // A witness of asynchrony is sufficient. A negative answer is reusable
+        // only for a closed graph. A cycle never certifies itself on entry.
+        if (asynchronous || complete)
+            && let Some(record) = self.module_state.modules.get_mut(root)
+        {
+            record.require_async = Some(asynchronous);
+        }
+        Ok(asynchronous)
+    }
+
+    /// Both the import flow bound and synchronous require walk these edges.
+    /// Charge the two owned keys only for previously unseen dependencies.
+    pub(super) fn enqueue_static_dependencies(
+        &mut self,
+        current: &str,
+        visited: &mut BTreeSet<String>,
+        pending: &mut Vec<String>,
+        temporary_bytes: &mut u64,
+    ) -> Result<(), InterpreterError> {
+        let bytes = self.module_state.modules[current]
+            .static_dependencies
+            .iter()
+            .filter(|dep| !visited.contains(dep.as_str()))
+            .fold(0u64, |sum, dep| {
+                sum.saturating_add(
+                    Self::estimate_string_bytes(dep)
+                        .saturating_add(128)
+                        .saturating_mul(2),
+                )
+            });
+        if bytes != 0 {
+            self.json_reserve_temporary(bytes)?;
+            *temporary_bytes = temporary_bytes.saturating_add(bytes);
+            for dep in &self.module_state.modules[current].static_dependencies {
+                if !visited.contains(dep.as_str()) {
+                    visited.insert(dep.clone());
+                    pending.push(dep.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Prepare the complete graph before validating required exports against
     /// defining binding identities. Both graph discovery and ResolveExport
     /// are iterative, so source-controlled depth cannot exhaust the Rust stack.

@@ -13930,6 +13930,10 @@ struct ModuleRuntimeRecord {
     /// True once `static_dependencies` contains every static request of this
     /// module (or the module has no static requests).
     static_dependencies_recorded: bool,
+    /// A top-level await makes the module asynchronous even when it is
+    /// unreachable or already fulfilled. Otherwise the closed static graph
+    /// decides this on the first CommonJS require. Dynamic imports don't count.
+    require_async: Option<bool>,
     /// Delivered resolutions already authorized during `link_module_graph`,
     /// keyed by this module's exact `Ir3Instruction::ImportModule` instruction
     /// index and consumed once when that prelinked instruction executes.

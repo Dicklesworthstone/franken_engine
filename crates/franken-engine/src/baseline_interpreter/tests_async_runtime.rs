@@ -3752,6 +3752,51 @@ fn async_module_graph_core_bd_yn3lv(root: &Path) -> InterpreterCore {
 }
 
 #[test]
+fn commonjs_async_graph_cancellation_and_budget_leave_no_partial_result_bd_4dme3() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("entry.mjs");
+    let source = "import './parent.mjs';";
+    let parent = root.path().join("parent.mjs");
+    std::fs::write(&entry, source).unwrap();
+    std::fs::write(&parent, "import './leaf.mjs';").unwrap();
+    std::fs::write(root.path().join("leaf.mjs"), "export const x = await 7;").unwrap();
+    let entry_module = lower_module_graph_entry_bd_yn3lv(&entry, source);
+    let mut core = async_module_graph_core_bd_yn3lv(root.path());
+    core.execute(&entry_module)
+        .expect("ESM evaluation can settle");
+    let key = parent.canonicalize().unwrap().display().to_string();
+    let scratch = core.json_parse_temporary_bytes;
+    let budget = core.config.instruction_budget;
+    let token = CancellationToken::new();
+    token.cancel();
+    core.config.cancellation_token = Some(token);
+    assert_eq!(
+        core.check_synchronous_require(&key),
+        Err(InterpreterError::Cancelled)
+    );
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    assert_eq!(core.module_state.modules[&key].require_async, None);
+    core.config.cancellation_token = None;
+    core.config.instruction_budget = core.instructions_executed + 1;
+    assert!(matches!(
+        core.check_synchronous_require(&key),
+        Err(InterpreterError::BudgetExhausted { .. })
+    ));
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    assert_eq!(core.module_state.modules[&key].require_async, None);
+    core.config.instruction_budget = budget;
+    assert!(matches!(
+        core.check_synchronous_require(&key),
+        Err(InterpreterError::UncaughtException { .. })
+    ));
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    let record = &core.module_state.modules[&key];
+    assert_eq!(record.require_async, Some(true));
+    assert_eq!(record.status, ModuleRuntimeStatus::Evaluated);
+    assert!(record.evaluation_exception.is_none());
+}
+
+#[test]
 fn deferred_dynamic_imports_survive_collection_and_release_task_memory() {
     let root = tempfile::tempdir().expect("dynamic import GC root");
     let entry = root.path().join("entry.mjs");
@@ -12931,6 +12976,7 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
                 star_sources: BTreeSet::new(),
                 static_dependencies: BTreeSet::new(),
                 static_dependencies_recorded: false,
+                require_async: None,
                 prelinked_delivered_imports: BTreeMap::new(),
                 flow_label_ceiling: None,
                 static_bounded_ceiling: None,

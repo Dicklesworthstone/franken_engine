@@ -15378,13 +15378,19 @@ impl InterpreterCore {
                 format!("Cannot find module '{specifier}'\n{reason}"),
             ),
         };
+        self.throw_module_error_with_code(name, message, reason.guest_error_code(style))
+    }
+
+    pub(super) fn throw_module_error_with_code(
+        &mut self,
+        name: &str,
+        message: String,
+        code: &'static str,
+    ) -> InterpreterError {
         let error = self.throw_js_error(name, message);
         if let Some(Value::Object(error_id)) = self.pending_exception.clone()
-            && let Err(failure) = self.set_object_property(
-                error_id,
-                "code".to_string(),
-                Value::str(reason.guest_error_code(style)),
-            )
+            && let Err(failure) =
+                self.set_object_property(error_id, "code".to_string(), Value::str(code))
         {
             return failure;
         }

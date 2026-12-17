@@ -5945,6 +5945,14 @@ impl InterpreterCore {
         module: &Ir3Module,
     ) -> Result<(), InterpreterError> {
         for instruction in &module.instructions {
+            // This pass visits every retained program before any evaluation,
+            // including unreachable instructions. Async functions use the
+            // separate AwaitValue opcode and can be required synchronously.
+            if matches!(instruction, Ir3Instruction::ModuleAwaitValue { .. })
+                && let Some(record) = self.module_state.modules.get_mut(specifier)
+            {
+                record.require_async = Some(true);
+            }
             if let Ir3Instruction::ExportBinding {
                 name_pool_index,
                 local_name_pool_index,

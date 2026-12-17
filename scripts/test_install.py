@@ -138,6 +138,13 @@ HAS_GUM=0
         generation = self.old.resolve().parent
         self.assertEqual(self.old.read_bytes(), NEW)
         self.assertTrue(self.old.is_symlink())
+        for name in HELPERS:
+            with self.subTest(helper=name):
+                probe = subprocess.run([generation / name, "--build-fingerprint"], cwd=self.root,
+                                       text=True, capture_output=True, timeout=10)
+                self.assertEqual(probe.returncode, 23, probe.stderr)
+                self.assertEqual(probe.stdout, "--build-fingerprint\n")
+                self.assertEqual(probe.stderr, "")
         test = generation / "franken_test262_runner"
         result = subprocess.run([test, "--output-root", "out with spaces"], cwd=self.root,
                                 text=True, capture_output=True, timeout=10)
@@ -155,11 +162,19 @@ HAS_GUM=0
         result = subprocess.run([test], text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 2)
         self.assertIn("resource integrity mismatch", result.stderr)
+        probe = subprocess.run([test, "--build-fingerprint"], cwd=self.root, text=True,
+                               capture_output=True, timeout=10)
+        self.assertEqual(probe.returncode, 2)
+        self.assertIn("resource integrity mismatch", probe.stderr)
         with (generation / "libexec" / test.name).open("ab") as out:
             out.write(b"changed")
         result = subprocess.run([test], text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 2)
         self.assertIn("helper integrity mismatch", result.stderr)
+        probe = subprocess.run([test, "--build-fingerprint"], cwd=self.root, text=True,
+                               capture_output=True, timeout=10)
+        self.assertEqual(probe.returncode, 2)
+        self.assertIn("helper integrity mismatch", probe.stderr)
 
     def test_incomplete_operator_archive_preserves_old_install(self):
         for missing in (HELPERS[0], INPUTS[0]):

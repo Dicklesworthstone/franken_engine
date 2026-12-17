@@ -1,6 +1,7 @@
 """Live Unix package smoke. Requires the five release binaries, Node and Bun.
 
-Run with python3 -m unittest scripts.tests.test_installed_operators.
+Set FRANKENCTL_BIN to select a release and its sibling binaries, or use
+CARGO_TARGET_DIR/release. Run with python3 -m unittest scripts.tests.test_installed_operators.
 The installed Test262 gate may report a real conformance failure. This test
 checks the case executions and propagation of that verdict, not conformance.
 """
@@ -15,14 +16,20 @@ import tomllib
 import unittest
 
 from scripts.replay_coverage import capture, snapshot_pin
-from scripts import test_install
 
 
 ROOT = Path(__file__).resolve().parents[2]
+OPERATORS = ("franken_test262_runner", "franken_lockstep_runner",
+             "franken_signature_drift_gate", "franken_zero_placeholder_gate")
 
 
 def read(path):
     return json.loads(path.read_bytes())
+
+
+def digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 class InstalledOperators(unittest.TestCase):
@@ -48,19 +55,36 @@ class InstalledOperators(unittest.TestCase):
             self.assertEqual(parse("module", "export const x = ;"), "syntax_error")
 
     def test_outside_checkout(self):
-        fixture = test_install.InstallerTests()
-        fixture.setUp()
-        tools = ROOT / "target/release"
-        result = fixture.shell(
-            'VERIFY=1\ninstall_operator_bundle "$BIN_DIR/frankenctl" "$DATA" '
-            '"$BIN_DIR/franken_test262_runner" "$BIN_DIR/franken_lockstep_runner" '
-            '"$BIN_DIR/franken_signature_drift_gate" "$BIN_DIR/franken_zero_placeholder_gate"',
-            env={"DATA": str(ROOT), "BIN_DIR": str(tools)},
+        release = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release/frankenctl"
+        candidate = Path(os.environ.get("FRANKENCTL_BIN") or release).resolve(strict=True)
+        siblings = [candidate.parent / name for name in OPERATORS]
+        for sibling in siblings:
+            self.assertTrue(sibling.is_file(), f"missing release sibling {sibling}")
+        bundle = Path(tempfile.mkdtemp(prefix="operator bundle ")).resolve()
+        dest = bundle / "install dir"
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-s"],
+            input='''source "$DATA/install.sh"
+trap - EXIT INT TERM
+VERIFY=1
+NO_GUM=1
+DEST_DIR="$HOME/install dir"
+WORK_DIR="$HOME"
+helpers=()
+for name in "${OPERATOR_BINS[@]}"; do helpers+=("$BIN_DIR/$name"); done
+install_operator_bundle "$CANDIDATE" "$DATA" "${helpers[@]}"
+''',
+            env={"PATH": os.environ["PATH"], "HOME": str(bundle), "TMPDIR": str(bundle),
+                 "CANDIDATE": str(candidate), "DATA": str(ROOT), "BIN_DIR": str(candidate.parent)},
+            cwd=bundle, text=True, capture_output=True, timeout=90,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        cli = fixture.dest / "frankenctl"
-        base = cli.resolve().parent
-        self.assertTrue(base.is_relative_to(fixture.dest))
+        cli = dest / "frankenctl"
+        base = cli.resolve(strict=True).parent
+        self.assertTrue(base.is_relative_to(dest))
+        self.assertEqual(digest(cli), digest(candidate))
+        for sibling in siblings:
+            self.assertEqual(digest(base / "libexec" / sibling.name), digest(sibling))
         work = Path(tempfile.mkdtemp(prefix="operator inputs "))
         for path in base.rglob("*"):
             path.chmod(path.stat().st_mode & ~0o222)
@@ -68,12 +92,22 @@ class InstalledOperators(unittest.TestCase):
         path = os.pathsep.join(p for p in os.get_exec_path() if p and not Path(p).resolve().is_relative_to(ROOT))
         print(f"Installed tools {base}, operator results {work}")
 
-        def invoke(*args, expected=0):
-            proc = subprocess.run([cli, *args], cwd=work, text=True, capture_output=True,
+        def invoke(*args, expected=0, executable=cli):
+            proc = subprocess.run([executable, *args], cwd=work, text=True, capture_output=True,
                                   env={"PATH": path, "HOME": str(work)}, timeout=90)
             if expected is not None:
                 self.assertEqual(proc.returncode, expected, proc.stderr)
             return proc
+
+        identity = json.loads(invoke("--build-fingerprint").stdout)
+        self.assertEqual(identity["schema_version"], "franken-engine.build-fingerprint.v1")
+        self.assertEqual(identity["binary"], "frankenctl")
+        self.assertEqual(identity["abi_version"], "v1")
+        self.assertRegex(identity["build_fingerprint"], "^[a-f0-9]{64}$")
+        for name in OPERATORS:
+            probe = invoke("--build-fingerprint", executable=base / name)
+            self.assertEqual(probe.stderr, "")
+            self.assertEqual(json.loads(probe.stdout), dict(identity, binary=name))
 
         (work / "src").mkdir()
         (work / "src/lib.rs").write_text("pub fn add(a: i32, b: i32) -> i32 { a + b }\n")

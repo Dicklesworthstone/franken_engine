@@ -381,6 +381,12 @@ if [[ "$name" == franken_test262_runner || "$name" == franken_lockstep_runner ]]
     fi
   done <"$base/resources.sha256"
 fi
+# The parent probes each sibling before it dispatches a command. Keep
+# the probe a single argument, after verifying the installed files and
+# before adding operator defaults or asking a peer runtime for its version.
+if [[ $# -eq 1 && "$1" == --build-fingerprint ]]; then
+  exec "$tool" "$@"
+fi
 case "$name" in
   franken_test262_runner)
     exec "$tool" --pins "$tests/test262_conformance_pins.toml" --profile "$tests/test262_es2020_profile.toml" \

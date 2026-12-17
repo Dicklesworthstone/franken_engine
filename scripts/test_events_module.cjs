@@ -8,16 +8,23 @@ const fs = require('node:fs');
 const path = require('node:path');
 const nodeEvents = require('node:events');
 const { spawnSync } = require('node:child_process');
-const source = fs.readFileSync(path.join(__dirname,
-  '../crates/franken-engine/src/lowering_pipeline/events_module.js'), 'utf8');
-const factory = new Function('__franken_events_constructor', '__franken_events_once',
-  'AbortController', 'AbortSignal', '__franken_events_add_abort_listener', 'return ' + source);
+const { compileFunction } = require('node:vm');
+const eventsFactory = require.resolve('./events_factory_source.cjs');
+const { createEvents } = require(eventsFactory);
 function candidate(Controller = AbortController, Signal = AbortSignal) {
   class AdapterEmitter extends nodeEvents.EventEmitter {}
   Object.defineProperty(AdapterEmitter, 'name', { value: 'EventEmitter' });
-  return factory(() => AdapterEmitter, () => {
-    throw new Error('observable once must not delegate to a native wait');
-  }, Controller, Signal, nodeEvents.addAbortListener);
+  return createEvents(AdapterEmitter, { Controller, Signal });
+}
+
+function isolatedSource(program) {
+  return `const { EventEmitter } = require('node:events');
+    class AdapterEmitter extends EventEmitter {}
+    const E = require(${JSON.stringify(eventsFactory)}).createEvents(AdapterEmitter);
+    require('node:vm').compileFunction(${JSON.stringify(program)}, ['require'])(specifier => {
+      if (specifier !== 'events' && specifier !== 'node:events') throw new Error('unexpected dependency');
+      return E;
+    });`;
 }
 function reason(error) {
   return { name: error && error.name, code: error && error.code, cause: error && error.cause };
@@ -66,16 +73,7 @@ async function run() {
       // module and the candidate in fresh processes so one test cannot change
       // later tests' reference helpers or constructor settings.
       for (const candidateRun of [false, true]) {
-        const input = candidateRun
-          ? `const nodeEvents = require('node:events');
-             class AdapterEmitter extends nodeEvents.EventEmitter {}
-             const E = new Function('__franken_events_constructor', '__franken_events_add_abort_listener',
-               ${JSON.stringify('return ' + source)})(() => AdapterEmitter, nodeEvents.addAbortListener);
-             new Function('require', ${JSON.stringify(program)})(specifier => {
-               if (specifier !== 'events' && specifier !== 'node:events') throw new Error('unexpected dependency');
-               return E;
-             });`
-          : program;
+        const input = candidateRun ? isolatedSource(program) : program;
         const child = spawnSync(process.execPath, ['-'], { input, encoding: 'utf8', timeout: 2000 });
         if (child.error) throw child.error;
         assert.equal(child.status, 0, name + ': ' + child.stderr);
@@ -91,15 +89,7 @@ async function run() {
       // These stronger cancellation-state contracts are candidate-only, not
       // Node-equivalence cases and not executions of the Rust test harness.
       const child = spawnSync(process.execPath, ['-'], {
-        input: `const nodeEvents = require('node:events');
-          class AdapterEmitter extends nodeEvents.EventEmitter {}
-          const make = new Function('__franken_events_constructor', '__franken_events_once',
-            '__franken_events_add_abort_listener', ${JSON.stringify('return ' + source)});
-          const E = make(() => AdapterEmitter, nodeEvents.once, nodeEvents.addAbortListener);
-          new Function('require', ${JSON.stringify(program)})(name => {
-            if (name !== 'events' && name !== 'node:events') throw new Error('unexpected dependency');
-            return E;
-          });`,
+        input: isolatedSource(program),
         encoding: 'utf8', timeout: 2000,
       });
       if (child.error) throw child.error;
@@ -111,7 +101,7 @@ async function run() {
     await compare('Rust regression source under host adapters ' + name, async E => {
       const lines = [];
       const log = (...args) => lines.push(require('node:util').format(...args));
-      new Function('require', 'console', program)(specifier => {
+      compileFunction(program, ['require', 'console'])(specifier => {
         assert.ok(specifier === 'events' || specifier === 'node:events');
         return E;
       }, { log });

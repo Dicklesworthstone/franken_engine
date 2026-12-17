@@ -514,7 +514,17 @@
       disposable[disposeKey] = function () { if (remove !== undefined) { remove(); } };
     }
     if (isAborted(signal)) {
-      queueMicrotask(function () { listener(); });
+      if (__franken_node_major() >= 26) {
+        // A late subscription has no record on the signal. Disposal before
+        // the queued turn cancels just this delivery, including event creation.
+        var disposed = false;
+        remove = function () { disposed = true; };
+        queueMicrotask(function () {
+          if (!disposed) { __franken_events_deliver_preaborted(signal, listener); }
+        });
+      } else {
+        queueMicrotask(function () { listener(); });
+      }
     } else {
       remove = function () { apply(removeListener, signal, ['abort', listener]); };
       // The native record resists stopImmediatePropagation without moving the

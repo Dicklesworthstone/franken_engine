@@ -2,17 +2,12 @@
 // Run: node --test scripts/test_events_error_monitor.cjs
 // Source-level reference checks, not native FrankenEngine execution.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const { test } = require('node:test');
 const native = require('node:events');
-const source = fs.readFileSync(process.env.FRANKEN_EVENTS_SOURCE || path.join(__dirname,
-  '../crates/franken-engine/src/lowering_pipeline/events_module.js'), 'utf8');
+const { createEvents } = require('./events_factory_source.cjs');
 function candidate() {
   class Emitter extends native.EventEmitter {}
-  return Function('__franken_events_constructor', '__franken_events_once',
-    '__franken_events_add_abort_listener', 'return ' + source)(
-    () => Emitter, () => { throw new Error('unexpected native once delegation'); }, native.addAbortListener);
+  return createEvents(Emitter);
 }
 function compare(exercise) { assert.deepEqual(exercise(candidate()), exercise(native)); }
 

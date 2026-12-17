@@ -7,14 +7,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 const native = require('node:events');
-const sourcePath = process.env.FRANKEN_EVENTS_SOURCE || path.join(__dirname,
-  '../crates/franken-engine/src/lowering_pipeline/events_module.js');
-const source = fs.readFileSync(sourcePath, 'utf8');
+const { compileFunction } = require('node:vm');
+const { createEvents } = require('./events_factory_source.cjs');
 function facade() {
   class Emitter extends native.EventEmitter {}
-  return new Function('__franken_events_constructor', '__franken_events_once',
-    '__franken_events_add_abort_listener', 'return ' + source)(
-    () => Emitter, native.once, native.addAbortListener);
+  return createEvents(Emitter);
 }
 function consumer(api = facade(), options = {}) {
   const emitter = new native.EventEmitter();
@@ -295,7 +292,7 @@ for (const [name, expected] of [
     assert(programs.has(name));
     const api = facade(), lines = [];
     const log = (...args) => lines.push(require('node:util').format(...args));
-    new Function('require', 'console', programs.get(name))(specifier => {
+    compileFunction(programs.get(name), ['require', 'console'])(specifier => {
       assert(['events', 'node:events'].includes(specifier)); return api;
     }, { log });
     await new Promise(setImmediate);

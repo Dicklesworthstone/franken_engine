@@ -165,12 +165,46 @@ const it = E.on(e, 'data', {close: ['end']});
 """
         self.check_default_budget_replay(source, "130816 true 0 0")
 
+    def test_preaborted_delivery_and_disposal_replay_on_recorded_target(self):
+        source = """'use strict';
+const {addAbortListener} = require('node:events');
+const controller = new AbortController();
+const signal = controller.signal;
+controller.abort(71);
+const trace = [];
+let saved;
+signal.addEventListener('abort', () => trace.push('redispatched'));
+const removed = addAbortListener(signal, () => trace.push('removed'));
+removed[Symbol.dispose]();
+removed[Symbol.dispose]();
+queueMicrotask(() => trace.push('before'));
+addAbortListener(signal, function (e) {
+  trace.push(arguments.length, this === undefined, signal.reason);
+  if (e) {
+    saved = e;
+    trace.push(e.type, e.isTrusted, e.target === signal, e.currentTarget === signal, e.eventPhase);
+  }
+});
+queueMicrotask(() => {
+  trace.push('after');
+  if (saved) trace.push(saved.currentTarget === null, saved.eventPhase, saved.composedPath().length);
+  console.log(trace.join('/'));
+});
+trace.push('sync');
+"""
+        legacy = "sync/removed/before/0/true/71/after"
+        self.check_default_budget_replay(source, {
+            "node22": legacy,
+            "node24": legacy,
+            "node26": "sync/before/1/true/71/abort/true/true/true/2/after/true/0/0",
+        })
+
     def check_default_budget_replay(self, source, expected):
         for target in ("node22", "node24", "node26"):
             with self.subTest(target=target):
                 name = target + ".cjs"
                 report = self.execute(name, source, "--node-builtins", target, goal="commonjs")
-                self.check_output(report, expected)
+                self.check_output(report, expected[target] if isinstance(expected, dict) else expected)
                 self.assertLessEqual(report["instructions_executed"], 100000)
                 self.invoke("replay", "run", "--mode", "strict", "--trace", name + ".json",
                             "--out", target + "-replay.json")

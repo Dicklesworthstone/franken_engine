@@ -738,6 +738,20 @@ fn protected_abort_registration_keeps_operand_labels_and_builtin_authority() {
         FlowValueShape::Callable,
         &mut next_identity,
     );
+    // Unlike registration, late delivery runs the supplied guest callback.
+    // It can throw a value read from a closed-over binding.
+    let delivery = "builtin:EventsDeliverPreaborted";
+    assert!(!hostcall_exception_is_operand_derived(
+        delivery,
+        &[signal.clone(), callback.clone()],
+        HostIoExceptionProvenance::Unknown,
+    ));
+    assert_eq!(
+        crate::capability::hostcall_registry_row(delivery)
+            .expect("delivery capability")
+            .authority,
+        Some(crate::capability::RuntimeCapability::Builtin)
+    );
     let tag = "builtin:EventsAddAbortListener";
     assert!(hostcall_exception_is_operand_derived(
         tag,

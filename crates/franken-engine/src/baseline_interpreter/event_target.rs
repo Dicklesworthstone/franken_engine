@@ -15,7 +15,8 @@
 //! is a plain own property, called before the abort listeners; a listener
 //! that throws does not stop the other listeners, and the first error is
 //! rethrown from dispatchEvent (Node reports it as an uncaught exception
-//! instead); `isTrusted` is always false; an `AbortSignal.timeout` timer keeps
+//! instead). A native abort event carries its origin in the event slots.
+//! An `AbortSignal.timeout` timer keeps
 //! the event loop running (Node's is unref'd).
 //! Source links use non-reused object IDs without keeping the sources alive.
 //! Existing dependent links still use strong heap references. Settled links
@@ -726,6 +727,7 @@ impl InterpreterCore {
                 let slots = object.event_slots()?;
                 Some(match key {
                     "type" => Value::Str(slots.event_type.clone()),
+                    "isTrusted" => Value::Bool(slots.trusted),
                     "bubbles" => Value::Bool(slots.bubbles),
                     "cancelable" => Value::Bool(slots.cancelable),
                     "composed" => Value::Bool(slots.composed),
@@ -816,6 +818,7 @@ impl InterpreterCore {
             event,
             HostObjectSlots::Event(EventSlots {
                 event_type: JsString::from(event_type),
+                trusted: false,
                 bubbles: flags[0],
                 cancelable: flags[1],
                 composed: flags[2],
@@ -831,8 +834,12 @@ impl InterpreterCore {
                 detail: (prototype == "CustomEvent").then_some(detail),
             }),
         )?;
-        // Node: `isTrusted` is an own property of every event.
-        self.set_object_property(event, "isTrusted".to_string(), Value::Bool(false))?;
+        Ok(event)
+    }
+
+    fn alloc_abort_event(&mut self) -> Result<ObjectId, InterpreterError> {
+        let event = self.alloc_event("Event", "abort", [false; 3], Value::Null)?;
+        self.mutate_event_slots(event, |slots| slots.trusted = true)?;
         Ok(event)
     }
 
@@ -1046,7 +1053,7 @@ impl InterpreterCore {
                 self.event_target_remove_record(target, record)?;
             }
         }
-        let event = self.alloc_event("Event", "abort", [false, false, false], Value::Null)?;
+        let event = self.alloc_abort_event()?;
         if label != &Label::Public {
             self.join_object_mutation_label(event, label)?;
         }
@@ -1360,14 +1367,10 @@ impl InterpreterCore {
         Ok(())
     }
 
-    /// The first-class events.addAbortListener facade's private registration
-    /// primitive. It does not invoke guest code or coerce operands. Publish the
-    /// complete once-listener record only after its allocation and private
-    /// brand have been admitted by the existing native memory budget.
-    pub(super) fn register_protected_abort_listener(
+    fn protected_abort_listener_args(
         &mut self,
         args: RegRange,
-    ) -> Result<Value, InterpreterError> {
+    ) -> Result<(ObjectId, Value, Label), InterpreterError> {
         if args.count != 2 {
             return Err(InterpreterError::TypeError {
                 expected: "signal and listener for protected abort registration".to_string(),
@@ -1385,6 +1388,57 @@ impl InterpreterCore {
         }
         let call_label = self.join_arg_range_label(args)?;
         let call_label = self.join_value_intrinsic_ifc_label(call_label, &callback)?;
+        Ok((signal, callback, call_label))
+    }
+
+    // The queued late listener gets its own event. Dispatching on the signal
+    // again would re-run unrelated listeners and its onabort handler.
+    pub(super) fn deliver_preaborted_listener(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let (signal, callback, call_label) = self.protected_abort_listener_args(args)?;
+        if self.config.node_builtins != NodeBuiltinTarget::Node26
+            || !self.abort_signal_is_aborted(signal)
+        {
+            return Err(InterpreterError::TypeError {
+                expected: "already aborted signal on Node 26".to_string(),
+                got: "ineligible abort delivery".to_string(),
+            });
+        }
+        let target = Value::Object(signal);
+        let mut label = self.join_value_intrinsic_ifc_label(call_label, &target)?;
+        if let Some(active) = self.active_execution_context_label() {
+            label = self.join_owned_label_with_temporary_budget(label, active)?;
+        }
+        let event = self.alloc_abort_event()?;
+        if label != Label::Public {
+            self.join_object_mutation_label(event, &label)?;
+        }
+        self.start_event_dispatch(event, &target)?;
+        let pins = self.gc_pin_network_values([Value::Object(event)]);
+        let result = self.invoke_inline_method_call_with_argument_label(
+            module,
+            callback,
+            Value::Undefined,
+            [Value::Object(event)],
+            (label != Label::Public).then_some(label),
+        );
+        self.gc_unpin_network_values(pins);
+        self.end_event_dispatch(event)?;
+        result.map(|_| Value::Undefined)
+    }
+
+    /// The first-class events.addAbortListener facade's private registration
+    /// primitive. It does not invoke guest code or coerce operands. Publish the
+    /// complete once-listener record only after its allocation and private
+    /// brand have been admitted by the existing native memory budget.
+    pub(super) fn register_protected_abort_listener(
+        &mut self,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let (signal, callback, call_label) = self.protected_abort_listener_args(args)?;
         // addEventListener deduplicates by callback and capture. A duplicate
         // protected registration must not upgrade an existing ordinary record
         // or change whether that original registration was one-shot.
@@ -1477,6 +1531,27 @@ impl InterpreterCore {
         Ok(())
     }
 
+    fn start_event_dispatch(
+        &mut self,
+        event: ObjectId,
+        target: &Value,
+    ) -> Result<(), InterpreterError> {
+        self.mutate_event_slots(event, |slots| {
+            slots.target = target.clone();
+            slots.current_target = target.clone();
+            slots.phase = 2;
+            slots.dispatching = true;
+        })
+    }
+
+    fn end_event_dispatch(&mut self, event: ObjectId) -> Result<(), InterpreterError> {
+        self.mutate_event_slots(event, |slots| {
+            slots.current_target = Value::Null;
+            slots.phase = 0;
+            slots.dispatching = false;
+        })
+    }
+
     /// dispatchEvent(event) (DOM 2.9) on a single target: the matching
     /// listeners, in order, with the target as `this` and currentTarget.
     fn event_target_dispatch(
@@ -1521,12 +1596,7 @@ impl InterpreterCore {
             return Err(self.throw_guest_value(Value::Object(error), label)?);
         }
         let event_type = initial_slots.event_type.to_string();
-        self.mutate_event_slots(event, |slots| {
-            slots.target = target_value.clone();
-            slots.current_target = target_value.clone();
-            slots.phase = 2;
-            slots.dispatching = true;
-        })?;
+        self.start_event_dispatch(event, target_value)?;
         if dispatch_label != Label::Public {
             self.join_object_mutation_label(event, &dispatch_label)?;
         }
@@ -1632,11 +1702,7 @@ impl InterpreterCore {
             })?;
             self.event_listener_outcome(outcome, &mut first_error)?;
         }
-        // Node leaves target and currentTarget set after the dispatch.
-        self.mutate_event_slots(event, |slots| {
-            slots.phase = 0;
-            slots.dispatching = false;
-        })?;
+        self.end_event_dispatch(event)?;
         if let Some((thrown, label)) = first_error {
             return Err(self.throw_guest_value(thrown, label)?);
         }
@@ -2988,6 +3054,107 @@ mod abort_graph_tests {
         assert_eq!(
             core.event_array_slot_id(signal, EventArraySlot::Listeners),
             original
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn late_abort_delivery_rechecks_authority_target_and_signal_before_allocating() {
+        let (mut core, module) = runtime();
+        let signal = core.alloc_abort_signal().unwrap();
+        let forged = core
+            .alloc_object_with_properties(&[("aborted", Value::Bool(true))])
+            .unwrap();
+        let args = RegRange { start: 0, count: 2 };
+        let tag = "builtin:EventsDeliverPreaborted";
+        core.config.node_builtins = NodeBuiltinTarget::Node26;
+        core.seed_register(0, Value::Object(forged)).unwrap();
+        core.seed_register(
+            1,
+            Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayIsArray)),
+        )
+        .unwrap();
+        let before = core.heap.live_len();
+        core.config
+            .granted_capabilities
+            .remove(&RuntimeCapability::Builtin);
+        assert!(matches!(
+            check_hostcall_capability_gate(&mut core, tag, 0),
+            Err(InterpreterError::CapabilityDenied { .. })
+        ));
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::Builtin);
+        assert!(check_hostcall_capability_gate(&mut core, tag, 1).unwrap());
+        for id in [forged, signal] {
+            core.seed_register(0, Value::Object(id)).unwrap();
+            assert!(matches!(
+                core.dispatch_builtin_hostcall(tag, args, Some(&module)),
+                Err(InterpreterError::TypeError { .. })
+            ));
+        }
+        core.signal_mark_aborted(signal, Value::Int(17), &Label::Public)
+            .unwrap();
+        for target in [NodeBuiltinTarget::Node22, NodeBuiltinTarget::Node24] {
+            core.config.node_builtins = target;
+            assert!(matches!(
+                core.dispatch_builtin_hostcall(tag, args, Some(&module)),
+                Err(InterpreterError::TypeError { .. })
+            ));
+        }
+        core.config.node_builtins = NodeBuiltinTarget::Node26;
+        core.seed_register(1, Value::Undefined).unwrap();
+        assert!(matches!(
+            core.dispatch_builtin_hostcall(tag, args, Some(&module)),
+            Err(InterpreterError::TypeError { .. })
+        ));
+        assert_eq!(core.heap.live_len(), before);
+    }
+
+    #[test]
+    fn late_abort_event_inherits_signal_provenance_without_registering_a_listener() {
+        let (mut core, module) = runtime();
+        core.config.node_builtins = NodeBuiltinTarget::Node26;
+        let signal = core.alloc_abort_signal().unwrap();
+        core.signal_mark_aborted(signal, Value::Int(17), &Label::Secret)
+            .unwrap();
+        core.take_pending_hostcall_result_label();
+        assert_eq!(core.json_parse_context_label().unwrap(), Label::Public);
+        core.seed_register(0, Value::Object(signal)).unwrap();
+        core.seed_register(
+            1,
+            Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayIsArray)),
+        )
+        .unwrap();
+        core.dispatch_builtin_hostcall(
+            "builtin:EventsDeliverPreaborted",
+            RegRange { start: 0, count: 2 },
+            Some(&module),
+        )
+        .unwrap();
+        let mut events = core
+            .object_mutation_labels
+            .iter()
+            .filter_map(|(id, label)| {
+                core.heap[id.0 as usize]
+                    .event_slots()
+                    .map(|event| (event, label))
+            });
+        let (event, label) = events.next().expect("native abort event with provenance");
+        assert_eq!(label, &Label::Secret);
+        assert!(event.trusted);
+        assert_eq!(event.target, Value::Object(signal));
+        assert_eq!(event.current_target, Value::Null);
+        assert_eq!(event.phase, 0);
+        assert!(!event.dispatching);
+        assert!(events.next().is_none());
+        assert!(
+            core.event_array_objects(signal, EventArraySlot::Listeners)
+                .unwrap()
+                .is_empty()
         );
         assert_eq!(
             core.estimated_memory_bytes(),

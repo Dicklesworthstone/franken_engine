@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! `EventTarget`, `Event`, `CustomEvent`, `AbortController`, `AbortSignal`
-//! and `DOMException` as Node v22 globals (bd-9vouw.170). The expected lines
-//! are Node v22.2.0's output for the same programs, captured
-//! programmatically. Each program runs on both interpreter profiles, as
+//! and `DOMException` as Node v22 globals (bd-9vouw.170). The reference
+//! programs run on Node v22.24.0, v24.22.3 and v26.15.0. Each program runs
+//! on both interpreter profiles, as
 //! written and with a collection at every seventh safe point, and the
 //! memory-accounting oracle must hold after each run.
 
@@ -99,7 +99,38 @@ fn dispatch_order_once_and_removal() {
         &[
             "true",
             "a:x:true:true:true:2 b obj:true a:x:true:true:true:2 obj:true obj:true",
-            "true EventTarget {} 0",
+            "true null 0",
+        ],
+    );
+}
+
+#[test]
+fn event_origin_comes_from_native_dispatch_and_current_target_expires() {
+    assert_lines(
+        r#"
+const controller = new AbortController();
+const signal = controller.signal;
+const fake = new Event('abort');
+const info = Object.getOwnPropertyDescriptor(Event.prototype, 'isTrusted');
+console.log(typeof info.get, info.set, info.enumerable, info.configurable, Object.hasOwn(fake, 'isTrusted'));
+console.log(info.get.call({isTrusted: true}), info.get.call(new CustomEvent('abort')));
+let last;
+signal.addEventListener('abort', function (e) {
+  console.log(e === fake, e.isTrusted, e.currentTarget === signal, e.target === signal, e.eventPhase);
+  last = e;
+});
+signal.dispatchEvent(fake);
+console.log(fake.currentTarget, fake.eventPhase, signal.aborted);
+controller.abort('real');
+console.log(last.isTrusted, last.currentTarget, last.eventPhase, last.composedPath().length);
+"#,
+        &[
+            "function undefined true false false",
+            "false false",
+            "true false true true 2",
+            "null 0 false",
+            "false true true true 2",
+            "true null 0 0",
         ],
     );
 }

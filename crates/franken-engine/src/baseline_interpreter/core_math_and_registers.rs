@@ -11984,6 +11984,26 @@ impl InterpreterCore {
             )?;
             self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
         }
+        // Install the non-configurable accessor on the prototype once, before
+        // publication. All Event and CustomEvent instances share this getter.
+        if canonical == "Event" {
+            let key = RuntimePropertyKey::String(JsString::from("isTrusted"));
+            self.define_accessor_property(
+                prototype,
+                key.clone(),
+                Value::BuiltinFunction(BuiltinFunction::prototype_getter("Event", "isTrusted")),
+                AccessorKind::Get,
+            )?;
+            self.set_own_property_attributes(
+                prototype,
+                &key,
+                PropertyAttributes {
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                },
+            )?;
+        }
         // Install the concrete typed array's own properties before publishing
         // it. A budget refusal must never expose only part of the method set.
         if let Some(kind) = TypedArrayKind::from_type_name(canonical) {

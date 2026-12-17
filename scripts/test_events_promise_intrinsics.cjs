@@ -8,15 +8,14 @@ const path = require('node:path');
 const {test} = require('node:test');
 const native = require('node:events');
 const RealPromise = Promise;
-const source = fs.readFileSync(process.env.FRANKEN_EVENTS_SOURCE || path.join(__dirname,
-  '../crates/franken-engine/src/lowering_pipeline/events_module.js'), 'utf8');
+const { compileFunction } = require('node:vm');
+const { createEvents } = require('./events_factory_source.cjs');
 function facade() {
   class E extends native.EventEmitter {}
   for (const [key, value] of [['defaultMaxListeners', 10], ['captureRejections', false]]) {
     Object.defineProperty(E, key, {value, writable:true, configurable:true});
   }
-  return Function('__franken_events_constructor', '__franken_events_add_abort_listener',
-    'return ' + source)(() => E, native.addAbortListener);
+  return createEvents(E);
 }
 function poison(member, run) {
   const target = member === 'constructor' ? globalThis : RealPromise;
@@ -150,7 +149,7 @@ for (const name of ['BUFFERED', 'PENDING']) {
   test('exact native fixture, Node and shipped factory: ' + name, async () => {
     for (const api of [native, facade()]) {
       const lines = [];
-      Function('require', 'console', constants.get(name + '_SOURCE'))(specifier => {
+      compileFunction(constants.get(name + '_SOURCE'), ['require', 'console'])(specifier => {
         assert(['events', 'node:events'].includes(specifier));return api;
       }, {log:(...args)=>lines.push(require('node:util').format(...args))});
       await new RealPromise(setImmediate);

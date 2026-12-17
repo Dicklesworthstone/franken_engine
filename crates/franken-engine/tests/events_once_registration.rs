@@ -1,11 +1,14 @@
 //! Observable events.once registration (bd-9vouw.489), native execution only.
 //! Both interpreter profiles run with and without allocation-triggered GC.
 
-use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
+use frankenengine_engine::baseline_interpreter::{
+    InterpreterConfig, InterpreterCore, InterpreterError,
+};
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::ir_contract::Ir0Module;
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser_api_stability::parse_script;
+use frankenengine_engine::runtime_config::NodeBuiltinTarget;
 
 fn assert_events(source: &str, expected: &str) {
     // A constructor alias that also reads E.once already selected the full
@@ -37,6 +40,16 @@ fn assert_events(source: &str, expected: &str) {
 }
 
 fn assert_events_shape(source: &str, expected: &str, shape: &str, timer: bool) {
+    assert_events_target(source, expected, shape, timer, NodeBuiltinTarget::default());
+}
+
+fn assert_events_target(
+    source: &str,
+    expected: &str,
+    shape: &str,
+    timer: bool,
+    target: NodeBuiltinTarget,
+) {
     let tree = parse_script(source).expect("events source parses");
     let lowered = lower_ir0_to_ir3(
         &Ir0Module::from_syntax_tree(tree, "events-once-registration.js"),
@@ -50,6 +63,7 @@ fn assert_events_shape(source: &str, expected: &str, shape: &str, timer: bool) {
             } else {
                 InterpreterConfig::quickjs_defaults()
             };
+            config.node_builtins = target;
             config.granted_capabilities = [
                 RuntimeCapability::VmDispatch,
                 RuntimeCapability::HeapAllocate,
@@ -75,7 +89,10 @@ fn assert_events_shape(source: &str, expected: &str, shape: &str, timer: bool) {
                 .map(|entry| entry.message.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert_eq!(output, expected, "{shape}, v8={v8_profile}, GC={stress:?}");
+            assert_eq!(
+                output, expected,
+                "{shape}, {target:?}, v8={v8_profile}, GC={stress:?}"
+            );
         }
     }
 }
@@ -320,8 +337,110 @@ console.log('sync');
 "#;
 
 #[test]
+fn preaborted_listener_cannot_queue_without_timer_authority() {
+    let tree = parse_script(PREABORT).expect("pre-aborted listener parses");
+    let lowered = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "events-preaborted.js"),
+        &LoweringContext::new("events-preaborted", "bd-irwzi", "timer-denied"),
+    )
+    .expect("listener lowers");
+    for target in [
+        NodeBuiltinTarget::Node22,
+        NodeBuiltinTarget::Node24,
+        NodeBuiltinTarget::Node26,
+    ] {
+        for mut config in [
+            InterpreterConfig::quickjs_defaults(),
+            InterpreterConfig::v8_defaults(),
+        ] {
+            config.node_builtins = target;
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+                RuntimeCapability::Console,
+            ]
+            .into_iter()
+            .collect();
+            let mut core = InterpreterCore::new(config, "events-preaborted");
+            let err = core.execute(&lowered.ir3).expect_err("no Timer grant");
+            assert!(
+                matches!(&err, InterpreterError::CapabilityDenied { capability } if capability == "builtin:QueueMicrotask"),
+                "{target:?}: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn preaborted_listener_keeps_queued_delivery_even_after_disposal() {
     assert_events_shape(PREABORT, "sync\nlater true true", "pre-aborted", true);
+    assert_events_target(
+        PREABORT,
+        "sync\nlater true true",
+        "pre-aborted",
+        true,
+        NodeBuiltinTarget::Node24,
+    );
+    assert_events_target(
+        PREABORT,
+        "sync",
+        "pre-aborted",
+        true,
+        NodeBuiltinTarget::Node26,
+    );
+}
+
+const PREABORT_ACTIVE: &str = r#"
+'use strict';
+const E = require('events');
+const controller = new AbortController();
+const signal = controller.signal;
+controller.abort('earlier');
+let repeated = 0, prior;
+signal.addEventListener('abort', () => { repeated++; });
+const skipped = E.addAbortListener(signal, () => console.log('disposed'));
+skipped[Symbol.dispose]();
+skipped[Symbol.dispose]();
+queueMicrotask(() => console.log('before'));
+for (let i = 0; i < 2; i++) {
+  E.addAbortListener(signal, function (event) {
+    console.log('call', i, arguments.length, this === undefined, signal.reason);
+    if (event === undefined) return;
+    console.log(event instanceof Event, event.type, event.isTrusted, event.target === signal,
+      event.currentTarget === signal, event.eventPhase, event.composedPath()[0] === signal,
+      event.bubbles, event.cancelable, event.composed, event !== prior);
+    prior = event;
+  });
+}
+queueMicrotask(() => {
+  console.log('after', repeated);
+  if (prior) console.log(prior.target === signal, prior.currentTarget === null, prior.eventPhase,
+                          prior.composedPath().length);
+});
+console.log('sync');
+"#;
+
+#[test]
+fn each_retained_preaborted_listener_gets_the_recorded_profiles_delivery() {
+    for target in [NodeBuiltinTarget::Node22, NodeBuiltinTarget::Node24] {
+        assert_events_target(
+            PREABORT_ACTIVE,
+            "sync\ndisposed\nbefore\ncall 0 0 true earlier\ncall 1 0 true earlier\nafter 0",
+            "queued legacy listener",
+            true,
+            target,
+        );
+    }
+    assert_events_target(
+        PREABORT_ACTIVE,
+        "sync\nbefore\ncall 0 1 true earlier\ntrue abort true true true 2 true false false false true\n\
+         call 1 1 true earlier\ntrue abort true true true 2 true false false false true\n\
+         after 0\ntrue true 0 0",
+        "queued event",
+        true,
+        NodeBuiltinTarget::Node26,
+    );
 }
 
 const REMOVE_LISTENER: &str = r#"

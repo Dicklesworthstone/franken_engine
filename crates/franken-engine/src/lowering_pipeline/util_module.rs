@@ -190,6 +190,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%EventsConstructorRef" => Some("builtin:EventEmitterConstructorRef"),
         "%EventsOnce" => Some("builtin:EventsOnce"),
         "%EventsAddAbortListener" => Some("builtin:EventsAddAbortListener"),
+        "%EventsDeliverPreaborted" => Some("builtin:EventsDeliverPreaborted"),
         "%TimersPromisesSetTimeout" => Some("builtin:TimersPromisesSetTimeout"),
         "%TimersPromisesSetImmediate" => Some("builtin:TimersPromisesSetImmediate"),
         "%TimersPromisesSetInterval" => Some("builtin:TimersPromisesSetInterval"),
@@ -318,11 +319,15 @@ const VM_SOURCE: &str = r#"(function () {
 // A private dependency, not an ambient HostCall or a public util property.
 const ASSERT_PLACEHOLDERS: [(&str, &str); 1] = [("__franken_assert_util", MODULE_BINDING)];
 
-const EVENTS_PLACEHOLDERS: [(&str, &str); 2] = [
+const EVENTS_PLACEHOLDERS: [(&str, &str); 3] = [
     ("__franken_events_constructor", "%EventsConstructorRef"),
     (
         "__franken_events_add_abort_listener",
         "%EventsAddAbortListener",
+    ),
+    (
+        "__franken_events_deliver_preaborted",
+        "%EventsDeliverPreaborted",
     ),
 ];
 
@@ -3476,6 +3481,10 @@ mod events_tests {
             intrinsic_capability("__franken_events_add_abort_listener"),
             None
         );
+        assert_eq!(
+            intrinsic_capability("__franken_events_deliver_preaborted"),
+            None
+        );
         assert_eq!(intrinsic_capability("require"), None);
     }
 
@@ -3484,6 +3493,7 @@ mod events_tests {
         let mut expected: BTreeSet<String> =
             EVENTS_GLOBALS.iter().map(|name| name.to_string()).collect();
         expected.extend(EVENTS_PLACEHOLDERS.iter().map(|(name, _)| name.to_string()));
+        expected.insert("__franken_node_major".to_string());
         // setMaxListeners reads its own `arguments` (bd-9vouw.438).
         expected.insert("arguments".to_string());
         let free = super::tests::free_names(
@@ -3498,6 +3508,7 @@ mod events_tests {
             .iter()
             .map(|(_, name)| name.to_string())
             .collect();
+        expected.insert("%NodeBuiltinMajor".to_string());
         expected.insert("globalThis".to_string());
         expected.insert("arguments".to_string());
         assert_eq!(protected, expected);

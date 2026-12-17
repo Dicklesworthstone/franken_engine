@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=487
-unique=470
+total=488
+unique=471
 shared=17
 
 builtin:AggregateError
@@ -137,6 +137,7 @@ builtin:EvalError
 builtin:EventEmitter
 builtin:EventEmitterConstructorRef
 builtin:EventsAddAbortListener
+builtin:EventsDeliverPreaborted
 builtin:EventsOnce
 builtin:FinalizationRegistry
 builtin:Float16Array

@@ -7,16 +7,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 const native = require('node:events');
-const source = fs.readFileSync(process.env.FRANKEN_EVENTS_SOURCE || path.join(__dirname,
-  '../crates/franken-engine/src/lowering_pipeline/events_module.js'), 'utf8');
+const { compileFunction } = require('node:vm');
+const { createEvents } = require('./events_factory_source.cjs');
 function candidate() {
   class Emitter extends native.EventEmitter {}
-  // The protected-registration adapter models the private native primitive;
-  // these host checks do not exercise the Rust listener record or dispatcher.
-  return new Function('__franken_events_constructor', '__franken_events_once',
-    '__franken_events_add_abort_listener', 'return ' + source)(
-    () => Emitter, () => { throw new Error('candidate delegated observable once registration'); },
-    (signal, listener) => { native.addAbortListener(signal, listener); });
+  return createEvents(Emitter);
 }
 const options = { timeout: 2500 };
 async function compare(exercise) {
@@ -219,7 +214,7 @@ test('native once regression fixtures agree across constructor, destructured and
       ]) {
         const run = async E => {
           const output = [];
-          new Function('require', 'console', source)(name => {
+          compileFunction(source, ['require', 'console'])(name => {
             assert.ok(name === 'events' || name === 'node:events');
             return E;
           }, { log: (...args) => output.push(args.map(String).join(' ')) });
@@ -316,7 +311,7 @@ test('synthetic abort is a one-shot event and reentrant dispatch cannot repeat a
   }
 });
 
-test('pre-aborted callbacks retain microtask order and cannot be cancelled by disposing', options, async () => {
+test('pre-aborted listener disposal follows the recorded target in microtask order', options, async () => {
   await compare(async E => {
     const controller = new AbortController(), trace = [];
     controller.abort();

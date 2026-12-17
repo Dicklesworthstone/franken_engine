@@ -19,7 +19,7 @@ use super::*;
 /// are real own properties of the prototype, installed when it is created.
 /// The [`SPECIES_GETTER_KEY`] rows are the constructors' own
 /// `get [Symbol.species]` (bd-9vouw.278), installed on the constructor.
-pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 87] = [
+pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 88] = [
     // Annex B.2.2.1 (bd-9vouw.284): the one accessor here with a setter
     // ([`InterpreterCore::prototype_accessor_setter`]). Ordinary `o.__proto__`
     // reads and writes keep their direct path while they reach it.
@@ -67,6 +67,7 @@ pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 87] = [
     ("Collator", "compare", "get compare"),
     // DOM events and aborting (bd-9vouw.170).
     ("Event", "type", "get type"),
+    ("Event", "isTrusted", "get isTrusted"),
     ("Event", "bubbles", "get bubbles"),
     ("Event", "cancelable", "get cancelable"),
     ("Event", "composed", "get composed"),
@@ -276,6 +277,14 @@ impl InterpreterCore {
         }
         if owner == "Object" {
             return self.object_proto_getter(module, receiver);
+        }
+        // Node's borrowed getter returns false for non-events. Never consult
+        // a public property of the receiver to decide native event origin.
+        if owner == "Event"
+            && key == "isTrusted"
+            && !matches!(&receiver, Value::Object(id) if self.has_event_family_brand(*id, owner))
+        {
+            return Ok(Value::Bool(false));
         }
         if intl::service_name(owner).is_some() {
             return self.intl_bound_method_getter(owner, key, &receiver);

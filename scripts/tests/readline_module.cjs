@@ -386,12 +386,11 @@ function sharedCandidate() {
   function HostEmitter(options) { events.EventEmitter.call(this, options); }
   Object.setPrototypeOf(HostEmitter.prototype, events.EventEmitter.prototype);
   const base = path.join(__dirname, '../../crates/franken-engine/src/lowering_pipeline');
-  const sharedEvents = Function('__franken_events_constructor', '__franken_events_once',
-    '__franken_events_add_abort_listener',
-    'return ' + fs.readFileSync(path.join(base, 'events_module.js'), 'utf8'))(
-      () => HostEmitter, events.once, events.addAbortListener);
-  const sharedDecoder = Function('return ' + fs.readFileSync(
-    path.join(base, 'string_decoder_module.js'), 'utf8'))();
+  const { createEvents } = require('../events_factory_source.cjs');
+  const sharedEvents = createEvents(HostEmitter);
+  const decoderPath = path.join(base, 'string_decoder_module.js');
+  const sharedDecoder = vm.compileFunction('return ' + fs.readFileSync(decoderPath, 'utf8'),
+    [], { filename: decoderPath })();
   assert.notEqual(sharedEvents.on, events.on);
   assert.notEqual(sharedEvents.addAbortListener, events.addAbortListener);
   assert.notEqual(sharedDecoder.StringDecoder, decoder.StringDecoder);

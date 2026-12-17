@@ -11851,6 +11851,8 @@ struct EventTargetSlots {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct EventSlots {
     event_type: JsString,
+    #[serde(default)]
+    trusted: bool,
     bubbles: bool,
     cancelable: bool,
     composed: bool,

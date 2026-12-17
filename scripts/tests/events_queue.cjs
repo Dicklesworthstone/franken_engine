@@ -10,8 +10,7 @@ const { compileFunction } = require('node:vm');
 const { performance } = require('node:perf_hooks');
 const native = require('node:events');
 const nativeOnce = native.once;
-const source = fs.readFileSync(path.join(__dirname,
-  '../../crates/franken-engine/src/lowering_pipeline/events_module.js'), 'utf8');
+const { createEvents } = require('../events_factory_source.cjs');
 
 function load(text) {
   class AdapterEmitter extends native.EventEmitter {}
@@ -19,11 +18,9 @@ function load(text) {
   for (const [name, value] of [['defaultMaxListeners', 10], ['captureRejections', false]]) {
     Object.defineProperty(AdapterEmitter, name, { value, writable: true, configurable: true });
   }
-  return compileFunction('return ' + text, ['__franken_events_constructor', '__franken_events_once',
-    '__franken_events_add_abort_listener'])(
-    () => AdapterEmitter, nativeOnce, native.addAbortListener);
+  return createEvents(AdapterEmitter, { text, once: nativeOnce });
 }
-const candidate = load(source);
+const candidate = load();
 let checks = 0;
 async function bounded(work) {
   let timer;

@@ -10169,10 +10169,9 @@ impl InterpreterCore {
         ) {
             return None;
         }
-        self.module_state
-            .modules
-            .values()
-            .find(|record| record.namespace_object == object_id)
+        self.module_state.modules.values().find(|record| {
+            record.namespace_object == object_id || record.require_namespace() == Some(object_id)
+        })
     }
 
     /// Only linked source modules have a closed set of declarations. A
@@ -10226,7 +10225,10 @@ impl InterpreterCore {
         let Some(record) = self.linked_namespace(id) else {
             return Ok(None);
         };
-        let names = record.exports.keys().chain(
+        // The synthetic CommonJS marker belongs only to its facade. It
+        // must never become an ESM binding visible through import or export *.
+        let marker = (record.require_namespace() == Some(id)).then(|| JsString::from("__esModule"));
+        let names = record.exports.keys().chain(marker.iter()).chain(
             record
                 .local_export_bindings
                 .keys()
@@ -10247,7 +10249,7 @@ impl InterpreterCore {
         if read_descriptors
             && let Some(name) = names
                 .iter()
-                .find(|name| !record.exports.contains_key(*name))
+                .find(|name| marker.as_ref() != Some(*name) && !record.exports.contains_key(*name))
         {
             return Err(InterpreterError::UninitializedBinding {
                 name: name.to_string(),

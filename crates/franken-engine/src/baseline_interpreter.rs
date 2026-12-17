@@ -13894,6 +13894,17 @@ enum CjsCallableExportState {
     Failed,
 }
 
+/// Node's require(ESM) can expose a different value from import(). Keep
+/// that value on the authenticated module record for the life of the realm.
+#[derive(Debug, Clone)]
+enum EsmRequireProjection {
+    /// A synthetic namespace with a public __esModule marker and live exports.
+    Namespace(ObjectId),
+    /// A named 'module.exports' takes priority. The CommonJS cache holds
+    /// its first value and provenance even if the ESM binding later changes.
+    Override(Box<(Value, Label)>),
+}
+
 #[derive(Debug, Clone)]
 struct ModuleRuntimeRecord {
     status: ModuleRuntimeStatus,
@@ -13934,6 +13945,7 @@ struct ModuleRuntimeRecord {
     /// unreachable or already fulfilled. Otherwise the closed static graph
     /// decides this on the first CommonJS require. Dynamic imports don't count.
     require_async: Option<bool>,
+    require_projection: Option<EsmRequireProjection>,
     /// Delivered resolutions already authorized during `link_module_graph`,
     /// keyed by this module's exact `Ir3Instruction::ImportModule` instruction
     /// index and consumed once when that prelinked instruction executes.
@@ -13981,6 +13993,15 @@ struct ModuleRuntimeRecord {
     /// Owned activation parked while an imported module is asynchronously
     /// evaluating. Entry-module execution remains installed in the core.
     async_execution: Option<ModuleExecutionSnapshot>,
+}
+
+impl ModuleRuntimeRecord {
+    fn require_namespace(&self) -> Option<ObjectId> {
+        match &self.require_projection {
+            Some(EsmRequireProjection::Namespace(id)) => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]

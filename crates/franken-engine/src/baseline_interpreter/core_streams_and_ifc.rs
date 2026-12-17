@@ -13763,6 +13763,7 @@ impl InterpreterCore {
                 static_dependencies: BTreeSet::new(),
                 static_dependencies_recorded: false,
                 require_async: None,
+                require_projection: None,
                 prelinked_delivered_imports: BTreeMap::new(),
                 flow_label_ceiling: None,
                 static_bounded_ceiling: None,
@@ -13786,6 +13787,14 @@ impl InterpreterCore {
         if retain_entry_program {
             self.declare_module_export_bindings(specifier, module)?;
         }
+        self.seal_module_namespace(namespace_object)?;
+        Ok(namespace_object)
+    }
+
+    fn seal_module_namespace(
+        &mut self,
+        namespace_object: ObjectId,
+    ) -> Result<(), InterpreterError> {
         // ES2020 26.3.1: a namespace's @@toStringTag is "Module", neither
         // writable, enumerable nor configurable (bd-9vouw.399).
         let tag = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
@@ -13803,7 +13812,7 @@ impl InterpreterCore {
         // cycle exposes it before evaluation finishes. Export publication is
         // an internal binding update, not an ordinary property definition.
         self.mutate_heap(|heap| heap[namespace_object.0 as usize].is_non_extensible = true);
-        Ok(namespace_object)
+        Ok(())
     }
 
     pub(super) fn retained_module_function_source_bytes(module: &Ir3Module) -> u64 {
@@ -16259,20 +16268,128 @@ impl InterpreterCore {
             )?;
             return Ok(export_value);
         }
-        // Requiring an ES module returns its namespace. A JSON namespace's
-        // default also remains the fallback for a record without a CJS carrier.
-        if !is_json {
-            return Ok(namespace);
-        }
         let Value::Object(namespace_object) = namespace else {
             return Ok(namespace);
         };
+        if !is_json {
+            return self.require_esm_value(module, &resolved, namespace_object);
+        }
+        // A JSON namespace's default remains the fallback without a CJS carrier.
         self.iterator_protocol_property(
             Some(module),
             namespace_object,
             &RuntimePropertyKey::String(JsString::from("default")),
             Value::Object(namespace_object),
         )
+    }
+
+    /// Only the CommonJS boundary projects ESM exports. The loader still
+    /// authenticates the source, checks the static graph and evaluates it
+    /// before every cache lookup here. import() always gets the original.
+    pub(super) fn require_esm_value(
+        &mut self,
+        module: &Ir3Module,
+        resolved: &str,
+        namespace: ObjectId,
+    ) -> Result<Value, InterpreterError> {
+        let Some(record) = self.module_state.modules.get(resolved) else {
+            return Ok(Value::Object(namespace));
+        };
+        if record.status != ModuleRuntimeStatus::Evaluated
+            || record.namespace_object != namespace
+            || record.compiled_module.is_none()
+        {
+            return Ok(Value::Object(namespace));
+        }
+        match &record.require_projection {
+            Some(EsmRequireProjection::Namespace(id)) => return Ok(Value::Object(*id)),
+            Some(EsmRequireProjection::Override(binding)) => {
+                let (value, label) = binding.as_ref().clone();
+                self.join_into_pending_hostcall_result_label(Some(label))?;
+                self.observe_scoped_callback_result()?;
+                return Ok(value);
+            }
+            None => {}
+        }
+
+        let key = JsString::from("module.exports");
+        let (projection, result) = if let Some(value) = record.exports.get(&key) {
+            let label =
+                self.own_stored_runtime_property_label(namespace, &RuntimePropertyKey::String(key));
+            let value = value.clone();
+            self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+            self.observe_scoped_callback_result()?;
+            self.apply_memory_component_delta(0, Self::esm_override_bytes(&value, &label))?;
+            (
+                EsmRequireProjection::Override(Box::new((value.clone(), label))),
+                value,
+            )
+        } else if record.exports.contains_key(&JsString::from("default"))
+            && !record.exports.contains_key(&JsString::from("__esModule"))
+        {
+            let facade = self.build_require_namespace(module, resolved, namespace)?;
+            (
+                EsmRequireProjection::Namespace(facade),
+                Value::Object(facade),
+            )
+        } else {
+            return Ok(Value::Object(namespace));
+        };
+        self.module_state
+            .modules
+            .get_mut(resolved)
+            .expect("projecting exports retains the authenticated module")
+            .require_projection = Some(projection);
+        Ok(result)
+    }
+
+    /// Install a complete synthetic namespace before exposing it. After
+    /// publication both objects participate in the same live binding writes.
+    fn build_require_namespace(
+        &mut self,
+        module: &Ir3Module,
+        resolved: &str,
+        namespace: ObjectId,
+    ) -> Result<ObjectId, InterpreterError> {
+        self.run_pre_allocation_hook(module, AllocKind::Object, 0)?;
+        let marker = JsString::from("__esModule");
+        let names = self.module_state.modules[resolved]
+            .exports
+            .keys()
+            .chain(std::iter::once(&marker));
+        let bytes = names.fold(0u64, |total, name| {
+            total
+                .saturating_add(std::mem::size_of::<JsString>() as u64)
+                .saturating_add(Self::estimate_js_string_bytes(name))
+        });
+        self.json_reserve_temporary(bytes)?;
+        let result = (|| {
+            let exports = &self.module_state.modules[resolved].exports;
+            let mut names = Vec::with_capacity(exports.len() + 1);
+            names.extend(exports.keys().cloned());
+            names.push(marker.clone());
+            names.sort_unstable_by(JsString::utf16_cmp);
+            let facade = self.alloc_object_with_prototype(None)?;
+            self.store_prototype_link(facade, None);
+            self.seal_module_namespace(facade)?;
+            for name in names {
+                self.json_charge_work()?;
+                let (value, label) = if name == marker {
+                    (Value::Bool(true), Label::Public)
+                } else {
+                    let value = self.module_state.modules[resolved].exports[&name].clone();
+                    let label = self.own_stored_runtime_property_label(
+                        namespace,
+                        &RuntimePropertyKey::String(name.clone()),
+                    );
+                    (value, label)
+                };
+                self.set_module_namespace_export(facade, name, value, &label)?;
+            }
+            Ok(facade)
+        })();
+        self.json_release_temporary(bytes);
+        result
     }
 
     /// Built-ins share the ordinary module identity map. Pin the descriptor

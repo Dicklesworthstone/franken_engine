@@ -3797,6 +3797,173 @@ fn commonjs_async_graph_cancellation_and_budget_leave_no_partial_result_bd_4dme3
 }
 
 #[test]
+fn commonjs_facade_preserves_live_labels_and_atomic_publication_bd_4dme3() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("entry.mjs");
+    let source = "import './live.mjs';";
+    let live = root.path().join("live.mjs");
+    std::fs::write(&entry, source).unwrap();
+    std::fs::write(&live, "export let x=1; export default 4;").unwrap();
+    let module = lower_module_graph_entry_bd_yn3lv(&entry, source);
+    let mut core = async_module_graph_core_bd_yn3lv(root.path());
+    core.execute(&module).unwrap();
+    let id = live.canonicalize().unwrap().display().to_string();
+    let namespace = core.module_state.modules[&id].namespace_object;
+    let name = JsString::from("x");
+    let key = RuntimePropertyKey::String(name.clone());
+    let publish = |core: &mut InterpreterCore, value, label| {
+        core.publish_module_export(&id, name.clone(), value, label, ExportPublication::Own)
+    };
+    publish(&mut core, Value::Int(7), Label::Secret).unwrap();
+
+    let scratch = core.json_parse_temporary_bytes;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    core.config.cancellation_token = Some(cancel);
+    assert_eq!(
+        core.require_esm_value(&module, &id, namespace),
+        Err(InterpreterError::Cancelled)
+    );
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    assert!(core.module_state.modules[&id].require_projection.is_none());
+    core.config.cancellation_token = None;
+    let Value::Object(facade) = core.require_esm_value(&module, &id, namespace).unwrap() else {
+        panic!("a default export needs a facade");
+    };
+    assert_ne!(facade, namespace);
+    assert_eq!(core.own_property_label(facade, "__esModule"), Label::Public);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+
+    let before = core.estimated_memory_bytes();
+    let budget = core.config.max_total_memory_bytes;
+    let large = Value::str("a".repeat(65536));
+    // Enough for the record and one object, insufficient for both.
+    core.config.max_total_memory_bytes =
+        before + InterpreterCore::estimate_value_bytes(&large) * 5 / 2;
+    assert!(matches!(
+        publish(&mut core, large.clone(), Label::Public),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(core.estimated_memory_bytes(), before);
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    assert_eq!(core.module_state.modules[&id].exports[&name], Value::Int(7));
+    for object in [namespace, facade] {
+        assert_eq!(
+            core.heap[object.0 as usize].own_runtime_property_value(&key),
+            Some(Value::Int(7))
+        );
+        assert_eq!(
+            core.own_stored_runtime_property_label(object, &key),
+            Label::Secret
+        );
+    }
+
+    core.config.max_total_memory_bytes = budget;
+    publish(&mut core, large.clone(), Label::Public).unwrap();
+    for object in [namespace, facade] {
+        assert_eq!(
+            core.heap[object.0 as usize].own_runtime_property_value(&key),
+            Some(large.clone())
+        );
+        assert_eq!(
+            core.own_stored_runtime_property_label(object, &key),
+            Label::Public
+        );
+    }
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    core.set_gc_stress_interval(Some(1));
+    core.gc_arm_event_loop(None);
+    core.gc_event_loop_safe_point();
+    core.gc_disarm_event_loop();
+    assert!(core.gc_stats().collections > 0);
+    assert_eq!(
+        core.require_esm_value(&module, &id, namespace).unwrap(),
+        Value::Object(facade)
+    );
+    assert_eq!(
+        core.heap[facade.0 as usize].own_runtime_property_value(&key),
+        Some(large)
+    );
+}
+
+#[test]
+fn commonjs_override_retains_only_the_original_value_and_label_bd_4dme3() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("entry.mjs");
+    let source = "import './item.mjs';";
+    let item = root.path().join("item.mjs");
+    std::fs::write(&entry, source).unwrap();
+    std::fs::write(&item, "let item=1; export {item as 'module.exports'};").unwrap();
+    let module = lower_module_graph_entry_bd_yn3lv(&entry, source);
+    let mut core = async_module_graph_core_bd_yn3lv(root.path());
+    core.execute(&module).unwrap();
+    let id = item.canonicalize().unwrap().display().to_string();
+    let namespace = core.module_state.modules[&id].namespace_object;
+    let name = JsString::from("module.exports");
+    let retained = core.alloc_object_with_prototype(None).unwrap();
+    core.set_object_property(retained, "n".to_string(), Value::Int(23))
+        .unwrap();
+    core.publish_module_export(
+        &id,
+        name.clone(),
+        Value::Object(retained),
+        Label::Secret,
+        ExportPublication::Own,
+    )
+    .unwrap();
+    assert_eq!(
+        core.require_esm_value(&module, &id, namespace).unwrap(),
+        Value::Object(retained)
+    );
+    assert_eq!(
+        core.take_pending_hostcall_result_label(),
+        Some(Label::Secret)
+    );
+
+    // Remove the object from both the real binding and its namespace. Only
+    // the CommonJS cache can keep the earlier value and provenance alive.
+    core.publish_module_export(
+        &id,
+        name.clone(),
+        Value::Int(45),
+        Label::Public,
+        ExportPublication::Own,
+    )
+    .unwrap();
+    assert_eq!(
+        core.module_state.modules[&id].exports[&name],
+        Value::Int(45)
+    );
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    core.set_gc_stress_interval(Some(1));
+    core.gc_arm_event_loop(None);
+    core.gc_event_loop_safe_point();
+    core.gc_disarm_event_loop();
+    assert!(core.gc_stats().collections > 0);
+    assert_eq!(
+        core.require_esm_value(&module, &id, namespace).unwrap(),
+        Value::Object(retained)
+    );
+    assert_eq!(
+        core.take_pending_hostcall_result_label(),
+        Some(Label::Secret)
+    );
+    assert_eq!(
+        core.heap[retained.0 as usize].properties.get("n"),
+        Some(&Value::Int(23))
+    );
+}
+
+#[test]
 fn deferred_dynamic_imports_survive_collection_and_release_task_memory() {
     let root = tempfile::tempdir().expect("dynamic import GC root");
     let entry = root.path().join("entry.mjs");
@@ -12977,6 +13144,7 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
                 static_dependencies: BTreeSet::new(),
                 static_dependencies_recorded: false,
                 require_async: None,
+                require_projection: None,
                 prelinked_delivered_imports: BTreeMap::new(),
                 flow_label_ceiling: None,
                 static_bounded_ceiling: None,

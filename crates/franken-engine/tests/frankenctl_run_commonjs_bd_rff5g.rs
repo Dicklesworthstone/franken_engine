@@ -412,6 +412,136 @@ console.log(require('./dep.mjs').x);
     assert_eq!(lines, ["SyntaxError", "dep", "4"]);
 }
 
+#[test]
+fn commonjs_default_facade_is_a_stable_live_namespace_bd_4dme3() {
+    let lines = run_tree(
+        "fe_cjs_esm_facade",
+        &[
+            (
+                "source.mjs",
+                "export let n=1; export function inc(){ n += 1; } export {n as default};",
+            ),
+            ("link.mjs", "export {default,inc,n} from './source.mjs';"),
+            (
+                "app.js",
+                r#"
+const a = require('./link.mjs');
+const b = require('./source.mjs');
+console.log(a === require('./link.mjs'), a === b, a.__esModule, a.default);
+console.log(Object.keys(a).join(','), Object.getPrototypeOf(a) === null,
+            Object.prototype.toString.call(a), Object.isExtensible(a));
+const d = Object.getOwnPropertyDescriptor(a,'__esModule');
+console.log(d.value, d.writable, d.enumerable, d.configurable);
+console.log(Reflect.set(a,'__esModule',false), Reflect.deleteProperty(a,'__esModule'),
+            Reflect.defineProperty(a,'__esModule',{value:false}));
+console.log(Reflect.set(a,'n',8), Reflect.deleteProperty(a,'n'), Reflect.defineProperty(a,'n',{value:1}));
+a.inc();
+import('./link.mjs').then(ns => {
+    console.log(a === ns, '__esModule' in ns, a.default, b.n, ns.n);
+    ns.inc();
+    console.log(a.n, a.default, b.n, b.default, ns.n, ns.default);
+});
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        lines,
+        [
+            "true false true 1",
+            "__esModule,default,inc,n true [object Module] false",
+            "true true true false",
+            "false false false",
+            "false false true",
+            "false false 2 2 2",
+            "3 3 3 3 3 3",
+        ]
+    );
+}
+
+#[test]
+fn commonjs_marker_depends_on_export_presence_in_either_load_order_bd_4dme3() {
+    let lines = run_tree(
+        "fe_cjs_esm_marker",
+        &[
+            ("empty.mjs", "export default undefined;"),
+            ("no.mjs", "export let __esModule=false; export default 1;"),
+            (
+                "own.mjs",
+                "export const __esModule=undefined; export default 2;",
+            ),
+            ("named.mjs", "export const item=3;"),
+            (
+                "app.js",
+                r#"
+import('./empty.mjs').then(ns => {
+    const empty = require('./empty.mjs');
+    console.log(ns===empty, ns.__esModule, empty.__esModule, 'default' in empty, empty.default);
+    const no = require('./no.mjs');
+    const own = require('./own.mjs');
+    const named = require('./named.mjs');
+    console.log(no.__esModule, own.__esModule, '__esModule' in own, '__esModule' in named);
+    return import('./no.mjs').then(m => console.log(m===no))
+        .then(() => import('./own.mjs')).then(m => console.log(m===own))
+        .then(() => import('./named.mjs')).then(m => console.log(m===named));
+});
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        lines,
+        [
+            "false undefined true true undefined",
+            "false undefined true false",
+            "true",
+            "true",
+            "true"
+        ]
+    );
+}
+
+#[test]
+fn commonjs_module_exports_selects_and_retains_the_first_value_bd_4dme3() {
+    let lines = run_tree(
+        "fe_cjs_esm_override",
+        &[
+            (
+                "item.mjs",
+                r#"
+let item = { n: 23 };
+export {item as 'module.exports'};
+export function change(){ item = { n: 45 }; }
+export default 0;
+"#,
+            ),
+            (
+                "unset.mjs",
+                "let x; export {x as 'module.exports'}; export default 1;",
+            ),
+            ("null.mjs", "const x=null; export {x as 'module.exports'};"),
+            (
+                "call.mjs",
+                "export function read(){return 9;} export {read as 'module.exports'};",
+            ),
+            (
+                "app.js",
+                r#"
+const first = require('./item.mjs');
+console.log(first.n, require('./unset.mjs') === undefined, require('./null.mjs') === null,
+            require('./call.mjs')());
+import('./item.mjs').then(ns => {
+    console.log(first === ns['module.exports'], ns.default, ns.__esModule);
+    ns.change();
+    console.log(ns['module.exports'].n, first === require('./item.mjs'), require('./item.mjs').n);
+});
+"#,
+            ),
+        ],
+    );
+    assert_eq!(lines, ["23 true true 9", "true 0 undefined", "45 true 23"]);
+}
+
 /// A function of one module, called while another module evaluates, reads
 /// the wrapper bindings of its own module (bd-9vouw.180). Every scope push
 /// had declared the evaluating module's `module` and `exports` on top of the

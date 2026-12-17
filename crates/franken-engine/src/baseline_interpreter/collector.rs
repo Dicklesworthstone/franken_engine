@@ -2908,6 +2908,11 @@ impl InterpreterCore {
         // Modules.
         for record in module_state.modules.values() {
             m.object(record.namespace_object);
+            match &record.require_projection {
+                Some(EsmRequireProjection::Namespace(id)) => m.object(*id),
+                Some(EsmRequireProjection::Override(binding)) => m.value(&binding.0),
+                None => {}
+            }
             if let Some(id) = record.import_meta_object {
                 m.object(id);
             }

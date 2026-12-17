@@ -4691,6 +4691,12 @@ impl InterpreterCore {
         Self::estimate_value_bytes(value).saturating_add(Self::estimate_label_bytes(label))
     }
 
+    pub(super) fn esm_override_bytes(value: &Value, label: &Label) -> u64 {
+        (std::mem::size_of::<(Value, Label)>() as u64)
+            .saturating_add(Self::estimate_value_bytes(value))
+            .saturating_add(Self::estimate_label_bytes(label))
+    }
+
     pub(super) fn module_exports_memory_bytes(&self) -> u64 {
         Self::saturating_sum(self.module_state.modules.values().map(|record| {
             let exports = Self::saturating_sum(
@@ -4761,6 +4767,12 @@ impl InterpreterCore {
                         .map(Self::module_evaluation_exception_bytes)
                         .unwrap_or(0),
                 )
+                .saturating_add(match &record.require_projection {
+                    Some(EsmRequireProjection::Override(binding)) => {
+                        Self::esm_override_bytes(&binding.0, &binding.1)
+                    }
+                    _ => 0,
+                })
                 .saturating_add(
                     record
                         .flow_label_ceiling

@@ -202,7 +202,9 @@ for dirpath, _dirnames, filenames in os.walk(root):
         if name.endswith(".json"):
             path = os.path.join(dirpath, name)
             try:
-                mtime = os.path.getmtime(path)
+                # Two successive scores can share a float timestamp even
+                # when the filesystem records different modification times.
+                mtime = os.stat(path).st_mtime_ns
             except OSError:
                 continue
             entries.append((mtime, path))

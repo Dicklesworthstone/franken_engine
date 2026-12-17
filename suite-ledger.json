@@ -1,15 +1,25 @@
 {
-  "scope": "Run tier_check.py verify on the release CLI selection when changing scripts/dsr/franken_engine.yaml. Existing README tests had no release job. Retire this ledger when that selection is replaced.",
+  "scope": "Use tier_check.py verify for the Python tests under scripts when changing the release CLI selection in scripts/dsr/franken_engine.yaml. The release job previously omitted the installed bundle and the score and replay controls. Retire this ledger when that selection is replaced.",
   "default_commands": [
-    "python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators.InstalledOperators.test_bun_syntax_check_never_runs_the_guest",
-    "python3 -m unittest scripts.tests.test_release_cli"
+    "FRANKENCTL_BIN=\"${CARGO_TARGET_DIR:-target}/release/frankenctl\" TEST262_RUNNER_BIN=\"${CARGO_TARGET_DIR:-target}/release/franken_test262_runner\" python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators scripts.tests.test_release_cli scripts.tests.test_test262_real_corpus scripts.tests.test_replay_coverage_metric_gate scripts.tests.test_section14_score",
+    "FRANKENCTL_BIN=\"${CARGO_TARGET_DIR:-target}/release/frankenctl\" python3 scripts/benchmarks/test_compare_external_runtimes.py --require-live -v"
   ],
   "optional_tier": {
-    "command": "python3 -m unittest scripts.tests.test_replay_coverage_metric_gate",
-    "runs_when": "Manual verification of replay inventory or receipt changes with the release binary. The replay coverage gate itself remains mandatory in DSR.",
+    "command": "python3 -m unittest scripts.test_install scripts.tests.test_agent_bead_ops scripts.tests.test_claim_to_proof_matrix_gate scripts.tests.test_evidence_test_selection",
+    "runs_when": "Run locally before release and when changing installer fault handling, agent tools, the claim matrix or evidence selection. DSR exercises the installed release and the replay and score checks directly.",
     "review_by": "2027-03-15"
   },
   "entries": [
+    {
+      "match": "scripts/tests/test_replay_coverage_metric_gate.py::*",
+      "action": "keep",
+      "reason": "The release job now exercises real reexecution, mutated imported source and authority mismatches against the selected executable."
+    },
+    {
+      "match": "scripts/tests/test_section14_score.py::*",
+      "action": "keep",
+      "reason": "These checks bind each score to its own release calculator, input and neighboring lock, including automatic discovery when multiple scores share a timestamp."
+    },
     {
       "match": "scripts/tests/test_readme_cli_workflow_smoke.py::*",
       "action": "keep",

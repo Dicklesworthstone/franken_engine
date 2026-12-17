@@ -37,7 +37,7 @@ checks:
   - git diff --check
   - cargo metadata --manifest-path Cargo.toml --locked --format-version 1 >/dev/null
   - bash scripts/e2e/readme_cli_workflow_smoke.sh
-  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" TEST262_RUNNER_BIN="${CARGO_TARGET_DIR:-target}/release/franken_test262_runner" python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators scripts.tests.test_release_cli scripts.tests.test_test262_real_corpus
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" TEST262_RUNNER_BIN="${CARGO_TARGET_DIR:-target}/release/franken_test262_runner" python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators scripts.tests.test_release_cli scripts.tests.test_test262_real_corpus scripts.tests.test_replay_coverage_metric_gate scripts.tests.test_section14_score
   - FRANKEN_BIN_DIR="${CARGO_TARGET_DIR:-target}/release" bash scripts/e2e/workspace_portability_and_skew_smoke.sh
   - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/benchmarks/test_compare_external_runtimes.py --require-live -v
   - node scripts/tests/stream_buffering.cjs

@@ -154,12 +154,37 @@ class Section14(unittest.TestCase):
         self.assertIn(str(missing / "release/frankenctl"), " ".join(refused["blockers"]))
         env["CARGO_TARGET_DIR"] = str(target)
         first, second = (work / f"{name}-score.bundle" for name in ("first", "second"))
+        # Control the recorded times, including a pair that both round to
+        # the same floating-point second. Use a wider interval only when
+        # the underlying filesystem itself cannot store distinct instants.
+        epoch = max(p.stat().st_mtime_ns for p in work.rglob("*.json")) // 10**9
+        stamp = (epoch + 4) * 10**9
+
+        def place_after(path, earlier):
+            os.utime(earlier, ns=(stamp, stamp))
+            os.utime(path, ns=(stamp + 1, stamp + 1))
+            if path.stat().st_mtime_ns == earlier.stat().st_mtime_ns:
+                later = stamp + 2 * 10**9
+                os.utime(path, ns=(later, later))
+            self.assertGreater(path.stat().st_mtime_ns, earlier.stat().st_mtime_ns)
+
+        for bundle in (first, second):
+            os.utime(bundle / "results.json", ns=(stamp, stamp))
+        self.assertEqual(inspect()["path"], str(first / "results.json"))
         for newer, older in [(first, second), (second, first)]:
-            os.utime(newer / "results.json")
+            place_after(newer / "results.json", older / "results.json")
             self.assertEqual(inspect()["path"], str(newer / "results.json"))
             self.assertTrue(inspect(older / "results.json")["bundle_verified"])
-        (work / "unrelated.json").write_bytes(proc.stdout)
-        self.assertFalse(inspect()["has_repro_lock"])
+        unrelated = work / "unrelated.json"
+        unrelated.write_bytes(proc.stdout)
+        place_after(unrelated, second / "results.json")
+        observed = inspect()
+        self.assertEqual(observed["path"], str(unrelated))
+        self.assertFalse(observed["has_repro_lock"])
+        self.assertFalse(observed["qualified"])
+        place_after(second / "results.json", unrelated)
+        self.assertTrue(inspect()["bundle_verified"])
+        self.assertFalse(inspect(unrelated)["has_repro_lock"])
         (first / "repro.lock").rename(first / "original.lock")
         self.assertFalse(inspect(first / "results.json")["bundle_verified"])
         (first / "repro.lock").write_bytes((second / "repro.lock").read_bytes())

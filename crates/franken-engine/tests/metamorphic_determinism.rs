@@ -28,6 +28,7 @@
 use std::collections::BTreeMap;
 
 use frankenengine_engine::ast::ParseGoal;
+use frankenengine_engine::deterministic_replay::WitnessMode;
 use frankenengine_engine::execution_orchestrator::LabFixtureExecutionOrchestratorExt as _;
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, LossMatrixPreset, OrchestratorConfig,
@@ -76,6 +77,7 @@ fn create_deterministic_config() -> OrchestratorConfig {
         parser_options: ParserOptions::default(),
         module_conditions: Vec::new(),
         auto_size_register_window: false,
+        witness_mode: WitnessMode::CanonicalPropertyResolution,
         trace_id_prefix: "metamorphic_test".to_string(),
         policy_id: "metamorphic_test_policy".to_string(),
     }

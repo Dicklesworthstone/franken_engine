@@ -30,6 +30,7 @@ use frankenengine_engine::control_plane_mock_inventory::{
 use frankenengine_engine::declassification_pipeline::{
     DeclassificationPipeline, DeclassificationRequest, LossAssessment,
 };
+use frankenengine_engine::deterministic_replay::WitnessMode;
 use frankenengine_engine::execution_cell::CellError;
 use frankenengine_engine::execution_orchestrator::LabFixtureExecutionOrchestratorExt as _;
 use frankenengine_engine::execution_orchestrator::{
@@ -1022,6 +1023,7 @@ fn default_config_field_values() {
     assert_eq!(cfg.parse_goal, ParseGoal::Script);
     assert_eq!(cfg.trace_id_prefix, "orch");
     assert_eq!(cfg.policy_id, "default-policy");
+    assert_eq!(cfg.witness_mode, WitnessMode::CanonicalPropertyResolution);
 }
 
 #[test]
@@ -1042,6 +1044,7 @@ fn config_clone_preserves_all_fields() {
         parser_options: Default::default(),
         module_conditions: vec!["development".to_string()],
         auto_size_register_window: false,
+        witness_mode: WitnessMode::ComposableV1,
     };
     let cloned = cfg.clone();
     assert_eq!(cloned.loss_matrix_preset, LossMatrixPreset::Conservative);
@@ -1055,6 +1058,7 @@ fn config_clone_preserves_all_fields() {
     assert_eq!(cloned.trace_id_prefix, "clone-test");
     assert_eq!(cloned.policy_id, "policy-clone");
     assert_eq!(cloned.module_conditions, ["development"]);
+    assert_eq!(cloned.witness_mode, WitnessMode::ComposableV1);
 }
 
 // =========================================================================

@@ -105,9 +105,9 @@ const WTF16_MAP_KEY: &str = "$wtf16";
 /// Interpreter string payload: UTF-8 fast path plus exact UTF-16 code units
 /// when (and only when) the content contains a lone surrogate.
 ///
-/// Stored in 16 bytes: flat ASCII strings live directly in `Text::Ascii(Arc<str>)`
+/// Stored in 16 bytes: ordinary ASCII strings live directly in `Text::Ascii(Arc<str>)`
 /// (`utf16_len == len()` with zero extra indirection or allocation), while
-/// non-ASCII flat strings, lazy concatenation ropes / sparsely-indexed leaves,
+/// weakly tracked strings, non-ASCII strings, ropes / sparsely-indexed leaves,
 /// and lone-surrogate exact-code-unit strings share a single thin
 /// `Arc<ComplexText>` packed into `Arc<str>`'s null niche.
 ///
@@ -122,6 +122,28 @@ pub struct JsString {
 // Keep JsString compact at 16 bytes (down from 32B) so Value and string-bearing
 // tables stay dense in L1/L2 cache.
 const _: () = assert!(std::mem::size_of::<JsString>() == 16);
+
+/// A weak reference to the fixed-size string header. A weak reference to
+/// the underlying `Arc<str>` would pin its entire allocation after the last
+/// strong owner went away. This one cannot keep the payload or index alive.
+#[derive(Clone, Debug)]
+pub struct WeakJsString(std::sync::Weak<ComplexText>);
+
+impl WeakJsString {
+    /// Recover the exact string, including any unpaired UTF-16 units.
+    pub fn upgrade(&self) -> Option<JsString> {
+        Some(JsString {
+            utf8: Text::Complex(self.0.upgrade()?),
+        })
+    }
+
+    /// Test live allocation identity. Equal text from a different owner
+    /// cannot authorize reuse, even if its lossy projection is identical.
+    pub fn is_owner(&self, candidate: &JsString) -> bool {
+        self.upgrade()
+            .is_some_and(|live| live.utf8.shares_storage(&candidate.utf8))
+    }
+}
 
 /// Concatenations shorter than this many UTF-8 bytes are copied into one
 /// buffer; so is an append whose result's last piece stays within it, and a
@@ -138,7 +160,7 @@ pub const CONCAT_NODE_BYTES: usize =
 /// Compact 16-byte backing for [`JsString`]:
 /// - `Ascii(Arc<str>)` for flat well-formed ASCII (`utf16_len == bytes.len()`),
 ///   keeping the exact `Arc<str>` single-allocation representation.
-/// - `Complex(Arc<ComplexText>)` for non-ASCII flat strings, lazy concatenation
+/// - `Complex(Arc<ComplexText>)` for tracked ASCII, non-ASCII, lazy concatenation
 ///   ropes / indexed flat leaves, and lone-surrogate exact-unit strings.
 ///
 /// 16 bytes total: the thin `Complex` `Arc` sits beside `Ascii`'s null niche.
@@ -148,9 +170,11 @@ enum Text {
     Complex(Arc<ComplexText>),
 }
 
-/// Out-of-line representation for non-ASCII flat strings, concatenation ropes /
+/// Out-of-line representation for tracked ASCII, non-ASCII, concatenation ropes /
 /// sparsely-indexed flat leaves, and lone-surrogate strings.
 enum ComplexText {
+    /// Only strings explicitly given weak observers need this indirection.
+    TrackedAscii(Arc<str>),
     /// Well-formed flat non-ASCII string (`utf16_len != utf8.len()`).
     NonAscii { utf8: Arc<str>, utf16_len: usize },
     /// Well-formed concatenation rope node or sparsely-indexed flat leaf.
@@ -217,7 +241,9 @@ impl Text {
         match self {
             Self::Complex(complex) => match complex.as_ref() {
                 ComplexText::Concat { node, .. } => Some(node),
-                ComplexText::NonAscii { .. } | ComplexText::Exact { .. } => None,
+                ComplexText::TrackedAscii(_)
+                | ComplexText::NonAscii { .. }
+                | ComplexText::Exact { .. } => None,
             },
             Self::Ascii(_) => None,
         }
@@ -239,7 +265,9 @@ impl Text {
         match self {
             Self::Complex(complex) => match complex.as_ref() {
                 ComplexText::Exact { units, .. } => Some(units),
-                ComplexText::NonAscii { .. } | ComplexText::Concat { .. } => None,
+                ComplexText::TrackedAscii(_)
+                | ComplexText::NonAscii { .. }
+                | ComplexText::Concat { .. } => None,
             },
             Self::Ascii(_) => None,
         }
@@ -250,9 +278,9 @@ impl Text {
         match self {
             Self::Ascii(text) => Ok(text),
             Self::Complex(complex) => match complex.as_ref() {
-                ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => {
-                    Ok(Arc::clone(utf8))
-                }
+                ComplexText::TrackedAscii(utf8)
+                | ComplexText::NonAscii { utf8, .. }
+                | ComplexText::Exact { utf8, .. } => Ok(Arc::clone(utf8)),
                 ComplexText::Concat { .. } => Err(complex),
             },
         }
@@ -334,7 +362,9 @@ impl Text {
         match self {
             Self::Ascii(text) => text.len(),
             Self::Complex(complex) => match complex.as_ref() {
-                ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => utf8.len(),
+                ComplexText::TrackedAscii(utf8)
+                | ComplexText::NonAscii { utf8, .. }
+                | ComplexText::Exact { utf8, .. } => utf8.len(),
                 ComplexText::Concat { node, .. } => node.byte_len,
             },
         }
@@ -350,7 +380,9 @@ impl Text {
         match self {
             Self::Ascii(text) => text,
             Self::Complex(complex) => match complex.as_ref() {
-                ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => utf8,
+                ComplexText::TrackedAscii(utf8)
+                | ComplexText::NonAscii { utf8, .. }
+                | ComplexText::Exact { utf8, .. } => utf8,
                 ComplexText::Concat { node, .. } => node.joined_text(),
             },
         }
@@ -431,6 +463,7 @@ impl PartialEq for JsString {
             }
             (Text::Complex(left), Text::Complex(right)) if Arc::ptr_eq(left, right) => true,
             (Text::Ascii(left), Text::Complex(right)) => match right.as_ref() {
+                ComplexText::TrackedAscii(bytes) => left == bytes,
                 ComplexText::Concat { node, utf16_len }
                     if *utf16_len == node.byte_len && node.byte_len == left.len() =>
                 {
@@ -439,6 +472,7 @@ impl PartialEq for JsString {
                 _ => false,
             },
             (Text::Complex(left), Text::Ascii(right)) => match left.as_ref() {
+                ComplexText::TrackedAscii(bytes) => bytes == right,
                 ComplexText::Concat { node, utf16_len }
                     if *utf16_len == node.byte_len && node.byte_len == right.len() =>
                 {
@@ -583,9 +617,9 @@ impl Concat {
             match &part.utf8 {
                 Text::Ascii(flat) => text.push_str(flat),
                 Text::Complex(complex) => match complex.as_ref() {
-                    ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => {
-                        text.push_str(utf8);
-                    }
+                    ComplexText::TrackedAscii(utf8)
+                    | ComplexText::NonAscii { utf8, .. }
+                    | ComplexText::Exact { utf8, .. } => text.push_str(utf8),
                     ComplexText::Concat { node, .. } => match node.joined.get() {
                         Some(joined) => text.push_str(joined),
                         None => node.queue_parts_or_joined(&mut text, &mut pending),
@@ -641,6 +675,22 @@ impl fmt::Debug for JsString {
 }
 
 impl JsString {
+    /// Return the string and a weak observer without copying or joining it.
+    /// Only the returned owner and its clones keep the observer live for a
+    /// previously inline ASCII string. Other representations reuse their
+    /// existing header. No byte buffer is kept alive by the observer.
+    pub fn with_weak_handle(self) -> (Self, WeakJsString) {
+        let header = match self.utf8 {
+            Text::Ascii(bytes) => Arc::new(ComplexText::TrackedAscii(bytes)),
+            Text::Complex(header) => header,
+        };
+        let weak = WeakJsString(Arc::downgrade(&header));
+        let owner = Self {
+            utf8: Text::Complex(header),
+        };
+        (owner, weak)
+    }
+
     #[inline]
     fn empty_utf8() -> Arc<str> {
         static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
@@ -765,6 +815,7 @@ impl JsString {
         match &self.utf8 {
             Text::Ascii(_) => true,
             Text::Complex(complex) => match complex.as_ref() {
+                ComplexText::TrackedAscii(_) => true,
                 ComplexText::Concat { node, utf16_len } => *utf16_len == node.byte_len,
                 ComplexText::NonAscii { .. } | ComplexText::Exact { .. } => false,
             },
@@ -779,7 +830,7 @@ impl JsString {
         match &self.utf8 {
             Text::Ascii(text) => Some(text),
             Text::Complex(complex) => match complex.as_ref() {
-                ComplexText::NonAscii { utf8, .. } => Some(utf8),
+                ComplexText::TrackedAscii(utf8) | ComplexText::NonAscii { utf8, .. } => Some(utf8),
                 ComplexText::Concat { node, .. } => Some(node.joined_text()),
                 ComplexText::Exact { .. } => None,
             },
@@ -804,6 +855,9 @@ impl JsString {
         let (inner, remaining) = match &self.utf8 {
             Text::Ascii(text) => (CodeUnitsInner::Ascii(text.as_bytes().iter()), text.len()),
             Text::Complex(complex) => match complex.as_ref() {
+                ComplexText::TrackedAscii(text) => {
+                    (CodeUnitsInner::Ascii(text.as_bytes().iter()), text.len())
+                }
                 ComplexText::NonAscii { utf8, utf16_len } => {
                     (CodeUnitsInner::WellFormed(utf8.encode_utf16()), *utf16_len)
                 }
@@ -920,6 +974,7 @@ impl JsString {
         match &self.utf8 {
             Text::Ascii(text) => text.len(),
             Text::Complex(complex) => match complex.as_ref() {
+                ComplexText::TrackedAscii(text) => text.len(),
                 ComplexText::NonAscii { utf16_len, .. } | ComplexText::Concat { utf16_len, .. } => {
                     *utf16_len
                 }
@@ -977,7 +1032,9 @@ impl JsString {
     fn retained_bytes_complex(complex: &ComplexText, buffer_base_bytes: u64) -> u64 {
         let to_u64 = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
         match complex {
-            ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => {
+            ComplexText::TrackedAscii(utf8)
+            | ComplexText::NonAscii { utf8, .. }
+            | ComplexText::Exact { utf8, .. } => {
                 buffer_base_bytes.saturating_add(to_u64(utf8.len()))
             }
             ComplexText::Concat { node, .. } => to_u64(node.tree.nodes)
@@ -2727,6 +2784,53 @@ mod tests {
             [1_u16, 2, 3][index]
         });
         assert_eq!(search_utf16_units(haystack, &[2, 3], false), Some(1));
+    }
+
+    #[test]
+    fn weak_observers_release_payloads_and_preserve_ordinary_string_semantics() {
+        let body = "sku:one,".repeat(40_001);
+        let bytes = Arc::<str>::from(body.as_str());
+        let original = JsString::from(Arc::clone(&bytes));
+        let (owner, observer) = original.clone().with_weak_handle();
+        assert_eq!(Arc::strong_count(&bytes), 3);
+        assert_eq!(Arc::weak_count(&bytes), 0);
+        assert!(observer.is_owner(&owner));
+        assert!(!observer.is_owner(&original));
+        assert!(!observer.is_owner(&JsString::from(&body)));
+        assert!(owner.is_ascii());
+        assert_eq!(owner.retained_bytes(32), original.retained_bytes(32));
+        assert_same_string(&owner, &body);
+        assert_eq!(original, owner);
+        let joined = owner.concat(&JsString::from("β"));
+        assert_same_string(&joined, &format!("{body}β"));
+        drop(joined);
+        let recovered = observer.upgrade().unwrap();
+        drop(owner);
+        assert!(observer.is_owner(&recovered));
+        drop(recovered);
+        assert!(observer.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&bytes), 2);
+        assert_eq!(Arc::weak_count(&bytes), 0);
+    }
+
+    #[test]
+    fn weak_observers_do_not_join_ropes_or_collapse_exact_units() {
+        let base = "coffee☕".repeat(900);
+        let (rope, observer) = JsString::from(&base)
+            .concat(&JsString::from(&base))
+            .with_weak_handle();
+        assert!(observer.is_owner(&rope));
+        assert!(rope.utf8.available_flat().is_none());
+        assert_same_string(&observer.upgrade().unwrap(), &base.repeat(2));
+        drop(rope);
+        assert!(observer.upgrade().is_none());
+        let (exact, observer) = JsString::from_code_units(&[0xD800]).with_weak_handle();
+        assert!(observer.is_owner(&exact));
+        assert!(!observer.is_owner(&JsString::from("\u{fffd}")));
+        assert!(!observer.is_owner(&JsString::from_code_units(&[0xd801])));
+        assert_eq!(observer.upgrade().unwrap().code_unit_at(0), Some(0xD800));
+        drop(exact);
+        assert!(observer.upgrade().is_none());
     }
 
     /// Every observable of `concat`'s result against the same text in one

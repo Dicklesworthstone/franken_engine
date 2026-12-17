@@ -10,9 +10,8 @@ use super::*;
 
 mod output;
 
-/// One heap-local proof, with no strong reference to guest data. The weak
-/// allocation can outlive its last owner, so bound even that storage. Never
-/// carry the proof through a seed, checkpoint or heap clone.
+/// One heap-local proof, with only a weak reference to a fixed-size header.
+/// Never carry the proof through a seed, checkpoint or heap clone.
 #[derive(Debug, Default)]
 pub(super) struct PlainJsonReuse(Option<RenderedGraph>);
 
@@ -29,10 +28,13 @@ impl PlainJsonReuse {
     /// without keeping another owner or comparing potentially private bytes.
     pub(super) fn single_string_frame(
         &self,
-        text: &str,
+        text: &JsString,
     ) -> Option<&std::cell::OnceCell<ContentHash>> {
         let saved = self.0.as_ref()?;
-        std::ptr::eq(saved.text.upgrade()?.as_ref(), text).then_some(&saved.single_string_frame)
+        saved
+            .text
+            .is_owner(text)
+            .then_some(&saved.single_string_frame)
     }
 }
 
@@ -50,12 +52,12 @@ struct RenderedGraph {
     chunks: std::ops::RangeInclusive<usize>,
     work: u64,
     scratch: u64,
-    text: std::sync::Weak<str>,
+    text: frankenengine_core::js_string::WeakJsString,
     single_string_frame: std::cell::OnceCell<ContentHash>,
 }
 
 impl Heap {
-    fn live_json_render(&self, root: PlainJsonRoot) -> Option<(Arc<str>, u64, u64)> {
+    fn live_json_render(&self, root: PlainJsonRoot) -> Option<(JsString, u64, u64)> {
         let reuse = self.json_reuse.borrow();
         let saved = reuse.0.as_ref()?;
         if saved.root != root {
@@ -86,14 +88,17 @@ impl Heap {
         // heaps. Cover every visited slot, including aliases on either
         // side of the root. Unrelated globals often precede the entire
         // graph and are written even to bind the result of stringify.
-        if !(1024..=256 * 1024).contains(&rendered.len()) || self.chunks.len() > 1024 {
+        if rendered.len() < 1024 || self.chunks.len() > 1024 {
             return JsString::from(rendered);
         }
         let mut reuse = self.json_reuse.borrow_mut();
-        let (text, single_string_frame) = if let Some(saved) = &reuse.0
+        // Large results can be observed through a weak header too. Keep
+        // the existing cap on comparing freshly rendered bytes across roots.
+        let (text, weak, single_string_frame) = if rendered.len() <= 256 * 1024
+            && let Some(saved) = &reuse.0
             && saved.root != root
             && let Some(previous) = saved.text.upgrade()
-            && previous.as_ref() == rendered.as_str()
+            && previous.as_str() == Some(rendered.as_str())
         {
             // Collection can leave a newly parsed copy as the first graph
             // observed after the sweep. Prefer the older allocation on an
@@ -101,11 +106,16 @@ impl Heap {
             // limit information. Only the text and its digest are shared:
             // the new graph needs its own range, work and scratch charges.
             if saved.root.object.0 < root.object.0 {
-                return JsString::from(previous);
+                return previous;
             }
-            (previous, saved.single_string_frame.clone())
+            (
+                previous,
+                saved.text.clone(),
+                saved.single_string_frame.clone(),
+            )
         } else {
-            (Arc::<str>::from(rendered), std::cell::OnceCell::new())
+            let (text, weak) = JsString::from(rendered).with_weak_handle();
+            (text, weak, std::cell::OnceCell::new())
         };
         let chunks = *visited.start() / HEAP_CHUNK_SLOTS..=*visited.end() / HEAP_CHUNK_SLOTS;
         for index in chunks.clone() {
@@ -121,10 +131,10 @@ impl Heap {
             chunks,
             work,
             scratch,
-            text: Arc::downgrade(&text),
+            text: weak,
             single_string_frame,
         });
-        JsString::from(text)
+        text
     }
 }
 
@@ -1405,7 +1415,7 @@ impl InterpreterCore {
                 for _ in 0..work {
                     self.json_charge_work()?;
                 }
-                return Ok(Some(Value::Str(JsString::from(text))));
+                return Ok(Some(Value::Str(text)));
             }
         }
         let work_start = self.instructions_executed;
@@ -3657,7 +3667,7 @@ mod tests {
             core.heap
                 .json_reuse
                 .borrow()
-                .single_string_frame(text.as_str().unwrap())
+                .single_string_frame(&text)
                 .unwrap()
                 .get()
                 .copied()
@@ -3699,6 +3709,85 @@ mod tests {
         drop(text);
         let guard = core.heap.json_reuse.borrow();
         assert!(guard.0.as_ref().unwrap().text.upgrade().is_none());
+    }
+
+    #[test]
+    fn plain_json_large_live_frames_require_the_same_owner_and_revalidate_changes() {
+        let mut core = core();
+        let payload = "rx-17:\n\"".repeat(36_000);
+        let source = core
+            .alloc_object_with_properties(&[("line", Value::str(payload.clone()))])
+            .unwrap();
+        let input = Value::Object(source);
+        let render = |core: &mut InterpreterCore| {
+            let Some(Value::Str(text)) = core.try_fast_json_stringify_plain(&input).unwrap() else {
+                panic!("expected a live serialized record");
+            };
+            text
+        };
+        let before = core.instructions_executed;
+        let text = render(&mut core);
+        let work = core.instructions_executed - before;
+        let expected = serde_json::json!({"line": payload}).to_string();
+        assert!(expected.len() > 256 * 1024);
+        assert_eq!(text.as_str(), Some(expected.as_str()));
+        let witness = core
+            .heap
+            .json_reuse
+            .borrow()
+            .0
+            .as_ref()
+            .unwrap()
+            .text
+            .clone();
+        let before = core.instructions_executed;
+        assert!(witness.is_owner(&render(&mut core)));
+        assert_eq!(core.instructions_executed - before, work);
+        let args = RegRange { start: 0, count: 1 };
+        let oracle = |value: &JsString| {
+            let wire = serde_json::to_vec(&Value::Str(value.clone())).unwrap();
+            let mut frame = b"hostcall-args/v1\n".to_vec();
+            frame.extend_from_slice(&1u32.to_le_bytes());
+            frame.extend_from_slice(&(wire.len() as u64).to_le_bytes());
+            frame.extend_from_slice(&wire);
+            ContentHash::compute(&frame)
+        };
+        let digest = oracle(&text);
+        core.seed_register(0, Value::Str(text.clone())).unwrap();
+        for _ in 0..2 {
+            assert_eq!(core.hostcall_arguments_hash(args), digest);
+        }
+        {
+            let guard = core.heap.json_reuse.borrow();
+            assert_eq!(
+                guard.single_string_frame(&text).unwrap().get(),
+                Some(&digest)
+            );
+            assert!(
+                guard
+                    .single_string_frame(&JsString::from(expected))
+                    .is_none()
+            );
+        }
+        assert!(core.heap.clone().json_reuse.borrow().0.is_none());
+        let changed = payload.replacen('7', "6", 1);
+        core.set_object_property(source, "line".into(), Value::str(changed.clone()))
+            .unwrap();
+        let updated = render(&mut core);
+        assert_eq!(
+            updated,
+            JsString::from(serde_json::json!({"line": changed}).to_string())
+        );
+        assert_eq!(updated.len(), text.len());
+        assert!(!witness.is_owner(&updated));
+        assert_eq!(core.hostcall_arguments_hash(args), digest);
+        core.seed_register(0, Value::Str(updated.clone())).unwrap();
+        drop(text);
+        assert!(witness.upgrade().is_none());
+        let fresh = core.hostcall_arguments_hash(args);
+        assert_ne!(fresh, digest);
+        assert_eq!(fresh, oracle(&updated));
+        assert_accounted(&core);
     }
 
     #[test]

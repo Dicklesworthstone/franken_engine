@@ -16177,7 +16177,7 @@ impl InterpreterCore {
         if let [Value::Str(text)] = values
             && text.concat_parts().nodes == 0
             && let Some(s) = text.as_str()
-            && let Some(frame) = self.heap.json_reuse.borrow().single_string_frame(s)
+            && let Some(frame) = self.heap.json_reuse.borrow().single_string_frame(text)
         {
             return *frame.get_or_init(|| {
                 Self::hash_flat_hostcall_string(&mut digest, s.as_bytes(), &mut Vec::new());

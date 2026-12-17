@@ -77,7 +77,9 @@ impl Text {
         match self {
             Self::Ascii(text) => Some(text),
             Self::Complex(complex) => match complex.as_ref() {
-                ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => Some(utf8),
+                ComplexText::TrackedAscii(utf8)
+                | ComplexText::NonAscii { utf8, .. }
+                | ComplexText::Exact { utf8, .. } => Some(utf8),
                 ComplexText::Concat { node, .. } => node.joined.get(),
             },
         }

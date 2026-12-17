@@ -416,6 +416,28 @@ pub(super) struct CompactNumberOperands<'a> {
 }
 
 impl CompactNumber {
+    /// Ordering uses the interpreter's f64 projection even above 2^53.
+    /// Equality of two integer slots retains their exact integer bits.
+    #[inline]
+    fn compare(self, rhs: Self, opcode: CompactTier1Opcode) -> Option<bool> {
+        use CompactTier1Opcode as Op;
+
+        Some(match opcode {
+            Op::Lt => self.as_f64() < rhs.as_f64(),
+            Op::Lte => self.as_f64() <= rhs.as_f64(),
+            Op::Gt => self.as_f64() > rhs.as_f64(),
+            Op::Gte => self.as_f64() >= rhs.as_f64(),
+            Op::Eq | Op::StrictEq | Op::NotEq | Op::StrictNotEq => {
+                let equal = match (self, rhs) {
+                    (Self::Int(a), Self::Int(b)) => a == b,
+                    _ => self.as_f64() == rhs.as_f64(),
+                };
+                equal ^ matches!(opcode, Op::NotEq | Op::StrictNotEq)
+            }
+            _ => return None,
+        })
+    }
+
     fn from_value(value: &Value) -> Option<Self> {
         match value {
             Value::Int(value) => Some(Self::Int(*value)),
@@ -640,29 +662,32 @@ impl InterpreterCore {
                 self.write_reg_with_label(dst, Value::Undefined, result_label)?;
                 self.ip += 1;
             }
-            Op::Lt => {
-                self.execute_compact_relational(dst, lhs, rhs, "<")?;
-            }
-            Op::Lte => {
-                self.execute_compact_relational(dst, lhs, rhs, "<=")?;
-            }
-            Op::Gt => {
-                self.execute_compact_relational(dst, lhs, rhs, ">")?;
-            }
-            Op::Gte => {
-                self.execute_compact_relational(dst, lhs, rhs, ">=")?;
-            }
-            Op::Eq => {
-                self.execute_compact_equality(dst, lhs, rhs, false, false)?;
-            }
-            Op::StrictEq => {
-                self.execute_compact_equality(dst, lhs, rhs, true, false)?;
-            }
-            Op::NotEq => {
-                self.execute_compact_equality(dst, lhs, rhs, false, true)?;
-            }
-            Op::StrictNotEq => {
-                self.execute_compact_equality(dst, lhs, rhs, true, true)?;
+            opcode @ (Op::Lt
+            | Op::Lte
+            | Op::Gt
+            | Op::Gte
+            | Op::Eq
+            | Op::StrictEq
+            | Op::NotEq
+            | Op::StrictNotEq) => {
+                if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
+                    left.compare(right, opcode).map(Value::Bool)
+                }) {
+                    let label = self.binary_operation_label(lhs, rhs)?;
+                    let result = match opcode {
+                        Op::Lt => self.eval_relational(lhs, rhs, "<")?,
+                        Op::Lte => self.eval_relational(lhs, rhs, "<=")?,
+                        Op::Gt => self.eval_relational(lhs, rhs, ">")?,
+                        Op::Gte => self.eval_relational(lhs, rhs, ">=")?,
+                        Op::Eq => self.eval_equality(lhs, rhs, false, false)?,
+                        Op::StrictEq => self.eval_equality(lhs, rhs, true, false)?,
+                        Op::NotEq => self.eval_equality(lhs, rhs, false, true)?,
+                        Op::StrictNotEq => self.eval_equality(lhs, rhs, true, true)?,
+                        _ => unreachable!("compact comparison opcode"),
+                    };
+                    self.write_reg_with_label(dst, result, label)?;
+                }
+                self.ip += 1;
             }
             opcode @ (Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr) => {
                 if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
@@ -686,35 +711,15 @@ impl InterpreterCore {
             Op::Jump => {
                 self.compact_tier1_jump(instruction.payload as u32);
             }
-            Op::JumpIf => {
+            Op::JumpIf | Op::JumpIfNot | Op::JumpIfNullish => {
                 self.push_branch_pc_label_if_tainted(flow, lhs)?;
-                let branch_taken = self.read_reg_ref(lhs)?.is_truthy();
-                self.record_tier_i_specialization();
-                if branch_taken {
-                    self.compact_tier1_jump(instruction.payload as u32);
+                let value = self.read_reg_ref(lhs)?;
+                let taken = if instruction.opcode == Op::JumpIfNullish {
+                    value.is_nullish()
                 } else {
-                    self.ip += 1;
-                }
-            }
-            Op::JumpIfNot => {
-                self.push_branch_pc_label_if_tainted(flow, lhs)?;
-                let branch_taken = !self.read_reg_ref(lhs)?.is_truthy();
-                self.record_tier_i_specialization();
-                if branch_taken {
-                    self.compact_tier1_jump(instruction.payload as u32);
-                } else {
-                    self.ip += 1;
-                }
-            }
-            Op::JumpIfNullish => {
-                self.push_branch_pc_label_if_tainted(flow, lhs)?;
-                let branch_taken = self.read_reg_ref(lhs)?.is_nullish();
-                self.record_tier_i_specialization();
-                if branch_taken {
-                    self.compact_tier1_jump(instruction.payload as u32);
-                } else {
-                    self.ip += 1;
-                }
+                    value.is_truthy() == (instruction.opcode == Op::JumpIf)
+                };
+                self.finish_compact_branch(instruction, taken);
             }
             Op::Halt => return Err(InterpreterError::Halted),
         }
@@ -1002,58 +1007,56 @@ impl InterpreterCore {
         self.commit_static_register_pair(actual_reg, value, Label::Public);
     }
 
+    /// The caller has bounded this fallthrough window by the current PC join
+    /// and fuel. Publish the Boolean even when the branch is its only reader:
+    /// cancellation at the second charge must expose the first write.
     #[inline]
-    pub(super) fn execute_compact_relational(
+    pub(super) fn try_compact_labeled_branch(
         &mut self,
-        dst: u32,
-        lhs: u32,
-        rhs: u32,
-        operator: &str,
-    ) -> Result<(), InterpreterError> {
-        if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
-            // Preserve the canonical interpreter's current numeric comparison
-            // projection through f64, including its behavior above 2^53.
-            let left = left.as_f64();
-            let right = right.as_f64();
-            let result = match operator {
-                "<" => left < right,
-                "<=" => left <= right,
-                ">" => left > right,
-                ">=" => left >= right,
-                _ => unreachable!("compact relational opcode is statically validated"),
-            };
-            Some(Value::Bool(result))
-        }) {
-            let result_label = self.binary_operation_label(lhs, rhs)?;
-            let result = self.eval_relational(lhs, rhs, operator)?;
-            self.write_reg_with_label(dst, result, result_label)?;
+        flow: &core_streams_and_ifc::DispatchControlFlow<'_>,
+        comparison: CompactTier1Instruction,
+        branch: CompactTier1Instruction,
+        guard: &mut Option<CheckpointGuard>,
+    ) -> Result<bool, InterpreterError> {
+        use CompactTier1Opcode as Op;
+
+        if !matches!(branch.opcode, Op::JumpIf | Op::JumpIfNot)
+            || branch.lhs != comparison.dst
+            || !self.pending_lazy_seeds.is_empty()
+        {
+            return Ok(false);
         }
+        let dst = u32::from(comparison.dst);
+        let Some(operands) =
+            self.compact_number_operands(dst, u32::from(comparison.lhs), u32::from(comparison.rhs))
+        else {
+            return Ok(false);
+        };
+        let Some(label) = operands.contextual_label else {
+            return Ok(false);
+        };
+        let Some(result) = operands.left.compare(operands.right, comparison.opcode) else {
+            return Ok(false);
+        };
+        let slot = operands.slot.0;
+        let label = label.clone();
+        self.charge_compact_step(guard)?;
+        self.commit_static_register_pair(slot, Value::Bool(result), label);
         self.ip += 1;
-        Ok(())
+        self.charge_compact_step(guard)?;
+        self.push_branch_pc_label_if_tainted(flow, dst)?;
+        self.finish_compact_branch(branch, result == (branch.opcode == Op::JumpIf));
+        Ok(true)
     }
 
     #[inline]
-    pub(super) fn execute_compact_equality(
-        &mut self,
-        dst: u32,
-        lhs: u32,
-        rhs: u32,
-        strict: bool,
-        negate: bool,
-    ) -> Result<(), InterpreterError> {
-        if !self.try_write_compact_number_result(dst, lhs, rhs, |left, right| {
-            let matches = match (left, right) {
-                (CompactNumber::Int(a), CompactNumber::Int(b)) => a == b,
-                _ => left.as_f64() == right.as_f64(),
-            };
-            Some(Value::Bool(if negate { !matches } else { matches }))
-        }) {
-            let result_label = self.binary_operation_label(lhs, rhs)?;
-            let result = self.eval_equality(lhs, rhs, strict, negate)?;
-            self.write_reg_with_label(dst, result, result_label)?;
+    fn finish_compact_branch(&mut self, branch: CompactTier1Instruction, taken: bool) {
+        self.record_tier_i_specialization();
+        if taken {
+            self.compact_tier1_jump(branch.payload as u32);
+        } else {
+            self.ip += 1;
         }
-        self.ip += 1;
-        Ok(())
     }
 
     #[inline]

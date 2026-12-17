@@ -14029,13 +14029,26 @@ impl InterpreterCore {
                         }
                     }
                     let ip_before = self.ip;
-                    if !self.try_execute_compact_tier1_instruction(flow, cell, checkpoint_guard)? {
-                        declined_compact = true;
-                        break;
-                    }
+                    let steps = if pc_depth != 0
+                        && let Some((&branch, rest)) = tail.split_first()
+                        && self.try_compact_labeled_branch(flow, cell, branch, checkpoint_guard)?
+                    {
+                        pending = rest;
+                        2
+                    } else {
+                        if !self.try_execute_compact_tier1_instruction(
+                            flow,
+                            cell,
+                            checkpoint_guard,
+                        )? {
+                            declined_compact = true;
+                            break;
+                        }
+                        pending = tail;
+                        1
+                    };
                     ran_any = true;
-                    pending = tail;
-                    if self.ip != ip_before + 1
+                    if self.ip != ip_before + steps
                         || self.pc_label_stack.len() != pc_depth
                         || self.gc_safe_point_due()
                     {

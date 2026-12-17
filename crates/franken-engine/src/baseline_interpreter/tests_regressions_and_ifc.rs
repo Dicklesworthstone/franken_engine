@@ -1980,6 +1980,282 @@ mod lazy_seed_tests {
     }
 
     #[test]
+    fn compact_labeled_branch_keeps_aliased_booleans_and_operand_labels() {
+        use Ir3Instruction as I;
+
+        let float = |value| Value::Float(Float64::new(value));
+        let cases = [
+            (
+                Value::Int(-3),
+                Value::Int(1),
+                [true, true, false, false, false, false, true, true],
+            ),
+            (
+                float(0.25),
+                Value::Int(-1),
+                [false, false, true, true, false, false, true, true],
+            ),
+            (
+                float(-0.0),
+                Value::Int(0),
+                [false, true, false, true, true, true, false, false],
+            ),
+            (
+                float(f64::NAN),
+                float(f64::NAN),
+                [false, false, false, false, false, false, true, true],
+            ),
+            // Equal after relational projection. Exact integers still differ.
+            (
+                Value::Int(1 << 53),
+                Value::Int((1 << 53) + 1),
+                [false, true, false, true, false, false, true, true],
+            ),
+        ];
+        let mut module = Ir3Module::new(ContentHash::compute(b"compare"), "compare.js");
+        for dst in [0, 1] {
+            let (lhs, rhs) = (0, 1);
+            let comparisons = [
+                I::Lt { dst, lhs, rhs },
+                I::Lte { dst, lhs, rhs },
+                I::Gt { dst, lhs, rhs },
+                I::Gte { dst, lhs, rhs },
+                I::Eq { dst, lhs, rhs },
+                I::StrictEq { dst, lhs, rhs },
+                I::NotEq { dst, lhs, rhs },
+                I::StrictNotEq { dst, lhs, rhs },
+            ];
+            for (index, comparison) in comparisons.into_iter().enumerate() {
+                let branch = if dst == 0 {
+                    I::JumpIf {
+                        cond: dst,
+                        target: 3,
+                    }
+                } else {
+                    I::JumpIfNot {
+                        cond: dst,
+                        target: 3,
+                    }
+                };
+                module.instructions = vec![
+                    comparison,
+                    branch,
+                    I::Move { dst: 1, src: 0 },
+                    I::Return { value: dst },
+                ];
+                let plan = CompactTier1Program::compile(&module).unwrap();
+                let flow = core_streams_and_ifc::DispatchControlFlow::new(&module);
+                for (left, right, answers) in &cases {
+                    let make = || {
+                        let mut core = test_core_with_registers(vec![
+                            Value::Int(91),
+                            left.clone(),
+                            right.clone(),
+                        ]);
+                        core.register_base = 1;
+                        core.set_register_label(0, Label::Secret).unwrap();
+                        core.pc_label_stack.push(PcLabelFrame {
+                            reconvergence_ip: 4,
+                            call_depth: 0,
+                            label: Label::Internal,
+                        });
+                        core.seed_epoch = u64::MAX;
+                        core
+                    };
+                    let mut fast = make();
+                    let mut scalar = make();
+                    let pair = fast.compact_fallthrough_block(&plan).unwrap();
+                    assert!(
+                        fast.try_compact_labeled_branch(&flow, pair[0], pair[1], &mut None)
+                            .unwrap()
+                    );
+                    for &cell in &pair[..2] {
+                        assert!(
+                            scalar
+                                .try_execute_compact_tier1_instruction(&flow, cell, &mut None)
+                                .unwrap()
+                        );
+                    }
+                    let expected = answers[index];
+                    assert_eq!(fast.ip, if expected == (dst == 0) { 3 } else { 2 });
+                    assert_eq!(fast.read_reg(dst).unwrap(), Value::Bool(expected));
+                    assert_eq!(fast.get_register_label(dst).unwrap(), &Label::Secret);
+                    assert_eq!(fast.registers[0], Value::Int(91));
+                    assert_eq!(fast.pc_label_stack.len(), 2);
+                    assert_eq!(fast.pc_label_stack[1].reconvergence_ip, 3);
+                    assert_eq!(fast.pc_label_stack[1].label, Label::Secret);
+                    assert_eq!(fast.pc_label_stack, scalar.pc_label_stack);
+                    assert_eq!(fast.registers.value, scalar.registers.value);
+                    assert_eq!(fast.register_labels, scalar.register_labels);
+                    assert_eq!(fast.register_dirty_end, scalar.register_dirty_end);
+                    assert_eq!(fast.seed_epoch, scalar.seed_epoch);
+                    assert_eq!(
+                        fast.estimated_memory_bytes(),
+                        scalar.estimated_memory_bytes()
+                    );
+                    assert_eq!(fast.instructions_executed, 2);
+                    assert_eq!(fast.tier_i_instructions_executed, 2);
+                    assert_eq!(fast.tier_i_specialized_instructions_executed, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_labeled_branch_declines_before_the_first_charge_or_write() {
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"branch fallback"), "guards.js");
+        module.instructions = vec![
+            I::Eq {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            I::JumpIf { cond: 2, target: 3 },
+            I::Inc { dst: 1, src: 1 },
+            I::Return { value: 1 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        let (cmp, jump) = (
+            plan.instruction_at(0).unwrap(),
+            plan.instruction_at(1).unwrap(),
+        );
+        let make = || {
+            let mut core =
+                test_core_with_registers(vec![Value::Int(1), Value::Int(2), Value::Null]);
+            core.pc_label_stack.push(PcLabelFrame {
+                reconvergence_ip: 3,
+                call_depth: 0,
+                label: Label::Internal,
+            });
+            core
+        };
+        let refuses = |core: &mut InterpreterCore, cmp, jump| {
+            let epoch = core.seed_epoch;
+            let flow = core_streams_and_ifc::DispatchControlFlow::new(&module);
+            assert!(
+                !core
+                    .try_compact_labeled_branch(&flow, cmp, jump, &mut None)
+                    .unwrap()
+            );
+            assert_eq!(core.instructions_executed, 0);
+            assert_eq!(core.seed_epoch, epoch);
+            assert_eq!(core.ip, 0);
+            assert_eq!(core.read_reg(2).unwrap(), Value::Null);
+            assert!(!flow.has_fingerprint());
+        };
+        let mut wrong = jump;
+        wrong.lhs = 1;
+        refuses(&mut make(), cmp, wrong);
+        wrong = jump;
+        wrong.opcode = CompactTier1Opcode::JumpIfNullish;
+        refuses(&mut make(), cmp, wrong);
+        let mut different = cmp;
+        different.opcode = CompactTier1Opcode::Add;
+        refuses(&mut make(), different, jump);
+        let mut core = make();
+        core.set_reg(0, Value::str("2"));
+        refuses(&mut core, cmp, jump);
+        let mut core = make();
+        core.set_register_label(
+            0,
+            Label::Custom {
+                name: "origin".into(),
+                level: 2,
+            },
+        )
+        .unwrap();
+        refuses(&mut core, cmp, jump);
+        let mut core = make();
+        core.config.max_total_memory_bytes = 0;
+        refuses(&mut core, cmp, jump);
+        let mut core = make();
+        let seed = core.capture_execution_seed().unwrap();
+        refuses(&mut core, cmp, jump);
+        assert!(seed.is_lazy());
+        let mut core = make();
+        core.pc_label_stack[0].reconvergence_ip = 1;
+        assert!(core.compact_fallthrough_block(&plan).is_none());
+    }
+
+    #[test]
+    fn compact_labeled_branch_backedge_matches_tier_r_at_every_cut() {
+        use crate::checkpoint::CancellationToken;
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"backedge"), "backedge.js");
+        module.instructions = vec![
+            I::JumpIf { cond: 0, target: 4 },
+            I::Inc { dst: 1, src: 1 },
+            I::Lt {
+                dst: 3,
+                lhs: 1,
+                rhs: 2,
+            },
+            I::JumpIf { cond: 3, target: 1 },
+            I::Return { value: 1 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        for (budget, density) in (0..=11)
+            .map(|cut| (cut, 0))
+            .chain((1..=11).map(|cut| (11, cut)))
+        {
+            let make = || {
+                let mut core = test_core();
+                core.set_reg(0, Value::Bool(false));
+                core.set_reg(1, Value::Int(0));
+                core.set_reg(2, Value::Int(3));
+                core.set_register_label(0, Label::Internal).unwrap();
+                core.set_register_label(2, Label::Secret).unwrap();
+                core.jit_set_hot_threshold(2);
+                core.config.instruction_budget = budget;
+                if density > 0 {
+                    let token = CancellationToken::new();
+                    token.cancel();
+                    core.config.cancellation_token = Some(token);
+                    core.config.checkpoint_density = density;
+                }
+                core
+            };
+            let mut fast = make();
+            let mut scalar = make();
+            let actual = fast.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+            let expected = scalar.run_loop_labeled_with_compact_tier1(&module, None);
+            assert_eq!(actual, expected, "budget {budget} density {density}");
+            assert_eq!(fast.ip, scalar.ip);
+            assert_eq!(fast.instructions_executed, scalar.instructions_executed);
+            assert_eq!(fast.registers.value, scalar.registers.value);
+            assert_eq!(fast.register_labels, scalar.register_labels);
+            assert_eq!(fast.pc_label_stack, scalar.pc_label_stack);
+            assert_eq!(fast.events, scalar.events);
+            assert_eq!(
+                fast.jit_get_loop_iteration_count(3),
+                scalar.jit_get_loop_iteration_count(3)
+            );
+            if density > 0 {
+                assert_eq!(actual, Err(InterpreterError::Cancelled));
+                if density == 4 {
+                    assert_eq!(fast.ip, 3);
+                    assert_eq!(fast.read_reg(3).unwrap(), Value::Bool(true));
+                    assert_eq!(fast.get_register_label(3).unwrap(), &Label::Secret);
+                    assert_eq!(fast.jit_get_loop_iteration_count(3), 0);
+                }
+            } else if budget == 11 {
+                assert_eq!(actual.unwrap().value, Value::Int(3));
+                assert_eq!(fast.jit_get_loop_iteration_count(3), 2);
+                assert_eq!(
+                    fast.events
+                        .iter()
+                        .filter(|e| e.event == "tier_promotion")
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
     fn compact_tier1_pc_window_stops_at_this_frames_first_join() {
         use Ir3Instruction as I;
 

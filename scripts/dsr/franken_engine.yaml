@@ -18,6 +18,7 @@ build_cmd: >-
   RCH_REQUIRE_REMOTE=1 rch exec -- cargo build --release --locked
   -p frankenengine-engine
   --bin frankenctl
+  --bin franken_orchestrator_context_refactor
   --bin franken_test262_runner
   --bin franken_lockstep_runner
   --bin franken_zero_placeholder_gate
@@ -33,8 +34,8 @@ checks:
   - git diff --check
   - cargo metadata --manifest-path Cargo.toml --locked --format-version 1 >/dev/null
   - bash scripts/e2e/readme_cli_workflow_smoke.sh
-  - python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators.InstalledOperators.test_bun_syntax_check_never_runs_the_guest
-  - python3 -m unittest scripts.tests.test_release_cli
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators scripts.tests.test_release_cli
+  - FRANKEN_BIN_DIR="${CARGO_TARGET_DIR:-target}/release" bash scripts/e2e/workspace_portability_and_skew_smoke.sh
   - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/benchmarks/test_compare_external_runtimes.py --require-live -v
   - node scripts/tests/stream_buffering.cjs
   - bash scripts/run_replay_coverage_metric_gate.sh ci
@@ -48,7 +49,7 @@ checks:
   - bash scripts/e2e/run_all_canonical_demos_offline.sh
   - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo check --locked --workspace --all-targets
   - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
-  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --test m1_check_run_soundness_integration --test fs_direct_calls --test default_host_effect_guardplane_bd_9vouw_7 --test ifc_label_propagation --test causation_graph_schema --test forensic_query_api --test forensic_causation_operator
+  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --test m1_check_run_soundness_integration --test fs_direct_calls --test default_host_effect_guardplane_bd_9vouw_7 --test ifc_label_propagation --test causation_graph_schema --test forensic_query_api --test forensic_causation_operator --test workspace_portability_integration
 
 artifact_naming: "${name}-${version}-${os}-${arch}"
 archive_format:

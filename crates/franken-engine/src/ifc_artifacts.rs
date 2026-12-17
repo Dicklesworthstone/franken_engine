@@ -106,7 +106,22 @@ pub enum Label {
 // (discriminant 5) above TopSecret regardless of its level, which breaks
 // IFC invariants when Custom labels have level < 5.
 impl Ord for Label {
+    #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // A callback, its HomeObject and its control-flow context often have
+        // the same built-in label. Only test the tag for equality. Its order
+        // cannot tell us where a Custom label belongs in the lattice.
+        if !matches!(self, Self::Custom { .. })
+            && std::mem::discriminant(self) == std::mem::discriminant(other)
+        {
+            return std::cmp::Ordering::Equal;
+        }
+        self.compare_levels_and_names(other)
+    }
+}
+
+impl Label {
+    fn compare_levels_and_names(&self, other: &Self) -> std::cmp::Ordering {
         self.level().cmp(&other.level()).then_with(|| {
             // Tiebreak for same-level labels: named variants before Custom,
             // and Custom labels ordered by name for BTreeMap determinism.
@@ -1745,6 +1760,41 @@ mod tests {
         assert!(Label::Internal.level() < Label::Confidential.level());
         assert!(Label::Confidential.level() < Label::Secret.level());
         assert!(Label::Secret.level() < Label::TopSecret.level());
+    }
+
+    #[test]
+    fn label_order_covers_equal_builtins_and_distinct_custom_labels() {
+        let custom = |level, name: &str| Label::Custom {
+            level,
+            name: name.into(),
+        };
+        // The indices give the expected order, independently of cmp or level().
+        let labels = [
+            Label::Public,
+            custom(0, ""),
+            custom(0, "x"),
+            Label::Internal,
+            custom(1, "x"),
+            Label::Confidential,
+            custom(2, "β"),
+            Label::Secret,
+            custom(3, "a"),
+            custom(3, "a\0"),
+            custom(3, "β"),
+            Label::TopSecret,
+            custom(4, "a"),
+            custom(u32::MAX, ""),
+        ];
+        let others = labels.clone();
+        for (i, left) in labels.iter().enumerate() {
+            for (j, right) in others.iter().enumerate() {
+                assert_eq!(left.cmp(right), i.cmp(&j));
+                assert_eq!(left.partial_cmp(right), Some(i.cmp(&j)));
+                assert_eq!(left.can_flow_to(right), i <= j);
+                assert_eq!(left.join(right), labels[i.max(j)]);
+                assert_eq!(left.meet(right), labels[i.min(j)]);
+            }
+        }
     }
 
     #[test]

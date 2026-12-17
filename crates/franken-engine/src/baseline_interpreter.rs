@@ -17792,6 +17792,37 @@ impl LoopTable {
     }
 }
 
+/// Each instruction has at most two successors. A loop entry only needs
+/// to know whether any incoming edge starts outside the component, so keep
+/// total counts instead of a heap-allocated predecessor list at each IP.
+struct LoopGraph {
+    successors: Vec<[usize; 2]>,
+    incoming: Vec<usize>,
+}
+
+impl LoopGraph {
+    fn new(n: usize) -> Self {
+        Self {
+            successors: vec![[usize::MAX; 2]; n],
+            incoming: vec![0; n],
+        }
+    }
+
+    fn set_edges(&mut self, ip: usize, edges: [Option<usize>; 2]) {
+        debug_assert_eq!(self.successors[ip], [usize::MAX; 2]);
+        self.successors[ip] = edges.map(|edge| edge.unwrap_or(usize::MAX));
+        for target in edges.into_iter().flatten() {
+            self.incoming[target] += 1;
+        }
+    }
+
+    fn targets(&self, ip: usize) -> impl Iterator<Item = usize> {
+        self.successors[ip]
+            .into_iter()
+            .filter(|&target| target != usize::MAX)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CompactTier1Program {
     source_module_hash: ContentHash,
@@ -18111,10 +18142,7 @@ impl CompactTier1Program {
             return Arc::from([]);
         }
         let n = cells.len();
-        let mut scc_ids = vec![0u32; n];
-
-        let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; n];
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut graph = LoopGraph::new(n);
         for (u, cell) in cells.iter().enumerate() {
             let edges = match cell.opcode {
                 CompactTier1Opcode::Baseline | CompactTier1Opcode::Halt => [None, None],
@@ -18131,13 +18159,26 @@ impl CompactTier1Program {
                 }
                 _ => [u.checked_add(1).filter(|&f| f < n), None],
             };
-            succs[u] = edges;
-            for v in edges.into_iter().flatten() {
-                preds[v].push(u);
-            }
+            graph.set_edges(u, edges);
         }
+        graph.analyze((0..n).collect(), None, loops)
+    }
+}
 
-        let mut in_subset = vec![false; n];
+impl LoopGraph {
+    /// Both lanes visit components in DFS completion order. They differ
+    /// in their edges, roots and the work charged by each instruction.
+    fn analyze(
+        &self,
+        roots: Vec<usize>,
+        fast_ops: Option<&[compact_fast_paths::FastOp]>,
+        loops: &mut LoopTable,
+    ) -> Arc<[u32]> {
+        use compact_fast_paths::{FastOpcode, fast_op_budget_weight};
+
+        let n = self.successors.len();
+        let mut scc_ids = vec![0u32; n];
+        let mut position = vec![usize::MAX; n];
         let mut index_of = vec![0u32; n];
         let mut lowlink = vec![0u32; n];
         let mut on_stack = vec![false; n];
@@ -18145,13 +18186,16 @@ impl CompactTier1Program {
         let mut dfs_frames: Vec<(usize, u8)> = Vec::new();
         let mut next_scc_tag = 1u32;
 
-        let mut worklist: Vec<Vec<usize>> = vec![(0..n).collect()];
+        let mut worklist = vec![roots];
+        let mut indegree = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut dist = Vec::new();
         while let Some(subset) = worklist.pop() {
             if subset.is_empty() {
                 continue;
             }
-            for &v in &subset {
-                in_subset[v] = true;
+            for (i, &v) in subset.iter().enumerate() {
+                position[v] = i;
                 index_of[v] = 0;
                 lowlink[v] = 0;
                 on_stack[v] = false;
@@ -18173,9 +18217,8 @@ impl CompactTier1Program {
                 while let Some((u, edge_slot)) = dfs_frames.pop() {
                     if edge_slot < 2 {
                         dfs_frames.push((u, edge_slot + 1));
-                        if let Some(w) = succs[u][usize::from(edge_slot)]
-                            && in_subset[w]
-                        {
+                        let w = self.successors[u][usize::from(edge_slot)];
+                        if w != usize::MAX && position[w] != usize::MAX {
                             if index_of[w] == 0 {
                                 index_of[w] = next_index;
                                 lowlink[w] = next_index;
@@ -18188,12 +18231,20 @@ impl CompactTier1Program {
                             }
                         }
                     } else {
-                        for w in succs[u].into_iter().flatten() {
-                            if in_subset[w] && index_of[w] > index_of[u] && on_stack[w] {
+                        for w in self.targets(u) {
+                            if position[w] != usize::MAX && index_of[w] > index_of[u] && on_stack[w]
+                            {
                                 lowlink[u] = lowlink[u].min(lowlink[w]);
                             }
                         }
                         if lowlink[u] == index_of[u] {
+                            // Most instructions are acyclic singletons. Only
+                            // a self-edge makes such a component a loop.
+                            if tarjan_stack.last() == Some(&u) && !self.successors[u].contains(&u) {
+                                tarjan_stack.pop();
+                                on_stack[u] = false;
+                                continue;
+                            }
                             let mut comp = Vec::new();
                             while let Some(w) = tarjan_stack.pop() {
                                 on_stack[w] = false;
@@ -18209,97 +18260,81 @@ impl CompactTier1Program {
             }
 
             for &v in &subset {
-                in_subset[v] = false;
+                position[v] = usize::MAX;
             }
 
             for mut comp in found_sccs {
                 comp.sort_unstable();
-                let is_loop = comp.len() >= 2 || {
-                    let only = comp[0];
-                    succs[only].into_iter().flatten().any(|w| w == only)
-                };
-                if !is_loop {
-                    continue;
+                // Terminals have no outgoing edge and cannot occur in a
+                // cycle. A scalar fallthrough in the fast graph participates
+                // in the topology, but ends the current charged path.
+                for (i, &v) in comp.iter().enumerate() {
+                    position[v] = i;
                 }
-                if comp.iter().any(|&v| {
-                    matches!(
-                        cells[v].opcode,
-                        CompactTier1Opcode::Baseline | CompactTier1Opcode::Halt
-                    )
-                }) {
-                    // Non-compact op inside outer SCC: strip min vertex to still
-                    // expose any pure-Compact inner loop SCCs.
-                    if comp.len() > 1 {
-                        comp.remove(0);
-                        worklist.push(comp);
-                    }
-                    continue;
-                }
-
+                indegree.clear();
+                indegree.resize(comp.len(), 0usize);
                 for &v in &comp {
-                    in_subset[v] = true;
-                }
-                let mut entries = Vec::new();
-                for &v in &comp {
-                    let is_entry = v == 0 || preds[v].iter().any(|&p| !in_subset[p]);
-                    if is_entry {
-                        entries.push(v);
-                    }
-                }
-                if entries.len() > 1 {
-                    for &v in &comp {
-                        in_subset[v] = false;
-                    }
-                    continue;
-                }
-                let header = entries.first().copied().unwrap_or(comp[0]);
-
-                // Build loop-body DAG by cutting backedges `* -> header`.
-                let mut indegree = vec![0u32; comp.len()];
-                for (idx_v, &v) in comp.iter().enumerate() {
-                    if v == header {
-                        continue;
-                    }
-                    for &p in &preds[v] {
-                        if in_subset[p] {
-                            indegree[idx_v] = indegree[idx_v].saturating_add(1);
+                    for w in self.targets(v) {
+                        if let Some(degree) = indegree.get_mut(position[w]) {
+                            *degree += 1;
                         }
                     }
                 }
-                let header_pos = comp.binary_search(&header).expect("header in sorted comp");
-                let mut queue = std::collections::VecDeque::new();
-                let mut dist = vec![0u32; comp.len()];
-                for (i, &deg) in indegree.iter().enumerate() {
-                    if deg == 0 {
-                        queue.push_back(i);
+                // Count edges from the original graph even when decomposing
+                // a residual component after removing an outer header.
+                let mut entries = comp
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(i, v)| v == 0 || self.incoming[v] != indegree[i]);
+                let (header_pos, header) = entries.next().unwrap_or((0, comp[0]));
+                if entries.next().is_some() {
+                    for &v in &comp {
+                        position[v] = usize::MAX;
                     }
+                    continue;
                 }
-                dist[header_pos] = 1;
+
+                // Every vertex has an internal predecessor. Cutting the
+                // incoming header edges leaves exactly one initial source.
+                let weight =
+                    |ip: usize| fast_ops.map_or(1, |ops| fast_op_budget_weight(ops[ip].opcode));
+                queue.push_back(header_pos);
+                dist.clear();
+                dist.resize(comp.len(), 0u32);
+                dist[header_pos] = weight(header);
                 let mut visited = 0usize;
-                let mut max_steps = 1u32;
+                let mut max_steps = dist[header_pos];
+                let mut complete_path = false;
                 while let Some(u_pos) = queue.pop_front() {
                     visited += 1;
                     let u = comp[u_pos];
-                    let du = dist[u_pos];
-                    if du > max_steps {
-                        max_steps = du;
-                    }
-                    for w in succs[u].into_iter().flatten() {
-                        if !in_subset[w] || w == header {
+                    let du = if fast_ops.is_some_and(|ops| ops[u].opcode == FastOpcode::Baseline) {
+                        0
+                    } else {
+                        dist[u_pos]
+                    };
+                    max_steps = max_steps.max(du);
+                    for w in self.targets(u) {
+                        if w == header {
+                            complete_path |= du > 0;
                             continue;
                         }
-                        let w_pos = comp.binary_search(&w).expect("member in sorted comp");
-                        if du > 0 {
-                            dist[w_pos] = dist[w_pos].max(du.saturating_add(1));
+                        let w_pos = position[w];
+                        if w_pos == usize::MAX {
+                            continue;
                         }
-                        indegree[w_pos] = indegree[w_pos].saturating_sub(1);
+                        if du > 0 {
+                            dist[w_pos] = dist[w_pos].max(du.saturating_add(weight(w)));
+                        }
+                        indegree[w_pos] -= 1;
                         if indegree[w_pos] == 0 {
                             queue.push_back(w_pos);
                         }
                     }
                 }
                 for &v in &comp {
-                    in_subset[v] = false;
+                    position[v] = usize::MAX;
                 }
 
                 if visited < comp.len() {
@@ -18312,22 +18347,17 @@ impl CompactTier1Program {
                     continue;
                 }
 
-                if let Ok(cost_u16) = u16::try_from(max_steps)
+                if complete_path
+                    && let Ok(cost_u16) = u16::try_from(max_steps)
                     && cost_u16 >= 1
                     && next_scc_tag < u32::MAX
                 {
                     let tag = next_scc_tag;
                     next_scc_tag += 1;
-                    let mut min_v = usize::MAX;
-                    let mut max_v = 0usize;
+                    let min_v = comp[0];
+                    let max_v = comp[comp.len() - 1];
                     for &v in &comp {
                         scc_ids[v] = tag;
-                        if v < min_v {
-                            min_v = v;
-                        }
-                        if v > max_v {
-                            max_v = v;
-                        }
                     }
                     let (scc_lo, scc_contiguous_len) = if max_v - min_v + 1 == comp.len()
                         && let (Ok(lo), Ok(len)) = (u32::try_from(min_v), u32::try_from(comp.len()))
@@ -18336,19 +18366,27 @@ impl CompactTier1Program {
                     } else {
                         (0, 0)
                     };
-                    loops.entry(header, n).compact = CompactLoopQuantum {
+                    let quantum = CompactLoopQuantum {
                         max_iter_cost: cost_u16,
                         header_scc_id: tag,
                         scc_lo,
                         scc_contiguous_len,
                     };
+                    let slot = loops.entry(header, n);
+                    if fast_ops.is_some() {
+                        slot.fast = quantum;
+                    } else {
+                        slot.compact = quantum;
+                    }
                 }
             }
         }
 
         scc_ids.into()
     }
+}
 
+impl CompactTier1Program {
     fn verified_scope_inert_leaf_functions(module: &Ir3Module) -> Vec<bool> {
         let instruction_count = module.instructions.len();
         module

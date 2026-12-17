@@ -221,7 +221,7 @@ impl FastOp {
 }
 
 #[inline]
-const fn fast_op_budget_weight(opcode: FastOpcode) -> u32 {
+pub(super) const fn fast_op_budget_weight(opcode: FastOpcode) -> u32 {
     match opcode {
         // A short string key costs one dispatch, one conversion work
         // tick and at most one 64-byte chunk.
@@ -732,7 +732,6 @@ fn compute_fast_tarjan_loop_quanta(
         return Arc::from([]);
     }
     let n = ops.len();
-    let mut scc_ids = vec![0u32; n];
 
     // Filter out provably unreachable dead blocks (such as unused try/catch
     // break/continue forwarders emitted in `for` loops) so dead edges cannot
@@ -754,8 +753,7 @@ fn compute_fast_tarjan_loop_quanta(
             )
         )
     };
-    let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; n];
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut graph = super::LoopGraph::new(n);
     for (u, op) in ops.iter().enumerate() {
         if !reachable[u] {
             continue;
@@ -790,235 +788,13 @@ fn compute_fast_tarjan_loop_quanta(
             }
             _ => [u.checked_add(1).filter(|&f| f < n), None],
         };
-        succs[u] = edges;
-        for v in edges.into_iter().flatten() {
-            preds[v].push(u);
-        }
+        graph.set_edges(u, edges);
     }
 
-    let mut in_subset = vec![false; n];
-    let mut index_of = vec![0u32; n];
-    let mut lowlink = vec![0u32; n];
-    let mut on_stack = vec![false; n];
-    let mut tarjan_stack: Vec<usize> = Vec::new();
-    let mut dfs_frames: Vec<(usize, u8)> = Vec::new();
-    let mut next_scc_tag = 1u32;
-
-    let mut worklist: Vec<Vec<usize>> = vec![(0..n).filter(|&v| reachable[v]).collect()];
-    while let Some(subset) = worklist.pop() {
-        if subset.is_empty() {
-            continue;
-        }
-        for &v in &subset {
-            in_subset[v] = true;
-            index_of[v] = 0;
-            lowlink[v] = 0;
-            on_stack[v] = false;
-        }
-        let mut next_index = 1u32;
-        let mut found_sccs: Vec<Vec<usize>> = Vec::new();
-
-        for &start in &subset {
-            if index_of[start] != 0 {
-                continue;
-            }
-            index_of[start] = next_index;
-            lowlink[start] = next_index;
-            next_index = next_index.saturating_add(1);
-            tarjan_stack.push(start);
-            on_stack[start] = true;
-            dfs_frames.push((start, 0));
-
-            while let Some((u, edge_slot)) = dfs_frames.pop() {
-                if edge_slot < 2 {
-                    dfs_frames.push((u, edge_slot + 1));
-                    if let Some(w) = succs[u][usize::from(edge_slot)]
-                        && in_subset[w]
-                    {
-                        if index_of[w] == 0 {
-                            index_of[w] = next_index;
-                            lowlink[w] = next_index;
-                            next_index = next_index.saturating_add(1);
-                            tarjan_stack.push(w);
-                            on_stack[w] = true;
-                            dfs_frames.push((w, 0));
-                        } else if on_stack[w] {
-                            lowlink[u] = lowlink[u].min(index_of[w]);
-                        }
-                    }
-                } else {
-                    for w in succs[u].into_iter().flatten() {
-                        if in_subset[w] && index_of[w] > index_of[u] && on_stack[w] {
-                            lowlink[u] = lowlink[u].min(lowlink[w]);
-                        }
-                    }
-                    if lowlink[u] == index_of[u] {
-                        let mut comp = Vec::new();
-                        while let Some(w) = tarjan_stack.pop() {
-                            on_stack[w] = false;
-                            comp.push(w);
-                            if w == u {
-                                break;
-                            }
-                        }
-                        found_sccs.push(comp);
-                    }
-                }
-            }
-        }
-
-        for &v in &subset {
-            in_subset[v] = false;
-        }
-
-        for mut comp in found_sccs {
-            comp.sort_unstable();
-            let is_loop = comp.len() >= 2 || {
-                let only = comp[0];
-                succs[only].into_iter().flatten().any(|w| w == only)
-            };
-            if !is_loop {
-                continue;
-            }
-            if comp.iter().any(|&v| {
-                (ops[v].opcode == FastOpcode::Baseline && !scalar_fallthrough(v))
-                    || matches!(
-                        ops[v].opcode,
-                        FastOpcode::Halt | FastOpcode::Return | FastOpcode::ReturnUndefined
-                    )
-            }) {
-                if comp.len() > 1 {
-                    comp.remove(0);
-                    worklist.push(comp);
-                }
-                continue;
-            }
-
-            for &v in &comp {
-                in_subset[v] = true;
-            }
-            let mut entries = Vec::new();
-            for &v in &comp {
-                let is_entry = v == 0 || preds[v].iter().any(|&p| !in_subset[p]);
-                if is_entry {
-                    entries.push(v);
-                }
-            }
-            if entries.len() > 1 {
-                for &v in &comp {
-                    in_subset[v] = false;
-                }
-                continue;
-            }
-            let header = entries.first().copied().unwrap_or(comp[0]);
-
-            let mut indegree = vec![0u32; comp.len()];
-            for (idx_v, &v) in comp.iter().enumerate() {
-                if v == header {
-                    continue;
-                }
-                for &p in &preds[v] {
-                    if in_subset[p] {
-                        indegree[idx_v] = indegree[idx_v].saturating_add(1);
-                    }
-                }
-            }
-            let header_pos = comp.binary_search(&header).expect("header in sorted comp");
-            let mut queue = VecDeque::new();
-            let mut dist = vec![0u32; comp.len()];
-            for (i, &deg) in indegree.iter().enumerate() {
-                if deg == 0 {
-                    queue.push_back(i);
-                }
-            }
-            let header_weight = fast_op_budget_weight(ops[header].opcode);
-            dist[header_pos] = header_weight;
-            let mut visited = 0usize;
-            let mut max_cost = header_weight;
-            let mut fast_backedge = false;
-            while let Some(u_pos) = queue.pop_front() {
-                visited += 1;
-                let u = comp[u_pos];
-                // A scalar exit cannot reach another charged instruction
-                // within this quantum. Process its edges for the topological
-                // sort only, and require a complete fast path to the header.
-                let du = if ops[u].opcode == FastOpcode::Baseline {
-                    0
-                } else {
-                    dist[u_pos]
-                };
-                if du > max_cost {
-                    max_cost = du;
-                }
-                for w in succs[u].into_iter().flatten() {
-                    if w == header && du > 0 {
-                        fast_backedge = true;
-                    }
-                    if !in_subset[w] || w == header {
-                        continue;
-                    }
-                    let w_pos = comp.binary_search(&w).expect("member in sorted comp");
-                    if du > 0 {
-                        let w_weight = fast_op_budget_weight(ops[w].opcode);
-                        dist[w_pos] = dist[w_pos].max(du.saturating_add(w_weight));
-                    }
-                    indegree[w_pos] = indegree[w_pos].saturating_sub(1);
-                    if indegree[w_pos] == 0 {
-                        queue.push_back(w_pos);
-                    }
-                }
-            }
-            for &v in &comp {
-                in_subset[v] = false;
-            }
-
-            if visited < comp.len() {
-                // Nested inner loop exists inside `comp \ {header}`: decompose
-                // recursively so innermost hot loops get hoisted.
-                let residual: Vec<usize> = comp.into_iter().filter(|&v| v != header).collect();
-                if !residual.is_empty() {
-                    worklist.push(residual);
-                }
-                continue;
-            }
-
-            if fast_backedge
-                && let Ok(cost_u16) = u16::try_from(max_cost)
-                && cost_u16 >= 1
-                && next_scc_tag < u32::MAX
-            {
-                let tag = next_scc_tag;
-                next_scc_tag += 1;
-                let mut min_v = usize::MAX;
-                let mut max_v = 0usize;
-                for &v in &comp {
-                    scc_ids[v] = tag;
-                    if v < min_v {
-                        min_v = v;
-                    }
-                    if v > max_v {
-                        max_v = v;
-                    }
-                }
-                let (scc_lo, scc_contiguous_len) = if max_v - min_v + 1 == comp.len()
-                    && let (Ok(lo), Ok(len)) = (u32::try_from(min_v), u32::try_from(comp.len()))
-                {
-                    (lo, len)
-                } else {
-                    (0, 0)
-                };
-                loops.entry(header, n).fast = CompactLoopQuantum {
-                    max_iter_cost: cost_u16,
-                    header_scc_id: tag,
-                    scc_lo,
-                    scc_contiguous_len,
-                };
-            }
-        }
-    }
-
+    let roots = (0..n).filter(|&v| reachable[v]).collect();
+    let scc_ids = graph.analyze(roots, Some(ops), loops);
     plan_global_runs(ops, loops);
-    scc_ids.into()
+    scc_ids
 }
 
 /// A call, getter, or other side exit can leave a long sequence of arithmetic

@@ -7340,6 +7340,148 @@ mod ifc_taint_closures_rc_c1 {
     }
 
     #[test]
+    fn compact_tier1_tarjan_distinguishes_one_entry_from_two_in_both_lanes() {
+        use Ir3Instruction::{Jump, JumpIf, LoadInt};
+
+        for width in 1..=12_u32 {
+            for entry in 2..2 + width {
+                let mut module = Ir3Module::new(ContentHash::compute(b"ring"), "ring.js");
+                // Fallthrough enters IP 2. A second edge to the same IP
+                // is harmless, while entering elsewhere breaks the bound.
+                module.instructions = vec![
+                    LoadInt { dst: 0, value: 1 },
+                    JumpIf {
+                        cond: 0,
+                        target: entry,
+                    },
+                ];
+                module
+                    .instructions
+                    .extend((3..2 + width).map(|target| Jump { target }));
+                module.instructions.push(Jump { target: 2 });
+                let program = CompactTier1Program::compile(&module).expect("ring program");
+                let expected = (entry == 2).then_some(CompactLoopQuantum {
+                    max_iter_cost: u16::try_from(width).unwrap(),
+                    header_scc_id: 1,
+                    scc_lo: 2,
+                    scc_contiguous_len: width,
+                });
+                for ip in 0..module.instructions.len() {
+                    let at_header = if ip == 2 { expected } else { None };
+                    assert_eq!(program.loop_quantum_at(ip), at_header);
+                    assert_eq!(program.fast_loop_quantum_at(ip), at_header);
+                    let tag = u32::from(ip >= 2 && entry == 2);
+                    assert_eq!(program.loop_scc_ids[ip], tag);
+                    assert_eq!(program.fast_loop_scc_ids[ip], tag);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_tier1_tarjan_keeps_dfs_tags_holes_and_lane_reachability() {
+        use Ir3Instruction::{Halt, Jump, JumpIf, LoadInt};
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"holes"), "holes.js");
+        module.instructions = vec![
+            LoadInt { dst: 0, value: 1 },
+            JumpIf { cond: 0, target: 5 },
+            Jump { target: 4 },
+            Halt,
+            Jump { target: 2 },
+            JumpIf { cond: 0, target: 5 },
+            Halt,
+        ];
+        let plan = CompactTier1Program::compile(&module).expect("two loops");
+        // The jump target is visited before fallthrough. The second loop
+        // cannot use the range shortcut across the hole at IP 3.
+        let tags = &[0_u32, 0, 2, 0, 2, 1, 0];
+        assert_eq!(plan.loop_scc_ids.as_ref(), tags);
+        assert_eq!(plan.fast_loop_scc_ids.as_ref(), tags);
+        let sparse = CompactLoopQuantum {
+            max_iter_cost: 2,
+            header_scc_id: 2,
+            scc_lo: 0,
+            scc_contiguous_len: 0,
+        };
+        assert_eq!(plan.loop_quantum_at(2), Some(sparse));
+        assert_eq!(plan.fast_loop_quantum_at(2), Some(sparse));
+
+        // Only the fast graph filters unreachable branch sources.
+        module.instructions[3] = Jump { target: 4 };
+        let dead = CompactTier1Program::compile(&module).expect("dead forwarder");
+        assert_eq!(dead.loop_scc_ids.as_ref(), &[0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(dead.loop_quantum_at(2), None);
+        assert_eq!(dead.fast_loop_scc_ids.as_ref(), tags);
+        assert_eq!(dead.fast_loop_quantum_at(2), Some(sparse));
+    }
+
+    #[test]
+    fn compact_tier1_tarjan_weights_only_paths_before_a_scalar_exit() {
+        use Ir3Instruction::{DeleteProperty, Jump, JumpIf, SetProperty};
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"weights"), "weights.js");
+        let store = SetProperty {
+            obj: 0,
+            key: 1,
+            val: 2,
+        };
+        let exit = DeleteProperty {
+            obj: 0,
+            key: 1,
+            dst: 2,
+        };
+        module.instructions = vec![
+            JumpIf { cond: 2, target: 3 },
+            store.clone(),
+            Jump { target: 6 },
+            exit.clone(),
+            store.clone(),
+            store,
+            Jump { target: 0 },
+        ];
+        let plan = CompactTier1Program::compile(&module).expect("weighted fork");
+        assert_eq!(plan.loop_quantum_at(0), None);
+        // JumpIf + one store + two jumps. The longer path is interrupted
+        // at DeleteProperty and the two following stores never run fast.
+        assert_eq!(plan.fast_loop_quantum_at(0).unwrap().max_iter_cost, 11);
+        assert_eq!(plan.fast_loop_scc_ids.as_ref(), &[1; 7]);
+        module.instructions[1] = exit;
+        let stopped = CompactTier1Program::compile(&module).expect("two scalar exits");
+        assert_eq!(stopped.fast_loop_quantum_at(0), None);
+        assert_eq!(stopped.fast_loop_scc_ids.as_ref(), &[0; 7]);
+    }
+
+    #[test]
+    fn compact_tier1_tarjan_rejects_an_unrepresentable_weight_instead_of_truncating() {
+        use Ir3Instruction::{Jump, LoadInt, SetProperty};
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"bound"), "bound.js");
+        module.instructions = vec![
+            SetProperty {
+                obj: 0,
+                key: 1,
+                val: 2
+            };
+            8191
+        ];
+        module
+            .instructions
+            .extend(vec![LoadInt { dst: 2, value: 3 }; 6]);
+        module.instructions.push(Jump { target: 0 });
+        let exact = CompactTier1Program::compile(&module).expect("maximum loop");
+        // 8191 stores at 8 ticks, six loads and a jump.
+        assert_eq!(
+            exact.fast_loop_quantum_at(0).unwrap().max_iter_cost,
+            u16::MAX
+        );
+        module.instructions.insert(0, LoadInt { dst: 2, value: 4 });
+        let over = CompactTier1Program::compile(&module).expect("oversized loop");
+        assert_eq!(over.fast_loop_quantum_at(0), None);
+        assert!(over.fast_loop_scc_ids.iter().all(|tag| *tag == 0));
+    }
+
+    #[test]
     fn compact_tier1_tarjan_loop_quantum_hoists_multi_chunk_loops_with_exact_budget_g2vrp_15() {
         let mut module = Ir3Module::new(
             ContentHash::compute(b"g2vrp-15-tarjan-single"),
@@ -7492,6 +7634,8 @@ mod ifc_taint_closures_rc_c1 {
             .loop_quantum_at(7)
             .expect("recursive Tarjan decomposition must isolate and hoist innermost header IP 7");
         assert_eq!(inner_q.max_iter_cost, 5);
+        assert_eq!(program.fast_loop_quantum_at(7), Some(inner_q));
+        assert_eq!(program.fast_loop_quantum_at(4), None);
 
         let mut full_cfg = ifc_test_config();
         full_cfg.instruction_budget = 50_000;

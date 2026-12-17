@@ -3714,6 +3714,102 @@ mod tests {
         assert_eq!(recorder.finish_execution().unwrap(), recorded);
     }
 
+    #[test]
+    fn full_caps_journal_replays_tls_by_reason_even_when_io_text_is_identical() {
+        use frankenengine_extension_host::host_io::TlsTrustFailure;
+
+        let effect = NetworkHostcallEffect {
+            url: "https://certificate.example:443/".to_string(),
+            method: "GET".to_string(),
+            headers: Vec::new(),
+            body: None,
+        };
+        let request = create_network_host_io_request(
+            &effect.url,
+            &effect.method,
+            &effect.headers,
+            effect.body.as_deref(),
+        );
+        let cases = [
+            (TlsTrustFailure::UnknownIssuer, "TLS_UNKNOWN_ISSUER"),
+            (TlsTrustFailure::Expired, "TLS_CERTIFICATE_EXPIRED"),
+            (
+                TlsTrustFailure::NotValidYet,
+                "TLS_CERTIFICATE_NOT_YET_VALID",
+            ),
+            (TlsTrustFailure::NameMismatch, "TLS_NAME_MISMATCH"),
+            (TlsTrustFailure::Revoked, "TLS_CERTIFICATE_REVOKED"),
+            (
+                TlsTrustFailure::RevocationUnavailable,
+                "TLS_REVOCATION_UNAVAILABLE",
+            ),
+            (TlsTrustFailure::InvalidSignature, "TLS_INVALID_SIGNATURE"),
+            (
+                TlsTrustFailure::InvalidCertificate,
+                "TLS_INVALID_CERTIFICATE",
+            ),
+            (
+                TlsTrustFailure::MissingCertificate,
+                "TLS_MISSING_CERTIFICATE",
+            ),
+        ];
+        let journal = InMemoryHostEffectJournal::recording();
+        journal.begin_execution().unwrap();
+        let mut expected = Vec::new();
+        for (reason, code) in cases {
+            // Same request and display text. A text classifier cannot tell
+            // the two results apart, and a reordered replay must fail.
+            let detail = "invalid peer certificate: peer sent no certificates";
+            for (error, expected_code) in [
+                (
+                    HostIoError::Io {
+                        detail: detail.into(),
+                    },
+                    None,
+                ),
+                (
+                    HostIoError::TlsTrust {
+                        reason,
+                        detail: detail.into(),
+                    },
+                    Some(code),
+                ),
+            ] {
+                journal.record_host_io(&request, &Err(error)).unwrap();
+                expected.push((detail, expected_code));
+            }
+        }
+        let entries = journal.finish_execution().unwrap();
+        assert_eq!(entries.len(), 18);
+        let wire = serde_json::to_vec(&entries).unwrap();
+        let replay = Arc::new(InMemoryHostEffectJournal::replaying(
+            serde_json::from_slice(&wire).unwrap(),
+        ));
+        replay.begin_execution().unwrap();
+        let handler = FullCapsHandler::with_effect_providers(
+            Some(Arc::new(NeverCalledHostIo)),
+            None,
+            Some(replay.clone()),
+        );
+        for (detail, expected_code) in expected {
+            let error = handler
+                .handle(&effect)
+                .expect_err("replay must retain a guest error");
+            let EffectError::HandlerError {
+                handler,
+                message,
+                code,
+            } = error
+            else {
+                panic!("unexpected failure class for {expected_code:?}: {error:?}");
+            };
+            assert_eq!(handler, "full_caps_handler");
+            assert_eq!(message, detail);
+            assert_eq!(code.as_deref(), expected_code);
+        }
+        assert_eq!(replay.finish_execution().unwrap(), entries);
+    }
+
     fn replay_host_io_denial(reason: &str) -> EffectError {
         use frankenengine_extension_host::host_io::InMemoryHostIoTranscript;
 

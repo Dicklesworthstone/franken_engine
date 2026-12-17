@@ -1760,7 +1760,7 @@ mod tests {
         let widths = [
             0, 8, 12, 8, 8, 16, 5, 8, 8, 12, 12, 8, 8, 4, 12, 12, 4, 5, 0, 4, 12, 12, 20, 0, 4, 0,
             12, 12, 4, 4, 4, 8, 12, 12, 12, 12, 12, 12, 12, 12, 12, 9, 12, 8, 8, 0, 4, 0, 8, 4, 12,
-            5, 8, 8, 16, 4, 8, 8, 8, 0, 0, 12, 12, 16,
+            5, 8, 8, 16, 4, 8, 8, 4, 0, 0, 12, 12, 16,
         ];
         let names = "LoadBigInt LoadScoped GetPropertyStatic Move LoadStr Call DeclareBinding \
             JumpIf InitBinding CreateClosure LoadInt StoreScoped JumpIfNot Jump CreateDataProperty \
@@ -1808,6 +1808,33 @@ mod tests {
                 "expected {expected}, decoded {value}"
             );
         }
+    }
+
+    #[test]
+    fn packed_instruction_loop_await_value_has_one_register_and_no_padding() {
+        // Tag 58 has just promise_reg (a little-endian u32). The very next
+        // byte starts EnterFinally. Keep this vector independent of both the
+        // cache encoder and the all-opcode width table.
+        let bytes = [58, 0x78, 0x56, 0x34, 0x12, 59, 60];
+        let op = Ir3Instruction::AwaitValue {
+            promise_reg: 0x1234_5678,
+        };
+        let mut encoded = Vec::new();
+        assert_eq!(append_instruction(&mut encoded, &op), Some(true));
+        assert_eq!(encoded, bytes[..5]);
+        let mut cursor = bytes.as_slice();
+        let mut ops = Vec::with_capacity(2);
+        restore_instructions(&mut cursor, 2, vec![], &mut ops).unwrap();
+        assert_eq!(ops, [op, Ir3Instruction::EnterFinally]);
+        assert_eq!(cursor, [60]);
+
+        // Four spurious zero bytes would decode as the uncommon opcode
+        // without any corresponding side-table entry. Reject that stream.
+        let padded = [58, 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0, 59, 60];
+        let mut cursor = padded.as_slice();
+        ops.clear();
+        assert!(restore_instructions(&mut cursor, 2, vec![], &mut ops).is_none());
+        assert_eq!(cursor, padded);
     }
 
     #[test]

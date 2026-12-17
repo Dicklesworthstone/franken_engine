@@ -41,7 +41,47 @@ thread_local! {
 #[derive(Debug, Clone)]
 pub(super) struct CachedDominators {
     owner: std::sync::Weak<Ir3Module>,
-    targets: Arc<[usize]>,
+    targets: DominatorTargets,
+}
+
+#[derive(Debug, Clone)]
+enum DominatorTargets {
+    Forward(Vec<(usize, Arc<[usize]>)>),
+    Complete(Arc<[usize]>),
+}
+
+impl DominatorTargets {
+    fn lookup(&mut self, module: &Ir3Module, ip: usize) -> usize {
+        let exit = module.instructions.len();
+        if ip >= exit {
+            return exit;
+        }
+        match self {
+            Self::Complete(table) => return table.get(ip).copied().unwrap_or(exit),
+            Self::Forward(regions) => {
+                for (first, joins) in regions.iter() {
+                    if let Some(&join) = ip.checked_sub(*first).and_then(|i| joins.get(i)) {
+                        return join;
+                    }
+                }
+                // A few imported helpers can be the only tainted code in
+                // a large module. Cap both storage and prefix walks. Once
+                // promoted the entire graph stays solved until eviction.
+                if exit >= 1024
+                    && regions.len() < 4
+                    && let Some(joins) = InterpreterCore::forward_ipdoms(module, ip)
+                    && let Some(&join) = joins.first()
+                {
+                    regions.push((ip, joins));
+                    return join;
+                }
+            }
+        }
+        let table = InterpreterCore::compute_ipdom_table(module);
+        let join = table.get(ip).copied().unwrap_or(exit);
+        *self = Self::Complete(table);
+        join
+    }
 }
 
 // One immutable borrow covers every dispatch fragment of a run loop, including
@@ -8659,6 +8699,119 @@ impl InterpreterCore {
         self.ifc_validation_epoch_ms = epoch_ms;
     }
 
+    fn ipdom_successors(
+        instr: &Ir3Instruction,
+        ip: usize,
+        exit: usize,
+        handler: Option<usize>,
+    ) -> [usize; 2] {
+        match instr {
+            Ir3Instruction::Halt
+            | Ir3Instruction::Return { .. }
+            | Ir3Instruction::ReturnUndefined
+            | Ir3Instruction::AsyncReturn { .. }
+            | Ir3Instruction::AsyncThrow { .. }
+            | Ir3Instruction::EndFinally => [exit; 2],
+            Ir3Instruction::Throw { .. } => [handler.unwrap_or(exit); 2],
+            Ir3Instruction::Jump { target } => [(*target as usize).min(exit); 2],
+            Ir3Instruction::JumpIf { target, .. }
+            | Ir3Instruction::JumpIfNot { target, .. }
+            | Ir3Instruction::JumpIfNullish { target, .. }
+            | Ir3Instruction::ForInNext {
+                done_target: target,
+                ..
+            }
+            | Ir3Instruction::ForOfNext {
+                done_target: target,
+                ..
+            } => [ip + 1, (*target as usize).min(exit)],
+            _ => [ip + 1; 2],
+        }
+    }
+
+    // Same lexical stack as the whole-graph solver. Walk back to its
+    // innermost unmatched BeginTry only if this interval actually throws.
+    fn enclosing_ipdom_handler(module: &Ir3Module, first: usize) -> usize {
+        let exit = module.instructions.len();
+        let mut closed = 0usize;
+        for instr in module.instructions.iter().take(first).rev() {
+            match instr {
+                Ir3Instruction::EndTry => closed += 1,
+                Ir3Instruction::BeginTry {
+                    catch_target,
+                    finally_target,
+                } => {
+                    if closed == 0 {
+                        return (finally_target.unwrap_or(*catch_target) as usize).min(exit);
+                    }
+                    closed -= 1;
+                }
+                _ => {}
+            }
+        }
+        exit
+    }
+
+    /// Solve a successor-closed interval in reverse instruction order. All
+    /// non-exit edges must stay inside and point strictly forward. Thus all
+    /// paths terminate and outside predecessors cannot affect these joins.
+    pub(super) fn forward_ipdoms(module: &Ir3Module, first: usize) -> Option<Arc<[usize]>> {
+        const LIMIT: usize = 256;
+        let exit = module.instructions.len();
+        let mut last = first;
+        let mut handler = None;
+        let mut edges = Vec::new();
+        for (ip, instr) in module
+            .instructions
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(LIMIT)
+        {
+            match instr {
+                Ir3Instruction::BeginTry { .. } | Ir3Instruction::EndTry => return None,
+                Ir3Instruction::Throw { .. } if handler.is_none() => {
+                    handler = Some(Self::enclosing_ipdom_handler(module, first));
+                }
+                _ => {}
+            }
+            let pair = Self::ipdom_successors(instr, ip, exit, handler);
+            for target in pair {
+                if target <= ip {
+                    return None;
+                }
+                if target != exit {
+                    last = last.max(target);
+                }
+            }
+            edges.push(pair);
+            if ip == last {
+                break;
+            }
+        }
+        if edges.len() <= last - first {
+            return None;
+        }
+
+        // The postdominator of a fork is the first common ancestor of
+        // both successors. Each parent has a strictly larger IP. Bound
+        // total chain work even for adversarially interleaved branches.
+        let mut joins = vec![exit; edges.len()];
+        let mut remaining = 4 * edges.len();
+        for (offset, [mut a, mut b]) in edges.into_iter().enumerate().rev() {
+            while a != b {
+                remaining = remaining.checked_sub(1)?;
+                if a < b {
+                    a = *joins.get(a.checked_sub(first)?)?;
+                } else {
+                    b = *joins.get(b.checked_sub(first)?)?;
+                }
+            }
+            *joins.get_mut(offset)? = a;
+        }
+        Some(Arc::from(joins))
+    }
+
     pub(super) fn compute_ipdom_table(module: &Ir3Module) -> Arc<[usize]> {
         // Even conditional instructions have at most two edges. A repeated
         // target represents one edge, including a branch to its fallthrough.
@@ -8673,40 +8826,20 @@ impl InterpreterCore {
         let mut try_handlers = Vec::new();
         let mut transfers = 0usize;
         for (i, instr) in module.instructions.iter().enumerate() {
-            let pair = match instr {
+            match instr {
                 Ir3Instruction::BeginTry {
                     catch_target,
                     finally_target,
                 } => {
                     let handler = finally_target.unwrap_or(*catch_target) as usize;
                     try_handlers.push(handler.min(exit));
-                    [i + 1; 2]
                 }
                 Ir3Instruction::EndTry => {
                     try_handlers.pop();
-                    [i + 1; 2]
                 }
-                Ir3Instruction::Halt
-                | Ir3Instruction::Return { .. }
-                | Ir3Instruction::ReturnUndefined
-                | Ir3Instruction::AsyncReturn { .. }
-                | Ir3Instruction::AsyncThrow { .. }
-                | Ir3Instruction::EndFinally => [exit; 2],
-                Ir3Instruction::Throw { .. } => [try_handlers.last().copied().unwrap_or(exit); 2],
-                Ir3Instruction::Jump { target } => [(*target as usize).min(exit); 2],
-                Ir3Instruction::JumpIf { target, .. }
-                | Ir3Instruction::JumpIfNot { target, .. }
-                | Ir3Instruction::JumpIfNullish { target, .. }
-                | Ir3Instruction::ForInNext {
-                    done_target: target,
-                    ..
-                }
-                | Ir3Instruction::ForOfNext {
-                    done_target: target,
-                    ..
-                } => [i + 1, (*target as usize).min(exit)],
-                _ => [i + 1; 2],
-            };
+                _ => {}
+            }
+            let pair = Self::ipdom_successors(instr, i, exit, try_handlers.last().copied());
             transfers += usize::from(pair != [i + 1; 2]);
             for target in targets(pair) {
                 offsets[target] += 1;
@@ -8968,28 +9101,22 @@ impl InterpreterCore {
         let key = flow
             .fingerprint
             .get_or_init(|| self.dispatch_fingerprint(module));
-        let exit = module.instructions.len();
-        if let Some(table) = self.ipdom_cache.get(key) {
-            return table.targets.get(branch_ip).copied().unwrap_or(exit);
+        if let Some(table) = self.ipdom_cache.get_mut(key) {
+            return table.targets.lookup(module, branch_ip);
         }
         // A nested invocation can evict the table while this dispatch is
         // suspended. Keep only the digest on the stack, never a table lease.
         if self.ipdom_cache.len() >= 16 {
             self.ipdom_cache.clear();
         }
-        let table = Self::compute_ipdom_table(module);
-        let target = table.get(branch_ip).copied().unwrap_or(exit);
+        let mut targets = DominatorTargets::Forward(Vec::new());
+        let target = targets.lookup(module, branch_ip);
         let owner = self
             .retained_cfg_owner(module)
             .map(Arc::downgrade)
             .unwrap_or_default();
-        self.ipdom_cache.insert(
-            *key,
-            CachedDominators {
-                owner,
-                targets: table,
-            },
-        );
+        self.ipdom_cache
+            .insert(*key, CachedDominators { owner, targets });
         target
     }
 

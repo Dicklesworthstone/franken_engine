@@ -4921,6 +4921,10 @@ mod ifc_taint_closures_rc_c1 {
                     .unwrap_or(exit)
             };
             assert_eq!(slot, expected, "branch {start}, successors {edges:?}");
+            if let Some(joins) = InterpreterCore::forward_ipdoms(module, start) {
+                assert_eq!(joins[0], expected, "forward branch {start}, {edges:?}");
+                assert_eq!(joins.as_ref(), &actual[start..start + joins.len()]);
+            }
         }
     }
 
@@ -5082,6 +5086,123 @@ mod ifc_taint_closures_rc_c1 {
         let fan_in = InterpreterCore::compute_ipdom_table(&module);
         assert_eq!(fan_in.len(), LEN as usize);
         assert!(fan_in.iter().all(|&target| target == LEN as usize));
+    }
+
+    #[test]
+    fn implicit_flow_forward_region_recovers_outer_handler_and_honors_finally() {
+        use Ir3Instruction as Op;
+
+        let mut module = module_for("0;");
+        module.instructions = vec![
+            Op::EndTry,
+            Op::BeginTry {
+                catch_target: 10,
+                finally_target: Some(8),
+            },
+            Op::BeginTry {
+                catch_target: 1,
+                finally_target: None,
+            },
+            Op::EndTry,
+            Op::JumpIf { cond: 0, target: 7 },
+            Op::Throw { value: 0 },
+            Op::ReturnUndefined,
+            Op::Jump { target: 8 },
+            Op::EndFinally,
+            Op::EndTry,
+            Op::Halt,
+        ];
+        let joins = InterpreterCore::forward_ipdoms(&module, 4).unwrap();
+        assert_eq!(&*joins, &[8, 8, 11, 8, 11]);
+        assert!(InterpreterCore::forward_ipdoms(&module, 3).is_none());
+        module.instructions[1] = Op::BeginTry {
+            catch_target: 7,
+            finally_target: None,
+        };
+        let joins = InterpreterCore::forward_ipdoms(&module, 4).unwrap();
+        assert_eq!(&*joins, &[7, 7, 11, 8, 11]);
+        module.instructions[1] = Op::BeginTry {
+            catch_target: 4,
+            finally_target: None,
+        };
+        assert!(InterpreterCore::forward_ipdoms(&module, 4).is_none());
+    }
+
+    #[test]
+    fn implicit_flow_forward_limits_and_promotion_preserve_nonterminating_edges() {
+        use Ir3Instruction as Op;
+        use core_streams_and_ifc::DispatchControlFlow;
+
+        let mut module = module_for("0;");
+        module.instructions = (1..=2048).map(|target| Op::Jump { target }).collect();
+        assert!(InterpreterCore::forward_ipdoms(&module, 2048).is_none());
+        assert!(InterpreterCore::forward_ipdoms(&module, usize::MAX).is_none());
+        assert!(InterpreterCore::forward_ipdoms(&module, 1791).is_none());
+        let tail = InterpreterCore::forward_ipdoms(&module, 1792).unwrap();
+        assert!(tail.iter().copied().eq(1793..=2048));
+        // Every fork either runs the same long tail or can return early.
+        // Without a cap each intersection would walk that tail again.
+        module.instructions[..64].fill(Op::JumpIf {
+            cond: 0,
+            target: 65,
+        });
+        module.instructions[64] = Op::ReturnUndefined;
+        module.instructions[128] = Op::ReturnUndefined;
+        assert!(InterpreterCore::forward_ipdoms(&module, 0).is_none());
+        module.instructions[512] = Op::JumpIf {
+            cond: 0,
+            target: 515,
+        };
+        module.instructions[514] = Op::Jump { target: 513 };
+        module.instructions[515] = Op::ReturnUndefined;
+        assert!(InterpreterCore::forward_ipdoms(&module, 512).is_none());
+        let expected = InterpreterCore::compute_ipdom_table(&module);
+        assert_eq!(expected[512], 515);
+        assert_eq!(expected[513], 2048);
+        let mut core = InterpreterCore::new(ifc_test_config(), "partial-joins");
+        let flow = DispatchControlFlow::new(&module);
+        for ip in [2000, 1950, 1900, 1850, 2004, 1792, 512, 0, 513, 1951] {
+            assert_eq!(core.ipdom_for(&flow, ip), expected[ip], "ip {ip}");
+        }
+        assert_eq!(core.ipdom_for(&flow, usize::MAX), 2048);
+        for ip in (0..2048).rev() {
+            assert_eq!(core.ipdom_for(&flow, ip), expected[ip], "ip {ip}");
+        }
+    }
+
+    #[test]
+    fn implicit_flow_forward_joins_reject_output_leaks_in_large_modules() {
+        let prefix = format!("let n = 0; {}", "n += 1; ".repeat(600));
+        for output in ["bit", "n"] {
+            let module = module_for(&format!(
+                "{prefix} let bit = 0;
+                 if (__secretPayload) bit = 1; else bit = 2;
+                 console.log({output}); n;"
+            ));
+            assert!(module.instructions.len() >= 1024);
+            let compact = CompactTier1Program::compile(&module).expect("large module");
+            for value in ["selected", ""] {
+                for use_compact in [false, true] {
+                    let mut core = core_with_secret_box(value);
+                    let result = if use_compact {
+                        core.execute_ephemeral_with_compact_tier1(&module, &compact)
+                    } else {
+                        core.execute(&module)
+                    };
+                    if output == "bit" {
+                        assert!(matches!(
+                            result,
+                            Err(InterpreterError::CapabilityDenied { capability })
+                                if capability == "console:log:confidentiality"
+                        ));
+                    } else {
+                        let result = result.expect("public output after merge");
+                        assert_eq!(result.completion_label, Label::Public);
+                        assert_eq!(result.value, Value::Int(600));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

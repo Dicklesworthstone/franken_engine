@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts.replay_coverage import snapshot_pin
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SETTLEMENT = """const parcels = [
@@ -321,6 +323,86 @@ console.log(qs.stringify(o),seen.join('/'));
                 self.assertIs(replay["unsigned_execution_content_match"], True)
                 self.assertIs(replay["randomness_transcript_match"], True)
                 self.assertEqual(replay["divergence_count"], 0)
+
+    def test_next_tick_burst_authenticates_the_last_window_and_replays_in_order(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        # Cross the 512-row verification window. The last callback is queued
+        # during drain and has to run before the promise reaction.
+        source = """
+let count = 0, sum = 0;
+function step(i, label) {
+    if (i !== count || label !== 'job') throw Error('order');
+    count++;
+    sum += i;
+    if (i === 0) process.nextTick(step, 513, 'job');
+}
+for (let i = 0; i < 513; i++) process.nextTick(step, i, 'job');
+Promise.resolve().then(() => console.log(count, sum));
+"""
+        self.write("burst.js", source)
+        stdout = self.invoke("run", "--goal", "script", "--extension-id", "burst",
+                             "--input", "burst.js", "--out", "burst.json",
+                             "--emit-evidence-trust", "public.json")
+        raw = (self.cwd / "burst.json").read_bytes()
+        self.assertEqual(stdout.encode(), raw + b"\n")
+        original = json.loads(raw)
+        self.assertEqual(raw, json.dumps(original, ensure_ascii=False, indent=2).encode())
+        self.check_output(original, f"514 {sum(range(514))}")
+        artifact = original["evidence_chain_artifact"]
+        rows = artifact["entries"]
+        links = artifact["receipt"]["links"]
+        self.assertEqual(original["evidence_entries"], len(rows))
+        self.assertEqual([link["sequence"] for link in links], list(range(len(rows))))
+        self.assertEqual([link["entry_id"] for link in links], [row["entry_id"] for row in rows])
+        ticks = [row for row in rows
+                 if row["metadata"].get("guardplane_hostcall_capability") == "builtin:ProcessNextTick"]
+        self.assertEqual(len(ticks), 514)
+        self.assertEqual(len({row["entry_id"] for row in ticks}), 514)
+        # Independently reproduce the detached receipt bytes, including how
+        # the compact receipt JSON itself becomes an array of decimal bytes.
+        # Signing and replaying with the same broken encoder could agree.
+        snapshot = self.read("public.json")
+        pin = snapshot_pin(snapshot)
+        self.assertEqual(original["evidence_trust_snapshot_digest"], pin)
+        identity, = snapshot["identities"]
+        key = Ed25519PublicKey.from_public_bytes(bytes(identity["verification_key"]["inner"]))
+
+        def compact(value):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+        def unsigned(envelope):
+            for name in ("producer_id", "verification_key", "key_provenance"):
+                self.assertEqual(envelope[name], identity[name])
+            signature = envelope["signature"]
+            return (bytes(signature["lower"] + signature["upper"]),
+                    dict(envelope, signature={"lower": [0] * 32, "upper": [0] * 32}))
+
+        for row in rows:
+            signature, envelope = unsigned(row["signed_envelope"])
+            key.verify(signature, compact(dict(row, signed_envelope=envelope)))
+        receipt = artifact["receipt"]
+        payload = compact(["franken-engine.evidence-chain-receipt-signature.v1",
+                           receipt["schema_version"], receipt["ledger_id"], receipt["run_id"],
+                           links, receipt["head_chain_hash"]])
+        signature, envelope = unsigned(receipt["signed_envelope"])
+        key.verify(signature, compact(["franken-engine.detached-evidence-signature.v1",
+                                       list(payload), envelope]))
+
+        replay = ("replay", "run", "--mode", "strict", "--trust-snapshot", "public.json",
+                  "--expected-trust-digest", pin, "--trace")
+        result = json.loads(self.invoke(*replay, "burst.json"))
+        for field in ("complete", "evidence_authenticated", "unsigned_execution_content_match",
+                      "randomness_transcript_match"):
+            self.assertIs(result[field], True, field)
+        self.assertEqual(result["divergence_count"], 0)
+        # A real signature on the wrong row must be rejected even when the
+        # contents, chain order, signed links and pinned signer are intact.
+        ticks[-1]["signed_envelope"]["signature"] = ticks[0]["signed_envelope"]["signature"]
+        self.write("wrong-signature.json", original)
+        self.invoke(*replay, "wrong-signature.json", "--out", "rejected.json",
+                    status=2, error="run evidence authentication failed before re-execution")
+        self.assertFalse((self.cwd / "rejected.json").exists())
 
     def test_strict_reexecution(self):
         original = self.execute()

@@ -6,6 +6,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io;
 #[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -19648,9 +19649,100 @@ fn write_json_bytes_stdout(encoded: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("failed to write JSON output to stdout: {error}"))
 }
 
+/// Preserve serde_json's two-space layout, including inline empty containers.
+/// Signed reports have millions of indented lines. Copy a line prefix in one
+/// write for common depths and leave all scalar rendering to serde_json.
+#[derive(Default)]
+struct ReportFormatter {
+    depth: usize,
+    nonempty: bool,
+}
+
+impl ReportFormatter {
+    fn line<W: io::Write + ?Sized>(&self, writer: &mut W, first: bool) -> io::Result<()> {
+        const PREFIX: [u8; 66] = {
+            let mut prefix = [b' '; 66];
+            prefix[0] = b',';
+            prefix[1] = b'\n';
+            prefix
+        };
+        let mut spaces = self.depth * 2;
+        let initial = spaces.min(PREFIX.len() - 2);
+        writer.write_all(&PREFIX[usize::from(first)..2 + initial])?;
+        spaces -= initial;
+        while spaces != 0 {
+            let n = spaces.min(PREFIX.len() - 2);
+            writer.write_all(&PREFIX[2..2 + n])?;
+            spaces -= n;
+        }
+        Ok(())
+    }
+
+    fn open<W: io::Write + ?Sized>(&mut self, writer: &mut W, token: u8) -> io::Result<()> {
+        self.depth += 1;
+        self.nonempty = false;
+        writer.write_all(&[token])
+    }
+
+    fn close<W: io::Write + ?Sized>(&mut self, writer: &mut W, token: u8) -> io::Result<()> {
+        self.depth -= 1;
+        if self.nonempty {
+            self.line(writer, true)?;
+        }
+        // Even an empty child is a value in its enclosing container.
+        self.nonempty = true;
+        writer.write_all(&[token])
+    }
+}
+
+impl serde_json::ser::Formatter for ReportFormatter {
+    fn begin_array<W: io::Write + ?Sized>(&mut self, w: &mut W) -> io::Result<()> {
+        self.open(w, b'[')
+    }
+
+    fn end_array<W: io::Write + ?Sized>(&mut self, w: &mut W) -> io::Result<()> {
+        self.close(w, b']')
+    }
+
+    fn begin_array_value<W: io::Write + ?Sized>(
+        &mut self,
+        w: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.nonempty = true;
+        self.line(w, first)
+    }
+
+    fn begin_object<W: io::Write + ?Sized>(&mut self, w: &mut W) -> io::Result<()> {
+        self.open(w, b'{')
+    }
+
+    fn end_object<W: io::Write + ?Sized>(&mut self, w: &mut W) -> io::Result<()> {
+        self.close(w, b'}')
+    }
+
+    fn begin_object_key<W: io::Write + ?Sized>(
+        &mut self,
+        w: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.nonempty = true;
+        self.line(w, first)
+    }
+
+    fn begin_object_value<W: io::Write + ?Sized>(&mut self, w: &mut W) -> io::Result<()> {
+        w.write_all(b": ")
+    }
+}
+
 fn encode_json_value<T: Serialize>(value: &T, target: &str) -> Result<Vec<u8>, String> {
-    serde_json::to_vec_pretty(value)
-        .map_err(|error| format!("failed to encode JSON for {target}: {error}"))
+    let mut buf = Vec::with_capacity(128);
+    let mut serializer =
+        serde_json::Serializer::with_formatter(&mut buf, ReportFormatter::default());
+    value
+        .serialize(&mut serializer)
+        .map_err(|error| format!("failed to encode JSON for {target}: {error}"))?;
+    Ok(buf)
 }
 
 fn write_bytes_file(path: &Path, bytes: &[u8]) -> Result<(), String> {

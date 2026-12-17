@@ -6,6 +6,64 @@ use frankenengine_engine::receipt_verifier_pipeline::VerifierLogEvent;
 use frankenengine_engine::runtime_diagnostics_cli::EvidenceSeverity;
 
 #[test]
+fn report_encoder_matches_pretty_json_across_nested_and_empty_values() {
+    fn check(value: &impl Serialize) {
+        let expected = serde_json::to_vec_pretty(value).expect("serde reference");
+        assert_eq!(
+            encode_json_value(value, "report").expect("report"),
+            expected
+        );
+    }
+
+    #[derive(Serialize)]
+    enum Item {
+        Empty,
+        Payload(Vec<u8>),
+        Pair(Option<u64>, &'static str),
+        Decision {
+            inputs: Vec<Vec<u8>>,
+            selected: bool,
+        },
+    }
+    let rows = [
+        Item::Empty,
+        Item::Payload((0..=u8::MAX).collect()),
+        Item::Pair(None, "λ🙂\u{0000}\t\r\n\"\\"),
+        Item::Pair(Some(u64::MAX), ""),
+        Item::Decision {
+            inputs: vec![vec![], vec![7], vec![]],
+            selected: true,
+        },
+    ];
+    check(&rows);
+    check(&BTreeMap::from([(1, &rows), (9, &rows)]));
+    check(&(-0.0, std::f64::consts::PI, f64::INFINITY, i128::MIN));
+
+    let mut value = serde_json::json!([[], {}, {"key": []}, [{}], {}, null]);
+    for level in 0..=68 {
+        check(&value);
+        value = if level % 2 == 0 {
+            serde_json::Value::Array(vec![value, serde_json::json!({})])
+        } else {
+            serde_json::Value::Object(serde_json::Map::from_iter([
+                ("empty".into(), serde_json::json!([])),
+                ("value".into(), value),
+            ]))
+        };
+    }
+}
+
+#[test]
+fn report_encoder_keeps_the_target_and_error_on_invalid_map_keys() {
+    let invalid = BTreeMap::from([((3, 5), "invalid")]);
+    let reference = serde_json::to_vec_pretty(&invalid).unwrap_err();
+    assert_eq!(
+        encode_json_value(&invalid, "run report").unwrap_err(),
+        format!("failed to encode JSON for run report: {reference}")
+    );
+}
+
+#[test]
 fn runtime_evidence_producer_ids_bind_each_fresh_run() {
     let first =
         runtime_evidence_producer_id_from_nonce("frankenctl.run", "source-hash", &[0x11; 16])

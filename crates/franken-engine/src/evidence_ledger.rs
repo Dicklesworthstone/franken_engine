@@ -1100,13 +1100,7 @@ impl EvidenceSignatureEnvelope {
         buf.extend_from_slice(b"[\"");
         buf.extend_from_slice(DETACHED_EVIDENCE_SIGNATURE_DOMAIN.as_bytes());
         buf.extend_from_slice(b"\",[");
-        if let Some((&first, rest)) = payload.split_first() {
-            push_u8_decimal(&mut buf, first);
-            for &byte in rest {
-                buf.push(b',');
-                push_u8_decimal(&mut buf, byte);
-            }
-        }
+        append_json_byte_list(&mut buf, payload);
         buf.extend_from_slice(b"],");
         serde_json::to_writer(&mut buf, &unsigned_envelope).map_err(|error| {
             LedgerError::SchemaValidationFailed {
@@ -1237,18 +1231,35 @@ pub struct EvidenceEntry {
     pub metadata: BTreeMap<String, String>,
 }
 
-#[inline(always)]
-fn push_u8_decimal(buf: &mut Vec<u8>, byte: u8) {
-    if byte >= 100 {
-        buf.push(b'0' + (byte / 100));
-        let rem = byte % 100;
-        buf.push(b'0' + (rem / 10));
-        buf.push(b'0' + (rem % 10));
-    } else if byte >= 10 {
-        buf.push(b'0' + (byte / 10));
-        buf.push(b'0' + (byte % 10));
-    } else {
-        buf.push(b'0' + byte);
+/// Append the contents of a compact JSON byte array. A detached chain
+/// receipt can contain megabytes of UTF-8 which must each appear as decimal
+/// bytes in the signed preimage. Emit one fixed-width store per byte, then
+/// move the end of the vector back over the unused padding.
+fn append_json_byte_list(buf: &mut Vec<u8>, payload: &[u8]) {
+    const TOKENS: [([u8; 4], u8); 256] = {
+        let mut table = [([0; 4], 0); 256];
+        let mut i = 0;
+        while i < table.len() {
+            let byte = i as u8;
+            let units = b'0' + byte % 10;
+            let tens = b'0' + byte / 10 % 10;
+            table[i] = match byte {
+                0..=9 => ([units, b',', 0, 0], 2),
+                10..=99 => ([tens, units, b',', 0], 3),
+                _ => ([b'0' + byte / 100, tens, units, b','], 4),
+            };
+            i += 1;
+        }
+        table
+    };
+    for &byte in payload {
+        let (token, len) = TOKENS[usize::from(byte)];
+        let end = buf.len() + usize::from(len);
+        buf.extend_from_slice(&token);
+        buf.truncate(end);
+    }
+    if !payload.is_empty() {
+        buf.pop();
     }
 }
 
@@ -8590,6 +8601,28 @@ mod tests {
                 .verify_genesis_with_prepared_key(&id_a, &prep_a, "ledger-wave18", "trace-wave18")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn detached_byte_list_preserves_prefix_and_every_adjacent_width() {
+        let mut bytes = Vec::new();
+        for left in 0..=u8::MAX {
+            for right in 0..=u8::MAX {
+                bytes.extend_from_slice(&[left, right]);
+            }
+        }
+        for slice in [
+            &bytes[..],
+            &bytes[..0],
+            &bytes[..1],
+            &bytes[1..],
+            &bytes[255..],
+        ] {
+            let mut output = b"[17,[".to_vec();
+            append_json_byte_list(&mut output, slice);
+            output.extend_from_slice(b"],23]");
+            assert_eq!(output, serde_json::to_vec(&(17u8, slice, 23u8)).unwrap());
+        }
     }
 
     #[test]

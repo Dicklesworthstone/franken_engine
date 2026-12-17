@@ -208,6 +208,80 @@ fn guest_capability_refusal_does_not_spend_quota_or_touch_the_path() {
 }
 
 #[test]
+fn numeric_read_handles_preserve_authority_capacity_and_close_ownership() {
+    let (root, host) = provider(1);
+    std::fs::write(root.path().join("input"), b"version one").unwrap();
+    let read = &[HostIoCapability::FsRead];
+    let open = |arguments: Vec<String>| HostIoRequest::FsMeta {
+        operation: FsOperation::OpenRead,
+        path: "input".into(),
+        arguments,
+        data: vec![],
+    };
+    let close = |fd| HostIoRequest::FsMeta {
+        operation: FsOperation::CloseReadFd,
+        path: String::new(),
+        arguments: vec![format!("fd={fd}")],
+        data: vec![],
+    };
+    for args in [
+        vec![],
+        vec!["flags=w".into()],
+        vec!["flags=1".into()],
+        vec!["flags=2".into()],
+        vec!["flags=64".into()],
+        vec!["flags=512".into()],
+        vec!["flags=2816".into()],
+        vec!["flags=4294967296".into()],
+        vec!["flags=0".into(), "flags=0".into()],
+        vec!["flags=0".into(), "flags=w".into()],
+    ] {
+        assert_fs_code(host.perform(&open(args), read), "EINVAL");
+    }
+    let mut unexpected_data = open(vec!["flags=0".into()]);
+    if let HostIoRequest::FsMeta { data, .. } = &mut unexpected_data {
+        data.push(1);
+    }
+    assert_fs_code(host.perform(&unexpected_data, read), "EINVAL");
+    assert_eq!(host.fd_table.lock().unwrap().next_fd, 3);
+    for flags in [0, 256, 2048, 2304] {
+        let request = open(vec![format!("flags={flags}")]);
+        assert_eq!(
+            host.perform(&request, &[HostIoCapability::FsWrite]),
+            Err(HostIoError::CapabilityMissing {
+                capability: HostIoCapability::FsRead,
+            })
+        );
+        let HostIoResponse::FsMeta {
+            result: FsMetaResult::Unsigned(fd),
+        } = host.perform(&request, read).unwrap()
+        else {
+            panic!("expected numeric handle");
+        };
+        assert_fs_code(host.perform(&request, read), "EMFILE");
+        assert_eq!(host.read_fd(fd, 16, None).unwrap(), b"version one");
+        assert_fs_code(host.write_fd(fd, b"wrong"), "EBADF");
+        assert!(host.perform(&close(fd), &[]).is_err());
+        assert_eq!(host.read_fd(fd, 7, Some(0)).unwrap(), b"version");
+        host.perform(&close(fd), read).unwrap();
+        assert_fs_code(host.perform(&close(fd), read), "EBADF");
+    }
+    for mode in ["r", "r+"] {
+        let fd = host.open_fd("input", mode).unwrap();
+        assert!(matches!(
+            host.perform(&close(fd), read),
+            Err(HostIoError::Denied { .. })
+        ));
+        assert_eq!(host.read_fd(fd, 16, None).unwrap(), b"version one");
+        host.close_fd(fd).unwrap();
+    }
+    assert_eq!(
+        std::fs::read(root.path().join("input")).unwrap(),
+        b"version one"
+    );
+}
+
+#[test]
 fn fifo_open_is_rejected_without_waiting_for_a_peer_or_leaking_capacity() {
     // Rescue an old blocking implementation so a regression fails rather than
     // hanging the suite forever. No peer exists until after the guarded wait.

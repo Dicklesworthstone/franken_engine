@@ -703,6 +703,22 @@ mod filesystem_tests {
             "creation is not rolled back"
         );
         assert!(provider.fd_table.lock().unwrap().entries.is_empty());
+        let table = provider.fd_table.clone();
+        assert_cancelled(provider.perform_controlled(
+            &meta(
+                FsOperation::OpenRead,
+                "created",
+                &["flags=2304".into()],
+                &[],
+            ),
+            &[HostIoCapability::FsRead],
+            Arc::new(Predicate(move || {
+                table
+                    .try_lock()
+                    .is_ok_and(|table| !table.entries.is_empty())
+            })),
+        ));
+        assert!(provider.fd_table.lock().unwrap().entries.is_empty());
         let next = provider
             .open_fd("next", "w")
             .expect("cancelled publication releases capacity");

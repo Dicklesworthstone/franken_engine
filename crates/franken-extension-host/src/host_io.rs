@@ -100,6 +100,10 @@ pub enum FsOperation {
     Fchmod,
     /// Change both timestamps of the held file (seconds since Unix epoch).
     Futimes,
+    /// Numeric O_RDONLY FileHandle open. Only protective mode bits are legal.
+    OpenRead,
+    /// Release a descriptor obtained with OpenRead under the read capability.
+    CloseReadFd,
 }
 
 impl FsOperation {
@@ -114,6 +118,8 @@ impl FsOperation {
             | Self::ReadLink
             | Self::Access
             | Self::ReadFd
+            | Self::OpenRead
+            | Self::CloseReadFd
             | Self::Fstat
             | Self::Realpath => HostIoCapability::FsRead,
             Self::Write
@@ -174,6 +180,8 @@ impl FsOperation {
             Self::Fdatasync => "fdatasync",
             Self::Fchmod => "fchmod",
             Self::Futimes => "futimes",
+            Self::OpenRead => "open_read",
+            Self::CloseReadFd => "close_read_fd",
         }
     }
 
@@ -211,6 +219,8 @@ impl FsOperation {
             "fdatasync" => Self::Fdatasync,
             "fchmod" => Self::Fchmod,
             "futimes" => Self::Futimes,
+            "open_read" => Self::OpenRead,
+            "close_read_fd" => Self::CloseReadFd,
             _ => return None,
         })
     }
@@ -891,6 +901,9 @@ struct SandboxFdEntry {
     file: std::fs::File,
     readable: bool,
     writable: bool,
+    /// A read close cannot retire a descriptor opened with write authority,
+    /// even if that descriptor happens to have been opened in "r" mode.
+    opened_as_read_handle: bool,
     /// Guest-visible path, for stable error text only.
     guest_path: String,
 }
@@ -1982,16 +1995,22 @@ impl SandboxedHostIo {
     /// # Errors
     /// `EMFILE`, invalid flags and containment failures surface as [`HostIoError`].
     pub fn open_fd(&self, raw: &str, flags: &str) -> Result<u64, HostIoError> {
-        self.open_fd_controlled(raw, flags, &OperationControl::unrestricted())
+        self.open_fd_controlled(raw, flags, false, &OperationControl::unrestricted())
     }
 
     fn open_fd_controlled(
         &self,
         raw: &str,
         flags: &str,
+        read_handle: bool,
         control: &OperationControl,
     ) -> Result<u64, HostIoError> {
         control.check_host()?;
+        if read_handle && flags != "r" {
+            return Err(HostIoError::Denied {
+                reason: "read handle requires a read-only open".into(),
+            });
+        }
         #[cfg(not(unix))]
         {
             let _ = (raw, flags);
@@ -2109,6 +2128,7 @@ impl SandboxedHostIo {
                     file,
                     readable,
                     writable,
+                    opened_as_read_handle: read_handle,
                     guest_path: raw.to_string(),
                 },
             );
@@ -2426,14 +2446,28 @@ impl SandboxedHostIo {
     /// # Errors
     /// `EBADF` for an unknown or already-closed fd.
     pub fn close_fd(&self, fd: u64) -> Result<(), HostIoError> {
-        self.close_fd_controlled(fd, &OperationControl::unrestricted())
+        self.close_fd_controlled(fd, false, &OperationControl::unrestricted())
     }
 
-    fn close_fd_controlled(&self, fd: u64, control: &OperationControl) -> Result<(), HostIoError> {
+    fn close_fd_controlled(
+        &self,
+        fd: u64,
+        read_handle: bool,
+        control: &OperationControl,
+    ) -> Result<(), HostIoError> {
         let mut table = self.fd_table.lock().map_err(|_| HostIoError::Io {
             detail: "sandbox fd table lock poisoned".to_string(),
         })?;
         control.check_host()?;
+        if read_handle
+            && table.entries.get(&fd).is_some_and(|entry| {
+                !entry.opened_as_read_handle || entry.writable || !entry.readable
+            })
+        {
+            return Err(HostIoError::Denied {
+                reason: "read close requires an owned read handle".into(),
+            });
+        }
         if table.entries.remove(&fd).is_none() {
             return Err(HostIoError::Fs {
                 code: "EBADF".to_string(),
@@ -2552,7 +2586,22 @@ impl SandboxedHostIo {
             // `fd=` argument and ignore the path field.
             FsOperation::Open => {
                 let flags = Self::fs_argument(arguments, "flags").unwrap_or("r");
-                FsMetaResult::Unsigned(self.open_fd_controlled(raw, flags, control)?)
+                FsMetaResult::Unsigned(self.open_fd_controlled(raw, flags, false, control)?)
+            }
+            FsOperation::OpenRead => {
+                // Validate the entire wire request before file admission. These
+                // are guest ABI values, never host flags. The sandbox already
+                // enforces NONBLOCK, NOCTTY, CLOEXEC and a regular-file check.
+                if !data.is_empty()
+                    || !matches!(arguments, [arg] if matches!(arg.as_str(),
+                        "flags=0" | "flags=256" | "flags=2048" | "flags=2304"))
+                {
+                    return Err(HostIoError::Fs {
+                        code: "EINVAL".into(),
+                        detail: "invalid numeric read-only open".into(),
+                    });
+                }
+                FsMetaResult::Unsigned(self.open_fd_controlled(raw, "r", true, control)?)
             }
             FsOperation::WriteFd => {
                 let fd = Self::fs_fd_argument(arguments)?;
@@ -2605,8 +2654,15 @@ impl SandboxedHostIo {
                 )?;
                 FsMetaResult::Unit
             }
-            FsOperation::CloseFd => {
-                self.close_fd_controlled(Self::fs_fd_argument(arguments)?, control)?;
+            FsOperation::CloseFd | FsOperation::CloseReadFd => {
+                let read_handle = operation == FsOperation::CloseReadFd;
+                if read_handle && (arguments.len() != 1 || !data.is_empty()) {
+                    return Err(HostIoError::Fs {
+                        code: "EINVAL".into(),
+                        detail: "invalid read handle close".into(),
+                    });
+                }
+                self.close_fd_controlled(Self::fs_fd_argument(arguments)?, read_handle, control)?;
                 FsMetaResult::Unit
             }
             FsOperation::Append => {
@@ -3540,7 +3596,7 @@ impl HostIoProvider for SandboxedHostIo {
             if matches!(
                 request,
                 HostIoRequest::FsMeta {
-                    operation: FsOperation::Open,
+                    operation: FsOperation::Open | FsOperation::OpenRead,
                     ..
                 }
             ) && let Ok(HostIoResponse::FsMeta {

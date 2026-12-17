@@ -129,6 +129,70 @@ fn file_handle_close_during_option_getter_drains_the_active_write() {
 }
 
 #[test]
+fn numeric_read_handle_needs_only_read_permission_and_keeps_real_cursor() {
+    let root = tempfile::tempdir().expect("sandbox");
+    let path = root.path().join("policy.json");
+    std::fs::write(&path, b"{\"decision\":\"refuse\"}").unwrap();
+    let actual = run(
+        r#"
+        const { open, constants } = require('node:fs/promises');
+        const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY;
+        console.log(flags);
+        const buffer = Buffer.alloc(32);
+        let owner;
+        open('policy.json', flags).then(file => {
+          owner = file;
+          return file.stat();
+        }).then(metadata => {
+          console.log(metadata.isFile(), metadata.size);
+          return owner.read(buffer, 0, 5, null);
+        }).then(result => owner.read(buffer, result.bytesRead, 27, null))
+          .then(result => {
+            console.log(result.bytesRead, buffer.subarray(0, 5 + result.bytesRead).toString());
+            return owner.read(buffer, 0, 1, null);
+          }).then(result => {
+            console.log(result.bytesRead);
+            return owner.close();
+          }).then(() => console.log(owner.fd));
+        "#,
+        root.path(),
+        &["fs_read"],
+    )
+    .expect("numeric read-only policy load");
+    assert_eq!(
+        actual,
+        ["2304", "true 21", "16 {\"decision\":\"refuse\"}", "0", "-1"]
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"{\"decision\":\"refuse\"}");
+}
+
+#[test]
+fn numeric_read_handle_rejects_mutation_and_coercible_flags_without_writes() {
+    let root = tempfile::tempdir().expect("sandbox");
+    let path = root.path().join("policy");
+    std::fs::write(&path, b"preserve").unwrap();
+    for flags in [
+        "1",
+        "2",
+        "64",
+        "2304 | 512",
+        "4294967296",
+        "0.5",
+        "'0'",
+        "{valueOf() { return 0; }}",
+        "fs.constants.O_RDONLY = fs.constants.O_TRUNC",
+    ] {
+        let source = format!("const fs = require('node:fs'); fs.promises.open('policy', {flags});");
+        let error = run(&source, root.path(), &["fs_read"]).expect_err("write route required");
+        assert!(
+            error.to_ascii_lowercase().contains("capabil"),
+            "{flags}: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"preserve");
+    }
+}
+
+#[test]
 fn file_handle_open_does_not_grant_write_authority() {
     let root = tempfile::tempdir().expect("sandbox");
     let result = run(

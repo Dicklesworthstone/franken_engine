@@ -3632,6 +3632,15 @@ impl InterpreterCore {
             // Numeric fd lifecycle (bd-zco6t). Open's arg0 is the path (kept
             // as the effect path); every other fd op identifies its target by
             // the `fd=` argument, never a path.
+            FsOperation::OpenRead => {
+                let [_, flags @ (Value::Int(_) | Value::Float(_))] = args else {
+                    return Err(InterpreterError::TypeError {
+                        expected: "path and numeric read-only flags".into(),
+                        got: "invalid read handle arguments".into(),
+                    });
+                };
+                vec![format!("flags={}", self.fs_value_argument(flags))]
+            }
             FsOperation::Open => vec![format!(
                 "flags={}",
                 match args.get(1) {
@@ -3662,6 +3671,7 @@ impl InterpreterCore {
             FsOperation::Fsync
             | FsOperation::Fdatasync
             | FsOperation::CloseFd
+            | FsOperation::CloseReadFd
             | FsOperation::Fstat => {
                 vec![format!(
                     "fd={}",
@@ -4063,6 +4073,7 @@ impl InterpreterCore {
                 | FsOperation::Fchmod
                 | FsOperation::Futimes
                 | FsOperation::CloseFd
+                | FsOperation::CloseReadFd
                 | FsOperation::Fstat
         ) {
             logical_args
@@ -4285,12 +4296,14 @@ impl InterpreterCore {
             // the fd number, writeSync the byte count — both ride the
             // FsMetaResult::Unsigned carrier the generic arm would collapse
             // to `undefined`.
-            FsOperation::Open | FsOperation::WriteFd => match result.downcast::<FsMetaResult>() {
-                Ok(FsMetaResult::Unsigned(value)) => {
-                    Value::Int(i64::try_from(value).unwrap_or(i64::MAX))
+            FsOperation::Open | FsOperation::OpenRead | FsOperation::WriteFd => {
+                match result.downcast::<FsMetaResult>() {
+                    Ok(FsMetaResult::Unsigned(value)) => {
+                        Value::Int(i64::try_from(value).unwrap_or(i64::MAX))
+                    }
+                    _ => Value::Undefined,
                 }
-                _ => Value::Undefined,
-            },
+            }
             // readSync mutates the guest Buffer POSITIONALLY (bytes copied in
             // at `offset`) and evaluates to the byte count actually read.
             FsOperation::ReadFd => match result.downcast::<FsMetaResult>() {

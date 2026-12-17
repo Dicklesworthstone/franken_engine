@@ -347,6 +347,8 @@
   // literal suspended every sandboxed fs program). Node's has a null
   // prototype; this one inherits from Object.prototype.
   var constants = { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
+    O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 64, O_EXCL: 128,
+    O_NOCTTY: 256, O_TRUNC: 512, O_APPEND: 1024, O_NONBLOCK: 2048,
     COPYFILE_EXCL: 1, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4 };
   // Metadata operations use the engine's existing synchronous host effect and
   // Promise completion model. Executor throws become rejections, not fabricated
@@ -578,7 +580,7 @@
   // with Promise completion, not an off-thread I/O backend. Buffer/string I/O
   // and iterable writes are supported. Read streams and descriptor metadata
   // share this owner; automatic finalization is not implemented here.
-  function fileHandle(descriptor) {
+  function fileHandle(descriptor, readHandle) {
     var closing = false;
     var active = 0;
     var closePromise;
@@ -590,7 +592,11 @@
       if (!closing || active !== 0 || descriptor < 0) { return; }
       var fd = descriptor;
       descriptor = -1;
-      try { closeSync(fd); resolveClose(); }
+      try {
+        if (readHandle) { __franken_fs_read('\0fsop:close_read_fd', fd); }
+        else { closeSync(fd); }
+        resolveClose();
+      }
       catch (error) { rejectClose(error); }
     }
     function perform(syscall, operation) {
@@ -884,6 +890,13 @@
     return new NativePromise(function (resolve) {
       if (handles === undefined) { handles = new NativeWeakMap(); }
       if (flags === undefined) { flags = 'r'; }
+      // Guest ABI values for O_RDONLY with just NOCTTY and/or NONBLOCK.
+      // Do not truncate arbitrary numbers to 32 bits, call user coercions,
+      // or rely on the guest-mutable constants object for classification.
+      if (flags === 0 || flags === 256 || flags === 2048 || flags === 2304) {
+        resolve(fileHandle(__franken_fs_read('\0fsop:open_read', path, flags), true));
+        return;
+      }
       resolve(fileHandle(openSync(path, flags, mode)));
     });
   }

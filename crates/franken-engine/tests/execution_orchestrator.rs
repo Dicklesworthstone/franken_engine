@@ -2810,6 +2810,198 @@ fn commonjs_entry_requires_relative_modules_and_keeps_builtins_bd_rff5g() {
     }
 }
 
+#[test]
+fn commonjs_checkpoint_observes_loaded_exports_and_restored_callers() {
+    let root = tempfile::tempdir().unwrap();
+    write_tree(
+        root.path(),
+        &[
+            (
+                "app.cjs",
+                r#"
+process.nextTick(() => console.log("entry", module.loaded));
+const prices = require("./lib/prices.cjs");
+console.log("got", prices.price);
+prices.price = 21;
+try { require("./bad.cjs"); } catch (e) { console.log("caught", e.message); }
+console.log("return");
+"#,
+            ),
+            (
+                "lib/prices.cjs",
+                r#"
+console.log("dep", module.loaded);
+module.exports = { price: 17 };
+process.nextTick(() => console.log("queued", module.loaded, module.exports.price, require("./tax.cjs")));
+Promise.resolve().then(() => console.log("promise", module.loaded));
+"#,
+            ),
+            ("lib/tax.cjs", "module.exports = 42;"),
+            (
+                "bad.cjs",
+                r#"process.nextTick(() => console.log("failed", module.loaded));
+throw new Error("dependency");"#,
+            ),
+        ],
+    );
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+            force_lane: Some(lane),
+            commonjs_entry: true,
+            ..OrchestratorConfig::default()
+        });
+        let result = orchestrator
+            .execute(&commonjs_entry_package(
+                root.path(),
+                &root.path().join("app.cjs"),
+                "ext-cjs-checkpoint",
+            ))
+            .unwrap_or_else(|error| panic!("{lane:?}: {error}"));
+        assert_eq!(
+            console_lines(&result),
+            [
+                "dep false",
+                "got 17",
+                "caught dependency",
+                "return",
+                "entry true",
+                "queued true 21 42",
+                "failed false",
+                "promise true"
+            ],
+            "{lane:?}"
+        );
+    }
+}
+
+#[test]
+fn synchronous_require_does_not_reenter_the_job_queue_from_a_callback() {
+    let root = tempfile::tempdir().unwrap();
+    write_tree(
+        root.path(),
+        &[
+            (
+                "app.cjs",
+                r#"
+process.nextTick(() => {
+    console.log("enter");
+    const dep = require("./outer.mjs");
+    console.log("return", dep.price);
+});
+process.nextTick(() => console.log("second"));
+"#,
+            ),
+            (
+                "outer.mjs",
+                r#"export { price } from "./inner.mjs"; console.log("outer");"#,
+            ),
+            (
+                "inner.mjs",
+                r#"
+export const price = 42;
+console.log("inner");
+process.nextTick(() => console.log("nested"));
+queueMicrotask(() => console.log("micro"));
+"#,
+            ),
+        ],
+    );
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+            force_lane: Some(lane),
+            commonjs_entry: true,
+            ..OrchestratorConfig::default()
+        });
+        let result = orchestrator
+            .execute(&commonjs_entry_package(
+                root.path(),
+                &root.path().join("app.cjs"),
+                "ext-sync-require-jobs",
+            ))
+            .unwrap_or_else(|error| panic!("{lane:?}: {error}"));
+        assert_eq!(
+            console_lines(&result),
+            [
+                "enter",
+                "inner",
+                "outer",
+                "return 42",
+                "second",
+                "nested",
+                "micro"
+            ],
+            "{lane:?}"
+        );
+    }
+}
+
+#[test]
+fn commonjs_uncaught_failure_preserves_the_first_throw_and_stops_queued_work() {
+    for (name, entry, expected) in [
+        (
+            "entry",
+            r#"process.nextTick(() => console.log("never"));
+queueMicrotask(() => console.log("never"));
+console.log("entry"); throw new Error("first-fault");"#,
+            &["entry"][..],
+        ),
+        (
+            "tick",
+            r#"process.nextTick(() => { console.log("tick"); throw new Error("first-fault"); });
+process.nextTick(() => { console.log("never"); throw new Error("second-fault"); });
+Promise.resolve().then(() => console.log("never"));"#,
+            &["tick"][..],
+        ),
+        (
+            "micro",
+            r#"queueMicrotask(() => { console.log("micro"); throw new Error("first-fault"); });
+queueMicrotask(() => console.log("never"));"#,
+            &["micro"][..],
+        ),
+        (
+            "dependency",
+            r#"try { require("./dep.cjs"); console.log("returned"); }
+catch (e) { console.log("wrong catch"); }
+process.nextTick(() => console.log("never"));"#,
+            &["returned", "job"][..],
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        write_tree(
+            root.path(),
+            &[
+                ("app.cjs", entry),
+                (
+                    "dep.cjs",
+                    r#"process.nextTick(() => { console.log("job"); throw new Error("first-fault"); });"#,
+                ),
+            ],
+        );
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+                force_lane: Some(lane),
+                commonjs_entry: true,
+                ..OrchestratorConfig::default()
+            });
+            let error = orchestrator
+                .execute(&commonjs_entry_package(
+                    root.path(),
+                    &root.path().join("app.cjs"),
+                    "ext-cjs-job-failure",
+                ))
+                .expect_err("uncaught failure")
+                .to_string();
+            assert!(error.contains("first-fault"), "{name} {lane:?}: {error}");
+            assert!(!error.contains("second-fault"), "{name} {lane:?}: {error}");
+            assert_eq!(
+                failed_console_lines(&orchestrator),
+                expected,
+                "{name} {lane:?}"
+            );
+        }
+    }
+}
+
 /// Each step of the CommonJS entry contract on its own, reported together so
 /// a failure names the step rather than only the first symptom.
 #[test]

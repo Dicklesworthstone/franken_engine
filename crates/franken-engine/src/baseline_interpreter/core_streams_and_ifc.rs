@@ -11092,7 +11092,9 @@ impl InterpreterCore {
         // nextTick, or Writable callback must not perform another host effect
         // after containment or a capability/budget denial. Return before
         // materializing scopes or draining jobs, preserving the first error.
-        // Ordinary JavaScript throws retain their existing checkpoint rules.
+        // A CommonJS entry has no caller left to catch a synchronous throw.
+        // Keep its queued jobs from running after that terminal exception.
+        // Module evaluation retains its own rejection checkpoint.
         if result.as_ref().is_err_and(Self::stops_guest_execution) {
             // Reify any deferred scope-inert leaf frame (pure internal state
             // move with zero guest code or host effects) so Tier-I matches
@@ -11107,6 +11109,9 @@ impl InterpreterCore {
             // otherwise virtual leaf activation at the same boundary so
             // callbacks observe identical scope and snapshot-budget state.
             self.materialize_scope_inert_terminal_frame()?;
+            if self.config.commonjs_entry {
+                return result;
+            }
         }
         let suspended_at_top_level_await = !self.top_level_await_resumption_contexts.is_empty();
 

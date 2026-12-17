@@ -5565,15 +5565,17 @@ impl InterpreterCore {
             return Err(err);
         }
         let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
-        let result = self.run_nested_module_execution(module, true);
+        let mut result = self.run_nested_module_execution(module, true);
+        // A synchronous dependency must return its exports before any queued
+        // work runs. Only an evaluation actually suspended on top-level await
+        // may need a checkpoint here, while it still owns the active frame.
+        if result.is_ok() && self.module_evaluation_suspended(specifier) {
+            result = self.drain_runtime_checkpoint(Some(module));
+        }
         if pushed_caller_stack {
             self.pop_suspended_caller_stack();
         }
-        let suspended = result.is_ok()
-            && self
-                .top_level_await_resumption_contexts
-                .values()
-                .any(|context| context.module_specifier == specifier);
+        let suspended = result.is_ok() && self.module_evaluation_suspended(specifier);
         let suspended_execution = if suspended {
             match self.snapshot_module_execution() {
                 Ok(execution) => Some(execution),
@@ -5625,6 +5627,12 @@ impl InterpreterCore {
             record.async_execution = Some(execution);
         }
         Ok(suspended)
+    }
+
+    fn module_evaluation_suspended(&self, specifier: &str) -> bool {
+        self.top_level_await_resumption_contexts
+            .values()
+            .any(|context| context.module_specifier == specifier)
     }
 
     pub(super) fn evaluate_cjs_ir3(
@@ -5809,20 +5817,10 @@ impl InterpreterCore {
         } else {
             result
         };
-        let result = match result {
-            // Imported code shares the execution's jobs and authority. A
-            // terminal failure must not run that shared queue before the
-            // loader restores the caller and propagates the original error.
-            Err(error) if Self::stops_guest_execution(&error) => return Err(error),
-            // Publish an ESM failure before the outer checkpoint runs jobs.
-            // A handled reaction can replace and consume the pending throw;
-            // a queued re-import must already see this module as failed.
-            Err(error @ InterpreterError::UncaughtException { .. }) if materialize_guest_errors => {
-                return Err(error);
-            }
-            result => result,
-        };
-        self.drain_runtime_checkpoint(Some(module))?;
+        // A wrapper is part of the caller's synchronous stack. Running the
+        // shared queue here would expose half-loaded exports and let a catch
+        // around require() intercept a later job's exception. Propagate the
+        // original failure before any job can replace its pending throw.
         match result {
             Ok(_) | Err(InterpreterError::Halted) => Ok(()),
             Err(err) => Err(err),
@@ -8405,11 +8403,7 @@ impl InterpreterCore {
                     )?;
                 }
             }
-            if self
-                .top_level_await_resumption_contexts
-                .values()
-                .any(|context| context.module_specifier == specifier)
-            {
+            if self.module_evaluation_suspended(&specifier) {
                 self.snapshot_module_execution().map(Some)
             } else {
                 Ok(None)

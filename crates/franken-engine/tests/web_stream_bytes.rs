@@ -209,6 +209,48 @@ const {ReadableStream}=require('stream/web');
 "#;
 
 #[test]
+fn tee_pulls_only_assimilate_promises_returned_by_guest_sources() {
+    check(
+        r#"
+const { ReadableStream } = require('node:stream/web');
+(async function () {
+  const descriptor = Object.getOwnPropertyDescriptor(Promise.prototype, 'then');
+  for (const mode of ['default', 'bytes']) {
+    let reads = 0, pulls = 0, adopted = 0, chunks = '';
+    const source = new ReadableStream({
+      type: mode === 'bytes' ? 'bytes' : undefined,
+      pull(c) {
+        pulls++;
+        if (pulls === 3) c.close();
+        else c.enqueue(new Uint8Array([pulls]));
+        return { then(resolve) { adopted++; resolve(); } };
+      }
+    });
+    const [a, b] = source.tee();
+    const left = a.getReader(), right = b.getReader();
+    Object.defineProperty(Promise.prototype, 'then', { configurable: true, get() {
+      reads++;
+      return descriptor.value;
+    } });
+    try {
+      for (let i = 0; i < 3; i++) {
+        const x = await left.read();
+        const y = await right.read();
+        chunks += (x.done ? 'X' : x.value[0]) + '/' + (y.done ? 'X' : y.value[0]) + ',';
+      }
+    } finally { Object.defineProperty(Promise.prototype, 'then', descriptor); }
+    console.log('TEE', mode, reads, pulls, adopted, chunks);
+  }
+})();
+"#,
+        &[
+            "TEE default 0 3 3 1/1,2/2,X/X,",
+            "TEE bytes 0 3 3 1/1,2/2,X/X,",
+        ],
+    );
+}
+
+#[test]
 fn byte_tee_preserves_typed_views_and_isolates_sibling_writes() {
     check(
         TEE_VIEWS,

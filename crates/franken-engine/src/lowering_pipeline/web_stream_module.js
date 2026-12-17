@@ -696,10 +696,12 @@
       return cancellation.promise;
     }
     function pullBranches(which) {
-      if (ended) return resolved();
+      // The public controller already wraps this callback. Returning a
+      // second promise would read a guest-controlled then and delay demand.
+      if (ended) return;
       if (reading) {
         if (which === 1) again1 = true; else again2 = true;
-        return resolved();
+        return;
       }
       reading = true;
       const branch = which === 1 ? first : second;
@@ -753,7 +755,6 @@
         const pending = into ? readInto(r, new Bytes(d.buffer, d.offset + d.filled, d.length - d.filled), undefined, receive) : read(r, receive);
         then(pending, undefined, function (error) { if (!ended) fail(error, false); });
       } catch (error) { fail(error, true); }
-      return resolved();
     }
     const left = create(null), right = create(null);
     left.type = 'bytes'; right.type = 'bytes';
@@ -802,8 +803,9 @@
       else if (!cancelled1 || !cancelled2) cancellation.resolve();
     }
     function pullBranches() {
-      if (ended || (cancelled1 && cancelled2)) return resolved();
-      if (reading) { readAgain = true; return resolved(); }
+      // Like the byte branch algorithm, complete without an extra thenable.
+      if (ended || (cancelled1 && cancelled2)) return;
+      if (reading) { readAgain = true; return; }
       reading = true;
       then(read(r, function (item) {
         if (item.done) { closeBranches(); return; }
@@ -826,7 +828,6 @@
           if (readAgain) pullBranches();
         });
       }), function () {}, failBranches);
-      return resolved();
     }
     function cancelBranch(which, reason) {
       if (which === 1) { cancelled1 = true; reason1 = reason; }

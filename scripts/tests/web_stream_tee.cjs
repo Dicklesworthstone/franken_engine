@@ -24,6 +24,41 @@ async function bounded(promise, name) {
   })]); } finally { clearTimeout(timer); }
 }
 const cases = [
+  ['internal pulls leave then alone and adopt every user thenable', async ({ ReadableStream: R }) => {
+    // Let the test timeout attach to this promise before observing lookups.
+    await Promise.resolve();
+    const descriptor = Object.getOwnPropertyDescriptor(Promise.prototype, 'then');
+    const observed = [];
+    for (const type of [undefined, 'bytes']) {
+      let reads = 0, pulls = 0, adopted = 0;
+      const source = new R({
+        type,
+        pull(c) {
+          if (++pulls === 3) c.close();
+          else c.enqueue(new Uint8Array([pulls]));
+          return { then(resolve) { adopted++; resolve(); } };
+        }
+      });
+      const [a, b] = source.tee();
+      const left = a.getReader(), right = b.getReader();
+      const chunks = [];
+      Object.defineProperty(Promise.prototype, 'then', { configurable: true, get() {
+        reads++;
+        return descriptor.value;
+      } });
+      try {
+        for (let i = 0; i < 3; i++) {
+          const x = await left.read(), y = await right.read();
+          chunks.push([x.done, x.value?.[0], y.done, y.value?.[0]]);
+        }
+      } finally { Object.defineProperty(Promise.prototype, 'then', descriptor); }
+      assert.deepEqual(chunks, [[false, 1, false, 1], [false, 2, false, 2],
+        [true, undefined, true, undefined]]);
+      observed.push({ reads, pulls, adopted });
+      assert.deepEqual(observed.at(-1), { reads: 0, pulls: 3, adopted: 3 });
+    }
+    return observed;
+  }],
   ['independent fast and delayed branches preserve all values', async ({ ReadableStream: R }) => {
     let calls = 0;
     const original = new R({ pull(c) { calls++; c.enqueue(calls); if (calls === 128) c.close(); } });

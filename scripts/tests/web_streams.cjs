@@ -543,20 +543,48 @@ test('invalid receiver, locked stream and invalid options never get read access'
     for(const source of [4,{pull:3},{cancel:3},{start:3}])assert.throws(()=>new api.ReadableStream(source));
   }
 });
-test('record Node 22 callback-coercion and mutable-sync-next differences, not parity', async () => {
+test('callback coercion and synchronous iterator method lookup stay observable', async () => {
   const api=candidate();
   for(const source of [{cancel:null},{start:false}]) {
     assert.doesNotThrow(()=>new reference.ReadableStream(source));
     assert.throws(()=>new api.ReadableStream(source),TypeError);
   }
+  const replacement = Error('replacement');
   function mutable(api) {
-    const iterator={n:0,next(){return {value:++this.n,done:this.n>1};},[Symbol.iterator](){return this;}};
+    let gets = 0, calls = 0;
+    const iterator = {
+      [Symbol.iterator]() { return this; },
+      get next() {
+        gets++;
+        return function () {
+          assert.equal(this, iterator);
+          return { value: ++calls, done: calls > 1 };
+        };
+      }
+    };
     const stream=api.ReadableStream.from(iterator);
-    iterator.next=()=>{throw Error('replacement');};
-    return stream;
+    const before = gets;
+    Object.defineProperty(iterator, 'next', {
+      get() { gets++; return () => { throw replacement; }; }
+    });
+    return { stream, counts: () => [before, gets, calls] };
   }
-  await assert.rejects(collect(mutable(reference)),/replacement/);
-  assert.deepEqual(await collect(mutable(api)),[1]);
+  async function checkSnapshot(run) {
+    assert.deepEqual(await collect(run.stream), [1]);
+    assert.deepEqual(run.counts(), [1, 1, 2]);
+    assert.equal(run.stream.locked, false);
+  }
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  const live = mutable(reference);
+  // Node captured next once starting in 24.21 and 26.8. Older releases
+  // called the replacement, including builds that read next at setup.
+  if ((major === 24 && minor >= 21) || (major === 26 && minor >= 8) || major > 26) {
+    await checkSnapshot(live);
+  } else {
+    await assert.rejects(collect(live.stream), error => error === replacement);
+    assert.equal(live.counts()[2], 0);
+  }
+  await checkSnapshot(mutable(api));
 });
 test('byte streams transfer queued bytes while default streams reject BYOB readers', async () => {
   await both(async api => {

@@ -265,6 +265,38 @@ Promise.all([failed,complete]).then(function(values){
 }
 
 #[test]
+fn from_sync_captures_next_once_before_first_pull() {
+    let source = r#"
+const { ReadableStream } = require('node:stream/web');
+let gets = 0, calls = 0;
+const iterator = {
+  [Symbol.iterator]() { return this; },
+  get next() {
+    gets++;
+    return function () {
+      if (this !== iterator) throw Error('receiver');
+      calls++;
+      return { value: calls, done: calls > 1 };
+    };
+  }
+};
+const stream = ReadableStream.from(iterator);
+const before = gets;
+Object.defineProperty(iterator, 'next', { get() { gets++; throw Error('replacement'); } });
+(async () => {
+  const values = [];
+  try {
+    for await (const value of stream) values.push(value);
+    console.log('snapshot', before, gets, calls, values.join(','), stream.locked);
+  } catch(e) { console.log('rejected', e.message, before, gets, calls); }
+})();
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(run(source, lane), ["snapshot 1 1 2 1 false"]);
+    }
+}
+
+#[test]
 fn from_sync_records_preserve_values_getter_order_and_completed_value_observation() {
     let source = r#"
 const {ReadableStream} = require('stream/web');

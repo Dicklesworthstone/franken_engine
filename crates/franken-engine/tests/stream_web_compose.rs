@@ -57,6 +57,30 @@ promises.pipeline(R.from(['alpha', 'beta']), reusable,
 "#;
 
 #[test]
+fn nested_web_stages_preserve_the_bridges_individual_chunks() {
+    let source = r#"
+const s = require('node:stream');
+const { TransformStream } = require('node:stream/web');
+const input = [], output = [];
+function stage(suffix) {
+  return new TransformStream({transform(chunk, controller) {
+    if (suffix === '3') input.push(String(chunk));
+    controller.enqueue(String(chunk) + suffix);
+  }});
+}
+const inner = s.compose(stage('1'), stage('2'));
+const outer = s.compose(inner, stage('3'));
+s.promises.pipeline(s.Readable.from(['a','b']), outer,
+  new s.Writable({write(chunk, encoding, done) {output.push(String(chunk));done();}})
+).then(() => console.log('nested', input.join('|'), output.join('|')),
+  e => console.log('rejected', e.name, e.message));
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(run(source, lane), ["nested a12|b12 a123|b123"]);
+    }
+}
+
+#[test]
 fn reusable_web_chain_uses_the_existing_pipeline_and_protected_globals() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         assert_eq!(

@@ -62,15 +62,16 @@ group('mixed Node and Web transforms preserve order and flush before EOF', async
 group('record byte batching differences for chunk-dependent nested transforms', async()=>{
   async function run(s) {
     const inner=s.compose(transform(x=>String(x)+'1'),transform(x=>String(x)+'2'));
-    const outer=s.compose(inner,transform(x=>String(x)+'3'));
+    const input=[];
+    const outer=s.compose(inner,transform(x=>{input.push(String(x));return String(x)+'3';}));
     const seen=[];await s.promises.pipeline(s.Readable.from(['a','b']),outer,
-      new s.Writable({write(x,e,cb){seen.push(String(x));cb();}}));return seen.join('');
+      new s.Writable({write(x,e,cb){seen.push(String(x));cb();}}));return {input,seen};
   }
-  // Byte streams need not keep write boundaries. Node coalesces the two
-  // inner byte chunks here; the bridge's one-chunk demand does not. Record
-  // both literal observations rather than calling this a parity pass.
-  assert.equal(await run(node),'a12b123');
-  assert.equal(await run(candidate()),'a123b123');
+  // 22/24 coalesce the two inner writes. 26 and the bridge preserve them.
+  const separate={input:['a12','b12'],seen:['a123','b123']};
+  const coalesced={input:['a12b12'],seen:['a12b123']};
+  assert.deepEqual(await run(node),Number(process.versions.node.split('.')[0]) >= 26 ? separate : coalesced);
+  assert.deepEqual(await run(candidate()),separate);
 });
 group('nested byte transforms preserve chunk-independent output in a real pipeline', async()=>{
   assert.equal(await both(async s=>{

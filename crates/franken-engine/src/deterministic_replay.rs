@@ -278,9 +278,9 @@ impl Default for DeterministicEventWitness {
 }
 
 impl DeterministicEventWitness {
-    const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+    pub(crate) const SEED: u64 = 0xcbf2_9ce4_8422_2325;
     /// Odd, so each step is a bijection of the digest for a given word.
-    const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+    pub(crate) const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 
     fn validate(&self) -> Result<(), ReplayError> {
         if self.event_count == 0 && self.digest != Self::SEED {
@@ -295,7 +295,7 @@ impl DeterministicEventWitness {
     /// `digest` for a given word, so two streams that differ in a single
     /// word always end in different digests.
     #[inline(always)]
-    fn mix(digest: u64, word: u64) -> u64 {
+    pub(crate) const fn mix(digest: u64, word: u64) -> u64 {
         let product = (digest ^ word).wrapping_mul(Self::MULTIPLIER);
         product ^ (product >> 32)
     }

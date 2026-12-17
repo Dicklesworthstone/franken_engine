@@ -31,7 +31,7 @@ use super::{HeapObject, InterpreterCore, ObjectId, RuntimePropertyKey, ScopeBind
 pub(super) const SHAPE_ID_UNVERIFIED: u32 = 0;
 
 /// Exact constant multiplier of `DeterministicEventWitness::mix`.
-const WITNESS_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+const WITNESS_MULTIPLIER: u64 = DeterministicEventWitness::MULTIPLIER;
 
 /// Pre-encoded words for `NondeterminismSource::PropertyResolution` (`"property_resolution"`,
 /// 19 bytes -> 1 big-endian length word + 3 little-endian padded payload words).
@@ -49,9 +49,8 @@ const fn precompute_source_words() -> [u64; 4] {
 }
 
 #[inline(always)]
-fn witness_mix(digest: u64, word: u64) -> u64 {
-    let product = (digest ^ word).wrapping_mul(WITNESS_MULTIPLIER);
-    product ^ (product >> 32)
+const fn witness_mix(digest: u64, word: u64) -> u64 {
+    DeterministicEventWitness::mix(digest, word)
 }
 
 #[inline(always)]
@@ -152,9 +151,9 @@ pub(super) fn fold_own_string_property_found_mode(
         WitnessMode::CanonicalPropertyResolution => {
             fold_own_string_property_found(witness, key, object_id);
         }
-        WitnessMode::ComposableV1 => witness.fold_composable(|event| {
-            fold_own_string_property_found(event, key, object_id);
-        }),
+        WitnessMode::ComposableV1 => {
+            witness.append_composable(composable_own_string_digest(key, object_id));
+        }
     }
 }
 
@@ -188,9 +187,9 @@ pub(super) fn fold_own_index_property_found_mode(
         WitnessMode::CanonicalPropertyResolution => {
             fold_own_index_property_found(witness, index, object_id);
         }
-        WitnessMode::ComposableV1 => witness.fold_composable(|event| {
-            fold_own_index_property_found(event, index, object_id);
-        }),
+        WitnessMode::ComposableV1 => {
+            witness.append_composable(own_index_digest(index, object_id, composable_own_prefix));
+        }
     }
 }
 
@@ -237,86 +236,58 @@ pub(super) fn fold_string_property_found_at_depth(
     }
 }
 
-/// Fold a found own string property resolution (`depth == 0`) using a stack
-/// buffer when it fits (99.9% of JS keys), with zero heap allocations.
-///
-/// For short keys (`<= 12` bytes, covering the vast majority of JS property
-/// identifiers), pre-mixes the constant 16-byte `"property_found:k"` prefix
-/// and unrolls the 3..=6 tail words straight-line without 128-byte buffer
-/// zeroing or chunk-loop overhead.
-#[inline]
-pub(super) fn fold_own_string_property_found(
-    witness: &mut DeterministicEventWitness,
-    key: &str,
-    object_id: ObjectId,
-) {
-    if key.len() <= 12 {
-        let mut tail = [0u8; 48];
-        tail[0] = b'e';
-        tail[1] = b'y';
-        tail[2] = b'=';
-        let key_bytes = key.as_bytes();
-        let mut pos = 3 + key_bytes.len();
-        tail[3..pos].copy_from_slice(key_bytes);
-        let mid = b",object_id=";
-        tail[pos..pos + mid.len()].copy_from_slice(mid);
-        pos += mid.len();
-        pos = write_u32_decimal(&mut tail, pos, object_id.0);
-        let suffix = b",depth=0";
-        tail[pos..pos + suffix.len()].copy_from_slice(suffix);
-        pos += suffix.len();
-
-        let total_len = (16 + pos) as u64;
-        let mut digest = witness.digest;
-        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[0]);
-        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
-        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[2]);
-        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[3]);
-        digest = witness_mix(digest, u64::from_le_bytes(total_len.to_be_bytes()));
-        digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD0);
-        digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD1);
-        // Shortest tail ("ey=,object_id=0,depth=0") is 23 bytes (3 words);
-        // longest (12-byte key + u32::MAX) is 44 bytes (6 words).
-        let (words, _) = tail.as_chunks::<8>();
-        digest = witness_mix(digest, u64::from_le_bytes(words[0]));
-        digest = witness_mix(digest, u64::from_le_bytes(words[1]));
-        digest = witness_mix(digest, u64::from_le_bytes(words[2]));
-        if pos > 24 {
-            digest = witness_mix(digest, u64::from_le_bytes(words[3]));
-            if pos > 32 {
-                digest = witness_mix(digest, u64::from_le_bytes(words[4]));
-                if pos > 40 {
-                    digest = witness_mix(digest, u64::from_le_bytes(words[5]));
-                }
-            }
-        }
-        witness.digest = digest;
-        witness.event_count = witness.event_count.saturating_add(1);
-        return;
-    }
-    fold_string_property_found_at_depth(witness, key, object_id, 0);
-}
-
-/// Constant first 16 bytes of `"property_found:key=..."` pre-packed as two
-/// little-endian `u64` witness words so `fold_own_index_property_found` skips
-/// copying and re-reading the static prefix on every dynamic array read.
+/// The first 16 bytes of every found-property event.
 const PROP_FOUND_PREFIX_WORD0: u64 = u64::from_le_bytes(*b"property");
 const PROP_FOUND_PREFIX_WORD1: u64 = u64::from_le_bytes(*b"_found:k");
 
-/// Fold a found own canonical array index resolution (`depth == 0`) entirely
-/// on the stack (zero allocations), pre-mixing the constant 16-byte prefix and
-/// unrolling the 3..=6 tail words without loop/tail-copy overhead.
-#[inline]
-pub(super) fn fold_own_index_property_found(
-    witness: &mut DeterministicEventWitness,
-    index: u32,
+#[inline(always)]
+const fn own_prefix(mut digest: u64, tail_len: usize) -> u64 {
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[0]);
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[2]);
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[3]);
+    digest = witness_mix(
+        digest,
+        u64::from_le_bytes(((16 + tail_len) as u64).to_be_bytes()),
+    );
+    digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD0);
+    witness_mix(digest, PROP_FOUND_PREFIX_WORD1)
+}
+
+// The tail is "ey=<key>,object_id=<u32>,depth=0". Indices fit the same
+// bound as short UTF-8 keys. Count bytes here, including an empty key.
+const SHORT_KEY_BYTES: usize = 12;
+const MIN_OWN_TAIL: usize = b"ey=,object_id=0,depth=0".len();
+const MAX_OWN_TAIL: usize = MIN_OWN_TAIL + SHORT_KEY_BYTES + 9;
+
+// A composable event starts at the same seed every time. Only its length
+// affects these seven words. Canonical mode instead starts at the running
+// digest, so it always evaluates own_prefix against the actual prior event.
+#[inline(always)]
+fn composable_own_prefix(len: usize) -> u64 {
+    const PREFIXES: [u64; MAX_OWN_TAIL - MIN_OWN_TAIL + 1] = {
+        let mut table = [0; MAX_OWN_TAIL - MIN_OWN_TAIL + 1];
+        let mut i = 0;
+        while i < table.len() {
+            table[i] = own_prefix(DeterministicEventWitness::SEED, MIN_OWN_TAIL + i);
+            i += 1;
+        }
+        table
+    };
+    PREFIXES[len - MIN_OWN_TAIL]
+}
+
+/// Exactly the same tail words for canonical and independently seeded events.
+/// The key writer and prefix selection specialize at the call site.
+#[inline(always)]
+fn short_own_digest(
     object_id: ObjectId,
-) {
+    write_key: impl FnOnce(&mut [u8]) -> usize,
+    prefix: impl FnOnce(usize) -> u64,
+) -> u64 {
     let mut tail = [0u8; 48];
-    tail[0] = b'e';
-    tail[1] = b'y';
-    tail[2] = b'=';
-    let mut pos = write_u32_decimal(&mut tail, 3, index);
+    tail[..3].copy_from_slice(b"ey=");
+    let mut pos = 3 + write_key(&mut tail[3..3 + SHORT_KEY_BYTES]);
     let mid = b",object_id=";
     tail[pos..pos + mid.len()].copy_from_slice(mid);
     pos += mid.len();
@@ -325,18 +296,7 @@ pub(super) fn fold_own_index_property_found(
     tail[pos..pos + suffix.len()].copy_from_slice(suffix);
     pos += suffix.len();
 
-    let total_len = (16 + pos) as u64;
-    let mut digest = witness.digest;
-    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[0]);
-    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
-    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[2]);
-    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[3]);
-    digest = witness_mix(digest, u64::from_le_bytes(total_len.to_be_bytes()));
-    digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD0);
-    digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD1);
-    // Shortest tail ("ey=0,object_id=0,depth=0") is 24 bytes (3 full words);
-    // longest ("ey=4294967295,object_id=4294967295,depth=0") is 42 bytes (6 words).
-    // Trailing bytes past `pos` in `tail` are already zero-padded.
+    let mut digest = prefix(pos);
     let (words, _) = tail.as_chunks::<8>();
     digest = witness_mix(digest, u64::from_le_bytes(words[0]));
     digest = witness_mix(digest, u64::from_le_bytes(words[1]));
@@ -350,7 +310,57 @@ pub(super) fn fold_own_index_property_found(
             }
         }
     }
-    witness.digest = digest;
+    digest
+}
+
+#[inline]
+fn short_string_digest(key: &str, object_id: ObjectId, prefix: impl FnOnce(usize) -> u64) -> u64 {
+    short_own_digest(
+        object_id,
+        |dst| {
+            dst[..key.len()].copy_from_slice(key.as_bytes());
+            key.len()
+        },
+        prefix,
+    )
+}
+
+#[inline]
+fn composable_own_string_digest(key: &str, object_id: ObjectId) -> u64 {
+    if key.len() <= SHORT_KEY_BYTES {
+        return short_string_digest(key, object_id, composable_own_prefix);
+    }
+    let mut event = DeterministicEventWitness::default();
+    fold_string_property_found_at_depth(&mut event, key, object_id, 0);
+    event.digest
+}
+
+#[inline]
+pub(super) fn fold_own_string_property_found(
+    witness: &mut DeterministicEventWitness,
+    key: &str,
+    object_id: ObjectId,
+) {
+    if key.len() <= SHORT_KEY_BYTES {
+        witness.digest = short_string_digest(key, object_id, |len| own_prefix(witness.digest, len));
+        witness.event_count = witness.event_count.saturating_add(1);
+    } else {
+        fold_string_property_found_at_depth(witness, key, object_id, 0);
+    }
+}
+
+#[inline]
+fn own_index_digest(index: u32, object_id: ObjectId, prefix: impl FnOnce(usize) -> u64) -> u64 {
+    short_own_digest(object_id, |dst| write_u32_decimal(dst, 0, index), prefix)
+}
+
+#[inline]
+pub(super) fn fold_own_index_property_found(
+    witness: &mut DeterministicEventWitness,
+    index: u32,
+    object_id: ObjectId,
+) {
+    witness.digest = own_index_digest(index, object_id, |len| own_prefix(witness.digest, len));
     witness.event_count = witness.event_count.saturating_add(1);
 }
 
@@ -442,6 +452,9 @@ impl PropertyWitnessWords {
             WitnessMode::CanonicalPropertyResolution => {
                 Self::for_string_at_depth(key, object_id, depth)
             }
+            WitnessMode::ComposableV1 if depth == 0 => {
+                Self::Composable(composable_own_string_digest(key, object_id))
+            }
             WitnessMode::ComposableV1 => {
                 Self::for_string_at_depth(key, object_id, depth).into_composable()
             }
@@ -460,7 +473,9 @@ impl PropertyWitnessWords {
                 fast_index_key_word(index),
             ),
             WitnessMode::CanonicalPropertyResolution => Self::for_own_index(index, object_id),
-            WitnessMode::ComposableV1 => Self::for_own_index(index, object_id).into_composable(),
+            WitnessMode::ComposableV1 => {
+                Self::Composable(own_index_digest(index, object_id, composable_own_prefix))
+            }
         }
     }
 
@@ -1974,6 +1989,53 @@ mod tests {
                     cached_compact, str_compact,
                     "cached compact diagnostic index witness mismatch for idx={idx} oid={oid:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn own_property_witness_matches_serialized_events_in_both_full_modes() {
+        let mut keys: Vec<String> = (0..=13).map(|n| "x".repeat(n)).collect();
+        keys.extend(["é浙🙂xyz", "\0,object_id=", "😄😄😄!", &"λ".repeat(80)].map(String::from));
+        let mut numbers = vec![0, u32::MAX - 1, u32::MAX];
+        for n in 0..=9 {
+            let power = 10u32.pow(n);
+            numbers.extend([power - 1, power, power + 1]);
+        }
+        for mode in [
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::ComposableV1,
+        ] {
+            let mut reference = DeterministicEventWitness::default();
+            let mut direct = reference;
+            let mut cached = reference;
+            for &id in &numbers {
+                let owner = ObjectId(id);
+                for (key, index) in keys
+                    .iter()
+                    .map(|s| (s.clone(), None))
+                    .chain(numbers.iter().map(|&i| (i.to_string(), Some(i))))
+                {
+                    let payload = format!("property_found:key={key},object_id={id},depth=0");
+                    let encode = |event: &mut DeterministicEventWitness| {
+                        event.fold(NondeterminismSource::PropertyResolution, payload.as_bytes());
+                    };
+                    if mode == WitnessMode::ComposableV1 {
+                        reference.fold_composable(encode);
+                    } else {
+                        encode(&mut reference);
+                    }
+                    let words = if let Some(i) = index {
+                        fold_own_index_property_found_mode(mode, &mut direct, i, owner);
+                        PropertyWitnessWords::for_own_index_mode(mode, i, owner)
+                    } else {
+                        fold_own_string_property_found_mode(mode, &mut direct, &key, owner);
+                        PropertyWitnessWords::for_own_string_mode(mode, &key, owner)
+                    };
+                    words.fold_into(&mut cached);
+                    assert_eq!(direct, reference, "direct {mode:?} {payload}");
+                    assert_eq!(cached, reference, "cached {mode:?} {payload}");
+                }
             }
         }
     }

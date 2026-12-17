@@ -811,6 +811,36 @@ impl DenseElems {
         *self = Self::PackedF64(floats, 0);
     }
 
+    /// A numeric prefix that gains a nonnumeric element already needs wide
+    /// tags, but it need not allocate a deque. Preserve the live prefix for
+    /// the edit (including elements it will return) and ignore shifted slots.
+    #[inline]
+    fn widen_numeric_for_tagged_edit(&mut self, next_len: usize) {
+        let len = self.dense_len();
+        if len.max(next_len) > INLINE_DENSE_WORDS {
+            self.widen_to_packed_val();
+            return;
+        }
+        let mut tags = [TaggedVal::UNDEFINED; INLINE_DENSE_WORDS];
+        match self {
+            Self::PackedSmi(values, head) => {
+                for (slot, &n) in tags.iter_mut().zip(&values[*head as usize..]) {
+                    *slot = TaggedVal::from_smi(n);
+                }
+            }
+            Self::PackedF64(values, head) => {
+                for (slot, &n) in tags.iter_mut().zip(&values[*head as usize..]) {
+                    *slot = tag_packed_f64(n);
+                }
+            }
+            _ => unreachable!("only numeric arrays widen to inline tags"),
+        }
+        *self = Self::InlineVal {
+            len: len as u8,
+            tags,
+        };
+    }
+
     /// Monotonically widen to a tagged deque, preserving the live prefix.
     fn widen_to_packed_val(&mut self) {
         let prev = std::mem::take(self);
@@ -867,6 +897,9 @@ impl DenseElems {
     #[inline]
     fn push_inline_tag(&mut self, tag: TaggedVal) {
         debug_assert!(tag.as_side_table().is_none());
+        if matches!(self, Self::PackedSmi(..) | Self::PackedF64(..)) {
+            self.widen_numeric_for_tagged_edit(self.dense_len() + 1);
+        }
         match self {
             Self::Empty => {
                 let mut tags = [TaggedVal::UNDEFINED; INLINE_DENSE_WORDS];
@@ -945,7 +978,8 @@ impl DenseElems {
             Self::InlineVal { .. } | Self::PackedVal(_) => {}
             Self::Sparse => return Err(value),
         }
-        if matches!(self, Self::Empty | Self::InlineVal { .. })
+        if !matches!(self, Self::PackedVal(_))
+            && self.dense_len() < INLINE_DENSE_WORDS
             && let Some(tag) = try_encode_lossless_inline_tagged(&value)
         {
             self.push_inline_tag(tag);
@@ -1000,14 +1034,21 @@ impl DenseElems {
                     return Ok(prev);
                 }
             }
-            Self::InlineVal { tags, .. } => {
-                if let Some(tag) = try_encode_lossless_inline_tagged(&value) {
-                    let old = std::mem::replace(&mut tags[idx], tag);
-                    return Ok(decode_tagged_with_overflow(old, &[]));
-                }
-            }
-            Self::PackedVal(_) => {}
+            Self::InlineVal { .. } | Self::PackedVal(_) => {}
             Self::Empty | Self::Sparse => return Err(value),
+        }
+        if !matches!(self, Self::PackedVal(_))
+            && self.dense_len() <= INLINE_DENSE_WORDS
+            && let Some(tag) = try_encode_lossless_inline_tagged(&value)
+        {
+            if !matches!(self, Self::InlineVal { .. }) {
+                self.widen_numeric_for_tagged_edit(self.dense_len());
+            }
+            let Self::InlineVal { tags, .. } = self else {
+                unreachable!("live tags fit the carrier")
+            };
+            let old = std::mem::replace(&mut tags[idx], tag);
+            return Ok(decode_tagged_with_overflow(old, &[]));
         }
         let p = self.tagged_deque();
         let live = p.live_overflow;
@@ -1297,8 +1338,23 @@ impl DenseElems {
             }
             return Ok(Vec::new());
         }
+        let new_len = len - delete + items.len();
+        if matches!(self, Self::PackedSmi(..))
+            && items
+                .iter()
+                .any(|v| !matches!(v, Value::Int(n) if i32::try_from(*n).is_ok()))
+        {
+            if items.iter().all(|v| value_as_packed_f64(v).is_some()) {
+                self.widen_smi_to_f64();
+            } else {
+                self.widen_numeric_for_tagged_edit(new_len);
+            }
+        } else if matches!(self, Self::PackedF64(..))
+            && items.iter().any(|v| value_as_packed_f64(v).is_none())
+        {
+            self.widen_numeric_for_tagged_edit(new_len);
+        }
         if let Self::InlineVal { len: count, tags } = self {
-            let new_len = len - delete + items.len();
             let mut inserted = [TaggedVal::UNDEFINED; INLINE_DENSE_WORDS];
             if new_len <= tags.len()
                 && items.iter().zip(&mut inserted).all(|(value, slot)| {
@@ -1320,21 +1376,6 @@ impl DenseElems {
                 *count = new_len as u8;
                 return Ok(removed);
             }
-            self.widen_to_packed_val();
-        }
-        if matches!(self, Self::PackedSmi(..))
-            && items
-                .iter()
-                .any(|v| !matches!(v, Value::Int(n) if i32::try_from(*n).is_ok()))
-        {
-            if items.iter().all(|v| value_as_packed_f64(v).is_some()) {
-                self.widen_smi_to_f64();
-            } else {
-                self.widen_to_packed_val();
-            }
-        } else if matches!(self, Self::PackedF64(..))
-            && items.iter().any(|v| value_as_packed_f64(v).is_none())
-        {
             self.widen_to_packed_val();
         }
         let removed = match self {
@@ -4966,6 +5007,134 @@ mod tests {
         props.truncate_dense_indices(0);
         assert_eq!(props.dense_elems_estimated_bytes(), 0);
         assert_eq!(props.shift_dense_index_values(0), None);
+    }
+
+    #[test]
+    fn dense_elems_short_numeric_prefix_widens_at_the_live_head() {
+        use super::super::ObjectId;
+        let id = ObjectId(17);
+        for (prefix, delta) in [
+            ([Value::Int(-4), Value::Int(i64::from(i32::MAX))], 16),
+            ([Value::Int(7), Value::Float(Float64::new(-0.0))], 8),
+            (
+                [
+                    Value::Float(Float64::new(0.25)),
+                    Value::Int(MAX_SAFE_INTEGER),
+                ],
+                8,
+            ),
+        ] {
+            let mut props = ObjectProperties::new();
+            props.insert_index(0, Value::Int(99));
+            props.insert_index(1, prefix[0].clone());
+            props.insert_index(2, prefix[1].clone());
+            assert_eq!(props.shift_dense_index_values(3), Some(Value::Int(99)));
+            assert!(matches!(
+                &props.dense_elems,
+                DenseElems::PackedSmi(_, 1) | DenseElems::PackedF64(_, 1)
+            ));
+            let _ = props.view();
+            let old = props.estimated_bytes();
+            assert_eq!(old + delta, 24);
+            assert_eq!(props.dense_elems.predict_inline_json_push(2), Some(delta));
+            assert_eq!(
+                props.append_inline_json_tag(2, TaggedVal::from_object_id(id)),
+                Some((old, 24))
+            );
+            assert!(!props.is_materialized_view_cached());
+            assert!(matches!(
+                props.dense_elems,
+                DenseElems::InlineVal { len: 3, .. }
+            ));
+            assert_eq!(props.get_index_value(2), Some(Value::Object(id)));
+            let mut roots = vec![];
+            props.dense_elems.visit_gc_roots_with(
+                &mut roots,
+                |roots, tag| roots.extend(tag.as_object_id()),
+                |_, _| panic!("unneeded side table"),
+            );
+            assert_eq!(roots, [id]);
+            assert_eq!(props.insert_index(3, Value::Bool(true)), None);
+            assert!(matches!(props.dense_elems, DenseElems::PackedVal(_)));
+            assert_eq!(props.estimated_bytes(), 32);
+            for (i, original) in prefix.iter().enumerate() {
+                let value = props.get_index_value(i as u32).unwrap();
+                assert_eq!(&value, original);
+                if let Value::Float(f) = original {
+                    assert!(matches!(value, Value::Float(n) if n.0.to_bits() == f.0.to_bits()));
+                }
+            }
+            assert_eq!(props.get_index_value(2), Some(Value::Object(id)));
+            assert_eq!(props.get_index_value(3), Some(Value::Bool(true)));
+        }
+    }
+
+    #[test]
+    fn dense_elems_short_numeric_edits_keep_exact_variants_and_spill_only_when_needed() {
+        let mut dense = DenseElems::Empty;
+        dense.push_value(Value::Int(0)).unwrap();
+        dense.push_value(Value::Int(-31)).unwrap();
+        assert_eq!(dense.predict_push_delta(&Value::str("inline")), Some(16));
+        dense.push_value(Value::str("inline")).unwrap();
+        assert!(matches!(dense, DenseElems::InlineVal { len: 3, .. }));
+        assert_eq!(dense.estimated_bytes(), 24);
+        assert_eq!(dense.pop_value(), Some(Value::str("inline")));
+        assert_eq!(dense.take_value(true), Some(Value::Int(0)));
+        assert_eq!(dense.get_value(0), Some(Value::Int(-31)));
+        assert_eq!(dense.kind(), DenseElementKind::PackedVal);
+
+        let mut dense = DenseElems::Empty;
+        dense.push_value(Value::Int(2)).unwrap();
+        dense.push_value(Value::Int(8)).unwrap();
+        let integral_float = Value::Float(Float64::new(1.0));
+        assert_eq!(dense.overwrite_delta(1, &integral_float), (0, 8));
+        assert_eq!(
+            dense.set_existing_value(1, integral_float.clone()),
+            Ok(Value::Int(8))
+        );
+        assert!(matches!(dense, DenseElems::InlineVal { len: 2, .. }));
+        assert_eq!(dense.get_value(1), Some(integral_float));
+        assert_eq!(dense.estimated_bytes(), 16);
+        let long = Value::str("retained outside the tag");
+        let expected = 16 + 32 + InterpreterCore::estimate_value_bytes(&long);
+        assert_eq!(dense.set_existing_value(0, long.clone()), Ok(Value::Int(2)));
+        assert!(matches!(dense, DenseElems::PackedVal(_)));
+        assert_eq!(dense.estimated_bytes(), expected);
+        assert_eq!(dense.get_value(0), Some(long));
+        assert!(
+            matches!(dense.get_value(1), Some(Value::Float(f)) if f.0.to_bits() == 1_f64.to_bits())
+        );
+    }
+
+    #[test]
+    fn dense_elems_short_numeric_splice_preserves_signed_zero_and_nan() {
+        for (bits, inline) in [
+            ((-0.0_f64).to_bits(), true),
+            (CANONICAL_NAN_BITS, true),
+            (CANONICAL_NAN_BITS | 23, false),
+        ] {
+            let mut props = ObjectProperties::new();
+            props.insert_index(0, Value::Int(-1));
+            props.insert_index(1, Value::Float(Float64(f64::from_bits(bits))));
+            props.insert_index(2, Value::Int(7));
+            let insert = vec![Value::Null];
+            let before = props.estimated_bytes();
+            let (old, next) = props.dense_splice_delta(3, 0, 1, &insert).unwrap();
+            assert_eq!(
+                props.splice_dense_index_values(3, 0, 1, insert).unwrap(),
+                [Value::Int(-1)]
+            );
+            assert_eq!(props.estimated_bytes(), before - old + next);
+            assert_eq!(
+                matches!(props.dense_elems, DenseElems::InlineVal { .. }),
+                inline
+            );
+            assert_eq!(props.get_index_value(0), Some(Value::Null));
+            assert!(
+                matches!(props.get_index_value(1), Some(Value::Float(n)) if n.0.to_bits() == bits)
+            );
+            assert_eq!(props.get_index_value(2), Some(Value::Int(7)));
+        }
     }
 
     #[test]

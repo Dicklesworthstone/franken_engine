@@ -3191,12 +3191,29 @@ fn hydration_element_factory(client: &ReactClientBuild) -> Option<(String, &'sta
     None
 }
 
+/// The bootstrap and the embedded data must agree on every field known
+/// before publication. The final hydration hash also covers the bootstrap
+/// itself, so only the index can embed it and bind it to the container.
+fn hydration_metadata(client: &ReactClientBuild, ssr: &ReactSsrBuild) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": REACT_HYDRATION_BUILD_SCHEMA_VERSION,
+        "container_id": HYDRATION_CONTAINER_ID,
+        "entry_asset": client.entry_asset,
+        "bootstrap_asset": HYDRATION_BOOTSTRAP_ASSET,
+        "client_graph_hash": client.graph_hash.to_hex(),
+        "ssr_graph_hash": ssr.graph_hash.to_hex(),
+        "html_hash": ssr.html_hash.to_hex(),
+        "rendered_root_kind": ssr.rendered_root_kind,
+        "rendered_element_count": ssr.rendered_element_count,
+    })
+}
+
 fn generate_hydration_bootstrap(
     client: &ReactClientBuild,
     ssr: &ReactSsrBuild,
 ) -> BuildResult<String> {
     let entry_literal = js_string(&format!("./{}", client.entry_asset))?;
-    let container_literal = js_string(HYDRATION_CONTAINER_ID)?;
+    let metadata = hydration_metadata(client, ssr);
     let has_react_dom_client = client.import_map.contains_key("react-dom/client");
     let element_factory = hydration_element_factory(client);
     let mut code = String::new();
@@ -3215,27 +3232,14 @@ fn generate_hydration_bootstrap(
             js_string(specifier)?
         ));
     }
-    code.push_str(&format!(
-        "export const HYDRATION_CONTAINER_ID = {container_literal};\n"
-    ));
-    code.push_str(&format!(
-        "export const EXPECTED_CLIENT_GRAPH_HASH = {};\n",
-        js_string(&client.graph_hash.to_hex())?
-    ));
-    code.push_str(&format!(
-        "export const EXPECTED_SSR_GRAPH_HASH = {};\n",
-        js_string(&ssr.graph_hash.to_hex())?
-    ));
-    code.push_str(&format!(
-        "export const EXPECTED_HTML_HASH = {};\n",
-        js_string(&ssr.html_hash.to_hex())?
-    ));
-    code.push_str(&format!(
-        "const SSR_ROOT_KIND = {};\n",
-        js_string(&ssr.rendered_root_kind)?
-    ));
+    code.push_str(&format!("const EXPECTED_HANDOFF = {metadata};\n"));
     code.push_str(
-        r#"export function readHydrationPayload(doc) {
+        r#"export const HYDRATION_CONTAINER_ID = EXPECTED_HANDOFF.container_id;
+export const EXPECTED_CLIENT_GRAPH_HASH = EXPECTED_HANDOFF.client_graph_hash;
+export const EXPECTED_SSR_GRAPH_HASH = EXPECTED_HANDOFF.ssr_graph_hash;
+export const EXPECTED_HTML_HASH = EXPECTED_HANDOFF.html_hash;
+const SSR_ROOT_KIND = EXPECTED_HANDOFF.rendered_root_kind;
+export function readHydrationPayload(doc) {
   const targetDoc = doc || (typeof document !== "undefined" ? document : null);
   if (!targetDoc) {
     throw new Error("Hydration bootstrap requires a DOM document");
@@ -3250,7 +3254,8 @@ fn generate_hydration_bootstrap(
     throw new Error("Missing hydration container #" + HYDRATION_CONTAINER_ID);
   }
   const attrHash = container.getAttribute("data-franken-hydration-hash");
-  if (attrHash !== payload.hydration_hash) {
+  if (!payload || typeof attrHash !== "string" ||
+      attrHash !== payload.hydration_hash || !/^[0-9a-f]{64}$/.test(attrHash)) {
     throw new Error("Hydration container hash mismatch: DOM does not match manifest");
   }
   if (
@@ -3259,6 +3264,16 @@ fn generate_hydration_bootstrap(
     payload.html_hash !== EXPECTED_HTML_HASH
   ) {
     throw new Error("Hydration payload graph hashes do not match client bootstrap");
+  }
+  if (
+    payload.schema_version !== EXPECTED_HANDOFF.schema_version ||
+    payload.container_id !== HYDRATION_CONTAINER_ID ||
+    payload.entry_asset !== EXPECTED_HANDOFF.entry_asset ||
+    payload.bootstrap_asset !== EXPECTED_HANDOFF.bootstrap_asset ||
+    payload.rendered_root_kind !== SSR_ROOT_KIND ||
+    payload.rendered_element_count !== EXPECTED_HANDOFF.rendered_element_count
+  ) {
+    throw new Error("Hydration payload metadata does not match client bootstrap");
   }
   return { container: container, payload: payload, entry: entryModule };
 }
@@ -3323,19 +3338,9 @@ fn generate_hydration_index_html(
     }))
     .map_err(serialization_error)?;
     let inline_map = escape_inline_script_json(&import_map);
-    let payload = serde_json::to_string(&serde_json::json!({
-        "schema_version": REACT_HYDRATION_BUILD_SCHEMA_VERSION,
-        "container_id": HYDRATION_CONTAINER_ID,
-        "entry_asset": client.entry_asset,
-        "bootstrap_asset": HYDRATION_BOOTSTRAP_ASSET,
-        "client_graph_hash": client.graph_hash.to_hex(),
-        "ssr_graph_hash": ssr.graph_hash.to_hex(),
-        "html_hash": ssr.html_hash.to_hex(),
-        "hydration_hash": hydration_hash.to_hex(),
-        "rendered_root_kind": ssr.rendered_root_kind,
-        "rendered_element_count": ssr.rendered_element_count,
-    }))
-    .map_err(serialization_error)?;
+    let mut metadata = hydration_metadata(client, ssr);
+    metadata["hydration_hash"] = hydration_hash.to_hex().into();
+    let payload = serde_json::to_string(&metadata).map_err(serialization_error)?;
     let inline_payload = escape_inline_script_json(&payload);
     let bootstrap_url = HYDRATION_BOOTSTRAP_ASSET
         .replace('&', "&amp;")
@@ -7439,6 +7444,46 @@ export default h("output", null, [bounded, invalid, forged, after === "<b>7:true
         assert_eq!(built.rendered_html, "<output>true|true|true|true</output>");
     }
 
+    // Keep the emitted page and its bootstrap coupled, including on the
+    // interpreter-only component selection probes below.
+    fn append_hydration_page(probe: &mut String, hydration: &ReactHydrationBuild) {
+        let payload = hydration
+            .index_html
+            .split_once(r#"<script id="__FRANKEN_HYDRATION_DATA__" type="application/json">"#)
+            .and_then(|(_, tail)| tail.split_once("</script>"))
+            .expect("embedded hydration payload")
+            .0;
+        let attr = hydration
+            .index_html
+            .split_once("data-franken-hydration-hash=\"")
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .expect("hydration container hash")
+            .0;
+        let bootstrap = hydration
+            .bootstrap_code
+            .lines()
+            .filter(|line| !line.starts_with("import "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("export const ", "const ")
+            .replace("export function ", "function ");
+        probe.push_str(&bootstrap);
+        probe.push_str(&format!(
+            r#"
+const data = {{ textContent: {} }};
+const container = {{ getAttribute(name) {{
+  return name === "data-franken-hydration-hash" ? {} : null;
+}} }};
+const doc = {{ getElementById(id) {{
+  if (id === "__FRANKEN_HYDRATION_DATA__") return data;
+  return id === "root" ? container : null;
+}} }};
+"#,
+            js_string(payload).unwrap(),
+            js_string(attr).unwrap(),
+        ));
+    }
+
     #[test]
     fn react_hydration_bootstrap_constructs_wrapped_named_render_instead_of_calling_app() {
         let (_dir, mut config) = fixture(&[(
@@ -7466,37 +7511,34 @@ export function App() { throw new Error("wrong entry selected"); }
         assert_eq!(hydration.ssr.rendered_html, "<b>7</b>");
         hydration.verify_integrity().unwrap();
 
-        let bootstrap = hydration
-            .bootstrap_code
-            .lines()
-            .filter(|line| !line.starts_with("import "))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .replace("export const ", "const ")
-            .replace("export function ", "function ");
         let mut probe = String::from(
             r#"
 const document = undefined;
 const selected = { marker: "wrapped" };
 const entryModule = { render: selected, App: () => { throw new Error("wrong App"); } };
 function createElement(type, props) { return { type: type, props: props }; }
-function hydrateRoot(container, element) { return element; }
+let calls = 0;
+function hydrateRoot(container, element) { calls++; return element; }
 "#,
         );
-        probe.push_str(&bootstrap);
+        append_hydration_page(&mut probe, &hydration);
         probe.push_str(
             r#"
-const payload = {
-  hydration_hash: "probe", client_graph_hash: EXPECTED_CLIENT_GRAPH_HASH,
-  ssr_graph_hash: EXPECTED_SSR_GRAPH_HASH, html_hash: EXPECTED_HTML_HASH
-};
-const doc = { getElementById(id) {
-  return id === "__FRANKEN_HYDRATION_DATA__"
-    ? { textContent: JSON.stringify(payload) }
-    : { getAttribute() { return "probe"; } };
-} };
+const original = data.textContent;
+let rejected = 0;
+for (const field of ["schema_version", "container_id", "entry_asset", "bootstrap_asset",
+                     "rendered_root_kind", "rendered_element_count"]) {
+  const stale = JSON.parse(original);
+  stale[field] = null;
+  data.textContent = JSON.stringify(stale);
+  try { hydrateApplication(doc); } catch (error) {
+    if (error.message === "Hydration payload metadata does not match client bootstrap") rejected++;
+  }
+}
+data.textContent = original;
 const hydrated = hydrateApplication(doc);
-String(hydrated.type === selected && Object.keys(hydrated.props).length === 0);
+String(hydrated.type === selected && Object.keys(hydrated.props).length === 0 &&
+       calls === 1 && rejected === 6);
 "#,
         );
         let result = crate::HybridRouter::default()
@@ -7977,14 +8019,6 @@ export default class Page extends React.Component {
         assert_eq!(hydration.ssr.rendered_root_kind, "function_component");
         assert_eq!(hydration.ssr.rendered_html, "<b>class</b>");
         hydration.verify_integrity().unwrap();
-        let bootstrap = hydration
-            .bootstrap_code
-            .lines()
-            .filter(|line| !line.starts_with("import "))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .replace("export const ", "const ")
-            .replace("export function ", "function ");
         let mut probe = String::from(
             r#"
 const document = undefined;
@@ -7997,18 +8031,9 @@ function createElement(type, props) { return { type: type, props: props }; }
 function hydrateRoot(container, element) { return element; }
 "#,
         );
-        probe.push_str(&bootstrap);
+        append_hydration_page(&mut probe, &hydration);
         probe.push_str(
             r#"
-const payload = {
-  hydration_hash: "probe", client_graph_hash: EXPECTED_CLIENT_GRAPH_HASH,
-  ssr_graph_hash: EXPECTED_SSR_GRAPH_HASH, html_hash: EXPECTED_HTML_HASH
-};
-const doc = { getElementById(id) {
-  return id === "__FRANKEN_HYDRATION_DATA__"
-    ? { textContent: JSON.stringify(payload) }
-    : { getAttribute() { return "probe"; } };
-} };
 const hydrated = hydrateApplication(doc);
 String(hydrated.type === Selected && Object.keys(hydrated.props).length === 0);
 "#,
@@ -8036,14 +8061,6 @@ export default Page;
         );
         let hydration = build_react_hydration(&config).expect("factory-free class handoff");
         assert_eq!(hydration.ssr.rendered_html, "class");
-        let bootstrap = hydration
-            .bootstrap_code
-            .lines()
-            .filter(|line| !line.starts_with("import "))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .replace("export const ", "const ")
-            .replace("export function ", "function ");
         let mut probe = String::from(
             r#"
 const document = undefined;
@@ -8054,18 +8071,9 @@ const entryModule = { default: Selected };
 function hydrateRoot() { throw new Error("unexpected hydration"); }
 "#,
         );
-        probe.push_str(&bootstrap);
+        append_hydration_page(&mut probe, &hydration);
         probe.push_str(
             r#"
-const payload = {
-  hydration_hash: "probe", client_graph_hash: EXPECTED_CLIENT_GRAPH_HASH,
-  ssr_graph_hash: EXPECTED_SSR_GRAPH_HASH, html_hash: EXPECTED_HTML_HASH
-};
-const doc = { getElementById(id) {
-  return id === "__FRANKEN_HYDRATION_DATA__"
-    ? { textContent: JSON.stringify(payload) }
-    : { getAttribute() { return "probe"; } };
-} };
 let refused = false;
 try { hydrateApplication(doc); } catch (error) {
   refused = error.message.indexOf("Class component hydration requires") === 0;

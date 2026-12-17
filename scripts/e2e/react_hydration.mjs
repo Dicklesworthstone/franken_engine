@@ -176,19 +176,46 @@ for (const { asset_path } of report.hydration_build.client.modules) {
 const distributions = ["react", "react-dom"].map(name =>
   readFileSync(join(modules, name, "umd", name + ".production.min.js"), "utf8")
 ).join("\n");
+const published = output("index.html");
+const marker = '<script id="__FRANKEN_HYDRATION_DATA__" type="application/json">';
+const start = published.indexOf(marker) + marker.length;
+const end = published.indexOf("</script>", start);
+assert.ok(start >= marker.length && end > start);
+const original = JSON.parse(published.slice(start, end));
+const graphMismatch = "Hydration payload graph hashes do not match client bootstrap";
+const metadataMismatch = "Hydration payload metadata does not match client bootstrap";
+const containerMismatch = "Hydration container hash mismatch: DOM does not match manifest";
+const changes = [
+  ["client_graph_hash", original.ssr_graph_hash, graphMismatch],
+  ["ssr_graph_hash", original.html_hash, graphMismatch],
+  ["html_hash", original.client_graph_hash, graphMismatch],
+  ["hydration_hash", original.html_hash, containerMismatch],
+  ["schema_version", "other", metadataMismatch],
+  ["container_id", "other", metadataMismatch],
+  ["entry_asset", original.bootstrap_asset, metadataMismatch],
+  ["bootstrap_asset", original.entry_asset, metadataMismatch],
+  ["rendered_root_kind", "named_app", metadataMismatch],
+  ["rendered_element_count", original.rendered_element_count + 1, metadataMismatch],
+  ["invalid_hash_pair", "z".repeat(64), containerMismatch],
+];
+const refusals = [];
 const browser = await chromium.launch();
 try {
-  for (const mismatch of [false, true]) {
+  for (const [field, replacement] of [[null], ...changes]) {
     const page = await browser.newPage({
       userAgent: "franken_engine-agent (+https://github.com/Dicklesworthstone/franken_engine)",
     });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript({ content: distributions });
-    let html = output("index.html");
-    if (mismatch) {
-      html = html.replace('"client_graph_hash":"', '"client_graph_hash":"wrong-');
-      assert.notEqual(html, output("index.html"));
+    let html = published;
+    if (field === "invalid_hash_pair") {
+      html = published.replaceAll(original.hydration_hash, replacement);
+      assert.equal(html.split(replacement).length, 3);
+    } else if (field) {
+      assert.notEqual(original[field], replacement, field);
+      html = published.slice(0, start) +
+        JSON.stringify({ ...original, [field]: replacement }) + published.slice(end);
     }
     await page.route("**/*", route => {
       const url = new URL(route.request().url());
@@ -197,16 +224,18 @@ try {
       if (!assets.has(url.pathname)) return route.abort();
       return route.fulfill({ contentType: "text/javascript", body: assets.get(url.pathname) });
     });
-    const rejection = mismatch && page.waitForEvent("pageerror");
     await page.goto(origin);
     // The production UMD file shipped in react-dom@18.3.1 embeds its build revision.
     assert.deepEqual(await page.evaluate(() => [React.version, ReactDOM.version]),
       ["18.3.1", "18.3.1-next-f1338f8080-20240426"]);
-    if (mismatch) {
-      await rejection;
-      assert.deepEqual(errors, ["Hydration payload graph hashes do not match client bootstrap"]);
+    const button = page.locator("button");
+    await button.click();
+    if (field) {
+      // An exception after hydration is too late. Rejected pages keep
+      // the original server DOM with no live click handler.
+      refusals.push([field, errors.slice(), await button.textContent(),
+        await page.evaluate(() => window.original === document.querySelector("input"))]);
     } else {
-      await page.locator("button").click();
       // The click reveals the client hook result. DOM attributes alone can
       // still contain the original server ID after a hydration mismatch.
       await page.waitForFunction(() => document.querySelector("button").textContent === window.original.id);
@@ -217,7 +246,8 @@ try {
     }
     await page.close();
   }
-  console.log("PASS", React.version, browser.version(), expected);
+  assert.deepEqual(refusals, changes.map(([field, , error]) => [field, [error], "Show ID", true]));
+  console.log("PASS", React.version, browser.version(), expected, "rejected", refusals.length);
 } finally {
   await browser.close();
 }

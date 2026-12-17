@@ -3512,17 +3512,11 @@ impl Ir4Module {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let value = self.canonical_value();
-        let bytes = deterministic_serde::encode_value(&value);
-        deterministic_serde::drop_canonical_value_iteratively(value);
-        bytes
+        canonical::ir4_bytes(self)
     }
 
     pub fn content_hash(&self) -> ContentHash {
-        let value = self.canonical_value();
-        let hash = deterministic_serde::hash_value(&value);
-        deterministic_serde::drop_canonical_value_iteratively(value);
-        hash
+        canonical::ir4_hash(self)
     }
 }
 

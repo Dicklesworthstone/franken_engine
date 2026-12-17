@@ -437,6 +437,106 @@ fn assert_module_matches_reference(module: &Ir3Module) {
 }
 
 #[test]
+fn streamed_ir4_preserves_each_event_and_decision_in_capture_order() {
+    use crate::ir_contract::{
+        ExecutionOutcome, HostcallDecisionRecord, WitnessEvent, WitnessEventKind,
+    };
+
+    let kinds = [
+        WitnessEventKind::HostcallDispatched,
+        WitnessEventKind::CapabilityChecked,
+        WitnessEventKind::ExceptionRaised,
+        WitnessEventKind::GcTriggered,
+        WitnessEventKind::ExecutionCompleted,
+        WitnessEventKind::FlowLabelChecked,
+        WitnessEventKind::DeclassificationRequested,
+        WitnessEventKind::ContainmentAction,
+    ];
+    let mut trace = Ir4Module::new(ContentHash::compute(b"executed"), "");
+    for (count, outcome) in [
+        (0, ExecutionOutcome::Completed),
+        (1, ExecutionOutcome::Exception),
+        (7, ExecutionOutcome::Timeout),
+        (8, ExecutionOutcome::Halted),
+        (1025, ExecutionOutcome::Contained),
+    ] {
+        trace.outcome = outcome;
+        trace.duration_ticks = u64::MAX;
+        trace.instructions_executed = 1 << 32;
+        trace.header.source_hash = (count != 1).then_some(trace.executed_ir3_hash);
+        trace.header.source_label = "π\0".repeat(count);
+        if count != 0 {
+            trace
+                .active_specialization_ids
+                .push(format!("pass/{count}"));
+        }
+        for i in trace.events.len()..count {
+            let seq = u64::try_from(i).unwrap();
+            let instruction_index = u32::MAX - u32::try_from(i).unwrap();
+            trace.events.push(WitnessEvent {
+                seq,
+                kind: kinds[i % kinds.len()],
+                instruction_index,
+                payload_hash: ContentHash::compute(&seq.to_le_bytes()),
+                timestamp_tick: seq + 11,
+            });
+            if i % 3 == 0 {
+                trace.hostcall_decisions.push(HostcallDecisionRecord {
+                    seq,
+                    capability: CapabilityTag(format!("read.δ/{seq}")),
+                    allowed: i % 2 == 0,
+                    instruction_index,
+                });
+            }
+        }
+        let owned = trace.canonical_value();
+        let reference = encode_value(&owned);
+        let actual = trace.canonical_bytes();
+        assert_eq!(actual, reference);
+        assert_eq!(trace.content_hash(), ContentHash::compute(&reference));
+        assert_eq!(decode_value(&actual).expect("canonical IR4"), owned);
+    }
+}
+
+#[test]
+fn contained_ir4_matches_independent_big_endian_wire_vector() {
+    use crate::ir_contract::{
+        ExecutionOutcome, HostcallDecisionRecord, IrSchemaVersion, WitnessEvent, WitnessEventKind,
+    };
+
+    // Frozen schema and external SHA-256 over sorted, length-prefixed UTF-8
+    // keys and tagged values. Includes a NUL and a non-BMP capability.
+    let mut trace = Ir4Module::new(ContentHash::from_bytes([0xf1; 32]), "€\0.js");
+    trace.header.schema_version = IrSchemaVersion {
+        major: 0,
+        minor: 16,
+        patch: 0,
+    };
+    trace.outcome = ExecutionOutcome::Contained;
+    trace.duration_ticks = 255;
+    trace.instructions_executed = 254;
+    trace.active_specialization_ids = vec!["z".to_owned(), "a".to_owned()];
+    trace.events.push(WitnessEvent {
+        seq: 1,
+        instruction_index: u32::MAX,
+        timestamp_tick: u64::MAX,
+        kind: WitnessEventKind::ContainmentAction,
+        payload_hash: ContentHash::from_bytes([0x93; 32]),
+    });
+    trace.hostcall_decisions.push(HostcallDecisionRecord {
+        seq: 9,
+        capability: CapabilityTag("fs:📁".to_owned()),
+        allowed: false,
+        instruction_index: 10,
+    });
+    let expected = "6884ece47a78ed0969a0a82e61c77aa00e97e273ab6401aec29a5b9a4911d0e3";
+    let wire = trace.canonical_bytes();
+    assert_eq!(wire.len(), 678);
+    assert_eq!(ContentHash::compute(&wire).to_hex(), expected);
+    assert_eq!(trace.content_hash().to_hex(), expected);
+}
+
+#[test]
 fn streamed_ir1_and_ir2_match_owned_bytes_across_hash_blocks() {
     use crate::ir_contract::{EffectBoundary, Ir1Literal, Ir2Op};
 

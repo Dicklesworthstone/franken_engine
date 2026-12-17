@@ -5037,7 +5037,7 @@ impl ExecutionOrchestrator {
         );
         let cx_effect_gate = Arc::new(CxEffectGate::from_context(&execution_cx));
         let host_effect_cx_cost_ms = self.host_effect_cx_cost_ms;
-        let pipeline_result = (|| -> Result<OrchestratorResult, PendingPostCellFailure> {
+        let pipeline_result = (|| -> Result<_, PendingPostCellFailure> {
             // Step 3: Register extension in containment executor and bind any
             // live host-I/O network-revocation handle so containment actions
             // (Sandbox without network / Suspend / Terminate / Quarantine)
@@ -5496,10 +5496,8 @@ impl ExecutionOrchestrator {
                 }
                 .into());
             }
-            let exec_result = routed.result;
+            let mut exec_result = routed.result;
             let execution_value = format!("{}", exec_result.value);
-            let completion_label = exec_result.completion_label.clone();
-            let console_output = exec_result.console_output.clone();
             let dropped_console_entries = exec_result.dropped_console_entries;
             let exit_code = exec_result.exit_code;
             let instructions_executed = exec_result.instructions_executed;
@@ -5517,7 +5515,7 @@ impl ExecutionOrchestrator {
                 &lowering_output.ir3,
                 adaptive_routing_context.ir3_content_hash,
                 &source_label,
-                &exec_result,
+                &mut exec_result,
             )?;
 
             // Step 7: Assess risk.
@@ -5570,6 +5568,10 @@ impl ExecutionOrchestrator {
             // The ledger transition is committed only after containment and
             // execution-cell close both succeed, so a later lifecycle failure
             // cannot advance the chain while discarding its portable receipt.
+            // The sealed witness stays immutable until the result is
+            // published. Bind the replay index to the same digest as the
+            // signed entry without hashing the entire trace a second time.
+            let ir4_witness_hash = ir4_witness.content_hash();
             let (validated_batch, evidence_compression_certificate, evidence_compression_status) =
                 self.phase_record_evidence(EvidenceRecordInput {
                     trace_id: &trace_id,
@@ -5581,7 +5583,7 @@ impl ExecutionOrchestrator {
                     exec: &exec_result,
                     update: &update_result,
                     ir3_schedule_cost,
-                    ir4_witness_hash: ir4_witness.content_hash(),
+                    ir4_witness_hash,
                     adaptive_routing_decision: &adaptive_routing_decision,
                     adaptive_router_summary: adaptive_router_summary.as_ref(),
                     adaptive_router_update_status,
@@ -5633,7 +5635,7 @@ impl ExecutionOrchestrator {
                 }
             };
 
-            Ok(OrchestratorResult {
+            let result = OrchestratorResult {
                 extension_id: package.extension_id.clone(),
                 trace_id: trace_id.clone(),
                 decision_id: decision_id.clone(),
@@ -5644,8 +5646,8 @@ impl ExecutionOrchestrator {
                 lane,
                 lane_reason,
                 execution_value,
-                completion_label,
-                console_output,
+                completion_label: exec_result.completion_label,
+                console_output: exec_result.console_output,
                 dropped_console_entries,
                 exit_code,
                 instructions_executed,
@@ -5681,10 +5683,11 @@ impl ExecutionOrchestrator {
                 host_effect_journal: Vec::new(),
                 cx_effect_receipts: Vec::new(),
                 imported_module_hashes,
-                nondeterminism_trace: exec_result.nondeterminism_trace.clone(),
+                nondeterminism_trace: exec_result.nondeterminism_trace,
                 ir4_witness,
                 epoch: self.config.epoch,
-            })
+            };
+            Ok((result, ir4_witness_hash))
         })();
 
         // Synchronize extension-host `Cx` effect budget consumption back into
@@ -5729,8 +5732,10 @@ impl ExecutionOrchestrator {
         let cell_events = cell.drain_events();
 
         match (pipeline_result, close_result) {
-            (Ok(mut result), Ok(finalize_result)) => {
-                if let Err(storage_error) = self.persist_replay_index_entry(&result) {
+            (Ok((mut result, ir4_witness_hash)), Ok(finalize_result)) => {
+                if let Err(storage_error) =
+                    self.persist_replay_index_entry(&result, ir4_witness_hash)
+                {
                     let uncommitted_evidence_chain = self
                         .build_uncommitted_evidence_chain_evidence(
                             result.evidence_entries.clone(),
@@ -5818,7 +5823,7 @@ impl ExecutionOrchestrator {
                 self.last_failed_trace_id = None;
                 Ok(result)
             }
-            (Ok(result), Err(close_error)) => {
+            (Ok((result, _)), Err(close_error)) => {
                 let uncommitted_evidence_chain = self.build_uncommitted_evidence_chain_evidence(
                     result.evidence_entries,
                     result.evidence_chain_receipt,
@@ -6886,7 +6891,7 @@ impl ExecutionOrchestrator {
         ir3: &Ir3Module,
         ir3_hash: ContentHash,
         source_label: &str,
-        exec: &ExecutionResult,
+        exec: &mut ExecutionResult,
     ) -> Result<Ir4Module, OrchestratorError> {
         debug_assert_eq!(ir3_hash, ir3.content_hash());
         let mut witness = Ir4Module::new(ir3_hash, source_label);
@@ -6898,7 +6903,9 @@ impl ExecutionOrchestrator {
             None | Some(HookAction::Allow) => ExecutionOutcome::Completed,
             Some(_) => ExecutionOutcome::Contained,
         };
-        witness.events = exec.witness_events.clone();
+        // The witness owns the trace from this point on. Risk and evidence
+        // computation still need the hostcall decisions on the lane result.
+        witness.events = std::mem::take(&mut exec.witness_events);
         witness.hostcall_decisions = exec.hostcall_decisions.clone();
         witness.instructions_executed = exec.instructions_executed;
         // Logical ticks, not wall-clock: the interpreter stamps every witness
@@ -6980,6 +6987,7 @@ impl ExecutionOrchestrator {
     fn persist_replay_index_entry(
         &mut self,
         result: &OrchestratorResult,
+        ir4_witness_hash: ContentHash,
     ) -> Result<(), OrchestratorError> {
         let ctx = EventContext::new(
             &result.trace_id,
@@ -6989,7 +6997,7 @@ impl ExecutionOrchestrator {
         .map_err(|err| OrchestratorError::WitnessSealing {
             detail: format!("replay-index persistence: invalid event context: {err}"),
         })?;
-        let ir4_hash_hex = result.ir4_witness.content_hash().to_hex();
+        let ir4_hash_hex = ir4_witness_hash.to_hex();
         let payload = serde_json::to_vec(&serde_json::json!({
             "extension_id": result.extension_id,
             "trace_id": result.trace_id,
@@ -9646,6 +9654,50 @@ mod tests {
         ExtensionPackage {
             source: source.to_string(),
             ..simple_package()
+        }
+    }
+
+    #[test]
+    fn signed_ir4_commitment_matches_replay_index_and_returned_witness() {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+                force_lane: Some(lane),
+                ..OrchestratorConfig::default()
+            });
+            let mut previous_hash = None;
+            for source in [
+                "console.log(42);",
+                "process.nextTick(() => console.log(7));",
+            ] {
+                let result = orchestrator
+                    .execute(&package_with_source(source))
+                    .expect("execute");
+                assert!(!result.ir4_witness.events.is_empty());
+                let wire =
+                    crate::deterministic_serde::encode_value(&result.ir4_witness.canonical_value());
+                let digest = ContentHash::compute(&wire).to_hex();
+                assert_ne!(previous_hash.as_ref(), Some(&digest));
+                let entry = &result.evidence_entries[0];
+                entry
+                    .verify_with_trusted_identity(&orchestrator.evidence_verification_identity())
+                    .expect("signed entry");
+                assert_eq!(entry.metadata["ir4_witness_hash"], digest);
+                let context =
+                    EventContext::new(&result.trace_id, &result.decision_id, &entry.policy_id)
+                        .expect("read context");
+                let key = format!("runs/{}", result.trace_id);
+                let stored = orchestrator
+                    .storage_adapter_mut()
+                    .get(StoreKind::ReplayIndex, &key, &context)
+                    .expect("query replay index")
+                    .expect("committed trace");
+                let payload: serde_json::Value =
+                    serde_json::from_slice(&stored.value).expect("replay payload");
+                assert_eq!(payload["trace_id"], result.trace_id);
+                assert_eq!(payload["ir4_witness_hash"], digest);
+                assert_eq!(stored.metadata["ir4_witness_hash"], digest);
+                previous_hash = Some(digest);
+            }
         }
     }
 

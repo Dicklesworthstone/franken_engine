@@ -1,4 +1,4 @@
-//! Borrowed canonical IR1, IR2 and IR3 encoding. The owned `canonical_value` representation
+//! Borrowed canonical IR1 through IR4 encoding. The owned `canonical_value` representation
 //! remains the reference for byte-for-byte differential tests.
 //!
 //! Bundle profiles in bd-9vouw.382 attributed 20.5% of a run to canonical IR
@@ -7,7 +7,7 @@
 
 use super::{
     Ir1Literal, Ir1Module, Ir1Op, Ir1PropertyKey, Ir2Module, Ir3FunctionDesc, Ir3Instruction,
-    Ir3Module, RegRange, ResolvedBinding, ScopeId, ScopeNode,
+    Ir3Module, Ir4Module, RegRange, ResolvedBinding, ScopeId, ScopeNode,
 };
 use crate::deterministic_serde::{CanonicalSink, CanonicalValue, CanonicalWriter};
 use crate::hash_tiers::ContentHash;
@@ -975,6 +975,64 @@ pub(super) fn module_bytes(module: &Ir3Module) -> Vec<u8> {
 pub(super) fn module_hash(module: &Ir3Module) -> ContentHash {
     let mut writer = CanonicalWriter::hasher();
     write_module(&mut writer, module);
+    writer.finish_hash()
+}
+
+// A trace can contain many more events than the source has instructions.
+// Stream them in capture order, with each map in canonical key order.
+fn write_ir4<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, module: &Ir4Module) {
+    writer.map_header(8);
+    writer.key("active_specialization_ids");
+    write_array(writer, &module.active_specialization_ids, |w, id| {
+        w.string(id)
+    });
+    writer.key("duration_ticks");
+    writer.u64(module.duration_ticks);
+    writer.key("events");
+    write_array(writer, &module.events, |w, event| {
+        w.map_header(5);
+        w.key("instruction_index");
+        w.u64(u64::from(event.instruction_index));
+        w.key("kind");
+        w.string(event.kind.as_str());
+        w.key("payload_hash");
+        w.bytes(event.payload_hash.as_bytes());
+        w.key("seq");
+        w.u64(event.seq);
+        w.key("timestamp_tick");
+        w.u64(event.timestamp_tick);
+    });
+    writer.key("executed_ir3_hash");
+    writer.bytes(module.executed_ir3_hash.as_bytes());
+    writer.key("header");
+    writer.value(&module.header.canonical_value());
+    writer.key("hostcall_decisions");
+    write_array(writer, &module.hostcall_decisions, |w, decision| {
+        w.map_header(4);
+        w.key("allowed");
+        w.boolean(decision.allowed);
+        w.key("capability");
+        w.string(&decision.capability.0);
+        w.key("instruction_index");
+        w.u64(u64::from(decision.instruction_index));
+        w.key("seq");
+        w.u64(decision.seq);
+    });
+    writer.key("instructions_executed");
+    writer.u64(module.instructions_executed);
+    writer.key("outcome");
+    writer.string(module.outcome.as_str());
+}
+
+pub(super) fn ir4_bytes(module: &Ir4Module) -> Vec<u8> {
+    let mut writer = CanonicalWriter::new();
+    write_ir4(&mut writer, module);
+    writer.finish()
+}
+
+pub(super) fn ir4_hash(module: &Ir4Module) -> ContentHash {
+    let mut writer = CanonicalWriter::hasher();
+    write_ir4(&mut writer, module);
     writer.finish_hash()
 }
 

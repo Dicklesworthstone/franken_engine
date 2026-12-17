@@ -143,11 +143,34 @@ bytes[bytes.length-2]=195;bytes[bytes.length-1]=169;
 results.push(isAscii(bytes),isUtf8(bytes));
 console.log(results.join(','));
 """
+        self.check_default_budget_replay(source, "true,true,false,false,false,true")
+
+    def test_event_iterator_handoffs_at_default_budget_and_replay(self):
+        source = """const E = require('events');
+const e = new E(), marker = {kept: true};
+const it = E.on(e, 'data', {close: ['end']});
+(async () => {
+  let sum = 0;
+  for (let i = 0; i < 512; i++) {
+    const wait = it.next();
+    e.emit('data', i, marker, undefined);
+    const item = await wait;
+    if (item.done || item.value[0] !== i || item.value[1] !== marker ||
+        item.value[2] !== undefined) throw Error('handoff');
+    sum += item.value[0];
+  }
+  e.emit('end');
+  console.log(sum, (await it.next()).done, e.listenerCount('data'), e.listenerCount('error'));
+})().catch(error => console.log('FAIL', error.message));
+"""
+        self.check_default_budget_replay(source, "130816 true 0 0")
+
+    def check_default_budget_replay(self, source, expected):
         for target in ("node22", "node24", "node26"):
             with self.subTest(target=target):
                 name = target + ".cjs"
                 report = self.execute(name, source, "--node-builtins", target, goal="commonjs")
-                self.check_output(report, "true,true,false,false,false,true")
+                self.check_output(report, expected)
                 self.assertLessEqual(report["instructions_executed"], 100000)
                 self.invoke("replay", "run", "--mode", "strict", "--trace", name + ".json",
                             "--out", target + "-replay.json")

@@ -158,10 +158,12 @@ for (let i = 0; i < 65; i++) e.emit('data', i);
   console.log(sum, calls.join(':'), e.eventNames().length);
 })().catch(error => console.log('FAIL', error.message));
 "#;
-const REENTRY_EXPECTED: &str = r#"8385 pause:resume 0"#;
+// A synchronous producer must observe a fresh pause before resume returns.
+// Node delivers the same FIFO but does not signal that second crossing.
+const REENTRY_EXPECTED: &str = r#"8385 pause:resume:pause:resume 0"#;
 
 #[test]
-fn resume_can_produce_without_nested_pause_transitions() {
+fn resume_pauses_a_synchronous_refill_at_the_next_high_watermark() {
     assert_events(REENTRY_SOURCE, REENTRY_EXPECTED);
 }
 
@@ -173,15 +175,77 @@ e.resume = () => { calls.push('resume'); if (++attempts === 1) throw error; };
 const it = E.on(e, 'data', {highWaterMark: 1, lowWaterMark: 2});
 for (let i = 0; i < 3; i++) e.emit('data', i);
 (async () => {
-  const first = await it.next(); let same = false;
-  try { await it.next(); } catch (failure) { same = failure === error; }
+  const first = await it.next(); let same = false, middle = 'missing';
+  try { middle = (await it.next()).value[0]; } catch (failure) { same = failure === error; }
   const last = await it.next(); await it.return();
   console.log(first.value[0], same, last.value[0], attempts, calls.join(':'), e.eventNames().length);
+  let terminal = false;
+  try { await it.next(); } catch (failure) { terminal = failure === error; }
+  console.log(middle, terminal, (await it.next()).done);
 })().catch(error => console.log('FAIL', error.message));
 "#;
-const RESUME_ERROR_EXPECTED: &str = r#"0 true 2 2 pause:resume:resume 0"#;
+const RESUME_ERROR_EXPECTED: &str = r#"0 false 2 1 pause:resume 0
+1 true true"#;
 
 #[test]
-fn failed_resume_retains_paused_state_for_retry() {
+fn failed_resume_delivers_the_reserved_item_before_the_terminal_error() {
     assert_events(RESUME_ERROR_SOURCE, RESUME_ERROR_EXPECTED);
+}
+
+const PENDING_SOURCE: &str = r#"
+'use strict';
+const E = require('events'), e = new E(), fault = new Error('stop'), waits = [], calls = [];
+let it;
+function read() {
+  waits.push(it.next().then(x => x.done ? 'done' : x.value === null ? 'empty' : x.value[0], reason => {
+    if (reason !== fault) throw reason;
+    return 'failure';
+  }));
+}
+e.pause = () => {
+  calls.push('pause');
+  read(); read(); read(); read();
+  calls.push('paused');
+};
+e.resume = () => { calls.push('resume'); if (calls.includes('paused')) throw fault; };
+it = E.on(e, 'data', {highWaterMark:1, lowWaterMark:1});
+e.emit('data', 1); e.emit('data', 2);
+(async () => {
+  await it.return();
+  console.log((await Promise.all(waits)).join(':'), calls.join(':'), (await it.next()).done, e.eventNames().length);
+})().catch(err => console.log('FAIL', err.message));
+"#;
+const PENDING_EXPECTED: &str = r#"1:2:failure:done pause:paused:resume true 0"#;
+
+#[test]
+fn failed_resume_rejects_only_the_oldest_unserved_waiter_after_reentrant_reads() {
+    assert_events(PENDING_SOURCE, PENDING_EXPECTED);
+}
+
+const RESOLUTION_SOURCE: &str = r#"
+const E = require('events'), e = new E(), it = E.on(e, 'data');
+(async () => {
+  const first = it.next(), second = it.next(), third = it.next();
+  let calls = 0;
+  Object.defineProperty(Object.prototype, 'then', {
+    configurable: true,
+    get() {
+      if (this.done === false && this.value[0] === 1 && calls++ === 0) {
+        e.emit('data', 2);
+        e.emit('data', 3);
+      }
+    },
+  });
+  try { e.emit('data', 1); }
+  finally { delete Object.prototype.then; }
+  await it.return();
+  console.log(calls, (await first).value[0], (await second).value[0], (await third).value[0],
+              (await it.next()).done, e.eventNames().length);
+})().catch(err => console.log('FAIL', err.message));
+"#;
+const RESOLUTION_EXPECTED: &str = r#"1 1 2 3 true 0"#;
+
+#[test]
+fn result_then_getter_delivers_nested_emissions_to_the_next_waiters() {
+    assert_events(RESOLUTION_SOURCE, RESOLUTION_EXPECTED);
 }

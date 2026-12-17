@@ -6,6 +6,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { compileFunction } = require('node:vm');
 const { performance } = require('node:perf_hooks');
 const native = require('node:events');
 const nativeOnce = native.once;
@@ -18,8 +19,8 @@ function load(text) {
   for (const [name, value] of [['defaultMaxListeners', 10], ['captureRejections', false]]) {
     Object.defineProperty(AdapterEmitter, name, { value, writable: true, configurable: true });
   }
-  return new Function('__franken_events_constructor', '__franken_events_once',
-    '__franken_events_add_abort_listener', 'return ' + text)(
+  return compileFunction('return ' + text, ['__franken_events_constructor', '__franken_events_once',
+    '__franken_events_add_abort_listener'])(
     () => AdapterEmitter, nativeOnce, native.addAbortListener);
 }
 const candidate = load(source);
@@ -83,7 +84,9 @@ async function testPublicAPI() {
       }
     }
   }
-  await compare('pause/resume with reentrant production across chunks', async E => {
+  // A synchronous refill must see the second high watermark before resume
+  // returns. Check Node's missed transition as well as the bounded facade.
+  for (const E of [native, candidate]) {
     const e = new E, calls = [], values = [];
     let resumed = false;
     e.pause = () => calls.push('pause');
@@ -99,9 +102,11 @@ async function testPublicAPI() {
     for (let i = 0; i < 130; i++) values.push((await it.next()).value[0]);
     await it.return();
     assert.deepEqual(values, Array.from({ length: 130 }, (_, i) => i));
-    return [values, calls, e.eventNames()];
-  });
-  await compare('throwing resume is retried by the next read', async E => {
+    assert.deepEqual(calls, E === native ? ['pause', 'resume'] : ['pause', 'resume', 'pause', 'resume']);
+    assert.deepEqual(e.eventNames(), []);
+    checks++;
+  }
+  for (const E of [native, candidate]) {
     const e = new E, calls = [], failure = new Error('resume failed');
     e.pause = () => calls.push('pause');
     let attempts = 0;
@@ -112,14 +117,30 @@ async function testPublicAPI() {
     const it = E.on(e, 'data', { highWaterMark: 1, lowWaterMark: 2 });
     for (let i = 0; i < 3; i++) e.emit('data', i);
     const first = await it.next();
-    let same = false;
-    try { await it.next(); } catch (error) { same = error === failure; }
+    let middle, readError, terminal;
+    try { middle = await it.next(); } catch (error) { readError = error; }
     const last = await it.next();
     await it.return();
-    assert.equal(same, true, 'original exception preserved');
-    assert.equal(attempts, 2, 'resume retried, not permanently suppressed');
-    return [first, same, last, calls, e.eventNames()];
-  });
+    try { await it.next(); } catch (error) { terminal = error; }
+    assert.deepEqual(first, { value: [0], done: false });
+    assert.deepEqual(last, { value: [2], done: false });
+    if (E === native) {
+      assert.equal(readError, failure);
+      assert.equal(middle, undefined);
+      assert.equal(terminal, undefined);
+      assert.equal(attempts, 2);
+      assert.deepEqual(calls, ['pause', 'resume', 'resume']);
+    } else {
+      assert.equal(readError, undefined);
+      assert.deepEqual(middle, { value: [1], done: false });
+      assert.equal(terminal, failure);
+      assert.equal(attempts, 1);
+      assert.deepEqual(calls, ['pause', 'resume']);
+    }
+    assert.deepEqual(await it.next(), { value: undefined, done: true });
+    assert.deepEqual(e.eventNames(), []);
+    checks++;
+  }
   // Preserve the prelude's stronger native-aborted-state boundary: public
   // synthetic events cannot cancel, and stopped public events cannot hide it.
   const e = new candidate, controller = new AbortController;
@@ -142,21 +163,30 @@ async function testNativeFixtures() {
   const constants = new Map([...rust.matchAll(/const ([A-Z_]+): &str = r#"([\s\S]*?)"#;/g)]
     .map(match => [match[1], match[2]]));
   const fixtures = [...constants.keys()].filter(name => name.endsWith('_SOURCE'));
-  assert.equal(fixtures.length, 5, 'all native fixtures must be read');
+  // Keep the live reference outcomes separate where the engine guarantees
+  // bounded producer reentry and delivery of every accepted event.
+  const reference = new Map([
+    ['REENTRY_SOURCE', '8385 pause:resume 0'],
+    ['RESUME_ERROR_SOURCE', '0 true 2 2 pause:resume:resume 0\nmissing false true'],
+    ['PENDING_SOURCE', '1:empty:done:done pause:resume:paused true 0'],
+  ]);
+  assert.deepEqual(fixtures, ['SINGLE_SOURCE', 'OVERFLOW_SOURCE', 'TERMINALS_SOURCE',
+    ...reference.keys(), 'RESOLUTION_SOURCE']);
   for (const name of fixtures) {
     const expected = constants.get(name.replace(/_SOURCE$/, '_EXPECTED'));
     assert.equal(typeof expected, 'string', name + ' expected output');
-    await compare('native fixture on host adapters ' + name, async E => {
+    for (const E of [native, candidate]) {
       const lines = [];
-      new Function('require', 'console', constants.get(name))(specifier => {
+      compileFunction(constants.get(name), ['require', 'console'])(specifier => {
         assert.ok(specifier === 'events' || specifier === 'node:events');
         return E;
       }, {log: (...args) => lines.push(require('node:util').format(...args))});
       await new Promise(setImmediate);
       const result = lines.join('\n');
-      assert.equal(result, expected, name + ' declared output');
-      return result;
-    });
+      const target = E === native ? (reference.get(name) ?? expected) : expected;
+      assert.equal(result, target, name + (E === native ? ' Node' : ' engine'));
+      checks++;
+    }
   }
 }
 async function workload(E, kind, n) {

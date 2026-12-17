@@ -143,7 +143,10 @@
       var firstError;
       var failed = false;
       while (pending.size > 0) {
-        try { take(pending)(); } catch (error) {
+        try {
+          var remove = take(pending).value;
+          remove();
+        } catch (error) {
           if (!failed) { failed = true; firstError = error; }
         }
       }
@@ -151,7 +154,7 @@
     }
     function register(add, remove) {
       if (closed) { return; }
-      put(removers, remove);
+      put(removers, { value: remove, next: null });
       try { add(); } catch (error) {
         try { close(); } finally { throw error; }
       }
@@ -221,11 +224,10 @@
   }
 
   // Linked FIFOs release dequeued nodes without array shifting or retaining
-  // an ever-growing prefix. Values and waiting resolvers are ordinary
-  // interpreter-managed objects, not unaccounted Rust-side storage.
+  // an ever-growing prefix. A waiter is already a private record, so link
+  // it directly. Wrap public payload arrays and cleanup functions separately.
   function queue() { return { first: null, last: null, size: 0 }; }
-  function put(queue, value) {
-    var node = { value: value, next: null };
+  function put(queue, node) {
     if (queue.last === null) { queue.first = node; } else { queue.last.next = node; }
     queue.last = node;
     queue.size++;
@@ -235,7 +237,7 @@
     queue.first = node.next;
     if (queue.first === null) { queue.last = null; }
     queue.size--;
-    return node.value;
+    return node;
   }
   function watermark(options, current, legacy, fallback) {
     var value = options[current];
@@ -258,7 +260,18 @@
     var closeEvents = options.close;
     var links = subscriptions(emitter);
     var values = queue();
+    // Sequential consumers need only the two resolver slots. Link later
+    // reads behind the first one without allocating a node for every handoff.
+    var firstResolve, firstReject;
     var waiters = queue();
+    function wait(resolve, reject) {
+      if (firstResolve === undefined) {
+        firstResolve = resolve;
+        firstReject = reject;
+      } else {
+        put(waiters, { resolve: resolve, reject: reject, next: null });
+      }
+    }
     var finished = false;
     var paused = false;
     var flowDepth = 0;
@@ -273,23 +286,39 @@
       }
       finished = true;
       try { links.close(); } catch (cleanupError) { error = cleanupError; failed = true; }
-      if (failed && waiters.size > 0) { take(waiters).reject(error); }
-      else if (failed) { hasError = true; terminalError = error; }
+      if (firstResolve !== undefined) {
+        var settle = failed ? firstReject : firstResolve;
+        firstResolve = undefined;
+        firstReject = undefined;
+        settle(failed ? error : result(undefined, true));
+      } else if (failed) { hasError = true; terminalError = error; }
       while (waiters.size > 0) { take(waiters).resolve(result(undefined, true)); }
     }
     function event(...args) {
       if (finished) { return; }
       if (signal !== undefined && isAborted(signal)) { fail(aborted(signal)); return; }
-      if (waiters.size > 0) { take(waiters).resolve(result(args, false)); }
-      else {
-        put(values, args);
+      if (firstResolve !== undefined) {
+        // A then getter on the result can emit synchronously. Advance before
+        // publishing the value so the next delivery has its own resolver.
+        var resolve = firstResolve;
+        if (waiters.size === 0) {
+          firstResolve = undefined;
+          firstReject = undefined;
+        } else {
+          var next = take(waiters);
+          firstResolve = next.resolve;
+          firstReject = next.reject;
+        }
+        resolve({ value: args, done: false });
+      } else {
+        put(values, { value: args, next: null });
         if (!paused && values.size > high) {
           paused = true;
           flowDepth++;
           try { emitter.pause(); } catch (error) { fail(error); }
           finally { flowDepth--; }
+          if (resumeRequested) { resumeProducer(); }
         }
-        resumeProducer();
       }
     }
     function fail(error) { finish(error, true); }
@@ -322,13 +351,17 @@
       next: function () {
         if (!finished && signal !== undefined && isAborted(signal)) { fail(aborted(signal)); }
         if (values.size > 0) {
-          var value = take(values);
+          var value = take(values).value;
           // Reserve this delivery before invoking user code. A failing resume
           // becomes the iterator's terminal error, after already queued events,
           // instead of throwing from next() and silently losing this value.
           var ready = resolvePromise(result(value, false));
-          resumeRequested = true;
-          resumeProducer();
+          // Reads inside a resume callback can create demand for a pause
+          // later in that same callback, even while paused is false.
+          if (paused || flowDepth !== 0) {
+            resumeRequested = true;
+            resumeProducer();
+          }
           return ready;
         }
         if (hasError) {
@@ -338,9 +371,11 @@
           return rejectPromise(error);
         }
         if (finished) { return resolvePromise(result(undefined, true)); }
-        var pending = new EventPromise(function (resolve, reject) { put(waiters, { resolve: resolve, reject: reject }); });
-        resumeRequested = true;
-        resumeProducer();
+        var pending = new EventPromise(wait);
+        if (paused || flowDepth !== 0) {
+          resumeRequested = true;
+          resumeProducer();
+        }
         return pending;
       },
       return: function () { close(); return resolvePromise(result(undefined, true)); },

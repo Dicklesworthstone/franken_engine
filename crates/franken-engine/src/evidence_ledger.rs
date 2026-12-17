@@ -1297,30 +1297,47 @@ const SENTINEL_SIGNATURE: Signature = Signature {
     upper: [0u8; 32],
 };
 
-struct UnsignedEntryTemplate {
-    empty_id_json: Vec<u8>,
-    entry_id_insert_at: usize,
-    evidence_hash_insert_at: usize,
+/// The content digest covers the JSON with both identifier strings empty.
+/// The signature covers that same JSON with their ASCII contents filled in.
+/// Record the offsets during encoding so metadata can never impersonate a slot.
+struct EntrySignaturePreimage {
+    json: Vec<u8>,
+    entry_id_at: usize,
+    hash_at: usize,
 }
 
-impl UnsignedEntryTemplate {
-    fn splice_preimage(&self, entry_id: &str, evidence_hash: &str) -> Vec<u8> {
-        debug_assert!(
-            entry_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        );
-        debug_assert!(evidence_hash.bytes().all(|b| b.is_ascii_hexdigit()));
-        let mut preimage =
-            Vec::with_capacity(self.empty_id_json.len() + entry_id.len() + evidence_hash.len());
-        preimage.extend_from_slice(&self.empty_id_json[..self.entry_id_insert_at]);
-        preimage.extend_from_slice(entry_id.as_bytes());
-        preimage.extend_from_slice(
-            &self.empty_id_json[self.entry_id_insert_at..self.evidence_hash_insert_at],
-        );
-        preimage.extend_from_slice(evidence_hash.as_bytes());
-        preimage.extend_from_slice(&self.empty_id_json[self.evidence_hash_insert_at..]);
-        preimage
+impl EntrySignaturePreimage {
+    const PREFIX: &[u8] = b"ev-";
+    const HASH_LEN: usize = 64;
+    const ID_DIGITS: usize = 32;
+    const ID_LEN: usize = Self::PREFIX.len() + Self::ID_DIGITS;
+
+    fn content_parts(&self) -> [&[u8]; 3] {
+        [
+            &self.json[..self.entry_id_at],
+            &self.json[self.entry_id_at + Self::ID_LEN..self.hash_at],
+            &self.json[self.hash_at + Self::HASH_LEN..],
+        ]
+    }
+
+    fn fill_identifiers(&mut self) {
+        let digest = ContentHash::compute_parts(self.content_parts());
+        let hash = &mut self.json[self.hash_at..self.hash_at + Self::HASH_LEN];
+        hex::encode_to_slice(digest.as_bytes(), hash).expect("64 hex digits for a SHA-256 digest");
+        let digits_at = self.entry_id_at + Self::PREFIX.len();
+        self.json[self.entry_id_at..digits_at].copy_from_slice(Self::PREFIX);
+        self.json
+            .copy_within(self.hash_at..self.hash_at + Self::ID_DIGITS, digits_at);
+    }
+
+    fn entry_id(&self) -> &str {
+        std::str::from_utf8(&self.json[self.entry_id_at..self.entry_id_at + Self::ID_LEN])
+            .expect("generated entry identifier is ASCII")
+    }
+
+    fn evidence_hash(&self) -> &str {
+        std::str::from_utf8(&self.json[self.hash_at..self.hash_at + Self::HASH_LEN])
+            .expect("generated evidence hash is ASCII")
     }
 }
 
@@ -1380,19 +1397,19 @@ impl EvidenceEntry {
         )
     }
 
-    /// Serialize the canonical unsigned entry JSON once with empty `entry_id`
-    /// and `evidence_hash`, recording exact structural splice offsets so callers
-    /// can compute content IDs and build the exact signature preimage without
-    /// serializing the entry (including its metadata map) a second time.
-    fn serialize_unsigned_entry_template(&self) -> Result<UnsignedEntryTemplate, LedgerError> {
+    /// Encode the unsigned entry once. Both fixed-width slots come from
+    /// the digest even when verifying an untrusted, malformed entry.
+    fn signature_preimage(&self) -> Result<EntrySignaturePreimage, LedgerError> {
         let err = |e: serde_json::Error| LedgerError::SchemaValidationFailed {
             reason: format!("evidence entry serialization failed: {e}"),
         };
-        let mut buf = Vec::with_capacity(1536);
+        // A runtime guardplane row with producer provenance is about 2.7 KiB.
+        let mut buf = Vec::with_capacity(3072);
         buf.extend_from_slice(br#"{"schema_version":"#);
         serde_json::to_writer(&mut buf, &self.schema_version).map_err(err)?;
         buf.extend_from_slice(br#","entry_id":""#);
-        let entry_id_insert_at = buf.len();
+        let entry_id_at = buf.len();
+        buf.extend_from_slice(&[0; EntrySignaturePreimage::ID_LEN]);
         buf.extend_from_slice(br#"","trace_id":"#);
         serde_json::to_writer(&mut buf, &self.trace_id).map_err(err)?;
         buf.extend_from_slice(br#","decision_id":"#);
@@ -1414,7 +1431,8 @@ impl EvidenceEntry {
         buf.extend_from_slice(br#","witnesses":"#);
         serde_json::to_writer(&mut buf, &self.witnesses).map_err(err)?;
         buf.extend_from_slice(br#","evidence_hash":""#);
-        let evidence_hash_insert_at = buf.len();
+        let hash_at = buf.len();
+        buf.extend_from_slice(&[0; EntrySignaturePreimage::HASH_LEN]);
         buf.extend_from_slice(br#"","signed_envelope":"#);
         let signed_envelope = EvidenceSignatureEnvelopeBorrow {
             producer_id: &self.signed_envelope.producer_id,
@@ -1427,20 +1445,42 @@ impl EvidenceEntry {
         buf.extend_from_slice(br#","metadata":"#);
         serde_json::to_writer(&mut buf, &self.metadata).map_err(err)?;
         buf.push(b'}');
-        Ok(UnsignedEntryTemplate {
-            empty_id_json: buf,
-            entry_id_insert_at,
-            evidence_hash_insert_at,
-        })
+        let mut preimage = EntrySignaturePreimage {
+            json: buf,
+            entry_id_at,
+            hash_at,
+        };
+        preimage.fill_identifiers();
+        Ok(preimage)
     }
 
-    fn recomputed_content_ids_with_template(
-        &self,
-    ) -> Result<(String, String, UnsignedEntryTemplate), LedgerError> {
-        let template = self.serialize_unsigned_entry_template()?;
-        let evidence_hash = deterministic_hash_bytes(&template.empty_id_json);
-        let entry_id = format!("ev-{}", evidence_hash.get(..32).unwrap_or(&evidence_hash));
-        Ok((entry_id, evidence_hash, template))
+    fn checked_signature_preimage(&self) -> Result<Vec<u8>, LedgerError> {
+        use subtle::ConstantTimeEq;
+
+        let preimage = self.signature_preimage()?;
+        let hash_matches = self
+            .evidence_hash
+            .as_bytes()
+            .ct_eq(preimage.evidence_hash().as_bytes());
+        let id_matches = self
+            .entry_id
+            .as_bytes()
+            .ct_eq(preimage.entry_id().as_bytes());
+        if !bool::from(hash_matches) {
+            return Err(LedgerError::SchemaValidationFailed {
+                reason: format!("evidence hash mismatch for entry {}", self.entry_id),
+            });
+        }
+        if !bool::from(id_matches) {
+            return Err(LedgerError::SchemaValidationFailed {
+                reason: format!(
+                    "entry id mismatch: expected {}, actual {}",
+                    preimage.entry_id(),
+                    self.entry_id
+                ),
+            });
+        }
+        Ok(preimage.json)
     }
 
     /// Read the mandatory producer authentication envelope.
@@ -1465,9 +1505,8 @@ impl EvidenceEntry {
     ///
     /// Content-derived identifiers and the producer signature are reset to
     /// their pre-seal (empty / sentinel) state. The remaining envelope
-    /// provenance is left in place so a subsequent `sign_with_identity` can
-    /// re-seal against the same producer. An unsealed entry cannot be admitted
-    /// (`validate_public_provenance` rejects the sentinel signature).
+    /// provenance identifies the original producer for a subsequent rebuild.
+    /// Admission rejects the sentinel signature on an unsealed entry.
     pub fn unseal(&mut self) {
         self.entry_id.clear();
         self.evidence_hash.clear();
@@ -1531,21 +1570,7 @@ impl EvidenceEntry {
                 reader_version,
             });
         }
-        let (expected_entry_id, expected_hash, template) =
-            self.recomputed_content_ids_with_template()?;
-        if self.evidence_hash != expected_hash {
-            return Err(LedgerError::SchemaValidationFailed {
-                reason: format!("evidence hash mismatch for entry {}", self.entry_id),
-            });
-        }
-        if self.entry_id != expected_entry_id {
-            return Err(LedgerError::SchemaValidationFailed {
-                reason: format!(
-                    "entry id mismatch: expected {expected_entry_id}, actual {}",
-                    self.entry_id
-                ),
-            });
-        }
+        let preimage = self.checked_signature_preimage()?;
 
         let envelope = self.signed_envelope();
         envelope.validate_public_provenance()?;
@@ -1559,7 +1584,6 @@ impl EvidenceEntry {
             });
         }
         self.verify_claimed_identity(trusted_identity)?;
-        let preimage = template.splice_preimage(&self.entry_id, &self.evidence_hash);
         prepared_key
             .verify(&preimage, &envelope.signature)
             .map_err(|_| LedgerError::SchemaValidationFailed {
@@ -1590,24 +1614,6 @@ impl EvidenceEntry {
                 ),
             });
         }
-        Ok(())
-    }
-
-    /// Sign this entry while binding public key/epoch/rotation provenance into
-    /// both content identifiers and the signature. This is private so a
-    /// completed entry cannot have its authority replaced.
-    fn sign_with_identity(
-        &mut self,
-        identity: &EvidenceSigningIdentity,
-    ) -> Result<(), LedgerError> {
-        identity.validate_for_entry_epoch(self.epoch_id)?;
-        self.signed_envelope = EvidenceSignatureEnvelope::unsigned_for(identity, self.epoch_id);
-
-        let (entry_id, evidence_hash, template) = self.recomputed_content_ids_with_template()?;
-        let preimage = template.splice_preimage(&entry_id, &evidence_hash);
-        self.entry_id = entry_id;
-        self.evidence_hash = evidence_hash;
-        self.signed_envelope.signature = identity.sign_preimage(&preimage);
         Ok(())
     }
 }
@@ -2479,6 +2485,7 @@ impl EvidenceEntryBuilder {
     pub fn build(self) -> Result<EvidenceEntry, LedgerError> {
         let signing_identity = self.signing_identity;
         let chosen_action = self.chosen_action.ok_or(LedgerError::MissingChosenAction)?;
+        signing_identity.validate_for_entry_epoch(self.epoch_id)?;
 
         let mut temp_entry = EvidenceEntry {
             schema_version: current_schema_version(),
@@ -2520,7 +2527,12 @@ impl EvidenceEntryBuilder {
             ),
             metadata: self.metadata,
         };
-        temp_entry.sign_with_identity(&signing_identity)?;
+        // Bind the original envelope, including its epoch and key provenance.
+        // Only the sentinel signature is replaced after the IDs are computed.
+        let preimage = temp_entry.signature_preimage()?;
+        temp_entry.entry_id = preimage.entry_id().to_owned();
+        temp_entry.evidence_hash = preimage.evidence_hash().to_owned();
+        temp_entry.signed_envelope.signature = signing_identity.sign_preimage(&preimage.json);
 
         Ok(temp_entry)
     }
@@ -3481,21 +3493,7 @@ impl InMemoryLedger {
                 reader_version,
             });
         }
-        let (expected_entry_id, expected_hash, template) =
-            entry.recomputed_content_ids_with_template()?;
-        if entry.evidence_hash != expected_hash {
-            return Err(LedgerError::SchemaValidationFailed {
-                reason: format!("evidence hash mismatch for entry {}", entry.entry_id),
-            });
-        }
-        if entry.entry_id != expected_entry_id {
-            return Err(LedgerError::SchemaValidationFailed {
-                reason: format!(
-                    "entry id mismatch: expected {expected_entry_id}, actual {}",
-                    entry.entry_id
-                ),
-            });
-        }
+        let preimage = entry.checked_signature_preimage()?;
 
         if let Some(expected_epoch) = self.current_epoch
             && entry.epoch_id != expected_epoch
@@ -3529,7 +3527,6 @@ impl InMemoryLedger {
             });
         }
         let registered = self.authorized_producer_for_validated_envelope(envelope)?;
-        let preimage = template.splice_preimage(&entry.entry_id, &entry.evidence_hash);
         registered
             .verification_key
             .verify(&preimage, &envelope.signature)
@@ -8707,6 +8704,86 @@ mod tests {
     }
 
     #[test]
+    fn signed_entry_slots_match_owned_serde_across_boundaries_and_use_the_same_buffer() {
+        let authority = perf_runtime_authority();
+        let verifier = authority.prepared_verification_key();
+        let fragment = "€\0\n\t🦀\\\"entry_id\":\"\",\"evidence_hash\":\"\"";
+        for repetitions in [0, 1, 31, 63, 64, 65, 4096] {
+            let entry = bd_8yhg4_chain_entry(&authority, &fragment.repeat(repetitions), u64::MAX);
+            let mut reference = entry.unsigned_signature_view();
+            let signed_bytes = serde_json::to_vec(&reference).expect("canonical signed input");
+            verifier
+                .verify(&signed_bytes, &entry.signed_envelope.signature)
+                .expect("signature covers the independently serialized bytes");
+            reference.entry_id.clear();
+            reference.evidence_hash.clear();
+            let content = serde_json::to_vec(&reference).expect("empty-ID content");
+            let hash = ContentHash::compute(&content).to_hex();
+            assert_eq!(entry.evidence_hash, hash);
+            assert_eq!(entry.entry_id, format!("ev-{}", &hash[..32]));
+
+            let mut preimage = entry.signature_preimage().expect("preimage");
+            assert_eq!(preimage.json, signed_bytes);
+            let allocation = preimage.json.as_ptr();
+            let capacity = preimage.json.capacity();
+            preimage.json[preimage.entry_id_at..preimage.entry_id_at + 35].fill(0xff);
+            preimage.json[preimage.hash_at..preimage.hash_at + 64].fill(0xff);
+            assert_eq!(preimage.content_parts().concat(), content);
+            preimage.fill_identifiers();
+            assert_eq!(preimage.json.as_ptr(), allocation);
+            assert_eq!(preimage.json.capacity(), capacity);
+            assert_eq!(preimage.json, signed_bytes);
+        }
+    }
+
+    #[test]
+    fn signed_entry_checks_reject_malformed_or_swapped_ids_before_signature_admission() {
+        let authority = perf_runtime_authority();
+        let identity = authority.verification_identity();
+        let original = bd_8yhg4_chain_entry(&authority, "original", 1);
+        let other = bd_8yhg4_chain_entry(&authority, "other", 2);
+        let mut ledger =
+            InMemoryLedger::for_runtime_authority(SecurityEpoch::from_raw(1), &authority)
+                .expect("runtime ledger");
+        let cases: [(&str, &str, &str); 6] = [
+            ("", original.evidence_hash.as_str(), "entry id mismatch"),
+            ("ev-🦀", &original.evidence_hash, "entry id mismatch"),
+            (
+                &other.entry_id,
+                &original.evidence_hash,
+                "entry id mismatch",
+            ),
+            (&original.entry_id, "", "evidence hash mismatch"),
+            (
+                &original.entry_id,
+                &other.evidence_hash,
+                "evidence hash mismatch",
+            ),
+            ("bad id", "\0", "evidence hash mismatch"),
+        ];
+        for (id, hash, diagnostic) in cases {
+            let mut altered = original.clone();
+            altered.entry_id = id.to_owned();
+            altered.evidence_hash = hash.to_owned();
+            let external = altered.verify_with_trusted_identity(&identity);
+            let local = ledger.emit(altered);
+            for failure in [external, local] {
+                assert!(matches!(
+                    failure,
+                    Err(LedgerError::SchemaValidationFailed { reason })
+                        if reason.starts_with(diagnostic)
+                ));
+            }
+        }
+        let mut forged = original.clone();
+        forged.signed_envelope.signature = other.signed_envelope.signature;
+        assert!(forged.verify_with_trusted_identity(&identity).is_err());
+        assert!(ledger.emit(forged).is_err());
+        assert!(ledger.entries.is_empty());
+        ledger.emit(original).expect("no poisoned admission state");
+    }
+
+    #[test]
     fn wave19_single_pass_entry_and_detached_preimages_match_serde_verbatim() {
         let authority = RuntimeEvidenceAuthority::from_signing_key(
             "wave19.producer",
@@ -8744,18 +8821,20 @@ mod tests {
         .build()
         .expect("entry builds");
 
-        let (recomputed_id, recomputed_hash, template) = entry
-            .recomputed_content_ids_with_template()
-            .expect("single-pass template");
-        assert_eq!(recomputed_id, entry.entry_id);
-        assert_eq!(recomputed_hash, entry.evidence_hash);
+        let preimage = entry.signature_preimage().expect("single-pass preimage");
+        assert_eq!(preimage.entry_id(), entry.entry_id);
+        assert_eq!(preimage.evidence_hash(), entry.evidence_hash);
 
         let borrow_empty = entry
             .write_unsigned_borrow_json("", "", "test-empty")
             .expect("borrow empty json");
-        assert_eq!(template.empty_id_json, borrow_empty);
+        assert_eq!(preimage.content_parts().concat(), borrow_empty);
+        assert_eq!(
+            ContentHash::compute(&borrow_empty).to_hex(),
+            entry.evidence_hash
+        );
 
-        let spliced_preimage = template.splice_preimage(&entry.entry_id, &entry.evidence_hash);
+        let spliced_preimage = preimage.json;
         let borrow_preimage = entry
             .unsigned_signature_preimage()
             .expect("borrow preimage");

@@ -132,6 +132,16 @@ impl ContentHash {
         Self(collision_resistant_hash(data))
     }
 
+    /// Hash the concatenation of the supplied slices without allocating it.
+    /// Boundaries contribute no bytes. The caller supplies any framing.
+    pub(crate) fn compute_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut digest = Sha256::new();
+        for part in parts {
+            digest.update(part);
+        }
+        Self(digest.finalize().into())
+    }
+
     /// Access the raw bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -524,6 +534,25 @@ mod tests {
             h.to_hex(),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn content_hash_parts_ignore_boundaries_and_empty_slices() {
+        assert_eq!(
+            ContentHash::compute_parts([&b"h"[..], b"", b"ell", b"o"]).to_hex(),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(ContentHash::compute_parts([]), ContentHash::compute(b""));
+        let bytes: Vec<u8> = (0..=255).collect();
+        for first in [0, 1, 55, 56, 63, 64, 65, 127, 128, 255, 256] {
+            for last in first..=bytes.len() {
+                let parts = [&bytes[..first], &bytes[first..last], &bytes[last..]];
+                assert_eq!(
+                    ContentHash::compute_parts(parts),
+                    ContentHash::compute(&bytes)
+                );
+            }
+        }
     }
 
     #[test]

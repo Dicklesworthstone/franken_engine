@@ -1,48 +1,22 @@
 #!/usr/bin/env node
 "use strict";
 
-// Execute the exact shared Rust renderer, then compare its JavaScript with
-// native for-await in Node. This is protocol-oracle evidence, not native VM
-// execution. Set FRANKEN_FOR_AWAIT_LOWERER to reuse an already-built harness.
+// Compare the production Rust renderer with Node's native for-await protocol.
+// Build with RCH and Cargo so this script cannot silently use a local compiler
+// or a private copy of the renderer's dependencies.
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function rendererBinary() {
-  if (process.env.FRANKEN_FOR_AWAIT_LOWERER) return process.env.FRANKEN_FOR_AWAIT_LOWERER;
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "franken-for-await-oracle-"));
-  const production = path.resolve(__dirname, "../../crates/franken-core/src/ts_normalization");
-  for (const file of ["for_await.rs", "namespaces.rs", "enums.rs", "namespaces"]) {
-    fs.symlinkSync(path.join(production, file), path.join(directory, file));
-  }
-  fs.writeFileSync(path.join(directory, "main.rs"), `
-#![allow(dead_code)]
-mod namespaces;
-mod enums;
-mod for_await;
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let labels: Vec<&str> = args[2..].iter().map(String::as_str).collect();
-    match for_await::lower(&args[0], &args[1], &labels) {
-        Ok(lowered) => println!("{}", lowered.source),
-        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
-    }
-}
-`);
-  const binary = path.join(directory, "lower-for-await");
-  const compiled = spawnSync(process.env.RUSTC || "rustc", [
-    "--edition=2024", "--crate-name", "for_await_oracle", path.join(directory, "main.rs"), "-o", binary,
-  ], { encoding: "utf8", timeout: 60000 });
-  assert.equal(compiled.status, 0, `production renderer compilation: ${compiled.stderr || compiled.error}`);
-  return binary;
-}
+const target = process.env.CARGO_TARGET_DIR || path.resolve(__dirname, "../../target");
+const binary = process.env.FRANKEN_FOR_AWAIT_LOWERER || path.resolve(
+  target, "release", "examples", process.platform === "win32" ? "for_await_oracle.exe" : "for_await_oracle"
+);
 
-const binary = rendererBinary();
 function render(header, body, labels = []) {
   const result = spawnSync(binary, [header, body, ...labels], { encoding: "utf8", timeout: 5000 });
+  assert.ifError(result.error);
   assert.equal(result.status, 0, `render ${header}: ${result.stderr || result.error}`);
   return result.stdout.trim();
 }
@@ -259,9 +233,13 @@ async function execute(test, loop) {
     }
   }
   for (const header of ["const x in source", "let x,y of source", "var x=1 of source", ";;", "x of", "const x of source,source"]) {
-    assert.throws(() => new Function(`return async function() { for await (${header}) {} };`), SyntaxError);
+    assert.throws(() => new vm.Script(`(async function() { for await (${header}) {} })`), SyntaxError);
     const result = spawnSync(binary, [header, "{}"], { encoding: "utf8", timeout: 5000 });
-    assert.notEqual(result.status, 0, `invalid header must be refused: ${header}`);
+    assert.ifError(result.error);
+    assert.equal(result.signal, null, `renderer terminated for ${header}`);
+    assert.equal(result.status, 1, `expected a grammar refusal for ${header}`);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr.trim(), "for await requires one binding or assignment target followed by of");
   }
   const specificationCases = cases.filter(test => test.specOnly).length;
   console.log(`PASS ${cases.length - specificationCases} production Rust renderer / Node semantic differentials; ${specificationCases} explicit specification cases; 6 grammar refusals`);

@@ -17,6 +17,8 @@ targets:
 build_cmd: >-
   RCH_REQUIRE_REMOTE=1 rch exec -- cargo build --release --locked
   -p frankenengine-engine
+  -p frankenengine-core
+  --example for_await_oracle
   --bin frankenctl
   --bin franken_orchestrator_context_refactor
   --bin franken_test262_runner
@@ -38,6 +40,49 @@ checks:
   - FRANKEN_BIN_DIR="${CARGO_TARGET_DIR:-target}/release" bash scripts/e2e/workspace_portability_and_skew_smoke.sh
   - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/benchmarks/test_compare_external_runtimes.py --require-live -v
   - node scripts/tests/stream_buffering.cjs
+  # Live Node exercises the shipped factory sources. Keep the two operator
+  # modes explicit and run native VM tests independently below.
+  - >-
+    NODE_ENV=production node --test --test-concurrency=2
+    scripts/tests/atomics_notify_queue.cjs
+    scripts/tests/duplex_from.cjs
+    scripts/tests/duplex_pair.cjs
+    scripts/tests/fs_callbacks.cjs
+    scripts/tests/fs_directory.cjs
+    scripts/tests/fs_file_web_streams.cjs
+    scripts/tests/fs_glob_extglobs.cjs
+    scripts/tests/fs_glob_literal.cjs
+    scripts/tests/fs_promise_writes.cjs
+    scripts/tests/fs_read_lines.cjs
+    scripts/tests/path_win32.cjs
+    scripts/tests/react_children.cjs
+    scripts/tests/readline_cursor.cjs
+    scripts/tests/readline_delimiters.cjs
+    scripts/tests/readline_fragmentation.cjs
+    scripts/tests/stream_abort_signal.cjs
+    scripts/tests/stream_blob_sources.cjs
+    scripts/tests/stream_constructor_signals.cjs
+    scripts/tests/stream_consumers_fragmentation.cjs
+    scripts/tests/stream_consumers_isolation.cjs
+    scripts/tests/stream_duplex_pairs.cjs
+    scripts/tests/stream_from_iterables.cjs
+    scripts/tests/stream_mixed_routes.cjs
+    scripts/tests/stream_pipeline_values.cjs
+    scripts/tests/stream_web_bridge.cjs
+    scripts/tests/stream_web_duplex.cjs
+    scripts/tests/stream_web_finished.cjs
+    scripts/tests/timers_module.cjs
+    scripts/tests/util_binary_ranges.cjs
+    scripts/tests/util_callbackify.cjs
+    scripts/tests/util_collection_snapshots.cjs
+    scripts/tests/util_integer_arrays.cjs
+    scripts/tests/web_stream_bytes.cjs
+    scripts/tests/web_stream_tee.cjs
+    scripts/tests/web_text_streams.cjs
+    scripts/tests/zlib_module.cjs
+  - node scripts/tests/stream_operators.cjs --engine-shim
+  - node scripts/tests/stream_operators.cjs --reference-host
+  - FRANKEN_FOR_AWAIT_LOWERER="${CARGO_TARGET_DIR:-target}/release/examples/for_await_oracle" node scripts/tests/for_await_protocol.cjs
   - bash scripts/run_replay_coverage_metric_gate.sh ci
   - bash scripts/run_claim_to_proof_matrix_gate.sh ci
   - bash scripts/run_execution_truth_ledger_gate.sh check
@@ -49,7 +94,7 @@ checks:
   - bash scripts/e2e/run_all_canonical_demos_offline.sh
   - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo check --locked --workspace --all-targets
   - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
-  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --test m1_check_run_soundness_integration --test fs_direct_calls --test default_host_effect_guardplane_bd_9vouw_7 --test ifc_label_propagation --test causation_graph_schema --test forensic_query_api --test forensic_causation_operator --test workspace_portability_integration --test attested_execution_cell_conformance_integration --test attested_execution_cell_integration --test attested_execution_cell_enrichment_integration --test attested_execution_cell_edge_cases
+  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --test m1_check_run_soundness_integration --test fs_direct_calls --test default_host_effect_guardplane_bd_9vouw_7 --test ifc_label_propagation --test causation_graph_schema --test forensic_query_api --test forensic_causation_operator --test workspace_portability_integration --test attested_execution_cell_conformance_integration --test attested_execution_cell_integration --test attested_execution_cell_enrichment_integration --test attested_execution_cell_edge_cases --test path_namespace_values --test path_builtin_bd_tu0c3 --test buffer_validation --test fs_file_web_streams --test for_await_protocol --test frankenctl_run_commonjs_bd_rff5g --test runtime_module_resolver_execution
   - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --features governance-surfaces --test persistence_homology --test frankentui_adapter_similar_incidents --test swarm_execution_queue_runner_conformance_integration --test swarm_execution_queue_runner_integration -j 1
 
 artifact_naming: "${name}-${version}-${os}-${arch}"

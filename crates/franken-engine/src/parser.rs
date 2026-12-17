@@ -4644,6 +4644,50 @@ struct ExecutionStack {
     origin: usize,
     host_bytes: usize,
     engine_bytes: usize,
+    stage: std::cell::Cell<StackStage>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackStage {
+    Idle,
+    Interpreter,
+    Compiler,
+}
+
+struct StackLease<'a> {
+    stage: &'a std::cell::Cell<StackStage>,
+    previous: StackStage,
+}
+
+impl Drop for StackLease<'_> {
+    fn drop(&mut self) {
+        self.stage.set(self.previous);
+    }
+}
+
+impl ExecutionStack {
+    fn can_lend(&self, next: StackStage, required: usize) -> bool {
+        let here = 0_u8;
+        let used = self.origin.abs_diff(std::ptr::from_ref(&here).addr());
+        match (self.stage.get(), next) {
+            (StackStage::Idle, _) => required <= self.engine_bytes && used <= self.host_bytes,
+            // A synchronous import suspends dispatch until compilation returns.
+            // Charge all live interpreter frames, leave the host allowance intact,
+            // and independently check the current native segment. Keep the same
+            // 2 MiB headroom as dispatch for setup and unwinding.
+            #[cfg(any(unix, windows))]
+            (StackStage::Interpreter, StackStage::Compiler) => {
+                let available = self
+                    .engine_bytes
+                    .saturating_sub(used.saturating_sub(self.host_bytes));
+                required.checked_add(2 * 1024 * 1024).is_some_and(|needed| {
+                    needed <= available
+                        && stacker::remaining_stack().is_some_and(|bytes| bytes >= needed)
+                })
+            }
+            _ => false,
+        }
+    }
 }
 
 thread_local! {
@@ -4699,6 +4743,7 @@ where
                     origin: std::ptr::from_ref(&origin).addr(),
                     host_bytes,
                     engine_bytes,
+                    stage: std::cell::Cell::new(StackStage::Idle),
                 }));
                 run()
             })
@@ -4706,23 +4751,30 @@ where
     launch(total, true).or_else(|_| launch(host_bytes, false))
 }
 
-/// Hold an exclusive borrow across the entire stage. Recursive entry (for
-/// example a guest-triggered parse), oversized requests and ordinary threads
-/// retain their separately provisioned stacks. Unwinding releases the borrow.
-pub(crate) fn with_execution_stack<R>(required: usize, run: impl FnOnce(bool) -> R) -> R {
-    EXECUTION_STACK.with(|stack| {
-        let Ok(reserve) = stack.try_borrow_mut() else {
+/// At most one interpreter and one synchronous compiler may be live. Restore
+/// the suspended stage before resuming it, including on panic.
+fn with_stack_stage<R>(stage: StackStage, required: usize, run: impl FnOnce(bool) -> R) -> R {
+    EXECUTION_STACK.with_borrow(|stack| {
+        let Some(reserve) = stack else {
             return run(false);
         };
-        // A host that has already used up its own allowance cannot borrow,
-        // even for the first stage. Compare in either stack direction.
-        let here = 0_u8;
-        let available = reserve.as_ref().is_some_and(|budget| {
-            required <= budget.engine_bytes
-                && budget.origin.abs_diff(std::ptr::from_ref(&here).addr()) <= budget.host_bytes
-        });
+        let available = reserve.can_lend(stage, required);
+        // Even a failed spawn can call the closure synchronously. Block
+        // further lending throughout the fallback, as for a live compiler.
+        let _lease = StackLease {
+            stage: &reserve.stage,
+            previous: reserve.stage.replace(if available {
+                stage
+            } else {
+                StackStage::Compiler
+            }),
+        };
         run(available)
     })
+}
+
+pub(crate) fn with_execution_stack<R>(required: usize, run: impl FnOnce(bool) -> R) -> R {
+    with_stack_stage(StackStage::Interpreter, required, run)
 }
 
 /// Run `run` on a scoped thread whose stack is provisioned from the recursion
@@ -4747,7 +4799,7 @@ where
     T: Send,
     F: FnOnce() -> T + Send,
 {
-    with_execution_stack(stack_bytes, |available| {
+    with_stack_stage(StackStage::Compiler, stack_bytes, |available| {
         if available {
             run()
         } else {

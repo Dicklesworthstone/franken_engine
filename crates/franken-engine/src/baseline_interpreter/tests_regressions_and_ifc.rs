@@ -6591,6 +6591,74 @@ mod ifc_taint_closures_rc_c1 {
     }
 
     #[test]
+    fn provisioned_execution_thread_lends_only_idle_bytes_to_synchronous_compilation() {
+        use crate::ast::ParseGoal;
+        use crate::parser::{
+            CanonicalEs2020Parser, ParseErrorCode, ParserOptions, ParserSource,
+            run_with_provisioned_stack, spawn_with_stack_reserve, with_execution_stack,
+        };
+        const MIB: usize = 1024 * 1024;
+        const RESERVE: usize = 96 * MIB;
+        const DECODER: &str = include_str!("../lowering_pipeline/string_decoder_module.js");
+        let expected = module_for(DECODER);
+        let depth_error = || {
+            let mut options = ParserOptions::default();
+            options.budget.max_recursion_depth = 1;
+            CanonicalEs2020Parser
+                .parse_with_options(
+                    ParserSource {
+                        label: "decoder.js".into(),
+                        text: DECODER.into(),
+                    },
+                    ParseGoal::Script,
+                    &options,
+                )
+                .expect_err("depth is still enforced")
+        };
+        let refusal = depth_error();
+        assert_eq!(refusal.code, ParseErrorCode::BudgetExceeded);
+        spawn_with_stack_reserve("compiler-host", 8 * MIB, RESERVE, move || {
+            let current = || std::thread::current().id();
+            let host = current();
+            let stage = |bytes| run_with_provisioned_stack("dependency", bytes, current);
+            with_execution_stack(RESERVE, |available| {
+                assert!(available);
+                assert!(!with_execution_stack(MIB, |nested| nested));
+                assert_ne!(stage(RESERVE - MIB), host, "keep unwind headroom");
+                #[cfg(any(unix, windows))]
+                let can_lend = stacker::remaining_stack().is_some_and(|bytes| bytes >= 86 * MIB);
+                #[cfg(not(any(unix, windows)))]
+                let can_lend = false;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+                assert!(can_lend, "known Linux worker stack");
+                assert_eq!(stage(84 * MIB) == host, can_lend);
+                assert_eq!(module_for(DECODER), expected);
+                assert_eq!(depth_error(), refusal);
+
+                #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+                stacker::grow(16 * MIB, || {
+                    assert_ne!(stage(20 * MIB), host, "on a smaller stack segment");
+                });
+                let failure = std::panic::catch_unwind(|| {
+                    run_with_provisioned_stack("dependency", 20 * MIB, || {
+                        assert_ne!(stage(MIB), current(), "compiler cannot lend twice");
+                        assert!(!with_execution_stack(MIB, |nested| nested));
+                        panic!("dependency panic");
+                    });
+                });
+                let payload = failure.expect_err("panic must reach interpreter");
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&"dependency panic"));
+                assert_eq!(stage(84 * MIB) == host, can_lend);
+                assert!(!with_execution_stack(MIB, |nested| nested));
+            });
+            assert_eq!(stage(RESERVE), host, "whole reserve returned to host");
+        })
+        .expect("compiler host")
+        .join()
+        .expect("compiler host completion");
+    }
+
+    #[test]
     fn provisioned_execution_thread_executes_both_lanes_on_the_host_and_preserves_limits() {
         let mut module = Ir3Module::new(ContentHash::compute(b"host-worker-test"), "host.js");
         module.instructions = vec![

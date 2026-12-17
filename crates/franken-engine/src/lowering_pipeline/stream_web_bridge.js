@@ -418,11 +418,31 @@
     // Match the generic converter's nesting bound. Normalize only the pair's
     // endpoints; the existing Duplex owner still implements all data movement,
     // backpressure, finalization and destruction of both independent halves.
-    const originalRead = body.readable, originalWrite = body.writable;
-    let readable = originalRead, writable = originalWrite;
+    let originalRead = body.readable, originalWrite = body.writable;
+    let readable, writable;
     try {
-      if (readable != null && !nodeStage(readable)) readable = fromValue(readable, depth + 1);
-      if (writable != null && !nodeStage(writable)) writable = fromValue(writable, depth + 1);
+      if (originalRead instanceof R && originalWrite instanceof W) {
+        // For an ordinary Node pair, presence, stream kind and selection
+        // are separate observable property reads. Finish selecting the
+        // source before touching the destination again. A getter can
+        // switch endpoints even between the kind check and selection.
+        if (body.readable) {
+          const direct = body.readable instanceof R;
+          originalRead = body.readable;
+          readable = direct && originalRead instanceof R ? originalRead : fromValue(originalRead, depth + 1);
+        }
+        if (body.writable) {
+          const direct = body.writable instanceof W;
+          originalWrite = body.writable;
+          writable = direct && originalWrite instanceof W ? originalWrite : fromValue(originalWrite, depth + 1);
+        }
+      } else {
+        // Web and mixed endpoints are selected once before acquiring locks.
+        readable = originalRead;
+        writable = originalWrite;
+        if (readable != null && !nodeStage(readable)) readable = fromValue(readable, depth + 1);
+        if (writable != null && !nodeStage(writable)) writable = fromValue(writable, depth + 1);
+      }
       const pair = create(null); pair.readable = readable; pair.writable = writable;
       return apply(genericDuplexFrom, D, [pair]);
     } catch (error) {

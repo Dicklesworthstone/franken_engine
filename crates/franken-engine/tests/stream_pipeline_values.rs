@@ -147,6 +147,31 @@ fn pending_promised_source_can_cancel_without_waiting_for_producer_settlement() 
 }
 
 #[test]
+fn ordinary_duplex_pair_getters_select_each_endpoint_after_classification() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let (_, lines) = run(
+            r#"const S=require('node:stream');
+            (async function(){
+              let order='',reads=0,writes=0,received='',unused='',output='';
+              const a=S.Readable.from(['early']),b=S.Readable.from(['selected']);
+              const c=new S.Writable({objectMode:true,write(v,e,done){unused+=v;done();}});
+              const d=new S.Writable({objectMode:true,write(v,e,done){received+=v;done();}});
+              const pair=S.Duplex.from({
+                get readable(){order+='r';return ++reads===4?b:a;},
+                get writable(){order+='w';return ++writes===4?d:c;}
+              });
+              const sink=new S.Writable({objectMode:true,write(v,e,done){output+=v;done();}});
+              await S.promises.pipeline(S.Readable.from(['input']),pair,sink);
+              console.log(order,output,received,unused.length,a.destroyed,c.destroyed);
+              a.destroy();c.destroy();
+            })();"#,
+            lane,
+        );
+        assert_eq!(lines, ["rwrrrwww selected input 0 false false"]);
+    }
+}
+
+#[test]
 fn mixed_node_readable_web_writable_pairs_run_through_the_existing_pipeline() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let (_, lines) = run(

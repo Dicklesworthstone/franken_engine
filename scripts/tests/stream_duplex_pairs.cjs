@@ -85,6 +85,39 @@ compare('ordinary Node pair remains independent rather than becoming a pipeline'
   const value={id:'sent'},completed=finish(io,pair);pair.end(value);
   assert.deepEqual(await collect(pair),input);await completed;assert.deepEqual(output,[value]);assert.equal(output[0],value);
 });
+compare('ordinary pair accessors choose the final source and sink in Node order',async(io)=>{
+  const seen=[],writes=[],unused=[];
+  const firstReader=io.Readable.from(['first']),lastReader=io.Readable.from(['last']);
+  const firstWriter=sink(io,unused,{objectMode:true}),lastWriter=sink(io,writes,{objectMode:true});
+  let reads=0,writers=0;
+  const input={
+    get readable(){assert.equal(this,input);seen.push('r');return ++reads===4?lastReader:firstReader;},
+    get writable(){assert.equal(this,input);seen.push('w');return ++writers===4?lastWriter:firstWriter;}
+  };
+  const pair=io.Duplex.from(input),completed=finish(io,pair);
+  pair.end('delivered');
+  const values=await collect(pair);
+  await completed;
+  assert.equal(seen.join(''),'rwrrrwww');
+  assert.deepEqual(values,['last']);assert.deepEqual(writes,['delivered']);assert.deepEqual(unused,[]);
+  assert.equal(firstReader.destroyed,false);assert.equal(firstWriter.destroyed,false);
+  firstReader.destroy();firstWriter.destroy();
+});
+compare('a throwing ordinary endpoint lookup preserves the error and leaves the caller streams alone',async(io)=>{
+  const order='rwrrrwww';
+  for(let failAt=1;failAt<=order.length;failAt++){
+    const r=io.Readable.from(['kept']),out=[],w=sink(io,out,{objectMode:true});
+    const cause=Error('lookup '+failAt);let events='';
+    function access(key,value){events+=key;if(events.length===failAt)throw cause;return value;}
+    const input={get readable(){return access('r',r);},get writable(){return access('w',w);}};
+    assert.throws(()=>io.Duplex.from(input),e=>e===cause);
+    assert.equal(events,order.slice(0,failAt));
+    assert.equal(r.destroyed,false);assert.equal(w.destroyed,false);
+    assert.equal(r.listenerCount('readable'),0);assert.equal(w.listenerCount('finish'),0);
+    assert.deepEqual(await collect(r),['kept']);
+    const done=finish(io,w);w.end('kept');await done;assert.deepEqual(out,['kept']);
+  }
+});
 test('recorded reference difference: Node reads pair properties twice; candidate captures once',async()=>{
   for(const role of ['node','candidate']){
     const lane=role==='node'?{stream:reference,web:referenceWeb}:load(),io=lane.stream,web=lane.web;
@@ -142,6 +175,20 @@ candidate('partial setup failure cancels only the adapter it acquired', async(io
   for(let i=0;i<8;i++)await tick();
   assert.equal(cancelled,1);assert.equal(aborted,0);assert.equal(writable.locked,true);
   held.releaseLock();
+});
+candidate('an endpoint switched to Web is cancelled when the later ordinary writer lookup fails',async(io,web)=>{
+  const firstReader=io.Readable.from(['untouched']),firstWriter=sink(io,[]);
+  let reads=0,writes=0,cancels=0;const failure=Error('writer lookup');
+  const webReader=new web.ReadableStream({cancel(){cancels++;}});
+  const body={
+    get readable(){return ++reads===4?webReader:firstReader;},
+    get writable(){if(++writes===2)throw failure;return firstWriter;}
+  };
+  assert.throws(()=>io.Duplex.from(body),e=>e===failure);
+  for(let i=0;i<8;i++)await tick();
+  assert.equal(cancels,1);assert.equal(reads,4);assert.equal(writes,2);
+  assert.equal(firstReader.destroyed,false);assert.equal(firstWriter.destroyed,false);
+  firstReader.destroy();firstWriter.destroy();
 });
 candidate('invalid writable does not destroy an unadopted caller-owned Node reader',async(io)=>{
   let destroyed=0;const readable=new io.Readable({read(){},destroy(error,done){destroyed++;done(error);}});

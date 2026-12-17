@@ -12,6 +12,13 @@ mod raw_validation;
 mod reachable;
 mod records;
 
+// Exercise the real token at deterministic work boundaries, including
+// checkpoints inside an unpublished parse transaction.
+#[cfg(test)]
+thread_local! {
+    static CANCEL_BEFORE_JSON_WORK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Which edges a reachable-label walk follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReachableEdges {
@@ -572,6 +579,12 @@ impl InterpreterCore {
     }
 
     pub(super) fn json_charge_work(&mut self) -> Result<(), InterpreterError> {
+        #[cfg(test)]
+        if CANCEL_BEFORE_JSON_WORK.get() == Some(self.instructions_executed)
+            && let Some(token) = &self.config.cancellation_token
+        {
+            token.cancel();
+        }
         if self
             .config
             .cancellation_token

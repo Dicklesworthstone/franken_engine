@@ -299,9 +299,11 @@ impl InterpreterCore {
                                 && bytes.get(pos) == Some(&b',')
                                 && let Some((shape, false)) = record_shape.as_ref()
                                 && let Some((prototype, _)) = protos
-                                && let Some((end, len)) = self.append_inline_json_rows(
-                                    text, pos, *object, next_len, prototype, shape,
-                                )
+                                && let Some((end, len)) = self
+                                    .append_inline_json_rows(
+                                        text, pos, *object, next_len, prototype, shape,
+                                    )
+                                    .transpose()?
                             {
                                 pos = end;
                                 *length = len;
@@ -596,6 +598,8 @@ impl InterpreterCore {
     /// Consume a prefix of adjacent records in an unpublished JSON array.
     /// Leave the cursor before the first unadmitted comma so the ordinary
     /// parser still owns every partial row, error and layout transition.
+    /// A refusal is side-effect free. Once committed, a cancellation must
+    /// abort the entire parse, never retry it as an ordinary row.
     fn append_inline_json_rows(
         &mut self,
         text: &str,
@@ -604,16 +608,12 @@ impl InterpreterCore {
         index: u32,
         prototype: ObjectId,
         shape: &Arc<ShapeDescriptor>,
-    ) -> Option<(usize, u32)> {
+    ) -> Option<Result<(usize, u32), InterpreterError>> {
         const WORDS: usize = 128;
         const SCRATCH: u64 = size_of::<[TaggedVal; WORDS]>() as u64;
         #[cfg(test)]
         RUN_ROWS.get()?;
-        // The scalar path observes cancellation at each value and attach,
-        // and can emit one profiler event per allocation. Never combine
-        // work when either of those observations is live.
-        if self.config.cancellation_token.is_some()
-            || self.profiling_data.is_some()
+        if self.profiling_data.is_some()
             || !self.pending_lazy_seeds.is_empty()
             || !text.as_bytes().get(pos..)?.starts_with(b",{")
             || !matches!(
@@ -651,6 +651,16 @@ impl InterpreterCore {
         if limit < 2 {
             return None;
         }
+        // Normal CLI execution carries a token even when no cancellation
+        // is pending. Bound lookahead between polls by the same byte limit
+        // as a single speculative record. A cut through a key, scalar or
+        // delimiter leaves that entire record to the next iteration.
+        let poll = self.config.cancellation_token.is_some();
+        let text = if poll {
+            text.get(..pos.saturating_add(INLINE_RECORD_BYTES).min(text.len()))?
+        } else {
+            text
+        };
         let mut words = [TaggedVal::UNDEFINED; WORDS];
         let mut count = 0_u64;
         for fields in words.chunks_exact_mut(width).take(limit as usize) {
@@ -671,8 +681,9 @@ impl InterpreterCore {
             return None;
         }
 
-        // No guest code, collection or other failure point between taking
-        // the contiguous IDs and filling their slots. Keep every seed write.
+        // These edges and their targets are in the same unpublished suffix.
+        // No callback, seed capture or collection can see an unfilled slot.
+        // On cancellation the outer transaction truncates the whole suffix.
         let ids = first..first + count as u32;
         self.heap
             .value
@@ -680,18 +691,33 @@ impl InterpreterCore {
                 props.append_json_objects(index, ids)
             })?;
         for fields in words.chunks_exact(width).take(count as usize) {
+            // Match the single-row order: visit, allocate, then two checks
+            // per field and one for the attach. Keep the allocation between
+            // the same polls so even a partial run has the same seed epoch.
+            if poll && let Err(error) = self.json_charge_work() {
+                return Some(Err(error));
+            }
             self.mutate_heap(|heap| {
                 heap.push_plain_literal(Some(prototype), Arc::clone(shape), fields);
             });
+            if poll {
+                for _ in 1..work {
+                    if let Err(error) = self.json_charge_work() {
+                        return Some(Err(error));
+                    }
+                }
+            }
         }
         self.estimated_memory_bytes += count * stride;
-        self.instructions_executed += count * work;
+        if !poll {
+            self.instructions_executed += count * work;
+        }
         #[cfg(test)]
         {
             INLINE_RECORDS.set(INLINE_RECORDS.get() + count as usize);
             RUN_ROWS.set(RUN_ROWS.get().map(|n| n + count as usize));
         }
-        Some((pos, index + count as u32))
+        Some(Ok((pos, index + count as u32)))
     }
 
     fn try_inline_json_record(
@@ -1523,7 +1549,44 @@ mod tests {
                 core.config.cancellation_token = Some(CancellationToken::new())
             });
         assert!(result.is_ok());
-        assert_eq!(hits, 0);
+        assert!(hits >= 24);
+    }
+
+    #[test]
+    fn ascii_row_runs_cancel_at_every_visit_and_attachment() {
+        // Span multiple lookahead windows and end one in the middle of
+        // a value. Include a signed zero and a six-byte inline string.
+        let rows = 77;
+        let text = format!("[{}]", vec![r#"{"a":-0,"b":"abcdef"}"#; rows].join(","));
+        let total = 2 + rows as u64 * 6 + (text.len() as u64 - 1) / 256;
+        for cut in 0..=total {
+            let (core, result, hits) =
+                compare_records(&RUN_ROWS, &text, u64::MAX, u64::MAX, None, |core| {
+                    core.config.cancellation_token = Some(CancellationToken::new());
+                    CANCEL_BEFORE_JSON_WORK.set(Some(core.instructions_executed + cut));
+                });
+            CANCEL_BEFORE_JSON_WORK.set(None);
+            assert_eq!(core.instructions_executed, cut);
+            if cut < total {
+                assert_eq!(result, Err(InterpreterError::Cancelled), "poll {cut}");
+                assert!(
+                    core.config
+                        .cancellation_token
+                        .as_ref()
+                        .unwrap()
+                        .is_cancelled()
+                );
+                if cut == 0 {
+                    assert_eq!(hits, 0);
+                }
+            } else {
+                assert!(result.is_ok());
+                assert!(hits >= 70, "batched {hits} rows");
+            }
+            if cut > total - 10 {
+                assert!(hits > 30, "first batch must be complete before poll {cut}");
+            }
+        }
     }
 
     #[test]

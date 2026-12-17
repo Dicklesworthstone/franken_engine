@@ -723,6 +723,22 @@ impl JsString {
     }
 
     fn normalize_code_units(units: Cow<'_, [u16]>) -> Self {
+        // Check full units before narrowing. A non-ASCII scalar or even a
+        // lone surrogate can have an ASCII low byte. Reducing one block at
+        // a time lets mixed text fall back at the first non-ASCII block.
+        if units.len() >= 64 {
+            let (blocks, tail) = units.as_chunks::<32>();
+            if blocks
+                .iter()
+                .all(|block| block.iter().fold(0u16, |bits, &unit| bits | unit) < 128)
+                && tail.iter().all(|&unit| unit < 128)
+            {
+                let bytes: Vec<u8> = units.iter().map(|unit| unit.to_le_bytes()[0]).collect();
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    return Self::from_well_formed_ascii(text);
+                }
+            }
+        }
         match String::from_utf16(&units) {
             Ok(text) => Self {
                 utf8: Text::well_formed(Arc::from(text), units.len()),
@@ -1898,6 +1914,47 @@ mod tests {
         let s = JsString::from_code_units(&[0x0068, 0x0069]);
         assert!(s.is_well_formed());
         assert_eq!(s.as_str(), Some("hi"));
+    }
+
+    #[test]
+    fn normalize_ascii_preserves_every_byte_across_block_and_tail_lengths() {
+        for len in 63..=129 {
+            let expected: String = (0u8..=127).cycle().take(len).map(char::from).collect();
+            let units: Vec<_> = expected.encode_utf16().collect();
+            for input in [Cow::Borrowed(units.as_slice()), Cow::Owned(units.clone())] {
+                let s = JsString::normalize_code_units(input);
+                assert!(s.is_ascii());
+                assert_eq!(s.utf16_len(), len);
+                assert_eq!(s.as_str(), Some(expected.as_str()));
+                assert_eq!(s.code_units_vec(), units);
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_never_truncates_high_bytes_in_a_block_or_tail() {
+        let mut units = [u16::from(b'x'); 127];
+        for pos in 0..units.len() {
+            for unit in [0x80, 0x100, 0x2041, 0xd7ff, HIGH, LOW, 0xe000, 0xffff] {
+                units[pos] = unit;
+                let s = JsString::from_code_units(&units);
+                assert!(!s.is_ascii());
+                assert_eq!(s.utf16_len(), units.len());
+                assert_eq!(s.as_str(), String::from_utf16(&units).ok().as_deref());
+                assert_eq!(s.as_utf8_projection(), String::from_utf16_lossy(&units));
+                assert_eq!(s.code_units_vec(), units);
+            }
+            units[pos] = u16::from(b'x');
+        }
+        for pos in [31, 63, 95, 125] {
+            let mut paired = units;
+            paired[pos..pos + 2].copy_from_slice(&[HIGH, LOW]);
+            let s = JsString::normalize_code_units(Cow::Owned(paired.to_vec()));
+            assert!(!s.is_ascii());
+            assert!(s.is_well_formed());
+            assert_eq!(s.as_str(), String::from_utf16(&paired).ok().as_deref());
+            assert_eq!(s.code_units_vec(), paired);
+        }
     }
 
     #[test]

@@ -15385,7 +15385,7 @@ impl InterpreterCore {
 
     pub(super) fn throw_module_error_with_code(
         &mut self,
-        name: &str,
+        name: &'static str,
         message: String,
         code: &'static str,
     ) -> InterpreterError {

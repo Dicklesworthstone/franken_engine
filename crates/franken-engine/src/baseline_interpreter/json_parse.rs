@@ -17,6 +17,7 @@ mod records;
 #[cfg(test)]
 thread_local! {
     pub(super) static CANCEL_BEFORE_JSON_WORK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    pub(super) static COPIED_JSON_TREES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Which edges a reachable-label walk follows.
@@ -233,6 +234,119 @@ impl InterpreterCore {
         outcome
     }
 
+    /// A successful parse of the same live text allocated one contiguous
+    /// tree after the two prototypes. Its watched slots can supply the next
+    /// tree's data, but no object or mutable property storage can be reused.
+    fn copy_watched_json_parse(
+        &mut self,
+        text: &JsString,
+        prototypes: (ObjectId, ObjectId),
+    ) -> Option<Result<Value, InterpreterError>> {
+        let (slots, work) =
+            self.heap
+                .watched_json_parse(text, prototypes, self.config.max_string_size)?;
+        if self.profiling_data.is_some()
+            || !self.pending_lazy_seeds.is_empty()
+            || !self.object_mutation_labels.is_empty()
+            || !self.mapped_argument_bindings.is_empty()
+            || !self.all_host_property_tables_empty()
+            || !self.crypto_objects.is_empty()
+            || self.instructions_executed.checked_add(work)? > self.config.instruction_budget
+        {
+            return None;
+        }
+        self.ensure_heap_allocation_allowed().ok()?;
+        let start = u32::try_from(*slots.start()).ok()?;
+        let end = u32::try_from(*slots.end()).ok()?.checked_add(1)?;
+        let count = end.checked_sub(start)?;
+        let first = u32::try_from(self.heap.len()).ok()?;
+        if end > first
+            || self.heap_object_count_u32().checked_add(count)? > self.config.max_heap_objects
+        {
+            return None;
+        }
+        first.checked_add(count)?;
+
+        // Check the whole interval before publication. In particular a
+        // shape-table reset can reuse a numeric ID with a new descriptor.
+        let mut bytes = self.estimated_memory_bytes;
+        for index in slots.clone() {
+            let slot = self.heap.slot(index)?;
+            let obj = &slot.object;
+            let prototype = if obj.is_array {
+                prototypes.1
+            } else {
+                prototypes.0
+            };
+            if slot.dirty.get()
+                || obj.rare.is_some()
+                || obj.prototype != Some(prototype)
+                || obj.is_array != obj.cached_dense_length.is_some()
+                || obj.properties.is_dense_sparse()
+                || (!obj.is_array && obj.properties.has_index_keys())
+            {
+                return None;
+            }
+            if !obj.properties.is_plain_empty() {
+                let expected = self.shape_table.descriptor(slot.shape_id.get())?;
+                if !Arc::ptr_eq(expected, obj.properties.shape_descriptor()?) {
+                    return None;
+                }
+            }
+            bytes = bytes.checked_add(slot.measured_bytes.get())?;
+        }
+        // Leave the ordinary reader in charge of every tight limit. Its
+        // doubling frame stack needs at most two frames per opening byte,
+        // key/atom scratch is bounded by the input, and the inline row slab
+        // is fixed. Include the whole final tree even at the first token.
+        let scratch = (text.len() as u64).checked_mul(128)?.checked_add(4096)?;
+        if bytes.checked_add(scratch)?
+            > self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)?
+        {
+            return None;
+        }
+        for index in slots {
+            if self
+                .config
+                .cancellation_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Some(Err(InterpreterError::Cancelled));
+            }
+            let Some(copy) = self.heap.slot(index).and_then(|slot| {
+                let obj = &slot.object;
+                let fields = obj.properties.copy_json_fields(start..end, first)?;
+                let mut copy = HeapObject::new_plain(fields, obj.prototype, None, obj.is_array);
+                copy.cached_dense_length = obj.cached_dense_length;
+                Some(HeapSlot::plain(
+                    copy,
+                    slot.shape_id.get(),
+                    slot.measured_bytes.get(),
+                ))
+            }) else {
+                // Defensive refusal of an unexpected carrier or external ID.
+                // No work has been charged and no guest can see this suffix.
+                self.rollback_heap_to_len(first as usize);
+                return None;
+            };
+            self.mutate_heap(|heap| heap.push_slot_with(|| copy));
+        }
+        self.estimated_memory_bytes = bytes;
+        if self.config.cancellation_token.is_some() {
+            for _ in 0..work {
+                if let Err(error) = self.json_charge_work() {
+                    return Some(Err(error));
+                }
+            }
+        } else {
+            self.instructions_executed += work;
+        }
+        #[cfg(test)]
+        COPIED_JSON_TREES.set(COPIED_JSON_TREES.get() + 1);
+        Some(Ok(Value::Object(ObjectId(first))))
+    }
+
     fn json_parse_builtin_inner(
         &mut self,
         module: Option<&Ir3Module>,
@@ -282,7 +396,12 @@ impl InterpreterCore {
             };
             let heap_checkpoint = self.heap.len();
             let memory_checkpoint = self.estimated_memory_bytes;
-            match self.try_json_parse_ascii_document(ascii_text, protos) {
+            let before = self.instructions_executed;
+            let result = match protos.and_then(|pair| self.copy_watched_json_parse(&text, pair)) {
+                Some(result) => result.map(Some),
+                None => self.try_json_parse_ascii_document(ascii_text, protos),
+            };
+            match result {
                 Ok(Some(value)) => {
                     if let Value::Object(object) = &value
                         && let Some(prototypes) = protos
@@ -293,6 +412,7 @@ impl InterpreterCore {
                             heap_checkpoint,
                             prototypes,
                             self.config.max_string_size,
+                            self.instructions_executed - before,
                         );
                     }
                     return Ok(value);

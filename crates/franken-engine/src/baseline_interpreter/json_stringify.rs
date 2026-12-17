@@ -85,6 +85,7 @@ impl RenderedGraph {
 struct ParsedGraph {
     root: PlainJsonRoot,
     count: usize,
+    parse_work: u64,
     data_work: u64,
     cost: Option<(u64, u64)>,
 }
@@ -165,6 +166,7 @@ impl Heap {
         start: usize,
         (object_proto, array_proto): (ObjectId, ObjectId),
         max_string_size: usize,
+        parse_work: u64,
     ) {
         // The parser appends its complete tree after materializing the two
         // prototypes. It never uses an existing object for a child. A pop
@@ -223,9 +225,30 @@ impl Heap {
         saved.parsed = Some(ParsedGraph {
             root,
             count,
+            parse_work,
             data_work,
             cost,
         });
+    }
+
+    /// Only the immutable allocation passed to the successful ASCII parser
+    /// proves the contents of the entire watched tree. A new string with the
+    /// same length, or a render of an arbitrary graph, gives no such proof.
+    pub(super) fn watched_json_parse(
+        &self,
+        text: &JsString,
+        (object_proto, array_proto): (ObjectId, ObjectId),
+        max_string_size: usize,
+    ) -> Option<(std::ops::RangeInclusive<usize>, u64)> {
+        let reuse = self.json_reuse.borrow();
+        let saved = reuse.0.as_ref()?;
+        let parsed = saved.parsed.as_ref()?;
+        (parsed.root.object_proto == Some(object_proto)
+            && parsed.root.array_proto == Some(array_proto)
+            && parsed.root.max_string_size == max_string_size
+            && saved.text.is_owner(text)
+            && parsed.watched(self))
+        .then(|| (parsed.slots(), parsed.parse_work))
     }
 
     fn live_json_render(&self, root: PlainJsonRoot) -> Option<(JsString, u64, u64)> {
@@ -4207,6 +4230,204 @@ mod tests {
         assert_eq!(warm.last().unwrap(), &(Ok(()), 67));
         core.json_release_temporary(149);
         assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_parse_copy_rebases_every_edge_and_keeps_each_result_independent() {
+        use crate::baseline_interpreter::json_parse::COPIED_JSON_TREES;
+
+        // Cover inline and spilled edges in both dense and named storage.
+        // Keep integer and double arrays, overflow strings and empty leaves.
+        let row = r#"{"account":"tenant-109","flags":[{"v":4},true],"price":[1.25,2],"ids":[2,3],"path":[null,[],{},"a long string"],"note":"allocated"}"#;
+        let expected = format!("[{}]", vec![row; 279].join(","));
+        let mut vm = core();
+        let original = parse_copy(&mut vm, &JsString::from(expected.as_str()));
+        let Some(Value::Str(text)) = vm
+            .try_fast_json_stringify_plain(&Value::Object(original))
+            .unwrap()
+        else {
+            panic!("expected plain data");
+        };
+        assert_eq!(text.as_str(), Some(expected.as_str()));
+        let first = parse_copy(&mut vm, &text);
+        let count = vm.heap.len() - first.0 as usize;
+        assert!(count > HEAP_CHUNK_SLOTS);
+        let before = (
+            vm.instructions_executed,
+            vm.estimated_memory_bytes(),
+            vm.seed_epoch,
+        );
+        COPIED_JSON_TREES.set(0);
+        let second = parse_copy(&mut vm, &text);
+        assert_eq!(COPIED_JSON_TREES.get(), 1);
+        assert_eq!(second.0 - first.0, count as u32);
+        let after = (
+            vm.instructions_executed,
+            vm.estimated_memory_bytes(),
+            vm.seed_epoch,
+        );
+        // A distinct source allocation forces a fresh parse of the same bytes.
+        let third = parse_copy(&mut vm, &JsString::from(expected.as_str()));
+        assert_eq!(COPIED_JSON_TREES.get(), 1);
+        assert_eq!(third.0 - second.0, count as u32);
+        assert_eq!(vm.heap.len() - third.0 as usize, count);
+        assert_eq!(after.0 - before.0, vm.instructions_executed - after.0);
+        assert_eq!(after.1 - before.1, vm.estimated_memory_bytes() - after.1);
+        assert_eq!(after.2 - before.2, vm.seed_epoch - after.2);
+        let field = |vm: &InterpreterCore, root: ObjectId| {
+            let id = |v| match v {
+                Some(Value::Object(id)) => id,
+                _ => panic!("missing edge"),
+            };
+            let child = id(vm.heap[root.0 as usize].properties.get_index_value(278));
+            let flags = id(vm.heap[child.0 as usize].properties.get_value("flags"));
+            id(vm.heap[flags.0 as usize].properties.get_index_value(0))
+        };
+        assert_ne!(field(&vm, second), field(&vm, first));
+        vm.set_object_property(field(&vm, second), "v".to_string(), Value::Int(93))
+            .unwrap();
+        for root in [original, first, second, third] {
+            let value = vm.heap[field(&vm, root).0 as usize]
+                .properties
+                .get_value("v");
+            assert_eq!(value, Some(Value::Int(if root == second { 93 } else { 4 })));
+        }
+        // Render without any remembered spelling to exercise every edge.
+        *vm.heap.json_reuse.borrow_mut() = PlainJsonReuse::default();
+        let mut changed = expected.clone();
+        let start = changed.rfind("\"v\":4").unwrap() + 4;
+        changed.replace_range(start..start + 1, "93");
+        assert_eq!(
+            vm.try_fast_json_stringify_plain(&Value::Object(second))
+                .unwrap(),
+            Some(Value::str(changed))
+        );
+        assert_accounted(&vm);
+    }
+
+    #[test]
+    fn plain_json_parse_copy_declines_stale_proofs_and_labeled_inputs() {
+        use crate::baseline_interpreter::json_parse::COPIED_JSON_TREES;
+
+        for case in [
+            "mutation", "profile", "sweep", "shape", "limits", "label", "alias",
+        ] {
+            let mut vm = core();
+            let (_, text, _, _) = plain_copy_fixture(&mut vm, 31);
+            let parsed = {
+                let reuse = vm.heap.json_reuse.borrow();
+                let saved = reuse.0.as_ref().unwrap();
+                saved.parsed.as_ref().unwrap().root.object
+            };
+            match case {
+                "mutation" => {
+                    let Some(Value::Object(row)) =
+                        vm.heap[parsed.0 as usize].properties.get_index_value(30)
+                    else {
+                        panic!("missing last row");
+                    };
+                    vm.set_object_property(row, "rate".into(), Value::Int(999))
+                        .unwrap();
+                }
+                "profile" => {
+                    vm.profiling_data = Some(crate::profiling::Profiler::new(Default::default()))
+                }
+                "sweep" => vm.mutate_heap(|heap| heap.sweep(|_| true, |_, _| {})),
+                "shape" => vm.shape_table.clear(),
+                "limits" => vm.config.max_string_size = text.len(),
+                "label" => vm.set_register_label(0, Label::Secret).unwrap(),
+                "alias" => vm
+                    .join_direct_object_mutation_label(parsed, &Label::Secret)
+                    .unwrap(),
+                _ => unreachable!(),
+            }
+            COPIED_JSON_TREES.set(0);
+            let later = parse_copy(&mut vm, &text);
+            assert_ne!(parsed, later);
+            assert_eq!(COPIED_JSON_TREES.get(), 0, "{case}");
+            let Some(Value::Object(row)) = vm.heap[later.0 as usize].properties.get_index_value(30)
+            else {
+                panic!("missing new row");
+            };
+            assert_eq!(
+                vm.heap[row.0 as usize].properties.get_value("rate"),
+                Some(Value::Int(7)),
+                "{case}"
+            );
+            if case == "label" {
+                assert_eq!(vm.pending_hostcall_result_label, Some(Label::Secret));
+            }
+            assert_accounted(&vm);
+        }
+    }
+
+    #[test]
+    fn plain_json_parse_copy_keeps_all_polls_and_tight_budget_failures() {
+        use crate::baseline_interpreter::json_parse::{CANCEL_BEFORE_JSON_WORK, COPIED_JSON_TREES};
+
+        let run = |poll: Option<u64>, work: u64, memory: u64, objects: u32, watched: bool| {
+            let mut vm = core();
+            let (_, text, _, _) = plain_copy_fixture(&mut vm, 23);
+            vm.seed_register(0, Value::Str(text)).unwrap();
+            if !watched {
+                *vm.heap.json_reuse.borrow_mut() = PlainJsonReuse::default();
+            }
+            let start = vm.instructions_executed;
+            let size = vm.estimated_memory_bytes();
+            let len = vm.heap.len();
+            vm.config.instruction_budget = start.saturating_add(work);
+            vm.config.max_total_memory_bytes = size.saturating_add(memory);
+            vm.config.max_heap_objects = vm.heap_object_count_u32().saturating_add(objects);
+            vm.config.cancellation_token = Some(CancellationToken::new());
+            CANCEL_BEFORE_JSON_WORK.set(poll.map(|offset| start + offset));
+            COPIED_JSON_TREES.set(0);
+            let result = vm.json_parse_builtin(None, RegRange { start: 0, count: 1 });
+            CANCEL_BEFORE_JSON_WORK.set(None);
+            let hits = COPIED_JSON_TREES.get();
+            assert_accounted(&vm);
+            if result.is_err() {
+                assert_eq!(vm.heap.len(), len);
+                assert_eq!(vm.estimated_memory_bytes(), size);
+            }
+            (
+                (
+                    result,
+                    vm.instructions_executed - start,
+                    vm.estimated_memory_bytes() - size,
+                    vm.heap.len() - len,
+                ),
+                hits,
+            )
+        };
+        let ordinary = run(None, u64::MAX, u64::MAX, u32::MAX, false);
+        assert!(ordinary.0.0.is_ok());
+        let (_, total, bytes, count) = ordinary.0;
+        assert_eq!(count, 47);
+        let copied = run(Some(total), total, u64::MAX, count as u32, true);
+        assert_eq!(copied.0, ordinary.0);
+        assert_eq!(copied.1, 1);
+        for cut in 0..total {
+            let ((result, paid, _, _), hits) = run(Some(cut), total, u64::MAX, u32::MAX, true);
+            assert_eq!(result, Err(InterpreterError::Cancelled), "cancel at {cut}");
+            assert_eq!((paid, hits), (cut, 0));
+            let limited = run(None, cut, u64::MAX, u32::MAX, true);
+            assert_eq!(limited, run(None, cut, u64::MAX, u32::MAX, false));
+            assert!(matches!(
+                limited.0.0,
+                Err(InterpreterError::BudgetExhausted { .. })
+            ));
+        }
+        for (limit, objects) in [
+            (0, 47),
+            (bytes - 1, 47),
+            (bytes, 47),
+            (bytes + 8192, 47),
+            (u64::MAX, 46),
+        ] {
+            let actual = run(None, total, limit, objects, true);
+            assert_eq!(actual, run(None, total, limit, objects, false));
+            assert_eq!(actual.1, 0);
+        }
     }
 
     #[test]

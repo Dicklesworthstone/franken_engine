@@ -1740,6 +1740,48 @@ impl Clone for ObjectProperties {
 }
 
 impl ObjectProperties {
+    /// Copy the fields of a watched JSON tree. Every object reference is a
+    /// child allocated in the same parse. Shift those IDs into the new heap
+    /// suffix, leaving the shape, property order and scalar encodings intact.
+    pub(super) fn copy_json_fields(&self, source: Range<u32>, first: u32) -> Option<Self> {
+        let shift = |tag: &mut TaggedVal| -> Option<()> {
+            if let Some(id) = tag.as_object_id() {
+                if !source.contains(&id.0) {
+                    return None;
+                }
+                let new_id = first.checked_add(id.0 - source.start)?;
+                *tag = TaggedVal::from_object_id(super::ObjectId(new_id));
+            }
+            Some(())
+        };
+        // Object IDs always fit a tag. An overflow value must be an
+        // immutable scalar, never an indirect reference to the old tree.
+        let scalar =
+            |value: &Value| matches!(value, Value::Str(_) | Value::Int(_) | Value::Float(_));
+        let mut copy = self.clone();
+        match &mut copy.ordinary {
+            OrdinaryProps::Empty => {}
+            OrdinaryProps::ShapedInline { slots, .. } => slots.iter_mut().try_for_each(shift)?,
+            OrdinaryProps::ShapedOverflow(fields) if fields.overflow.iter().all(scalar) => {
+                fields.slots.iter_mut().try_for_each(shift)?;
+            }
+            _ => return None,
+        }
+        match &mut copy.dense_elems {
+            DenseElems::Empty | DenseElems::PackedSmi(..) | DenseElems::PackedF64(..) => {}
+            DenseElems::InlineVal { len, tags } => {
+                tags.get_mut(..usize::from(*len))?
+                    .iter_mut()
+                    .try_for_each(shift)?;
+            }
+            DenseElems::PackedVal(data) if data.overflow.iter().all(scalar) => {
+                data.values.iter_mut().try_for_each(shift)?;
+            }
+            _ => return None,
+        }
+        Some(copy)
+    }
+
     /// Direct construction after a literal's complete key sequence and
     /// lossless, self-contained tags have been checked.
     #[inline]
@@ -4703,6 +4745,30 @@ mod tests {
             None
         );
         assert!(*heap == before);
+    }
+
+    #[test]
+    fn dense_elems_json_copy_rejects_external_edges_and_id_overflow() {
+        use super::super::ObjectId;
+
+        for prefix in [0, 7] {
+            let mut props = ObjectProperties::new();
+            for index in 0..prefix {
+                props.insert_index(index, Value::str("overflow text"));
+            }
+            props.insert_index(prefix, Value::Object(ObjectId(41)));
+            // Exercise the populated, materialized view too. The new one
+            // must read its own slots after rebasing.
+            let _ = props.view();
+            assert!(props.copy_json_fields(40..41, 100).is_none());
+            assert!(props.copy_json_fields(42..43, 100).is_none());
+            assert!(props.copy_json_fields(40..42, u32::MAX).is_none());
+            let copied = props.copy_json_fields(40..42, 100).unwrap();
+            let key = prefix.to_string();
+            assert_eq!(copied.view().get(&key), Some(&Value::Object(ObjectId(101))));
+            assert_eq!(props.view().get(&key), Some(&Value::Object(ObjectId(41))));
+            assert_eq!(copied.estimated_bytes(), props.estimated_bytes());
+        }
     }
 
     #[test]

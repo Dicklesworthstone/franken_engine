@@ -14004,10 +14004,10 @@ impl InterpreterCore {
                         break;
                     }
                     if pc_depth != 0
-                        && cell.opcode.is_number_operation()
+                        && cell.opcode.is_number_prefix_step()
                         && tail
                             .first()
-                            .is_some_and(|next| next.opcode.is_number_operation())
+                            .is_some_and(|next| next.opcode.is_number_prefix_step())
                     {
                         let count = self.compact_labeled_number_prefix(pending, checkpoint_guard);
                         if count != 0 {

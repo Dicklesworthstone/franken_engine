@@ -463,11 +463,14 @@ impl CompactNumber {
 
 impl CompactTier1Opcode {
     #[inline]
-    pub(super) fn is_number_operation(self) -> bool {
+    pub(super) fn is_number_prefix_step(self) -> bool {
         use CompactTier1Opcode as Op;
         matches!(
             self,
-            Op::Add
+            Op::LoadInt
+                | Op::LoadFloat
+                | Op::Move
+                | Op::Add
                 | Op::Sub
                 | Op::Mul
                 | Op::Div
@@ -879,6 +882,68 @@ impl InterpreterCore {
         Some(result)
     }
 
+    // Project one step from live slots. No cached operand can outlive a
+    // preceding assignment, and the caller commits only zero-byte writes.
+    #[inline]
+    fn labeled_number_step(
+        &self,
+        cell: CompactTier1Instruction,
+        width: usize,
+        context: &Label,
+    ) -> Option<(usize, Value)> {
+        use CompactTier1Opcode as Op;
+
+        let base = self.register_base;
+        let dst = usize::from(cell.dst);
+        if dst >= width || !cell.opcode.is_number_prefix_step() {
+            return None;
+        }
+        let dst = base + dst;
+        if !Self::static_register_value(self.registers.get(dst)?) {
+            return None;
+        }
+        let destination = self.register_labels.get(dst)?;
+        if matches!(cell.opcode, Op::LoadInt | Op::LoadFloat) {
+            // A seeded literal can retain a higher destination label.
+            // Both seeded and ordinary writes agree at the context.
+            return (destination == context).then(|| (dst, cell.scalar_literal()));
+        }
+
+        let lhs = usize::from(cell.lhs);
+        let rhs = if matches!(cell.opcode, Op::Move | Op::Inc | Op::Dec) {
+            lhs
+        } else {
+            usize::from(cell.rhs)
+        };
+        if lhs.max(rhs) >= width {
+            return None;
+        }
+        let (lhs, rhs) = (base + lhs, base + rhs);
+        let a = self.register_labels.get(lhs)?;
+        if !Self::static_register_label(a) {
+            return None;
+        }
+        let source = self.registers.get(lhs)?;
+        if cell.opcode == Op::Move {
+            if destination != a.max(context) {
+                return None;
+            }
+            // Preserve all bits, including a NaN payload.
+            return match source {
+                Value::Int(n) => Some((dst, Value::Int(*n))),
+                Value::Float(n) => Some((dst, Value::Float(*n))),
+                _ => None,
+            };
+        }
+        let b = self.register_labels.get(rhs)?;
+        if !Self::static_register_label(b) || destination != a.max(b).max(context) {
+            return None;
+        }
+        let left = CompactNumber::from_value(source)?;
+        let right = CompactNumber::from_value(self.registers.get(rhs)?)?;
+        Some((dst, Self::compact_number_result(left, right, cell.opcode)?))
+    }
+
     /// Execute Numbers only in the current fallthrough window. The caller
     /// stops that window at the first PC join. No step here can push a label,
     /// invoke guest code, allocate, or change a GC threshold. Recompute the
@@ -889,8 +954,6 @@ impl InterpreterCore {
         block: &[CompactTier1Instruction],
         guard: &mut Option<CheckpointGuard>,
     ) -> usize {
-        use CompactTier1Opcode as Op;
-
         let room = self.compact_prefix_room(block.len(), guard.is_some());
         if room < 2
             || self.all_register_labels_public
@@ -913,39 +976,12 @@ impl InterpreterCore {
         let width = self
             .registers
             .len()
+            .min(self.register_labels.len())
             .saturating_sub(base)
             .min(self.config.max_registers as usize);
         let mut count = 0;
         for cell in &block[..room] {
-            let dst = usize::from(cell.dst);
-            let lhs = usize::from(cell.lhs);
-            let rhs = if matches!(cell.opcode, Op::Inc | Op::Dec) {
-                lhs
-            } else {
-                usize::from(cell.rhs)
-            };
-            if dst.max(lhs).max(rhs) >= width || !cell.opcode.is_number_operation() {
-                break;
-            }
-            let (dst, lhs, rhs) = (base + dst, base + lhs, base + rhs);
-            let (Some(left), Some(right)) = (
-                CompactNumber::from_value(&self.registers[lhs]),
-                CompactNumber::from_value(&self.registers[rhs]),
-            ) else {
-                break;
-            };
-            let (Some(a), Some(b)) = (self.register_labels.get(lhs), self.register_labels.get(rhs))
-            else {
-                break;
-            };
-            if !Self::static_register_label(a)
-                || !Self::static_register_label(b)
-                || self.register_labels.get(dst) != Some(a.max(b).max(&context))
-                || !Self::static_register_value(&self.registers[dst])
-            {
-                break;
-            }
-            let Some(value) = Self::compact_number_result(left, right, cell.opcode) else {
+            let Some((dst, value)) = self.labeled_number_step(*cell, width, &context) else {
                 break;
             };
             self.note_register_written(dst);

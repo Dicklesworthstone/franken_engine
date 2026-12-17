@@ -13956,6 +13956,8 @@ mod tests {
         let stats = observed.tripwire_stats().unwrap();
         assert_eq!(stats.allocations, setup.allocations + 4099);
         assert_eq!(stats.calls, setup.calls + 2 * 4099);
+        // Constructor and method calls consume hooks but never heat a direct call site.
+        assert_eq!(fast.jit_function_call_counts, slow.jit_function_call_counts);
         assert_eq!(fast.registers.value, slow.registers.value);
         assert_eq!(fast.register_dirty_end, slow.register_dirty_end);
         assert!(fast.heap.value == slow.heap.value);
@@ -15215,7 +15217,20 @@ mod tests {
             );
             assert_eq!(batch.ticks, ticks, "{src} {mode:?}");
             assert_eq!(batch.extra_ticks, extra, "{src} {mode:?}");
-            assert_eq!(batch.calls.map_or(0, |(_, n)| n), calls * trips);
+            // These batches allow no allocations or receiver calls. Count bare
+            // Call opcodes independently and check the whole direct-call map.
+            let mut expected_heat = fast.jit_function_call_counts.clone();
+            match batch.calls {
+                None => assert_eq!(calls, 0, "{src} {mode:?}"),
+                Some(shape_loop::Calls::Direct(function, n)) => {
+                    assert_ne!(calls, 0, "{src} {mode:?}");
+                    assert_eq!(n, calls * trips, "{src} {mode:?}");
+                    *expected_heat.get_mut(&function).expect("warmed call site") += n;
+                }
+                Some(shape_loop::Calls::Receiver(n)) => {
+                    panic!("unexpected {n} receiver calls in {src} {mode:?}");
+                }
+            }
             if names != 0 {
                 assert_eq!(batch.writes, writes, "{src} {mode:?}");
                 let mut expected = vec![fast.name_resolving_global_object().unwrap()];
@@ -15243,13 +15258,13 @@ mod tests {
                     "{src} {mode:?}"
                 );
             }
-            if let Some((function, calls)) = batch.calls {
+            if calls != 0 {
                 assert_eq!(batch.dirty_end, slow.register_dirty_end);
-                assert_eq!(
-                    fast.jit_function_call_counts[&function] + calls,
-                    slow.jit_function_call_counts[&function]
-                );
             }
+            assert_eq!(
+                expected_heat, slow.jit_function_call_counts,
+                "{src} {mode:?}"
+            );
             for id in batch.written_oids() {
                 let index = id.0 as usize;
                 assert_eq!(fast.heap.get(index).unwrap(), slow.heap.get(index).unwrap());

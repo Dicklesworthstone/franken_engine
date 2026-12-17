@@ -469,7 +469,7 @@ fn compact_dispatch_charges_each_guarded_cell_before_effects() {
     for config in [test_quickjs_config(), test_v8_config()] {
         for density in [1, 2, 3, 4, 5, 6, 8, 11] {
             for cancelled in [false, true] {
-                let run = |program: Option<&CompactTier1Program>| {
+                let run = |mode: DispatchMode<'_>| {
                     let mut cfg = config.clone();
                     cfg.instruction_budget = 23;
                     cfg.checkpoint_density = density;
@@ -493,7 +493,7 @@ fn compact_dispatch_charges_each_guarded_cell_before_effects() {
                     }
                     let flow = core_streams_and_ifc::DispatchControlFlow::new(&module);
                     let error = core
-                        .run_loop_dispatch(&flow, program, &[], &mut guard)
+                        .run_loop_dispatch(&flow, mode, &[], &mut guard)
                         .err()
                         .expect("unbounded loop must stop");
                     let mut guard = guard.expect("live checkpoint");
@@ -503,10 +503,10 @@ fn compact_dispatch_charges_each_guarded_cell_before_effects() {
                     assert_eq!(guard.virtual_time(), charged);
                     assert_eq!(
                         core.tier_i_instructions_executed,
-                        if program.is_some() {
-                            charged - u64::from(cancelled)
-                        } else {
+                        if matches!(mode, DispatchMode::Tables(None)) {
                             0
+                        } else {
+                            charged - u64::from(cancelled)
                         }
                     );
                     if cancelled {
@@ -522,19 +522,21 @@ fn compact_dispatch_charges_each_guarded_cell_before_effects() {
                     }
                     (core, guard.drain_events())
                 };
-                let (compact, events) = run(Some(&plan));
-                let (baseline, expected) = run(None);
-                assert_eq!(events, expected);
-                assert!(!events.is_empty());
-                assert_eq!(compact.ip, baseline.ip);
-                assert_eq!(compact.registers.value, baseline.registers.value);
-                assert_eq!(compact.register_labels, baseline.register_labels);
-                assert_eq!(compact.seed_epoch, baseline.seed_epoch);
-                assert_eq!(compact.nondeterminism_trace, baseline.nondeterminism_trace);
-                assert_eq!(
-                    compact.estimated_memory_bytes(),
-                    baseline.estimated_memory_bytes()
-                );
+                let (baseline, expected) = run(DispatchMode::Tables(None));
+                for mode in [DispatchMode::Tables(Some(&plan)), DispatchMode::OnDemand] {
+                    let (compact, events) = run(mode);
+                    assert_eq!(events, expected);
+                    assert!(!events.is_empty());
+                    assert_eq!(compact.ip, baseline.ip);
+                    assert_eq!(compact.registers.value, baseline.registers.value);
+                    assert_eq!(compact.register_labels, baseline.register_labels);
+                    assert_eq!(compact.seed_epoch, baseline.seed_epoch);
+                    assert_eq!(compact.nondeterminism_trace, baseline.nondeterminism_trace);
+                    assert_eq!(
+                        compact.estimated_memory_bytes(),
+                        baseline.estimated_memory_bytes()
+                    );
+                }
             }
         }
     }

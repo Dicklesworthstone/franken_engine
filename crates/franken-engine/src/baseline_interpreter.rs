@@ -13930,6 +13930,9 @@ struct RetainedCallbackPlan {
     ir3_hash: ContentHash,
     cold_entries: Cell<u8>,
     program: std::cell::OnceCell<Option<Arc<CompactTier1Program>>>,
+    /// Oversized imports retain a verification result only. Decode one
+    /// instruction at its current IP, never a table proportional to the file.
+    on_demand: Option<std::cell::OnceCell<bool>>,
 }
 
 impl RetainedCallbackPlan {
@@ -13943,6 +13946,7 @@ impl RetainedCallbackPlan {
         ir3_hash: ContentHash,
         cold_entries: u8,
         max_rows: usize,
+        on_demand: bool,
     ) {
         // Bound both the linear lookup and the total size of the instruction-
         // and function-indexed host tables. A miss remains Tier R.
@@ -13957,13 +13961,15 @@ impl RetainedCallbackPlan {
                 .len()
                 .saturating_add(owner.function_table.len())
         };
-        let mut total = rows(module);
+        let mut total = if on_demand { 0 } else { rows(module) };
         for existing in plans.iter() {
             if let Some(owner) = existing.owner.upgrade() {
                 if Arc::ptr_eq(&owner, module) {
                     return;
                 }
-                total = total.saturating_add(rows(&owner));
+                if existing.on_demand.is_none() {
+                    total = total.saturating_add(rows(&owner));
+                }
             }
         }
         if total <= max_rows {
@@ -13972,12 +13978,27 @@ impl RetainedCallbackPlan {
                 ir3_hash,
                 cold_entries: Cell::new(cold_entries),
                 program: std::cell::OnceCell::new(),
+                on_demand: on_demand.then(std::cell::OnceCell::new),
             });
         }
     }
 
+    fn verified_on_demand(&self, module: &Ir3Module) -> bool {
+        let Some(verdict) = &self.on_demand else {
+            return false;
+        };
+        // The live owner and this weak reference pin one immutable allocation.
+        // Never reuse a verdict for another module, even with the same digest.
+        // No register, call or rest-parameter metadata is taken from a plan.
+        std::ptr::eq(self.owner.as_ptr(), module)
+            && *verdict.get_or_init(|| {
+                crate::ir_contract::verify_ir3_specialization(module).is_ok()
+                    && module.content_hash() == self.ir3_hash
+            })
+    }
+
     fn for_owner(&self, module: &Ir3Module) -> Option<Arc<CompactTier1Program>> {
-        if !std::ptr::eq(self.owner.as_ptr(), module) {
+        if self.on_demand.is_some() || !std::ptr::eq(self.owner.as_ptr(), module) {
             return None;
         }
         let remaining = self.cold_entries.get();
@@ -14055,30 +14076,47 @@ impl ModuleState {
             ir3_hash,
             RetainedCallbackPlan::NATIVE_WARMUP,
             65_536,
+            false,
         );
     }
 
     fn register_imported_loops(&mut self, module: &Arc<Ir3Module>, ir3_hash: ContentHash) {
-        // A single call can execute a long loop. Restrict first-call
-        // compilation to small programs with a real backward edge. Initial
-        // module evaluation and straight-line dependencies pay no compile cost.
+        // A single call can execute a long loop. Only small programs get
+        // tables. Large libraries can use individual compact instructions
+        // without competing for the table budget. Both count as live owners.
         const MAX_ROWS: usize = 8_192;
-        if module.instructions.len() <= MAX_ROWS
-            && module
-                .instructions
-                .iter()
-                .enumerate()
-                .any(|(ip, op)| match op {
-                    Ir3Instruction::Jump { target }
-                    | Ir3Instruction::JumpIf { target, .. }
-                    | Ir3Instruction::JumpIfNot { target, .. }
-                    | Ir3Instruction::JumpIfNullish { target, .. } => (*target as usize) < ip,
-                    _ => false,
-                })
+        if module
+            .instructions
+            .iter()
+            .enumerate()
+            .any(|(ip, op)| match op {
+                Ir3Instruction::Jump { target }
+                | Ir3Instruction::JumpIf { target, .. }
+                | Ir3Instruction::JumpIfNot { target, .. }
+                | Ir3Instruction::JumpIfNullish { target, .. } => (*target as usize) < ip,
+                _ => false,
+            })
         {
-            RetainedCallbackPlan::register(&mut self.imported_loops, module, ir3_hash, 0, MAX_ROWS);
+            RetainedCallbackPlan::register(
+                &mut self.imported_loops,
+                module,
+                ir3_hash,
+                0,
+                MAX_ROWS,
+                module
+                    .instructions
+                    .len()
+                    .saturating_add(module.function_table.len())
+                    > MAX_ROWS,
+            );
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum DispatchMode<'a> {
+    Tables(Option<&'a CompactTier1Program>),
+    OnDemand,
 }
 
 /// A module's scope binding and the exports it is the local binding of:

@@ -17144,11 +17144,25 @@ impl InterpreterCore {
             }
             self.isolated_async_entry_pending = isolated_async_call;
             let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
-            let result = if synchronous_import
-                && let Some(program) = self.imported_loop_plan_for(module)
-            {
-                self.run_loop_labeled_with_trampoline(module, Some(&program), &wrapper_instructions)
-                    .map(|completion| completion.value)
+            let candidate = if synchronous_import {
+                self.imported_loop_candidate_for(module)
+            } else {
+                None
+            };
+            let result = if candidate.is_some_and(|plan| plan.verified_on_demand(module)) {
+                self.run_loop_labeled_with_trampoline(
+                    module,
+                    DispatchMode::OnDemand,
+                    &wrapper_instructions,
+                )
+                .map(|completion| completion.value)
+            } else if let Some(program) = candidate.and_then(|plan| plan.for_owner(module)) {
+                self.run_loop_labeled_with_trampoline(
+                    module,
+                    DispatchMode::Tables(Some(&program)),
+                    &wrapper_instructions,
+                )
+                .map(|completion| completion.value)
             } else {
                 self.run_loop_with_trampoline(module, &wrapper_instructions)
             };
@@ -17347,7 +17361,7 @@ impl InterpreterCore {
     /// The caller has installed the foreign activation, including the
     /// receiver, arguments and their labels. The ordinary compact dispatcher
     /// still checks the live IFC state, hook policy and budgets at each site.
-    fn imported_loop_plan_for(&self, module: &Ir3Module) -> Option<Arc<CompactTier1Program>> {
+    fn imported_loop_candidate_for(&self, module: &Ir3Module) -> Option<&RetainedCallbackPlan> {
         if self.module_state.imported_loops.is_empty()
             || self.top_level_compact_tier1.is_none()
             || self.profiling_data.is_some()
@@ -17364,7 +17378,7 @@ impl InterpreterCore {
         self.module_state
             .imported_loops
             .iter()
-            .find_map(|plan| plan.for_owner(module))
+            .find(|plan| std::ptr::eq(plan.owner.as_ptr(), module))
     }
 
     /// Only the entry and its verified retained copy can use the entry plan.
@@ -17542,7 +17556,7 @@ impl InterpreterCore {
             let compact_tier1 = self.top_level_compact_tier1_for(module);
             match self.run_loop_labeled_with_trampoline(
                 module,
-                compact_tier1.as_deref(),
+                DispatchMode::Tables(compact_tier1.as_deref()),
                 &trampoline,
             ) {
                 Err(InterpreterError::Halted) if self.call_stack.len() == boundary_index + 1 => {

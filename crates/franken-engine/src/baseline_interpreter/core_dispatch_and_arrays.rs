@@ -12405,8 +12405,12 @@ impl InterpreterCore {
         trampoline: &[Ir3Instruction],
     ) -> Result<Value, InterpreterError> {
         let compact_tier1 = self.top_level_compact_tier1_for(module);
-        self.run_loop_labeled_with_trampoline(module, compact_tier1.as_deref(), trampoline)
-            .map(|completion| completion.value)
+        self.run_loop_labeled_with_trampoline(
+            module,
+            DispatchMode::Tables(compact_tier1.as_deref()),
+            trampoline,
+        )
+        .map(|completion| completion.value)
     }
 
     /// The instruction at `ip`: the module's own, else the trampoline's.
@@ -13417,7 +13421,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         compact_tier1: Option<&CompactTier1Program>,
     ) -> Result<LabeledReturn, InterpreterError> {
-        self.run_loop_labeled_with_trampoline(module, compact_tier1, &[])
+        self.run_loop_labeled_with_trampoline(module, DispatchMode::Tables(compact_tier1), &[])
     }
 
     /// An isolated call keeps this thread's Rc-backed state, observer and GC
@@ -13456,7 +13460,7 @@ impl InterpreterCore {
     pub(super) fn run_loop_labeled_with_trampoline(
         &mut self,
         module: &Ir3Module,
-        compact_tier1: Option<&CompactTier1Program>,
+        mode: DispatchMode<'_>,
         trampoline: &[Ir3Instruction],
     ) -> Result<LabeledReturn, InterpreterError> {
         // bd-9vouw.72: each run loop below the first is a native recursion (a
@@ -13476,7 +13480,7 @@ impl InterpreterCore {
         // `collector::GcState::safe_depth`.
         self.gc_enter_run_loop();
         let result = Self::with_run_loop_stack(|| {
-            self.run_loop_labeled_with_trampoline_inner(module, compact_tier1, trampoline)
+            self.run_loop_labeled_with_trampoline_inner(module, mode, trampoline)
         });
         self.gc_exit_run_loop();
         self.native_run_loop_depth -= 1;
@@ -13510,7 +13514,7 @@ impl InterpreterCore {
     pub(super) fn run_loop_labeled_with_trampoline_inner(
         &mut self,
         module: &Ir3Module,
-        compact_tier1: Option<&CompactTier1Program>,
+        dispatch_mode: DispatchMode<'_>,
         trampoline: &[Ir3Instruction],
     ) -> Result<LabeledReturn, InterpreterError> {
         // Initialize CheckpointGuard if cancellation token is provided
@@ -13535,7 +13539,7 @@ impl InterpreterCore {
         loop {
             let result = match self.run_loop_dispatch(
                 &flow,
-                compact_tier1,
+                dispatch_mode,
                 trampoline,
                 &mut checkpoint_guard,
             ) {
@@ -13805,11 +13809,15 @@ impl InterpreterCore {
     pub(super) fn run_loop_dispatch(
         &mut self,
         flow: &core_streams_and_ifc::DispatchControlFlow<'_>,
-        compact_tier1: Option<&CompactTier1Program>,
+        mode: DispatchMode<'_>,
         trampoline: &[Ir3Instruction],
         checkpoint_guard: &mut Option<CheckpointGuard>,
     ) -> Result<DispatchOutcome, InterpreterError> {
         let module = flow.module();
+        let compact_tier1 = match mode {
+            DispatchMode::Tables(plan) => plan,
+            DispatchMode::OnDemand => None,
+        };
         'dispatch: loop {
             // Collector safe point (bd-9vouw.57): every live value is in
             // interpreter state here, before this iteration moves anything
@@ -14064,8 +14072,17 @@ impl InterpreterCore {
             // observes the original IR3 instruction on either execution lane.
             if !declined_compact
                 && self.profiling_data.is_none()
-                && let Some(cell) =
-                    compact_tier1.and_then(|program| program.instruction_at(self.ip))
+                && let Some(cell) = match mode {
+                    DispatchMode::Tables(plan) => {
+                        plan.and_then(|program| program.instruction_at(self.ip))
+                    }
+                    // This is the live, verified owner. Never decode the
+                    // synthetic call trampoline or hoist an unproven block.
+                    DispatchMode::OnDemand => module
+                        .instructions
+                        .get(self.ip)
+                        .and_then(CompactTier1Program::compile_instruction),
+                }
                 && self.try_execute_compact_tier1_instruction(flow, cell, checkpoint_guard)?
             {
                 continue;

@@ -908,6 +908,26 @@ fn imported_loop_candidates_are_bounded_by_live_owners_and_combined_table_size()
     state.register_imported_loops(&small, small.content_hash());
     assert_eq!(state.imported_loops.len(), 1);
     assert!(state.imported_loops[0].for_owner(&small).is_some());
+
+    // One row over budget gets no table, even when it is alone. Verification
+    // is per allocation and cannot authorize a different owner or digest.
+    let mut large = small.as_ref().clone();
+    large
+        .instructions
+        .resize(8193 - large.function_table.len(), Ir3Instruction::Halt);
+    let large = Arc::new(large);
+    let other = Arc::new(large.as_ref().clone());
+    state.register_imported_loops(&large, large.content_hash());
+    state.register_imported_loops(&other, small.content_hash());
+    let candidate = &state.imported_loops[1];
+    assert!(candidate.for_owner(&large).is_none());
+    assert!(!candidate.verified_on_demand(&other));
+    assert!(candidate.on_demand.as_ref().unwrap().get().is_none());
+    assert!(candidate.verified_on_demand(&large));
+    assert!(!candidate.verified_on_demand(&other));
+    assert!(!state.imported_loops[2].verified_on_demand(&other));
+    assert!(candidate.program.get().is_none());
+    assert!(state.imported_loops[0].for_owner(&small).is_some());
 }
 
 #[test]
@@ -940,10 +960,16 @@ fn isolated_imported_loop_retains_secret_context_and_defers_to_observers() {
         }],
     );
     owner.header.source_label = "/compact/count.mjs".to_string();
+    check_imported_loop_context(&owner, false);
+    owner.instructions.resize(8193, Ir3Instruction::Halt);
+    check_imported_loop_context(&owner, true);
+}
+
+fn check_imported_loop_context(owner: &Ir3Module, on_demand: bool) {
     let caller = lower_entry("const n = 4; n + 1;", ParseGoal::Script, false);
     let entry = CompactTier1Program::compile(&caller).unwrap();
     let invoke = |core: &mut InterpreterCore| {
-        core.ensure_module_record(&owner, &owner.header.source_label)
+        core.ensure_module_record(owner, &owner.header.source_label)
             .unwrap();
         let retained = core.module_state.modules[&owner.header.source_label]
             .compiled_module
@@ -993,10 +1019,21 @@ fn isolated_imported_loop_retains_secret_context_and_defers_to_observers() {
         );
         assert_eq!(compact.witness_events, reference.witness_events);
         assert_eq!(compact.nondeterminism_trace, reference.nondeterminism_trace);
-        let cached = compact.module_state.imported_loops[0].program.get();
+        let candidate = &compact.module_state.imported_loops[0];
+        let cached = candidate.program.get();
+        assert_eq!(candidate.on_demand.is_some(), on_demand);
+        let verified = candidate
+            .on_demand
+            .as_ref()
+            .and_then(std::cell::OnceCell::get);
         if profile || capture {
             assert!(cached.is_none());
+            assert!(verified.is_none());
             assert_eq!(compact.tier_i_instructions_executed, 0);
+        } else if on_demand {
+            assert!(cached.is_none());
+            assert_eq!(verified, Some(&true));
+            assert!(compact.tier_i_instructions_executed > 0);
         } else {
             assert!(cached.is_some_and(Option::is_some));
         }

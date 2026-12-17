@@ -9107,10 +9107,37 @@ fn module_hostcall_alias_uses_canonical_gate_evidence_bd_iyp3h() {
 
 #[test]
 fn structured_events_emitted() {
-    let m = test_module(vec![Ir3Instruction::Halt]);
-    let result = quickjs_execute(&m).unwrap();
-    assert!(result.events.iter().any(|e| e.event == "execution_started"));
-    assert!(result.events.iter().any(|e| e.event == "execution_halted"));
+    use Ir3Instruction as I;
+
+    for (instructions, terminal) in [
+        (vec![I::Halt], "execution_halted"),
+        (
+            vec![
+                I::LoadInt { dst: 0, value: 7 },
+                I::Return { value: 0 },
+                I::Halt,
+            ],
+            "execution_completed",
+        ),
+    ] {
+        let module = test_module(instructions);
+        for run in [quickjs_execute(&module), v8_execute(&module)] {
+            let result = run.expect("normal completion");
+            assert_eq!(
+                serde_json::to_value(&result.events).expect("serialize interpreter events"),
+                serde_json::json!([
+                    {
+                        "trace_id": "test-trace", "component": "baseline_interpreter",
+                        "event": "execution_started", "outcome": "ok", "error_code": null
+                    },
+                    {
+                        "trace_id": "test-trace", "component": "baseline_interpreter",
+                        "event": terminal, "outcome": "ok", "error_code": null
+                    }
+                ])
+            );
+        }
+    }
 }
 
 // -----------------------------------------------------------------------
@@ -9669,7 +9696,7 @@ fn v8_defaults_larger_budget_than_quickjs() {
 }
 
 // -----------------------------------------------------------------------
-// Enrichment: ExecutionResult serde roundtrip
+// Execution result and completion witness
 // -----------------------------------------------------------------------
 
 #[test]
@@ -9678,9 +9705,21 @@ fn execution_result_fields_accessible() {
         Ir3Instruction::LoadInt { dst: 0, value: 42 },
         Ir3Instruction::Halt,
     ]);
-    let result = quickjs_execute(&m).unwrap();
-    assert!(result.instructions_executed > 0);
-    assert!(result.events.is_empty() || !result.events.is_empty());
+    for run in [quickjs_execute(&m), v8_execute(&m)] {
+        let result = run.expect("load and halt");
+        assert_eq!(result.value, Value::Int(42));
+        assert_eq!(result.completion_label, crate::ifc_artifacts::Label::Public);
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(result.requested_hook_action, None);
+        assert!(result.hostcall_decisions.is_empty());
+        assert!(result.console_output.is_empty());
+        assert_eq!(result.witness_events.len(), 1);
+        let witness = &result.witness_events[0];
+        assert_eq!(witness.kind, WitnessEventKind::ExecutionCompleted);
+        assert_eq!(witness.seq, 0);
+        assert_eq!(witness.instruction_index, 1);
+        assert_eq!(witness.timestamp_tick, 2);
+    }
 }
 
 // -----------------------------------------------------------------------

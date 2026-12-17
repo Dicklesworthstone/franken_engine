@@ -54,11 +54,75 @@ fn assert_execution_semantics_equal(compact: &ExecutionResult, baseline: &Execut
     );
     assert_eq!(compact.witness_events, baseline.witness_events);
     assert_eq!(compact.hostcall_decisions, baseline.hostcall_decisions);
+    assert_eq!(
+        compact.folded_hostcall_decisions,
+        baseline.folded_hostcall_decisions
+    );
     assert_eq!(compact.events, baseline.events);
     assert_eq!(compact.console_output, baseline.console_output);
+    assert_eq!(
+        compact.dropped_console_entries,
+        baseline.dropped_console_entries
+    );
     assert_eq!(compact.iteration_traces, baseline.iteration_traces);
     assert_eq!(compact.nondeterminism_trace, baseline.nondeterminism_trace);
     assert_eq!(compact.generated_code_audit, baseline.generated_code_audit);
+    assert_eq!(compact.exit_code, baseline.exit_code);
+    // Tier counts describe the implementation path, not guest semantics.
+    for run in [compact, baseline] {
+        assert!(run.tier_i_specialized_instructions_executed <= run.tier_i_instructions_executed);
+        assert!(run.tier_i_instructions_executed <= run.instructions_executed);
+    }
+}
+
+#[test]
+fn compact_execution_preserves_repeated_grants_console_limits_and_exit_code() {
+    use Ir3Instruction as I;
+
+    let call = |tag: &str, dst| I::HostCall {
+        capability: CapabilityTag(tag.into()),
+        args: RegRange { start: 0, count: 1 },
+        dst,
+    };
+    let module = test_module(vec![
+        I::LoadInt { dst: 0, value: -17 },
+        call("builtin:MathAbs", 0),
+        call("builtin:MathAbs", 0),
+        call("console:log", 1),
+        call("builtin:ProcessSetExitCode", 2),
+        I::Halt,
+    ]);
+    let plan = CompactTier1Program::compile(&module).expect("compact hostcall plan");
+    for limit in [0, 1] {
+        let mut quickjs = test_quickjs_config();
+        let mut v8 = test_v8_config();
+        quickjs.max_console_entries = limit;
+        v8.max_console_entries = limit;
+        let router = LaneRouter::with_configs(quickjs, v8);
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let baseline = router
+                .execute(&module, "observables", Some(lane))
+                .expect("canonical hostcalls")
+                .result;
+            let compact = router
+                .execute_with_compact_tier1(&module, &plan, "observables", Some(lane))
+                .expect("compact hostcalls")
+                .result;
+            assert_eq!(baseline.tier_i_instructions_executed, 0);
+            assert!(compact.tier_i_instructions_executed > 0);
+            assert_execution_semantics_equal(&compact, &baseline);
+            assert_eq!(compact.value, Value::Int(17));
+            assert_eq!(compact.exit_code, Some(17));
+            assert_eq!(compact.hostcall_decision_count(), 4);
+            assert_eq!(compact.folded_hostcall_decisions, 1);
+            assert_eq!(compact.console_output.len(), limit);
+            assert_eq!(compact.dropped_console_entries, u64::from(limit == 0));
+            if limit == 1 {
+                assert_eq!(compact.console_output[0].level, ConsoleLevel::Log);
+                assert_eq!(compact.console_output[0].message, "17");
+            }
+        }
+    }
 }
 
 #[test]
@@ -11441,10 +11505,37 @@ fn hostcall_produces_witness_events() {
 
 #[test]
 fn structured_events_emitted() {
-    let m = test_module(vec![Ir3Instruction::Halt]);
-    let result = quickjs_execute(&m).expect("operation should succeed for valid inputs");
-    assert!(result.events.iter().any(|e| e.event == "execution_started"));
-    assert!(result.events.iter().any(|e| e.event == "execution_halted"));
+    use Ir3Instruction as I;
+
+    for (instructions, terminal) in [
+        (vec![I::Halt], "execution_halted"),
+        (
+            vec![
+                I::LoadInt { dst: 0, value: 7 },
+                I::Return { value: 0 },
+                I::Halt,
+            ],
+            "execution_completed",
+        ),
+    ] {
+        let module = test_module(instructions);
+        for run in [quickjs_execute(&module), v8_execute(&module)] {
+            let result = run.expect("normal completion");
+            assert_eq!(
+                serde_json::to_value(&result.events).expect("serialize interpreter events"),
+                serde_json::json!([
+                    {
+                        "trace_id": "test-trace", "component": "baseline_interpreter",
+                        "event": "execution_started", "outcome": "ok", "error_code": null
+                    },
+                    {
+                        "trace_id": "test-trace", "component": "baseline_interpreter",
+                        "event": terminal, "outcome": "ok", "error_code": null
+                    }
+                ])
+            );
+        }
+    }
 }
 
 // -----------------------------------------------------------------------
@@ -12154,7 +12245,7 @@ fn v8_defaults_larger_budget_than_quickjs() {
 }
 
 // -----------------------------------------------------------------------
-// Enrichment: ExecutionResult serde roundtrip
+// Execution result, completion witness and replay boundary
 // -----------------------------------------------------------------------
 
 #[test]
@@ -12163,9 +12254,34 @@ fn execution_result_fields_accessible() {
         Ir3Instruction::LoadInt { dst: 0, value: 42 },
         Ir3Instruction::Halt,
     ]);
-    let result = quickjs_execute(&m).expect("operation should succeed for valid inputs");
-    assert!(result.instructions_executed > 0);
-    assert!(result.events.is_empty() || !result.events.is_empty());
+    for run in [quickjs_execute(&m), v8_execute(&m)] {
+        let result = run.expect("load and halt");
+        assert_eq!(result.value, Value::Int(42));
+        assert_eq!(result.completion_label, Label::Public);
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(result.requested_hook_action, None);
+        assert_eq!(result.hostcall_decision_count(), 0);
+        assert!(result.console_output.is_empty());
+        assert_eq!(result.dropped_console_entries, 0);
+        assert_eq!(result.exit_code, None);
+        assert_eq!(result.witness_events.len(), 1);
+        let witness = &result.witness_events[0];
+        assert_eq!(witness.kind, WitnessEventKind::ExecutionCompleted);
+        assert_eq!(witness.seq, 0);
+        assert_eq!(witness.instruction_index, 1);
+        assert_eq!(witness.timestamp_tick, 2);
+
+        let bytes = serde_json::to_vec(&result.nondeterminism_trace).expect("serialize trace");
+        let mut trace: NondeterminismTrace = serde_json::from_slice(&bytes).expect("read trace");
+        assert_eq!(trace, result.nondeterminism_trace);
+        assert_eq!(trace.capture_ended_vts, Some(2));
+        trace.validate_for_replay().expect("finalised trace");
+        trace.capture_ended_vts = None;
+        assert!(matches!(
+            trace.validate_for_replay(),
+            Err(crate::deterministic_replay::ReplayError::TraceNotFinalised)
+        ));
+    }
 }
 
 // -----------------------------------------------------------------------

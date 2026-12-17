@@ -8,7 +8,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 
 | Metric | Count |
 | --- | ---: |
-| Source module files | 923 |
+| Source module files | 927 |
 | lib.rs public module exports | 631 |
 | Disabled lib.rs exports | 0 |
 | Gate module files | 62 |
@@ -90,6 +90,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::bigint_ops` — `crates/franken-engine/src/baseline_interpreter/bigint_ops.rs`
 - `baseline_interpreter::bigint_ops::number` — `crates/franken-engine/src/baseline_interpreter/bigint_ops/number.rs`
 - `baseline_interpreter::bigint_ops::width` — `crates/franken-engine/src/baseline_interpreter/bigint_ops/width.rs`
+- `baseline_interpreter::binary16` — `crates/franken-engine/src/baseline_interpreter/binary16.rs`
 - `baseline_interpreter::blob` — `crates/franken-engine/src/baseline_interpreter/blob.rs`
 - `baseline_interpreter::builtin_function_lengths` — `crates/franken-engine/src/baseline_interpreter/builtin_function_lengths.rs`
 - `baseline_interpreter::collation` — `crates/franken-engine/src/baseline_interpreter/collation.rs`
@@ -112,6 +113,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::crypto_signatures` — `crates/franken-engine/src/baseline_interpreter/crypto_signatures.rs`
 - `baseline_interpreter::date_locale` — `crates/franken-engine/src/baseline_interpreter/date_locale.rs`
 - `baseline_interpreter::dense_elems` — `crates/franken-engine/src/baseline_interpreter/dense_elems.rs`
+- `baseline_interpreter::disposal` — `crates/franken-engine/src/baseline_interpreter/disposal.rs`
 - `baseline_interpreter::event_target` — `crates/franken-engine/src/baseline_interpreter/event_target.rs`
 - `baseline_interpreter::fetch` — `crates/franken-engine/src/baseline_interpreter/fetch.rs`
 - `baseline_interpreter::fetch::form_data` — `crates/franken-engine/src/baseline_interpreter/fetch/form_data.rs`
@@ -193,6 +195,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::regexp_input` — `crates/franken-engine/src/baseline_interpreter/regexp_input.rs`
 - `baseline_interpreter::regexp_protocol` — `crates/franken-engine/src/baseline_interpreter/regexp_protocol.rs`
 - `baseline_interpreter::regexp_syntax` — `crates/franken-engine/src/baseline_interpreter/regexp_syntax.rs`
+- `baseline_interpreter::regexp_syntax::emoji_sequences` — `crates/franken-engine/src/baseline_interpreter/regexp_syntax/emoji_sequences.rs`
 - `baseline_interpreter::regexp_syntax::unicode_property` — `crates/franken-engine/src/baseline_interpreter/regexp_syntax/unicode_property.rs`
 - `baseline_interpreter::resizable_buffers` — `crates/franken-engine/src/baseline_interpreter/resizable_buffers.rs`
 - `baseline_interpreter::resizable_buffers::registry` — `crates/franken-engine/src/baseline_interpreter/resizable_buffers/registry.rs`
@@ -232,6 +235,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::text_codec::japanese::tests` — `crates/franken-engine/src/baseline_interpreter/text_codec/japanese/tests.rs`
 - `baseline_interpreter::text_codec::prefix_tests` — `crates/franken-engine/src/baseline_interpreter/text_codec/prefix_tests.rs`
 - `baseline_interpreter::text_codec::single_byte` — `crates/franken-engine/src/baseline_interpreter/text_codec/single_byte.rs`
+- `baseline_interpreter::uint8_codec` — `crates/franken-engine/src/baseline_interpreter/uint8_codec.rs`
 - `baseline_interpreter::wasm_filesystem` — `crates/franken-engine/src/baseline_interpreter/wasm_filesystem.rs`
 - `baseline_interpreter::wasm_global` — `crates/franken-engine/src/baseline_interpreter/wasm_global.rs`
 - `baseline_interpreter::wasm_modules` — `crates/franken-engine/src/baseline_interpreter/wasm_modules.rs`

@@ -2580,7 +2580,7 @@ struct PreparedEvalSource {
 /// promise. Its fields remain private even though the opaque handle is public.
 #[derive(Debug)]
 pub struct PreparedHybridEval {
-    ir3: Ir3Module,
+    ir3: std::sync::Arc<Ir3Module>,
     compact_tier1: Option<baseline_interpreter::CompactTier1Program>,
     route_reason: RouteReason,
     source_ingestion: SourceIngestionSummary,
@@ -3269,7 +3269,8 @@ fn compile_prepared_eval_detailed(
     // after expression statements. Patch the IR3 so the completion value ends
     // up in register 0 where the interpreter will read it.
     patch_eval_completion_value(&mut ir3);
-    let compact_tier1 = baseline_interpreter::CompactTier1Program::compile(&ir3);
+    let ir3 = std::sync::Arc::new(ir3);
+    let compact_tier1 = baseline_interpreter::CompactTier1Program::compile_prepared(&ir3);
 
     Ok(PreparedHybridEval {
         ir3,
@@ -3859,7 +3860,8 @@ mod tests {
     }
 
     fn builtin_admission_probe(references_object: bool, capability: &str) -> Ir3Module {
-        let mut module = HybridRouter::prepare_eval("0;").expect("prepare probe").ir3;
+        let prepared = HybridRouter::prepare_eval("0;").expect("prepare probe");
+        let mut module = prepared.ir3.as_ref().clone();
         module.constant_pool = vec!["Object".into()];
         module.instructions.clear();
         if references_object {

@@ -5012,7 +5012,23 @@ impl ExecutionOrchestrator {
         // attempt would have carried, instead of forcing product callers to
         // mint a substitute label for evidence they did not produce.
         self.last_failed_trace_id = Some(trace_id.clone());
-        let prepared = self.prepare_lowering_output_with_host_effect_journal(
+        // Move only the executable and evidence needed below into the cell.
+        // The intermediate IRs and lowering ledger need not live through JS
+        // execution or the later evidence and containment phases.
+        let PreparedLoweringOutput {
+            source_label,
+            source_ingestion,
+            lowering_output:
+                LoweringPipelineOutput {
+                    ir3,
+                    ir2_flow_proof_artifact,
+                    events: lowering_events,
+                    witnesses: lowering_witnesses,
+                    ..
+                },
+            ir3_hash,
+            entry_flow_label_ceiling,
+        } = self.prepare_lowering_output_with_host_effect_journal(
             package,
             &trace_id,
             &decision_id,
@@ -5020,13 +5036,7 @@ impl ExecutionOrchestrator {
             delivered_entry.map(|entry| &entry.module.record),
         )?;
         self.ensure_not_cancelled()?;
-        let PreparedLoweringOutput {
-            source_label,
-            source_ingestion,
-            lowering_output,
-            ir3_hash,
-            entry_flow_label_ceiling,
-        } = prepared;
+        let ir3 = Arc::new(ir3);
 
         // Step 2: Create execution cell.
         let mut cell = ExecutionCell::with_context(
@@ -5063,26 +5073,14 @@ impl ExecutionOrchestrator {
                 self.containment_executor
                     .register_network_revocation(&package.extension_id, revocation);
             }
-            let lowering_events = lowering_output.events.clone();
-            let lowering_witnesses = lowering_output.witnesses.clone();
-            self.phase_enforce_runtime_flow_guards(&lowering_output.ir2_flow_proof_artifact)?;
+            self.phase_enforce_runtime_flow_guards(&ir2_flow_proof_artifact)?;
             self.phase_enforce_data_contract_ingress(&trace_id, &decision_id)?;
-            self.phase_enforce_capability_witness(
-                package,
-                &lowering_output.ir3,
-                &trace_id,
-                &decision_id,
-            )?;
-            let ir3_schedule_cost = Self::estimate_ir3_schedule_cost(&lowering_output.ir3)?;
+            self.phase_enforce_capability_witness(package, &ir3, &trace_id, &decision_id)?;
+            let ir3_schedule_cost = Self::estimate_ir3_schedule_cost(&ir3)?;
             self.ensure_not_cancelled()?;
 
-            let adaptive_routing_context = self.adaptive_routing_context(
-                package,
-                &lowering_output.ir3,
-                ir3_hash,
-                &trace_id,
-                &decision_id,
-            );
+            let adaptive_routing_context =
+                self.adaptive_routing_context(package, &ir3, ir3_hash, &trace_id, &decision_id);
             let adaptive_routing_decision =
                 self.select_adaptive_routing_decision(&adaptive_routing_context);
             // This check is deliberately before recorder setup and dispatch:
@@ -5219,7 +5217,7 @@ impl ExecutionOrchestrator {
                     });
                 let result = self.phase_execute(
                     package,
-                    &lowering_output.ir3,
+                    &ir3,
                     adaptive_routing_context.ir3_content_hash,
                     &entry_flow_label_ceiling,
                     &trace_id,
@@ -5525,7 +5523,7 @@ impl ExecutionOrchestrator {
             // exact executed IR3 before any downstream phase can observe this
             // run as successful.
             let ir4_witness = Self::seal_ir4_witness(
-                &lowering_output.ir3,
+                &ir3,
                 adaptive_routing_context.ir3_content_hash,
                 &source_label,
                 &mut exec_result,
@@ -6789,7 +6787,7 @@ impl ExecutionOrchestrator {
     fn phase_execute(
         &self,
         package: &ExtensionPackage,
-        ir3: &Ir3Module,
+        ir3: &Arc<Ir3Module>,
         ir3_hash: ContentHash,
         entry_flow_label_ceiling: &Label,
         trace_id: &str,
@@ -6858,7 +6856,7 @@ impl ExecutionOrchestrator {
         let compact_tier1 = if self.safe_mode || !specializer_admitted {
             None
         } else {
-            CompactTier1Program::compile_with_source_hash(ir3, ir3_hash)
+            CompactTier1Program::compile_with_source_hash(ir3, ir3_hash)?
         };
         let effective_force_lane = if self.safe_mode {
             Some(LaneChoice::QuickJs)

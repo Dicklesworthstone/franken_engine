@@ -10062,7 +10062,13 @@ impl InterpreterCore {
         if let Some(state) = &mut self.test262_async_completion {
             *state = Test262AsyncCompletion::Pending;
         }
-        if let Some(program) = compact_tier1 {
+        // Arc::make_mut either moves the allocation or detaches all weak
+        // handles. Only the exact live allocation proved by compile_prepared
+        // can carry its identity and rest-parameter ABI across executions.
+        let owner = compact_tier1.and_then(|plan| plan.prepared_owner(module));
+        if let Some(program) = compact_tier1
+            && owner.is_none()
+        {
             program.validate_module(module)?;
         }
         crate::ir_contract::verify_ir3_specialization(module).map_err(|error| {
@@ -10072,7 +10078,7 @@ impl InterpreterCore {
             }
         })?;
         self.ensure_vm_dispatch_capability()?;
-        let entry_specifier = self.prepare_execution(module)?;
+        let entry_specifier = self.prepare_execution_with_owner(module, owner)?;
         self.process_exit_code = None;
         for (index, helper) in setup.iter().enumerate() {
             if let Err(error) =
@@ -10809,9 +10815,18 @@ impl InterpreterCore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_execution(
         &mut self,
         module: &Ir3Module,
+    ) -> Result<String, InterpreterError> {
+        self.prepare_execution_with_owner(module, None)
+    }
+
+    fn prepare_execution_with_owner(
+        &mut self,
+        module: &Ir3Module,
+        owner: Option<Arc<Ir3Module>>,
     ) -> Result<String, InterpreterError> {
         // Containment hooks observe EXTENSION behavior; nothing the extension
         // wrote has run yet during preparation, so engine-internal setup
@@ -10820,14 +10835,15 @@ impl InterpreterCore {
         // program at instruction 0 before its first real instruction
         // (bd-gug3l). The flag is cleared on every exit path below.
         self.preparing_execution = true;
-        let result = self.prepare_execution_inner(module);
+        let result = self.prepare_execution_inner(module, owner);
         self.preparing_execution = false;
         result
     }
 
-    pub(super) fn prepare_execution_inner(
+    fn prepare_execution_inner(
         &mut self,
         module: &Ir3Module,
+        owner: Option<Arc<Ir3Module>>,
     ) -> Result<String, InterpreterError> {
         // Writes clear `last_post_run_epoch` before incrementing the epoch, so
         // equality cannot be resurrected by a wrapping counter (bd-bgq16).
@@ -10892,7 +10908,7 @@ impl InterpreterCore {
                     .to_string(),
             });
         }
-        self.ensure_module_record(module, &entry_specifier)?;
+        self.ensure_module_record_with_owner(module, &entry_specifier, owner)?;
         if let Some(installed) = &self.module_resolver
             && let Some(record) = self.module_state.modules.get_mut(&entry_specifier)
         {
@@ -13882,6 +13898,15 @@ impl InterpreterCore {
         module: &Ir3Module,
         specifier: &str,
     ) -> Result<ObjectId, InterpreterError> {
+        self.ensure_module_record_with_owner(module, specifier, None)
+    }
+
+    fn ensure_module_record_with_owner(
+        &mut self,
+        module: &Ir3Module,
+        specifier: &str,
+        owner: Option<Arc<Ir3Module>>,
+    ) -> Result<ObjectId, InterpreterError> {
         if let Some(record) = self.module_state.modules.get(specifier) {
             return Ok(record.namespace_object);
         }
@@ -13894,8 +13919,8 @@ impl InterpreterCore {
         } else {
             0
         };
-        // Enforce the logical budget before allocating either the namespace or
-        // the duplicated executable IR. If namespace allocation is refused,
+        // Charge the full program to each realm even when it shares the
+        // immutable allocation. If namespace allocation is refused,
         // release this precharge so a failed module load cannot poison later
         // budget checks.
         self.run_pre_allocation_hook(module, AllocKind::Object, 0)?;
@@ -13912,7 +13937,11 @@ impl InterpreterCore {
         // A missing ordinary prototype link lazily inherits Object.prototype.
         // Module namespaces instead have an explicit null [[Prototype]].
         self.store_prototype_link(namespace_object, None);
-        let compiled_module = retain_entry_program.then(|| Arc::new(module.clone()));
+        let compiled_module = retain_entry_program.then(|| {
+            owner
+                .filter(|shared| std::ptr::eq(shared.as_ref(), module))
+                .unwrap_or_else(|| Arc::new(module.clone()))
+        });
         self.module_state.modules.insert(
             specifier.to_string(),
             ModuleRuntimeRecord {

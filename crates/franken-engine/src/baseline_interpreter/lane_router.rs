@@ -2428,12 +2428,20 @@ pub(super) fn execute_lane_with_provisioned_stack(
             return execute(module, trace_id, compact_tier1);
         }
         let worker = PooledBaselineWorker::acquire(stack_bytes)?;
-        let module = module.clone();
         let trace_id = trace_id.to_owned();
         let compact_tier1 = compact_tier1.cloned();
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<BaselineWorkerOutcome>(1);
-        let task: BaselineWorkerTask =
-            Box::new(move || execute(&module, &trace_id, compact_tier1.as_ref()));
+        // The channel needs owned input. Keep the exact prepared allocation
+        // across the handoff so the fresh realm can retain that same code.
+        let task: BaselineWorkerTask = if let Some(owner) = compact_tier1
+            .as_ref()
+            .and_then(|plan| plan.prepared_owner(module))
+        {
+            Box::new(move || execute(&owner, &trace_id, compact_tier1.as_ref()))
+        } else {
+            let module = module.clone();
+            Box::new(move || execute(&module, &trace_id, compact_tier1.as_ref()))
+        };
         worker
             .task_tx
             .send((task, reply_tx))

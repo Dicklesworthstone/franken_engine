@@ -17888,6 +17888,10 @@ impl LoopGraph {
 #[derive(Debug, Clone)]
 pub(crate) struct CompactTier1Program {
     source_module_hash: ContentHash,
+    /// Only a plan built directly from the final immutable eval module can
+    /// share it. The weak handle pins allocation identity without keeping
+    /// guest code alive when the last owner goes away.
+    prepared_source: Option<std::sync::Weak<Ir3Module>>,
     /// Reused only for identical canonical witness transforms. The cache
     /// follows this program and its clones, never a process or runtime.
     witness_folds: shape_ic::WitnessFolds,
@@ -18084,17 +18088,30 @@ impl CompactTier1Program {
         Some(program)
     }
 
-    /// [`Self::compile`] given `module`'s content hash when the caller already
-    /// computed it for the same module (the orchestrator's routing context),
-    /// instead of a further full canonical encoding (bd-9vouw.382).
-    /// [`Self::validate_module`] still rehashes the module it is given.
-    pub(crate) fn compile_with_source_hash(
-        module: &Ir3Module,
-        source_hash: ContentHash,
-    ) -> Option<Self> {
-        let program = Self::compile_cells(module, Some(source_hash))?;
-        debug_assert_eq!(program.source_module_hash, module.content_hash());
+    pub(crate) fn compile_prepared(module: &Arc<Ir3Module>) -> Option<Self> {
+        let mut program = Self::compile(module)?;
+        program.prepared_source = Some(Arc::downgrade(module));
         Some(program)
+    }
+
+    fn prepared_owner(&self, module: &Ir3Module) -> Option<Arc<Ir3Module>> {
+        let owner = self.prepared_source.as_ref()?.upgrade()?;
+        std::ptr::eq(owner.as_ref(), module).then_some(owner)
+    }
+
+    /// The routing digest is an expectation, never an identity proof. Move
+    /// the ordinary dispatch check here, before publishing a shared owner.
+    /// This still hashes the actual module once (bd-9vouw.382).
+    pub(crate) fn compile_with_source_hash(
+        module: &Arc<Ir3Module>,
+        source_hash: ContentHash,
+    ) -> Result<Option<Self>, InterpreterError> {
+        let Some(mut program) = Self::compile_cells(module, Some(source_hash)) else {
+            return Ok(None);
+        };
+        program.validate_module(module)?;
+        program.prepared_source = Some(Arc::downgrade(module));
+        Ok(Some(program))
     }
 
     fn compile_cells(module: &Ir3Module, source_hash: Option<ContentHash>) -> Option<Self> {
@@ -18164,6 +18181,7 @@ impl CompactTier1Program {
         let source_module_hash = source_hash.unwrap_or_else(|| module.content_hash());
         Some(Self {
             source_module_hash,
+            prepared_source: None,
             witness_folds: shape_ic::WitnessFolds::default(),
             source_rest_param_indices: module
                 .function_table

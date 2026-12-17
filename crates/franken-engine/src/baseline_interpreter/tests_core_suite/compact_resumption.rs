@@ -27,6 +27,130 @@ fn assert_scope_restored(core: &InterpreterCore) {
 }
 
 #[test]
+fn prepared_entry_shares_only_code_and_charges_each_realm_in_both_lanes() {
+    let owner = Arc::new(lower_entry(
+        "const values = [1]; function add(x) { values.push(x); }
+         Promise.resolve(7).then(x => { add(x); console.log(values.length, values[1]); });",
+        ParseGoal::Script,
+        false,
+    ));
+    let plan = CompactTier1Program::compile_prepared(&owner).expect("prepared plan");
+    let specifier = &owner.header.source_label;
+    let bytes = InterpreterCore::retained_module_program_bytes(&owner, specifier);
+    assert!(bytes > 0);
+    for config in [test_quickjs_config(), test_v8_config()] {
+        let mut baseline = InterpreterCore::new(config.clone(), "owned-entry");
+        let expected = baseline.execute(&owner).unwrap();
+        assert_eq!(expected.console_output[0].message, "2 7");
+        let execute = |core: &mut InterpreterCore| {
+            core.execute_with_trace_handoff(&owner, Some(&plan), TraceHandoff::RetainInCore)
+        };
+        for _ in 0..2 {
+            let mut fresh = InterpreterCore::new(config.clone(), "owned-entry");
+            let actual = execute(&mut fresh).unwrap();
+            assert_execution_semantics_equal(&actual, &expected);
+            assert_eq!(
+                fresh.estimated_memory_bytes(),
+                baseline.estimated_memory_bytes()
+            );
+            assert_eq!(fresh.module_state.retained_program_bytes, bytes);
+            let retained = fresh.module_state.modules[specifier]
+                .compiled_module
+                .as_ref()
+                .expect("code retained by the realm");
+            assert!(Arc::ptr_eq(retained, &owner));
+            assert_scope_restored(&fresh);
+        }
+        let mut tight = config;
+        tight.max_total_memory_bytes = bytes - 1;
+        let mut denied = InterpreterCore::new(tight.clone(), "tight");
+        let mut reference = InterpreterCore::new(tight, "tight");
+        assert_eq!(
+            execute(&mut denied).unwrap_err(),
+            reference.execute(&owner).unwrap_err()
+        );
+        assert_eq!(denied.instructions_executed, 0);
+        assert_eq!(denied.module_state.retained_program_bytes, 0);
+    }
+}
+
+#[test]
+fn prepared_entry_checks_routing_digest_before_sharing_the_program() {
+    let owner = Arc::new(lower_entry(
+        "let n = 0; for (let i=0; i<10; i++) n += i; console.log(n);",
+        ParseGoal::Script,
+        false,
+    ));
+    let other = lower_entry("console.log(44);", ParseGoal::Script, false);
+    assert!(matches!(
+        CompactTier1Program::compile_with_source_hash(&owner, other.content_hash()),
+        Err(InterpreterError::InternalError { details }) if details.contains("identity mismatch")
+    ));
+    let plan = CompactTier1Program::compile_with_source_hash(&owner, owner.content_hash())
+        .unwrap()
+        .expect("compact loop");
+    let mut core = quickjs_test_core();
+    let result = core
+        .execute_with_trace_handoff(&owner, Some(&plan), TraceHandoff::RetainInCore)
+        .unwrap();
+    assert_eq!(result.console_output[0].message, "45");
+    assert!(Arc::ptr_eq(
+        core.module_state.modules[&owner.header.source_label]
+            .compiled_module
+            .as_ref()
+            .unwrap(),
+        &owner,
+    ));
+}
+
+#[test]
+fn prepared_entry_revalidates_other_allocations_and_detached_owners() {
+    let mut owner = Arc::new(lower_entry(
+        "function pick(x, y) { return x; } console.log(pick(7, 9));",
+        ParseGoal::Script,
+        false,
+    ));
+    let plan = CompactTier1Program::compile_prepared(&owner).unwrap();
+    assert!(plan.prepared_owner(&owner).is_some());
+    let mut copy = owner.as_ref().clone();
+    assert!(plan.prepared_owner(&copy).is_none());
+    let mut independent = quickjs_test_core();
+    independent
+        .execute_with_trace_handoff(&copy, Some(&plan), TraceHandoff::RetainInCore)
+        .unwrap();
+    let retained = independent.module_state.modules[&copy.header.source_label]
+        .compiled_module
+        .as_ref()
+        .unwrap();
+    assert!(!Arc::ptr_eq(retained, &owner));
+
+    let refuse = |module: &Ir3Module, reason: &str| {
+        let mut core = quickjs_test_core();
+        let seed = core.seed_epoch;
+        let error = core
+            .execute_with_trace_handoff(module, Some(&plan), TraceHandoff::RetainInCore)
+            .unwrap_err();
+        assert!(
+            matches!(error, InterpreterError::InternalError { details } if details.contains(reason))
+        );
+        assert_eq!(core.instructions_executed, 0);
+        assert!(core.module_state.modules.is_empty());
+        assert_eq!(core.seed_epoch, seed);
+    };
+    copy.function_table.last_mut().unwrap().rest_param_index = Some(1);
+    assert_eq!(copy.content_hash(), owner.content_hash());
+    refuse(&copy, "rest-parameter ABI mismatch");
+
+    // With no second strong owner, make_mut dissociates every weak handle.
+    // The old allocation cannot be used to approve the replacement.
+    assert_eq!(Arc::strong_count(&owner), 1);
+    Arc::make_mut(&mut owner).instructions[0] = Ir3Instruction::Halt;
+    assert!(plan.prepared_source.as_ref().unwrap().upgrade().is_none());
+    assert!(plan.prepared_owner(&owner).is_none());
+    refuse(&owner, "identity mismatch");
+}
+
+#[test]
 fn commonjs_and_retained_entry_continuations_execute_compact_cells_in_both_lanes() {
     let cases = [
         (

@@ -48,9 +48,9 @@ impl InterpreterCore {
     /// Direct ASCII `&[u8]` fast parser for `JSON.parse(text)` with no reviver
     /// and strictly `Label::Public` context. Avoids UTF-16 `Vec<u16>` conversion,
     /// per-element array-index string formatting, per-container prototype lookups,
-    /// and sparse Public label writes. Returns `Ok(None)` on any syntax error,
-    /// `\uXXXX` escape, `"__proto__"` key, or memory limit so the caller rolls
-    /// back cleanly and falls through to the canonical UTF-16 parser.
+    /// and sparse Public label writes. Unsupported inputs, including lone
+    /// surrogates and decoded `"__proto__"` keys, roll back and fall through
+    /// to the canonical UTF-16 parser.
     pub(in crate::baseline_interpreter) fn try_json_parse_ascii_document(
         &mut self,
         text: &str,
@@ -197,14 +197,14 @@ impl InterpreterCore {
                                 pos = next;
                                 Inline(TaggedVal::from_object_id(object))
                             } else {
-                                let Some(key) =
-                                    Self::json_parse_ascii_member_key(text, bytes, &mut pos)
+                                let Some(key) = self.json_parse_ascii_member_key(
+                                    text,
+                                    &mut pos,
+                                    &mut retained,
+                                )?
                                 else {
                                     return Ok(None);
                                 };
-                                if key == "__proto__" {
-                                    return Ok(None);
-                                }
                                 if mixed.is_none()
                                     && let Some((shape, true)) = record_shape.as_ref()
                                     && shape.key_at(0) == Some(key.as_ref())
@@ -324,6 +324,10 @@ impl InterpreterCore {
                         }
                         AsciiContainer::Object { object, key } => {
                             let key = key.take().expect("unfinished ASCII JSON member key");
+                            let key_bytes = match &key {
+                                Cow::Borrowed(_) => 0,
+                                Cow::Owned(decoded) => Self::estimate_string_bytes(decoded),
+                            };
                             let value = value.into_value();
                             let est_delta =
                                 json_member_admission_bytes(Self::estimate_value_bytes(&value));
@@ -336,6 +340,10 @@ impl InterpreterCore {
                             else {
                                 return Ok(None);
                             };
+                            if key_bytes != 0 {
+                                self.json_release_temporary(key_bytes);
+                                retained -= key_bytes;
+                            }
                             let next_mem = self
                                 .estimated_memory_bytes
                                 .saturating_sub(old_bytes)
@@ -354,14 +362,14 @@ impl InterpreterCore {
                         Some(&b',') => {
                             pos += 1;
                             if let AsciiContainer::Object { key, .. } = frame {
-                                let Some(next_key) =
-                                    Self::json_parse_ascii_member_key(text, bytes, &mut pos)
+                                let Some(next_key) = self.json_parse_ascii_member_key(
+                                    text,
+                                    &mut pos,
+                                    &mut retained,
+                                )?
                                 else {
                                     return Ok(None);
                                 };
-                                if next_key == "__proto__" {
-                                    return Ok(None);
-                                }
                                 *key = Some(next_key);
                             }
                             break;
@@ -862,7 +870,12 @@ impl InterpreterCore {
                                 b'n' => out.push(b'\n'),
                                 b'r' => out.push(b'\r'),
                                 b't' => out.push(b'\t'),
-                                // Bail on `\uXXXX` or invalid escapes so canonical UTF-16 parser handles them.
+                                b'u' => {
+                                    let scalar = Self::json_unicode_escape(bytes, &mut i)?;
+                                    out.extend_from_slice(
+                                        scalar.encode_utf8(&mut [0; 4]).as_bytes(),
+                                    );
+                                }
                                 _ => return None,
                             }
                         }
@@ -880,26 +893,67 @@ impl InterpreterCore {
         None
     }
 
+    /// Decode exactly four ASCII hex digits after `\u`. A high surrogate
+    /// requires an adjacent escaped low surrogate. Never repair an unpaired
+    /// unit with U+FFFD: the UTF-16 reader preserves such strings losslessly.
+    fn json_unicode_escape(bytes: &[u8], pos: &mut usize) -> Option<char> {
+        fn quad(bytes: &[u8]) -> Option<u16> {
+            let mut value = 0_u16;
+            for &digit in bytes.get(..4)? {
+                let nibble = match digit {
+                    b'0'..=b'9' => digit - b'0',
+                    b'a'..=b'f' => digit - b'a' + 10,
+                    b'A'..=b'F' => digit - b'A' + 10,
+                    _ => return None,
+                };
+                value = (value << 4) | u16::from(nibble);
+            }
+            Some(value)
+        }
+
+        let rest = bytes.get(*pos..)?;
+        let first = quad(rest)?;
+        if (0xd800..=0xdbff).contains(&first) {
+            let second = quad(rest[4..].strip_prefix(br"\u")?)?;
+            let scalar = char::decode_utf16([first, second]).next()?.ok()?;
+            *pos += 10;
+            Some(scalar)
+        } else {
+            let scalar = char::from_u32(u32::from(first))?;
+            *pos += 4;
+            Some(scalar)
+        }
+    }
+
     #[inline]
     fn json_parse_ascii_member_key<'a>(
+        &mut self,
         text: &'a str,
-        bytes: &[u8],
         pos: &mut usize,
-    ) -> Option<Cow<'a, str>> {
+        retained: &mut u64,
+    ) -> Result<Option<Cow<'a, str>>, InterpreterError> {
+        let bytes = text.as_bytes();
         while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
             *pos += 1;
         }
-        // The input outlives every pending container. A repeated shape already
-        // owns the unescaped key, even when its value is deeply nested.
-        let key = Self::json_parse_ascii_raw_str(text, bytes, pos)?;
+        let Some(key) = Self::json_parse_ascii_raw_str(text, bytes, pos) else {
+            return Ok(None);
+        };
         while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
             *pos += 1;
         }
-        if bytes.get(*pos) != Some(&b':') {
-            return None;
+        if bytes.get(*pos) != Some(&b':') || key == "__proto__" {
+            return Ok(None);
+        }
+        // Raw keys borrow the input. A decoded key stays owned across
+        // arbitrary child frames until insertion or document rollback.
+        if let Cow::Owned(decoded) = &key {
+            let bytes = Self::estimate_string_bytes(decoded);
+            self.json_reserve_temporary(bytes)?;
+            *retained += bytes;
         }
         *pos += 1;
-        Some(key)
+        Ok(Some(key))
     }
 
     #[inline]
@@ -1209,23 +1263,182 @@ mod tests {
 
     #[test]
     fn ascii_member_key_borrows_the_input_until_decoding_is_needed() {
+        let (mut core, _, _) = ascii_parser("ascii-key");
+        let mut retained = 0;
         let input = r#"  "name" :[0]"#;
         let mut pos = 0;
-        let key = InterpreterCore::json_parse_ascii_member_key(input, input.as_bytes(), &mut pos);
+        let key = core
+            .json_parse_ascii_member_key(input, &mut pos, &mut retained)
+            .unwrap();
         assert!(matches!(key, Some(Cow::Borrowed("name"))));
+        assert_eq!(retained, 0);
         assert_eq!(&input[pos..], "[0]");
         let escaped = r#""a\tb":false"#;
         let mut pos = 0;
-        let key =
-            InterpreterCore::json_parse_ascii_member_key(escaped, escaped.as_bytes(), &mut pos);
+        let key = core
+            .json_parse_ascii_member_key(escaped, &mut pos, &mut retained)
+            .unwrap();
         assert!(matches!(key, Some(Cow::Owned(text)) if text == "a\tb"));
         assert_eq!(&escaped[pos..], "false");
-        for invalid in [r#""a" false"#, r#""unclosed"#, r#""bad\q":0"#] {
+        assert_eq!(retained, InterpreterCore::estimate_string_bytes("a\tb"));
+        assert_eq!(core.json_parse_temporary_bytes, retained);
+        core.json_release_temporary(retained);
+        retained = 0;
+        for invalid in [
+            r#""a" false"#,
+            r#""unclosed"#,
+            r#""bad\q":0"#,
+            r#""\u005f_proto__":1"#,
+        ] {
             assert!(
-                InterpreterCore::json_parse_ascii_member_key(invalid, invalid.as_bytes(), &mut 0)
+                core.json_parse_ascii_member_key(invalid, &mut 0, &mut retained)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(retained, 0);
+        }
+    }
+
+    #[test]
+    fn escaped_scalars_match_the_utf16_reader_without_replacing_lone_units() {
+        let compare = |text: &str| {
+            let mut end = 0;
+            let units: Vec<_> = text.encode_utf16().collect();
+            let expected = InterpreterCore::json_parse_string(&units, &mut end).unwrap();
+            let mut pos = 0;
+            let decoded =
+                InterpreterCore::json_parse_ascii_raw_str(text, text.as_bytes(), &mut pos);
+            assert_eq!(decoded.as_deref(), expected.as_str(), "{text}");
+            if decoded.is_some() {
+                assert_eq!(pos, end);
+                assert_eq!(&text[pos..], ",");
+            }
+        };
+        for unit in 0..=u16::MAX {
+            compare(&format!(r#""\u{unit:04x}","#));
+        }
+        for text in [
+            r#""\uD800\uDC00","#,
+            r#""x\uD83D\uDe80\u00ff\n\u0000y","#,
+            r#""\uDBff\udFfF","#,
+            r#""\uD800\u0041","#,
+            r#""\ud800\ud800\udc00","#,
+            r#""\uDC00\uD800","#,
+            r#""\uD800\\uDC00","#,
+            r#""\u0022\u005c\\u0061","#,
+        ] {
+            compare(text);
+        }
+        for bad in [
+            r#""\u""#,
+            r#""\u+123""#,
+            r#""\uabc"#,
+            r#""\uDeZ0""#,
+            r#""\uD800\u-123""#,
+            r#""\ud800\udf"#,
+        ] {
+            assert!(
+                InterpreterCore::json_parse_ascii_raw_str(bad, bad.as_bytes(), &mut 0).is_none()
+            );
+            assert!(
+                InterpreterCore::json_parse_string(&bad.encode_utf16().collect::<Vec<_>>(), &mut 0)
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn unicode_member_names_keep_ordered_writes_and_charge_the_pending_key() {
+        let text =
+            r#"{"\u0061":1,"\u0030":"\u20ac","a":2,"\ud83d\ude80":{"\u0000":"\uD83C\uDF0D"}}"#;
+        let (mut core, object, array) = ascii_parser("unicode-keys");
+        let before = core.instructions_executed;
+        let Some(Value::Object(root)) = core
+            .try_json_parse_ascii_document(text, Some((object, array)))
+            .unwrap()
+        else {
+            panic!("valid escaped keys should stay on the direct path");
+        };
+        assert_eq!(core.instructions_executed - before, 11);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        let props = &core.heap[root.0 as usize].properties;
+        assert_eq!(props.get_value("a"), Some(Value::Int(2)));
+        assert_eq!(props.get_index_value(0), Some(Value::str("€")));
+        let Some(Value::Object(nested)) = props.get_value("🚀") else {
+            panic!("missing decoded key");
+        };
+        assert_eq!(
+            core.heap[nested.0 as usize].properties.get_value("\0"),
+            Some(Value::str("🌍"))
+        );
+
+        let escaped = r#""\u00e9\u20ac":null"#;
+        let bytes = InterpreterCore::estimate_string_bytes("é€");
+        let (mut limited, _, _) = ascii_parser("unicode-budget");
+        limited.config.max_total_memory_bytes = limited.estimated_memory_bytes() + bytes - 1;
+        let mut retained = 0;
+        assert!(matches!(
+            limited.json_parse_ascii_member_key(escaped, &mut 0, &mut retained),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(retained, 0);
+        assert_eq!(limited.json_parse_temporary_bytes, 0);
+        limited.config.max_total_memory_bytes += 1;
+        let key = limited
+            .json_parse_ascii_member_key(escaped, &mut 0, &mut retained)
+            .unwrap();
+        assert_eq!(key.as_deref(), Some("é€"));
+        assert_eq!(retained, bytes);
+        limited.json_release_temporary(retained);
+    }
+
+    #[test]
+    fn escaped_keys_release_temporary_bytes_on_cancel_rollback_or_utf16_fallback() {
+        let text = r#"{"\u0061":{"\u0062":"\uD83D\uDE80"}}"#;
+        for cut in 0..=6 {
+            let (mut core, _, _) = ascii_parser("unicode-cancel");
+            let objects = core.heap.len();
+            let bytes = core.estimated_memory_bytes();
+            core.config.cancellation_token = Some(CancellationToken::new());
+            CANCEL_BEFORE_JSON_WORK.set(Some(core.instructions_executed + cut));
+            let result = core.json_parse_builtin_inner(None, Value::str(text), Value::Undefined);
+            CANCEL_BEFORE_JSON_WORK.set(None);
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            if cut < 6 {
+                assert_eq!(result, Err(InterpreterError::Cancelled));
+                assert_eq!(core.heap.len(), objects);
+                assert_eq!(core.estimated_memory_bytes(), bytes);
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+        let (mut core, _, _) = ascii_parser("unicode-fallback");
+        let escaped = r#"{"\u0061":{"\u0062":"\ud800"}}"#;
+        let objects = core.heap.len();
+        let Value::Object(root) = core
+            .json_parse_builtin_inner(None, Value::str(escaped), Value::Undefined)
+            .unwrap()
+        else {
+            panic!("expected outer object");
+        };
+        assert_eq!(core.heap.len(), objects + 2);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        let Some(Value::Object(child)) = core.heap[root.0 as usize].properties.get_value("a")
+        else {
+            panic!("expected nested object");
+        };
+        let Some(Value::Str(lone)) = core.heap[child.0 as usize].properties.get_value("b") else {
+            panic!("expected lone high surrogate");
+        };
+        assert_eq!(lone.code_units_vec(), [0xd800]);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
     }
 
     fn ascii_parser(trace: &'static str) -> (InterpreterCore, ObjectId, ObjectId) {

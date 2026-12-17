@@ -9,6 +9,9 @@
   var isNativeError = util.types.isNativeError;
   var isPromise = util.types.isPromise;
   var apply = Reflect.apply;
+  var dateTime = Date.prototype.getTime;
+  var nodeMajor = __franken_node_major();
+  var modernComparison = nodeMajor >= 24;
   var regexpExec = RegExp.prototype.exec;
   var mapEntries = Map.prototype.entries;
   var setValues = Set.prototype.values;
@@ -41,19 +44,25 @@
       if (options === null || typeof options !== 'object') {
         throw invalidType('options');
       }
-      var generated = options.message === undefined || options.message === null;
-      super(generated
-        ? defaultMessage(options.actual, options.expected, options.operator)
-        : String(options.message));
+      // Read each option once, in public constructor order. The stack and
+      // detail options can have getters even without native stack rendering.
+      var message = options.message, operator = options.operator;
+      options.stackStartFn;
+      options.details;
+      options.stackStartFunction;
+      var diff = options.diff, actual = options.actual, expected = options.expected;
+      var generated = message === undefined || message === null;
+      super(generated ? defaultMessage(actual, expected, operator) : String(message));
       Object.defineProperty(this, 'name', {
         value: 'AssertionError', writable: true, configurable: true
       });
-      this.generatedMessage = generated;
+      this.generatedMessage = !message;
       this.code = 'ERR_ASSERTION';
-      var copyErrors = generated && isNativeError(options.actual) && isNativeError(options.expected);
-      this.actual = copyErrors ? errorSnapshot(options.actual) : options.actual;
-      this.expected = copyErrors ? errorSnapshot(options.expected) : options.expected;
-      this.operator = options.operator;
+      var copyErrors = generated && isNativeError(actual) && isNativeError(expected);
+      this.actual = copyErrors ? errorSnapshot(actual) : actual;
+      this.expected = copyErrors ? errorSnapshot(expected) : expected;
+      this.operator = operator;
+      this.diff = diff === undefined ? 'simple' : diff;
     }
     toString() {
       return this.name + ' [' + this.code + ']: ' + this.message;
@@ -69,24 +78,27 @@
     if (preserveIdentity) { error.actual = actual; error.expected = expected; }
     throw error;
   }
-  function fail(message) {
-    // Preserve the legacy overload without pretending to emit Node warnings.
-    if (arguments.length > 1) {
-      return failure(arguments[0], arguments[1], arguments[2], arguments[3] ||
-        (arguments.length === 2 ? '!=' : 'fail'));
-    }
+  function failMessage(message) {
     if (isNativeError(message)) { throw message; }
+    var legacyNull = message === null && nodeMajor < 26;
+    var missing = message === undefined || legacyNull;
     var error = new AssertionError({
-      actual: message, expected: undefined,
-      message: message === undefined || message === null ? 'Failed' : message,
+      actual: legacyNull ? null : undefined, expected: undefined,
+      message: missing ? 'Failed' : message,
       operator: 'fail'
     });
-    if (message === undefined || message === null) { error.generatedMessage = true; }
-    // In the one-message form actual is not the message being asserted.
-    if (message !== null) { error.actual = undefined; }
+    if (missing) { error.generatedMessage = true; }
     throw error;
   }
-  function ok(value, message) {
+  // Only 22 and 24 retain the five-argument overload.
+  var fail = nodeMajor >= 26
+    ? function fail(message) { failMessage(message); }
+    : function fail(actual, expected, message, operator, stackStartFn) {
+        if (arguments.length < 2) { failMessage(actual); }
+        failure(actual, expected, message, operator || (arguments.length === 2 ? '!=' : 'fail'));
+      };
+  function ok() {
+    var value = arguments[0], message = arguments[1];
     if (value) { return; }
     if (arguments.length === 0) {
       var error = new AssertionError({
@@ -130,13 +142,38 @@
     if (b === null || typeof b !== 'object') { return false; }
     var tag = __franken_util_type_tag(a);
     if (tag !== __franken_util_type_tag(b)) { return false; }
-    if (tag === 'WeakMap' || tag === 'WeakSet') { return false; }
-    for (var i = 0; i < seen.length; i++) {
-      if (seen[i][0] === a && seen[i][1] === b) { return true; }
+    if (tag === 'WeakMap' || tag === 'WeakSet' ||
+        (modernComparison && tag === 'Promise')) { return false; }
+    if (modernComparison) {
+      var left = false, right = false;
+      if (seen.length === 2) {
+        left = seen[0] === a;
+        right = seen[1] === b;
+      } else {
+        for (var j = 0; j < seen.length; j++) {
+          if (seen[j] === a) { left = true; }
+          if (seen[j] === b) { right = true; }
+        }
+      }
+      if (left || right) {
+        if (!left || !right) { return false; }
+        if (Array.isArray(a) && a.length !== b.length) { return false; }
+        if ((tag === 'Set' || tag === 'Map') && a.size !== b.size) { return false; }
+        var keys = Object.keys(a);
+        if (keys.length !== Object.keys(b).length) { return false; }
+        for (var k = 0; k < keys.length; k++) {
+          if (!Object.prototype.propertyIsEnumerable.call(b, keys[k])) { return false; }
+        }
+        return true;
+      }
+    } else {
+      for (var i = 0; i < seen.length; i += 2) {
+        if (seen[i] === a && seen[i + 1] === b) { return true; }
+      }
     }
-    seen.push([a, b]);
+    seen.push(a, b);
     try { return looseObject(a, b, tag, seen); }
-    finally { seen.pop(); }
+    finally { seen.pop(); seen.pop(); }
   }
   function looseBytes(a, b, view) {
     if (a.byteLength !== b.byteLength) { return false; }
@@ -205,7 +242,13 @@
     return remaining === 0;
   }
   function looseObject(a, b, tag, seen) {
-    if (tag === 'Date' && a.getTime() !== b.getTime()) { return false; }
+    if (tag === 'Date') {
+      var leftTime = apply(dateTime, a, []);
+      var rightTime = apply(dateTime, b, []);
+      if (modernComparison ? !Object.is(leftTime, rightTime) : leftTime !== rightTime) {
+        return false;
+      }
+    }
     if (tag === 'RegExp' &&
         (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex)) {
       return false;
@@ -398,30 +441,31 @@
   }
   function strict() { return apply(ok, undefined, arguments); }
 
-  ok.AssertionError = AssertionError;
-  ok.fail = fail;
-  ok.ok = ok;
-  ok.equal = equal;
-  ok.notEqual = notEqual;
-  ok.deepEqual = deepEqual;
-  ok.notDeepEqual = notDeepEqual;
-  ok.strictEqual = strictEqual;
-  ok.notStrictEqual = notStrictEqual;
-  ok.deepStrictEqual = deepStrictEqual;
-  ok.notDeepStrictEqual = notDeepStrictEqual;
-  ok.match = match;
-  ok.doesNotMatch = doesNotMatch;
-  ok.ifError = ifError;
-  ok.throws = throws;
-  ok.doesNotThrow = doesNotThrow;
-  ok.rejects = rejects;
-  ok.doesNotReject = doesNotReject;
-  Object.assign(strict, ok);
+  var api = nodeMajor >= 26 ? function assert() { return apply(ok, undefined, arguments); } : ok;
+  api.AssertionError = AssertionError;
+  api.ok = ok;
+  api.fail = fail;
+  api.equal = equal;
+  api.notEqual = notEqual;
+  api.deepEqual = deepEqual;
+  api.notDeepEqual = notDeepEqual;
+  api.strictEqual = strictEqual;
+  api.notStrictEqual = notStrictEqual;
+  api.deepStrictEqual = deepStrictEqual;
+  api.notDeepStrictEqual = notDeepStrictEqual;
+  api.match = match;
+  api.doesNotMatch = doesNotMatch;
+  api.ifError = ifError;
+  api.throws = throws;
+  api.doesNotThrow = doesNotThrow;
+  api.rejects = rejects;
+  api.doesNotReject = doesNotReject;
+  Object.assign(strict, api);
   strict.equal = strictEqual;
   strict.notEqual = notStrictEqual;
   strict.deepEqual = deepStrictEqual;
   strict.notDeepEqual = notDeepStrictEqual;
   strict.strict = strict;
-  ok.strict = strict;
-  return ok;
+  api.strict = strict;
+  return api;
 })()

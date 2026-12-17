@@ -2,14 +2,14 @@
 // Execute the exact engine-owned factory, not a reimplementation of it.
 // This is a Node-host differential suite, NOT native Rust execution evidence.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+const { utilFactorySource, evaluateFactory, utilBindings } = require('./util_factory_source.cjs');
 const path = require('node:path');
 const util = require('node:util');
 const vm = require('node:vm');
 
 const filename = process.env.FRANKEN_UTIL_SOURCE || path.join(__dirname,
   '../crates/franken-engine/src/lowering_pipeline/util_module.js');
-const source = fs.readFileSync(filename, 'utf8');
+const source = utilFactorySource(filename);
 function typeTag(value) {
   for (const [test, tag] of [
     ['isProxy', 'Proxy'], ['isMap', 'Map'], ['isSet', 'Set'],
@@ -24,11 +24,14 @@ function typeTag(value) {
   }
   return Object.prototype.toString.call(value).slice(8, -1);
 }
-const candidate = new Function('__franken_util_inspect', '__franken_util_format',
-  '__franken_util_type_tag', '__franken_util_process_argv',
-  '__franken_util_process_exec_argv', 'return ' + source)(
-  util.inspect, args => util.format(...args), typeTag,
-  () => process.argv, () => process.execArgv);
+function load(argv, execArgv) {
+  return evaluateFactory(source, {
+    ...utilBindings(typeTag),
+    __franken_util_process_argv: argv,
+    __franken_util_process_exec_argv: execArgv,
+  }, filename);
+}
+const candidate = load(() => process.argv, () => process.execArgv);
 let passed = 0;
 function test(name, body) {
   body();
@@ -59,11 +62,7 @@ test('omitted argv is read lazily and observes live invocation inputs', () => {
     if (!granted) throw new Error('process shape authority denied');
     return field === 'argv' ? argv : [];
   }
-  const withArgv = new Function('__franken_util_inspect', '__franken_util_format',
-    '__franken_util_type_tag', '__franken_util_process_argv',
-    '__franken_util_process_exec_argv', 'return ' + source)(
-    util.inspect, args => util.format(...args), typeTag,
-    () => read('argv'), () => read('execArgv'));
+  const withArgv = load(() => read('argv'), () => read('execArgv'));
   assert.equal(reads, 0);
   assert.equal(withArgv.format('%s:%d', 'ready', 42), 'ready:42');
   const config = { options: { mode: { type: 'string' } } };

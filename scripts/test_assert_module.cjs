@@ -26,14 +26,10 @@ function typeTag(value) {
   return Array.isArray(value) ? 'Array' : typeof value === 'object' ? 'Object' : typeof value;
 }
 
-const candidateUtil = new Function('__franken_util_inspect', '__franken_util_format',
-  '__franken_util_type_tag', 'return ' + fs.readFileSync(path.join(directory, 'util_module.js'), 'utf8'))(
-    util.inspect, args => util.format(...args), typeTag);
-function loadCandidate() {
-  return new Function('__franken_assert_util', '__franken_util_type_tag',
-    'return ' + fs.readFileSync(path.join(directory, 'assert_module.js'), 'utf8'))(candidateUtil, typeTag);
-}
+const { assertionFactories } = require('./util_factory_source.cjs');
+const { candidateUtil, loadCandidate } = assertionFactories(directory, typeTag);
 const candidate = loadCandidate();
+const major = Number(process.versions.node.split('.')[0]);
 let checks = 0;
 let failures = 0;
 function outcome(module, name, args) {
@@ -161,6 +157,9 @@ pairs.push([{[sym]:1},{[sym]:2}]);
 const cycleA={n:1}, cycleB={n:'1'}, cycleC={n:2};
 cycleA.self=cycleA; cycleB.self=cycleB; cycleC.self=cycleC;
 pairs.push([cycleA,cycleB], [cycleA,cycleC]);
+const self = {}, ring = {};
+self.next = self; ring.next = { next: ring };
+pairs.push([self, ring], [ring, self], [Promise.resolve(1), Promise.resolve(1)]);
 const causeA=new Error('same', {cause:{n:1}}), causeB=new Error('same', {cause:{n:'1'}});
 pairs.push([causeA,causeB]);
 for (const method of ['deepEqual','notDeepEqual','deepStrictEqual','notDeepStrictEqual']) {
@@ -194,14 +193,34 @@ for (const module of [candidate, oracle]) {
   module.doesNotMatch('a',regex);
   check.equal(regex.lastIndex,0);
 }
-for (const args of [[],[undefined],[null],['reason'],[new Error('explicit')],[1,2,'legacy']]) {
+for (const args of [[],[undefined],[null],['reason'],[0],[false],[''],[new Error('explicit')],
+  [1,2], [1,2,'legacy'], ['left', 'right', new Error('marker')]]) {
   compare('fail arguments', outcome(candidate,'fail',args),outcome(oracle,'fail',args));
+}
+function errorFields(module, message, diff) {
+  const reads = [];
+  const options = new Proxy({ actual: 1, expected: 2, operator: '==', message, diff }, {
+    get(target, key) { reads.push(key); return target[key]; }
+  });
+  const e = new module.AssertionError(options);
+  return [reads, e.message, e.generatedMessage, Object.keys(e),
+    Object.getOwnPropertyDescriptor(e, 'diff')];
+}
+for (const message of [undefined, null, false, 0, '', 'reason']) {
+  for (const diff of [undefined, null, 'full', 'simple', false, 'custom']) {
+    compare('AssertionError constructor', errorFields(candidate, message, diff),
+      errorFields(oracle, message, diff));
+  }
 }
 for (const value of scalars) {
   compare('ifError',outcome(candidate,'ifError',[value]),outcome(oracle,'ifError',[value]));
 }
 for (const module of [candidate,oracle]) {
-  check.equal(module,module.ok);
+  check.equal(module === module.ok, major < 26);
+  check.equal(module.name, major < 26 ? 'ok' : 'assert');
+  check.equal(module.length, 0);
+  check.equal(module.ok.length, 0);
+  check.equal(module.fail.length, major < 26 ? 5 : 1);
   check.equal(module.strict.strict,module.strict);
   check.equal(module.strict.ok,module.ok);
   check.equal(module.strict.equal,module.strictEqual);
@@ -221,15 +240,23 @@ for (const module of [candidate,oracle]) {
   }
 }
 
-const rust = fs.readFileSync(path.join(root, 'crates/franken-engine/tests/assert_module.rs'), 'utf8');
+const rustPath = path.join(root, 'crates/franken-engine/tests/assert_module.rs');
+const rust = fs.readFileSync(rustPath, 'utf8');
 const programs = [...rust.matchAll(/const ([A-Z_]+): &str = r#"([\s\S]*?)"#;/g)];
 const expectedByName = new Map(
   [...rust.matchAll(/assert_output\(\s*([A-Z_]+)\s*,\s*"((?:[^"\\]|\\[\s\S])*)"\s*,?\s*\)/g)]
     .map(([,name,value]) => [name, JSON.parse('"' + value.replace(/\\\r?\n\s*/g, '') + '"')])
 );
+for (const [,name,value,target] of rust.matchAll(
+  /assert_target_output\(\s*([A-Z_]+)\s*,\s*"((?:[^"\\]|\\[\s\S])*)"\s*,\s*NodeBuiltinTarget::Node(\d+)\s*,?\s*\)/g)) {
+  if (Number(target) === major) {
+    check.equal(expectedByName.has(name), true, 'default fixture is mandatory: ' + name);
+    expectedByName.set(name, JSON.parse('"' + value.replace(/\\\r?\n\s*/g, '') + '"'));
+  }
+}
 function runProgram(source, module, utilModule) {
   const output = [];
-  new Function('require','console',source)(specifier => {
+  require('node:vm').compileFunction(source, ['require', 'console'], { filename: rustPath })(specifier => {
     if (specifier === 'assert' || specifier === 'node:assert') return module;
     if (specifier === 'assert/strict' || specifier === 'node:assert/strict') return module.strict;
     if (specifier === 'util' || specifier === 'node:util') return utilModule;

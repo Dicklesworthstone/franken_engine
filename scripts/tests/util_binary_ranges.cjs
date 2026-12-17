@@ -10,7 +10,8 @@ const { test } = require('node:test');
 const root = path.resolve(__dirname, '../..');
 const filename = process.env.FRANKEN_UTIL_SOURCE || path.join(root,
   'crates/franken-engine/src/lowering_pipeline/util_module.js');
-const source = fs.readFileSync(filename, 'utf8');
+const { utilFactorySource, evaluateFactory } = require('../util_factory_source.cjs');
+const source = utilFactorySource(filename);
 const fixture = fs.readFileSync(path.join(root,
   'crates/franken-engine/tests/fixtures/util_binary_ranges.js'), 'utf8');
 function tag(value) {
@@ -22,8 +23,9 @@ function tag(value) {
   return Object.prototype.toString.call(value).slice(8, -1);
 }
 function load(text = source, buffer = Buffer, bytes = Uint8Array) {
-  return new Function('__franken_util_type_tag', 'Buffer', 'Uint8Array', 'return ' + text)(
-    tag, buffer, bytes).isDeepStrictEqual;
+  return evaluateFactory(text, {
+    __franken_util_type_tag: tag, Buffer: buffer, Uint8Array: bytes
+  }, filename).isDeepStrictEqual;
 }
 const eq = load();
 function data(n, seed = 3) {
@@ -51,7 +53,8 @@ function outcome(compare, a, b) {
 }
 
 test('shared public fixture runs against both the factory and live Node', () => {
-  const verify = new Function(fixture + '; return verifyUtilBinaryRanges;')();
+  const verify = vm.compileFunction(fixture + '; return verifyUtilBinaryRanges;', [],
+    { filename: 'util_binary_ranges.js' })();
   const expected = 'util binary ranges: windows, payloads, metadata, ordering, exceptions, deep graphs';
   assert.equal(verify(eq), expected);
   assert.equal(verify(util.isDeepStrictEqual), expected);

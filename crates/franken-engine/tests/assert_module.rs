@@ -11,9 +11,16 @@ use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::ir_contract::Ir0Module;
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+use frankenengine_engine::runtime_config::NodeBuiltinTarget;
 
 fn assert_output(source: &str, expected: &str) {
-    assert_output_with_config(source, expected, InterpreterConfig::quickjs_defaults());
+    assert_target_output(source, expected, NodeBuiltinTarget::Node22);
+}
+
+fn assert_target_output(source: &str, expected: &str, target: NodeBuiltinTarget) {
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.node_builtins = target;
+    assert_output_with_config(source, expected, config);
 }
 
 fn assert_output_with_config(source: &str, expected: &str, mut config: InterpreterConfig) {
@@ -83,6 +90,13 @@ fn scalar_comparisons_and_missing_arguments() {
         "AssertionError ERR_ASSERTION strictEqual\nAssertionError ERR_ASSERTION !=\n\
          AssertionError ERR_ASSERTION strictEqual\nTypeError ERR_MISSING_ARGS undefined\n\
          TypeError ERR_MISSING_ARGS undefined\ntrue true",
+    );
+    assert_target_output(
+        SCALARS,
+        "AssertionError ERR_ASSERTION strictEqual\nAssertionError ERR_ASSERTION !=\n\
+         AssertionError ERR_ASSERTION strictEqual\nTypeError ERR_MISSING_ARGS undefined\n\
+         TypeError ERR_MISSING_ARGS undefined\nfalse true",
+        NodeBuiltinTarget::Node26,
     );
 }
 
@@ -219,8 +233,51 @@ fn assertion_error_fields_and_custom_error_identity() {
     assert_output(
         FAILURES,
         "true\ntrue true ERR_ASSERTION reason\ntrue true ifError\ntrue true false true\n\
-         AssertionError ERR_ASSERTION AssertionError [ERR_ASSERTION]: custom actual,code,expected,generatedMessage,operator",
+         AssertionError ERR_ASSERTION AssertionError [ERR_ASSERTION]: custom actual,code,diff,expected,generatedMessage,operator",
     );
+}
+
+#[test]
+fn target_controls_callable_identity_legacy_fail_and_deep_equality() {
+    let body = r#"
+const a = require('node:assert');
+console.log(a === a.ok, a.strict.ok === a.ok, a.length, a.ok.length, a.fail.length);
+try { a.fail(1, 2, 'reason'); } catch (e) {
+  console.log(e.actual, e.expected, e.message, e.operator, e.generatedMessage, e.diff);
+}
+const error = new a.AssertionError({ message: 0, actual: 1, expected: 2, diff: 'full' });
+console.log(error.message, error.generatedMessage, error.diff);
+const x = {}, y = {}; x.next = x; y.next = { next: y };
+for (const fn of [a.deepEqual, a.deepStrictEqual]) {
+  for (const pair of [[x, y], [new Date(NaN), new Date(NaN)], [Promise.resolve(1), Promise.resolve(1)]]) {
+    try { fn(pair[0], pair[1], 'probe'); console.log(true); }
+    catch (e) { if (e.code !== 'ERR_ASSERTION') throw e; console.log(false); }
+  }
+}
+"#;
+    for (target, head, cycle) in [
+        (
+            NodeBuiltinTarget::Node22,
+            "true true 0 0 5\n1 2 reason fail false simple",
+            "true\nfalse\ntrue",
+        ),
+        (
+            NodeBuiltinTarget::Node24,
+            "true true 0 0 5\n1 2 reason fail false simple",
+            "false\ntrue\nfalse",
+        ),
+        (
+            NodeBuiltinTarget::Node26,
+            "false true 0 0 1\nundefined undefined 1 fail false simple",
+            "false\ntrue\nfalse",
+        ),
+    ] {
+        assert_target_output(
+            body,
+            &format!("{head}\n0 true full\n{cycle}\n{cycle}"),
+            target,
+        );
+    }
 }
 
 const REGEX_CHECKS: &str = r#"

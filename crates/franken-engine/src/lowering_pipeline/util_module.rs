@@ -422,9 +422,10 @@ const BUILTIN_REQUIRE_SEARCH: Search = Search {
 /// The standard globals UTIL_SOURCE reads by name. A program that declares
 /// one at its top level would capture the module's reference, so the
 /// module reads those through `globalThis` instead.
-const MODULE_GLOBALS: [&str; 18] = [
+const MODULE_GLOBALS: [&str; 19] = [
     "Array",
     "Buffer",
+    "Date",
     "Error",
     "Float16Array",
     "Function",
@@ -484,8 +485,9 @@ const EVENTS_GLOBALS: [&str; 14] = [
     "queueMicrotask",
 ];
 
-const ASSERT_GLOBALS: [&str; 10] = [
+const ASSERT_GLOBALS: [&str; 11] = [
     "Array",
+    "Date",
     "Error",
     "Map",
     "Object",
@@ -3580,6 +3582,7 @@ mod assert_tests {
         expected.extend(
             [
                 "__franken_assert_util",
+                "__franken_node_major",
                 "__franken_util_type_tag",
                 "arguments",
             ]
@@ -3594,6 +3597,7 @@ mod assert_tests {
             protected,
             [
                 MODULE_BINDING,
+                "%NodeBuiltinMajor",
                 TYPE_TAG_INTRINSIC,
                 "globalThis",
                 "arguments"

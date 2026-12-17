@@ -2,7 +2,7 @@
 // Execute the complete production factory on Node, not a comparator model.
 // Node supplies brand/storage primitives and an independent equality oracle.
 // This does not qualify FrankenEngine's native runtime or resource accounting.
-const fs = require('node:fs');
+const { utilFactorySource, evaluateFactory } = require('../util_factory_source.cjs');
 const path = require('node:path');
 const vm = require('node:vm');
 const util = require('node:util');
@@ -11,7 +11,7 @@ const { test } = require('node:test');
 const root = path.resolve(__dirname, '../..');
 const filename = process.env.FRANKEN_UTIL_SOURCE || path.join(root,
   'crates/franken-engine/src/lowering_pipeline/util_module.js');
-const source = fs.readFileSync(filename, 'utf8');
+const source = utilFactorySource(filename);
 const integers = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
   Int32Array, Uint32Array, BigInt64Array, BigUint64Array];
 const typed = Object.getPrototypeOf(Uint8Array.prototype);
@@ -27,7 +27,8 @@ function tag(value) {
   return Array.isArray(value) ? 'Array' : 'Object';
 }
 function load(text = source, buffer = Buffer) {
-  return new Function('__franken_util_type_tag', 'Buffer', 'return ' + text)(tag, buffer).isDeepStrictEqual;
+  return evaluateFactory(text, { __franken_util_type_tag: tag, Buffer: buffer }, filename)
+    .isDeepStrictEqual;
 }
 const eq = load();
 function pair(Type, n, aOffset = 0, bOffset = 0) {
@@ -179,7 +180,8 @@ test('small, shared-backed and Buffer-free comparisons retain scalar execution',
     assert.equal(c.eq(a,b),false); parity(a,b);
   }
   assert.equal(c.calls.length,0);
-  const absent = new Function('__franken_util_type_tag','Buffer','return '+source)(tag,undefined).isDeepStrictEqual;
+  const absent = evaluateFactory(source, { __franken_util_type_tag: tag, Buffer: undefined }, filename)
+    .isDeepStrictEqual;
   const [a,b] = pair(Uint8Array,2048);
   assert.equal(absent(a,b),true); b[2047]^=1; assert.equal(absent(a,b),false);
 });
@@ -191,7 +193,7 @@ test('first-element and unequal-length rejection precede native comparison and m
 });
 test('detached and out-of-bounds views retain the original enumeration behavior', () => {
   const before=process.env.FRANKEN_UTIL_BEFORE;
-  const reference=before ? load(fs.readFileSync(before,'utf8')) : null;
+  const reference=before ? load(utilFactorySource(before)) : null;
   function result(fn,a,b) { try { return { value:fn(a,b) }; } catch(e) { return { error:e.name }; } }
   for (const Type of integers) {
     const a=new Type(2048), b=new Type(2048);

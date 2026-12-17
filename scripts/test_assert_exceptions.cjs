@@ -26,13 +26,8 @@ function typeTag(value) {
   return Array.isArray(value) ? 'Array' : typeof value === 'object' ? 'Object' : typeof value;
 }
 
-const candidateUtil = new Function('__franken_util_inspect', '__franken_util_format',
-  '__franken_util_type_tag', 'return ' + fs.readFileSync(path.join(directory, 'util_module.js'), 'utf8'))(
-    util.inspect, args => util.format(...args), typeTag);
-function loadCandidate() {
-  return new Function('__franken_assert_util', '__franken_util_type_tag',
-    'return ' + fs.readFileSync(path.join(directory, 'assert_module.js'), 'utf8'))(candidateUtil, typeTag);
-}
+const { assertionFactories } = require('./util_factory_source.cjs');
+const { candidateUtil, loadCandidate } = assertionFactories(directory, typeTag);
 const candidate = loadCandidate();
 
 let checks = 0;
@@ -148,8 +143,9 @@ async function run() {
   );
   async function runProgram(source, module, utilModule) {
     const output = [];
-    const result = new Function('require', 'console', source +
-      '\nreturn typeof completion === "undefined" ? undefined : completion;')(
+    const result = require('node:vm').compileFunction(source +
+      '\nreturn typeof completion === "undefined" ? undefined : completion;',
+      ['require', 'console'], { filename: rustPath })(
         specifier => {
           if (specifier === 'assert' || specifier === 'node:assert') return module;
           if (specifier === 'assert/strict' || specifier === 'node:assert/strict') return module.strict;

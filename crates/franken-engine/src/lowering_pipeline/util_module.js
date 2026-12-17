@@ -1,5 +1,6 @@
 (function () {
   'use strict';
+  var nodeMajor = __franken_node_major();
   var promisifyCustom = Symbol.for('nodejs.util.promisify.custom');
   var typedArrayNames = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array',
     'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
@@ -330,7 +331,7 @@
     // Node 26 publishes own keys on a null-prototype object. In older
     // profiles Set on an ordinary object invokes inherited setters, even
     // for __proto__. Publish once per distinct key after ordering it.
-    var result = __franken_node_major() >= 26 ? Object.create(null) : {};
+    var result = nodeMajor >= 26 ? Object.create(null) : {};
     var keys = Object.keys(entries).sort(envKeyOrder);
     for (var i = 0; i < keys.length; i++) {
       result[keys[i]] = entries[keys[i]];
@@ -773,11 +774,24 @@
   var collectionIterator = Symbol.iterator;
   var ComparisonTypeError = TypeError;
   var comparisonCreate = Object.create;
+  var comparisonDate = Date.prototype.getTime;
+  var modernComparison = nodeMajor >= 24;
+  // Two backedges may point at different ancestors. Compare their key sets
+  // before breaking the cycle, without evaluating property values again.
+  function matchingBackedges(a, b, tag) {
+    if (tag === 'Array' && a.length !== b.length) { return false; }
+    if ((tag === 'Map' || tag === 'Set') && a.size !== b.size) { return false; }
+    var left = enumerableKeys(a);
+    if (left.length !== enumerableKeys(b).length) { return false; }
+    for (var i = 0; i < left.length; i++) {
+      if (!collectionApply(comparisonEnumerable, b, [left[i]])) { return false; }
+    }
+    return true;
+  }
   // Small comparisons keep their short ancestor scan. Deep comparisons index
-  // ACTIVE ordered pairs, never completed results: getters and failed unordered
-  // candidates must still be evaluated again. The common, distinct-left path
-  // needs one Map and no per-level partner-set allocation after promotion. A
-  // repeated left object with a different right needs a secondary pair set.
+  // active ancestors only. Node 24+ stops when either side reaches an
+  // ancestor. Node 22 tracks ordered pairs, including several partners for
+  // a repeated left object. Completed results must never suppress getters.
   function indexedPair(seen, a, b) {
     var first = collectionApply(mapGet, seen[0], [a]);
     if (first === b) { return true; }
@@ -797,7 +811,10 @@
     return false;
   }
   function leaveIndexedPair(seen, a, b) {
-    if (collectionApply(mapGet, seen[0], [a]) === b) {
+    if (modernComparison) {
+      collectionApply(mapDelete, seen[0], [a]);
+      collectionApply(mapDelete, seen[0], [b]);
+    } else if (collectionApply(mapGet, seen[0], [a]) === b) {
       collectionApply(mapDelete, seen[0], [a]);
     } else {
       var others = collectionApply(mapGet, seen[1], [a]);
@@ -877,7 +894,8 @@
         }
         var other = candidates[i];
         var equal = isMap
-          ? deepEqual(entry[0], other[0], seen) && deepEqual(entry[1], other[1], seen)
+          ? deepEqual(entry[0], other[0], seen, undefined, undefined, candidateCount > 1) &&
+            deepEqual(entry[1], other[1], seen)
           : deepEqual(entry, other, seen);
         if (equal) {
           // Distinct object identities can be structurally equal; every
@@ -979,9 +997,12 @@
   }
   function equalObject(a, b, tag, seen, stateOnly) {
     if (!stateOnly && seen[0] !== undefined) { return equalIndexedGraph(a, b, tag, seen); }
-    // Node 22 does not equate distinct invalid dates (NaN time values).
-    if (tag === 'Date' && a.getTime() !== b.getTime()) {
-      return false;
+    if (tag === 'Date') {
+      var leftTime = collectionApply(comparisonDate, a, []);
+      var rightTime = collectionApply(comparisonDate, b, []);
+      if (modernComparison ? !Object.is(leftTime, rightTime) : leftTime !== rightTime) {
+        return false;
+      }
     }
     if (tag === 'RegExp' &&
         (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex)) {
@@ -1170,7 +1191,8 @@
           state.other = state.candidates[state.index];
           frame.phase = 8;
           work.equal = deepEqual(state.isMap ? state.entry[0] : state.entry,
-            state.isMap ? state.other[0] : state.other, seen, work);
+            state.isMap ? state.other[0] : state.other, seen, work, undefined,
+            state.isMap && state.candidateCount > 1);
           continue;
         }
         if (frame.phase === 8 && work.equal && state.isMap) {
@@ -1204,40 +1226,61 @@
       }
     }
   }
-  function deepEqual(a, b, seen, work) {
-    if (Object.is(a, b)) {
+  function deepEqual(a, b, seen, work, skipPrototype, mapKey) {
+    // A multi-entry Map searches object candidates structurally, even
+    // when the same key occurs on both sides. A singleton uses identity.
+    if (!mapKey && Object.is(a, b)) {
       return true;
     }
     if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
       return false;
     }
-    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) {
+    // Keep exact prototypes by default, even when both objects inherit
+    // the same constructor. Only an explicit modern option skips this.
+    if (!(seen === undefined ? skipPrototype : seen[2]) &&
+        Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) {
       return false;
     }
     var tag = typeTag(a);
     if (tag !== typeTag(b)) {
       return false;
     }
-    // Weak collections have no structurally observable entry set. Only
-    // the identical object, already handled by Object.is, can be equal.
-    if (tag === 'WeakMap' || tag === 'WeakSet') {
+    // Weak collections have no structurally observable entry set.
+    if (tag === 'WeakMap' || tag === 'WeakSet' || (modernComparison && tag === 'Promise')) {
       return false;
     }
-    if (seen === undefined) { seen = [undefined, undefined]; }
-    // Two own header slots hold the optional indexes; later slots are the
-    // short ancestor stack. This avoids a second context allocation on the
-    // common shallow path, and never reads an inherited metadata property.
+    // Slot 1 is the legacy partner index or the modern cycle flag. Keep
+    // cycle detection local to this comparison, including unordered retries.
+    // Store ancestor references inline, avoiding one array per shallow pair.
+    if (seen === undefined) { seen = [undefined, undefined, skipPrototype]; }
     if (seen[0] === undefined) {
-      for (var i = 2; i < seen.length; i++) {
-        if (seen[i][0] === a && seen[i][1] === b) {
-          return true;
+      if (modernComparison) {
+        var leftSeen = false, rightSeen = false;
+        if (seen.length === 5) {
+          leftSeen = seen[3] === a;
+          rightSeen = seen[4] === b;
+        } else {
+          for (var k = 3; k < seen.length; k++) {
+            if (seen[k] === a) { leftSeen = true; }
+            if (seen[k] === b) { rightSeen = true; }
+          }
+        }
+        if (leftSeen || rightSeen) {
+          seen[1] = true;
+          return leftSeen && rightSeen && matchingBackedges(a, b, tag);
+        }
+        if (mapKey && a === b && seen[1]) { return emptyMapKey(a, tag); }
+      } else {
+        for (var i = 3; i < seen.length; i += 2) {
+          if (seen[i] === a && seen[i + 1] === b) { return true; }
         }
       }
-      if (seen.length < 66) { // two headers plus at most 64 active pairs
-        seen.push([a, b]);
+      if (seen.length < 131) { // three headers plus at most 64 active pairs
+        seen.push(a, b);
         try {
           return equalObject(a, b, tag, seen);
         } finally {
+          seen.pop();
           seen.pop();
           // A descendant may have promoted this same comparison. Its index
           // includes these earlier ancestors and must unwind them too.
@@ -1245,11 +1288,27 @@
         }
       }
       seen[0] = new MapClass();
-      for (var j = 2; j < seen.length; j++) {
-        indexedPair(seen, seen[j][0], seen[j][1]);
+      if (modernComparison) {
+        for (var j = 3; j < seen.length; j++) {
+          collectionApply(mapSet, seen[0], [seen[j], true]);
+        }
+      } else {
+        for (var p = 3; p < seen.length; p += 2) {
+          indexedPair(seen, seen[p], seen[p + 1]);
+        }
       }
     }
-    if (indexedPair(seen, a, b)) { return true; }
+    if (modernComparison) {
+      var activeLeft = collectionApply(mapHas, seen[0], [a]);
+      var activeRight = collectionApply(mapHas, seen[0], [b]);
+      if (activeLeft || activeRight) {
+        seen[1] = true;
+        return activeLeft && activeRight && matchingBackedges(a, b, tag);
+      }
+      if (mapKey && a === b && seen[1]) { return emptyMapKey(a, tag); }
+      collectionApply(mapSet, seen[0], [a, true]);
+      collectionApply(mapSet, seen[0], [b, true]);
+    } else if (indexedPair(seen, a, b)) { return true; }
     if (work !== undefined) {
       // The explicit walker now owns this pair until its frame completes or
       // unwinds. No metadata/getter work may happen before ownership is saved.
@@ -1265,9 +1324,18 @@
       leaveIndexedPair(seen, a, b);
     }
   }
-  function isDeepStrictEqual(a, b) {
-    return deepEqual(a, b);
+  // Once a cycle requires a set of active objects, a new recursive pair
+  // must add two distinct objects. An empty leaf needs no traversal.
+  function emptyMapKey(value, tag) {
+    if (tag === 'Array' && value.length !== 0) { return false; }
+    if ((tag === 'Map' || tag === 'Set') && value.size !== 0) { return false; }
+    return enumerableKeys(value).length === 0;
   }
+  var compare = modernComparison
+    ? function isDeepStrictEqual(a, b, skipPrototype) {
+        return deepEqual(a, b, undefined, undefined, !!skipPrototype);
+      }
+    : function isDeepStrictEqual(a, b) { return deepEqual(a, b); };
   function tagIs(name) {
     return function (value) {
       return typeTag(value) === name;
@@ -1324,7 +1392,7 @@
     deprecate: deprecate,
     debuglog: debuglog,
     debug: debuglog,
-    isDeepStrictEqual: isDeepStrictEqual,
+    isDeepStrictEqual: compare,
     parseArgs: parseArgs,
     parseEnv: parseEnv,
     styleText: styleText,

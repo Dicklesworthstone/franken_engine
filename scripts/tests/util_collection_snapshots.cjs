@@ -1,15 +1,16 @@
 'use strict';
 // Execute the complete production module. Node supplies the language and brand
 // predicates, not the candidate comparison algorithm. These are not VM tests.
-const fs = require('node:fs');
+const { utilFactorySource, evaluateFactory } = require('../util_factory_source.cjs');
 const path = require('node:path');
 const vm = require('node:vm');
 const util = require('node:util');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const root = path.resolve(__dirname, '../..');
-const source = fs.readFileSync(process.env.FRANKEN_UTIL_SOURCE || path.join(root,
-  'crates/franken-engine/src/lowering_pipeline/util_module.js'), 'utf8');
+const filename = process.env.FRANKEN_UTIL_SOURCE || path.join(root,
+  'crates/franken-engine/src/lowering_pipeline/util_module.js');
+const source = utilFactorySource(filename);
 const checks = [['isProxy','Proxy'], ['isMap','Map'], ['isSet','Set'],
   ['isWeakMap','WeakMap'], ['isWeakSet','WeakSet'], ['isDate','Date'],
   ['isRegExp','RegExp'], ['isNativeError','Error'], ['isArrayBuffer','ArrayBuffer'],
@@ -25,7 +26,7 @@ function candidate() {
     constructor() { super(); maps.push(this); }
     get size() { return Reflect.apply(size, this, []); }
   }
-  const api = new Function('__franken_util_type_tag', 'Map', 'return ' + source)(typeTag, ObservedMap);
+  const api = evaluateFactory(source, { __franken_util_type_tag: typeTag, Map: ObservedMap }, filename);
   return { eq: api.isDeepStrictEqual, maps };
 }
 function wrap(value, depth) { for (let i=0;i<depth;i++) value={next:value}; return value; }
@@ -160,8 +161,9 @@ test('snapshot storage is allocated only for the key classes actually present',(
   const instrumented=source.replace(anchor,anchor+'\n    observeSnapshot(snapshot);');
   for(const deep of [0,80]) for(const kind of ['empty','primitive','object','mixed']) {
     const snapshots=[];
-    const compare=new Function('__franken_util_type_tag','observeSnapshot','return '+instrumented)(
-      typeTag,snapshot=>snapshots.push(snapshot)).isDeepStrictEqual;
+    const compare = evaluateFactory(instrumented, {
+      __franken_util_type_tag: typeTag, observeSnapshot: snapshot => snapshots.push(snapshot)
+    }, filename).isDeepStrictEqual;
     const keys=kind==='empty'?[]:kind==='primitive'?['x']:kind==='object'?[{rank:1}]:['x',{rank:1}];
     const other=keys.map(key=>typeof key==='object'?{rank:1}:key);
     assert.equal(compare(wrap(new Set(keys),deep),wrap(new Set(other),deep)),true);

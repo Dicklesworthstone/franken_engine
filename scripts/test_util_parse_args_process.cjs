@@ -9,14 +9,14 @@
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
 const crypto = require('node:crypto');
-const fs = require('node:fs');
+const { utilFactorySource } = require('./util_factory_source.cjs');
 const vm = require('node:vm');
 const util = require('node:util');
 const v8 = require('node:v8');
 
 const sourcePath = process.argv[2] ||
   'crates/franken-engine/src/lowering_pipeline/util_module.js';
-const source = fs.readFileSync(sourcePath, 'utf8');
+const source = utilFactorySource(sourcePath);
 const results = [];
 
 function test(name, body) {

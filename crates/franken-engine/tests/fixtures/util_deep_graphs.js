@@ -1,4 +1,4 @@
-function verifyUtilDeepGraphs(eq) {
+function verifyUtilDeepGraphs(eq, modern) {
   function check(value, message) { if (!value) throw new Error(message); }
   function chain(depth, leaf) {
     let value = leaf;
@@ -13,7 +13,7 @@ function verifyUtilDeepGraphs(eq) {
   const ring = {}; let tail = ring;
   for (let i = 0; i < 72; i++) { tail.next = {}; tail = tail.next; }
   tail.next = ring;
-  check(eq(self, ring) && eq(ring, self), 'one object can have several active partners');
+  check(eq(self, ring) === !modern && eq(ring, self) === !modern, 'different cycle lengths');
   tail.extra = 1;
   check(!eq(self, ring) && !eq(ring, self), 'active partners do not imply equality');
   delete tail.extra;

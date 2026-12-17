@@ -10,15 +10,25 @@ use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::ir_contract::Ir0Module;
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+use frankenengine_engine::runtime_config::NodeBuiltinTarget;
 
 fn assert_output(source: &str, expected: &str) {
+    assert_target_output(
+        source,
+        expected,
+        ParseGoal::Script,
+        NodeBuiltinTarget::Node22,
+    );
+}
+
+fn assert_target_output(source: &str, expected: &str, goal: ParseGoal, target: NodeBuiltinTarget) {
     let tree = CanonicalEs2020Parser
         .parse_with_options(
             ParserSource {
                 label: "util-deep-strict-equal.js".into(),
                 text: source.into(),
             },
-            ParseGoal::Script,
+            goal,
             &ParserOptions::default(),
         )
         .expect("regression source parses");
@@ -33,6 +43,7 @@ fn assert_output(source: &str, expected: &str) {
     .expect("util comparison lowers without filesystem authority")
     .ir3;
     let mut config = InterpreterConfig::quickjs_defaults();
+    config.node_builtins = target;
     config.granted_capabilities = [
         RuntimeCapability::VmDispatch,
         RuntimeCapability::HeapAllocate,
@@ -54,7 +65,56 @@ fn assert_output(source: &str, expected: &str) {
         .map(|entry| entry.message.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(actual, expected);
+    assert_eq!(actual, expected, "goal={goal:?} target={target:?}");
+}
+
+#[test]
+fn selected_target_controls_cycles_prototype_arity_dates_and_promises() {
+    let body = r#"
+const a = {}, b = {}, c = {};
+a.next = a; b.next = c; c.next = b;
+console.log(eq.length, eq(a, b), eq(b, a), eq(b, c));
+const inherited = Object.create(null);
+inherited.value = 7;
+console.log(eq(inherited, { value: 7 }), eq({ value: 7 }, inherited));
+class Point { constructor() { this.value = 7; } }
+const u = { item: new Point() }, v = { item: { value: 7 } };
+console.log(eq(u, v), eq(u, v, true), eq(u, v, false), eq(v, u, {}));
+console.log(eq(new Set([u.item]), new Set([v.item]), true));
+const pending = Promise.resolve(7);
+console.log(eq(pending, pending), eq(pending, Promise.resolve(7)));
+const d = new Date(NaN), e = new Date(NaN);
+Object.defineProperty(d, 'getTime', { get() { throw new Error('own getTime'); } });
+console.log(eq(d, e), eq(e, new Date(7)));
+d.extra = 3; e.extra = 4;
+console.log(eq(d, e));
+"#;
+    for (goal, preamble) in [
+        (
+            ParseGoal::Script,
+            "const { isDeepStrictEqual: eq } = require('util');",
+        ),
+        (
+            ParseGoal::Module,
+            "import { isDeepStrictEqual as eq } from 'node:util';",
+        ),
+    ] {
+        let source = format!("{preamble}\n{body}");
+        assert_target_output(
+            &source,
+            "2 true true true\nfalse false\nfalse false false false\nfalse\ntrue true\nfalse false\nfalse",
+            goal,
+            NodeBuiltinTarget::Node22,
+        );
+        for target in [NodeBuiltinTarget::Node24, NodeBuiltinTarget::Node26] {
+            assert_target_output(
+                &source,
+                "3 false false true\nfalse false\nfalse true false true\ntrue\ntrue false\ntrue false\nfalse",
+                goal,
+                target,
+            );
+        }
+    }
 }
 
 const UNORDERED: &str = r#"

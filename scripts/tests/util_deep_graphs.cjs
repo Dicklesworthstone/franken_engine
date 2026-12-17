@@ -4,13 +4,25 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const util = require('node:util');
+// node:test can add distinct enumerable async IDs to promises. Keep a plain
+// pair as well as a pair allocated while the test runner's hooks are active.
+const plainPromises = [Promise.resolve(1), Promise.resolve(1)];
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const root = path.resolve(__dirname, '../..');
-const source = fs.readFileSync(process.env.FRANKEN_UTIL_SOURCE || path.join(root,
-  'crates/franken-engine/src/lowering_pipeline/util_module.js'), 'utf8');
-const fixture = fs.readFileSync(path.join(root,
-  'crates/franken-engine/tests/fixtures/util_deep_graphs.js'), 'utf8');
+const { utilFactorySource, evaluateFactory, utilBindings } = require('../util_factory_source.cjs');
+const filename = process.env.FRANKEN_UTIL_SOURCE || path.join(root,
+  'crates/franken-engine/src/lowering_pipeline/util_module.js');
+const major = Number(process.versions.node.split('.')[0]);
+const modern = major >= 24;
+const source = utilFactorySource(filename);
+const originalProfile = modern ? utilFactorySource(filename, 22) : source;
+const fixturePath = path.join(root, 'crates/franken-engine/tests/fixtures/util_deep_graphs.js');
+const fixture = fs.readFileSync(fixturePath, 'utf8');
+const { verifyUtilDeepGraphs, verifyUtilPropertyWalk, verifyUtilPayloadWalk, verifyUtilCollectionCursor } =
+  require('node:vm').compileFunction(fixture +
+    '\nreturn { verifyUtilDeepGraphs, verifyUtilPropertyWalk, verifyUtilPayloadWalk, verifyUtilCollectionCursor };',
+    [], { filename: fixturePath })();
 const checks = [
   ['isProxy', 'Proxy'], ['isMap', 'Map'], ['isSet', 'Set'],
   ['isWeakMap', 'WeakMap'], ['isWeakSet', 'WeakSet'],
@@ -24,7 +36,7 @@ function typeTag(value) {
   for (const [test, tag] of checks) if (test(value)) return tag;
   return Object.prototype.toString.call(value).slice(8, -1);
 }
-function candidate(observe = false) {
+function candidate(observe = false, factory = source) {
   const maps = [], metrics = { gets: 0, sets: 0, has: 0, deletes: 0, live: 0, peak: 0 };
   const size = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
   class ObservedMap extends Map {
@@ -47,9 +59,8 @@ function candidate(observe = false) {
       return removed;
     }
   }
-  const api = new Function('__franken_util_inspect', '__franken_util_format',
-    '__franken_util_type_tag', 'Map', 'return ' + source)(
-    util.inspect, args => util.format(...args), typeTag, observe ? ObservedMap : Map);
+  const api = evaluateFactory(factory, { ...utilBindings(typeTag), Map: observe ? ObservedMap : Map },
+    filename);
   return { api, metrics, maps, ObservedMap };
 }
 function chain(depth, leaf = { value: 1 }) {
@@ -64,10 +75,11 @@ function clean(c) {
   for (const map of c.maps) assert.equal(map.size, 0, 'no completed result memoization');
 }
 test('shared native fixture runs in candidate and live Node', () => {
-  const run = new Function(fixture + '; return verifyUtilDeepGraphs;')();
+  const run = verifyUtilDeepGraphs;
   const expected = 'util deep graphs: chains, cycles, partners, rollback, getters, exceptions, reentry';
-  assert.equal(run(eq), expected);
-  assert.equal(run(util.isDeepStrictEqual), expected);
+  assert.equal(run(eq, modern), expected);
+  assert.equal(run(util.isDeepStrictEqual, modern), expected);
+  assert.equal(run(candidate(false, originalProfile).api.isDeepStrictEqual, false), expected);
 });
 test('promotion boundaries preserve equal and unequal deep values in both orders', () => {
   for (const depth of [0, 1, 31, 32, 63, 64, 65, 127, 128, 256, 512]) {
@@ -85,7 +97,7 @@ test('primitive and shallow comparisons allocate no pair index', () => {
 });
 test('deep distinct-left chains use one index with linear lookup work', () => {
   for (const depth of [64, 128, 256, 512, 1024]) {
-    const c = candidate(true);
+    const c = candidate(true, originalProfile);
     assert.equal(c.api.isDeepStrictEqual(chain(depth), chain(depth)), true);
     assert.equal(c.maps.length, 1, 'no per-level hash-table allocation');
     assert.equal(c.metrics.sets, depth + 1);
@@ -93,6 +105,16 @@ test('deep distinct-left chains use one index with linear lookup work', () => {
     assert.equal(c.metrics.gets, 2 * (depth + 1));
     assert.equal(c.metrics.peak, depth + 1);
     clean(c);
+    if (modern) {
+      const m = candidate(true);
+      assert.equal(m.api.isDeepStrictEqual(chain(depth), chain(depth)), true);
+      assert.equal(m.maps.length, 1);
+      assert.equal(m.metrics.sets, 2 * (depth + 1));
+      assert.equal(m.metrics.deletes, m.metrics.sets);
+      assert.equal(m.metrics.peak, m.metrics.sets);
+      assert.equal(m.metrics.has, 2 * (depth + 1 - 64));
+      clean(m);
+    }
   }
 });
 test('live index entries follow active depth rather than visited breadth', () => {
@@ -101,22 +123,141 @@ test('live index entries follow active depth rather than visited breadth', () =>
   const b = Array.from({ length: 128 }, () => chain(80));
   assert.equal(c.api.isDeepStrictEqual(a, b), true);
   assert.equal(c.maps.length, 1);
-  assert.equal(c.metrics.peak, 82);
+  assert.equal(c.metrics.peak, modern ? 164 : 82);
   clean(c);
 });
-test('a repeated left object keeps every active right partner, including pre-promotion pairs', () => {
+test('only Node 22 keeps multiple active right partners, including pre-promotion pairs', () => {
   for (const mismatch of [false, true]) {
-    const c = candidate(true), a = {}, b = {};
+    const c = candidate(true, originalProfile), a = {}, b = {};
     a.next = a;
     let tail = b;
     for (let i = 0; i < 96; i++) { tail.next = {}; tail = tail.next; }
     tail.next = b;
     if (mismatch) tail.value = 1;
     assert.equal(c.api.isDeepStrictEqual(a, b), !mismatch);
-    assert.equal(util.isDeepStrictEqual(a, b), !mismatch);
+    assert.equal(candidate(false, originalProfile).api.isDeepStrictEqual(b, a), !mismatch);
+    assert.equal(util.isDeepStrictEqual(a, b), !modern && !mismatch);
+    parity(a, b);
     assert.equal(c.maps.length, 3, 'primary index, secondary index, one partner set');
     clean(c);
     parity(b, a);
+    if (modern) {
+      const m = candidate(true);
+      assert.equal(m.api.isDeepStrictEqual(a, b), false);
+      assert.equal(m.maps.length, 0, 'unilateral backedge rejects before the long tail');
+      assert.equal(m.api.isDeepStrictEqual(chain(70, a), chain(70, b)), false);
+      assert.equal(m.metrics.peak, 142, 'only ancestors and the first pair were indexed');
+      clean(m);
+    }
+  }
+});
+test('active paths distinguish one backedge from two, including cycles reached after promotion', () => {
+  function ring(size, target) {
+    const nodes = Array.from({ length: size }, () => ({}));
+    for (let i = 0; i < size; i++) nodes[i].next = nodes[i + 1] || nodes[target];
+    return nodes[0];
+  }
+  for (const prefix of [0, 1, 63, 64, 80]) {
+    for (const n of [1, 2, 3, 5, 11]) for (const m of [1, 2, 3, 5, 11]) {
+      const a = chain(prefix, ring(n, 0)), b = chain(prefix, ring(m, 0));
+      assert.equal(eq(a, b), !modern || n === m);
+      parity(a, b);
+    }
+    // Both sides point to ancestors, but potentially different ones.
+    const x = ring(3, 0), y = ring(3, 1);
+    assert.equal(eq(chain(prefix, x), chain(prefix, y)), true);
+    x.extra = y.extra = 1;
+    parity(chain(prefix, x), chain(prefix, y));
+    assert.equal(eq(chain(prefix, x), chain(prefix, y)), false);
+  }
+});
+test('skipPrototype is positional, recursive and local to this comparison', () => {
+  class Point { constructor(x) { this.x = x; } }
+  const instance = new Point(1), other = { x: 1 };
+  assert.equal(eq.length, modern ? 3 : 2);
+  assert.equal(eq.length, util.isDeepStrictEqual.length);
+  assert.equal(eq.name, 'isDeepStrictEqual');
+  for (const depth of [0, 64, 130]) {
+    for (const wrap of [v => v, v => [v], v => new Map([[v, v]]), v => new Set([v]),
+      v => new Error('test', { cause: v })]) {
+      const a = chain(depth, wrap(instance)), b = chain(depth, wrap(other));
+      for (const flag of [false, true, null, {}, { skipPrototype: false }, 0, 'skip']) {
+        assert.equal(eq(a, b, flag), modern && !!flag);
+        assert.equal(eq(a, b, flag), util.isDeepStrictEqual(a, b, flag));
+      }
+      assert.equal(eq(a, b), false);
+    }
+    const left = { get item() { assert.equal(eq(instance, other), false); return instance; } };
+    assert.equal(eq(chain(depth, left), chain(depth, { item: other }), true), modern);
+  }
+  assert.equal(eq(new Point(2), other, true), false);
+  assert.equal(eq(new Date(1), {}, true), false);
+});
+test('exact prototype checks survive matching constructors unless explicitly skipped', () => {
+  const inherited = Object.create({ inherited: 7 });
+  // The assert and binary-view contracts require exact prototypes by default.
+  // Node also accepts different prototypes inheriting the same constructor.
+  assert.equal(util.isDeepStrictEqual(inherited, {}), true);
+  assert.equal(eq(inherited, {}), false);
+  assert.equal(eq({}, inherited, true), modern);
+  const a = Object.create(null);
+  parity(a, {}); parity({}, a);
+  const throwing = Object.defineProperty({}, 'constructor', { get() { throw new Error('constructor'); } });
+  assert.equal(eq(throwing, {}), true);
+});
+test('invalid dates still compare metadata, promises preserve target identity semantics', () => {
+  const a = new Date(NaN), b = new Date(NaN), [p, q] = plainPromises;
+  assert.deepEqual(Reflect.ownKeys(p), []);
+  assert.deepEqual(Reflect.ownKeys(q), []);
+  parity(Promise.resolve(1), Promise.resolve(1));
+  for (const depth of [0, 64, 101]) {
+    assert.equal(eq(chain(depth, a), chain(depth, b)), modern);
+    assert.equal(eq(chain(depth, p), chain(depth, q)), !modern);
+    parity(chain(depth, a), chain(depth, b));
+    parity(chain(depth, p), chain(depth, q));
+    assert.equal(eq(chain(depth, p), chain(depth, p)), true);
+  }
+  a.k = 1; b.k = 2;
+  assert.equal(eq(a, b), false);
+  assert.equal(eq(a, new Date(7)), false);
+});
+test('multi-entry Maps compare candidate keys structurally and keep cycles local to one search', () => {
+  function run(check) {
+    let reads = 0;
+    const key = { get rank() { reads++; return 1; } };
+    const single = new Map([[key, 1]]);
+    assert.equal(check(single, new Map(single)), true);
+    assert.equal(reads, 0);
+    const pair = new Map([[key, 1], [2, 3]]);
+    assert.equal(check(pair, new Map(pair)), true);
+    assert.equal(reads, 2);
+    const weak = new WeakMap();
+    assert.equal(check(new Map([[weak, 1]]), new Map([[weak, 1]])), true);
+    assert.equal(check(new Map([[weak, 1], [2, 3]]), new Map([[weak, 1], [2, 3]])), false);
+    const x = {}, y = {}, z = {};
+    x.self = x; y.self = y; z.self = z;
+    const left = new Map([[x, 1], [y, 2]]), right = new Map([[y, 2], [z, 1]]);
+    assert.equal(check(left, right), !modern);
+    assert.equal(check(left, new Map(left)), true);
+  }
+  run(util.isDeepStrictEqual);
+  run(eq);
+  const c = candidate(true), compare = c.api.isDeepStrictEqual;
+  const shared = { value: 7 };
+  const originals = new Map([[shared, 1], [2, 3]]);
+  // Node's ambient cycle detector can change how a later unrelated call
+  // behaves. Engine comparisons must never carry this state between calls.
+  for (const depth of [1, 63, 64, 128]) {
+    assert.equal(compare(chain(depth, originals), chain(depth, new Map(originals))), true);
+    clean(c);
+    const reason = {};
+    const throwing = { get key() { throw reason; } };
+    // Consume the primitive-key snapshot before throwing, so the observed
+    // Map count isolates the comparison index during unwinding.
+    const entries = new Map([[2, 3], [throwing, 1]]);
+    assert.throws(() => compare(chain(depth, entries), chain(depth, new Map(entries))),
+      error => error === reason);
+    clean(c);
   }
 });
 test('promotion seeds ancestors without reading their getters again', () => {
@@ -189,7 +330,7 @@ test('captured Map methods and size access survive prototype replacement', () =>
   try {
     const a = {}; a.next = a;
     const b = chain(96, a);
-    assert.equal(c.api.isDeepStrictEqual(a, b), true);
+    assert.equal(c.api.isDeepStrictEqual(a, b), !modern);
     assert.equal(c.api.isDeepStrictEqual(chain(96), chain(96)), true);
   } finally {
     for (const name of methods) Object.defineProperty(proto, name, descriptors[name]);
@@ -246,7 +387,7 @@ test('special objects, sparse arrays, symbol keys and signed zero keep their sem
 });
 
 test('shared property-walk fixture runs through candidate and live Node at ordinary depth', () => {
-  const run = new Function(fixture + '; return verifyUtilPropertyWalk;')();
+  const run = verifyUtilPropertyWalk;
   const expected = 'util property walk: depth, mixed arrays, cycles, getter order, failure cleanup';
   assert.equal(run(eq, 96), expected);
   assert.equal(run(util.isDeepStrictEqual, 96), expected);
@@ -336,16 +477,23 @@ test('deep property cycles with asymmetric partners and root backedges terminate
   assert.equal(c.api.isDeepStrictEqual(a, b), true);
   clean(c);
   const self = {}; self.next = self;
-  assert.equal(c.api.isDeepStrictEqual(self, b), true);
+  assert.equal(c.api.isDeepStrictEqual(self, b), !modern);
+  assert.equal(candidate(false, originalProfile).api.isDeepStrictEqual(self, b), true);
   clean(c);
   bb.extra = 1;
   assert.equal(c.api.isDeepStrictEqual(self, b), false);
   clean(c);
 });
-test('special-payload failure does not strand a scheduled property frame', () => {
+test('native date values ignore shadowed methods and property failures unwind scheduled frames', () => {
   const c = candidate(true), reason = {};
   const a = new Date(1), b = new Date(1);
-  Object.defineProperty(a, 'getTime', { value() { throw reason; } });
+  Object.defineProperty(a, 'getTime', { configurable: true, get() { throw reason; } });
+  assert.equal(util.isDeepStrictEqual(a, b), true);
+  assert.equal(c.api.isDeepStrictEqual(chain(4096, a), chain(4096, b)), true);
+  clean(c);
+  Object.defineProperty(a, 'getTime', { enumerable: true });
+  b.getTime = 0;
+  assert.throws(() => util.isDeepStrictEqual(a, b), error => error === reason);
   assert.throws(() => c.api.isDeepStrictEqual(chain(4096, a), chain(4096, b)), error => error === reason);
   clean(c);
   assert.equal(c.api.isDeepStrictEqual(chain(4096, new Date(1)), chain(4096, new Date(2))), false);
@@ -582,7 +730,7 @@ test('mixed payload graph traversal has bounded host call-stack depth', () => {
   console.log(JSON.stringify({ payloadDepths: [256, 2048, 8192], hostStackFrames: frames }));
 });
 test('shared public payload fixture agrees with live Node at a portable depth', () => {
-  const run = new Function(fixture + ';return verifyUtilPayloadWalk;')();
+  const run = verifyUtilPayloadWalk;
   assert.equal(run(eq, 96), 'util payload walk: collections, errors, retries, mutation, cycles');
   assert.equal(run(util.isDeepStrictEqual, 96), 'util payload walk: collections, errors, retries, mutation, cycles');
 });
@@ -634,7 +782,7 @@ test('consumed-prefix cursor does not revisit matched entries in ordered collect
   assert.equal(source.split(deep).length - 1, 1, 'instrument the actual consumed-flag scan');
   const instrumented = source.replace(shallow, match => match + ' probes.shallow++;')
     .replace(deep, '(probes.deep++, state.index < state.candidates.length)');
-  const observed = new Function('__franken_util_type_tag', 'probes', 'return ' + instrumented)(typeTag, probes);
+  const observed = evaluateFactory(instrumented, { __franken_util_type_tag: typeTag, probes }, filename);
   for (const n of [64, 256, 1024]) for (const map of [false, true]) for (const depth of [0, 80]) {
     probes.shallow = probes.deep = 0;
     const order = Array.from({ length: n }, (_, i) => i);
@@ -725,7 +873,7 @@ test('candidate cursor preserves getter evaluation order and live object reinser
   }
 });
 test('shared cursor fixture passes the candidate and live Node', () => {
-  const run = new Function(fixture + ';return verifyUtilCollectionCursor;')();
+  const run = verifyUtilCollectionCursor;
   const expected = 'util collection cursor: ordered, rotated, duplicate keys, one-to-one';
   assert.equal(run(eq), expected);
   assert.equal(run(util.isDeepStrictEqual), expected);

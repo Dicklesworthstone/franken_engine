@@ -6,15 +6,15 @@
 // Run: node --test scripts/tests/util_callbackify.cjs
 // A prior factory may be selected with FRANKEN_UTIL_SOURCE for a red control.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+const { utilFactorySource } = require('../util_factory_source.cjs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 
-const source = fs.readFileSync(process.env.FRANKEN_UTIL_SOURCE || path.resolve(__dirname,
-  '../../crates/franken-engine/src/lowering_pipeline/util_module.js'), 'utf8');
-const candidate = 'const util = Function("__franken_util_callbackify_next_tick", ' +
-  JSON.stringify('return ' + source) + ')(process.nextTick);\n';
+const source = utilFactorySource(process.env.FRANKEN_UTIL_SOURCE || path.resolve(__dirname,
+  '../../crates/franken-engine/src/lowering_pipeline/util_module.js'));
+const candidate = 'const util = ((__franken_util_callbackify_next_tick) => ' +
+  source + ')(process.nextTick);\n';
 const reference = 'const util = require("node:util");\n';
 
 function run(setup, program) {
@@ -78,7 +78,7 @@ test('JavaScript facade: validation stays synchronous and thenables defer callba
     wrapped((error, value) => console.log('thenable', error, value));
     const token = {};
     try { util.callbackify(() => { throw token; })(() => {}); }
-    catch (error) { console.log('original throw', error === token); }
+    catch (error) { const same = error === token; console.log('original throw', same); }
     try { util.callbackify(() => 1)(() => {}); }
     catch (error) { console.log('not thenable', error instanceof TypeError); }
     console.log('after', invoked);

@@ -9881,27 +9881,16 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
     precomputed_fixpoint: Option<&WholeProgramFlowFixpoint>,
 ) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
     verify_schema_version(&ir2.header).map_err(lowering_error_from_ir_error)?;
-    // Nested function bodies are re-annotated below for their runtime flow
-    // guards; they share the whole lowering unit's bound (bd-9vouw.1) and
-    // whole-program capture fixpoint (bd-cx8gb).
-    let program_label_ceiling = ir2_flow_label_ceiling_with_legacy_markers(
-        &ir2.ops,
-        host_io_exception_provenance,
-        allow_legacy_string_hostcall_markers,
-    );
+    // The full pipeline already owns the converged annotations used in the
+    // proof. Standalone IR2 lowering must establish the same bound and cells.
     let owned_whole_program_flow = if precomputed_fixpoint.is_some() {
         None
     } else {
-        ir2_ops_contain_nested_functions(&ir2.ops)
-            .then(|| {
-                compute_whole_program_flow_fixpoint(
-                    &ir2.ops,
-                    host_io_exception_provenance,
-                    &program_label_ceiling,
-                    allow_legacy_string_hostcall_markers,
-                )
-            })
-            .transpose()?
+        standalone_nested_flow(
+            &ir2.ops,
+            host_io_exception_provenance,
+            allow_legacy_string_hostcall_markers,
+        )?
     };
     let whole_program_flow = precomputed_fixpoint.or(owned_whole_program_flow.as_ref());
     verify_ir2_derived_constructor_schema(ir2).map_err(lowering_error_from_ir_error)?;
@@ -13348,17 +13337,12 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
             }
         }
 
-        // Classify body ops into Ir2, then run the same operand-aware flow
-        // inference as the module-level pass so nested HostCalls get the
-        // `ifc.check_flow` seam (bd-wyazf). classify_ir1_op alone leaves body
-        // HostCalls un-inferred and they would skip the runtime guard.
-        let annotated_body_ops = annotate_nested_body_ops_from_fixpoint(
-            body_ops,
-            host_io_exception_provenance,
-            &program_label_ceiling,
-            whole_program_flow,
-            allow_legacy_string_hostcall_markers,
-        )?;
+        // A missing scope must not be interpreted as a body without guards.
+        let body_flows = whole_program_flow
+            .ok_or(LoweringPipelineError::InvariantViolation {
+                detail: "deferred function requires whole-program flow inference",
+            })?
+            .body_flows(body_ops)?;
         // bd-9vouw.23: register-resident locals get their registers up front,
         // below every temporary, as root bindings do. Pinned lazily, a local
         // landed at the high-water mark so that it could never have held a
@@ -13380,14 +13364,9 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
         let mut fn_pinned_register_high: Reg = fn_reg;
         let mut fn_register_high_water: Reg = fn_reg;
         let mut fn_iterator_anchors = Vec::<IteratorAnchor>::new();
-        if annotated_body_ops.len() != body_ops.len() {
-            return Err(LoweringPipelineError::InvariantViolation {
-                detail: "annotated function body does not match its IR1 ops",
-            });
-        }
         // bd-9vouw.496: loop-invariant literals and static keys, loaded once
         // before each outermost loop (plan_loop_constant_hoists).
-        let fn_loop_hoists = plan_loop_constant_hoists(&annotated_body_ops);
+        let fn_loop_hoists = plan_loop_constant_hoists(body_ops);
         let mut fn_next_loop_hoist = 0usize;
         let mut fn_hoisted_constants: Vec<(Ir1Literal, Reg)> = Vec::new();
         let mut fn_hoisted_until = 0usize;
@@ -13396,7 +13375,8 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
             .unwrap_or_default();
         let mut pending_fn_location: Option<(usize, u32, u32)> = None;
         let mut fn_pending_return_undefined = false;
-        for (op_index, ir2_op) in annotated_body_ops.iter().enumerate() {
+        for (op_index, body_op) in body_ops.iter().enumerate() {
+            let next_op = body_ops.get(op_index + 1);
             if let Some((start, line, col)) = pending_fn_location.take() {
                 ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
             }
@@ -13432,7 +13412,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                 fn_next_loop_hoist += 1;
                 let hoist_at_iter_loop = fn_value_stack.len() == 1
                     && matches!(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
+                        next_op,
                         Some(Ir1Op::ForOfNext { .. } | Ir1Op::ForInNext { .. })
                     );
                 let hoist_fits = fn_reg
@@ -13464,12 +13444,9 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     }
                 }
             }
-            if let Ir1Op::LoadLiteral { value } = &ir2_op.inner
+            if let Ir1Op::LoadLiteral { value } = body_op
                 && !(matches!(value, Ir1Literal::Undefined)
-                    && matches!(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                        Some(Ir1Op::Return)
-                    ))
+                    && matches!(next_op, Some(Ir1Op::Return)))
                 && let Some(&(_, register)) = fn_hoisted_constants
                     .iter()
                     .find(|(literal, _)| literal == value)
@@ -13481,27 +13458,15 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
             if let Some((line, col)) = fn_resolved_locations.get(op_index).copied().flatten() {
                 pending_fn_location = Some((ir3.instructions.len(), line, col));
             }
-            // Borrow the immutable `'a` op slice for pattern destructuring so
-            // nested `DeclareFunction` / `CreateFunction` views pushed onto
-            // `deferred_functions` outlive the per-body `annotated_body_ops`
-            // flow-annotation carrier.
-            match &body_ops[op_index] {
+            match body_op {
                 Ir1Op::LoadLiteral {
                     value: Ir1Literal::Undefined,
-                } if matches!(
-                    annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                    Some(Ir1Op::Return)
-                ) =>
-                {
+                } if matches!(next_op, Some(Ir1Op::Return)) => {
                     // `return;` / `return undefined;` / implicit function-end
                     // return lowers directly to `ReturnUndefined`.
                     fn_pending_return_undefined = true;
                 }
-                Ir1Op::LoadLiteral { .. }
-                    if update_assignment_ignores_operand(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                    ) =>
-                {
+                Ir1Op::LoadLiteral { .. } if update_assignment_ignores_operand(next_op) => {
                     // The `1` of `++`/`--`: no lowering of the update reads it,
                     // so it gets a register slot and no instruction.
                     fn_value_stack.push(alloc_register(&mut fn_reg));
@@ -13609,36 +13574,30 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                         // s, the operator and a Move back.
                         let pinned = src < fn_pinned_register_high
                             && !fn_short_lived_locals.contains_key(binding_id);
-                        let straight_line = straight_line_consumer_reads_in_place(
-                            &annotated_body_ops,
-                            op_index,
-                            *binding_id,
-                        ) || call_arg_all_in_place(
-                            &annotated_body_ops,
-                            op_index,
-                            |bid| {
-                                !fv_id_to_name.contains_key(&bid)
-                                    && !runtime_local_id_to_name.contains_key(&bid)
-                                    && !runtime_global_id_to_name.contains_key(&bid)
-                            },
-                            &fn_hoisted_constants,
-                        );
+                        let straight_line =
+                            straight_line_consumer_reads_in_place(body_ops, op_index, *binding_id)
+                                || call_arg_all_in_place(
+                                    body_ops,
+                                    op_index,
+                                    |bid| {
+                                        !fv_id_to_name.contains_key(&bid)
+                                            && !runtime_local_id_to_name.contains_key(&bid)
+                                            && !runtime_global_id_to_name.contains_key(&bid)
+                                    },
+                                    &fn_hoisted_constants,
+                                );
                         if straight_line {
                             fn_straight_line_reads_in_place.insert(src);
                         }
-                        let read_in_place =
-                            pinned_read_consumed_in_place(&annotated_body_ops, op_index)
-                                || (pinned
-                                    && compound_left_operand_reads_in_place(
-                                        &annotated_body_ops,
-                                        op_index,
-                                        *binding_id,
-                                    ))
-                                || straight_line
-                                || matches!(
-                                    annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                                    Some(Ir1Op::Return)
-                                );
+                        let read_in_place = pinned_read_consumed_in_place(body_ops, op_index)
+                            || (pinned
+                                && compound_left_operand_reads_in_place(
+                                    body_ops,
+                                    op_index,
+                                    *binding_id,
+                                ))
+                            || straight_line
+                            || matches!(next_op, Some(Ir1Op::Return));
                         if read_in_place {
                             fn_value_stack.push(src);
                         } else {
@@ -13885,11 +13844,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                         fn_register_high_water = fn_register_high_water.max(fn_reg);
                         fn_reg = target;
                     }
-                    if store_result_needs_copy(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                        dst,
-                        &fn_iterator_cleanup_labels,
-                    ) {
+                    if store_result_needs_copy(next_op, dst, &fn_iterator_cleanup_labels) {
                         let copy = alloc_register(&mut fn_reg);
                         ir3.instructions.push(Ir3Instruction::Move {
                             dst: copy,
@@ -14025,10 +13980,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                         .max(fn_pinned_register_high)
                         .max(live_status_register_ceiling(&fn_live_status_registers));
                     args.push(callee);
-                    let dst = if matches!(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                        Some(Ir1Op::Pop | Ir1Op::Discard)
-                    ) {
+                    let dst = if matches!(next_op, Some(Ir1Op::Pop | Ir1Op::Discard)) {
                         dst
                     } else {
                         compact_call_result(
@@ -14067,10 +14019,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                         .max(fn_pinned_register_high)
                         .max(live_status_register_ceiling(&fn_live_status_registers));
                     args.extend([receiver, callee]);
-                    let dst = if matches!(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                        Some(Ir1Op::Pop | Ir1Op::Discard)
-                    ) {
+                    let dst = if matches!(next_op, Some(Ir1Op::Pop | Ir1Op::Discard)) {
                         dst
                     } else {
                         compact_call_result(
@@ -14120,7 +14069,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                         instruction_index: idx,
                         label_id: *label_id,
                     });
-                    if matches!(ir2_op.inner, Ir1Op::JumpIfFalsy { .. }) {
+                    if matches!(body_op, Ir1Op::JumpIfFalsy { .. }) {
                         fn_value_stack.push(cond);
                     } else if let Some(target) = statement_rewind_target(
                         &fn_value_stack,
@@ -14190,7 +14139,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     ) {
                         fn_register_high_water = fn_register_high_water.max(fn_reg);
                         fn_reg = target;
-                    } else if matches!(ir2_op.inner, Ir1Op::Discard)
+                    } else if matches!(body_op, Ir1Op::Discard)
                         && let Some(target) = expression_rewind_target(
                             &fn_value_stack,
                             &fn_iterator_anchors,
@@ -14238,10 +14187,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     // (`n++;`) is the prefix one, with no old value to keep.
                     // A function body has no completion value to preserve.
                     let postfix_value_used = operator.is_postfix_update()
-                        && !matches!(
-                            annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                            Some(Ir1Op::Pop | Ir1Op::Discard)
-                        );
+                        && !matches!(next_op, Some(Ir1Op::Pop | Ir1Op::Discard));
                     // A private function name in a sloppy body, including a
                     // name captured from an enclosing function expression:
                     // the assignment (`f = 1`, `f += 1`, `f++`) evaluates as
@@ -14372,11 +14318,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     fn_value_stack.push(dst);
                     // As in the top-level loop: a used assignment value is a
                     // copy, not the binding's register.
-                    if store_result_needs_copy(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                        dst,
-                        &fn_iterator_cleanup_labels,
-                    ) {
+                    if store_result_needs_copy(next_op, dst, &fn_iterator_cleanup_labels) {
                         let copy = alloc_register(&mut fn_reg);
                         ir3.instructions.push(Ir3Instruction::Move {
                             dst: copy,
@@ -14601,10 +14543,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     // A literal returned at once keeps its register: nothing
                     // in the body runs after the Return reads it, so moving
                     // it down only adds a Move (bd-9vouw.494).
-                    let returned = matches!(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                        Some(Ir1Op::Return)
-                    );
+                    let returned = matches!(next_op, Some(Ir1Op::Return));
                     let dst = if returned {
                         dst
                     } else {
@@ -14654,10 +14593,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     // A literal returned at once keeps its register: nothing
                     // in the body runs after the Return reads it, so moving
                     // it down only adds a Move (bd-9vouw.494).
-                    let returned = matches!(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                        Some(Ir1Op::Return)
-                    );
+                    let returned = matches!(next_op, Some(Ir1Op::Return));
                     let dst = if returned {
                         dst
                     } else {
@@ -15179,10 +15115,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     ir3.instructions
                         .push(Ir3Instruction::Construct { callee, args, dst });
                     arg_regs.push(callee);
-                    let dst = if matches!(
-                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                        Some(Ir1Op::Pop | Ir1Op::Discard)
-                    ) {
+                    let dst = if matches!(next_op, Some(Ir1Op::Pop | Ir1Op::Discard)) {
                         dst
                     } else {
                         compact_call_result(
@@ -15336,7 +15269,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                         });
                     }
                     let capability_tag = CapabilityTag(capability.clone());
-                    if flow_requires_runtime_check(ir2_op.flow.as_ref(), &capability_tag) {
+                    if flow_requires_runtime_check(body_flows.at(op_index), &capability_tag) {
                         required_capabilities.insert(IFC_RUNTIME_GUARD_CAPABILITY.to_string());
                         let guard_dst = alloc_register(&mut fn_reg);
                         args.push(guard_dst);
@@ -15739,35 +15672,23 @@ fn build_ir2_flow_proof_artifact_with_fixpoint(
 
     // Nested bodies are checked under the same authenticated host-I/O
     // provenance and whole-program bound as the top-level pass.
-    let allow_legacy_string_hostcall_markers = context.typed_hostcall_annotations.is_none();
-    let program_label_ceiling = ir2_flow_label_ceiling_with_legacy_markers(
-        &ir2.ops,
-        context.host_io_exception_provenance,
-        allow_legacy_string_hostcall_markers,
-    );
-    let mut nested_summaries = Vec::new();
-    collect_annotated_nested_flow_summaries_with_fixpoint(
-        &ir2.ops,
-        context.host_io_exception_provenance,
-        &program_label_ceiling,
-        allow_legacy_string_hostcall_markers,
-        precomputed_fixpoint,
-        &mut nested_summaries,
-    )?;
-    for (op_index, (flow, required_capability)) in ir2
-        .ops
-        .iter()
-        .map(|op| (op.flow.as_ref(), op.required_capability.as_ref()))
-        .chain(
-            nested_summaries
-                .iter()
-                .map(|summary| (summary.flow.as_ref(), summary.required_capability.as_ref())),
-        )
-        .enumerate()
-    {
-        let Some(flow) = flow else {
-            continue;
-        };
+    let owned_flow = if precomputed_fixpoint.is_some() {
+        None
+    } else {
+        standalone_nested_flow(
+            &ir2.ops,
+            context.host_io_exception_provenance,
+            context.typed_hostcall_annotations.is_none(),
+        )?
+    };
+    let nested = precomputed_fixpoint
+        .or(owned_flow.as_ref())
+        .into_iter()
+        .flat_map(|fp| fp.proof_flows(ir2.ops.len()));
+    let root = ir2.ops.iter().enumerate().filter_map(|(index, op)| {
+        Some((index, op.flow.as_ref()?, op.required_capability.as_ref()))
+    });
+    for (op_index, flow, required_capability) in root.chain(nested) {
         let op_index_u64 = op_index as u64;
         let source_label = flow.data_label.clone();
         let sink_clearance_label = flow.sink_clearance.clone();

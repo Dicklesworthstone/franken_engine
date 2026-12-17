@@ -904,6 +904,118 @@ fn realm_value_authority_matches_runtime_without_claiming_lexical_shadows() {
 }
 
 #[test]
+fn nested_projection_keeps_proof_indices_and_sibling_guards_bd_gl81a() {
+    let sink = |input| {
+        nested_function_with_body(vec![
+            Ir1Op::Nop,
+            input,
+            Ir1Op::HostCall {
+                capability: "net.write".to_owned(),
+                arg_count: 1,
+            },
+            Ir1Op::Return,
+        ])
+    };
+    let mut ir1 = Ir1Module::new(ContentHash::compute(b"sibling-flows"), "siblings.js");
+    ir1.ops.extend([
+        nested_function_with_body(vec![
+            sink(secret_source_op()),
+            Ir1Op::Pop,
+            sink(Ir1Op::LoadLiteral {
+                value: Ir1Literal::Integer(42),
+            }),
+            Ir1Op::Pop,
+            Ir1Op::HostCall {
+                capability: "promise:resolve".to_owned(),
+                arg_count: 0,
+            },
+            Ir1Op::Return,
+        ]),
+        Ir1Op::Return,
+    ]);
+    let provenance = HostIoExceptionProvenance::Unknown;
+    let (result, fixpoint) =
+        lower_ir1_to_ir2_with_input_hash_and_fixpoint(&ir1, provenance, None, true)
+            .expect("converged sibling flows");
+    let ir2 = &result.module;
+    let fp = fixpoint.as_ref().expect("nonempty function scopes");
+    let entries: Vec<_> = fp
+        .proof_flows(ir2.ops.len())
+        .filter_map(|(index, flow, cap)| {
+            let name = cap?.0.as_str();
+            matches!(name, "net.write" | "promise:resolve").then_some((
+                index,
+                name,
+                flow.declassification_required,
+            ))
+        })
+        .collect();
+    // Two root instructions precede both four-op children and their parent.
+    // Pure instructions count even when no flow entry is materialized.
+    assert_eq!(
+        entries,
+        [
+            (4, "net.write", true),
+            (8, "net.write", false),
+            (14, "promise:resolve", false),
+        ]
+    );
+    let outer = nested_function_body_ops(&ir2.ops[0].inner).unwrap();
+    let secret = nested_function_body_ops(&outer[0]).unwrap();
+    let public = nested_function_body_ops(&outer[2]).unwrap();
+    assert_eq!(
+        fp.body_flows(secret).unwrap().at(2).unwrap().data_label,
+        Label::Secret
+    );
+    assert!(
+        !fp.body_flows(public)
+            .unwrap()
+            .at(2)
+            .unwrap()
+            .declassification_required
+    );
+    assert!(fp.body_flows(&[]).unwrap().at(0).is_none());
+    // Even identical bytes at a different address cannot borrow these cells.
+    let detached = secret.to_vec();
+    assert!(matches!(
+        fp.body_flows(&detached),
+        Err(LoweringPipelineError::InvariantViolation { .. })
+    ));
+
+    let emitted = lower_ir2_to_ir3_with_input_hash_and_fixpoint(
+        ir2,
+        provenance,
+        false,
+        None,
+        true,
+        false,
+        Some(fp),
+    )
+    .expect("emit nested functions");
+    let standalone = lower_ir2_to_ir3(ir2).expect("standalone emission");
+    assert_eq!(
+        emitted.module.canonical_bytes(),
+        standalone.module.canonical_bytes()
+    );
+    let calls: Vec<_> = emitted
+        .module
+        .instructions
+        .iter()
+        .filter_map(|op| match op {
+            Ir3Instruction::HostCall { capability, .. } => Some(capability.0.as_str()),
+            _ => None,
+        })
+        .collect();
+    let sinks: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| **name == "net.write")
+        .map(|(i, _)| i > 0 && calls[i - 1] == IFC_RUNTIME_GUARD_CAPABILITY)
+        .collect();
+    assert_eq!(sinks, [true, false], "lowered calls: {calls:?}");
+}
+
+#[test]
 fn nested_dynamic_hostcall_inserts_runtime_ifc_guard_bd_wyazf() {
     let mut ir1 = Ir1Module::new(
         ContentHash::compute(b"nested-dynamic-flow"),

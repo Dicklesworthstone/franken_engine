@@ -16199,7 +16199,73 @@ type ScopeSimulationResult = (Vec<Label>, BTreeSet<usize>, BTreeSet<usize>);
 /// `program_label_ceiling`.
 pub(super) struct WholeProgramFlowFixpoint {
     root_result: ScopeSimulationResult,
-    nested_results: BTreeMap<BodySliceKey, ScopeSimulationResult>,
+    // Both consumers use the same converged annotation. Proofs visit children
+    // before parents, while IR3 emits deferred bodies in its own order.
+    nested_bodies: BTreeMap<BodySliceKey, (usize, std::ops::Range<usize>)>,
+    nested_flows: Vec<NestedFlow>,
+}
+
+struct NestedFlow {
+    // Relative to the end of the root ops. Include unannotated instructions
+    // in the numbering even though we store only real annotations.
+    op_index: usize,
+    flow: FlowAnnotation,
+    required_capability: Option<CapabilityTag>,
+}
+
+pub(super) struct NestedBodyFlows<'a> {
+    first_op: usize,
+    entries: &'a [NestedFlow],
+}
+
+impl NestedBodyFlows<'_> {
+    pub(super) fn at(&self, index: usize) -> Option<&FlowAnnotation> {
+        let op_index = self.first_op + index;
+        self.entries
+            .binary_search_by_key(&op_index, |entry| entry.op_index)
+            .ok()
+            .map(|pos| &self.entries[pos].flow)
+    }
+}
+
+impl WholeProgramFlowFixpoint {
+    pub(super) fn body_flows(
+        &self,
+        body: &[Ir1Op],
+    ) -> Result<NestedBodyFlows<'_>, LoweringPipelineError> {
+        // Empty Vecs may all have the same dangling pointer. They have no
+        // operations or guards, so never use their addresses as identities.
+        if body.is_empty() {
+            return Ok(NestedBodyFlows {
+                first_op: 0,
+                entries: &[],
+            });
+        }
+        let key = (body.as_ptr() as usize, body.len());
+        let (first_op, range) =
+            self.nested_bodies
+                .get(&key)
+                .ok_or(LoweringPipelineError::InvariantViolation {
+                    detail: "deferred function body absent from whole-program flow inference",
+                })?;
+        Ok(NestedBodyFlows {
+            first_op: *first_op,
+            entries: &self.nested_flows[range.clone()],
+        })
+    }
+
+    pub(super) fn proof_flows(
+        &self,
+        root_len: usize,
+    ) -> impl Iterator<Item = (usize, &FlowAnnotation, Option<&CapabilityTag>)> {
+        self.nested_flows.iter().map(move |entry| {
+            (
+                root_len + entry.op_index,
+                &entry.flow,
+                entry.required_capability.as_ref(),
+            )
+        })
+    }
 }
 
 fn resolve_nested_capture_map(
@@ -16254,6 +16320,7 @@ fn collect_nested_function_scopes<'a, O: FlowOp>(
     parent_index: Option<usize>,
     root_defined_bindings: &BTreeSet<BindingId>,
     scopes: &mut Vec<NestedFunctionScope<'a>>,
+    postorder: &mut Vec<usize>,
 ) -> Result<(), LoweringPipelineError> {
     for op in ops {
         let (body_ops, param_names, free_vars, free_var_ids, child_captured_locals) =
@@ -16306,7 +16373,14 @@ fn collect_nested_function_scopes<'a, O: FlowOp>(
             capture_map,
             catch_region_events,
         });
-        collect_nested_function_scopes(body_ops, Some(index), root_defined_bindings, scopes)?;
+        collect_nested_function_scopes(
+            body_ops,
+            Some(index),
+            root_defined_bindings,
+            scopes,
+            postorder,
+        )?;
+        postorder.push(index);
     }
     Ok(())
 }
@@ -16331,7 +16405,14 @@ pub(super) fn compute_whole_program_flow_fixpoint(
         })
         .collect::<BTreeSet<_>>();
     let mut scopes = Vec::<NestedFunctionScope<'_>>::new();
-    collect_nested_function_scopes(ops, None, &root_defined_bindings, &mut scopes)?;
+    let mut postorder = Vec::new();
+    collect_nested_function_scopes(
+        ops,
+        None,
+        &root_defined_bindings,
+        &mut scopes,
+        &mut postorder,
+    )?;
 
     let mut cell_labels = BTreeMap::<CanonicalCell, Label>::new();
     for scope in &scopes {
@@ -16374,10 +16455,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
         host_io_exception_provenance,
         allow_legacy_string_hostcall_markers,
     );
-    let mut fixed_point: Option<(
-        ScopeSimulationResult,
-        Vec<(BodySliceKey, ScopeSimulationResult)>,
-    )> = None;
+    let mut fixed_point: Option<(ScopeSimulationResult, Vec<ScopeSimulationResult>)> = None;
 
     for pass in 0..=MAX_FLOW_INFERENCE_PASSES {
         if pass == 2 || pass == MAX_FLOW_INFERENCE_PASSES {
@@ -16449,7 +16527,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 0,
             )?;
             any_changed |= changed;
-            nested_pass_results.push((scope.key, (labels, catch_stores, hmac_updates)));
+            nested_pass_results.push((labels, catch_stores, hmac_updates));
         }
         if !any_changed {
             fixed_point = Some((root_result, nested_pass_results));
@@ -16457,7 +16535,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
         }
     }
 
-    let Some((root_result, nested_pass_results)) = fixed_point else {
+    let Some((root_result, mut nested_pass_results)) = fixed_point else {
         return Err(LoweringPipelineError::InvariantViolation {
             detail: "IR2 flow-label inference exceeded its pass budget",
         });
@@ -16499,7 +16577,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
             !again_changed && again_root == root_result,
             "whole-program IR2 flow-label root fixed point changed after convergence"
         );
-        for (scope, (_, expected)) in scopes.iter().zip(nested_pass_results.iter()) {
+        for (scope, expected) in scopes.iter().zip(nested_pass_results.iter()) {
             let mut env = FlowSimEnv {
                 scope_index: scope.scope_index,
                 capture_map: Some(&scope.capture_map),
@@ -16533,10 +16611,29 @@ pub(super) fn compute_whole_program_flow_fixpoint(
     }
 
     drop(memo_scope);
-    let nested_results = nested_pass_results.into_iter().collect();
+    drop(alias_graph);
+    drop(cell_labels);
+    let mut nested_bodies = BTreeMap::new();
+    let mut nested_flows = Vec::new();
+    let mut first_op = 0;
+    for index in postorder {
+        let scope = &scopes[index];
+        let start = nested_flows.len();
+        project_nested_flows(
+            scope,
+            std::mem::take(&mut nested_pass_results[index]),
+            program_label_ceiling,
+            allow_legacy_string_hostcall_markers,
+            first_op,
+            &mut nested_flows,
+        )?;
+        nested_bodies.insert(scope.key, (first_op, start..nested_flows.len()));
+        first_op += scope.body_ops.len();
+    }
     Ok(WholeProgramFlowFixpoint {
         root_result,
-        nested_results,
+        nested_bodies,
+        nested_flows,
     })
 }
 
@@ -17046,6 +17143,7 @@ pub(crate) fn sink_clearance_from_capability(capability: &str) -> Label {
 /// bound rather than to a ceiling derived from the body's own operations
 /// (bd-9vouw.1): a body-local bound let a secret passed in as an argument or
 /// captured from the outer scope be clamped below its label.
+#[cfg(test)]
 pub(super) fn annotate_nested_body_ops(
     body_ops: &[Ir1Op],
     host_io_exception_provenance: HostIoExceptionProvenance,
@@ -17085,7 +17183,8 @@ pub(super) fn annotate_nested_body_ops(
 /// Bindings a nested function body reads (directly, through inner function
 /// bodies, or as inner-function captures) without declaring them itself:
 /// parameters, captured outer bindings, and hoisted `var`s.
-pub(super) fn nested_body_external_binding_reads(body_ops: &[Ir1Op]) -> BTreeSet<BindingId> {
+#[cfg(test)]
+fn nested_body_external_binding_reads(body_ops: &[Ir1Op]) -> BTreeSet<BindingId> {
     fn collect_reads(ops: &[Ir1Op], reads: &mut BTreeSet<BindingId>) {
         for op in ops {
             match op {
@@ -17122,6 +17221,7 @@ pub(super) fn nested_body_external_binding_reads(body_ops: &[Ir1Op]) -> BTreeSet
     reads
 }
 
+#[cfg(test)]
 pub(super) fn nested_function_body_ops(op: &Ir1Op) -> Option<&[Ir1Op]> {
     match op {
         Ir1Op::DeclareFunction { body_ops, .. } | Ir1Op::CreateFunction { body_ops, .. } => {
@@ -17131,218 +17231,82 @@ pub(super) fn nested_function_body_ops(op: &Ir1Op) -> Option<&[Ir1Op]> {
     }
 }
 
-pub(super) fn annotate_nested_body_ops_from_fixpoint(
-    body_ops: &[Ir1Op],
-    host_io_exception_provenance: HostIoExceptionProvenance,
-    program_label_ceiling: &Label,
-    fixpoint: Option<&WholeProgramFlowFixpoint>,
-    allow_legacy_string_hostcall_markers: bool,
-) -> Result<Vec<Ir2Op>, LoweringPipelineError> {
-    if body_ops.is_empty() {
-        return Ok(Vec::new());
+/// Use the same capture fixpoint for standalone IR2 inputs as for the full
+/// lowering pipeline. A module with no nested bodies needs no extra simulation.
+pub(super) fn standalone_nested_flow(
+    ops: &[Ir2Op],
+    provenance: HostIoExceptionProvenance,
+    allow_legacy: bool,
+) -> Result<Option<WholeProgramFlowFixpoint>, LoweringPipelineError> {
+    if !ir2_ops_contain_nested_functions(ops) {
+        return Ok(None);
     }
-    let key = (body_ops.as_ptr() as usize, body_ops.len());
-    if let Some((inferred_labels, catch_entry_store_indexes, hmac_update_indexes)) =
-        fixpoint.and_then(|fp| fp.nested_results.get(&key))
-    {
-        let mut ir2_ops = Vec::with_capacity(body_ops.len());
-        for op in body_ops {
-            let (effect, required_capability, flow) =
-                classify_ir1_op_with_legacy_markers(op, allow_legacy_string_hostcall_markers);
-            ir2_ops.push(Ir2Op {
-                inner: op.clone(),
-                effect,
-                required_capability,
-                flow,
-                span: None,
-            });
-        }
-        let catch_region_events = ir2_catch_region_events(&ir2_ops)?;
-        apply_ir2_flow_annotations(
-            &mut ir2_ops,
-            &catch_region_events,
-            program_label_ceiling,
-            inferred_labels.clone(),
-            catch_entry_store_indexes,
-            hmac_update_indexes,
-        )?;
-        return Ok(ir2_ops);
-    }
-    annotate_nested_body_ops(
-        body_ops,
-        host_io_exception_provenance,
-        program_label_ceiling,
-        allow_legacy_string_hostcall_markers,
-    )
+    let ceiling = ir2_flow_label_ceiling_with_legacy_markers(ops, provenance, allow_legacy);
+    compute_whole_program_flow_fixpoint(ops, provenance, &ceiling, allow_legacy).map(Some)
 }
 
-/// Minimal flow-proof projection of a nested IR1 op (`RC-1210-5A`).
-/// Avoids cloning recursive `Ir1Op::DeclareFunction { body_ops: Vec<Ir1Op> }`
-/// subtrees into temporary `Vec<Ir2Op>` buffers during `build_ir2_flow_proof_artifact`.
-pub(super) struct AnnotatedNestedFlowSummary {
-    pub(super) flow: Option<FlowAnnotation>,
-    pub(super) required_capability: Option<CapabilityTag>,
-}
-
-fn annotate_nested_body_flow_summaries_from_fixpoint(
-    body_ops: &[Ir1Op],
-    host_io_exception_provenance: HostIoExceptionProvenance,
+/// Retain only the annotations consumed by the proof and IR3. Cloning the
+/// IR1 operations here would also copy a child's entire subtree per ancestor.
+fn project_nested_flows(
+    scope: &NestedFunctionScope<'_>,
+    result: ScopeSimulationResult,
     program_label_ceiling: &Label,
-    fixpoint: &WholeProgramFlowFixpoint,
     allow_legacy_string_hostcall_markers: bool,
-    out: &mut Vec<AnnotatedNestedFlowSummary>,
+    first_op: usize,
+    out: &mut Vec<NestedFlow>,
 ) -> Result<(), LoweringPipelineError> {
-    if body_ops.is_empty() {
-        return Ok(());
-    }
-    let key = (body_ops.as_ptr() as usize, body_ops.len());
-    if let Some((inferred_labels, catch_entry_store_indexes, hmac_update_indexes)) =
-        fixpoint.nested_results.get(&key)
-    {
-        let (catch_region_starts, catch_region_ends, _) = ir2_catch_region_events(body_ops)?;
-        let mut active_catch_regions = Vec::<u32>::new();
-        out.reserve(body_ops.len());
-        for (op_index, (op, simulated_data_label)) in
-            body_ops.iter().zip(inferred_labels.iter()).enumerate()
-        {
-            let (effect, required_capability, initial_flow) =
-                classify_ir1_op_with_legacy_markers(op, allow_legacy_string_hostcall_markers);
-            let inferred_data_label = simulated_data_label.meet(program_label_ceiling);
-            if let Some(ending) = catch_region_ends.get(&op_index) {
-                for catch_label in ending {
-                    if active_catch_regions.pop().as_ref() != Some(catch_label) {
-                        return Err(LoweringPipelineError::InvariantViolation {
-                            detail: "catch annotation region termination is not properly nested",
-                        });
-                    }
-                }
-            }
-            if let Some(starting) = catch_region_starts.get(&op_index) {
-                active_catch_regions.extend(starting.iter().copied());
-            }
-            let inferred_sink_clearance = if matches!(op, Ir1Op::Throw)
-                && !active_catch_regions.is_empty()
-                && required_capability.is_none()
-            {
-                inferred_data_label.clone()
-            } else if hmac_update_indexes.contains(&op_index) {
-                Label::Internal
-            } else {
-                infer_sink_clearance(&effect, required_capability.as_ref(), &inferred_data_label)
-            };
-            let requires_declassification =
-                !inferred_data_label.can_flow_to(&inferred_sink_clearance);
-            let should_annotate = initial_flow.is_some()
-                || !matches!(effect, EffectBoundary::Pure)
-                || catch_entry_store_indexes.contains(&op_index);
-            let flow = if should_annotate {
-                Some(FlowAnnotation {
-                    data_label: inferred_data_label,
-                    sink_clearance: inferred_sink_clearance,
-                    declassification_required: requires_declassification,
-                })
-            } else {
-                None
-            };
-            out.push(AnnotatedNestedFlowSummary {
-                flow,
-                required_capability,
-            });
-        }
-        return Ok(());
-    }
-    let fallback = annotate_nested_body_ops(
-        body_ops,
-        host_io_exception_provenance,
-        program_label_ceiling,
-        allow_legacy_string_hostcall_markers,
-    )?;
-    out.reserve(fallback.len());
-    for op in fallback {
-        out.push(AnnotatedNestedFlowSummary {
-            flow: op.flow,
-            required_capability: op.required_capability,
+    let (inferred_labels, catch_entry_store_indexes, hmac_update_indexes) = result;
+    if scope.body_ops.len() != inferred_labels.len() {
+        return Err(LoweringPipelineError::InvariantViolation {
+            detail: "annotated function body does not match its IR1 ops",
         });
     }
-    Ok(())
-}
-
-fn collect_annotated_nested_summaries_from_ir1(
-    ops: &[Ir1Op],
-    host_io_exception_provenance: HostIoExceptionProvenance,
-    program_label_ceiling: &Label,
-    fixpoint: &WholeProgramFlowFixpoint,
-    allow_legacy_string_hostcall_markers: bool,
-    out: &mut Vec<AnnotatedNestedFlowSummary>,
-) -> Result<(), LoweringPipelineError> {
-    for op in ops {
-        let Some(body_ops) = nested_function_body_ops(op) else {
-            continue;
-        };
-        collect_annotated_nested_summaries_from_ir1(
-            body_ops,
-            host_io_exception_provenance,
-            program_label_ceiling,
-            fixpoint,
-            allow_legacy_string_hostcall_markers,
-            out,
-        )?;
-        annotate_nested_body_flow_summaries_from_fixpoint(
-            body_ops,
-            host_io_exception_provenance,
-            program_label_ceiling,
-            fixpoint,
-            allow_legacy_string_hostcall_markers,
-            out,
-        )?;
-    }
-    Ok(())
-}
-
-pub(super) fn collect_annotated_nested_flow_summaries_with_fixpoint(
-    ops: &[Ir2Op],
-    host_io_exception_provenance: HostIoExceptionProvenance,
-    program_label_ceiling: &Label,
-    allow_legacy_string_hostcall_markers: bool,
-    precomputed_fixpoint: Option<&WholeProgramFlowFixpoint>,
-    out: &mut Vec<AnnotatedNestedFlowSummary>,
-) -> Result<(), LoweringPipelineError> {
-    if !ir2_ops_contain_nested_functions(ops) {
-        return Ok(());
-    }
-    let owned_fixpoint;
-    let fixpoint = match precomputed_fixpoint {
-        Some(fp) => fp,
-        None => {
-            owned_fixpoint = compute_whole_program_flow_fixpoint(
-                ops,
-                host_io_exception_provenance,
-                program_label_ceiling,
-                allow_legacy_string_hostcall_markers,
-            )?;
-            &owned_fixpoint
+    let (catch_region_starts, catch_region_ends, _) = &scope.catch_region_events;
+    let mut active_catch_regions = Vec::<u32>::new();
+    for (op_index, (op, simulated_data_label)) in
+        scope.body_ops.iter().zip(inferred_labels).enumerate()
+    {
+        if let Some(ending) = catch_region_ends.get(&op_index) {
+            for catch_label in ending {
+                if active_catch_regions.pop().as_ref() != Some(catch_label) {
+                    return Err(LoweringPipelineError::InvariantViolation {
+                        detail: "catch annotation region termination is not properly nested",
+                    });
+                }
+            }
         }
-    };
-    for op in ops {
-        let Some(body_ops) = nested_function_body_ops(&op.inner) else {
+        if let Some(starting) = catch_region_starts.get(&op_index) {
+            active_catch_regions.extend(starting.iter().copied());
+        }
+        let (effect, required_capability, initial_flow) =
+            classify_ir1_op_with_legacy_markers(op, allow_legacy_string_hostcall_markers);
+        if initial_flow.is_none()
+            && matches!(effect, EffectBoundary::Pure)
+            && !catch_entry_store_indexes.contains(&op_index)
+        {
             continue;
+        }
+        let data_label = simulated_data_label.meet(program_label_ceiling);
+        let sink_clearance = if matches!(op, Ir1Op::Throw)
+            && !active_catch_regions.is_empty()
+            && required_capability.is_none()
+        {
+            data_label.clone()
+        } else if hmac_update_indexes.contains(&op_index) {
+            Label::Internal
+        } else {
+            infer_sink_clearance(&effect, required_capability.as_ref(), &data_label)
         };
-        collect_annotated_nested_summaries_from_ir1(
-            body_ops,
-            host_io_exception_provenance,
-            program_label_ceiling,
-            fixpoint,
-            allow_legacy_string_hostcall_markers,
-            out,
-        )?;
-        annotate_nested_body_flow_summaries_from_fixpoint(
-            body_ops,
-            host_io_exception_provenance,
-            program_label_ceiling,
-            fixpoint,
-            allow_legacy_string_hostcall_markers,
-            out,
-        )?;
+        let declassification_required = !data_label.can_flow_to(&sink_clearance);
+        out.push(NestedFlow {
+            op_index: first_op + op_index,
+            flow: FlowAnnotation {
+                data_label,
+                sink_clearance,
+                declassification_required,
+            },
+            required_capability,
+        });
     }
     Ok(())
 }
@@ -17425,10 +17389,10 @@ pub(super) struct LoopConstantHoist {
 /// (update_assignment_ignores_operand). BigInt literals are not hoisted.
 /// The emitter applies a plan only when the value stack is empty at
 /// `insert_at` (a statement boundary).
-pub(super) fn plan_loop_constant_hoists(ops: &[Ir2Op]) -> Vec<LoopConstantHoist> {
+pub(super) fn plan_loop_constant_hoists(ops: &[impl FlowOp]) -> Vec<LoopConstantHoist> {
     let mut label_at = BTreeMap::<u32, usize>::new();
     for (index, op) in ops.iter().enumerate() {
-        if let Ir1Op::Label { id } = &op.inner {
+        if let Ir1Op::Label { id } = op.inner() {
             label_at.insert(*id, index);
         }
     }
@@ -17453,7 +17417,7 @@ pub(super) fn plan_loop_constant_hoists(ops: &[Ir2Op]) -> Vec<LoopConstantHoist>
     };
     let mut loop_ends = BTreeMap::<usize, usize>::new();
     for (index, op) in ops.iter().enumerate() {
-        if let Ir1Op::JumpIfTruthy { label_id } | Ir1Op::Jump { label_id } = &op.inner
+        if let Ir1Op::JumpIfTruthy { label_id } | Ir1Op::Jump { label_id } = op.inner()
             && let Some(&body) = label_at.get(label_id)
             && body < index
         {
@@ -17477,7 +17441,7 @@ pub(super) fn plan_loop_constant_hoists(ops: &[Ir2Op]) -> Vec<LoopConstantHoist>
     outermost
         .into_iter()
         .filter_map(|(body, end)| {
-            let insert_at = match body.checked_sub(1).map(|index| &ops[index].inner) {
+            let insert_at = match body.checked_sub(1).map(|index| ops[index].inner()) {
                 Some(Ir1Op::Jump { label_id })
                     if label_at
                         .get(label_id)
@@ -17489,7 +17453,7 @@ pub(super) fn plan_loop_constant_hoists(ops: &[Ir2Op]) -> Vec<LoopConstantHoist>
             };
             let entered_only_at_its_head = ops.iter().enumerate().all(|(index, op)| {
                 (index >= insert_at && index <= end)
-                    || targets(&op.inner).iter().all(|label| {
+                    || targets(op.inner()).iter().all(|label| {
                         label_at
                             .get(label)
                             .is_none_or(|&target| target <= insert_at || target > end)
@@ -17500,13 +17464,13 @@ pub(super) fn plan_loop_constant_hoists(ops: &[Ir2Op]) -> Vec<LoopConstantHoist>
             }
             let mut constants: Vec<Ir1Literal> = Vec::new();
             for index in body..=end {
-                let literal = match &ops[index].inner {
+                let literal = match ops[index].inner() {
                     Ir1Op::LoadLiteral { value }
                         if !update_assignment_ignores_operand(
-                            ops.get(index + 1).map(|next| &next.inner),
+                            ops.get(index + 1).map(FlowOp::inner),
                         ) && !(matches!(value, Ir1Literal::Undefined)
                             && matches!(
-                                ops.get(index + 1).map(|next| &next.inner),
+                                ops.get(index + 1).map(FlowOp::inner),
                                 Some(Ir1Op::Return)
                             )) =>
                     {
@@ -18626,8 +18590,8 @@ pub(super) fn store_result_needs_copy(
 ///   its operand (bd-9vouw.486).
 ///
 /// Any other read is a copy, as an assignment may follow it (`x + (x = 5)`).
-pub(super) fn pinned_read_consumed_in_place(ops: &[Ir2Op], index: usize) -> bool {
-    let op_at = |offset: usize| ops.get(index + offset).map(|op| &op.inner);
+pub(super) fn pinned_read_consumed_in_place(ops: &[impl FlowOp], index: usize) -> bool {
+    let op_at = |offset: usize| ops.get(index + offset).map(FlowOp::inner);
     let operator = |op: Option<&Ir1Op>| matches!(op, Some(Ir1Op::BinaryOp { .. }));
     let stmt_drop = |op: Option<&Ir1Op>| matches!(op, Some(Ir1Op::Pop | Ir1Op::Discard));
     operator(op_at(1))
@@ -18796,7 +18760,7 @@ pub(super) fn straight_line_stack_effect(
 /// `f` and `{ x: x, y: y }` need no copies. `f(f = g)` and
 /// `[x, x = 5]` still read copies.
 pub(super) fn straight_line_consumer_reads_in_place(
-    ops: &[Ir2Op],
+    ops: &[impl FlowOp],
     index: usize,
     binding_id: BindingId,
 ) -> bool {
@@ -18806,16 +18770,16 @@ pub(super) fn straight_line_consumer_reads_in_place(
         .skip(index.saturating_add(1))
         .take(STRAIGHT_LINE_SCAN_LIMIT)
     {
-        let Some((pops, pushes)) = straight_line_stack_effect(&op.inner, binding_id) else {
+        let Some((pops, pushes)) = straight_line_stack_effect(op.inner(), binding_id) else {
             return false;
         };
         if pops > above {
-            return match op.inner {
+            return match op.inner() {
                 Ir1Op::Call { arg_count } | Ir1Op::Construct { arg_count } => {
-                    arg_count as usize == above && pops == above.saturating_add(1)
+                    *arg_count as usize == above && pops == above.saturating_add(1)
                 }
                 Ir1Op::CallMethod { arg_count } => {
-                    arg_count as usize == above && pops == above.saturating_add(2)
+                    *arg_count as usize == above && pops == above.saturating_add(2)
                 }
                 Ir1Op::NewArray { .. }
                 | Ir1Op::NewObject { .. }
@@ -18844,7 +18808,7 @@ pub(super) fn straight_line_consumer_reads_in_place(
 /// or mixed with hoisted loop constants (e.g. `idx(text, '\n', start)` -> `N`
 /// Moves instead of `P + N`), and is never worse than copying each binding.
 pub(super) fn call_arg_all_in_place(
-    ops: &[Ir2Op],
+    ops: &[impl FlowOp],
     index: usize,
     is_register_binding: impl Fn(BindingId) -> bool,
     hoisted: &[(Ir1Literal, Reg)],
@@ -18856,17 +18820,17 @@ pub(super) fn call_arg_all_in_place(
             _ => false,
         }
     };
-    if !is_pure_arg(&ops[index].inner) {
+    if !is_pure_arg(ops[index].inner()) {
         return false;
     }
     let mut call_index = index + 1;
     while call_index < ops.len()
         && call_index - index <= STRAIGHT_LINE_SCAN_LIMIT
-        && is_pure_arg(&ops[call_index].inner)
+        && is_pure_arg(ops[call_index].inner())
     {
         call_index += 1;
     }
-    let Some(call_op) = ops.get(call_index).map(|op| &op.inner) else {
+    let Some(call_op) = ops.get(call_index).map(FlowOp::inner) else {
         return false;
     };
     let arg_count = match call_op {
@@ -18879,7 +18843,7 @@ pub(super) fn call_arg_all_in_place(
         return false;
     }
     let first_arg = call_index - arg_count;
-    index >= first_arg && (first_arg..index).all(|i| is_pure_arg(&ops[i].inner))
+    index >= first_arg && (first_arg..index).all(|i| is_pure_arg(ops[i].inner()))
 }
 
 /// Whether the read of register binding `binding_id` at `ops[index]` is the
@@ -18894,7 +18858,7 @@ pub(super) fn call_arg_all_in_place(
 /// place. Any other op, or a right side longer than
 /// [`STRAIGHT_LINE_SCAN_LIMIT`] ops, ends the scan with a copy.
 pub(super) fn compound_left_operand_reads_in_place(
-    ops: &[Ir2Op],
+    ops: &[impl FlowOp],
     index: usize,
     binding_id: BindingId,
 ) -> bool {
@@ -18906,14 +18870,14 @@ pub(super) fn compound_left_operand_reads_in_place(
         .skip(index.saturating_add(1))
         .take(STRAIGHT_LINE_SCAN_LIMIT)
     {
-        let Some((pops, pushes)) = straight_line_stack_effect(&op.inner, binding_id) else {
+        let Some((pops, pushes)) = straight_line_stack_effect(op.inner(), binding_id) else {
             return false;
         };
         if pops > above {
             return above == 1
-                && matches!(op.inner, Ir1Op::BinaryOp { .. })
+                && matches!(op.inner(), Ir1Op::BinaryOp { .. })
                 && matches!(
-                    ops.get(offset + 1).map(|next| &next.inner),
+                    ops.get(offset + 1).map(FlowOp::inner),
                     Some(Ir1Op::AssignOp {
                         binding_id: assigned,
                         operator: AssignmentOperator::Assign,
@@ -20943,6 +20907,138 @@ pub(super) fn compute_completion_register_liveness(ops: &[crate::ir_contract::Ir
     }
 
     live_out
+}
+
+#[cfg(test)]
+mod nested_projection_tests {
+    use super::*;
+
+    #[test]
+    fn nested_projection_matches_dense_ir2_for_catch_hmac_and_clamping_bd_gl81a() {
+        let body = [
+            Ir1Op::BeginTry {
+                catch_label: 7,
+                finally_label: None,
+            },
+            Ir1Op::LoadLiteral {
+                value: Ir1Literal::Integer(3),
+            },
+            Ir1Op::Throw,
+            Ir1Op::EndTry,
+            Ir1Op::Jump { label_id: 8 },
+            Ir1Op::Label { id: 7 },
+            Ir1Op::StoreBinding { binding_id: 1 },
+            Ir1Op::Pop,
+            Ir1Op::Label { id: 8 },
+            Ir1Op::LoadLiteral {
+                value: Ir1Literal::String("hostcall<\"net.write\">".into()),
+            },
+            Ir1Op::HostCall {
+                capability: "builtin:CryptoObjectUpdate".to_owned(),
+                arg_count: 2,
+            },
+            Ir1Op::HostCall {
+                capability: "net.write".to_owned(),
+                arg_count: 1,
+            },
+            Ir1Op::Return,
+        ];
+        let scope = NestedFunctionScope {
+            scope_index: 1,
+            key: (body.as_ptr() as usize, body.len()),
+            body_ops: &body,
+            param_names: &[],
+            names: CaptureNames::new(&[], &[], &[]),
+            capture_map: BTreeMap::new(),
+            catch_region_events: ir2_catch_region_events(&body).unwrap(),
+        };
+        let stores = BTreeSet::from([6]);
+        let hmac = BTreeSet::from([10]);
+        for legacy in [true, false] {
+            for ceiling in [Label::Internal, Label::Secret, Label::TopSecret] {
+                let mut dense: Vec<_> = body
+                    .iter()
+                    .map(|op| {
+                        let (effect, required_capability, flow) =
+                            classify_ir1_op_with_legacy_markers(op, legacy);
+                        Ir2Op {
+                            inner: op.clone(),
+                            effect,
+                            required_capability,
+                            flow,
+                            span: None,
+                        }
+                    })
+                    .collect();
+                let mut labels = vec![Label::TopSecret; body.len()];
+                labels[11] = Label::Custom {
+                    name: "work".to_owned(),
+                    level: 2,
+                };
+                let events = ir2_catch_region_events(&dense).unwrap();
+                apply_ir2_flow_annotations(
+                    &mut dense,
+                    &events,
+                    &ceiling,
+                    labels.clone(),
+                    &stores,
+                    &hmac,
+                )
+                .unwrap();
+                let mut sparse = Vec::new();
+                project_nested_flows(
+                    &scope,
+                    (labels, stores.clone(), hmac.clone()),
+                    &ceiling,
+                    legacy,
+                    37,
+                    &mut sparse,
+                )
+                .unwrap();
+                let view = NestedBodyFlows {
+                    first_op: 37,
+                    entries: &sparse,
+                };
+                let expected: Vec<_> = dense
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, op)| {
+                        Some((37 + i, op.flow.as_ref()?, op.required_capability.as_ref()))
+                    })
+                    .collect();
+                let actual: Vec<_> = sparse
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.op_index,
+                            &entry.flow,
+                            entry.required_capability.as_ref(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+                for (i, op) in dense.iter().enumerate() {
+                    assert_eq!(view.at(i), op.flow.as_ref(), "op {i}, legacy {legacy}");
+                }
+                assert_eq!(view.at(2).unwrap().sink_clearance, ceiling);
+                assert!(view.at(6).is_some());
+                assert_eq!(view.at(10).unwrap().sink_clearance, Label::Internal);
+            }
+        }
+        let mut out = Vec::new();
+        assert!(
+            project_nested_flows(
+                &scope,
+                ScopeSimulationResult::default(),
+                &Label::Internal,
+                false,
+                0,
+                &mut out,
+            )
+            .is_err()
+        );
+        assert!(out.is_empty());
+    }
 }
 
 #[cfg(test)]

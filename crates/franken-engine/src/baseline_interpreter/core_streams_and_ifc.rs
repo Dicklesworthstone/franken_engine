@@ -12555,6 +12555,40 @@ impl InterpreterCore {
         self.inject_non_process_runtime_globals(process)
     }
 
+    /// The process module is an ordinary per-realm facade. Returning the
+    /// private global receiver would make its arguments accessible through
+    /// arbitrary aliases without a ProcessShapeRead check. Reuse util's
+    /// checked reads even when a getter is detached or the grant changes.
+    pub(super) fn process_core_module(&mut self) -> Result<Value, InterpreterError> {
+        if let Some(object) = self.builtin_prototypes.get(PROCESS_MODULE_KEY) {
+            return Ok(Value::Object(*object));
+        }
+        let getter = |tag| Value::Accessor {
+            get: Some(Arc::new(Value::BuiltinFunction(
+                BuiltinFunction::static_hostcall(tag),
+            ))),
+            set: None,
+        };
+        let object = self.alloc_object_with_properties(&[
+            (
+                "nextTick",
+                Value::BuiltinFunction(BuiltinFunction::static_hostcall("builtin:ProcessNextTick")),
+            ),
+            (
+                "argv",
+                getter(crate::capability::UTIL_PROCESS_ARGV_CAPABILITY),
+            ),
+            (
+                "execArgv",
+                getter(crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY),
+            ),
+        ])?;
+        self.mutate_builtin_prototypes(|prototypes| {
+            prototypes.insert(PROCESS_MODULE_KEY.to_string(), object);
+        });
+        Ok(Value::Object(object))
+    }
+
     pub(super) fn alloc_process_global(&mut self) -> Result<ObjectId, InterpreterError> {
         // bd-my9hk: the argv the embedder launched the program with; empty
         // when it supplied none.
@@ -16448,6 +16482,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         match native {
             NativeBuiltinModule::Console => self.console_core_module(),
+            NativeBuiltinModule::Process => self.process_core_module(),
             NativeBuiltinModule::Crypto => self.crypto_core_module(),
             NativeBuiltinModule::Zlib => self.zlib_core_module(),
             NativeBuiltinModule::Http => self.http_core_module(module, false),
@@ -16505,6 +16540,9 @@ impl InterpreterCore {
     /// facade inventories where the provider itself is table-driven.
     pub(crate) fn native_builtin_export_names(native: NativeBuiltinModule) -> Vec<&'static str> {
         match native {
+            // Namespace initialization snapshots named values. Never read
+            // protected arguments just to import the scheduler or default.
+            NativeBuiltinModule::Process => vec!["nextTick"],
             NativeBuiltinModule::Console => ["log", "error", "warn", "info"]
                 .into_iter()
                 .chain(CONSOLE_EXTRA_METHODS)
@@ -17560,6 +17598,7 @@ impl InterpreterCore {
     pub(super) fn native_builtin_namespace_specifier(native: NativeBuiltinModule) -> &'static str {
         match native {
             NativeBuiltinModule::Console => "\0franken-engine/native-console/esm",
+            NativeBuiltinModule::Process => "\0franken-engine/native-process/esm",
             NativeBuiltinModule::Buffer => "\0franken-engine/native-buffer/esm",
             NativeBuiltinModule::Crypto => "\0franken-engine/native-crypto/esm",
             NativeBuiltinModule::Zlib => "\0franken-engine/native-zlib/esm",

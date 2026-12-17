@@ -306,6 +306,42 @@ fn run_tree(name: &str, files: &[(&str, &str)]) -> Vec<String> {
     console_messages(&report)
 }
 
+#[test]
+fn commonjs_process_import_uses_the_realm_next_tick_queue_bd_3lxyg() {
+    let lines = run_tree(
+        "fe_cjs_process_next_tick",
+        &[
+            (
+                "node_modules/local/index.js",
+                "const load=require; const name='node:process'; module.exports=load(name);",
+            ),
+            (
+                "app.js",
+                r#"
+const proc = require('local');
+const tick = require('process').nextTick;
+console.log(proc === require('node:process'), proc.nextTick === tick, tick.name);
+Promise.resolve().then(() => console.log('promise'));
+tick((a, b) => { console.log(a+b); proc.nextTick(() => console.log('inner')); }, 19, 23);
+proc.nextTick(() => console.log('second'));
+console.log('sync');
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        lines,
+        [
+            "true true nextTick",
+            "sync",
+            "42",
+            "second",
+            "inner",
+            "promise"
+        ]
+    );
+}
+
 /// Node 24.22 and 26.15 reject the entire static graph before any module
 /// executes. An ESM import of that same graph remains valid.
 #[test]

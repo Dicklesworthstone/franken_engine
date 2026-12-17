@@ -7586,6 +7586,7 @@ const ZLIB_MODULE_KEY: &str = "<module zlib>";
 const HTTP_MODULE_KEY: &str = "<module http>";
 const HTTPS_MODULE_KEY: &str = "<module https>";
 const CHILD_PROCESS_MODULE_KEY: &str = "<module child_process>";
+const PROCESS_MODULE_KEY: &str = "<module process>";
 const NET_MODULE_KEY: &str = "<module net>";
 const TLS_MODULE_KEY: &str = "<module tls>";
 
@@ -8186,6 +8187,14 @@ fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static s
         // by canonical_static_hostcall_tag for global static reconstruction.
         // `require('events').once` (bd-9vouw.210).
         .or_else(|| (tag == "builtin:EventsOnce").then_some(("events", "once")))
+        // Realm argument getters have no global static-value spelling.
+        .or(match tag {
+            crate::capability::UTIL_PROCESS_ARGV_CAPABILITY => Some(("process", "get argv")),
+            crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY => {
+                Some(("process", "get execArgv"))
+            }
+            _ => None,
+        })
         // Native `Readable.from` kernel read as a static hostcall value (bd-305gi.2).
         .or_else(|| (tag == "builtin:StreamReadableFrom").then_some(("Readable", "from")))
         // querystring's native methods, including the parse/decode and
@@ -20790,9 +20799,9 @@ pub struct InterpreterCore {
     next_promise_value_carrier: u32,
     /// Node-compatible `process.nextTick` job queue (bd-8nrud). Drained
     /// completely before each Promise microtask at every checkpoint, matching
-    /// Node's next-tick-before-Promise ordering. Populated only by the
-    /// statically recognized `builtin:ProcessNextTick` hostcall — the raw
-    /// `process` object is never exposed.
+    /// Node's next-tick-before-Promise ordering. Direct and extracted
+    /// nextTick calls share the Timer-gated hostcall. The private process
+    /// receiver is never exposed through the native module.
     next_tick_queue: std::collections::VecDeque<NextTickTask>,
     /// Next unused synthetic id for `promise_reaction_callables`.
     next_promise_reaction_callable_id: u32,

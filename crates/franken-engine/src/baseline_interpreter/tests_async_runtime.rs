@@ -177,6 +177,131 @@ fn next_tick_admission_charges_the_new_payload_and_preserves_a_full_queue() {
 }
 
 #[test]
+fn native_process_arguments_recheck_the_live_realm_grant_bd_3lxyg() {
+    let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
+    for (field, tag) in [
+        ("argv", crate::capability::UTIL_PROCESS_ARGV_CAPABILITY),
+        (
+            "execArgv",
+            crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY,
+        ),
+    ] {
+        assert_eq!(canonical_static_hostcall_tag(tag), None);
+        let mut core = test_interpreter();
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::Builtin);
+        core.config.process_argv = vec!["guest".into(), "entry.js".into()];
+        core.inject_runtime_globals().unwrap();
+        let receiver = core.process_global_object.unwrap();
+        let Value::Object(facade) = core.process_core_module().unwrap() else {
+            panic!("process provider must have a module object");
+        };
+        assert_ne!(receiver, facade);
+        for forbidden in ["env", "spawn", "binding", "kill", "exit", "dlopen"] {
+            assert!(
+                core.heap[facade.0 as usize]
+                    .properties
+                    .get(forbidden)
+                    .is_none()
+            );
+        }
+        let Some(Value::Accessor {
+            get: Some(getter),
+            set: None,
+        }) = core.heap[facade.0 as usize].properties.get(field).cloned()
+        else {
+            panic!("arguments must never be embedded as a data property");
+        };
+        let Value::BuiltinFunction(getter) = getter.as_ref() else {
+            panic!("native argument getter");
+        };
+        let read = |core: &mut InterpreterCore| {
+            core.dispatch_builtin_function(
+                &module,
+                getter,
+                RegRange { start: 0, count: 0 },
+                None,
+                None,
+            )
+        };
+        assert!(matches!(read(&mut core),
+            Err(InterpreterError::CapabilityDenied { capability }) if capability == tag));
+        core.config.process_shape_read_allowed = true;
+        let argv = core.heap[receiver.0 as usize]
+            .properties
+            .get("argv")
+            .unwrap()
+            .clone();
+        core.set_object_property(receiver, field.to_string(), argv.clone())
+            .unwrap();
+        core.set_own_runtime_property_label(
+            receiver,
+            &RuntimePropertyKey::String(field.into()),
+            &Label::Secret,
+        )
+        .unwrap();
+        assert_eq!(read(&mut core).unwrap(), argv);
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        core.config.process_shape_read_allowed = false;
+        assert!(matches!(read(&mut core),
+            Err(InterpreterError::CapabilityDenied { capability }) if capability == tag));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn native_process_detached_tick_has_no_scheduling_authority_bd_3lxyg() {
+    let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
+    let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Builtin);
+    core.inject_runtime_globals().unwrap();
+    let Value::Object(facade) = core.process_core_module().unwrap() else {
+        panic!("process object");
+    };
+    let Some(Value::BuiltinFunction(tick)) = core.heap[facade.0 as usize]
+        .properties
+        .get("nextTick")
+        .cloned()
+    else {
+        panic!("nextTick function");
+    };
+    let handle = core.create_promise().unwrap();
+    let resolve = core.make_promise_capability(BuiltinFunctionKind::PromiseResolve, handle);
+    core.write_reg(0, resolve).unwrap();
+    core.write_reg(1, Value::Int(42)).unwrap();
+    let schedule = |core: &mut InterpreterCore| {
+        core.dispatch_builtin_function(&module, &tick, RegRange { start: 0, count: 2 }, None, None)
+    };
+    assert!(matches!(
+        schedule(&mut core),
+        Err(InterpreterError::CapabilityDenied { .. })
+    ));
+    assert!(core.next_tick_queue.is_empty());
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Timer);
+    schedule(&mut core).unwrap();
+    assert_eq!(core.next_tick_queue.len(), 1);
+    core.config
+        .granted_capabilities
+        .remove(&RuntimeCapability::Timer);
+    assert!(matches!(
+        schedule(&mut core),
+        Err(InterpreterError::CapabilityDenied { .. })
+    ));
+    assert_eq!(core.next_tick_queue.len(), 1);
+}
+
+#[test]
 fn next_tick_reset_releases_the_undrained_backlog() {
     let mut core = test_interpreter();
     let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());

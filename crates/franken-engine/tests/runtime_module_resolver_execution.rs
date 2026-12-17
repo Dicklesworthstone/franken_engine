@@ -172,6 +172,7 @@ impl OpaqueResolver {
             NativeBuiltinModule::Http,
             NativeBuiltinModule::Https,
             NativeBuiltinModule::ChildProcess,
+            NativeBuiltinModule::Process,
             NativeBuiltinModule::Console,
             NativeBuiltinModule::Net,
             NativeBuiltinModule::Tls,
@@ -3495,6 +3496,117 @@ console.log(other.execFileSync(), require('child_process').execFileSync());
         );
         assert!(result.host_effect_transcript.is_empty());
         assert!(result.host_effect_journal.is_empty());
+    }
+}
+
+#[test]
+fn delivered_process_imports_share_the_checked_next_tick_queue_bd_3lxyg() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let resolver = Arc::new(
+            OpaqueResolver::new(vec![
+                (
+                    "entry.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        r#"
+import proc, { nextTick } from 'node:process';
+import fromCjs from './other.cjs';
+console.log(proc === fromCjs, proc.nextTick === nextTick, typeof proc.env, typeof proc.spawn);
+nextTick((a,b) => console.log(a + b), 17, 25);
+import('process').then(ns => console.log(ns.default === proc, ns.nextTick === nextTick));
+"#,
+                    )
+                    .with_dependency(ModuleDependency::new("./other.cjs", ImportStyle::Import)),
+                ),
+                (
+                    "other.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        "const load = require; module.exports = load('process');",
+                    ),
+                ),
+            ])
+            .with_native_builtins(),
+        );
+        let source = entry(&resolver, "entry.mjs", ModuleSyntax::EsModule);
+        let installed = ExecutionModuleResolver::new(
+            &source.module.record.id,
+            resolver,
+            Arc::new(AllowAllPolicy),
+        );
+        let result = orchestrator(lane, ModuleSyntax::EsModule)
+            .execute_resolved_entry_with_resolver(&package(), &source, installed)
+            .expect("importing nextTick must not require argument or environment access");
+        assert_eq!(
+            lines(&result),
+            ["true true undefined undefined", "42", "true true"]
+        );
+        assert!(result.host_effect_journal.is_empty());
+    }
+}
+
+#[test]
+fn delivered_process_arguments_do_not_inherit_the_resolvers_authority_bd_3lxyg() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for read in [
+            "proc.argv",
+            "Object.getOwnPropertyDescriptor(proc, 'argv').get.call({argv: ['fake']})",
+        ] {
+            for grant in [
+                AmbientAuthorityGrant::DenyAll,
+                AmbientAuthorityGrant::TrustedProcessShape,
+            ] {
+                let program = format!(
+                    "const proc = require('node:process'); const args = {read}; console.log(args === proc.argv, args[2]);"
+                );
+                let resolver = Arc::new(
+                    OpaqueResolver::new(vec![(
+                        "entry.cjs",
+                        definition(ModuleSyntax::CommonJs, &program),
+                    )])
+                    .with_native_builtins(),
+                );
+                let source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
+                let installed = ExecutionModuleResolver::new(
+                    &source.module.record.id,
+                    resolver,
+                    Arc::new(AllowAllPolicy),
+                );
+                let mut engine =
+                    ExecutionOrchestrator::try_new_lab_with_runtime_config_and_ambient_authority_grant(
+                        OrchestratorConfig {
+                            force_lane: Some(lane),
+                            parse_goal: ParseGoal::Script,
+                            commonjs_entry: true,
+                            policy_id: "runtime-source-policy".to_string(),
+                            ..OrchestratorConfig::default()
+                        },
+                        RuntimeConfig::default(),
+                        grant,
+                    ).unwrap();
+                engine.set_process_argv(vec![
+                    "runtime".into(),
+                    "entry.cjs".into(),
+                    "from-embedder".into(),
+                ]);
+                let result =
+                    engine.execute_resolved_entry_with_resolver(&package(), &source, installed);
+                if grant == AmbientAuthorityGrant::TrustedProcessShape {
+                    assert_eq!(
+                        lines(&result.expect("read the realm arguments")),
+                        ["true from-embedder"]
+                    );
+                } else {
+                    let error =
+                        result.expect_err("the module cannot confer process shape authority");
+                    assert!(
+                        error.to_string().contains("builtin:UtilProcessArgv"),
+                        "{read}: {error}"
+                    );
+                    assert!(engine.last_failed_console_output().is_empty());
+                }
+            }
+        }
     }
 }
 
@@ -8233,15 +8345,25 @@ delay(1, 'timeout').then(async function(value) {
 
 #[test]
 fn delivered_timer_promises_requires_timer_authority_at_policy_and_runtime() {
+    check_delivered_timer_authority(
+        "const load = require; console.log('before'); load('timers/promises'); console.log('after');",
+    );
+}
+
+#[test]
+fn delivered_process_requires_timer_authority_at_policy_and_runtime_bd_3lxyg() {
+    check_delivered_timer_authority(
+        "const load = require; console.log('before'); load('node:process'); console.log('after');",
+    );
+}
+
+fn check_delivered_timer_authority(source_text: &str) {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         for deny_in_policy in [false, true] {
             let resolver = Arc::new(
                 OpaqueResolver::new(vec![(
                     "entry.cjs",
-                    definition(
-                        ModuleSyntax::CommonJs,
-                        "const load = require; console.log('before'); load('timers/promises'); console.log('after');",
-                    ),
+                    definition(ModuleSyntax::CommonJs, source_text),
                 )])
                 .with_native_builtins(),
             );

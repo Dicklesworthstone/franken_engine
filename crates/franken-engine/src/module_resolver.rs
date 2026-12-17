@@ -696,6 +696,7 @@ pub enum NativeBuiltinModule {
     Http,
     Https,
     ChildProcess,
+    Process,
     Console,
     Net,
     Tls,
@@ -713,6 +714,7 @@ impl NativeBuiltinModule {
             "http" | "node:http" => Some(Self::Http),
             "https" | "node:https" => Some(Self::Https),
             "child_process" | "node:child_process" => Some(Self::ChildProcess),
+            "process" | "node:process" => Some(Self::Process),
             "console" | "node:console" => Some(Self::Console),
             "net" | "node:net" => Some(Self::Net),
             "tls" | "node:tls" => Some(Self::Tls),
@@ -753,6 +755,7 @@ impl NativeBuiltinModule {
             Self::Http => "node:http",
             Self::Https => "node:https",
             Self::ChildProcess => "node:child_process",
+            Self::Process => "node:process",
             Self::Console => "node:console",
             Self::Net => "node:net",
             Self::Tls => "node:tls",
@@ -786,12 +789,12 @@ impl NativeBuiltinModule {
     pub fn record(self, id: impl Into<String>) -> ModuleRecord {
         let mut required_capabilities =
             BTreeSet::from([RuntimeCapability::ModuleLoad, RuntimeCapability::Builtin]);
-        // Stream completion, readline cursor callbacks and diagnostics
-        // subscriber errors use the native nextTick/microtask queues, whose
-        // scheduling authority is Timer.
+        // process.nextTick, stream completion, readline cursor callbacks
+        // and diagnostics subscriber errors use Timer-authorized queues.
         if matches!(
             self,
             Self::Timers
+                | Self::Process
                 | Self::TimersPromises
                 | Self::Stream
                 | Self::StreamPromises
@@ -6603,6 +6606,7 @@ mod tests {
             "http",
             "https",
             "child_process",
+            "process",
             "console",
             "fs",
             "fs/promises",
@@ -6675,6 +6679,7 @@ mod tests {
                 matches!(
                     name,
                     "timers"
+                        | "process"
                         | "timers/promises"
                         | "stream"
                         | "stream/promises"
@@ -6695,6 +6700,7 @@ mod tests {
             "stream/unknown",
             "readline/unknown",
             "diagnostics_channel/unknown",
+            "process/unknown",
             "console/unknown",
             "node:unknown",
             "node:node:buffer",
@@ -6717,6 +6723,7 @@ mod tests {
             NativeBuiltinModule::Http,
             NativeBuiltinModule::Https,
             NativeBuiltinModule::ChildProcess,
+            NativeBuiltinModule::Process,
             NativeBuiltinModule::Console,
             NativeBuiltinModule::Net,
             NativeBuiltinModule::Tls,
@@ -6729,6 +6736,16 @@ mod tests {
             NativeBuiltinModule::DiagnosticsChannel,
         ] {
             let original = builtin.record("captured:graph:native");
+            if original
+                .required_capabilities
+                .contains(&RuntimeCapability::Timer)
+            {
+                let mut unscheduled = original.clone();
+                unscheduled
+                    .required_capabilities
+                    .remove(&RuntimeCapability::Timer);
+                assert!(NativeBuiltinModule::from_record(&unscheduled).is_none());
+            }
             let mut forged = original.clone();
             forged.source = "module.exports = require('fs');".into();
             assert!(NativeBuiltinModule::from_record(&forged).is_none());

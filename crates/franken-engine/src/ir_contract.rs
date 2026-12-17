@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{AssignmentOperator, BinaryOperator, SyntaxTree, UnaryOperator};
-use crate::deterministic_serde::{self, CanonicalValue};
+use crate::deterministic_serde::{self, CanonicalSink, CanonicalValue, CanonicalWriter};
 use crate::hash_tiers::ContentHash;
 use crate::ifc_artifacts::Label;
 use crate::import_attributes::ImportAttributes;
@@ -248,18 +248,28 @@ impl Ir0Module {
         )
     }
 
+    fn write_canonical<S: CanonicalSink>(&self, writer: &mut CanonicalWriter<S>) {
+        writer.map_header(2 + usize::from(self.script_strict.is_some()));
+        writer.key("header");
+        writer.value(&self.header.canonical_value());
+        if let Some(strict) = self.script_strict {
+            writer.key("script_strict");
+            writer.boolean(strict);
+        }
+        writer.key("tree");
+        self.tree.write_canonical(writer);
+    }
+
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let value = self.canonical_value();
-        let bytes = deterministic_serde::encode_value(&value);
-        deterministic_serde::drop_canonical_value_iteratively(value);
-        bytes
+        let mut writer = CanonicalWriter::new();
+        self.write_canonical(&mut writer);
+        writer.finish()
     }
 
     pub fn content_hash(&self) -> ContentHash {
-        let value = self.canonical_value();
-        let hash = deterministic_serde::hash_value(&value);
-        deterministic_serde::drop_canonical_value_iteratively(value);
-        hash
+        let mut writer = CanonicalWriter::hasher();
+        self.write_canonical(&mut writer);
+        writer.finish_hash()
     }
 }
 

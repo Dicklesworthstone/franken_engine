@@ -6,11 +6,12 @@
 #![allow(clippy::clone_on_copy)]
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
 
-use crate::deterministic_serde::{self, CanonicalValue};
+use crate::deterministic_serde::{CanonicalValue, CanonicalWriter};
 use crate::import_attributes::ImportAttributes;
 use crate::js_string::{JsString, canonical_js_string_value};
+
+mod canonical;
 
 /// Versioned canonical AST contract binding schema + hash semantics.
 pub const CANONICAL_AST_CONTRACT_VERSION: &str = "franken-engine.parser-ast.contract.v1";
@@ -314,15 +315,19 @@ impl SyntaxTree {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let value = self.canonical_value();
-        let bytes = deterministic_serde::encode_value(&value);
-        deterministic_serde::drop_canonical_value_iteratively(value);
-        bytes
+        let mut writer = CanonicalWriter::new();
+        self.write_canonical(&mut writer);
+        writer.finish()
     }
 
     pub fn canonical_hash(&self) -> String {
-        let digest = Sha256::digest(self.canonical_bytes());
-        format!("{}{}", Self::canonical_hash_prefix(), hex::encode(digest))
+        let mut writer = CanonicalWriter::hasher();
+        self.write_canonical(&mut writer);
+        format!(
+            "{}{}",
+            Self::canonical_hash_prefix(),
+            writer.finish_hash().to_hex()
+        )
     }
 
     /// Whether any `await` expression occurs in the top-level execution
@@ -1896,18 +1901,21 @@ pub struct MethodDefinition {
 }
 
 impl MethodDefinition {
-    pub fn canonical_value(&self) -> CanonicalValue {
-        let kind = match self.kind {
+    fn canonical_kind(&self) -> &'static str {
+        match self.kind {
             MethodKind::Constructor => "constructor",
             MethodKind::Method => "method",
             MethodKind::Get => "get",
             MethodKind::Set => "set",
             MethodKind::Field => "field",
             MethodKind::StaticBlock => "static_block",
-        };
+        }
+    }
+
+    pub fn canonical_value(&self) -> CanonicalValue {
         CanonicalValue::map_from_entries([
             ("key", self.key.canonical_value()),
-            ("kind", CanonicalValue::str(kind)),
+            ("kind", CanonicalValue::str(self.canonical_kind())),
             (
                 "params",
                 CanonicalValue::Array(
@@ -2850,6 +2858,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::deterministic_serde;
+    use crate::hash_tiers::ContentHash;
+    use crate::ir_contract::Ir0Module;
 
     // -----------------------------------------------------------------------
     // ParseGoal
@@ -3014,6 +3025,136 @@ mod tests {
         };
         assert_eq!(tree.body.len(), 0);
         assert_eq!(tree.goal, ParseGoal::Script);
+        assert_owned_encoding(tree);
+    }
+
+    fn assert_owned_encoding(tree: SyntaxTree) {
+        let expected = deterministic_serde::encode_value(&tree.canonical_value());
+        assert_eq!(tree.canonical_bytes(), expected);
+        assert_eq!(
+            tree.canonical_hash(),
+            format!("sha256:{}", ContentHash::compute(&expected).to_hex())
+        );
+        let mut module = Ir0Module::from_syntax_tree(tree, "µ/源.js");
+        for strict in [None, Some(false), Some(true)] {
+            module.script_strict = strict;
+            let bytes = deterministic_serde::encode_value(&module.canonical_value());
+            assert_eq!(module.canonical_bytes(), bytes);
+            assert_eq!(module.content_hash(), ContentHash::compute(&bytes));
+        }
+    }
+
+    #[test]
+    fn syntax_tree_and_ir0_match_owned_encoding_of_real_programs() {
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+
+        for (goal, source) in [
+            (
+                ParseGoal::Script,
+                r#"const score = ({ x = 1, tags: [head, ...rest] = [] }) =>
+                ({ x, head, n: rest.length });
+                let values = [1,, ...[2,3]];
+                for (const [k,v] of values.entries()) { if (v) score({x:v}); }"#,
+            ),
+            (
+                ParseGoal::Script,
+                r#"class A { constructor(x) { this.x = x; } get y() { return this.x; } }
+                const B = class extends A { static make(x) { return new B(x); } };
+                const m = function named(v) { return v?.y ?? -0; };
+                m(B.make(1.25));"#,
+            ),
+            (
+                ParseGoal::Script,
+                r#"outer: for(let i=0; i<10; i++) {
+                try { switch (i) { case 2: continue outer; default: throw i; } }
+                catch (err) { if (err > 3) break outer; } finally { i += 1; }
+            }"#,
+            ),
+            (
+                ParseGoal::Module,
+                r#"import main, { value as key } from "./a.js";
+                import * as other from "./b.js";
+                export { key }; export default (x) => { return main(x, other); };"#,
+            ),
+        ] {
+            let tree = CanonicalEs2020Parser
+                .parse(source, goal)
+                .unwrap_or_else(|error| panic!("could not parse {source}: {error:?}"));
+            assert_owned_encoding(tree);
+        }
+    }
+
+    #[test]
+    fn syntax_tree_and_ir0_preserve_non_scalar_module_names_and_attributes() {
+        let source = JsString::from_code_units(&[0x41, 0xd800, 0x58, 0xdc00]);
+        let attributes = ImportAttributes::new(BTreeMap::from([
+            ("type".into(), "json".into()),
+            ("flavor".into(), "café".into()),
+        ]))
+        .unwrap();
+        let span = SourceSpan::new(1, 23, 3, 5, 7, 11);
+        let body = vec![
+            Statement::Import(ImportDeclaration {
+                clause: ImportClause::DefaultAndNamespace {
+                    default: "a".into(),
+                    namespace: "ns".into(),
+                },
+                binding: Some("a".into()),
+                source: source.clone(),
+                import_attributes: attributes.clone(),
+                span,
+            }),
+            Statement::Export(ExportDeclaration {
+                kind: ExportKind::NamedClause(NamedExportClause::new_with_import_attributes(
+                    "{ a }",
+                    source.clone(),
+                    attributes,
+                )),
+                span,
+            }),
+            make_expr_stmt(Expression::StringLiteral(source)),
+            make_expr_stmt(Expression::FloatLiteral(0xfff8_0000_0000_0012)),
+            make_expr_stmt(Expression::BigIntLiteral("12345678901234567890".into())),
+        ];
+        assert_owned_encoding(SyntaxTree {
+            goal: ParseGoal::Module,
+            body,
+            span,
+        });
+    }
+
+    #[test]
+    fn syntax_tree_writer_handles_deep_left_chains_without_native_recursion() {
+        let mut expr = Expression::Identifier("item".to_owned());
+        for _ in 0..8192 {
+            expr = Expression::Binary {
+                left: Box::new(expr),
+                operator: BinaryOperator::Add,
+                right: Box::new(Expression::NumericLiteral(1)),
+            };
+        }
+        let mut tree = SyntaxTree {
+            goal: ParseGoal::Script,
+            body: vec![make_expr_stmt(expr)],
+            span: make_span(),
+        };
+        let owned = tree.canonical_value();
+        let expected = deterministic_serde::encode_value(&owned);
+        deterministic_serde::drop_canonical_value_iteratively(owned);
+        let actual = tree.canonical_bytes();
+        let digest = tree.canonical_hash();
+        let Some(Statement::Expression(stmt)) = tree.body.pop() else {
+            unreachable!()
+        };
+        let mut cursor = stmt.expression;
+        while let Expression::Binary { left, .. } = cursor {
+            cursor = *left;
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(
+            digest,
+            format!("sha256:{}", ContentHash::compute(&expected).to_hex())
+        );
     }
 
     #[test]
@@ -5367,6 +5508,11 @@ mod tests {
             }
         }
         assert_eq!(kinds.len(), 18);
+        assert_owned_encoding(SyntaxTree {
+            goal: ParseGoal::Module,
+            body: stmts,
+            span,
+        });
     }
 
     #[test]
@@ -5868,6 +6014,11 @@ mod tests {
             20,
             "all 20 expression canonical kinds must be unique"
         );
+        assert_owned_encoding(SyntaxTree {
+            goal: ParseGoal::Script,
+            body: expressions.into_iter().map(make_expr_stmt).collect(),
+            span: make_span(),
+        });
     }
 
     // -----------------------------------------------------------------------

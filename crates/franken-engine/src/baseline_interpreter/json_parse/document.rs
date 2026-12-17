@@ -26,6 +26,7 @@ thread_local! {
     static INLINE_ARRAYS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static RUN_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static MIXED_RECORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
+    static MIXED_SCALARS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
 }
 
 // Only one unpublished row can hold a batch, regardless of nesting depth.
@@ -197,7 +198,7 @@ impl InterpreterCore {
                                 pos = next;
                                 Inline(TaggedVal::from_object_id(object))
                             } else {
-                                let Some(key) = self.json_parse_ascii_member_key(
+                                let Some(mut key) = self.json_parse_ascii_member_key(
                                     text,
                                     &mut pos,
                                     &mut retained,
@@ -209,10 +210,20 @@ impl InterpreterCore {
                                     && let Some((shape, true)) = record_shape.as_ref()
                                     && shape.key_at(0) == Some(key.as_ref())
                                 {
-                                    mixed = Some((
-                                        object,
-                                        ShapeSlotsOverflow::for_batch(Arc::clone(shape)),
-                                    ));
+                                    let mut fields =
+                                        ShapeSlotsOverflow::for_batch(Arc::clone(shape));
+                                    let Some(pending) = self.consume_mixed_json_scalars(
+                                        text,
+                                        &mut pos,
+                                        &mut retained,
+                                        key,
+                                        &mut fields,
+                                    )?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    key = pending;
+                                    mixed = Some((object, fields));
                                 }
                                 frames.push(AsciiContainer::Object {
                                     object,
@@ -361,8 +372,8 @@ impl InterpreterCore {
                     match bytes.get(pos) {
                         Some(&b',') => {
                             pos += 1;
-                            if let AsciiContainer::Object { key, .. } = frame {
-                                let Some(next_key) = self.json_parse_ascii_member_key(
+                            if let AsciiContainer::Object { object, key } = frame {
+                                let Some(mut next_key) = self.json_parse_ascii_member_key(
                                     text,
                                     &mut pos,
                                     &mut retained,
@@ -370,6 +381,21 @@ impl InterpreterCore {
                                 else {
                                     return Ok(None);
                                 };
+                                if let Some((owner, fields)) = mixed.as_mut()
+                                    && owner == object
+                                {
+                                    let Some(pending) = self.consume_mixed_json_scalars(
+                                        text,
+                                        &mut pos,
+                                        &mut retained,
+                                        next_key,
+                                        fields,
+                                    )?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    next_key = pending;
+                                }
                                 *key = Some(next_key);
                             }
                             break;
@@ -503,6 +529,82 @@ impl InterpreterCore {
             return None;
         }
         Some((Arc::clone(shape), mixed))
+    }
+
+    /// Stay in the unpublished row for adjacent primitive values. The last
+    /// member, child containers, decoded keys and any layout change resume at
+    /// the ordinary frame with its pending key and original input position.
+    fn consume_mixed_json_scalars<'a>(
+        &mut self,
+        text: &'a str,
+        pos: &mut usize,
+        retained: &mut u64,
+        mut key: Cow<'a, str>,
+        fields: &mut ShapeSlotsOverflow,
+    ) -> Result<Option<Cow<'a, str>>, InterpreterError> {
+        #[cfg(test)]
+        if MIXED_SCALARS.get().is_none() {
+            return Ok(Some(key));
+        }
+        let bytes = text.as_bytes();
+        let max_mem = self.config.max_total_memory_bytes;
+        // A failed prediction cannot scan an arbitrarily large value twice.
+        // Require the comma inside this same window before committing a field.
+        let probe = &bytes[..pos.saturating_add(INLINE_RECORD_BYTES).min(bytes.len())];
+        while let Cow::Borrowed(name) = key {
+            let index = fields.slots.len();
+            if index + 1 >= fields.shape.len() || fields.shape.key_at(index) != Some(name) {
+                break;
+            }
+            let mut end = *pos;
+            let value = match probe.get(end) {
+                Some(b'"') => {
+                    let Some(raw) = Self::json_parse_ascii_raw_str(text, probe, &mut end) else {
+                        break;
+                    };
+                    if probe.get(end) != Some(&b',') {
+                        break;
+                    }
+                    Value::str(raw.as_ref())
+                }
+                Some(b'-' | b'0'..=b'9' | b'n' | b't' | b'f') => {
+                    let Some(atom) = Self::json_parse_ascii_atom(text, probe, &mut end) else {
+                        break;
+                    };
+                    if probe.get(end) != Some(&b',') {
+                        break;
+                    }
+                    atom
+                }
+                _ => break,
+            };
+            // Same visit and attachment checkpoints as the frame path. Keep
+            // both the conservative admission and exact overflow byte check.
+            self.json_charge_work()?;
+            self.json_charge_work()?;
+            let peak = json_member_admission_bytes(Self::estimate_value_bytes(&value));
+            if self.memory_request_exceeds_budget(
+                self.estimated_memory_bytes.saturating_add(peak),
+                max_mem,
+            ) {
+                return Ok(None);
+            }
+            let Ok(added) = fields.append_field(name, value) else {
+                return Ok(None);
+            };
+            self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_add(added);
+            if self.memory_request_exceeds_budget(self.estimated_memory_bytes, max_mem) {
+                return Ok(None);
+            }
+            #[cfg(test)]
+            MIXED_SCALARS.set(MIXED_SCALARS.get().map(|n| n + 1));
+            *pos = end + 1;
+            let Some(next) = self.json_parse_ascii_member_key(text, pos, retained)? else {
+                return Ok(None);
+            };
+            key = next;
+        }
+        Ok(Some(key))
     }
 
     #[inline]
@@ -1776,10 +1878,25 @@ mod tests {
     #[test]
     fn short_arrays_poll_every_visit_and_attachment_and_roll_back_at_limits() {
         let text = r#"[true,false,null,"a","b","abcdef","c",""]"#;
-        let total = 2 + 2 * 8;
+        assert_json_scalar_limits(&INLINE_ARRAYS, text, 2 + 2 * 8, 1);
+    }
+
+    #[test]
+    fn ascii_mixed_scalars_poll_before_and_after_a_nested_array() {
+        let text = r#"[{"p":"first one","q":1,"r":false,"t":[1],"x":true,"z":0},{"p":"second two","q":-0,"r":true,"t":[2],"x":null,"z":3}]"#;
+        // Two objects with six members and one nested array element each.
+        // The second row consumes p, q and r together, then x after the array.
+        assert_json_scalar_limits(&MIXED_SCALARS, text, 2 + 2 * (2 + 12 + 2), 4);
+    }
+
+    fn assert_json_scalar_limits(
+        counter: &'static std::thread::LocalKey<std::cell::Cell<Option<usize>>>,
+        text: &str,
+        total: u64,
+        expected_hits: usize,
+    ) {
         for cut in 0..=total {
-            let (_, result, hits) =
-                compare_records(&INLINE_ARRAYS, text, cut, u64::MAX, None, |_| {});
+            let (_, result, hits) = compare_records(counter, text, cut, u64::MAX, None, |_| {});
             if cut < total {
                 assert!(matches!(
                     result,
@@ -1787,10 +1904,10 @@ mod tests {
                 ));
             } else {
                 assert!(result.is_ok());
-                assert_eq!(hits, 1);
+                assert_eq!(hits, expected_hits);
             }
             let (core, result, hits) =
-                compare_records(&INLINE_ARRAYS, text, u64::MAX, u64::MAX, None, |core| {
+                compare_records(counter, text, u64::MAX, u64::MAX, None, |core| {
                     core.config.cancellation_token = Some(CancellationToken::new());
                     CANCEL_BEFORE_JSON_WORK.set(Some(core.instructions_executed + cut));
                 });
@@ -1800,11 +1917,11 @@ mod tests {
                 assert_eq!(result, Err(InterpreterError::Cancelled));
             } else {
                 assert!(result.is_ok());
-                assert_eq!(hits, 1);
+                assert_eq!(hits, expected_hits);
             }
         }
 
-        let parse = |extra| compare_records(&INLINE_ARRAYS, text, u64::MAX, extra, None, |_| {});
+        let parse = |extra| compare_records(counter, text, u64::MAX, extra, None, |_| {});
         let (mut low, mut high) = (0, 64 * 1024);
         while low + 1 < high {
             let mid = low + (high - low) / 2;
@@ -1820,7 +1937,7 @@ mod tests {
         ));
         let (_, result, hits) = parse(high);
         assert!(result.is_ok());
-        assert_eq!(hits, 1);
+        assert_eq!(hits, expected_hits);
     }
 
     #[test]
@@ -1974,6 +2091,55 @@ mod tests {
             if cut > total - 10 {
                 assert!(hits > 30, "first batch must be complete before poll {cut}");
             }
+        }
+    }
+
+    #[test]
+    fn ascii_mixed_scalars_preserve_live_values_and_unfinished_keys() {
+        let first = r#"{"p":"one long string","q":123,"r":false,"s":null}"#;
+        for (next, expected) in [
+            (r#"{"p":"short","q":-0,"r":1.5,"s":true}"#, 3),
+            (r#"{"p":"longer \uD83C\uDF32","q":null,"r":[],"s":3}"#, 2),
+            (r#"{"p":2,"q":{"p":7,"q":4},"r":false,"s":1}"#, 2),
+            (r#"{"p":2,"q":8,"p":"overwrite","s":2}"#, 2),
+            (r#"{"p":2,"r":1,"q":0,"s":3}"#, 1),
+            (r#"{"p":2,"q":0}"#, 1),
+            (r#"{"p":2,"q":   -18,"r":false,"s":3}"#, 2),
+            (r#"{"p":2,"\u0071":25,"r":false,"s":3}"#, 2),
+            (r#"{"p":-0,"q":4294967296.0,"r":1e999,"s":0}"#, 3),
+        ] {
+            let text = format!("[{first},{next}]");
+            let (_, result, hits) =
+                compare_records(&MIXED_SCALARS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok(), "{text}: {result:?}");
+            assert_eq!(hits, expected, "{text}");
+        }
+        let invalid = format!(r#"[{first},{{"p":2,"q":false,"r":}}]"#);
+        let position = invalid.len() - 2;
+        let (_, result, hits) = compare_records(
+            &MIXED_SCALARS,
+            &invalid,
+            u64::MAX,
+            u64::MAX,
+            Some(position),
+            |_| {},
+        );
+        assert!(matches!(
+            result,
+            Err(InterpreterError::UncaughtException { .. })
+        ));
+        assert_eq!(hits, 2);
+    }
+
+    #[test]
+    fn ascii_mixed_scalars_leave_long_or_truncated_values_at_the_original_cursor() {
+        for len in [INLINE_RECORD_BYTES - 3, INLINE_RECORD_BYTES - 2, 8192] {
+            let value = "t".repeat(len);
+            let text = format!(r#"[{{"a":"first record","b":1}},{{"a":"{value}","b":2}}]"#);
+            let (_, result, hits) =
+                compare_records(&MIXED_SCALARS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok());
+            assert_eq!(hits, usize::from(len + 3 <= INLINE_RECORD_BYTES));
         }
     }
 

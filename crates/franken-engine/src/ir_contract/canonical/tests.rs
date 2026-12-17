@@ -343,6 +343,63 @@ fn opcode_corpus(seed: u32) -> Vec<Ir3Instruction> {
 }
 
 #[test]
+fn literal_field_order_keeps_prefixes_utf8_and_their_operands_together() {
+    fn write<S: CanonicalSink>(writer: &mut CanonicalWriter<S>) {
+        fields!(
+            writer,
+            [
+                ("key_type", Field::U64(7)),
+                ("κ", Field::I64(-8)),
+                ("key", Field::Str("λ")),
+                ("", Field::Bool(false)),
+                ("ke", Field::Null),
+                ("k", Field::Bool(true)),
+            ],
+        );
+    }
+
+    let reference = CanonicalValue::map_from_entries([
+        ("", CanonicalValue::Bool(false)),
+        ("k", CanonicalValue::Bool(true)),
+        ("ke", CanonicalValue::Null),
+        ("key", CanonicalValue::str("λ")),
+        ("key_type", CanonicalValue::U64(7)),
+        ("κ", CanonicalValue::I64(-8)),
+    ]);
+    let expected = encode_value(&reference);
+    let mut bytes = CanonicalWriter::new();
+    write(&mut bytes);
+    assert_eq!(bytes.finish(), expected);
+    let mut digest = CanonicalWriter::hasher();
+    write(&mut digest);
+    assert_eq!(digest.finish_hash(), ContentHash::compute(&expected));
+}
+
+#[test]
+fn native_fs_factory_matches_the_owned_encoding_after_each_pass() {
+    use crate::ir_contract::Ir0Module;
+    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3, native_runtime_module_tree};
+    use crate::module_resolver::NativeBuiltinModule;
+    use frankenengine_extension_host::host_io::HostIoExceptionProvenance;
+
+    let tree = native_runtime_module_tree(NativeBuiltinModule::Fs).expect("filesystem factory");
+    let mut input = Ir0Module::from_syntax_tree(tree, "\0franken-engine/native-fs");
+    input.script_strict = Some(false);
+    let context = LoweringContext::new("fs-test", "compile", "native")
+        .with_authenticated_commonjs_runtime_bindings()
+        .with_preserved_runtime_module_loads()
+        .with_host_io_exception_provenance(HostIoExceptionProvenance::ProviderInternal);
+    let output = lower_ir0_to_ir3(&input, &context).expect("lower the actual factory");
+    let expected = encode_value(&output.ir1.canonical_value());
+    assert!(output.ir1.canonical_bytes() == expected, "IR1 bytes");
+    assert_eq!(output.ir1.content_hash(), ContentHash::compute(&expected));
+    let expected = encode_value(&output.ir2.canonical_value());
+    assert!(output.ir2.canonical_bytes() == expected, "IR2 bytes");
+    assert_eq!(output.ir2.content_hash(), ContentHash::compute(&expected));
+    assert_module_matches_reference(&output.ir3);
+}
+
+#[test]
 fn every_opcode_preserves_reference_bytes_and_hash() {
     for seed in [0, 1, 0x0123_4567, u32::MAX] {
         for op in opcode_corpus(seed) {

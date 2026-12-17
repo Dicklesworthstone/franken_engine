@@ -75,26 +75,61 @@ impl From<Option<u32>> for Field<'_> {
     }
 }
 
-fn fields<S: CanonicalSink, const N: usize>(
+// Opcode keys are literals. Keep the payloads in operand order and compute
+// the same bytewise ordering as a canonical map once, at compile time.
+const fn ordered_fields<const N: usize>(keys: [&'static str; N]) -> [(&'static str, usize); N] {
+    let mut fields = [("", 0); N];
+    let mut i = 0;
+    while i < N {
+        let key = keys[i].as_bytes();
+        let mut j = i;
+        while j > 0 {
+            let prev = fields[j - 1].0.as_bytes();
+            let mut k = 0;
+            while k < key.len() && k < prev.len() && key[k] == prev[k] {
+                k += 1;
+            }
+            if k == prev.len() {
+                assert!(k < key.len(), "duplicate canonical field");
+                break;
+            }
+            if k < key.len() && prev[k] < key[k] {
+                break;
+            }
+            fields[j] = fields[j - 1];
+            j -= 1;
+        }
+        fields[j] = (keys[i], i);
+        i += 1;
+    }
+    fields
+}
+
+macro_rules! fields {
+    ($writer:expr, [$(($key:expr, $value:expr $(,)?)),+ $(,)?] $(,)?) => {{
+        const KEYS: &[(&str, usize)] = &ordered_fields([$($key),+]);
+        write_fields($writer, KEYS, &[$($value),+])
+    }};
+}
+
+fn write_fields<S: CanonicalSink>(
     writer: &mut CanonicalWriter<S>,
-    mut entries: [(&str, Field<'_>); N],
+    keys: &[(&str, usize)],
+    values: &[Field<'_>],
 ) {
-    // The largest instruction has six fields. Sorting its borrowed stack
-    // array replaces N owned keys and a BTreeMap without changing key order.
-    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    let count = writer.map_header(N);
-    for (key, value) in entries.into_iter().take(count) {
+    let count = writer.map_header(keys.len());
+    for &(key, index) in keys.iter().take(count) {
         writer.key(key);
-        match value {
+        match values[index] {
             Field::U64(value) => writer.u64(value),
             Field::I64(value) => writer.i64(value),
             Field::Bool(value) => writer.boolean(value),
             Field::Str(value) => writer.string(value),
             Field::Js(value) => string(writer, value),
             Field::Property(Ir1PropertyKey::Dynamic) => {
-                fields(writer, [("kind", Field::Str("dynamic"))]);
+                fields!(writer, [("kind", Field::Str("dynamic"))]);
             }
-            Field::Property(Ir1PropertyKey::Static(value)) => fields(
+            Field::Property(Ir1PropertyKey::Static(value)) => fields!(
                 writer,
                 [("kind", Field::Str("static")), ("value", Field::Js(value))],
             ),
@@ -106,7 +141,7 @@ fn fields<S: CanonicalSink, const N: usize>(
                     writer.string(value);
                 }
             }
-            Field::Range(value) => fields(
+            Field::Range(value) => fields!(
                 writer,
                 [
                     ("count", Field::from(value.count)),
@@ -122,7 +157,7 @@ fn instruction<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, instruction: &
 
     macro_rules! emit {
         ($op:literal $(, $key:ident = $value:expr)* $(,)?) => {
-            fields(writer, [
+            fields!(writer, [
                 ("op", Field::Str($op)),
                 $((stringify!($key), Field::from($value)),)*
             ])
@@ -382,7 +417,7 @@ fn instruction<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, instruction: &
             if import_attributes.is_empty() {
                 copied!("import_module", specifier, dst);
             } else {
-                fields(
+                fields!(
                     writer,
                     [
                         ("op", Field::Str("import_module")),
@@ -480,7 +515,7 @@ fn string<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, value: &JsString) {
 
 fn function<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, value: &Ir3FunctionDesc) {
     // rest_param_index is intentionally excluded by the existing contract.
-    fields(
+    fields!(
         writer,
         [
             ("arity", Field::from(value.arity)),
@@ -502,7 +537,7 @@ fn ir1_op<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, op: &Ir1Op) {
     // and let the same fixed-size field encoder as IR3 order their maps.
     macro_rules! emit {
         ($op:literal $(, $key:ident = $value:expr)* $(,)?) => {
-            fields(writer, [
+            fields!(writer, [
                 ("op", Field::Str($op)),
                 $((stringify!($key), Field::from($value)),)*
             ])
@@ -516,12 +551,12 @@ fn ir1_op<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, op: &Ir1Op) {
             writer.string("load_literal");
             writer.key("value");
             let mut operand = |kind, value| {
-                fields(writer, [("kind", Field::Str(kind)), ("value", value)]);
+                fields!(writer, [("kind", Field::Str(kind)), ("value", value)]);
             };
             match value {
-                Ir1Literal::Null => fields(writer, [("kind", Field::Str("null"))]),
-                Ir1Literal::Undefined => fields(writer, [("kind", Field::Str("undefined"))]),
-                Ir1Literal::Float(bits) => fields(
+                Ir1Literal::Null => fields!(writer, [("kind", Field::Str("null"))]),
+                Ir1Literal::Undefined => fields!(writer, [("kind", Field::Str("undefined"))]),
+                Ir1Literal::Float(bits) => fields!(
                     writer,
                     [("bits", Field::U64(*bits)), ("kind", Field::Str("float"))],
                 ),

@@ -17817,7 +17817,7 @@ impl EntryModuleIdentity {
 /// executes at most `max_iter_cost` Compact Tier-I instructions.
 /// A positive cost with tag zero in the FastOp table denotes a single
 /// straight-line range. It has no backedge and no SCC membership.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CompactLoopQuantum {
     pub(crate) max_iter_cost: u16,
     pub(crate) header_scc_id: u32,
@@ -17828,6 +17828,41 @@ pub(crate) struct CompactLoopQuantum {
     /// hot dispatch loop check membership with `ip.wrapping_sub(scc_lo) < len`
     /// instead of loading `fast_sccs[ip]` on every opcode.
     pub(crate) scc_contiguous_len: u32,
+}
+
+/// The two analyzers can both admit the same header with different costs.
+/// A zero cost denotes absence in just that lane.
+#[derive(Debug, Default)]
+struct LoopHeaders {
+    compact: CompactLoopQuantum,
+    fast: CompactLoopQuantum,
+}
+
+/// Keep one index per IP and allocate the two bounds only at entry points.
+/// Straight-line programs need neither an index nor any loop records.
+#[derive(Debug, Default)]
+struct LoopTable {
+    by_ip: Vec<usize>,
+    headers: Vec<LoopHeaders>,
+}
+
+impl LoopTable {
+    fn entry(&mut self, ip: usize, instruction_count: usize) -> &mut LoopHeaders {
+        if self.by_ip.is_empty() {
+            self.by_ip.resize(instruction_count, usize::MAX);
+        }
+        let index = &mut self.by_ip[ip];
+        if *index == usize::MAX {
+            *index = self.headers.len();
+            self.headers.push(LoopHeaders::default());
+        }
+        &mut self.headers[*index]
+    }
+
+    #[inline]
+    fn get(&self, ip: usize) -> Option<&LoopHeaders> {
+        self.headers.get(*self.by_ip.get(ip)?)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -17846,13 +17881,12 @@ pub(crate) struct CompactTier1Program {
     /// and loop-header AARA iteration cost quanta (`max_iter_cost > 0` on
     /// verified single-entry acyclic-body loop headers).
     loop_scc_ids: Arc<[u32]>,
-    loop_quanta: Arc<[CompactLoopQuantum]>,
+    loops: Arc<LoopTable>,
     /// Extended `FastOp` side table covering globals, property ICs, dense array
     /// access, object literals, fast calls/returns, and lexical cell ICs
     /// alongside weighted Tarjan loop quanta.
     fast_ops: Arc<[compact_fast_paths::FastOp]>,
     fast_loop_scc_ids: Arc<[u32]>,
-    fast_loop_quanta: Arc<[CompactLoopQuantum]>,
     /// Per-function metadata for verified fast-callable functions (including
     /// recursive functions and scoped closures) kept separate from
     /// `verified_scope_inert_leaf_functions`.
@@ -18059,16 +18093,17 @@ impl CompactTier1Program {
             };
             cells[idx].aara_block_run = run;
         }
-        let (loop_scc_ids, loop_quanta) = Self::compute_tarjan_loop_quanta(&cells);
+        let mut loops = LoopTable::default();
+        let loop_scc_ids = Self::compute_tarjan_loop_quanta(&cells, &mut loops);
         let compact_fast_paths::CompiledFastProgram {
             ops: fast_ops,
             scc_ids: fast_loop_scc_ids,
-            quanta: fast_loop_quanta,
             fast_call_fns,
         } = compact_fast_paths::compile_fast_program(
             module,
             verified_function_frame_clear_width.is_some(),
             &verified_scope_inert_leaf_functions,
+            &mut loops,
         );
         let instructions: Arc<[CompactTier1Instruction]> = cells.into();
         let source_module_hash = source_hash.unwrap_or_else(|| module.content_hash());
@@ -18083,10 +18118,9 @@ impl CompactTier1Program {
                 .collect::<Arc<[_]>>(),
             instructions,
             loop_scc_ids,
-            loop_quanta,
+            loops: Arc::new(loops),
             fast_ops,
             fast_loop_scc_ids,
-            fast_loop_quanta,
             fast_call_fns,
             compact_instruction_count,
             verified_function_frame_clear_width,
@@ -18100,21 +18134,23 @@ impl CompactTier1Program {
     /// single-entry Compact-only loop SCCs are isolated and statically bounded.
     fn compute_tarjan_loop_quanta(
         cells: &[CompactTier1Instruction],
-    ) -> (Arc<[u32]>, Arc<[CompactLoopQuantum]>) {
+        loops: &mut LoopTable,
+    ) -> Arc<[u32]> {
+        // All other edges in this graph are fallthroughs. Include self
+        // jumps: a single instruction can itself be a complete cycle.
+        if !cells.iter().enumerate().any(|(ip, cell)| {
+            matches!(
+                cell.opcode,
+                CompactTier1Opcode::Jump
+                    | CompactTier1Opcode::JumpIf
+                    | CompactTier1Opcode::JumpIfNot
+                    | CompactTier1Opcode::JumpIfNullish
+            ) && cell.payload <= ip as u64
+        }) {
+            return Arc::from([]);
+        }
         let n = cells.len();
         let mut scc_ids = vec![0u32; n];
-        let mut quanta = vec![
-            CompactLoopQuantum {
-                max_iter_cost: 0,
-                header_scc_id: 0,
-                scc_lo: 0,
-                scc_contiguous_len: 0,
-            };
-            n
-        ];
-        if n == 0 {
-            return (scc_ids.into(), quanta.into());
-        }
 
         let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; n];
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -18339,7 +18375,7 @@ impl CompactTier1Program {
                     } else {
                         (0, 0)
                     };
-                    quanta[header] = CompactLoopQuantum {
+                    loops.entry(header, n).compact = CompactLoopQuantum {
                         max_iter_cost: cost_u16,
                         header_scc_id: tag,
                         scc_lo,
@@ -18349,7 +18385,7 @@ impl CompactTier1Program {
             }
         }
 
-        (scc_ids.into(), quanta.into())
+        scc_ids.into()
     }
 
     fn verified_scope_inert_leaf_functions(module: &Ir3Module) -> Vec<bool> {
@@ -18933,10 +18969,8 @@ impl CompactTier1Program {
 
     #[inline(always)]
     fn loop_quantum_at(&self, ip: usize) -> Option<CompactLoopQuantum> {
-        self.loop_quanta
-            .get(ip)
-            .copied()
-            .filter(|q| q.max_iter_cost >= 1)
+        let q = self.loops.get(ip)?.compact;
+        (q.max_iter_cost != 0).then_some(q)
     }
 
     #[inline(always)]
@@ -18946,10 +18980,8 @@ impl CompactTier1Program {
 
     #[inline(always)]
     fn fast_dispatch_quantum_at(&self, ip: usize) -> Option<CompactLoopQuantum> {
-        self.fast_loop_quanta
-            .get(ip)
-            .copied()
-            .filter(|q| q.max_iter_cost >= 1)
+        let q = self.loops.get(ip)?.fast;
+        (q.max_iter_cost != 0).then_some(q)
     }
 
     #[cfg(test)]

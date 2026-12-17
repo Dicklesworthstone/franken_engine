@@ -37,7 +37,7 @@ use super::shape_ic::{
 use super::{
     BuiltinFunctionKind, CallFrame, CatchFrame, ClosureMethodMetadata, ClosureSideTable,
     CompactLoopQuantum, CompactTier1Program, DenseIndexOverwrite, Float64, HeapObject,
-    InterpreterCore, InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER,
+    InterpreterCore, InterpreterError, Ir3Module, Label, LoopTable, MAX_SAFE_INTEGER,
     MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES, MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES,
     MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey,
     TaggedVal, Value, format_i64_bytes, js_int_add, js_int_mod, js_int_mul, js_int_sub,
@@ -493,7 +493,6 @@ const LITERAL_INLINE_LIMIT: usize = 8;
 pub(super) struct CompiledFastProgram {
     pub(super) ops: Arc<[FastOp]>,
     pub(super) scc_ids: Arc<[u32]>,
-    pub(super) quanta: Arc<[CompactLoopQuantum]>,
     pub(super) fast_call_fns: Arc<[FastCallFnMeta]>,
 }
 
@@ -503,6 +502,7 @@ pub(super) fn compile_fast_program(
     module: &Ir3Module,
     frame_widths_verified: bool,
     scope_inert_leaves: &[bool],
+    loops: &mut LoopTable,
 ) -> CompiledFastProgram {
     let mut ops: Vec<FastOp> = module
         .instructions
@@ -527,13 +527,12 @@ pub(super) fn compile_fast_program(
             .count();
         ops[i].payload = count as u64;
     }
-    let (scc_ids, quanta) = compute_fast_tarjan_loop_quanta(module, &ops);
+    let scc_ids = compute_fast_tarjan_loop_quanta(module, &ops, loops);
     let fast_call_fns =
         compute_fast_call_fn_meta(module, &ops, frame_widths_verified, scope_inert_leaves);
     CompiledFastProgram {
         ops: ops.into(),
         scc_ids,
-        quanta,
         fast_call_fns: fast_call_fns.into(),
     }
 }
@@ -717,21 +716,22 @@ fn compute_reachable_instructions(module: &Ir3Module) -> Vec<bool> {
 fn compute_fast_tarjan_loop_quanta(
     module: &Ir3Module,
     ops: &[FastOp],
-) -> (Arc<[u32]>, Arc<[CompactLoopQuantum]>) {
+    loops: &mut LoopTable,
+) -> Arc<[u32]> {
+    // Both a cycle and a candidate linear global run require a backwards
+    // edge. Unlike the compact graph, this graph also has catch edges.
+    if !ops.iter().enumerate().any(|(ip, op)| match op.opcode {
+        FastOpcode::Jump
+        | FastOpcode::JumpIf
+        | FastOpcode::JumpIfNot
+        | FastOpcode::JumpIfNullish => op.payload <= ip as u64,
+        FastOpcode::BeginTry if op.flags == 0 => (op.payload & 0xFFFF_FFFF) <= ip as u64,
+        _ => false,
+    }) {
+        return Arc::from([]);
+    }
     let n = ops.len();
     let mut scc_ids = vec![0u32; n];
-    let mut quanta = vec![
-        CompactLoopQuantum {
-            max_iter_cost: 0,
-            header_scc_id: 0,
-            scc_lo: 0,
-            scc_contiguous_len: 0,
-        };
-        n
-    ];
-    if n == 0 {
-        return (scc_ids.into(), quanta.into());
-    }
 
     // Filter out provably unreachable dead blocks (such as unused try/catch
     // break/continue forwarders emitted in `for` loops) so dead edges cannot
@@ -1006,7 +1006,7 @@ fn compute_fast_tarjan_loop_quanta(
                 } else {
                     (0, 0)
                 };
-                quanta[header] = CompactLoopQuantum {
+                loops.entry(header, n).fast = CompactLoopQuantum {
                     max_iter_cost: cost_u16,
                     header_scc_id: tag,
                     scc_lo,
@@ -1016,8 +1016,8 @@ fn compute_fast_tarjan_loop_quanta(
         }
     }
 
-    plan_global_runs(ops, &mut quanta);
-    (scc_ids.into(), quanta.into())
+    plan_global_runs(ops, loops);
+    scc_ids.into()
 }
 
 /// A call, getter, or other side exit can leave a long sequence of arithmetic
@@ -1026,7 +1026,7 @@ fn compute_fast_tarjan_loop_quanta(
 /// every admitted op either advances one IP or hands that same IP to Tier R.
 /// A backedge is only a profitability hint. No reachability or dominance
 /// assumption about the surrounding loop is required.
-fn plan_global_runs(ops: &[FastOp], quanta: &mut [CompactLoopQuantum]) {
+fn plan_global_runs(ops: &[FastOp], loops: &mut LoopTable) {
     use FastOpcode as Op;
     let mut floor = ops.len();
     let mut end = ops.len();
@@ -1045,7 +1045,12 @@ fn plan_global_runs(ops: &[FastOp], quanta: &mut [CompactLoopQuantum]) {
         let mut names = 0;
         // Bound both admission cost and distance to a checkpoint. Do not
         // replace a Tarjan header or cross one when the outer loop bails.
-        while start > floor && end - start < 64 && quanta[start - 1].max_iter_cost == 0 {
+        while start > floor
+            && end - start < 64
+            && loops
+                .get(start - 1)
+                .is_none_or(|entry| entry.fast.max_iter_cost == 0)
+        {
             let opcode = ops[start - 1].opcode;
             match opcode {
                 Op::LoadName | Op::PutName => names += 1,
@@ -1093,7 +1098,7 @@ fn plan_global_runs(ops: &[FastOp], quanta: &mut [CompactLoopQuantum]) {
                 u16::try_from(cost),
             )
         {
-            quanta[start] = CompactLoopQuantum {
+            loops.entry(start, ops.len()).fast = CompactLoopQuantum {
                 max_iter_cost: cost,
                 header_scc_id: 0,
                 scc_lo: lo,

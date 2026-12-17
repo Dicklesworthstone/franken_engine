@@ -5800,6 +5800,95 @@ mod ifc_taint_closures_rc_c1 {
     }
 
     #[test]
+    fn compact_tier1_forward_branches_need_no_loop_tables_and_keep_budget_cuts() {
+        let mut module = Ir3Module::new(ContentHash::compute(b"forward"), "forward.js");
+        module.instructions = vec![
+            Ir3Instruction::LoadInt { dst: 0, value: 1 },
+            Ir3Instruction::JumpIf { cond: 0, target: 3 },
+            Ir3Instruction::LoadInt { dst: 0, value: -1 },
+        ];
+        module
+            .instructions
+            .extend((0..512).map(|_| Ir3Instruction::Inc { dst: 0, src: 0 }));
+        module
+            .instructions
+            .push(Ir3Instruction::Return { value: 0 });
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        assert!(plan.loops.by_ip.is_empty());
+        assert!(plan.loops.headers.is_empty());
+        assert!(plan.loop_scc_ids.is_empty());
+        assert!(plan.fast_loop_scc_ids.is_empty());
+        for budget in [1, 2, 3, 254, 255, 256, 257, 512, 513, 514, 515, 1024] {
+            let mut cfg = ifc_test_config();
+            cfg.instruction_budget = budget;
+            let compact = QuickJsLane::with_config(cfg.clone())
+                .execute_with_compact_tier1(&module, "forward", &plan);
+            let scalar = QuickJsLane::with_config(cfg).execute(&module, "forward");
+            if budget == 1024 {
+                assert_eq!(compact.as_ref().unwrap().value, Value::Int(513));
+            }
+            assert_eq!(
+                compact.map(|run| (run.value, run.instructions_executed)),
+                scalar.map(|run| (run.value, run.instructions_executed)),
+                "budget {budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_tier1_retains_self_edges_and_lane_specific_catch_edges() {
+        let mut module = Ir3Module::new(ContentHash::compute(b"self-edge"), "self-edge.js");
+        module.instructions = vec![
+            Ir3Instruction::LoadInt { dst: 0, value: 1 },
+            Ir3Instruction::JumpIf { cond: 0, target: 1 },
+            Ir3Instruction::Return { value: 0 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        assert_eq!(plan.loops.headers.len(), 1);
+        assert_eq!(plan.loop_quantum_at(1).unwrap().max_iter_cost, 1);
+        assert_eq!(plan.fast_loop_quantum_at(1).unwrap().max_iter_cost, 1);
+        assert!(plan.loops.get(usize::MAX).is_none());
+        let mut cfg = ifc_test_config();
+        cfg.instruction_budget = 47;
+        let error = QuickJsLane::with_config(cfg)
+            .execute_with_compact_tier1(&module, "self-edge", &plan)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            InterpreterError::BudgetExhausted {
+                executed: 47,
+                budget: 47
+            }
+        );
+
+        // The only backward edge here is an exceptional successor of BeginTry.
+        // The ordinary fallthrough path exits the protected region normally.
+        module.instructions = vec![
+            Ir3Instruction::LoadInt { dst: 0, value: 7 },
+            Ir3Instruction::Jump { target: 3 },
+            Ir3Instruction::EnterCatch { dst: 1 },
+            Ir3Instruction::BeginTry {
+                catch_target: 2,
+                finally_target: None,
+            },
+            Ir3Instruction::EndTry,
+            Ir3Instruction::Return { value: 0 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        assert!(plan.loop_quantum_at(3).is_none());
+        assert_eq!(plan.fast_loop_quantum_at(3).unwrap().max_iter_cost, 2);
+        let compact = QuickJsLane::with_config(ifc_test_config())
+            .execute_with_compact_tier1(&module, "catch-edge", &plan)
+            .unwrap();
+        let scalar = QuickJsLane::with_config(ifc_test_config())
+            .execute(&module, "catch-edge")
+            .unwrap();
+        assert_eq!(compact.value, Value::Int(7));
+        assert_eq!(compact.value, scalar.value);
+        assert_eq!(compact.instructions_executed, scalar.instructions_executed);
+    }
+
+    #[test]
     fn compact_tier1_aara_block_hoisting_preserves_exact_budget_and_loop_semantics_rc_e1() {
         let mut module = Ir3Module::new(ContentHash::compute(b"rc-e1-aara"), "rc-e1.js");
         // Tight loop: r0 = 0; r1 = 0; r2 = 10; loop: r0 = r0 + r1; r1 = r1 + 1; r3 = r1 < r2; JumpIf r3 -> 3; Return r0
@@ -5906,6 +5995,8 @@ mod ifc_taint_closures_rc_c1 {
         let header_q = program
             .loop_quantum_at(3)
             .expect("Tarjan SCC pass must discover single-entry loop header at IP 3");
+        assert_eq!(program.loops.headers.len(), 1);
+        assert_eq!(program.fast_loop_quantum_at(3).unwrap().max_iter_cost, 5);
         assert_eq!(header_q.max_iter_cost, 5);
         for ip in 3..=7 {
             assert!(program.ip_in_loop_scc(header_q.header_scc_id, ip));

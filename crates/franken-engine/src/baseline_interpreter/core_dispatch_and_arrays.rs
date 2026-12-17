@@ -13712,12 +13712,12 @@ impl InterpreterCore {
             // guarded by per-IP Markov deopt hysteresis so repeatedly-bailing
             // non-fast sites (e.g. closures/Map/Set calls) do not ping-pong.
             if self.all_register_labels_public
+                && let Some(program) = compact_tier1
+                && let Some(quantum) = program.fast_dispatch_quantum_at(self.ip)
                 && self.profiling_data.is_none()
                 && self.state_capture_tick.is_none()
                 && self.pc_label_stack.is_empty()
                 && !self.gc_safe_point_due()
-                && let Some(program) = compact_tier1
-                && let Some(quantum) = program.fast_dispatch_quantum_at(self.ip)
             {
                 let entry_ip = self.ip;
                 if self.fast_path_allowed_at_ip(entry_ip) {
@@ -13737,10 +13737,6 @@ impl InterpreterCore {
             // [RC-1210-4A + M2-A] Direct hoisted fast-call / fast-method-chain
             // quantum guarded by per-IP Markov deopt hysteresis.
             if self.all_register_labels_public
-                && self.profiling_data.is_none()
-                && self.state_capture_tick.is_none()
-                && self.pc_label_stack.is_empty()
-                && !self.gc_safe_point_due()
                 && let Some(program) = compact_tier1
                 && let Some(&op) = program.fast_ops_slice().get(self.ip)
                 && matches!(
@@ -13748,6 +13744,10 @@ impl InterpreterCore {
                     compact_fast_paths::FastOpcode::Call
                         | compact_fast_paths::FastOpcode::CallMethod
                 )
+                && self.profiling_data.is_none()
+                && self.state_capture_tick.is_none()
+                && self.pc_label_stack.is_empty()
+                && !self.gc_safe_point_due()
             {
                 let entry_ip = self.ip;
                 if self.fast_path_allowed_at_ip(entry_ip) {
@@ -13774,12 +13774,12 @@ impl InterpreterCore {
             // single-entry acyclic-body iterations. Charge every accepted cell
             // at the ordinary checkpoint boundary, even partway around a loop.
             if self.all_register_labels_public
+                && let Some(program) = compact_tier1
+                && let Some(quantum) = program.loop_quantum_at(self.ip)
                 && self.profiling_data.is_none()
                 && self.state_capture_tick.is_none()
                 && self.pc_label_stack.is_empty()
                 && !self.gc_safe_point_due()
-                && let Some(program) = compact_tier1
-                && let Some(quantum) = program.loop_quantum_at(self.ip)
             {
                 let budget_limit = self.config.instruction_budget;
                 let max_iter_cost = u64::from(quantum.max_iter_cost);
@@ -13850,8 +13850,7 @@ impl InterpreterCore {
                 for &cell in block {
                     if ran_any
                         && self.all_register_labels_public
-                        && (program.fast_dispatch_quantum_at(self.ip).is_some()
-                            || program.loop_quantum_at(self.ip).is_some())
+                        && program.loops.get(self.ip).is_some()
                     {
                         break;
                     }

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "scripts/lib/test262_pinned_tree.sh"
 DRIVER = ROOT / "scripts/run_test262_real_corpus_pass_rate.sh"
 AUDIT = ROOT / "scripts/audit_test262_yaml_differential.py"
+RATCHET = ROOT / "scripts/run_test262_ratchet_gate.sh"
 CONFIG = Path("crates/franken-engine/tests")
 
 
@@ -53,7 +54,8 @@ class Test262Corpus(unittest.TestCase):
         for name in ("test262_es2020_profile.toml", "test262_conformance_waivers.toml"):
             shutil.copyfile(ROOT / CONFIG / name, config / name)
         self.cache = self.base / "independent cache"
-        self.env = {**os.environ, "TEST262_PINNED_TREE": str(self.cache), "TEST262_FETCH": "0"}
+        self.env = {**os.environ, "TEST262_PINNED_TREE": str(self.cache), "TEST262_FETCH": "0",
+                    "TEST262_BASELINE_EVIDENCE": ""}
 
     def git(self, *args):
         return subprocess.check_output(
@@ -163,6 +165,7 @@ class Test262Corpus(unittest.TestCase):
         (scripts / "lib").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(HELPER, scripts / "lib" / HELPER.name)
         shutil.copyfile(DRIVER, scripts / DRIVER.name)
+        shutil.copyfile(RATCHET, scripts / RATCHET.name)
         self.out = self.base / "full.json"
         self.runs = self.base / "runs"
         env = {**self.env, "TEST262_WORKER_COUNT": "1", "TEST262_ARTIFACT_ROOT": str(self.runs),
@@ -219,6 +222,64 @@ class Test262Corpus(unittest.TestCase):
         self.assertEqual((prefix["selected_files"], prefix["denominator"], prefix["passed"]), (1, 1, 1))
         self.assertEqual(prefix["blocked_failures"], 0)
         self.assertFalse(prefix["full_suite_claim_allowed"])
+
+    def test_ratchet_rechecks_real_variants_before_publishing(self):
+        test = self.suite / "test/language/b.js"
+        test.write_text(test.read_text().replace("flags: [noStrict]", "flags: []")
+                        .replace("throw new Error();", "2 + 3;"))
+        self.git("commit", "-qam", "exercise strict and non-strict variants")
+        self.pins.write_text(self.pins.read_text().replace(self.pin, self.git("rev-parse", "HEAD")))
+        self.measure()
+        evidence, = self.runs.glob("*/*/test262_evidence.jsonl")
+        self.assertEqual(json.loads(self.out.read_bytes())["passed"], 3)
+        self.env["TEST262_BASELINE_EVIDENCE"] = str(evidence)
+        self.assertIn('"regressed_count": 0', self.measure().stdout)
+        full = self.out.read_bytes()
+        truncated = self.measure("1", expected=2)
+        self.assertIn("Test262 pass-set check failed", truncated.stderr)
+        self.assertIn("language/b.js#strict", truncated.stderr)
+        self.assertEqual(self.out.read_bytes(), full)
+        self.assertFalse(list(self.runs.glob("*/test262_real_corpus_pass_rate_v1.json")))
+
+    def test_ratchet_distinguishes_turnover_from_gains_and_rejects_bad_evidence(self):
+        self.measure()
+        actual, = self.runs.glob("*/*/test262_evidence.jsonl")
+        header, *events = map(json.loads, actual.read_bytes().splitlines())
+        self.assertEqual((header["passed"], header["failed"]), (1, 1))
+
+        def compare(before, after, code):
+            proc = subprocess.run(["bash", RATCHET, before, after], text=True,
+                                  capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+            return proc
+
+        changed = self.base / "swapped.jsonl"
+        swapped = [dict(event, outcome="fail" if event["outcome"] == "pass" else "pass")
+                   for event in events]
+        changed.write_text("".join(json.dumps(row) + "\n" for row in [header, *swapped]))
+        report = json.loads(compare(actual, changed, 1).stdout)
+        self.assertEqual((report["gained_count"], report["regressed_test_ids"]), (1, ["language/a.js"]))
+        for index, (rows, message) in enumerate([
+            ([header, *events, events[0]], "duplicate test ID"),
+            ([header, events[0]], "inconsistent"),
+            ([dict(header, pin_hash="f" * 64), *events], "same pin and profile"),
+            ([dict(header, profile_hash="f" * 64), *events], "same pin and profile"),
+        ]):
+            with self.subTest(message=message):
+                bad = self.base / f"bad-{index}.jsonl"
+                bad.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                self.assertIn(message, compare(actual, bad, 2).stderr)
+        for index, payload in enumerate([
+            '{"passed_test_ids":[]}', '{"passed_test_ids":["a","a"]}',
+            '{"passed_test_ids":[null]}', '{"passed_test_ids":["   "]}',
+            '{"results":[{"test_id":"a","outcome":"Pass"}]}',
+            '{"results":[],"passed_test_ids":["a"]}',
+            '{"passed_test_ids":["a"],"passed_test_ids":["b"]}',
+        ]):
+            with self.subTest(payload=payload):
+                bad = self.base / f"bad-{index}.json"
+                bad.write_text(payload)
+                self.assertIn("invalid Test262 evidence", compare(bad, actual, 2).stderr)
 
     def test_expired_and_semantic_waivers_are_not_release_evidence(self):
         waivers = self.base / CONFIG / "test262_conformance_waivers.toml"

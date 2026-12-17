@@ -29,6 +29,7 @@
 #   TEST262_SAMPLE_COUNT   deterministic file cap before variant expansion (default: all)
 #   TEST262_ARTIFACT_ROOT  parent directory for unique run directories
 #   TEST262_OUT_ARTIFACT   full run output override. Samples stay in their run directory.
+#   TEST262_BASELINE_EVIDENCE  prior test262_evidence.jsonl or pass set to enforce before publication
 #   TEST262_RUNNER_BIN     explicit runner, otherwise the sibling of FRANKENCTL_BIN
 #                          or the release binary under CARGO_TARGET_DIR (default target)
 #   TEST262_WORKER_COUNT   runner worker threads (default: 8)
@@ -105,6 +106,7 @@ log "runner exit=$runner_rc, log=$RUN_LOG"
 test262_verify_tree "$SUITE_PATH" "$PINNED_COMMIT" || refuse "corpus changed during execution"
 
 GENERATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+RATCHET="$SCRIPT_DIR/run_test262_ratchet_gate.sh" \
 RUN_LOG="$RUN_LOG" RUNNER_RC="$runner_rc" RUNNER_BIN="$RUNNER_BIN" PROFILE="$PROFILE" PINS="$PINS" WAIVERS="$WAIVERS" \
 SUITE_PATH="$SUITE_PATH" GENERATED_UTC="$GENERATED_UTC" \
 PINNED_COMMIT="$PINNED_COMMIT" SAMPLE_COUNT="$SAMPLE_COUNT" \
@@ -113,7 +115,7 @@ python3 <<'PY' || refuse "incomplete or inconsistent measurement, see $RUN_LOG"
 from collections import Counter
 from fnmatch import fnmatchcase
 from pathlib import Path
-import hashlib, json, os, re, tempfile, tomllib
+import hashlib, json, os, re, subprocess, tempfile, tomllib
 
 def require(condition, detail):
     if not condition:
@@ -253,6 +255,11 @@ files = sorted(name for p in tests.rglob("*.js") if p.is_file()
 expected = set(variant_ids(tests, files))
 require(observed_ids == expected, f"expected {len(expected)} cases for {len(files)} files, "
         f"missing {sorted(expected - observed_ids)[:3]}, unexpected {sorted(observed_ids - expected)[:3]}")
+if baseline := os.environ.get("TEST262_BASELINE_EVIDENCE"):
+    # Compare only after the actual source variants, gate events, case
+    # executions and totals agree. A lost test must not replace the last run.
+    checked = subprocess.run(["bash", os.environ["RATCHET"], baseline, root / "test262_evidence.jsonl"])
+    require(checked.returncode == 0, "Test262 pass-set check failed")
 pass_rate_millionths = passed * 1_000_000 // total
 with open(os.environ["RUNNER_BIN"], "rb") as runner:
     runner_hash = hashlib.file_digest(runner, "sha256").hexdigest()

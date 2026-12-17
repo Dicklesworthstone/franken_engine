@@ -9,15 +9,6 @@ impl InterpreterCore {
     /// Retain candidates in source discovery order. Namespace keys are sorted
     /// after values are captured, because an earlier getter may mutate a later
     /// candidate. The temporary deduplication index is released after scanning.
-    pub(super) fn collect_cjs_export_names(
-        &mut self,
-        specifier: &str,
-        statements: &mut [Statement],
-    ) -> Result<(), InterpreterError> {
-        self.collect_cjs_export_names_with_summary(specifier, statements)
-            .map(|_| ())
-    }
-
     pub(super) fn collect_cjs_export_names_with_summary(
         &mut self,
         specifier: &str,
@@ -130,6 +121,26 @@ impl InterpreterCore {
             peak_temp_bytes,
             export_names,
         })
+    }
+
+    /// A summary cannot express the exact point where a tight budget fails
+    /// between two names. Prove the whole scan fits even if all retained
+    /// names and peak scratch coexist. Otherwise run the original visitor
+    /// so the error, partial work and retained prefix remain identical.
+    pub(super) fn cjs_export_scan_fits(
+        &self,
+        summary: &super::native_program_cache::CjsExportScanSummary,
+    ) -> bool {
+        let Some(end) = self.instructions_executed.checked_add(summary.work_charges) else {
+            return false;
+        };
+        let bytes = summary
+            .export_names
+            .iter()
+            .fold(summary.peak_temp_bytes, |total, name| {
+                total.saturating_add(Self::module_local_binding_export_bytes(name))
+            });
+        end <= self.config.instruction_budget && self.check_temporary_memory_budget(bytes).is_ok()
     }
 
     /// Replay the exact work charges, peak temporary memory admission, and

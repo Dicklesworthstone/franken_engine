@@ -14269,6 +14269,36 @@ impl InterpreterCore {
         })
     }
 
+    // Derive the cache identity and the cold compiler inputs from the
+    // same live cell. A module record cannot grant ambient authority or
+    // choose the provenance of an effect.
+    fn module_lowering_context(
+        &self,
+        is_cjs: bool,
+        annotations: Option<Vec<crate::lowering_pipeline::TypedHostcallAnnotation>>,
+    ) -> LoweringContext {
+        let grant = if self.config.process_shape_read_allowed {
+            AmbientAuthorityGrant::TrustedProcessShape
+        } else {
+            AmbientAuthorityGrant::DenyAll
+        };
+        let mut context =
+            LoweringContext::new(&self.trace_id, "module-import", "baseline_interpreter")
+                .with_ambient_authority_grant(grant)
+                .with_host_io_exception_provenance(self.filesystem_exception_provenance())
+                .with_typed_hostcall_annotations(annotations);
+        if is_cjs {
+            context = context.with_authenticated_commonjs_runtime_bindings();
+        }
+        if self.module_resolver.is_some() {
+            context.with_preserved_runtime_module_loads()
+        } else if !is_cjs && self.config.module_root.is_some() {
+            context.with_preserved_runtime_esm_core_imports()
+        } else {
+            context
+        }
+    }
+
     pub(super) fn load_module_resolved(
         &mut self,
         module: &Ir3Module,
@@ -14554,13 +14584,50 @@ impl InterpreterCore {
             crate::lowering_pipeline::native_runtime_module_source_bytes(native)
                 .map(|bytes| (native, bytes))
         });
-        let ambient_grant = if self.config.process_shape_read_allowed {
-            AmbientAuthorityGrant::TrustedProcessShape
-        } else {
-            AmbientAuthorityGrant::DenyAll
-        };
         let allow_native_reuse = !self.config.disable_persistent_native_cache;
         let factory = native_provider.filter(|_| native_path || native_factory.is_some());
+        let delivered_goal = delivered.as_ref().map(|source| {
+            if source.record.syntax == ModuleSyntax::CommonJs {
+                ParseGoal::Script
+            } else {
+                ParseGoal::Module
+            }
+        });
+        // Only first compilation is reusable. Every request above has
+        // already resolved, authenticated and authorized the current bytes.
+        // A hit still enters the common IFC, retention and linking path.
+        #[cfg(target_os = "linux")]
+        let prepared = if allow_native_reuse
+            && native_provider.is_none()
+            && let Some(source) = delivered.as_ref()
+            && let Some(goal) = delivered_goal
+            && let Some(store) = self
+                .module_resolver
+                .as_ref()
+                .and_then(|installed| installed.resolver.prepared_modules.as_ref())
+        {
+            let context = self.module_lowering_context(
+                goal == ParseGoal::Script,
+                delivered_typed_hostcall_annotations.clone(),
+            );
+            store.slot(
+                resolved,
+                &source.record.source,
+                goal,
+                &self.config.module_parser_options,
+                &context,
+                import_bound.is_some(),
+            )
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let restored = prepared
+            .as_ref()
+            .and_then(|slot| slot.load(resolved))
+            .filter(|program| self.cjs_export_scan_fits(&program.cjs_scan_summary));
+        #[cfg(not(target_os = "linux"))]
+        let restored: Option<native_program_cache::CompiledNativeProgram> = None;
         let (is_cjs, compiled) = if let (Some(native), Some(delivered_native)) =
             (factory, delivered.as_ref())
         {
@@ -14588,22 +14655,7 @@ impl InterpreterCore {
                 .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
 
             let lowering_ctx =
-                LoweringContext::new(&self.trace_id, "module-import", "baseline_interpreter")
-                    .with_ambient_authority_grant(ambient_grant)
-                    .with_host_io_exception_provenance(self.filesystem_exception_provenance())
-                    .with_typed_hostcall_annotations(delivered_typed_hostcall_annotations);
-            let lowering_ctx = if is_cjs {
-                lowering_ctx.with_authenticated_commonjs_runtime_bindings()
-            } else {
-                lowering_ctx
-            };
-            let lowering_ctx = if self.module_resolver.is_some() {
-                lowering_ctx.with_preserved_runtime_module_loads()
-            } else if !is_cjs && self.config.module_root.is_some() {
-                lowering_ctx.with_preserved_runtime_esm_core_imports()
-            } else {
-                lowering_ctx
-            };
+                self.module_lowering_context(is_cjs, delivered_typed_hostcall_annotations);
 
             let cache_key = native_program_cache::NativeProgramKey::for_authenticated_factory(
                 native,
@@ -14616,6 +14668,7 @@ impl InterpreterCore {
             let compiled = match cache_key
                 .as_ref()
                 .and_then(|key| native_program_cache::get(key, allow_native_reuse))
+                .filter(|program| !is_cjs || self.cjs_export_scan_fits(&program.cjs_scan_summary))
             {
                 Some(compiled) => {
                     if is_cjs {
@@ -14717,13 +14770,16 @@ impl InterpreterCore {
                 }
             };
             (is_cjs, compiled)
+        } else if let Some(compiled) = restored {
+            let is_cjs = delivered_goal == Some(ParseGoal::Script);
+            if is_cjs {
+                self.replay_cjs_export_scan_summary(resolved, &compiled.cjs_scan_summary)
+                    .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
+            }
+            (is_cjs, compiled)
         } else {
-            let declared_goal = match delivered.as_ref() {
-                Some(delivered) => Some(if delivered.record.syntax == ModuleSyntax::CommonJs {
-                    ParseGoal::Script
-                } else {
-                    ParseGoal::Module
-                }),
+            let declared_goal = match delivered_goal {
+                Some(goal) => Some(goal),
                 None => match self.file_module_parse_goal(resolved, load_kind) {
                     Ok(goal) => goal,
                     Err(error) => {
@@ -14856,33 +14912,15 @@ impl InterpreterCore {
                     );
                 }
             };
-            if is_cjs {
-                self.collect_cjs_export_names(resolved, &mut syntax_tree.body)
-                    .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
-            }
+            let cjs_scan_summary = if is_cjs {
+                self.collect_cjs_export_names_with_summary(resolved, &mut syntax_tree.body)
+                    .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?
+            } else {
+                native_program_cache::CjsExportScanSummary::default()
+            };
             let mut ir0 = Ir0Module::from_module_file(syntax_tree, resolved);
             ir0.script_strict = Some(parse_goal == ParseGoal::Module || source_has_use_strict);
-            // Dependencies execute in this same admitted cell. Preserve its
-            // explicit process-shape grant and effective host/replay provenance
-            // instead of lowering every dependency under fresh deny-all/unknown
-            // defaults. No module record or source text can widen these settings.
-            let lowering_ctx =
-                LoweringContext::new(&self.trace_id, "module-import", "baseline_interpreter")
-                    .with_ambient_authority_grant(ambient_grant)
-                    .with_host_io_exception_provenance(self.filesystem_exception_provenance())
-                    .with_typed_hostcall_annotations(typed_hostcall_annotations);
-            let lowering_ctx = if is_cjs {
-                lowering_ctx.with_authenticated_commonjs_runtime_bindings()
-            } else {
-                lowering_ctx
-            };
-            let lowering_ctx = if self.module_resolver.is_some() {
-                lowering_ctx.with_preserved_runtime_module_loads()
-            } else if !is_cjs && self.config.module_root.is_some() {
-                lowering_ctx.with_preserved_runtime_esm_core_imports()
-            } else {
-                lowering_ctx
-            };
+            let lowering_ctx = self.module_lowering_context(is_cjs, typed_hostcall_annotations);
             // bd-j8f7q: a bounded importer's module bounds its own imports
             // too.
             let lowered = crate::lowering_pipeline::lower_ir0_to_ir3_with_hash(
@@ -14924,8 +14962,12 @@ impl InterpreterCore {
                 ir3_hash,
                 flow_ceiling,
                 static_bounded_ceiling,
-                cjs_scan_summary: native_program_cache::CjsExportScanSummary::default(),
+                cjs_scan_summary,
             };
+            #[cfg(target_os = "linux")]
+            if let Some(slot) = prepared {
+                let _ = slot.store(&compiled);
+            }
             (is_cjs, compiled)
         };
         if let Err(refusal) =

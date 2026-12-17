@@ -1,4 +1,4 @@
-//! Bounded reuse of successfully lowered, engine-owned module factories.
+//! Bounded reuse of successfully lowered module programs.
 //!
 //! Only immutable code, its digest, static flow ceilings and deterministic
 //! CommonJS export scan summaries cross realm or process boundaries. Live exports, closures,
@@ -6,7 +6,9 @@
 //! import-flow checks, CommonJS export work/memory charges and the full
 //! per-realm memory charge still run on every load. A miss, poisoned lock,
 //! tampered/corrupt disk envelope, disabled cache, or oversized program falls
-//! back cleanly to normal lowering.
+//! back cleanly to normal lowering. Delivered application dependencies
+//! use the same packed codec but a separate, authenticated, bounded store.
+//! They never enter the process-wide native factory cache.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -38,6 +40,197 @@ const PERSISTENT_HEADER_LEN: usize = 12 + 32 + 32 + 8;
 const PERSISTENT_CACHE_SCHEMA_VERSION: &str = "franken-engine.native-ir3-cache.v3.ir3-hash";
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One host-installed capability. Keep both the descriptor and secret out
+/// of serialized execution configuration, guest state, logs and replay.
+#[cfg(target_os = "linux")]
+pub(crate) struct PreparedModuleStore {
+    directory: fs::File,
+    secret: zeroize::Zeroizing<[u8; 32]>,
+    image: [u64; 7],
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedModuleStore {
+    pub(crate) fn open(directory: &Path, secret: zeroize::Zeroizing<[u8; 32]>) -> Option<Self> {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let directory = fs::File::from(
+            open(
+                directory,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?,
+        );
+        // Scope to the running worker as well as the supervisor. Replacing
+        // an installed binary cannot relabel code in an older process.
+        let exe = fs::metadata("/proc/self/exe").ok()?;
+        let store = Self {
+            directory,
+            secret,
+            image: [
+                exe.dev(),
+                exe.ino(),
+                exe.len(),
+                exe.ctime() as u64,
+                exe.ctime_nsec() as u64,
+                exe.mtime() as u64,
+                exe.mtime_nsec() as u64,
+            ],
+        };
+        store.private_directory().then_some(store)
+    }
+
+    fn private_directory(&self) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        self.directory.metadata().is_ok_and(|meta| {
+            meta.is_dir()
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o7777 == 0o700
+        })
+    }
+
+    pub(super) fn slot(
+        self: &Arc<Self>,
+        resolved: &str,
+        source: &str,
+        goal: crate::ast::ParseGoal,
+        parser: &crate::parser::ParserOptions,
+        context: &LoweringContext,
+        bounded: bool,
+    ) -> Option<PreparedModuleSlot> {
+        // Small files cost less to lower than to restore. Never use an
+        // unverified resolver digest in place of the actual prepared bytes.
+        if source.len() < crate::module_resolver::ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES
+            || !self.private_directory()
+        {
+            return None;
+        }
+        let inputs = serde_json::to_vec(&(
+            "franken-engine.prepared-module.v1",
+            self.image,
+            IrSchemaVersion::CURRENT,
+            resolved,
+            ContentHash::compute(source.as_bytes()),
+            goal,
+            parser,
+            NativeProgramKey::semantic_context_hash(context)?,
+            bounded,
+        ))
+        .ok()?;
+        Some(PreparedModuleSlot {
+            store: Arc::clone(self),
+            digest: ContentHash::compute(&inputs),
+        })
+    }
+}
+
+/// Sixteen fixed slots bound persistent application code to 128 MiB.
+/// A collision or concurrent replacement costs a cold compilation.
+#[cfg(target_os = "linux")]
+pub(super) struct PreparedModuleSlot {
+    store: Arc<PreparedModuleStore>,
+    digest: ContentHash,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedModuleSlot {
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    const HEADER: usize = 64;
+
+    fn path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd as _;
+
+        let fd = self.store.directory.as_raw_fd();
+        let slot = self.digest.as_bytes()[0] % 16;
+        PathBuf::from(format!("/proc/self/fd/{fd}/dependency-v1-{slot:02x}.ir3"))
+    }
+
+    fn private_file(meta: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        meta.is_file()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o7777 == 0o600
+            && meta.nlink() == 1
+            && meta.len() <= Self::LIMIT
+    }
+
+    fn authenticate(&self, bytes: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
+        use hmac::Mac as _;
+
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&*self.store.secret).ok()?;
+        mac.update(b"franken-engine.prepared-module.payload.v1\0");
+        mac.update(self.digest.as_bytes());
+        mac.update(bytes);
+        Some(mac)
+    }
+
+    pub(super) fn load(&self, resolved: &str) -> Option<CompiledNativeProgram> {
+        use hmac::Mac as _;
+        use rustix::fs::{Mode, OFlags, open};
+
+        let mut file = fs::File::from(
+            open(
+                self.path(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?,
+        );
+        let meta = file.metadata().ok()?;
+        if !Self::private_file(&meta) || meta.len() <= Self::HEADER as u64 {
+            return None;
+        }
+        let mut header = [0; Self::HEADER];
+        file.read_exact(&mut header).ok()?;
+        if &header[..32] != self.digest.as_bytes() {
+            return None;
+        }
+        let mut bytes = vec![0; meta.len() as usize - Self::HEADER];
+        file.read_exact(&mut bytes).ok()?;
+        if file.read(&mut [0]).ok()? != 0 {
+            return None;
+        }
+        // Authenticate before interpreting a single length, instruction
+        // or flow label. A checksum supplied with the file cannot do this.
+        self.authenticate(&bytes)?
+            .verify_slice(&header[32..])
+            .ok()?;
+        let program = decode_payload(&bytes)?;
+        (program.module.header.source_label == resolved
+            && program.module.content_hash() == program.ir3_hash)
+            .then_some(program)
+    }
+
+    pub(super) fn store(&self, program: &CompiledNativeProgram) -> Option<()> {
+        use hmac::Mac as _;
+
+        if !self.store.private_directory() || estimate_entry_bytes(program) > MAX_BYTES {
+            return None;
+        }
+        let path = self.path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if Self::private_file(&meta) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        let bytes = encode_payload(program)?;
+        if bytes.len() > Self::LIMIT as usize - Self::HEADER {
+            return None;
+        }
+        let tag = self.authenticate(&bytes)?.finalize().into_bytes();
+        let mut staged = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
+        staged.write_all(self.digest.as_bytes()).ok()?;
+        staged.write_all(&tag).ok()?;
+        staged.write_all(&bytes).ok()?;
+        staged.persist(&path).ok()?;
+        Some(())
+    }
+}
 
 /// Deterministic CommonJS export-scan work/memory/name summary captured during
 /// initial native factory lowering so zero-parse cache hits reproduce exact
@@ -1029,6 +1222,109 @@ mod tests {
             static_bounded_ceiling: None,
             cjs_scan_summary: CjsExportScanSummary::default(),
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn prepared_dependency_binds_exact_inputs_and_rejects_substituted_code() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mode = |path: &Path, access| {
+            fs::set_permissions(path, fs::Permissions::from_mode(access)).unwrap();
+        };
+        mode(root, 0o700);
+        let open = |key| PreparedModuleStore::open(root, zeroize::Zeroizing::new([key; 32]));
+        let store = Arc::new(open(31).unwrap());
+        let source = include_str!("../lowering_pipeline/events_module.js");
+        let goal = ParseGoal::Script;
+        let parser = ParserOptions::default();
+        let ctx = context()
+            .with_authenticated_commonjs_runtime_bindings()
+            .with_preserved_runtime_module_loads();
+        let label = "captured:events";
+        let slot = store
+            .slot(label, source, goal, &parser, &ctx, false)
+            .unwrap();
+        assert!(slot.load(label).is_none());
+        let tree =
+            crate::lowering_pipeline::native_runtime_module_tree(NativeBuiltinModule::Events)
+                .unwrap();
+        let mut input = Ir0Module::from_module_file(tree, label);
+        input.script_strict = Some(false);
+        let (lowered, ir3_hash) =
+            crate::lowering_pipeline::lower_ir0_to_ir3_with_hash(&input, &ctx, false).unwrap();
+        let original = CompiledNativeProgram {
+            module: Arc::new(lowered.ir3),
+            ir3_hash,
+            flow_ceiling: crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
+                &lowered.ir2,
+                ctx.host_io_exception_provenance,
+            ),
+            static_bounded_ceiling: None,
+            cjs_scan_summary: CjsExportScanSummary::default(),
+        };
+        slot.store(&original).unwrap();
+        let hit = slot.load(label).unwrap();
+        assert_eq!(hit.module, original.module);
+        assert_eq!(hit.flow_ceiling, original.flow_ceiling);
+        assert_eq!(hit.ir3_hash, ir3_hash);
+        assert!(slot.load("captured:other").is_none());
+        let path = slot.path();
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+        let mut tight = parser.clone();
+        tight.budget.max_token_count = 64;
+        let grant = ctx
+            .clone()
+            .with_ambient_authority_grant(AmbientAuthorityGrant::TrustedProcessShape);
+        for changed in [
+            store.slot("captured:other", source, goal, &parser, &ctx, false),
+            store.slot(label, &format!("{source}\n"), goal, &parser, &ctx, false),
+            store.slot(label, source, ParseGoal::Module, &parser, &ctx, false),
+            store.slot(label, source, goal, &tight, &ctx, false),
+            store.slot(label, source, goal, &parser, &grant, false),
+            store.slot(label, source, goal, &parser, &ctx, true),
+        ] {
+            let changed = changed.unwrap();
+            assert_ne!(changed.digest, slot.digest);
+            assert!(changed.load(label).is_none());
+        }
+        let other = Arc::new(open(97).unwrap());
+        let other_slot = other
+            .slot(label, source, goal, &parser, &ctx, false)
+            .unwrap();
+        assert!(other_slot.load(label).is_none());
+        for index in [0, 32, 64, raw.len() - 1] {
+            let mut changed = raw.clone();
+            changed[index] ^= 1;
+            fs::write(&path, changed).unwrap();
+            assert!(slot.load(label).is_none());
+        }
+        fs::write(&path, &raw[..raw.len() - 1]).unwrap();
+        assert!(slot.load(label).is_none());
+        fs::write(&path, [&raw[..], &[0]].concat()).unwrap();
+        assert!(slot.load(label).is_none());
+        slot.store(&original).unwrap();
+        assert!(slot.load(label).is_some());
+        mode(&path, 0o644);
+        assert!(slot.load(label).is_none());
+        assert!(slot.store(&original).is_none());
+        mode(&path, 0o600);
+        fs::hard_link(&path, root.join("alias")).unwrap();
+        assert!(slot.load(label).is_none());
+        assert!(slot.store(&original).is_none());
+        let link = root.join("link");
+        symlink(root, &link).unwrap();
+        assert!(PreparedModuleStore::open(&link, zeroize::Zeroizing::new([31; 32])).is_none());
+        mode(root, 0o755);
+        assert!(open(31).is_none());
+        assert!(
+            store
+                .slot(label, source, goal, &parser, &ctx, false)
+                .is_none()
+        );
     }
 
     #[test]

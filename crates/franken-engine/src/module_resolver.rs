@@ -3319,6 +3319,10 @@ pub struct ExecutionModuleResolver {
     source_locations: Arc<BTreeMap<String, ModuleSourceLocation>>,
     frozen_policy: Option<CapabilityPolicyHook>,
     replay_cursor: Option<Arc<Mutex<ModuleReplayCursor>>>,
+    // Installed separately by the trusted embedder. Neither the source
+    // resolver nor the guest can supply instructions or choose a store.
+    #[cfg(target_os = "linux")]
+    pub(crate) prepared_modules: Option<Arc<crate::baseline_interpreter::PreparedModuleStore>>,
 }
 
 struct ExecutionModulePolicy<'a>(&'a dyn ModulePolicyHook);
@@ -3370,6 +3374,9 @@ impl ModuleSourceLocation {
 }
 
 impl ExecutionModuleResolver {
+    /// Avoid the fixed cost of persistent compilation for small dependencies.
+    pub const MIN_PREPARED_SOURCE_BYTES: usize = 8192;
+
     /// Opt in to deterministic replay using a serializable, immutable policy.
     /// Generic policy hooks remain supported by new(), without capture export.
     pub fn new_replayable(
@@ -3384,6 +3391,8 @@ impl ExecutionModuleResolver {
             source_locations: Arc::default(),
             frozen_policy: Some(policy),
             replay_cursor: None,
+            #[cfg(target_os = "linux")]
+            prepared_modules: None,
         }
     }
 
@@ -3471,6 +3480,8 @@ impl ExecutionModuleResolver {
             source_locations: Arc::clone(&self.source_locations),
             frozen_policy: self.frozen_policy.clone(),
             replay_cursor: self.replay_cursor.clone(),
+            #[cfg(target_os = "linux")]
+            prepared_modules: None,
         };
         Ok((resolver, capture))
     }
@@ -3509,6 +3520,26 @@ impl ExecutionModuleResolver {
             source_locations: Arc::default(),
             frozen_policy: None,
             replay_cursor: None,
+            #[cfg(target_os = "linux")]
+            prepared_modules: None,
+        }
+    }
+
+    /// Allow the interpreter to reuse its own authenticated dependency
+    /// compilation after live source resolution. The embedder supplies a
+    /// private, guest-inaccessible directory and a secret scoped to the
+    /// approved project, executable and frozen graph. Never attach these
+    /// inputs to a recording or replay session.
+    #[cfg(target_os = "linux")]
+    pub fn install_prepared_module_store(
+        &mut self,
+        directory: &std::path::Path,
+        key: zeroize::Zeroizing<[u8; 32]>,
+    ) {
+        if self.frozen_policy.is_none() && self.replay_cursor.is_none() {
+            self.prepared_modules =
+                crate::baseline_interpreter::PreparedModuleStore::open(directory, key)
+                    .map(Arc::new);
         }
     }
 
@@ -3545,6 +3576,8 @@ impl ExecutionModuleResolver {
             source_locations: Arc::clone(&self.source_locations),
             frozen_policy: self.frozen_policy.clone(),
             replay_cursor: self.replay_cursor.clone(),
+            #[cfg(target_os = "linux")]
+            prepared_modules: self.prepared_modules.clone(),
         }
     }
 

@@ -104,6 +104,8 @@ mod legacy_regexp;
 mod module_integrity;
 mod module_linking;
 mod native_program_cache;
+#[cfg(target_os = "linux")]
+pub(crate) use native_program_cache::PreparedModuleStore;
 mod wasm_filesystem;
 mod wasm_global;
 mod wasm_modules;

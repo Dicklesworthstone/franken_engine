@@ -871,6 +871,54 @@ fn ordinary_reference_leaves_preserve_identifier_grammar_and_recursion_witnesses
 }
 
 #[test]
+fn literal_leaves_preserve_grammar_code_units_and_recursion_witnesses() {
+    let tree = parse_script(
+        r#"take('', "🦀 café // , => ? :", 'a' + 'b', "c".length, '\ud800', 0, 9223372036854775807, -0, 010, 1_234)"#,
+    );
+    let Expression::Call { arguments, .. } = first_expr(&tree) else {
+        panic!("expected a call");
+    };
+    assert_eq!(arguments.len(), 10);
+    assert_eq!(arguments[0], Expression::StringLiteral(JsString::empty()));
+    assert_eq!(
+        arguments[1],
+        Expression::StringLiteral("🦀 café // , => ? :".into())
+    );
+    assert!(matches!(
+        arguments[2],
+        Expression::Binary {
+            operator: BinaryOperator::Add,
+            ..
+        }
+    ));
+    assert!(matches!(arguments[3], Expression::Member { .. }));
+    assert_eq!(
+        arguments[4],
+        Expression::StringLiteral(JsString::from_code_units(&[0xd800]))
+    );
+    assert_eq!(arguments[5], Expression::NumericLiteral(0));
+    assert_eq!(arguments[6], Expression::NumericLiteral(i64::MAX));
+    assert_eq!(arguments[7], Expression::FloatLiteral((-0.0_f64).to_bits()));
+    assert_eq!(arguments[8], Expression::NumericLiteral(8));
+    assert_eq!(arguments[9], Expression::NumericLiteral(1234));
+    for source in ["!'ok'", "!123"] {
+        let err = parse_with_recursion_limit(source, 1).expect_err(source);
+        assert_eq!(err.code, ParseErrorCode::BudgetExceeded);
+        let witness = err.witness.expect("depth witness");
+        assert_eq!(witness.budget_kind, Some(ParseBudgetKind::RecursionDepth));
+        assert_eq!(witness.max_recursion_observed, 2);
+        parse_with_recursion_limit(source, 2).expect("exact depth");
+    }
+    for source in ["take(010)", r"take('\1')", "take(1__2)", "take('a\nb')"] {
+        let err = CanonicalEs2020Parser
+            .parse(source, ParseGoal::Module)
+            .expect_err(source);
+        assert_eq!(err.code, ParseErrorCode::InvalidSyntax, "{source}");
+        assert!(err.span.is_some(), "{source}");
+    }
+}
+
+#[test]
 fn expression_markers_preserve_nested_precedence_and_list_boundaries() {
     let tree =
         parse_script("write = x => x ? format('=>?//,=', x) : fallback(x); // ignored = ? => ,");
@@ -8788,6 +8836,72 @@ fn split_top_level_commas_reads_a_leading_equals_regex() {
     // there, whose `,` does not split.
     assert_eq!(split_top_level_commas("/=/g, ''"), vec!["/=/g", " ''"]);
     assert_eq!(split_top_level_commas("a, /=,/"), vec!["a", " /=,/"]);
+}
+
+#[test]
+fn list_regex_boundaries_follow_complete_tokens_and_keep_division() {
+    for (first, second) in [
+        ("key in /a,b/g", " 3"),
+        (".../a,b/g.exec('a,b')", " 5"),
+        ("key instanceof /[\\/,]/", " true"),
+        ("n++ / 2", " /[,]/.test(',')"),
+        ("x.return / 3", " 5 / 2"),
+        ("x?.in / 3", " 5 / 2"),
+        ("λreturn / 3", " 5 / 2"),
+        ("/a,b/ / 2", " 6 / 3"),
+        ("`${/a,b/.source}`", " /[,]/u"),
+        ("1. / 2", " 5 / 2"),
+    ] {
+        let list = format!("{first},{second}");
+        assert_eq!(split_top_level_commas(&list), [first, second], "{list}");
+    }
+
+    let tree = parse_script("emit(key in /a,b/g, .../a,b/g.exec('a,b'), x.return / 3, 5 / 2)");
+    let Expression::Call { arguments, .. } = first_expr(&tree) else {
+        panic!("expected a call");
+    };
+    let [
+        Expression::Binary {
+            operator: BinaryOperator::In,
+            right,
+            ..
+        },
+        Expression::SpreadElement(spread),
+        Expression::Binary {
+            operator: BinaryOperator::Divide,
+            left,
+            ..
+        },
+        Expression::Binary {
+            operator: BinaryOperator::Divide,
+            ..
+        },
+    ] = arguments.as_slice()
+    else {
+        panic!("expected four intact arguments, got {arguments:?}");
+    };
+    assert!(
+        matches!(right.as_ref(), Expression::RegExpLiteral { pattern, flags }
+        if pattern == "a,b" && flags == "g")
+    );
+    assert!(matches!(spread.as_ref(), Expression::Call { .. }));
+    assert!(matches!(left.as_ref(), Expression::Member { .. }));
+}
+
+#[test]
+fn list_regex_scanning_leaves_invalid_flags_to_early_errors() {
+    for source in [
+        "emit(key in /a,b/gg, 3)",
+        "emit(.../a,b/uv.exec(s), 5)",
+        "emit(/a,b/π.source, 5)",
+        "emit(/a,b/\\u0067, 5)",
+    ] {
+        let error = CanonicalEs2020Parser
+            .parse(source, ParseGoal::Script)
+            .expect_err(source);
+        assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+        assert!(error.span.is_some(), "{source}");
+    }
 }
 
 // -----------------------------------------------------------------------

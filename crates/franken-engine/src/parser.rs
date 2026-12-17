@@ -2962,12 +2962,25 @@ fn merge_logical_lines_slash_starts_regex(
     match last_significant {
         None => true,
         Some('+' | '-') if slash_follows_postfix_update(before_slash) => false,
+        Some('.') => before_slash.trim_end().ends_with("..."),
         Some(
             '(' | '{' | '[' | ',' | ';' | ':' | '=' | '!' | '?' | '&' | '|' | '^' | '~' | '*' | '%'
             | '+' | '-' | '<' | '>' | '/',
         ) => true,
         Some(ch) if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' => {
+            // An IdentifierName used as a property is an operand, even for
+            // keywords like x.return and x?.in. The line scanners can also
+            // supply only the ASCII suffix of a longer Unicode identifier.
             merge_logical_lines_keyword_allows_regex(trailing_identifier)
+                && !before_slash
+                    .trim_end()
+                    .strip_suffix(trailing_identifier)
+                    .is_some_and(|head| {
+                        let prefix = head.trim_end();
+                        (prefix.ends_with('.') && !prefix.ends_with("..."))
+                            || prefix.ends_with('#')
+                            || head.chars().next_back().is_some_and(is_identifier_continue)
+                    })
         }
         _ => false,
     }
@@ -7662,6 +7675,17 @@ fn parse_expression_inner(
     if is_unescaped_identifier(expression) && !is_disallowed_module_binding_name(expression) {
         return Ok(Expression::Identifier(expression.to_owned()));
     }
+    // These two leaves cannot contain a top-level operator. Signs (notably
+    // -0), legacy leading zeroes, escapes and compound expressions still
+    // go through the full grammar and its contextual early errors.
+    if let Some(value) = unescaped_string_literal(expression) {
+        return Ok(Expression::StringLiteral(value));
+    }
+    if matches!(expression.as_bytes(), [b'0'] | [b'1'..=b'9', ..])
+        && let Ok(value) = expression.parse::<i64>()
+    {
+        return Ok(Expression::NumericLiteral(value));
+    }
 
     let expression = strip_trailing_line_comment(expression).trim_end();
     if expression.is_empty() {
@@ -7757,14 +7781,12 @@ fn parse_expression_inner(
         // The flags are every IdentifierPart after the slash, so malformed
         // flags are an early error whatever follows (`/a/instanceof R`,
         // bd-9vouw.406); the literal's own check reports them.
-        let mut seen_flags = String::new();
-        let flags_well_formed = flags.chars().all(|flag| {
-            let fresh = "dgimsuvy".contains(flag) && !seen_flags.contains(flag);
-            seen_flags.push(flag);
-            fresh
-        }) && !(flags.contains('u') && flags.contains('v'));
+        let flags_well_formed =
+            flags.bytes().enumerate().all(|(i, flag)| {
+                b"dgimsuvy".contains(&flag) && !flags.as_bytes()[..i].contains(&flag)
+            }) && !(flags.contains('u') && flags.contains('v'));
         if tail.is_empty() || !flags_well_formed {
-            return regexp_literal_expression(pattern, flags, span, context);
+            return regexp_literal_expression(pattern.to_owned(), flags.to_owned(), span, context);
         }
         // A top-level binary operator after the chain binds looser than it
         // (`/ab/.source || []`, `/a/.source + [1]`); the binary scanner skips
@@ -12304,45 +12326,17 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut depth_bracket: i64 = 0;
     let mut depth_brace: i64 = 0;
     let mut quotes = QuoteState::default();
-    let mut escaped = false;
-    // A regex literal (`/,/`) may contain commas and brackets; it is skipped
-    // with the same regex-vs-division rule the line merger uses.
-    let mut in_regex = false;
-    let mut regex_class = false;
-    // Every list this splits (arguments, elements, declarators) starts in
-    // expression position, as after a `,`: a leading `/=/` is a regex.
-    let mut last_significant: Option<char> = Some(',');
-    let mut trailing_identifier = String::new();
+    let mut regex_end = 0;
     let mut parts = Vec::with_capacity(4);
     let mut start = 0;
 
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let i = cursor;
+        let b = bytes[i];
+        cursor += 1;
         if quotes.active() {
             quotes.advance(s, i);
-            if !quotes.active() {
-                // The closed literal is an operand: a following `/` divides.
-                last_significant = Some(')');
-                trailing_identifier.clear();
-            }
-            continue;
-        }
-        if in_regex {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match b {
-                b'\\' => escaped = true,
-                b'[' => regex_class = true,
-                b']' => regex_class = false,
-                b'/' if !regex_class => {
-                    in_regex = false;
-                    // The literal is an operand: a following `/` divides.
-                    last_significant = Some(')');
-                    trailing_identifier.clear();
-                }
-                _ => {}
-            }
             continue;
         }
         match b {
@@ -12351,17 +12345,14 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
                 continue;
             }
             b'/' => {
-                let next = bytes.get(i + 1).map(|next| *next as char);
-                if !matches!(next, Some('/' | '*'))
-                    && merge_logical_lines_slash_starts_regex(
-                        last_significant,
-                        trailing_identifier.as_str(),
-                        next,
-                        &s[..i],
-                    )
+                // Ask the expression scanner only at a slash. In particular,
+                // "key in /a,b/" and ".../a,b/.exec(s)" contain no split.
+                // A slash directly after a complete literal divides it.
+                if (regex_end == 0 || !s[regex_end..i].trim().is_empty())
+                    && let Some(len) = regex_literal_len_at(s, i)
                 {
-                    in_regex = true;
-                    regex_class = false;
+                    regex_end = i + len;
+                    cursor = regex_end;
                     continue;
                 }
             }
@@ -12372,20 +12363,6 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
             b'{' => depth_brace += 1,
             b'}' => depth_brace -= 1,
             _ => {}
-        }
-        if !b.is_ascii_whitespace() {
-            let ch = b as char;
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
-                if !last_significant
-                    .is_some_and(|last| last.is_ascii_alphanumeric() || last == '_' || last == '$')
-                {
-                    trailing_identifier.clear();
-                }
-                trailing_identifier.push(ch);
-            } else {
-                trailing_identifier.clear();
-            }
-            last_significant = Some(ch);
         }
         if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 && b == b',' {
             parts.push(&s[start..i]);
@@ -12492,7 +12469,9 @@ fn parse_i64_numeric_literal(input: &str) -> Option<i64> {
         (false, input)
     };
 
-    if digits.is_empty() || !numeric_separators_are_valid(digits) {
+    if !digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || !numeric_separators_are_valid(digits)
+    {
         return None;
     }
 
@@ -12865,7 +12844,9 @@ fn parse_f64_numeric_literal(input: &str) -> Option<f64> {
 
     // Strip numeric separators
     let unsigned = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
-    if !numeric_separators_are_valid(unsigned) {
+    if !matches!(unsigned.as_bytes().first(), Some(b'0'..=b'9' | b'.'))
+        || !numeric_separators_are_valid(unsigned)
+    {
         return None;
     }
     let cleaned: String;
@@ -12877,9 +12858,7 @@ fn parse_f64_numeric_literal(input: &str) -> Option<f64> {
     };
 
     let body = digits_ref.strip_prefix(['-', '+']).unwrap_or(digits_ref);
-    if !body.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.')
-        || parse_i64_numeric_literal(digits_ref).is_some()
-    {
+    if parse_i64_numeric_literal(digits_ref).is_some() {
         return None;
     }
     // Decide the radix before looking for an exponent: e/E is a hex digit.
@@ -13012,10 +12991,30 @@ fn decode_legacy_decimal_escape(
     u16::try_from(value).ok()
 }
 
+/// A raw UTF-8 literal already has a well-formed ECMAScript string value.
+/// Only an escape can introduce a lone surrogate. A matching quote inside
+/// the text could instead close the first operand of a longer expression.
+fn unescaped_string_literal(input: &str) -> Option<JsString> {
+    let [delimiter @ (b'\'' | b'"'), inner @ .., end] = input.as_bytes() else {
+        return None;
+    };
+    if delimiter != end
+        || inner
+            .iter()
+            .any(|b| b == delimiter || matches!(b, b'\\' | b'\n' | b'\r'))
+    {
+        return None;
+    }
+    Some(JsString::from(&input[1..input.len() - 1]))
+}
+
 fn parse_quoted_expression_string(
     input: &str,
     legacy_mode: LegacyDecimalEscapeMode,
 ) -> Option<JsString> {
+    if let Some(value) = unescaped_string_literal(input) {
+        return Some(value);
+    }
     if input.len() < 2 {
         return None;
     }
@@ -13176,7 +13175,7 @@ fn parse_regexp_literal(input: &str) -> Option<(String, String)> {
     let input = input.trim();
     let (end, pattern, flags) = leading_regexp_literal(input)?;
     if input[end..].trim().is_empty() {
-        Some((pattern, flags))
+        Some((pattern.to_owned(), flags.to_owned()))
     } else {
         None
     }
@@ -13201,8 +13200,7 @@ fn regex_literal_len_at(expr: &str, slash: usize) -> Option<usize> {
     // No next-character check: in expression position `/=` opens a regex too.
     // After a spread `...` an operand starts (`[.../a/g[Symbol.matchAll](s)]`);
     // a single `.` before `/` is a member access or `1./2`.
-    if !before.ends_with("...")
-        && !closes_control_statement_head(before)
+    if !closes_control_statement_head(before)
         && !merge_logical_lines_slash_starts_regex(
             before.chars().next_back(),
             &before[identifier_start..],
@@ -13329,7 +13327,7 @@ fn closes_control_statement_head(before: &str) -> bool {
 }
 
 /// Return the byte end and components of a regex literal at the start of `input`.
-fn leading_regexp_literal(input: &str) -> Option<(usize, String, String)> {
+fn leading_regexp_literal(input: &str) -> Option<(usize, &str, &str)> {
     if !input.starts_with('/') {
         return None;
     }
@@ -13374,18 +13372,16 @@ fn leading_regexp_literal(input: &str) -> Option<(usize, String, String)> {
             // escape) after the slash; regexp_literal_early_error rejects any
             // that is not one of `dgimsuvy`, so `/./G` and `/./\u0067` are
             // SyntaxErrors rather than a literal followed by a name.
-            let mut flags = String::new();
             let mut end = i + 1;
             for (offset, fc) in rest.char_indices() {
                 if is_identifier_continue(fc) || fc == '\\' {
-                    flags.push(fc);
                     end = i + 1 + offset + fc.len_utf8();
                 } else {
                     // An operator, whitespace or punctuator ends the flags.
                     break;
                 }
             }
-            return Some((end, pattern.to_string(), flags));
+            return Some((end, pattern, &input[i + 1..end]));
         }
         i += 1;
     }

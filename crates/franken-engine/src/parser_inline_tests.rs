@@ -9716,8 +9716,24 @@ fn spread_only_object_literal() {
 
 #[test]
 fn spread_element_standalone() {
-    let tree = parse_script("...x");
-    match first_expr(&tree) {
+    // SpreadElement is a list production, never a standalone expression.
+    for source in ["...x", "(...x)", "a = ...x", "fn((...x))"] {
+        let error = CanonicalEs2020Parser
+            .parse(source, ParseGoal::Script)
+            .expect_err(source);
+        assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+        if source == "...x" {
+            assert_eq!(error.span, Some(SourceSpan::new(0, 4, 1, 1, 1, 5)));
+        }
+    }
+    let tree = parse_script("[...x]");
+    let Expression::ArrayLiteral(elements) = first_expr(&tree) else {
+        panic!("expected array literal");
+    };
+    let [Some(element)] = elements.as_slice() else {
+        panic!("expected one non-elided element");
+    };
+    match element {
         Expression::SpreadElement(inner) => {
             assert!(matches!(inner.as_ref(), Expression::Identifier(n) if n == "x"));
         }

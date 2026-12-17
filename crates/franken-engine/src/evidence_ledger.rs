@@ -541,13 +541,7 @@ impl EvidenceSigningIdentity {
         signed_epoch: SecurityEpoch,
     ) -> Result<EvidenceSignatureEnvelope, LedgerError> {
         self.validate_for_entry_epoch(signed_epoch)?;
-        let mut envelope = EvidenceSignatureEnvelope {
-            producer_id: self.producer_id.clone(),
-            key_provenance: self.key_provenance.clone(),
-            signed_epoch,
-            verification_key: self.verification_key(),
-            signature: Signature::from_bytes(SIGNATURE_SENTINEL),
-        };
+        let mut envelope = EvidenceSignatureEnvelope::unsigned_for(self, signed_epoch);
         let preimage = envelope.detached_signature_preimage(payload)?;
         envelope.signature = self.sign_preimage(&preimage);
         Ok(envelope)
@@ -821,6 +815,18 @@ pub fn derive_runtime_evidence_ledger_id(
 }
 
 impl EvidenceVerificationIdentity {
+    fn matches_envelope(&self, claimed: &EvidenceSignatureEnvelope) -> bool {
+        use subtle::ConstantTimeEq;
+
+        self.producer_id == claimed.producer_id
+            && self.key_provenance == claimed.key_provenance
+            && bool::from(
+                self.verification_key
+                    .as_bytes()
+                    .ct_eq(claimed.verification_key.as_bytes()),
+            )
+    }
+
     fn validate(&self) -> Result<(), LedgerError> {
         if self.producer_id.trim().is_empty() {
             return Err(LedgerError::SchemaValidationFailed {
@@ -1133,6 +1139,17 @@ impl EvidenceSignatureEnvelope {
         trusted_identity: &EvidenceVerificationIdentity,
         prepared_key: &PreparedVerificationKey,
     ) -> Result<(), LedgerError> {
+        self.verify_detached_preimage(trusted_identity, prepared_key, || {
+            self.detached_signature_preimage(payload)
+        })
+    }
+
+    fn verify_detached_preimage(
+        &self,
+        trusted_identity: &EvidenceVerificationIdentity,
+        prepared_key: &PreparedVerificationKey,
+        encode: impl FnOnce() -> Result<Vec<u8>, LedgerError>,
+    ) -> Result<(), LedgerError> {
         trusted_identity.validate()?;
         if prepared_key.raw() != &trusted_identity.verification_key {
             return Err(LedgerError::SchemaValidationFailed {
@@ -1141,25 +1158,20 @@ impl EvidenceSignatureEnvelope {
             });
         }
         self.validate_public_provenance()?;
-        let claimed_identity = EvidenceVerificationIdentity {
-            producer_id: self.producer_id.clone(),
-            key_provenance: self.key_provenance.clone(),
-            verification_key: self.verification_key.clone(),
-        };
-        if &claimed_identity != trusted_identity {
+        if !trusted_identity.matches_envelope(self) {
             return Err(LedgerError::SchemaValidationFailed {
                 reason: format!(
                     "detached evidence signer is not the trusted runtime identity: claimed {}/{}, \
                      trusted {}/{}",
-                    claimed_identity.producer_id,
-                    claimed_identity.key_provenance.key_id,
+                    self.producer_id,
+                    self.key_provenance.key_id,
                     trusted_identity.producer_id,
                     trusted_identity.key_provenance.key_id
                 ),
             });
         }
         prepared_key
-            .verify(&self.detached_signature_preimage(payload)?, &self.signature)
+            .verify(&encode()?, &self.signature)
             .map_err(|_| LedgerError::SchemaValidationFailed {
                 reason: format!(
                     "invalid detached evidence signature from producer: {}",
@@ -1599,10 +1611,7 @@ impl EvidenceEntry {
         trusted_identity: &EvidenceVerificationIdentity,
     ) -> Result<(), LedgerError> {
         let envelope = self.signed_envelope();
-        if envelope.producer_id != trusted_identity.producer_id
-            || envelope.key_provenance != trusted_identity.key_provenance
-            || envelope.verification_key != trusted_identity.verification_key
-        {
+        if !trusted_identity.matches_envelope(envelope) {
             return Err(LedgerError::SchemaValidationFailed {
                 reason: format!(
                     "evidence signer is not the trusted runtime identity: claimed {}/{}, trusted \
@@ -1810,6 +1819,13 @@ pub struct EvidenceChainReceipt {
     signed_envelope: EvidenceSignatureEnvelope,
 }
 
+/// A preimage can be reused only while the freshly sealed receipt is
+/// immutably borrowed. No cache reaches the mutable, portable receipt.
+struct ReceiptVerification<'a> {
+    receipt: &'a EvidenceChainReceipt,
+    freshly_signed: Option<Vec<u8>>,
+}
+
 impl EvidenceChainReceipt {
     fn validate_ledger_id(ledger_id: &str) -> Result<(), LedgerError> {
         if ledger_id.trim().is_empty() {
@@ -1821,26 +1837,31 @@ impl EvidenceChainReceipt {
     }
 
     fn compute_link_hash(
+        scratch: &mut Vec<u8>,
         ledger_id: &str,
         run_id: &str,
         sequence: u64,
         previous_chain_hash: Option<&str>,
         entry: &EvidenceEntry,
     ) -> Result<String, LedgerError> {
-        let payload = serde_json::to_vec(&(
-            EVIDENCE_CHAIN_LINK_DOMAIN,
-            EVIDENCE_CHAIN_RECEIPT_SCHEMA_VERSION,
-            ledger_id,
-            run_id,
-            sequence,
-            previous_chain_hash,
-            &entry.entry_id,
-            &entry.evidence_hash,
-        ))
+        scratch.clear();
+        serde_json::to_writer(
+            &mut *scratch,
+            &(
+                EVIDENCE_CHAIN_LINK_DOMAIN,
+                EVIDENCE_CHAIN_RECEIPT_SCHEMA_VERSION,
+                ledger_id,
+                run_id,
+                sequence,
+                previous_chain_hash,
+                &entry.entry_id,
+                &entry.evidence_hash,
+            ),
+        )
         .map_err(|error| LedgerError::SchemaValidationFailed {
             reason: format!("evidence chain link serialization failed: {error}"),
         })?;
-        Ok(ContentHash::compute(&payload).to_hex())
+        Ok(ContentHash::compute(scratch).to_hex())
     }
 
     fn signature_payload(&self) -> Result<Vec<u8>, LedgerError> {
@@ -1864,17 +1885,19 @@ impl EvidenceChainReceipt {
         entries: &[EvidenceEntry],
         authority: &EvidenceSigningAuthority,
     ) -> Result<Self, LedgerError> {
-        Self::issue_with_authority_inner(
+        let mut receipt = Self::assemble(
             ledger_id,
             first_sequence,
             previous_chain_hash,
             entries,
             authority,
             false,
-        )
+        )?;
+        receipt.seal(authority)?;
+        Ok(receipt)
     }
 
-    fn issue_with_authority_inner(
+    fn assemble(
         ledger_id: impl Into<String>,
         first_sequence: u64,
         previous_chain_hash: Option<&str>,
@@ -1903,6 +1926,7 @@ impl EvidenceChainReceipt {
             });
         }
         let mut links = Vec::with_capacity(entries.len());
+        let mut scratch = Vec::new();
         let mut entry_ids = BTreeSet::new();
         let mut sequence = first_sequence;
         let mut previous = previous_chain_hash.map(str::to_string);
@@ -1913,7 +1937,7 @@ impl EvidenceChainReceipt {
         });
 
         for entry in entries {
-            if !entry_ids.insert(entry.entry_id.clone()) {
+            if !entry_ids.insert(entry.entry_id.as_str()) {
                 return Err(LedgerError::DuplicateEntryId {
                     entry_id: entry.entry_id.clone(),
                 });
@@ -1940,11 +1964,17 @@ impl EvidenceChainReceipt {
             } else {
                 entry.verify_claimed_identity(&trusted_identity)?;
             }
-            let chain_hash =
-                Self::compute_link_hash(&ledger_id, &run_id, sequence, previous.as_deref(), entry)?;
+            let chain_hash = Self::compute_link_hash(
+                &mut scratch,
+                &ledger_id,
+                &run_id,
+                sequence,
+                previous.as_deref(),
+                entry,
+            )?;
             links.push(EvidenceChainLink {
                 sequence,
-                previous_chain_hash: previous.clone(),
+                previous_chain_hash: previous,
                 entry_id: entry.entry_id.clone(),
                 evidence_hash: entry.evidence_hash.clone(),
                 chain_hash: chain_hash.clone(),
@@ -1959,7 +1989,7 @@ impl EvidenceChainReceipt {
         }
 
         let head_chain_hash = previous.expect("non-empty batch always computes a chain head");
-        let mut receipt = Self {
+        Ok(Self {
             schema_version: EVIDENCE_CHAIN_RECEIPT_SCHEMA_VERSION.to_string(),
             ledger_id,
             run_id,
@@ -1969,10 +1999,30 @@ impl EvidenceChainReceipt {
                 authority.signing_identity(),
                 signed_epoch,
             ),
-        };
-        receipt.signed_envelope =
-            authority.sign_detached(&receipt.signature_payload()?, signed_epoch)?;
-        Ok(receipt)
+        })
+    }
+
+    fn seal(
+        &mut self,
+        authority: &EvidenceSigningAuthority,
+    ) -> Result<ReceiptVerification<'_>, LedgerError> {
+        let signer = authority.signing_identity();
+        signer.validate_for_entry_epoch(self.signed_envelope.signed_epoch)?;
+        let bytes = self
+            .signed_envelope
+            .detached_signature_preimage(&self.signature_payload()?)?;
+        self.signed_envelope.signature = signer.sign_preimage(&bytes);
+        Ok(ReceiptVerification {
+            receipt: self,
+            freshly_signed: Some(bytes),
+        })
+    }
+
+    fn for_verification(&self) -> ReceiptVerification<'_> {
+        ReceiptVerification {
+            receipt: self,
+            freshly_signed: None,
+        }
     }
 
     /// Verify this receipt against exact entries and externally supplied chain
@@ -1989,7 +2039,7 @@ impl EvidenceChainReceipt {
         trusted_identity.validate()?;
         let prepared_key =
             PreparedVerificationKey::prepare(trusted_identity.verification_key.clone());
-        self.verify_exact_batch_inner(
+        self.for_verification().verify_exact_batch(
             entries,
             trusted_identity,
             &prepared_key,
@@ -2002,81 +2052,94 @@ impl EvidenceChainReceipt {
             },
         )
     }
+}
 
-    fn verify_exact_batch_inner(
-        &self,
+impl ReceiptVerification<'_> {
+    fn verify_exact_batch(
+        self,
         entries: &[EvidenceEntry],
         trusted_identity: &EvidenceVerificationIdentity,
         prepared_key: &PreparedVerificationKey,
         expected: ExactBatchExpectation<'_>,
     ) -> Result<(), LedgerError> {
+        let Self {
+            receipt,
+            freshly_signed,
+        } = self;
         let expected_ledger_id = expected.ledger_id;
         let expected_run_id = expected.run_id;
         let expected_first_sequence = expected.first_sequence;
         let expected_previous_chain_hash = expected.previous_chain_hash;
         let entries_already_verified = expected.entries_already_verified;
         trusted_identity.validate()?;
-        Self::validate_ledger_id(expected_ledger_id)?;
+        EvidenceChainReceipt::validate_ledger_id(expected_ledger_id)?;
         if expected_run_id.trim().is_empty() {
             return Err(LedgerError::SchemaValidationFailed {
                 reason: "expected evidence chain run id must not be empty".to_string(),
             });
         }
-        if self.schema_version != EVIDENCE_CHAIN_RECEIPT_SCHEMA_VERSION {
+        if receipt.schema_version != EVIDENCE_CHAIN_RECEIPT_SCHEMA_VERSION {
             return Err(LedgerError::SchemaValidationFailed {
                 reason: format!(
                     "unsupported evidence chain receipt schema: {}",
-                    self.schema_version
+                    receipt.schema_version
                 ),
             });
         }
-        if self.ledger_id != expected_ledger_id {
+        if receipt.ledger_id != expected_ledger_id {
             return Err(LedgerError::SchemaValidationFailed {
                 reason: format!(
                     "evidence chain ledger id mismatch: expected {expected_ledger_id}, actual {}",
-                    self.ledger_id
+                    receipt.ledger_id
                 ),
             });
         }
-        if self.run_id != expected_run_id {
+        if receipt.run_id != expected_run_id {
             return Err(LedgerError::SchemaValidationFailed {
                 reason: format!(
                     "evidence chain run id mismatch: expected {expected_run_id}, actual {}",
-                    self.run_id
+                    receipt.run_id
                 ),
             });
         }
-        if entries.is_empty() || self.links.is_empty() {
+        if entries.is_empty() || receipt.links.is_empty() {
             return Err(LedgerError::SchemaValidationFailed {
                 reason: "evidence chain receipt cannot seal an empty batch".to_string(),
             });
         }
-        if self.links.len() != entries.len() {
+        if receipt.links.len() != entries.len() {
             return Err(LedgerError::SchemaValidationFailed {
                 reason: format!(
                     "evidence chain entry count mismatch: receipt {}, exact batch {}",
-                    self.links.len(),
+                    receipt.links.len(),
                     entries.len()
                 ),
             });
         }
 
-        self.signed_envelope.verify_detached_with_prepared_key(
-            &self.signature_payload()?,
-            trusted_identity,
-            prepared_key,
-        )?;
-        let signed_epoch = self.signed_envelope.signed_epoch;
+        let envelope = &receipt.signed_envelope;
+        match freshly_signed {
+            Some(bytes) => {
+                envelope.verify_detached_preimage(trusted_identity, prepared_key, || Ok(bytes))?
+            }
+            None => envelope.verify_detached_with_prepared_key(
+                &receipt.signature_payload()?,
+                trusted_identity,
+                prepared_key,
+            )?,
+        }
+        let signed_epoch = envelope.signed_epoch;
         let mut entry_ids = BTreeSet::new();
+        let mut scratch = Vec::new();
         let mut sequence = expected_first_sequence;
-        let mut previous = expected_previous_chain_hash.map(str::to_string);
+        let mut previous = expected_previous_chain_hash;
         let mut checks = (!entries_already_verified).then(|| {
             prepare_evidence_rows(entries, |_, entry| {
                 entry.verify_with_prepared_key(trusted_identity, prepared_key)
             })
         });
-        for (entry, link) in entries.iter().zip(&self.links) {
-            if !entry_ids.insert(entry.entry_id.clone()) {
+        for (entry, link) in entries.iter().zip(&receipt.links) {
+            if !entry_ids.insert(entry.entry_id.as_str()) {
                 return Err(LedgerError::DuplicateEntryId {
                     entry_id: entry.entry_id.clone(),
                 });
@@ -2090,11 +2153,11 @@ impl EvidenceChainReceipt {
                 // this receipt's exact trusted identity.
                 entry.verify_claimed_identity(trusted_identity)?;
             }
-            if entry.trace_id != self.run_id {
+            if entry.trace_id != receipt.run_id {
                 return Err(LedgerError::SchemaValidationFailed {
                     reason: format!(
                         "evidence chain exact entry belongs to run {}, not {}",
-                        entry.trace_id, self.run_id
+                        entry.trace_id, receipt.run_id
                     ),
                 });
             }
@@ -2115,7 +2178,7 @@ impl EvidenceChainReceipt {
                     ),
                 });
             }
-            if link.previous_chain_hash != previous {
+            if link.previous_chain_hash.as_deref() != previous {
                 return Err(LedgerError::SchemaValidationFailed {
                     reason: format!(
                         "evidence chain predecessor mismatch at sequence {}",
@@ -2131,11 +2194,12 @@ impl EvidenceChainReceipt {
                     ),
                 });
             }
-            let expected_hash = Self::compute_link_hash(
-                &self.ledger_id,
-                &self.run_id,
+            let expected_hash = EvidenceChainReceipt::compute_link_hash(
+                &mut scratch,
+                &receipt.ledger_id,
+                &receipt.run_id,
                 sequence,
-                previous.as_deref(),
+                previous,
                 entry,
             )?;
             if link.chain_hash != expected_hash {
@@ -2143,7 +2207,7 @@ impl EvidenceChainReceipt {
                     reason: format!("evidence chain hash mismatch at sequence {}", link.sequence),
                 });
             }
-            previous = Some(link.chain_hash.clone());
+            previous = Some(link.chain_hash.as_str());
             sequence =
                 sequence
                     .checked_add(1)
@@ -2151,14 +2215,16 @@ impl EvidenceChainReceipt {
                         reason: "evidence chain sequence overflow".to_string(),
                     })?;
         }
-        if previous.as_deref() != Some(self.head_chain_hash.as_str()) {
+        if previous != Some(receipt.head_chain_hash.as_str()) {
             return Err(LedgerError::SchemaValidationFailed {
                 reason: "evidence chain head does not match the final exact entry".to_string(),
             });
         }
         Ok(())
     }
+}
 
+impl EvidenceChainReceipt {
     pub fn signed_envelope(&self) -> &EvidenceSignatureEnvelope {
         &self.signed_envelope
     }
@@ -2273,7 +2339,7 @@ impl EvidenceChainArtifactRef<'_> {
                     .to_string(),
             });
         }
-        self.receipt.verify_exact_batch_inner(
+        self.receipt.for_verification().verify_exact_batch(
             self.entries,
             trusted_identity,
             prepared_key,
@@ -3277,13 +3343,32 @@ impl InMemoryLedger {
                 reason: "evidence chain receipt cannot seal an empty batch".to_string(),
             })?;
         let pending_ids = self.validate_pending_entry_ids(entries)?;
-        let registered = self.authorized_producer_for_envelope(receipt.signed_envelope())?;
+        let next_sequence = self.verify_receipt_at_tip(
+            entries,
+            receipt.for_verification(),
+            ledger_id,
+            expected_run_id,
+        )?;
+        Ok((pending_ids, next_sequence))
+    }
+
+    /// Both paths have validated every pending entry before reaching here.
+    /// Verify the receipt against the registry even when we just signed it.
+    fn verify_receipt_at_tip(
+        &self,
+        entries: &[EvidenceEntry],
+        verification: ReceiptVerification<'_>,
+        ledger_id: &str,
+        expected_run_id: &str,
+    ) -> Result<u64, LedgerError> {
+        let envelope = verification.receipt.signed_envelope();
+        let registered = self.authorized_producer_for_envelope(envelope)?;
         let trusted_identity = EvidenceVerificationIdentity {
-            producer_id: receipt.signed_envelope().producer_id.clone(),
+            producer_id: envelope.producer_id.clone(),
             key_provenance: registered.key_provenance.clone(),
             verification_key: registered.verification_key.raw().clone(),
         };
-        receipt.verify_exact_batch_inner(
+        verification.verify_exact_batch(
             entries,
             &trusted_identity,
             &registered.verification_key,
@@ -3299,13 +3384,11 @@ impl InMemoryLedger {
             u64::try_from(entries.len()).map_err(|_| LedgerError::SchemaValidationFailed {
                 reason: "evidence chain batch length exceeds u64".to_string(),
             })?;
-        let next_sequence = self
-            .evidence_chain_next_sequence
+        self.evidence_chain_next_sequence
             .checked_add(batch_len)
             .ok_or_else(|| LedgerError::SchemaValidationFailed {
                 reason: "evidence chain sequence overflow".to_string(),
-            })?;
-        Ok((pending_ids, next_sequence))
+            })
     }
 
     /// Validate an exact signed batch against the current chain tip without
@@ -3348,7 +3431,7 @@ impl InMemoryLedger {
                 reason: "evidence chain receipt cannot seal an empty batch".to_string(),
             })?;
         let pending_ids = self.validate_pending_entry_ids(&entries)?;
-        let receipt = EvidenceChainReceipt::issue_with_authority_inner(
+        let mut receipt = EvidenceChainReceipt::assemble(
             ledger_id,
             self.evidence_chain_next_sequence,
             self.evidence_chain_head.as_deref(),
@@ -3356,34 +3439,12 @@ impl InMemoryLedger {
             authority,
             true,
         )?;
-        let registered = self.authorized_producer_for_envelope(receipt.signed_envelope())?;
-        let trusted_identity = EvidenceVerificationIdentity {
-            producer_id: receipt.signed_envelope().producer_id.clone(),
-            key_provenance: registered.key_provenance.clone(),
-            verification_key: registered.verification_key.raw().clone(),
-        };
-        receipt.verify_exact_batch_inner(
+        let next_sequence = self.verify_receipt_at_tip(
             &entries,
-            &trusted_identity,
-            &registered.verification_key,
-            ExactBatchExpectation {
-                ledger_id,
-                run_id: expected_run_id,
-                first_sequence: self.evidence_chain_next_sequence,
-                previous_chain_hash: self.evidence_chain_head.as_deref(),
-                entries_already_verified: true,
-            },
+            receipt.seal(authority)?,
+            ledger_id,
+            expected_run_id,
         )?;
-        let batch_len =
-            u64::try_from(entries.len()).map_err(|_| LedgerError::SchemaValidationFailed {
-                reason: "evidence chain batch length exceeds u64".to_string(),
-            })?;
-        let next_sequence = self
-            .evidence_chain_next_sequence
-            .checked_add(batch_len)
-            .ok_or_else(|| LedgerError::SchemaValidationFailed {
-                reason: "evidence chain sequence overflow".to_string(),
-            })?;
         Ok(ValidatedChainedBatch {
             entries: Arc::new(entries),
             receipt,
@@ -7966,6 +8027,165 @@ mod tests {
         assert_eq!(ledger.entries(), entries);
         assert_eq!(ledger.evidence_chain_next_sequence, entries.len() as u64);
         assert_eq!(ledger.evidence_chain_head, Some(receipt.head_chain_hash));
+    }
+
+    #[test]
+    fn fresh_receipt_matches_each_independent_link_and_full_detached_wire() {
+        let runtime = perf_runtime_authority();
+        let entries = [
+            bd_8yhg4_chain_entry(&runtime, "first", 1),
+            bd_8yhg4_chain_entry(&runtime, "second", 2),
+            bd_8yhg4_chain_entry(&runtime, "third", 3),
+        ];
+        let authority = EvidenceSigningAuthority::Runtime(runtime);
+        let identity = authority.verification_identity();
+        let key = authority.prepared_verification_key();
+        let ledger = "ledger/配送/\"\\\n\u{001b}";
+        let predecessor = "d1".repeat(32);
+        let run = "trace-bd-8yhg4";
+        let mut receipt = EvidenceChainReceipt::assemble(
+            ledger,
+            99,
+            Some(&predecessor),
+            &entries,
+            &authority,
+            false,
+        )
+        .unwrap();
+        let sealed = receipt.seal(&authority).unwrap();
+        let mut previous = predecessor.clone();
+        let mut links = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let sequence = 99 + index as u64;
+            let link_bytes = serde_json::to_vec(&(
+                "franken-engine.evidence-chain-link.v1",
+                "franken-engine.evidence-chain-receipt.v1",
+                ledger,
+                run,
+                sequence,
+                &previous,
+                &entry.entry_id,
+                &entry.evidence_hash,
+            ))
+            .unwrap();
+            let hash = ContentHash::compute(&link_bytes).to_hex();
+            links.push(EvidenceChainLink {
+                sequence,
+                previous_chain_hash: Some(previous),
+                entry_id: entry.entry_id.clone(),
+                evidence_hash: entry.evidence_hash.clone(),
+                chain_hash: hash.clone(),
+            });
+            previous = hash;
+        }
+        assert_eq!(sealed.receipt.links, links);
+        let payload = serde_json::to_vec(&(
+            "franken-engine.evidence-chain-receipt-signature.v1",
+            "franken-engine.evidence-chain-receipt.v1",
+            ledger,
+            run,
+            links,
+            previous,
+        ))
+        .unwrap();
+        let mut unsigned = sealed.receipt.signed_envelope.clone();
+        unsigned.signature = Signature::from_bytes(SIGNATURE_SENTINEL);
+        let full = serde_json::to_vec(&(
+            "franken-engine.detached-evidence-signature.v1",
+            payload,
+            unsigned,
+        ))
+        .unwrap();
+        assert_eq!(sealed.freshly_signed.as_deref(), Some(full.as_slice()));
+        key.verify(&full, &sealed.receipt.signed_envelope.signature)
+            .unwrap();
+        sealed
+            .verify_exact_batch(
+                &entries,
+                &identity,
+                &key,
+                ExactBatchExpectation {
+                    ledger_id: ledger,
+                    run_id: run,
+                    first_sequence: 99,
+                    previous_chain_hash: Some(&predecessor),
+                    entries_already_verified: false,
+                },
+            )
+            .unwrap();
+        let wire = serde_json::to_vec(&receipt).unwrap();
+        let reopened: EvidenceChainReceipt = serde_json::from_slice(&wire).unwrap();
+        assert!(reopened.for_verification().freshly_signed.is_none());
+        reopened
+            .verify_exact_batch(&entries, &identity, ledger, run, 99, Some(&predecessor))
+            .unwrap();
+    }
+
+    #[test]
+    fn fresh_receipt_verifies_the_signature_and_rechecks_every_link_at_commit() {
+        let runtime = perf_runtime_authority();
+        let entries = [
+            bd_8yhg4_chain_entry(&runtime, "one", 1),
+            bd_8yhg4_chain_entry(&runtime, "two", 2),
+        ];
+        let authority = EvidenceSigningAuthority::Runtime(runtime);
+        let identity = authority.verification_identity();
+        let key = authority.prepared_verification_key();
+        let expected = || ExactBatchExpectation {
+            ledger_id: "ledger-A",
+            run_id: "trace-bd-8yhg4",
+            first_sequence: 0,
+            previous_chain_hash: None,
+            entries_already_verified: true,
+        };
+        let mut receipt =
+            EvidenceChainReceipt::issue_with_authority("ledger-A", 0, None, &entries, &authority)
+                .unwrap();
+        let mut corrupt = receipt.seal(&authority).unwrap();
+        corrupt.freshly_signed.as_mut().unwrap()[0] ^= 1;
+        assert!(matches!(
+            corrupt.verify_exact_batch(&entries, &identity, &key, expected()),
+            Err(LedgerError::SchemaValidationFailed { reason })
+                if reason.contains("invalid detached evidence signature")
+        ));
+        let other_key = RuntimeEvidenceAuthority::from_signing_key(
+            "other-key",
+            SigningKey::from_bytes([0x45; 32]).unwrap(),
+            SecurityEpoch::from_raw(1),
+            1,
+            None,
+        )
+        .unwrap()
+        .prepared_verification_key();
+        assert!(matches!(
+            receipt.seal(&authority).unwrap().verify_exact_batch(&entries, &identity, &other_key, expected()),
+            Err(LedgerError::SchemaValidationFailed { reason })
+                if reason.contains("prepared verification key does not match")
+        ));
+        for fault in ["sequence", "predecessor", "exact-entry", "hash", "head"] {
+            let mut changed = receipt.clone();
+            match fault {
+                "sequence" => changed.links[1].sequence += 1,
+                "predecessor" => changed.links[1].previous_chain_hash = None,
+                "exact-entry" => changed.links[1].entry_id = entries[0].entry_id.clone(),
+                "hash" => changed.links[1].chain_hash.push('0'),
+                _ => changed.head_chain_hash.push('0'),
+            }
+            // External mutations must be re-encoded, even on a previously verified receipt.
+            assert!(matches!(
+                changed.for_verification().verify_exact_batch(&entries, &identity, &key, expected()),
+                Err(LedgerError::SchemaValidationFailed { reason })
+                    if reason.contains("invalid detached evidence signature")
+            ));
+            // A valid new signature still cannot authorize a malformed chain.
+            assert!(
+                matches!(
+                    changed.seal(&authority).unwrap().verify_exact_batch(&entries, &identity, &key, expected()),
+                    Err(LedgerError::SchemaValidationFailed { reason }) if reason.contains(fault)
+                ),
+                "{fault}"
+            );
+        }
     }
 
     #[test]

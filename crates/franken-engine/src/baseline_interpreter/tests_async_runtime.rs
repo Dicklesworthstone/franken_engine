@@ -4242,6 +4242,95 @@ fn deferred_dynamic_imports_survive_collection_and_release_task_memory() {
 }
 
 #[test]
+fn dynamic_import_checkpoint_throws_escape_the_module_and_stop_later_callbacks() {
+    let root = tempfile::tempdir().expect("import checkpoint root");
+    let entry = root.path().join("entry.mjs");
+    let source = "import('./dep.mjs').then(
+        () => console.log('ready'),
+        () => console.log('must not catch callback failure'));";
+    std::fs::write(&entry, source).expect("entry source");
+    let module = lower_module_graph_entry_bd_yn3lv(&entry, source);
+    for (job, expected) in [
+        ("queueMicrotask", &["called"][..]),
+        ("process.nextTick", &["ready", "called"][..]),
+    ] {
+        std::fs::write(
+            root.path().join("dep.mjs"),
+            format!(
+                "{job}(() => {{ console.log('called'); throw 'stop'; }});
+                process.nextTick(() => console.log('must not run'));
+                await Promise.resolve();"
+            ),
+        )
+        .expect("dependency source");
+        let mut core = async_module_graph_core_bd_yn3lv(root.path());
+        core.set_gc_stress_interval(Some(1));
+        assert!(matches!(
+            core.execute(&module),
+            Err(InterpreterError::UncaughtException { value }) if value == "stop"
+        ));
+        assert_eq!(
+            core.console_output()
+                .iter()
+                .map(|line| line.message.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{job}"
+        );
+        assert!(core.pending_dynamic_imports.is_empty());
+        let fresh = lower_module_graph_entry_bd_yn3lv(&entry, "console.log('fresh');");
+        let rerun = core.execute(&fresh).expect("reuse after terminal callback");
+        assert_eq!(rerun.console_output.len(), 1);
+        assert_eq!(rerun.console_output[0].message, "fresh");
+        assert_eq!(core.module_snapshot_in_flight_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn import_and_timer_checkpoints_use_different_tick_order() {
+    let root = tempfile::tempdir().expect("import timer root");
+    let entry = root.path().join("entry.mjs");
+    let source = "setImmediate(() => {
+            console.log('immediate');
+            Promise.resolve().then(() => console.log('immediate job'));
+            process.nextTick(() => console.log('immediate tick'));
+        });
+        import('./dep.mjs').then(() => console.log('ready'));";
+    std::fs::write(&entry, source).expect("entry source");
+    std::fs::write(
+        root.path().join("dep.mjs"),
+        "process.nextTick(() => console.log('tick'));
+         Promise.resolve().then(() => console.log('job'));",
+    )
+    .expect("dependency source");
+    let module = lower_module_graph_entry_bd_yn3lv(&entry, source);
+    let mut core = async_module_graph_core_bd_yn3lv(root.path());
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Timer);
+    let result = core.execute(&module).expect("timer and import");
+    assert_eq!(
+        result
+            .console_output
+            .iter()
+            .map(|line| line.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "job",
+            "ready",
+            "tick",
+            "immediate",
+            "immediate tick",
+            "immediate job"
+        ]
+    );
+}
+
+#[test]
 fn discarded_dynamic_import_jobs_release_queue_and_retained_memory() {
     let root = tempfile::tempdir().expect("discarded import root");
     let entry = root.path().join("entry.mjs");

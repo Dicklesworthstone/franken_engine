@@ -270,22 +270,43 @@ impl InterpreterCore {
                 Ok((namespace, label))
             });
         let async_evaluation = self.pending_async_module_import.take();
-        match outcome {
-            Ok((namespace, label)) => {
-                // A module still suspended at a top-level await fulfills its
-                // evaluation promise with its namespace (or rejects it), so
-                // following that promise settles this one when it finishes.
-                let value = match async_evaluation {
-                    Some((_, evaluation_promise)) => Value::Promise(evaluation_promise.0),
-                    None => namespace,
-                };
-                self.resolve_promise_with_value(Some(module), task.promise, value, label)?;
+        // A module's own Promise jobs precede FinishDynamicImport. Avoid the
+        // intermediate evaluation record when there is no competing work.
+        let immediate =
+            self.event_loop.microtasks.is_empty() && self.pending_dynamic_imports.len() == 1;
+        let (evaluation, label) = match (outcome, async_evaluation) {
+            (Ok((_, label)), Some((_, evaluation))) => (evaluation, label),
+            (Ok((namespace, label)), None) => {
+                if immediate {
+                    return self.resolve_promise_with_value(
+                        Some(module),
+                        task.promise,
+                        namespace,
+                        label,
+                    );
+                }
+                let value = self.promise_value(&namespace)?;
+                (self.create_fulfilled_promise(value, label)?, Label::Public)
             }
-            Err(error) => {
+            (Err(error), _) => {
                 let (reason, label) = self.dynamic_import_rejection(error, &task.label)?;
-                self.reject_promise(task.promise, reason, label)?;
+                if immediate {
+                    return self.reject_promise(task.promise, reason, label);
+                }
+                (self.create_rejected_promise(reason, label)?, Label::Public)
             }
-        }
+        };
+        // Use the import's actual resolving functions. This observes a
+        // namespace export called "then" once, including after top-level
+        // await, without exposing the internal evaluation Promise to a
+        // guest replacement of Promise.prototype.then.
+        let capability = promise_capability::PromiseCapabilityRecord {
+            promise: Value::Promise(task.promise.0),
+            resolve: self
+                .make_promise_capability(BuiltinFunctionKind::PromiseResolve, task.promise),
+            reject: self.make_promise_capability(BuiltinFunctionKind::PromiseReject, task.promise),
+        };
+        self.register_promise_capability_reaction(evaluation, None, None, capability, label)?;
         Ok(())
     }
 
@@ -673,6 +694,26 @@ impl InterpreterCore {
         Ok(())
     }
 
+    fn ready_dynamic_import(&self) -> Option<u64> {
+        let (&first, _) = self.pending_dynamic_imports.first_key_value()?;
+        (self.event_loop.ready_io_registration() == Some(first)).then_some(first)
+    }
+
+    /// Module evaluation runs within a Promise checkpoint. Run its queued
+    /// jobs before returning to Writable/nextTick callbacks. A newly ready
+    /// import continues the same checkpoint unless a rejection needs the
+    /// normal end-of-tick checks first.
+    pub(super) fn continue_module_checkpoint(
+        &mut self,
+        module: Option<&Ir3Module>,
+    ) -> Result<bool, InterpreterError> {
+        if !self.event_loop.microtasks.is_empty() {
+            self.drain_microtask_rounds(module, false)?;
+        }
+        Ok(self.ready_dynamic_import().is_some()
+            && !self.promise_store.has_pending_unhandled_rejection())
+    }
+
     pub(super) fn run_event_loop_until_idle_with_module(
         &mut self,
         module: Option<&Ir3Module>,
@@ -686,6 +727,7 @@ impl InterpreterCore {
         // violation.
         let max_turns = self.config.instruction_budget.max(10_000);
         let mut turns: u64 = 0;
+        let mut import_batch_end = None;
 
         while (self.event_loop.has_pending_work() || !self.next_tick_queue.is_empty())
             && turns < max_turns
@@ -708,7 +750,16 @@ impl InterpreterCore {
 
             // Phase 1: Execute one macrotask (if ready)
             let previous_promise_bytes = self.promise_runtime_memory_bytes();
-            let turn_result = self.event_loop.turn();
+            let import = self.ready_dynamic_import();
+            if import.is_some() && import_batch_end.is_none() {
+                // Only imports already requested together share the evaluation
+                // phase. A nested import cannot keep extending the batch.
+                import_batch_end = self
+                    .pending_dynamic_imports
+                    .last_key_value()
+                    .map(|(&seq, _)| seq);
+            }
+            let turn_result = self.event_loop.turn_with_ready_io(import);
             let transferred_bytes = self.begin_promise_task_transfer(previous_promise_bytes);
             let mut macrotask_error = None;
             let mut failed_readable = None;
@@ -753,6 +804,16 @@ impl InterpreterCore {
                     self.abort_readable_after_async_failure(object_id);
                 }
                 return Err(error);
+            }
+
+            if let Some(end) = import_batch_end {
+                if self.ready_dynamic_import().is_some_and(|next| next <= end) {
+                    continue;
+                }
+                import_batch_end = None;
+                if self.continue_module_checkpoint(module)? {
+                    continue;
+                }
             }
 
             // Phase 2: settle internal Writable work, then drain microtasks.
@@ -1509,6 +1570,14 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
     ) -> Result<(), InterpreterError> {
+        self.drain_microtask_rounds(module, true)
+    }
+
+    fn drain_microtask_rounds(
+        &mut self,
+        module: Option<&Ir3Module>,
+        include_ticks: bool,
+    ) -> Result<(), InterpreterError> {
         // The checkpoint runs until both queues are empty, as Node's does: it
         // used to stop after 10,000 jobs and let a timer run ahead of the
         // jobs still queued (bd-9vouw.478: 20,000 reactions on one promise
@@ -1526,7 +1595,7 @@ impl InterpreterCore {
         // repeat until both are empty. Draining the ticks before every job
         // ran a tick that a job queued ahead of the jobs already waiting
         // (bd-9vouw.319).
-        let mut tick_round = true;
+        let mut tick_round = include_ticks;
 
         loop {
             self.check_event_job_cancellation()?;
@@ -1550,7 +1619,7 @@ impl InterpreterCore {
             }
             let previous_promise_bytes = self.promise_runtime_memory_bytes();
             let Some((task, frame)) = self.event_loop.microtasks.dequeue_with_frame() else {
-                if self.next_tick_queue.is_empty() {
+                if !include_ticks || self.next_tick_queue.is_empty() {
                     break;
                 }
                 // Ticks the round's jobs queued run now, then their jobs.

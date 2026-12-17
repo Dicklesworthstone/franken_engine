@@ -10829,6 +10829,22 @@ impl InterpreterCore {
         };
         self.last_pre_run_seed = Some(seed.clone());
         self.top_level_await_resumption_contexts.clear();
+        // A terminal job can strand a suspended dependency. Its activation
+        // is charged separately from the module table. Release that charge
+        // with the resumption contexts, before admitting the next execution.
+        if self.module_snapshot_in_flight_bytes != 0 {
+            let parked = self
+                .module_state
+                .modules
+                .values_mut()
+                .filter_map(|record| record.async_execution.take())
+                .fold(0_u64, |sum, frame| {
+                    sum.saturating_add(frame.accounted_bytes)
+                });
+            self.module_snapshot_in_flight_bytes =
+                self.module_snapshot_in_flight_bytes.saturating_sub(parked);
+            self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(parked);
+        }
         self.clear_top_level_await_outcome();
         self.rotate_generated_function_realm()?;
         self.reset_execution_state_from_seed(&seed)?;
@@ -11042,6 +11058,15 @@ impl InterpreterCore {
         module: &Ir3Module,
         script_ok: bool,
     ) -> Result<(), InterpreterError> {
+        // A suspended entry is still in module evaluation. If it awaits a
+        // tick or a timer, yield to the normal checkpoint so the producer
+        // can run. Never start another host turn after an entry failure.
+        if script_ok
+            && !self.top_level_await_resumption_contexts.is_empty()
+            && self.continue_module_checkpoint(Some(module))?
+        {
+            return self.run_event_loop_until_idle_with_module(Some(module));
+        }
         // Writable completion callbacks occupy Node's internal stream-tick
         // checkpoint ahead of Promise/nextTick work and Immediate macrotasks.
         self.drain_runtime_checkpoint(Some(module))?;

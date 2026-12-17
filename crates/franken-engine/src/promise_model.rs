@@ -1914,6 +1914,15 @@ impl PromiseStore {
         &self.witness
     }
 
+    /// A module continuation must yield to the ordinary rejection checkpoint
+    /// before another host turn if an earlier rejection still needs a handler.
+    pub(crate) fn has_pending_unhandled_rejection(&self) -> bool {
+        self.pending_unhandled_rejections.iter().any(|handle| {
+            self.get(*handle)
+                .is_ok_and(|record| record.state.is_rejected() && !record.rejection_handled)
+        })
+    }
+
     /// Drain the Promises rejected without a handler since the last call and
     /// return those still unhandled, in rejection order: Node's end-of-tick
     /// unhandled-rejection check. A handler attached in between
@@ -2757,8 +2766,27 @@ impl EventLoop {
     /// macrotask is ready, advances the virtual clock to the next scheduled
     /// macrotask time.
     pub fn turn(&mut self) -> TurnResult {
+        self.turn_with_ready_io(None)
+    }
+
+    /// The head of the I/O queue can be a continuation of module evaluation.
+    /// Only that head is eligible, without advancing time or skipping over
+    /// earlier host I/O.
+    pub(crate) fn ready_io_registration(&self) -> Option<u64> {
+        let task = &self.macrotasks.io_completion_tasks.heap.peek()?.task;
+        (task.scheduled_at <= self.clock.now_ms()).then_some(task.registration_seq)
+    }
+
+    pub(crate) fn turn_with_ready_io(&mut self, preferred: Option<u64>) -> TurnResult {
         // Phase 1: pick a macrotask at current time.
-        if let Some(task) = self.macrotasks.dequeue_ready(self.clock.now_ms()) {
+        let ready = if preferred.is_some() && self.ready_io_registration() == preferred {
+            self.macrotasks
+                .io_completion_tasks
+                .pop_ready(self.clock.now_ms())
+        } else {
+            self.macrotasks.dequeue_ready(self.clock.now_ms())
+        };
+        if let Some(task) = ready {
             self.witness.push(WitnessEvent::MacrotaskExecuted {
                 source: task.source,
                 registration_seq: task.registration_seq,
@@ -5491,6 +5519,50 @@ mod tests {
             .dequeue_ready(0)
             .expect("operation should succeed for valid inputs");
         assert_eq!(second.source, MacrotaskSource::IoCompletion);
+    }
+
+    #[test]
+    fn preferred_io_requires_a_ready_head_and_preserves_witnesses() {
+        let mut event_loop = EventLoop::new();
+        let io = event_loop.schedule_io_completion(ClosureHandle(1), Label::Public);
+        let import = event_loop.schedule_io_completion(ClosureHandle(2), Label::Secret);
+        let earlier = event_loop.set_timeout(ClosureHandle(3), 0, Label::Public);
+        assert_eq!(event_loop.ready_io_registration(), Some(io));
+        let turn = event_loop.turn_with_ready_io(Some(import));
+        assert_eq!(turn.macrotask.unwrap().source, MacrotaskSource::Timer);
+        assert_eq!(event_loop.turn().macrotask.unwrap().registration_seq, io);
+
+        let later = event_loop.set_timeout(ClosureHandle(4), 0, Label::Public);
+        let turn = event_loop.turn_with_ready_io(Some(import));
+        assert!(!turn.clock_advanced);
+        let task = turn.macrotask.unwrap();
+        assert_eq!(task.registration_seq, import);
+        assert_eq!(task.label, Label::Secret);
+        assert_eq!(event_loop.ready_io_registration(), None);
+        assert_eq!(
+            event_loop.turn().macrotask.unwrap().handler,
+            ClosureHandle(4)
+        );
+        assert!(!event_loop.has_pending_work());
+        assert_eq!(
+            event_loop
+                .witness
+                .iter()
+                .filter_map(|event| match event {
+                    WitnessEvent::MacrotaskExecuted {
+                        source,
+                        registration_seq,
+                    } => Some((*source, *registration_seq)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [
+                (MacrotaskSource::Timer, earlier),
+                (MacrotaskSource::IoCompletion, io),
+                (MacrotaskSource::IoCompletion, import),
+                (MacrotaskSource::Timer, later)
+            ]
+        );
     }
 
     // ----- Event loop witness events -----

@@ -250,6 +250,120 @@ console.log('scheduled');",
 }
 
 #[test]
+fn import_finishes_with_its_module_jobs_before_the_next_tick_round() {
+    for (name, export) in [
+        ("rates.mjs", "export const total = 42;"),
+        ("rates.cjs", "exports.total = 42;"),
+    ] {
+        let body = format!("{export}
+            process.nextTick(() => {{ console.log('tick'); queueMicrotask(() => console.log('done')); }});
+            Promise.resolve().then(() => {{
+                console.log('price');
+                queueMicrotask(() => console.log('quoted'));
+                process.nextTick(() => console.log('audit'));
+            }});");
+        let entry = format!(
+            "process.nextTick(() => console.log('open'));
+            import('./{name}').then(ns => {{
+                console.log('total', ns.total);
+                queueMicrotask(() => console.log('commit'));
+                process.nextTick(() => console.log('close'));
+            }});
+            Promise.resolve().then(() => console.log('read'));"
+        );
+        assert_output(
+            &[(name, &body), ("entry.cjs", &entry)],
+            "entry.cjs",
+            ParseGoal::Script,
+            &[
+                "open", "read", "price", "quoted", "total 42", "commit", "tick", "audit", "close",
+                "done",
+            ],
+        );
+    }
+}
+
+#[test]
+fn concurrent_imports_publish_each_continuation_before_ticks() {
+    assert_output(
+        &[
+            (
+                "rates.mjs",
+                "export const total = 42;
+                console.log('evaluate');
+                process.nextTick(() => console.log('publish'));
+                Promise.resolve().then(() => console.log('price'));",
+            ),
+            (
+                "entry.mjs",
+                "import('./rates.mjs').then(ns => {
+                    console.log('first', ns.total);
+                    queueMicrotask(() => console.log('commit'));
+                });
+                import('./rates.mjs').then(ns => console.log('second', ns.total));",
+            ),
+        ],
+        "entry.mjs",
+        ParseGoal::Module,
+        &[
+            "evaluate",
+            "price",
+            "first 42",
+            "second 42",
+            "commit",
+            "publish",
+        ],
+    );
+}
+
+#[test]
+fn suspended_import_delivers_thenable_namespace_and_resumes_tick_producers() {
+    assert_output(
+        &[
+            (
+                "rates.mjs",
+                "process.nextTick(() => console.log('publish'));
+                await Promise.resolve();
+                export function then(resolve) { console.log('then'); resolve(42); }",
+            ),
+            (
+                "entry.mjs",
+                "process.nextTick(() => console.log('open'));
+                Promise.resolve().then(() => console.log('read'));
+                const total = await import('./rates.mjs');
+                console.log('total', total);
+                await new Promise(resolve => process.nextTick(resolve));
+                console.log('done');",
+            ),
+        ],
+        "entry.mjs",
+        ParseGoal::Module,
+        &["read", "then", "total 42", "open", "publish", "done"],
+    );
+}
+
+#[test]
+fn rejected_module_keeps_its_throw_and_waits_for_nested_jobs() {
+    assert_output(
+        &[
+            (
+                "rates.mjs",
+                "process.nextTick(() => console.log('publish'));
+                Promise.resolve().then(() => queueMicrotask(() => console.log('quoted')));
+                throw { code: 'expired' };",
+            ),
+            (
+                "entry.cjs",
+                "import('./rates.mjs').catch(error => console.log('refused', error.code));",
+            ),
+        ],
+        "entry.cjs",
+        ParseGoal::Script,
+        &["quoted", "refused expired", "publish"],
+    );
+}
+
+#[test]
 fn top_level_await_drives_the_deferred_import_task() {
     assert_output(
         &[

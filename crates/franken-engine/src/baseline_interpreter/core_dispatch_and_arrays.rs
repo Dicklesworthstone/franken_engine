@@ -5565,13 +5565,10 @@ impl InterpreterCore {
             return Err(err);
         }
         let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
-        let mut result = self.run_nested_module_execution(module, true);
-        // A synchronous dependency must return its exports before any queued
-        // work runs. Only an evaluation actually suspended on top-level await
-        // may need a checkpoint here, while it still owns the active frame.
-        if result.is_ok() && self.module_evaluation_suspended(specifier) {
-            result = self.drain_runtime_checkpoint(Some(module));
-        }
+        // Even a ready await resumes through the parked activation. Draining
+        // here runs unrelated jobs inside this module's import, converting a
+        // callback throw into a catchable failure of the module itself.
+        let result = self.run_nested_module_execution(module, true);
         if pushed_caller_stack {
             self.pop_suspended_caller_stack();
         }
@@ -5588,33 +5585,11 @@ impl InterpreterCore {
         } else {
             None
         };
-        let async_settlement_failure =
-            self.module_state
-                .modules
-                .get(specifier)
-                .and_then(|record| match &record.status {
-                    ModuleRuntimeStatus::Failed(reason) => Some(reason.clone()),
-                    _ => None,
-                });
         let thrown = self.take_nested_module_throw(&result);
         self.restore_module_execution(snapshot, true);
         self.active_cjs_context = previous_cjs_context;
         self.rearm_nested_module_throw(thrown)?;
         result?;
-        if let Some(reason) = async_settlement_failure {
-            if self
-                .module_state
-                .modules
-                .get(specifier)
-                .is_some_and(|record| record.evaluation_exception.is_some())
-            {
-                return self.rethrow_cached_module_exception(specifier);
-            }
-            return Err(InterpreterError::ModuleEvaluationFailed {
-                specifier: specifier.to_string(),
-                reason,
-            });
-        }
         if let Some(execution) = suspended_execution {
             let record = self
                 .module_state

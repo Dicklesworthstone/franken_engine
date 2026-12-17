@@ -8295,6 +8295,47 @@ impl InterpreterCore {
         })
     }
 
+    /// Allocate a short array in its final dense shape. Speculation has
+    /// no effect on a cold shape or a tight budget. In particular the
+    /// ordinary path can run out of work *before* admitting the length.
+    pub(super) fn try_alloc_short_json_array(
+        &mut self,
+        prototype: ObjectId,
+        values: &[TaggedVal],
+    ) -> Result<Option<ObjectId>, InterpreterError> {
+        let Some(shape) = self.shape_table.cached_dense_array_with_length() else {
+            return Ok(None);
+        };
+        let Some(first) = values.first() else {
+            return Ok(None);
+        };
+        let Ok(len) = u32::try_from(values.len()) else {
+            return Ok(None);
+        };
+        let field_bytes = 8 + u64::from(len) * if first.is_smi() { 4 } else { 8 };
+        let bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + field_bytes;
+        if self.memory_request_exceeds_budget(
+            self.estimated_memory_bytes.saturating_add(bytes),
+            self.config.max_total_memory_bytes,
+        ) {
+            return Ok(None);
+        }
+        let shape_id = shape.id;
+        let Some(properties) = ObjectProperties::from_short_json_array(values, Arc::clone(shape))
+        else {
+            return Ok(None);
+        };
+        debug_assert_eq!(properties.estimated_bytes(), field_bytes);
+        self.alloc_plain_slot(true, field_bytes, |heap| {
+            heap.push_slot_with(|| {
+                let mut object = HeapObject::new_plain(properties, Some(prototype), None, true);
+                object.cached_dense_length = Some(len);
+                HeapSlot::plain(object, shape_id, bytes)
+            });
+        })
+        .map(Some)
+    }
+
     /// Common object admission. A new row may arrive with fields already
     /// encoded, but the allocation event is still the base object. The
     /// profiler never counted subsequent property storage as allocations.

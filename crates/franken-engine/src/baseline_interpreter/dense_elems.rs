@@ -2919,6 +2919,37 @@ impl ObjectProperties {
         Some(after)
     }
 
+    /// Construct both the dense values and the sole ordinary property of a
+    /// fresh array. Integer arrays must retain PackedSmi and its 4-byte
+    /// accounting. Reject a mixed sequence instead of widening it here.
+    pub(super) fn from_short_json_array(
+        values: &[TaggedVal],
+        length_shape: Arc<ShapeDescriptor>,
+    ) -> Option<Self> {
+        let len = u32::try_from(values.len()).ok()?;
+        if len > DENSE_INDEX_LIMIT
+            || length_shape.len() != 1
+            || length_shape.key_at(0) != Some("length")
+            || !length_shape.is_array
+            || length_shape.is_frozen
+            || length_shape.is_builtin_prototype
+        {
+            return None;
+        }
+        let mut properties = Self::new();
+        if values.first()?.is_smi() {
+            let mut numbers = Vec::with_capacity(values.len());
+            for tag in values {
+                numbers.push(tag.as_smi()?);
+            }
+            properties.dense_elems = DenseElems::PackedSmi(numbers, 0);
+        } else {
+            properties.init_inline_json_array(values)?;
+        }
+        properties.init_array_length_shaped(len, Some(length_shape));
+        Some(properties)
+    }
+
     /// Install a complete scalar array on a fresh, unpublished JSON object.
     /// Refuse before touching the view or storage if any word needs a
     /// different representation. No element can reference the side table.
@@ -4352,6 +4383,43 @@ mod tests {
             assert_eq!(stored.as_str().unwrap(), piece.repeat(2));
             assert_eq!(props.estimated_bytes(), after);
         }
+    }
+
+    #[test]
+    fn dense_elems_short_json_arrays_reject_invalid_words_and_keep_numeric_widening() {
+        let build = |values: &[TaggedVal]| {
+            ObjectProperties::from_short_json_array(
+                values,
+                Arc::clone(static_array_length_descriptor()),
+            )
+        };
+        let zero = TaggedVal::from_smi(0);
+        let text = TaggedVal::from_inline_str("x").unwrap();
+        assert!(build(&[]).is_none());
+        for pair in [
+            [text, zero],
+            [zero, text],
+            [zero, TaggedVal::from_side_table(1)],
+            [TaggedVal::UNDEFINED, zero],
+        ] {
+            assert!(build(&pair).is_none());
+        }
+        assert!(
+            ObjectProperties::from_short_json_array(&[zero], data_shape(&["length"])).is_none()
+        );
+        let mut props = build(&[zero, TaggedVal::from_smi(-9)]).unwrap();
+        assert_eq!(props.dense_elems.estimated_bytes(), 8);
+        assert_eq!(props.view().get("length"), Some(&Value::Int(2)));
+        assert_eq!(
+            props.insert_index(0, Value::Float(Float64::new(0.5))),
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            props.get_index_value(0),
+            Some(Value::Float(Float64::new(0.5)))
+        );
+        assert_eq!(props.get_index_value(1), Some(Value::Int(-9)));
+        assert_eq!(props.dense_elems.estimated_bytes(), 16);
     }
 
     #[test]

@@ -24,6 +24,7 @@ fn json_member_admission_bytes(value_bytes: u64) -> u64 {
 thread_local! {
     static INLINE_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INLINE_ARRAYS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
+    static DIRECT_ARRAYS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static RUN_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static MIXED_RECORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static MIXED_SCALARS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
@@ -108,7 +109,21 @@ impl InterpreterCore {
                         // must be admitted before reserving another frame.
                         let grows = frames.len() == frames.capacity();
                         let mut fields = [TaggedVal::UNDEFINED; INLINE_RECORD_FIELDS];
-                        let (object, ready) = if array {
+                        let array_run = if array {
+                            Self::match_inline_json_array(text, pos, &mut fields)
+                        } else {
+                            None
+                        };
+                        let direct_array = !grows;
+                        #[cfg(test)]
+                        let direct_array = direct_array && DIRECT_ARRAYS.get().is_some();
+                        let (object, ready) = if direct_array
+                            && let Some((next, len)) = array_run
+                            && let Some(id) =
+                                self.try_alloc_short_json_array(array_proto, &fields[..len])?
+                        {
+                            (id, Some(next))
+                        } else if array {
                             (self.alloc_array_with_prototype(Some(array_proto))?, None)
                         } else if !grows
                             && let Some((shape, false)) = record_shape.as_ref()
@@ -148,34 +163,55 @@ impl InterpreterCore {
                                 }
                             }
                             if array {
-                                let Some((next, len)) =
-                                    self.match_inline_json_array(text, pos, &mut fields)
-                                else {
+                                let Some((next, len)) = array_run else {
                                     frames.push(AsciiContainer::Array { object, length: 0 });
                                     continue;
                                 };
+                                // The older post-allocation batch accepts
+                                // only nonnumeric tags. Tight budgets and
+                                // cold integer arrays use ordinary pushes.
+                                if ready.is_none()
+                                    && (fields[0].is_smi()
+                                        || self.memory_request_exceeds_budget(
+                                            self.estimated_memory_bytes
+                                                .saturating_add(8 * len as u64),
+                                            max_mem,
+                                        ))
+                                {
+                                    frames.push(AsciiContainer::Array { object, length: 0 });
+                                    continue;
+                                }
                                 // Keep the frame reservation and both polls per
                                 // element even though only one heap edit is needed.
                                 for _ in 0..len {
                                     self.json_charge_work()?;
                                     self.json_charge_work()?;
                                 }
-                                let Some((_, added)) = self
-                                    .heap
-                                    .value
-                                    .json_extend_plain_array(object.0 as usize, |props| {
-                                        props.init_inline_json_array(&fields[..len])
-                                    })
-                                else {
-                                    return Ok(None);
-                                };
-                                self.estimated_memory_bytes =
-                                    self.estimated_memory_bytes.saturating_add(added);
-                                if self.finish_ascii_json_array(object, len as u32).is_none() {
-                                    return Ok(None);
+                                if ready.is_none() {
+                                    let Some((_, added)) = self
+                                        .heap
+                                        .value
+                                        .json_extend_plain_array(object.0 as usize, |props| {
+                                            props.init_inline_json_array(&fields[..len])
+                                        })
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    self.estimated_memory_bytes =
+                                        self.estimated_memory_bytes.saturating_add(added);
+                                    if self.finish_ascii_json_array(object, len as u32).is_none() {
+                                        return Ok(None);
+                                    }
                                 }
                                 #[cfg(test)]
-                                INLINE_ARRAYS.set(INLINE_ARRAYS.get().map(|n| n + 1));
+                                {
+                                    if ready.is_some() {
+                                        DIRECT_ARRAYS.set(DIRECT_ARRAYS.get().map(|n| n + 1));
+                                    }
+                                    if !fields[0].is_smi() {
+                                        INLINE_ARRAYS.set(INLINE_ARRAYS.get().map(|n| n + 1));
+                                    }
+                                }
                                 pos = next;
                                 Inline(TaggedVal::from_object_id(object))
                             } else if let Some((shape, false)) = record_shape.as_ref()
@@ -444,12 +480,10 @@ impl InterpreterCore {
     }
 
     /// Probe at most eight compact literals without moving the real cursor.
-    /// Decline on the first escape, number, long string or partial token.
-    /// All accepted elements grow a fresh array by one word each, so the
-    /// last element is also the peak. On a tight budget the regular path
-    /// still charges work up to the exact element that fails admission.
+    /// Accept either i32 values or nonnumeric inline tags, never a mixture.
+    /// Decline on the first escape, wide number, long string or partial token.
+    /// Every element in a run uses the same width, so the last is the peak.
     fn match_inline_json_array(
-        &self,
         text: &str,
         mut pos: usize,
         fields: &mut [TaggedVal; INLINE_RECORD_FIELDS],
@@ -457,8 +491,19 @@ impl InterpreterCore {
         #[cfg(test)]
         INLINE_ARRAYS.get()?;
         let bytes = text.as_bytes();
+        let integer = matches!(bytes.get(pos), Some(b'-' | b'0'..=b'9'));
         for (i, field) in fields.iter_mut().enumerate() {
             *field = match *bytes.get(pos)? {
+                _ if integer => {
+                    // Include one delimiter past the widest signed i32. A
+                    // truncated number cannot pass the boundary check below.
+                    let probe = &bytes[..pos.saturating_add(12).min(bytes.len())];
+                    let Value::Int(n) = Self::json_parse_ascii_number(text, probe, &mut pos)?
+                    else {
+                        return None;
+                    };
+                    TaggedVal::from_smi(i32::try_from(n).ok()?)
+                }
                 b'"' => {
                     let start = pos + 1;
                     let width = bytes[start..]
@@ -481,13 +526,7 @@ impl InterpreterCore {
             };
             match bytes.get(pos)? {
                 b',' => pos += 1,
-                b']' => {
-                    let len = i + 1;
-                    let next = self.estimated_memory_bytes.saturating_add(8 * len as u64);
-                    return (!self
-                        .memory_request_exceeds_budget(next, self.config.max_total_memory_bytes))
-                    .then_some((pos + 1, len));
-                }
+                b']' => return Some((pos + 1, i + 1)),
                 _ => return None,
             }
         }
@@ -1901,6 +1940,130 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn short_array_allocation_preserves_integer_storage_shape_and_profile() {
+        let text = r#"[[],[-2147483648,0,2147483647],[2,4,8],["a",null,true,false],[-2147483648,0,2147483647]]"#;
+        let (core, result, hits) =
+            compare_records(&DIRECT_ARRAYS, text, u64::MAX, u64::MAX, None, |core| {
+                core.profiling_data = Some(crate::profiling::Profiler::new(Default::default()));
+            });
+        assert_eq!(hits, 4);
+        let Value::Object(root) = result.unwrap() else {
+            panic!("expected an array");
+        };
+        let rows = &core.heap[root.0 as usize].properties;
+        let row = |index| {
+            let Some(Value::Object(id)) = rows.get_index_value(index) else {
+                panic!("expected a row at {index}");
+            };
+            id
+        };
+        assert_ne!(row(1), row(4));
+        let shape = core.shape_table.cached_dense_array_with_length().unwrap();
+        for index in 0..=4 {
+            let (shape_id, array) = core.heap.get_with_shape(row(index).0 as usize).unwrap();
+            assert_eq!(shape_id, shape.id);
+            assert!(Arc::ptr_eq(
+                array.properties.shape_descriptor().unwrap(),
+                shape
+            ));
+            let expected = [0, 3, 3, 4, 3][index as usize];
+            assert_eq!(array.cached_dense_length, Some(expected));
+            assert_eq!(
+                array.properties.get_value("length"),
+                Some(Value::Int(i64::from(expected)))
+            );
+        }
+        let integers = &core.heap[row(1).0 as usize].properties;
+        assert_eq!(
+            integers.dense_elems.packed_smi_slice(),
+            Some([i32::MIN, 0, i32::MAX].as_slice())
+        );
+        assert_eq!(integers.estimated_bytes(), 8 + 3 * 4);
+        let tags = &core.heap[row(3).0 as usize].properties;
+        assert_eq!(tags.estimated_bytes(), 8 + 4 * 8);
+        assert_eq!(tags.get_index_value(2), Some(Value::Bool(true)));
+        let profile = core
+            .profiling_data
+            .as_ref()
+            .unwrap()
+            .generate_report("nested arrays".into());
+        assert_eq!(profile.memory_stats.arrays_allocated, 6);
+        assert_eq!(profile.memory_stats.objects_allocated, 0);
+        assert_eq!(
+            profile.memory_stats.total_bytes_allocated,
+            6 * MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+        );
+    }
+
+    #[test]
+    fn short_array_allocation_uses_original_checkpoints_and_rollback() {
+        let text = r#"[[],[1,2],["a",null,false],[-2147483648,2147483647]]"#;
+        assert_json_scalar_limits(&DIRECT_ARRAYS, text, 2 + 2 + 6 + 8 + 6, 3);
+        for additional in 0..=5 {
+            let (_, result, _) =
+                compare_records(&DIRECT_ARRAYS, text, u64::MAX, u64::MAX, None, |core| {
+                    core.config.max_heap_objects = core.heap_object_count_u32() + additional;
+                });
+            if additional < 5 {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+        let bad = r#"[[],[1,2],["a",null,false],@]"#;
+        let (_, result, hits) = compare_records(
+            &DIRECT_ARRAYS,
+            bad,
+            u64::MAX,
+            u64::MAX,
+            Some(bad.len() - 2),
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(hits, 2);
+    }
+
+    #[test]
+    fn short_array_prediction_declines_widening_truncation_and_frame_growth() {
+        for row in [
+            "[-0,1]",
+            "[0.5,2]",
+            "[2147483648]",
+            "[-2147483649]",
+            "[12345678901234567]",
+            "[1e300,0]",
+            "[1,true]",
+            "[null,1]",
+            "[2, 3]",
+            "[1,2,3,4,5,6,7,8,9]",
+        ] {
+            let text = format!("[[],{row}]");
+            let (_, result, hits) =
+                compare_records(&DIRECT_ARRAYS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok(), "{row}");
+            assert_eq!(hits, 0, "{row}");
+        }
+        let mut words = [TaggedVal::UNDEFINED; INLINE_RECORD_FIELDS];
+        for tail in ["1", "1,", "1,-]", "1,2,]", "0,01]", "21474836470]", "1e-]"] {
+            assert!(InterpreterCore::match_inline_json_array(tail, 0, &mut words).is_none());
+        }
+        for (depth, expected) in [(7, 1), (8, 0), (9, 1)] {
+            let text = format!(
+                "[[],{}[1,2]{}]",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            );
+            let (_, result, hits) =
+                compare_records(&DIRECT_ARRAYS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok());
+            assert_eq!(hits, expected, "{depth}");
+        }
     }
 
     #[test]

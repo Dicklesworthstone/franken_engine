@@ -1021,6 +1021,13 @@ impl ShapeTable {
         self.descriptor(id).cloned()
     }
 
+    /// A speculative array allocation must not intern a shape before
+    /// the element checkpoints that can still abort the parse.
+    #[inline]
+    pub(super) fn cached_dense_array_with_length(&self) -> Option<&Arc<ShapeDescriptor>> {
+        self.descriptor(self.dense_array_with_length_shape_id)
+    }
+
     /// Probe a previously completed CreateIterResultObject transition.
     /// A speculative resume must leave a cold or exhausted table alone.
     #[inline]
@@ -2416,8 +2423,11 @@ mod tests {
     #[test]
     fn array_cached_shape_ids_match_intern_plain_object_and_reset_on_clear() {
         let mut table = ShapeTable::default();
+        assert!(table.cached_dense_array_with_length().is_none());
         let empty_arr = table.empty_array_shape_id();
         let dense_arr = table.dense_array_with_length_shape_id();
+        let first = Arc::clone(table.cached_dense_array_with_length().unwrap());
+        assert_eq!(first.id, dense_arr);
         assert_ne!(empty_arr, SHAPE_ID_UNVERIFIED);
         assert_ne!(dense_arr, SHAPE_ID_UNVERIFIED);
         assert_ne!(empty_arr, dense_arr);
@@ -2438,11 +2448,16 @@ mod tests {
         table.clear();
         assert_eq!(table.empty_array_shape_id, SHAPE_ID_UNVERIFIED);
         assert_eq!(table.dense_array_with_length_shape_id, SHAPE_ID_UNVERIFIED);
+        assert!(table.cached_dense_array_with_length().is_none());
         assert_ne!(table.empty_array_shape_id(), SHAPE_ID_UNVERIFIED);
         assert_ne!(
             table.dense_array_with_length_shape_id(),
             SHAPE_ID_UNVERIFIED
         );
+        assert!(!Arc::ptr_eq(
+            &first,
+            table.cached_dense_array_with_length().unwrap()
+        ));
     }
 
     #[test]

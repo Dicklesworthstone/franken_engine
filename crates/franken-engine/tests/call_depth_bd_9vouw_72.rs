@@ -8,7 +8,7 @@
 //! 257 full-width windows (the old extent) and 16 registers per configured
 //! frame, which bounds the register carriers the memory budget does not
 //! charge. Nested run loops (builtin callbacks, accessors, async calls)
-//! recurse on the native stack and keep a separate cap of 256. Each call's
+//! use bounded same-thread stack segments on supported native hosts. Each call's
 //! memory accounting no longer walks the whole stack, and every program here
 //! checks the running estimate against the full recompute afterwards.
 //! Expected strings are Node v22.2.0's output for the same programs.
@@ -16,9 +16,8 @@
 //! The deep programs run with a 10M instruction budget: the default 100k
 //! containment budget ends them before the depth limit.
 //!
-//! No-claim: recursion through a builtin callback or an async function stops
-//! at 256 native levels (Node: thousands); a frame with ~100 live registers
-//! reaches ~1,500 frames before the register-file cap.
+//! The nested limit is 2,048 on supported hosts and 256 elsewhere. A frame
+//! with ~100 live registers reaches ~1,500 frames before the register-file cap.
 //!
 //! No mocks: real source through the parser, lowering and `InterpreterCore`
 //! for both profiles, and `HybridRouter` for the native-stack cases.
@@ -292,9 +291,9 @@ fn callbacks_and_async_calls_at_depth() {
         .expect("async recursion below the native cap must succeed");
 }
 
-/// Recursion through a builtin callback re-enters the run loop natively, so it
-/// keeps the 256-level cap and fails closed, without overflowing the native
-/// stack, past it.
+/// A small embedder limit still stops the original 1,000-level case. A
+/// default router can now complete it, and refuses runaway re-entry without
+/// exhausting either its worker stack or its application's thread stack.
 #[test]
 fn callback_recursion_keeps_the_native_run_loop_cap() {
     let source = |n: u32| {
@@ -304,12 +303,87 @@ fn callback_recursion_keeps_the_native_run_loop_cap() {
         .eval_with_instruction_budget(&source(100), 10_000_000)
         .expect("100 callback levels fit");
     assert_eq!(shallow.value, "100");
-    let deep = HybridRouter::default().eval_with_instruction_budget(&source(1_000), 10_000_000);
+    let mut limited = InterpreterConfig::quickjs_defaults();
+    limited.instruction_budget = 10_000_000;
+    limited.max_call_depth = 256;
+    limited.granted_capabilities = [
+        RuntimeCapability::VmDispatch,
+        RuntimeCapability::HeapAllocate,
+        RuntimeCapability::Builtin,
+        RuntimeCapability::Console,
+    ]
+    .into_iter()
+    .collect();
+    let mut core = InterpreterCore::new(limited, "limited-callback-depth");
+    assert!(matches!(
+        core.execute(&lower(&source(1_000))),
+        Err(InterpreterError::StackOverflow { max: 256, .. })
+    ));
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    let recovered = core
+        .execute(&lower("log([3].map(x => x + 1)[0]);"))
+        .unwrap();
+    assert_eq!(recovered.console_output[0].message, "4");
+
+    let segmented = cfg!(all(
+        any(unix, windows),
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        not(miri)
+    ));
+    if segmented {
+        for depth in [1_000, 2_000] {
+            let result = HybridRouter::default()
+                .eval_with_instruction_budget(&source(depth), 10_000_000)
+                .expect("bounded callback recursion fits the provisioned lane");
+            assert_eq!(result.value, depth.to_string());
+        }
+    }
+    let depth = if segmented { 2_049 } else { 1_000 };
+    let deep = HybridRouter::default().eval_with_instruction_budget(&source(depth), 10_000_000);
     let message = format!("{deep:?}");
     assert!(
         message.contains("call stack overflow"),
-        "1,000 callback levels must fail closed: {message}"
+        "{depth} callback levels must fail closed: {message}"
     );
+}
+
+/// Exercise the public core directly on the test thread, and the same
+/// source through the provisioned router. Throwing across a segment must
+/// unwind into the original handler, and leave the next callback usable.
+#[cfg(all(
+    any(unix, windows),
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    not(miri)
+))]
+#[test]
+fn callback_and_async_recursion_cross_stack_segments_and_recover() {
+    let source = r#"
+        function depth(n) {
+            return n === 0 ? 0 : [n].map(x => depth(x - 1))[0] + 1;
+        }
+        log(depth(2000));
+        try { depth(2049); } catch (e) { log(e instanceof RangeError, depth(3)); }
+        async function chain(n) { return n === 0 ? 'done' : chain(n - 1); }
+        chain(2000).then(v => log(v));
+    "#;
+    assert_output(source, &["2000", "true 3", "done"]);
+    assert_output(
+        "async function chain(n) { return n === 0 ? 0 : chain(n - 1); }
+         chain(2049).catch(e => log('rejected', e instanceof RangeError));",
+        &["rejected true"],
+    );
+    let result = HybridRouter::default()
+        .eval_with_instruction_budget(
+            "async function chain(n) { return n === 0 ? 'done' : chain(n - 1); }
+         chain(2000).then(v => console.log(v));",
+            10_000_000,
+        )
+        .expect("provisioned async recursion fits");
+    assert_eq!(result.console_output.len(), 1);
+    assert_eq!(result.console_output[0].message, "done");
 }
 
 /// A stack overflow is a catchable RangeError with V8's message, as in every

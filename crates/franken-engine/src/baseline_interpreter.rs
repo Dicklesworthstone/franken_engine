@@ -402,15 +402,25 @@ const RECEIPT_SIGNATURE_DOMAIN: &[u8] = b"FrankenEngine.DecisionReceipt.Signatur
 /// heap-side frames, not the native stack. Node v22 takes 9,642 frames of a
 /// one-argument recursive function before its RangeError.
 const MAX_CALL_DEPTH: usize = 10_000;
-/// Nested run loops (builtin callbacks, accessors, cross-module re-entry)
-/// recurse on the native stack. They are capped separately from JS frames, at
-/// the old default call depth, and the provisioned execution stack is sized
-/// for that many (`interpreter_execution_stack_bytes`).
-const MAX_NATIVE_RUN_LOOP_DEPTH: usize = 256;
+/// Size the initial worker stack independently of segmented JS re-entry.
+/// The register allocation and non-dispatch recursion limits stay unchanged.
+const NATIVE_STACK_WINDOW_DEPTH: usize = 256;
+/// Each callback, accessor or cross-module re-entry can start another run
+/// loop. Limit them independently of ordinary JS frames, on both dispatch
+/// paths. Retain the single-stack cap on targets without stack switching.
+const MAX_NATIVE_RUN_LOOP_DEPTH: usize = if cfg!(all(
+    any(unix, windows),
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    not(miri)
+)) {
+    2048
+} else {
+    NATIVE_STACK_WINDOW_DEPTH
+};
 /// Register-file extent, part 1: full-width (`max_registers`) windows, what
 /// the fixed-stride layout reached at its old default depth (256 frames plus
 /// the top-level window).
-const REGISTER_FILE_FULL_WIDTH_WINDOWS: usize = MAX_NATIVE_RUN_LOOP_DEPTH + 1;
+const REGISTER_FILE_FULL_WIDTH_WINDOWS: usize = NATIVE_STACK_WINDOW_DEPTH + 1;
 /// Register-file extent, part 2: registers per configured frame. A callee's
 /// window starts right above its caller's verified window, so narrow frames
 /// recurse to `max_call_depth` (a one-argument recursive function has a
@@ -444,10 +454,8 @@ const MAX_CALL_ARGUMENTS: u32 = 1 << 17;
 /// it recursively while preserving the logical depth in
 /// `module_reentrant_call_depth`.
 const INTERPRETER_EXECUTION_STACK_BASE_BYTES: usize = 4 * 1024 * 1024;
-/// Conservative native-stack allowance for each nested run loop the
-/// configuration admits (the smaller of `max_call_depth` and
-/// `MAX_NATIVE_RUN_LOOP_DEPTH`). Stack pages remain demand-paged, so the
-/// reservation bounds address space without eagerly committing it.
+/// Initial stack reservation per window slot. The actual frame size depends
+/// on the build and entry path, so check headroom at each re-entry.
 const INTERPRETER_EXECUTION_STACK_PER_CALL_DEPTH_BYTES: usize = 512 * 1024;
 /// Deterministic bound for baseline prototype-chain walks.
 const MAX_PROTOTYPE_CHAIN_DEPTH: u32 = 64;

@@ -2163,6 +2163,7 @@ pub(super) fn interpreter_execution_stack_bytes(
     max_call_depth: usize,
 ) -> Result<usize, InterpreterError> {
     max_call_depth
+        .min(NATIVE_STACK_WINDOW_DEPTH)
         .checked_mul(INTERPRETER_EXECUTION_STACK_PER_CALL_DEPTH_BYTES)
         .and_then(|depth_bytes| {
             INTERPRETER_EXECUTION_STACK_BASE_BYTES.checked_add(depth_bytes)
@@ -2178,8 +2179,8 @@ pub(super) const MAX_IDLE_BASELINE_WORKERS: usize = 8;
 
 /// Start a host thread with extra stack space for one engine stage at a time.
 ///
-/// The reserve covers the largest supported baseline activation, including
-/// its native recursion limit. Sequential parsing, lowering and execution
+/// The reserve covers the initial baseline stack window. Deep re-entry uses
+/// temporary stack segments. Sequential parsing, lowering and execution
 /// can reuse it without transferring their inputs to another thread. Larger
 /// or nested stages still provision their own stacks. If the combined stack
 /// cannot be allocated, retry with just the requested host stack.

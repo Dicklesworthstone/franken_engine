@@ -5160,6 +5160,11 @@ asupersync = { version = "0.7.0", default-features = false, optional = true }
 # ad-hoc cryptography.
 dp = { path = "../dp", optional = true }
 
+[target.'cfg(any(unix, windows))'.dependencies]
+# Same-thread stack segments for reentrant JS callbacks. Already locked
+# through fsqlite, now also needed by the default execution lane.
+stacker = "0.1.25"
+
 [dev-dependencies]
 uuid = { version = "1.16", features = ["v7", "serde"] }
 proptest = "1.6"

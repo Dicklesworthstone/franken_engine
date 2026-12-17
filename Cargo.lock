@@ -2151,6 +2151,7 @@ dependencies = [
  "sqlmodel",
  "sqlmodel-core",
  "sqlmodel-frankensqlite",
+ "stacker",
  "subtle",
  "syn 2.0.119",
  "tempfile",

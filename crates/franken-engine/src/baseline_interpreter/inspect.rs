@@ -1287,7 +1287,8 @@ impl InterpreterCore {
                 return Ok(None);
             }
         }
-        let max = self.config.max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH);
+        // Recursive inspection can continue outside a nested run loop.
+        let max = self.config.max_call_depth.min(NATIVE_STACK_WINDOW_DEPTH);
         if state.custom_depth >= max {
             return Err(InterpreterError::StackOverflow {
                 depth: state.custom_depth.saturating_add(1),
@@ -2960,7 +2961,7 @@ impl InterpreterCore {
         let Some(module) = state.module else {
             return Ok(state.stylize("special", format!("[{label_name}]")));
         };
-        let max = self.config.max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH);
+        let max = self.config.max_call_depth.min(NATIVE_STACK_WINDOW_DEPTH);
         if state.custom_depth >= max {
             return Err(InterpreterError::StackOverflow {
                 depth: state.custom_depth.saturating_add(1),

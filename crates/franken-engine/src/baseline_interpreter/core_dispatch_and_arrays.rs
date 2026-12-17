@@ -13445,6 +13445,39 @@ impl InterpreterCore {
         self.run_loop_labeled_with_trampoline(module, compact_tier1, &[])
     }
 
+    /// An isolated call keeps this thread's Rc-backed state, observer and GC
+    /// boundary. Even embedders calling InterpreterCore directly can start
+    /// on a small thread stack. Check before the large dispatch frame, not
+    /// once per instruction or plain JS call.
+    #[inline]
+    fn with_run_loop_stack(
+        run: impl FnOnce() -> Result<LabeledReturn, InterpreterError>,
+    ) -> Result<LabeledReturn, InterpreterError> {
+        #[cfg(any(unix, windows))]
+        if MAX_NATIVE_RUN_LOOP_DEPTH > NATIVE_STACK_WINDOW_DEPTH
+            && stacker::remaining_stack().is_none_or(|bytes| bytes < 2 * 1024 * 1024)
+        {
+            // In a debug build a getter alone can consume over 512 KiB
+            // between consecutive dispatch entries. Leave room for setup
+            // and exception handling and release each segment on return.
+            let mut entered = false;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stacker::grow(16 * 1024 * 1024, || {
+                    entered = true;
+                    run()
+                })
+            }));
+            return match result {
+                Ok(result) => result,
+                Err(payload) if entered => std::panic::resume_unwind(payload),
+                Err(_) => Err(InterpreterError::InternalError {
+                    details: "could not allocate a nested interpreter stack".into(),
+                }),
+            };
+        }
+        run()
+    }
+
     pub(super) fn run_loop_labeled_with_trampoline(
         &mut self,
         module: &Ir3Module,
@@ -13453,8 +13486,8 @@ impl InterpreterCore {
     ) -> Result<LabeledReturn, InterpreterError> {
         // bd-9vouw.72: each run loop below the first is a native recursion (a
         // builtin callback, accessor or cross-module call); JS-to-JS calls
-        // stay in the loop they were made from. The provisioned stack covers
-        // the first loop plus this many nested ones.
+        // stay in the loop they were made from. A stack segment never resets
+        // either depth counter.
         let native_limit = self.config.max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH);
         if self.native_run_loop_depth > native_limit {
             return Err(InterpreterError::StackOverflow {
@@ -13467,7 +13500,9 @@ impl InterpreterCore {
         // own loop, or a nested loop a caller armed (`gc_arm_nested`). See
         // `collector::GcState::safe_depth`.
         self.gc_enter_run_loop();
-        let result = self.run_loop_labeled_with_trampoline_inner(module, compact_tier1, trampoline);
+        let result = Self::with_run_loop_stack(|| {
+            self.run_loop_labeled_with_trampoline_inner(module, compact_tier1, trampoline)
+        });
         self.gc_exit_run_loop();
         self.native_run_loop_depth -= 1;
         match result {

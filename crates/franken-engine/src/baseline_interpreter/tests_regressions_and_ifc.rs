@@ -585,6 +585,97 @@ mod dynamic_value_label_tests {
     }
 
     #[test]
+    fn mutation_label_reads_follow_collisions_rollback_and_sweep() {
+        let mut labels = core_init_and_state::ObjectMutationLabels::default();
+        let mut reference = BTreeMap::new();
+        let keys = [ObjectId(0), ObjectId(32), ObjectId(63), ObjectId(u32::MAX)];
+        let check = |labels: &core_init_and_state::ObjectMutationLabels,
+                     reference: &BTreeMap<ObjectId, Label>| {
+            for id in keys {
+                let expected = reference.get(&id);
+                assert_eq!(labels.get(&id), expected);
+                assert_eq!(labels.contains_key(&id), expected.is_some());
+                assert_eq!(labels.get(&id), expected);
+            }
+            assert_eq!(labels.snapshot(), *reference);
+        };
+        check(&labels, &reference);
+        for label in Label::all_builtin().into_iter().chain([
+            Label::Custom {
+                name: "untrusted".to_owned(),
+                level: 0,
+            },
+            Label::Custom {
+                name: "other".to_owned(),
+                level: 3,
+            },
+            Label::Secret,
+        ]) {
+            for id in keys {
+                // Populate a positive or negative entry immediately before
+                // changing its key. The next check also probes its alias.
+                assert_eq!(labels.get(&id), reference.get(&id));
+                assert_eq!(
+                    labels.insert(id, label.clone()),
+                    reference.insert(id, label.clone())
+                );
+                check(&labels, &reference);
+            }
+        }
+        assert_eq!(labels.pop_last(), reference.pop_last());
+        check(&labels, &reference);
+        assert_eq!(labels.remove(&keys[2]), reference.remove(&keys[2]));
+        check(&labels, &reference);
+        labels.retain(|id, label| {
+            *label = Label::Confidential;
+            *id == keys[0]
+        });
+        reference = BTreeMap::from([(keys[0], Label::Confidential)]);
+        check(&labels, &reference);
+        assert_eq!(labels.pop_last(), reference.pop_last());
+        assert_eq!(labels.pop_last(), None);
+        check(&labels, &reference);
+    }
+
+    #[test]
+    fn mutation_label_reads_survive_materialized_seed_replacement() {
+        let mut core = test_core();
+        let first = core.alloc_object_with_prototype(None).unwrap();
+        let second = core.alloc_object_with_prototype(None).unwrap();
+        core.join_direct_object_mutation_label(first, &Label::Internal)
+            .unwrap();
+        let seed = core.capture_execution_seed().unwrap();
+        assert_eq!(
+            core.object_mutation_labels.get(&first),
+            Some(&Label::Internal)
+        );
+        assert_eq!(core.object_mutation_labels.get(&second), None);
+        core.join_direct_object_mutation_label(first, &Label::TopSecret)
+            .unwrap();
+        core.join_direct_object_mutation_label(second, &Label::Secret)
+            .unwrap();
+        assert!(!seed.is_lazy());
+        assert_eq!(
+            core.object_mutation_labels.get(&first),
+            Some(&Label::TopSecret)
+        );
+        assert_eq!(
+            core.object_mutation_labels.get(&second),
+            Some(&Label::Secret)
+        );
+        core.reset_execution_state_from_seed(&seed).unwrap();
+        assert_eq!(
+            core.object_mutation_labels.get(&first),
+            Some(&Label::Internal)
+        );
+        assert_eq!(core.object_mutation_labels.get(&second), None);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
     fn mutation_label_winners_preserve_equal_level_order_and_seed_admission() {
         let tenant = |name: &str| Label::Custom {
             name: name.to_owned(),

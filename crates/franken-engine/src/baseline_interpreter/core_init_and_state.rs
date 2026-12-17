@@ -4,6 +4,113 @@ use frankenengine_extension_host::host_io::budget::HostIoBudgetError;
 pub(super) type LabeledOwnPropertyEntry = (JsString, Value, Label);
 pub(super) type LabeledOwnPropertyEntries = (Vec<LabeledOwnPropertyEntry>, Label);
 
+/// Exact identity and the result of a lookup, including absence. Custom
+/// labels always come from the map, even at the level of a built-in label.
+type MutationLabelHit = (ObjectId, Option<&'static Label>);
+
+/// Object construction and property reads repeatedly consult the same few
+/// receivers. Keep just their built-in results in the interpreter. Only the
+/// ordered entries participate in seeds, accounting and iteration. There is
+/// deliberately no mutable dereference around the invalidation paths below.
+#[derive(Clone, Default)]
+pub(super) struct ObjectMutationLabels {
+    entries: BTreeMap<ObjectId, Label>,
+    recent: [Cell<Option<MutationLabelHit>>; 32],
+}
+
+impl ObjectMutationLabels {
+    #[inline]
+    fn slot(&self, id: ObjectId) -> &Cell<Option<MutationLabelHit>> {
+        &self.recent[id.0 as usize % self.recent.len()]
+    }
+
+    #[inline]
+    pub(super) fn get(&self, id: &ObjectId) -> Option<&Label> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let slot = self.slot(*id);
+        if let Some((cached, label)) = slot.get()
+            && cached == *id
+        {
+            return label;
+        }
+        let actual = self.entries.get(id);
+        let builtin = match actual {
+            None => None,
+            Some(Label::Public) => Some(&Label::Public),
+            Some(Label::Internal) => Some(&Label::Internal),
+            Some(Label::Confidential) => Some(&Label::Confidential),
+            Some(Label::Secret) => Some(&Label::Secret),
+            Some(Label::TopSecret) => Some(&Label::TopSecret),
+            Some(Label::Custom { .. }) => return actual,
+        };
+        slot.set(Some((*id, builtin)));
+        actual
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, id: &ObjectId) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub(super) fn insert(&mut self, id: ObjectId, label: Label) -> Option<Label> {
+        self.slot(id).set(None);
+        self.entries.insert(id, label)
+    }
+
+    pub(super) fn remove(&mut self, id: &ObjectId) -> Option<Label> {
+        self.slot(*id).set(None);
+        self.entries.remove(id)
+    }
+
+    pub(super) fn pop_last(&mut self) -> Option<(ObjectId, Label)> {
+        let entry = self.entries.pop_last()?;
+        self.slot(entry.0).set(None);
+        Some(entry)
+    }
+
+    pub(super) fn retain(&mut self, keep: impl FnMut(&ObjectId, &mut Label) -> bool) {
+        self.recent.fill_with(Cell::default);
+        self.entries.retain(keep);
+    }
+
+    pub(super) fn snapshot(&self) -> BTreeMap<ObjectId, Label> {
+        self.entries.clone()
+    }
+}
+
+impl From<BTreeMap<ObjectId, Label>> for ObjectMutationLabels {
+    fn from(entries: BTreeMap<ObjectId, Label>) -> Self {
+        Self {
+            entries,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::ops::Deref for ObjectMutationLabels {
+    type Target = BTreeMap<ObjectId, Label>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::fmt::Debug for ObjectMutationLabels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.entries, f)
+    }
+}
+
+impl PartialEq for ObjectMutationLabels {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for ObjectMutationLabels {}
+
 impl InterpreterCore {
     pub(super) fn scoped_constant_name(module: &Ir3Module, name_pool_index: u32) -> Cow<'_, str> {
         module
@@ -1520,7 +1627,7 @@ impl InterpreterCore {
             register_labels: RegisterTaintBitset::new(max_regs),
             seeded_register_labels: BTreeSet::new(),
             all_register_labels_public: true,
-            object_mutation_labels: BTreeMap::new(),
+            object_mutation_labels: ObjectMutationLabels::default(),
             active_inline_callback_context_label: None,
             pc_label_stack: Vec::new(),
             ipdom_cache: BTreeMap::new(),

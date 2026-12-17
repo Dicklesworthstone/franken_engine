@@ -7586,7 +7586,7 @@ impl InterpreterCore {
                     builtin_prototypes: self.builtin_prototypes.value.clone(),
                     symbol_state: Box::new(self.symbol_state.value.clone()),
                     weakmap_storage: self.weakmap_storage.clone(),
-                    weak_collection_labels: self.object_mutation_labels.clone(),
+                    weak_collection_labels: self.object_mutation_labels.snapshot(),
                 };
             }
         }
@@ -7757,7 +7757,7 @@ impl InterpreterCore {
             self.reindex_builtin_prototypes();
             self.symbol_state.value = symbol_state;
             self.weakmap_storage = weakmap_storage;
-            self.object_mutation_labels = weak_collection_labels;
+            self.object_mutation_labels = weak_collection_labels.into();
             let committed_seed_surface_bytes = next_seed_surface_bytes
                 .expect("materialized execution seed has a projected active size");
             self.estimated_memory_bytes = self

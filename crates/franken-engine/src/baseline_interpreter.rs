@@ -21072,7 +21072,7 @@ pub struct InterpreterCore {
     /// later `SetProperty` writes a more confidential value through another
     /// reference. Process-effect request extraction joins these labels
     /// recursively before crossing the provider boundary.
-    object_mutation_labels: BTreeMap<ObjectId, Label>,
+    object_mutation_labels: core_init_and_state::ObjectMutationLabels,
     /// Physical register indices explicitly pinned via `set_register_label`.
     seeded_register_labels: BTreeSet<usize>,
     /// Aggregate provenance active while an isolated callback runs. Register

@@ -28,6 +28,60 @@ thread_local! {
     static RUN_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static MIXED_RECORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static MIXED_SCALARS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
+    static LITERAL_KEYS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
+}
+
+/// A descriptor may have come from escaped input. Its decoded keys are
+/// safe literal tokens only after checking that none can close a string,
+/// introduce an escape, or contain an unescaped control. Bound the total
+/// work when learning a new descriptor just like a speculative row.
+struct JsonRecordShape {
+    descriptor: Arc<ShapeDescriptor>,
+    literal: bool,
+}
+
+impl JsonRecordShape {
+    fn learn(descriptor: Arc<ShapeDescriptor>) -> Self {
+        let mut budget = INLINE_RECORD_BYTES;
+        let literal = descriptor.keys.iter().all(|key| {
+            let Some(left) = budget.checked_sub(key.len().saturating_add(3)) else {
+                return false;
+            };
+            budget = left;
+            key.as_str() != "__proto__"
+                && !key
+                    .bytes()
+                    .any(|b| !b.is_ascii() || json_stringify::json_needs_escape(b))
+        });
+        Self {
+            descriptor,
+            literal,
+        }
+    }
+
+    #[inline]
+    fn literal_keys(&self) -> Option<&ShapeDescriptor> {
+        self.literal.then_some(self.descriptor.as_ref())
+    }
+}
+
+/// Return a borrow of the current input, never a borrow of the descriptor.
+/// A mismatch leaves the cursor for the regular key parser, including its
+/// whitespace, decoded-key allocation and syntax-error paths.
+#[inline]
+fn match_literal_json_key<'a>(text: &'a str, pos: &mut usize, key: &str) -> Option<&'a str> {
+    #[cfg(test)]
+    LITERAL_KEYS.get()?;
+    let start = *pos;
+    let len = key.len();
+    let token = text.get(start..)?.get(..len + 3)?.as_bytes();
+    if token[0] != b'"' || &token[len + 1..] != b"\":" || &token[1..len + 1] != key.as_bytes() {
+        return None;
+    }
+    #[cfg(test)]
+    LITERAL_KEYS.set(LITERAL_KEYS.get().map(|n| n + 1));
+    *pos = start + len + 3;
+    Some(&text[start + 1..*pos - 2])
 }
 
 // Only one unpublished row can hold a batch, regardless of nesting depth.
@@ -79,7 +133,7 @@ impl InterpreterCore {
         }
 
         let mut frames: Vec<AsciiContainer<'_>> = Vec::new();
-        let mut record_shape: Option<(Arc<ShapeDescriptor>, bool)> = None;
+        let mut record_shape: Option<(JsonRecordShape, bool)> = None;
         let mut mixed: Option<MixedRecord> = None;
         let mut retained = 0_u64;
         let outcome = (|| -> Result<Option<Value>, InterpreterError> {
@@ -137,8 +191,8 @@ impl InterpreterCore {
                         {
                             let id = self.alloc_json_record(
                                 object_proto,
-                                shape,
-                                &fields[..shape.len()],
+                                &shape.descriptor,
+                                &fields[..shape.descriptor.len()],
                             )?;
                             (id, Some(next))
                         } else {
@@ -227,33 +281,39 @@ impl InterpreterCore {
                                 // transaction. Preserve the value and member
                                 // cancellation checks, and roll back the whole
                                 // document on either failure as usual.
-                                for _ in 0..shape.len() {
+                                for _ in 0..shape.descriptor.len() {
                                     self.json_charge_work()?;
                                     self.json_charge_work()?;
                                 }
                                 pos = next;
                                 Inline(TaggedVal::from_object_id(object))
                             } else {
+                                let literal_keys = record_shape
+                                    .as_ref()
+                                    .and_then(|(shape, _)| shape.literal_keys());
                                 let Some(mut key) = self.json_parse_ascii_member_key(
                                     text,
                                     &mut pos,
                                     &mut retained,
+                                    literal_keys.and_then(|shape| shape.key_at(0)),
                                 )?
                                 else {
                                     return Ok(None);
                                 };
                                 if mixed.is_none()
                                     && let Some((shape, true)) = record_shape.as_ref()
-                                    && shape.key_at(0) == Some(key.as_ref())
+                                    && shape.descriptor.key_at(0) == Some(key.as_ref())
                                 {
-                                    let mut fields =
-                                        ShapeSlotsOverflow::for_batch(Arc::clone(shape));
+                                    let mut fields = ShapeSlotsOverflow::for_batch(Arc::clone(
+                                        &shape.descriptor,
+                                    ));
                                     let Some(pending) = self.consume_mixed_json_scalars(
                                         text,
                                         &mut pos,
                                         &mut retained,
                                         key,
                                         &mut fields,
+                                        literal_keys,
                                     )?
                                     else {
                                         return Ok(None);
@@ -409,23 +469,35 @@ impl InterpreterCore {
                         Some(&b',') => {
                             pos += 1;
                             if let AsciiContainer::Object { object, key } = frame {
+                                // A nested object can replace the last learned
+                                // shape while its parent is still unfinished.
+                                let active = mixed.as_mut().filter(|(owner, _)| *owner == *object);
+                                let literal_keys = active.as_ref().and_then(|(_, fields)| {
+                                    let (shape, _) = record_shape.as_ref()?;
+                                    if !Arc::ptr_eq(&fields.shape, &shape.descriptor) {
+                                        return None;
+                                    }
+                                    shape.literal_keys()
+                                });
                                 let Some(mut next_key) = self.json_parse_ascii_member_key(
                                     text,
                                     &mut pos,
                                     &mut retained,
+                                    active.as_ref().and_then(|(_, fields)| {
+                                        literal_keys?.key_at(fields.slots.len())
+                                    }),
                                 )?
                                 else {
                                     return Ok(None);
                                 };
-                                if let Some((owner, fields)) = mixed.as_mut()
-                                    && owner == object
-                                {
+                                if let Some((_, fields)) = active {
                                     let Some(pending) = self.consume_mixed_json_scalars(
                                         text,
                                         &mut pos,
                                         &mut retained,
                                         next_key,
                                         fields,
+                                        literal_keys,
                                     )?
                                     else {
                                         return Ok(None);
@@ -447,7 +519,7 @@ impl InterpreterCore {
                                 if self.finish_mixed_json_record(object, &mut mixed).is_none() {
                                     return Ok(None);
                                 }
-                                record_shape = self.json_record_shape(object);
+                                record_shape = self.json_record_shape(object, record_shape);
                             }
                             frames.pop();
                             value = Inline(TaggedVal::from_object_id(object));
@@ -538,7 +610,8 @@ impl InterpreterCore {
     fn json_record_shape(
         &self,
         object: ObjectId,
-    ) -> Option<(Arc<dense_elems::ShapeDescriptor>, bool)> {
+        previous: Option<(JsonRecordShape, bool)>,
+    ) -> Option<(JsonRecordShape, bool)> {
         let (id, row) = self.heap.get_with_shape(object.0 as usize)?;
         let shape = self.shape_table.descriptor(id)?;
         if !(1..=INLINE_RECORD_FIELDS).contains(&shape.len())
@@ -567,7 +640,12 @@ impl InterpreterCore {
         if mixed && MIXED_RECORDS.get().is_none() {
             return None;
         }
-        Some((Arc::clone(shape), mixed))
+        if let Some((known, _)) = previous
+            && Arc::ptr_eq(&known.descriptor, shape)
+        {
+            return Some((known, mixed));
+        }
+        Some((JsonRecordShape::learn(Arc::clone(shape)), mixed))
     }
 
     /// Stay in the unpublished row for adjacent primitive values. The last
@@ -580,6 +658,7 @@ impl InterpreterCore {
         retained: &mut u64,
         mut key: Cow<'a, str>,
         fields: &mut ShapeSlotsOverflow,
+        literal_keys: Option<&ShapeDescriptor>,
     ) -> Result<Option<Cow<'a, str>>, InterpreterError> {
         #[cfg(test)]
         if MIXED_SCALARS.get().is_none() {
@@ -638,7 +717,9 @@ impl InterpreterCore {
             #[cfg(test)]
             MIXED_SCALARS.set(MIXED_SCALARS.get().map(|n| n + 1));
             *pos = end + 1;
-            let Some(next) = self.json_parse_ascii_member_key(text, pos, retained)? else {
+            let expected = literal_keys.and_then(|shape| shape.key_at(fields.slots.len()));
+            let Some(next) = self.json_parse_ascii_member_key(text, pos, retained, expected)?
+            else {
                 return Ok(None);
             };
             key = next;
@@ -730,10 +811,11 @@ impl InterpreterCore {
         &self,
         text: &str,
         pos: usize,
-        shape: &Arc<dense_elems::ShapeDescriptor>,
+        layout: &JsonRecordShape,
         pending: u64,
         fields: &mut [TaggedVal; INLINE_RECORD_FIELDS],
     ) -> Option<usize> {
+        let shape = &layout.descriptor;
         if self
             .config
             .instruction_budget
@@ -744,7 +826,7 @@ impl InterpreterCore {
             return None;
         }
         let (end, peak) =
-            Self::decode_inline_json_record(text, pos, shape, fields.get_mut(..shape.len())?)?;
+            Self::decode_inline_json_record(text, pos, layout, fields.get_mut(..shape.len())?)?;
         if self.memory_request_exceeds_budget(
             self.estimated_memory_bytes
                 .saturating_add(pending)
@@ -761,22 +843,33 @@ impl InterpreterCore {
     fn decode_inline_json_record(
         text: &str,
         mut pos: usize,
-        shape: &ShapeDescriptor,
+        layout: &JsonRecordShape,
         fields: &mut [TaggedVal],
     ) -> Option<(usize, u64)> {
+        let shape = &layout.descriptor;
         debug_assert_eq!(fields.len(), shape.len());
         let text = text.get(..pos.saturating_add(INLINE_RECORD_BYTES).min(text.len()))?;
         let bytes = text.as_bytes();
         let mut peak = 0;
+        let literal = layout.literal;
+        #[cfg(test)]
+        let literal = literal && LITERAL_KEYS.get().is_some();
         for (i, (tag, key)) in fields.iter_mut().zip(shape.keys.iter()).enumerate() {
-            let Cow::Borrowed(candidate) = Self::json_parse_ascii_raw_str(text, bytes, &mut pos)?
-            else {
-                return None;
-            };
-            if candidate != key.as_str() || bytes.get(pos) != Some(&b':') {
-                return None;
+            if literal {
+                // This probe only accepts unescaped tokens immediately followed
+                // by a colon. A mismatch goes back to the full member parser.
+                match_literal_json_key(text, &mut pos, key)?;
+            } else {
+                let Cow::Borrowed(candidate) =
+                    Self::json_parse_ascii_raw_str(text, bytes, &mut pos)?
+                else {
+                    return None;
+                };
+                if candidate != key.as_str() || bytes.get(pos) != Some(&b':') {
+                    return None;
+                }
+                pos += 1;
             }
-            pos += 1;
             // Even inline strings undergo the ordinary parser's conservative
             // side-table admission check before their actual tag is known.
             *tag = if bytes.get(pos) == Some(&b'"') {
@@ -821,8 +914,9 @@ impl InterpreterCore {
         array: ObjectId,
         index: u32,
         prototype: ObjectId,
-        shape: &Arc<ShapeDescriptor>,
+        layout: &JsonRecordShape,
     ) -> Option<Result<(usize, u32), InterpreterError>> {
+        let shape = &layout.descriptor;
         const WORDS: usize = 128;
         const SCRATCH: u64 = size_of::<[TaggedVal; WORDS]>() as u64;
         #[cfg(test)]
@@ -881,7 +975,7 @@ impl InterpreterCore {
             if !text.as_bytes().get(pos..)?.starts_with(b",{") {
                 break;
             }
-            let Some((end, peak)) = Self::decode_inline_json_record(text, pos + 2, shape, fields)
+            let Some((end, peak)) = Self::decode_inline_json_record(text, pos + 2, layout, fields)
             else {
                 break;
             };
@@ -939,10 +1033,11 @@ impl InterpreterCore {
         text: &str,
         pos: usize,
         object: ObjectId,
-        shape: &Arc<dense_elems::ShapeDescriptor>,
+        layout: &JsonRecordShape,
     ) -> Option<usize> {
+        let shape = &layout.descriptor;
         let mut fields = [TaggedVal::UNDEFINED; INLINE_RECORD_FIELDS];
-        let pos = self.match_inline_json_record(text, pos, shape, 0, &mut fields)?;
+        let pos = self.match_inline_json_record(text, pos, layout, 0, &mut fields)?;
         let fields = &fields[..shape.len()];
         let added =
             self.heap
@@ -1065,7 +1160,13 @@ impl InterpreterCore {
         text: &'a str,
         pos: &mut usize,
         retained: &mut u64,
+        expected_literal: Option<&str>,
     ) -> Result<Option<Cow<'a, str>>, InterpreterError> {
+        if let Some(expected) = expected_literal
+            && let Some(raw) = match_literal_json_key(text, pos, expected)
+        {
+            return Ok(Some(Cow::Borrowed(raw)));
+        }
         let bytes = text.as_bytes();
         while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
             *pos += 1;
@@ -1402,7 +1503,7 @@ mod tests {
         let input = r#"  "name" :[0]"#;
         let mut pos = 0;
         let key = core
-            .json_parse_ascii_member_key(input, &mut pos, &mut retained)
+            .json_parse_ascii_member_key(input, &mut pos, &mut retained, None)
             .unwrap();
         assert!(matches!(key, Some(Cow::Borrowed("name"))));
         assert_eq!(retained, 0);
@@ -1410,7 +1511,7 @@ mod tests {
         let escaped = r#""a\tb":false"#;
         let mut pos = 0;
         let key = core
-            .json_parse_ascii_member_key(escaped, &mut pos, &mut retained)
+            .json_parse_ascii_member_key(escaped, &mut pos, &mut retained, None)
             .unwrap();
         assert!(matches!(key, Some(Cow::Owned(text)) if text == "a\tb"));
         assert_eq!(&escaped[pos..], "false");
@@ -1425,7 +1526,7 @@ mod tests {
             r#""\u005f_proto__":1"#,
         ] {
             assert!(
-                core.json_parse_ascii_member_key(invalid, &mut 0, &mut retained)
+                core.json_parse_ascii_member_key(invalid, &mut 0, &mut retained, None)
                     .unwrap()
                     .is_none()
             );
@@ -1551,14 +1652,14 @@ mod tests {
         limited.config.max_total_memory_bytes = limited.estimated_memory_bytes() + bytes - 1;
         let mut retained = 0;
         assert!(matches!(
-            limited.json_parse_ascii_member_key(escaped, &mut 0, &mut retained),
+            limited.json_parse_ascii_member_key(escaped, &mut 0, &mut retained, None),
             Err(InterpreterError::MemoryBudgetExceeded { .. })
         ));
         assert_eq!(retained, 0);
         assert_eq!(limited.json_parse_temporary_bytes, 0);
         limited.config.max_total_memory_bytes += 1;
         let key = limited
-            .json_parse_ascii_member_key(escaped, &mut 0, &mut retained)
+            .json_parse_ascii_member_key(escaped, &mut 0, &mut retained, None)
             .unwrap();
         assert_eq!(key.as_deref(), Some("é€"));
         assert_eq!(retained, bytes);
@@ -1688,7 +1789,7 @@ mod tests {
         else {
             panic!("expected an object")
         };
-        let (shape, mixed) = core.json_record_shape(first).unwrap();
+        let (shape, mixed) = core.json_record_shape(first, None).unwrap();
         assert!(!mixed);
         let text = r#"{"num":4294967297,"key":"abcd"}"#;
         let base = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
@@ -1714,18 +1815,18 @@ mod tests {
         // A byte admission cannot overrule the independent object ceiling.
         core.config.max_heap_objects = core.heap_object_count_u32();
         assert!(matches!(
-            core.alloc_json_record(object, &shape, &fields[..2]),
+            core.alloc_json_record(object, &shape.descriptor, &fields[..2]),
             Err(InterpreterError::MemoryBudgetExceeded { .. })
         ));
         assert_eq!(core.heap.len(), objects);
         assert_eq!(core.estimated_memory_bytes(), before);
         core.config.max_heap_objects += 1;
         let next = core
-            .alloc_json_record(object, &shape, &fields[..2])
+            .alloc_json_record(object, &shape.descriptor, &fields[..2])
             .unwrap();
         assert_eq!(next.0 as usize, objects);
         let (id, row) = core.heap.get_with_shape(objects).unwrap();
-        assert_eq!(id, shape.id);
+        assert_eq!(id, shape.descriptor.id);
         assert_eq!(row.prototype, Some(object));
         assert_eq!(
             row.properties.get_value("num"),
@@ -2080,6 +2181,82 @@ mod tests {
         assert_json_scalar_limits(&MIXED_SCALARS, text, 2 + 2 * (2 + 12 + 2), 4);
     }
 
+    #[test]
+    fn learned_keys_keep_each_members_limits_and_poll_across_children() {
+        let text = r#"[{"sku":"copper22","open":true,"ids":[1],"n":8},{"sku":"silver99","open":false,"ids":[2],"n":4}]"#;
+        assert_json_scalar_limits(&LITERAL_KEYS, text, 2 + 2 * (2 + 8 + 2), 4);
+    }
+
+    #[test]
+    fn learned_keys_are_tokens_in_the_current_input() {
+        let text = r#"[{"":"","units":0},{"":"x","units":7},{"":"y","units":8}]"#;
+        let (core, result, hits) =
+            compare_records(&LITERAL_KEYS, text, u64::MAX, u64::MAX, None, |_| {});
+        assert!(hits >= 4);
+        let Value::Object(root) = result.unwrap() else {
+            panic!("expected an array");
+        };
+        let Some(Value::Object(last)) = core.heap[root.0 as usize].properties.get_index_value(2)
+        else {
+            panic!("expected a third row");
+        };
+        let fields = &core.heap[last.0 as usize].properties;
+        assert_eq!(fields.get_value(""), Some(Value::str("y")));
+        assert_eq!(fields.get_value("units"), Some(Value::Int(8)));
+
+        for next in [
+            r#"{"store" :2,"no":33}"#,
+            r#"{"st\u006fre":2,"no":34}"#,
+            r#"{"no":35,"store":2}"#,
+            r#"{"store":2,"store":36}"#,
+            r#"{"store":{"no":3},"no":37}"#,
+            r#"{"store":2,"__proto__":38}"#,
+            r#"{"stock":2,"no":39}"#,
+        ] {
+            let text = format!(r#"[{{"store":"paperback","no":1}},{next}]"#);
+            let (_, result, _) =
+                compare_records(&LITERAL_KEYS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok(), "{text}: {result:?}");
+        }
+        for text in [
+            r#""stock":2"#,
+            r#""store" :2"#,
+            r#""store""#,
+            r#""stor"#,
+            "",
+        ] {
+            let mut cursor = 0;
+            assert_eq!(match_literal_json_key(text, &mut cursor, "store"), None);
+            assert_eq!(cursor, 0);
+        }
+    }
+
+    #[test]
+    fn decoded_keys_cannot_inject_quotes_escapes_or_controls_into_predictions() {
+        let bad = r#"[{"a\"b":1},{"a"b":2}]"#;
+        let (_, result, hits) = compare_records(
+            &LITERAL_KEYS,
+            bad,
+            u64::MAX,
+            u64::MAX,
+            Some(bad.rfind('b').unwrap()),
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(hits, 0);
+        let long = "k".repeat(INLINE_RECORD_BYTES);
+        for text in [
+            r#"[{"a\\n":1},{"a\n":2}]"#.to_owned(),
+            r#"[{"a\u0000":1},{"a\u0000":2}]"#.to_owned(),
+            format!(r#"[{{"{long}":1}},{{"{long}":2}}]"#),
+        ] {
+            let (_, result, hits) =
+                compare_records(&LITERAL_KEYS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(result.is_ok(), "{text}: {result:?}");
+            assert_eq!(hits, 0);
+        }
+    }
+
     fn assert_json_scalar_limits(
         counter: &'static std::thread::LocalKey<std::cell::Cell<Option<usize>>>,
         text: &str,
@@ -2406,7 +2583,7 @@ mod tests {
         else {
             panic!("expected an object")
         };
-        let (shape, _) = core.json_record_shape(row).unwrap();
+        let (shape, _) = core.json_record_shape(row, None).unwrap();
         let next = core.alloc_object_with_prototype(Some(object)).unwrap();
         let before = core.estimated_memory_bytes();
         let ticks = core.instructions_executed;

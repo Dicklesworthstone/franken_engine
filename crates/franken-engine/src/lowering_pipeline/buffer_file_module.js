@@ -22,6 +22,7 @@
   const replace = primordials.replace;
   const now = primordials.now;
   const nativeEol = process.platform === 'win32' ? '\r\n' : '\n';
+  const convertBeforeOptions = __franken_node_major() >= 24;
   const isView = primordials.isView;
   const bufferLength = primordials.bufferLength;
   const blobSize = primordials.blobSize;
@@ -54,19 +55,62 @@
     try { apply(blobSize, value, []); return true; } catch (ignored) {}
     return false;
   }
-  function* normalizedParts(parts, native) {
+  function* streamingParts(parts, native) {
     if (parts === undefined) return;
-    // Yield one converted part at a time. The native Blob copies its bytes
-    // before resuming this generator, so a producer may safely reuse a view.
-    // String conversion failures also perform IteratorClose on that producer.
+    // Node 22 copies each view before resuming the producer and preserves
+    // a bare CR. String conversion also runs at this point.
     for (const part of parts) {
       if (binary(part)) yield part;
       else {
         const text = string(part);
-        // Node's native-ending conversion rewrites LF and CRLF, not bare CR.
-        // Keep binary parts and boundaries between separate strings intact.
         yield native ? apply(replace, text, [/\r?\n/g, nativeEol]) : text;
       }
+    }
+  }
+  function invalidSequence() {
+    throw error('ERR_INVALID_ARG_TYPE', 'Value cannot be converted to sequence.');
+  }
+  function convertParts(parts) {
+    // Current Node 24/26 consume the sequence before reading options. Keep
+    // binary references live until Blob copies them, but convert other parts
+    // now. An iterator or an option getter can mutate an earlier view.
+    const saved = create(null);
+    saved.length = 0;
+    if (parts === undefined) return saved;
+    if (!object(parts)) invalidSequence();
+    const method = parts[iterator];
+    if (typeof method !== 'function') invalidSequence();
+    const cursor = apply(method, parts, []);
+    if (!object(cursor)) invalidSequence();
+    const next = cursor.next;
+    if (typeof next !== 'function') invalidSequence();
+    while (true) {
+      const step = apply(next, cursor, []);
+      if (!object(step)) invalidSequence();
+      if (step.done) return saved;
+      const value = step.value;
+      try {
+        if (typeof value === 'symbol') {
+          throw error('ERR_INVALID_ARG_TYPE', 'Value[' + saved.length +
+            '] is a Symbol and cannot be converted to a string.');
+        }
+        saved[saved.length] = binary(value) ? value : string(value);
+        saved.length++;
+      } catch (failure) {
+        // Keep the original abrupt completion even if producer cleanup fails.
+        try {
+          const close = cursor.return;
+          if (typeof close === 'function') apply(close, cursor, []);
+        } catch (ignored) {}
+        throw failure;
+      }
+    }
+  }
+  function* convertedParts(saved, native) {
+    for (let i = 0; i < saved.length; i++) {
+      const value = saved[i];
+      yield native && typeof value === 'string'
+        ? apply(replace, value, [/\r\n?|\n/g, nativeEol]) : value;
     }
   }
   function state(value) {
@@ -89,32 +133,27 @@
         if (arguments.length < 2) {
           throw error('ERR_MISSING_ARGS', 'The "fileBits" and "fileName" arguments must be specified');
         }
-        // Node's File/Blob sequence validation precedes option getters. The
-        // iterable is acquired again on consumption, matching the reference.
-        if (fileBits !== undefined && (!object(fileBits) || typeof fileBits[iterator] !== 'function')) {
+        let saved;
+        if (convertBeforeOptions) {
+          saved = convertParts(fileBits);
+        } else if (fileBits !== undefined && (!object(fileBits) || typeof fileBits[iterator] !== 'function')) {
           throw error('ERR_INVALID_ARG_TYPE', 'The "sources" argument must be a sequence');
         }
-        if (options == null) options = {};
+        if (options == null) options = create(null);
         if (!object(options)) throw error('ERR_INVALID_ARG_TYPE', 'The "options" argument must be a dictionary');
-        const type = options.type;
+        let type;
+        if (!convertBeforeOptions) type = options.type;
         const endingOption = options.endings;
+        if (convertBeforeOptions) type = options.type;
         const endings = endingOption === undefined ? 'transparent' : string(endingOption);
         if (endings !== 'transparent' && endings !== 'native') {
           throw error('ERR_INVALID_ARG_VALUE', 'The property "options.endings" must be "transparent" or "native"');
         }
-        let copied = false;
-        function* sources() {
-          yield* normalizedParts(fileBits, endings === 'native');
-          copied = true;
-        }
-        // The engine's Blob reads type after copying parts, then accepts a
-        // primitive string. Other native Blob implementations may capture the
-        // value first and coerce it afterwards. Perform guest conversion only
-        // on the former path; either way it happens once, after the last part.
-        super(sources(), {
-          get type() { return copied ? (type === undefined ? '' : string(type)) : type; },
-          endings: 'transparent'
-        });
+        const native = endings === 'native';
+        const sources = convertBeforeOptions ? convertedParts(saved, native) : streamingParts(fileBits, native);
+        // The native Blob performs the single observable MIME conversion
+        // after it has copied all of the bytes.
+        super(sources, { type: type, endings: 'transparent' });
         const modified = options.lastModified;
         // Unary + is ToNumber (unlike Number it rejects BigInt). Node retains
         // fractional and infinite timestamps, and maps NaN to zero.

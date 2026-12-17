@@ -38,6 +38,7 @@ function factory(options = {}) {
   });
   const context = { Reflect, Object, WeakMap, Symbol, String, ArrayBuffer, Uint8Array,
     TypeError, Date: options.Date || Date,
+    __franken_node_major: () => options.target ?? Number(process.versions.node.split('.')[0]),
     process: { platform: options.platform || process.platform } };
   // Supply the same captured native operations as the authenticated runtime
   // factory. Blob wrappers retain this harness's byte-copy instrumentation.
@@ -131,7 +132,7 @@ test('option getters, iterable acquisition, conversions and name ordering match 
   }
   assert.deepEqual(exercise(factory().module.File), exercise(reference.File));
 });
-test('binary snapshots are taken before requesting another iterable part', async () => {
+test('a mutable binary view is captured at the same point as the reference', async () => {
   async function exercise(File) {
     const storage = new Uint8Array([0, 65, 66, 0]);
     function* bits() { yield new DataView(storage.buffer, 1, 2); storage[1] = 67; storage[2] = 68;
@@ -140,6 +141,77 @@ test('binary snapshots are taken before requesting another iterable part', async
   }
   assert.equal(await exercise(factory().module.File), await exercise(reference.File));
 });
+test('part conversions and option access delimit the native byte snapshot', async () => {
+  async function exercise(File) {
+    const bytes = new Uint8Array([65]), seen = [];
+    const parts = { get [Symbol.iterator]() {
+      seen.push('get');
+      return function* () {
+        assert.equal(this, parts);
+        seen.push('first');
+        yield bytes;
+        bytes[0] = 66;
+        yield { toString() { seen.push('cast'); return 'p\rq'; } };
+        seen.push('done');
+      };
+    } };
+    const f = new File(parts, 'x', {
+      get endings() { bytes[0] = 67; seen.push('endings'); return 'native'; },
+      get type() {
+        bytes[0] = 68;
+        seen.push('type');
+        return { toString() { bytes[0] = 69; seen.push('mime'); return 'A'; } };
+      },
+      get lastModified() { bytes[0] = 70; seen.push('time'); return 3; },
+    });
+    return [seen, f.type, f.lastModified, await f.text()];
+  }
+  assert.deepEqual(await exercise(factory().module.File), await exercise(reference.File));
+});
+test('a current File acquires one iterator, caches next and validates each result', () => {
+  for (const target of [24, 26]) {
+    const { File } = factory({ target }).module;
+    let iterators = 0, methods = 0, steps = 0;
+    const cursor = { get next() {
+      assert.equal(++methods, 1);
+      return function() {
+        assert.equal(this, cursor);
+        return ++steps < 3 ? { value: 'x' } : { done: true };
+      };
+    } };
+    const parts = { get [Symbol.iterator]() {
+      assert.equal(++iterators, 1);
+      return () => cursor;
+    } };
+    assert.equal(new File(parts, 't').size, 2);
+    assert.deepEqual([iterators, methods, steps], [1, 1, 3]);
+    for (const method of [null, 1, () => 1, () => ({}), () => ({ next: () => 1 })]) {
+      assert.throws(() => new File({ [Symbol.iterator]: method }, 't'),
+        { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' });
+    }
+    const failure = {};
+    for (const position of ['next', 'done', 'value', 'part']) {
+      const log = [];
+      function observe(key) { log.push(key); if (key === position) throw failure; }
+      const producer = { [Symbol.iterator]() {
+        return {
+          next() {
+            observe('next');
+            return { get done() { observe('done'); return false; }, get value() {
+              observe('value'); return { toString() { observe('part'); } };
+            } };
+          },
+          return() { log.push('closed'); throw Error('secondary'); },
+        };
+      } };
+      assert.throws(() => new File(producer, 't', { get type() { log.push('type'); } }),
+        e => e === failure);
+      const order = ['next', 'done', 'value', 'part'];
+      assert.deepEqual(log, position === 'part' ? [...order, 'closed'] :
+        order.slice(0, order.indexOf(position) + 1));
+    }
+  }
+});
 test('native endings change string parts only and preserve binary boundaries', async () => {
   const pieces = ['a\r\nb\rc\n', new Uint8Array([13, 10]), '\r', '\n'];
   for (const endings of ['transparent', 'native']) {
@@ -147,8 +219,10 @@ test('native endings change string parts only and preserve binary boundaries', a
     const expected = new reference.File(pieces, 'x', { endings });
     assert.equal(await actual.text(), await expected.text());
   }
-  const f = new (factory({ platform: 'win32' }).module.File)(pieces, 'x', { endings: 'native' });
-  assert.equal(await f.text(), 'a\r\nb\rc\r\n\r\n\r\r\n');
+  for (const target of [22, 24, 26]) {
+    const f = new (factory({ platform: 'win32', target }).module.File)(pieces, 'x', { endings: 'native' });
+    assert.equal(await f.text(), target === 22 ? 'a\r\nb\rc\r\n\r\n\r\r\n' : 'a\r\nb\r\nc\r\n\r\n\r\n\r\n');
+  }
 });
 test('timestamp default is captured clock; metadata getters are privately branded', () => {
   const { module } = factory({ Date: { now: () => 12345 } });

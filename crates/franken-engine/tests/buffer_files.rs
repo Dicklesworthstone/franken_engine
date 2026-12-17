@@ -7,15 +7,31 @@ use std::collections::BTreeMap;
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::LaneChoice;
 use frankenengine_engine::execution_orchestrator::{
-    ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt, OrchestratorConfig,
+    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
 };
+use frankenengine_engine::runtime_config::{NodeBuiltinTarget, RuntimeConfig};
 
 fn run(source: &str, goal: ParseGoal, lane: LaneChoice) -> Vec<String> {
-    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
-        force_lane: Some(lane),
-        parse_goal: goal,
-        ..OrchestratorConfig::default()
-    });
+    run_for_target(source, goal, lane, NodeBuiltinTarget::default())
+}
+
+fn run_for_target(
+    source: &str,
+    goal: ParseGoal,
+    lane: LaneChoice,
+    target: NodeBuiltinTarget,
+) -> Vec<String> {
+    let mut runtime = RuntimeConfig::default();
+    runtime.execution.node_builtins = target;
+    let mut orchestrator = ExecutionOrchestrator::try_new_lab_with_runtime_config(
+        OrchestratorConfig {
+            force_lane: Some(lane),
+            parse_goal: goal,
+            ..OrchestratorConfig::default()
+        },
+        runtime,
+    )
+    .expect("recorded File target");
     let package = ExtensionPackage {
         extension_id: "binary-files".into(),
         source: source.into(),
@@ -116,6 +132,56 @@ f.slice=()=>{throw Error('public slice');};f.arrayBuffer=()=>{throw Error('publi
             run(source, ParseGoal::Script, lane),
             ["65536 37", "true 37", "true 0"]
         );
+    }
+}
+
+#[test]
+fn file_sequence_snapshot_and_native_endings_follow_the_recorded_target() {
+    let source = r#"
+const {File}=require('node:buffer');
+const events=[];
+const bytes=new Uint8Array([65]);
+const source={get [Symbol.iterator](){
+ events.push('iterator');
+ return function*(){
+  events.push('start');
+  yield bytes;
+  bytes[0]=66;
+  yield {toString(){events.push('part');return 'p\rq';}};
+  events.push('end');
+ };
+}};
+const file=new File(source,'x',{
+ get type(){events.push('type');bytes[0]=67;return {toString(){events.push('mime');bytes[0]=69;return 'A';}};},
+ get endings(){events.push('endings');bytes[0]=68;return 'native';},
+ get lastModified(){events.push('time');return 2;}
+});
+console.log(events.join(','));
+console.log(file.type,file.size,file.lastModified);
+try{new File([Symbol('bad')],'x');}catch(e){console.log(e.name,e.code);}
+file.bytes().then(function (value){console.log(value[0],value[1],value[2],value[3]);});
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run_for_target(source, ParseGoal::Script, lane, NodeBuiltinTarget::Node22),
+            [
+                "iterator,type,endings,iterator,start,part,end,mime,time",
+                "a 4 2",
+                "TypeError undefined",
+                "68 112 13 113",
+            ]
+        );
+        for target in [NodeBuiltinTarget::Node24, NodeBuiltinTarget::Node26] {
+            assert_eq!(
+                run_for_target(source, ParseGoal::Script, lane, target),
+                [
+                    "iterator,start,part,end,endings,type,mime,time",
+                    "a 4 2",
+                    "TypeError ERR_INVALID_ARG_TYPE",
+                    "67 112 10 113",
+                ]
+            );
+        }
     }
 }
 

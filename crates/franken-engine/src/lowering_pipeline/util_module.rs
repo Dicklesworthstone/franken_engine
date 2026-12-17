@@ -2725,6 +2725,7 @@ mod tests {
         expected.extend(BUFFER_PLACEHOLDERS.iter().map(|(name, _)| name.to_string()));
         expected.insert("arguments".to_string());
         expected.insert("__franken_buffer_primordials".to_string());
+        expected.insert("__franken_node_major".to_string());
         let free = free_names(&mut parse_module_source(PureModule::Buffer).expect("parses"));
         assert_eq!(free, expected);
         let public = free_names(&mut module_source(&names, PureModule::Buffer).expect("builds"));
@@ -2739,6 +2740,7 @@ mod tests {
                 "globalThis".to_string(),
                 "arguments".to_string(),
                 "%NativeBufferPlatform".to_string(),
+                "%NodeBuiltinMajor".to_string(),
                 "%NativeBufferConstructor".to_string(),
                 "%NativeBlobConstructor".to_string(),
                 "%NativeBinaryPrimordials".to_string(),

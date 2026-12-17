@@ -387,6 +387,51 @@ impl CanonicalSink for Sha256 {
     }
 }
 
+// A single IR operand can emit a tag, a length, a key and a scalar in
+// separate writes. Batch these small fragments before entering the digest
+// implementation. A large string or byte array goes straight to SHA-256.
+const HASH_BATCH_BYTES: usize = 512;
+
+pub(crate) struct CanonicalHashSink {
+    digest: Sha256,
+    pending: [u8; HASH_BATCH_BYTES],
+    used: usize,
+}
+
+impl CanonicalHashSink {
+    fn flush(&mut self) {
+        if self.used != 0 {
+            self.digest.update(&self.pending[..self.used]);
+            self.used = 0;
+        }
+    }
+}
+
+impl CanonicalSink for CanonicalHashSink {
+    #[inline]
+    fn append(&mut self, bytes: &[u8]) {
+        if bytes.len() > HASH_BATCH_BYTES - self.used {
+            self.flush();
+            if bytes.len() >= HASH_BATCH_BYTES {
+                self.digest.update(bytes);
+                return;
+            }
+        }
+        let end = self.used + bytes.len();
+        self.pending[self.used..end].copy_from_slice(bytes);
+        self.used = end;
+    }
+
+    #[inline]
+    fn append_byte(&mut self, byte: u8) {
+        if self.used == HASH_BATCH_BYTES {
+            self.flush();
+        }
+        self.pending[self.used] = byte;
+        self.used += 1;
+    }
+}
+
 /// Append canonical fields directly from borrowed data. Large modules use
 /// this writer to avoid first allocating an owned `CanonicalValue` tree;
 /// the hashing sink also avoids retaining a complete encoded byte buffer.
@@ -406,15 +451,20 @@ impl CanonicalWriter<Vec<u8>> {
     }
 }
 
-impl CanonicalWriter<Sha256> {
+impl CanonicalWriter<CanonicalHashSink> {
     pub(crate) fn hasher() -> Self {
         Self {
-            sink: Sha256::new(),
+            sink: CanonicalHashSink {
+                digest: Sha256::new(),
+                pending: [0; HASH_BATCH_BYTES],
+                used: 0,
+            },
         }
     }
 
-    pub(crate) fn finish_hash(self) -> ContentHash {
-        ContentHash::from_bytes(self.sink.finalize().into())
+    pub(crate) fn finish_hash(mut self) -> ContentHash {
+        self.sink.flush();
+        ContentHash::from_bytes(self.sink.digest.finalize().into())
     }
 }
 
@@ -480,6 +530,33 @@ impl<S: CanonicalSink> CanonicalWriter<S> {
 #[cfg(test)]
 mod writer_tests {
     use super::*;
+
+    #[test]
+    fn hash_fragments_preserve_boundaries_before_and_after_direct_writes() {
+        let n = HASH_BATCH_BYTES;
+        let input: Vec<u8> = (0..5 * n + 3).map(|i| (i * 13 + i / 7) as u8).collect();
+        for prefix in [0, 1, 63, 64, 65, n - 1, n, n + 1] {
+            for payload in [0, 1, n - 1, n, n + 1, 3 * n] {
+                for tail in [0, 1, 2, n] {
+                    let mut writer = CanonicalWriter::hasher();
+                    for &byte in &input[..prefix] {
+                        writer.sink.append_byte(byte);
+                    }
+                    let end = prefix + payload;
+                    writer.sink.append(&input[prefix..end]);
+                    writer.sink.append(&[]);
+                    for &byte in &input[end..end + tail] {
+                        writer.sink.append_byte(byte);
+                    }
+                    assert_eq!(
+                        writer.finish_hash(),
+                        ContentHash::compute(&input[..end + tail]),
+                        "prefix={prefix}, payload={payload}, tail={tail}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn borrowed_fields_match_reference_encoding() {

@@ -48,11 +48,14 @@ pub(crate) struct PreparedModuleStore {
     directory: fs::File,
     secret: zeroize::Zeroizing<[u8; 32]>,
     image: [u64; 7],
+    group_digest: ContentHash,
+    group: OnceLock<Mutex<PreparedModuleGroup>>,
 }
 
 #[cfg(target_os = "linux")]
 impl PreparedModuleStore {
     pub(crate) fn open(directory: &Path, secret: zeroize::Zeroizing<[u8; 32]>) -> Option<Self> {
+        use hmac::Mac as _;
         use rustix::fs::{Mode, OFlags, open};
         use std::os::unix::fs::MetadataExt as _;
 
@@ -67,9 +70,15 @@ impl PreparedModuleStore {
         // Scope to the running worker as well as the supervisor. Replacing
         // an installed binary cannot relabel code in an older process.
         let exe = fs::metadata("/proc/self/exe").ok()?;
+        // The supervisor scopes this secret to the exact admitted graph.
+        // Derive an opaque slot selector independent of both payload MACs.
+        let mut group = hmac::Hmac::<sha2::Sha256>::new_from_slice(&*secret).ok()?;
+        group.update(b"franken-engine.prepared-group.index.v1\0");
         let store = Self {
             directory,
             secret,
+            group_digest: ContentHash::from_bytes(group.finalize().into_bytes().into()),
+            group: OnceLock::new(),
             image: [
                 exe.dev(),
                 exe.ino(),
@@ -102,11 +111,9 @@ impl PreparedModuleStore {
         context: &LoweringContext,
         bounded: bool,
     ) -> Option<PreparedModuleSlot> {
-        // Small files cost less to lower than to restore. Never use an
-        // unverified resolver digest in place of the actual prepared bytes.
-        if source.len() < crate::module_resolver::ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES
-            || !self.private_directory()
-        {
+        // Never use an unverified resolver digest in place of the actual
+        // prepared bytes, even for an authenticated group of modules.
+        if !self.private_directory() {
             return None;
         }
         let inputs = serde_json::to_vec(&(
@@ -124,28 +131,178 @@ impl PreparedModuleStore {
         Some(PreparedModuleSlot {
             store: Arc::clone(self),
             digest: ContentHash::compute(&inputs),
+            grouped: source.len()
+                < crate::module_resolver::ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES,
         })
+    }
+
+    fn file(&self, individual: Option<ContentHash>) -> PreparedModuleFile<'_> {
+        PreparedModuleFile {
+            store: self,
+            individual,
+        }
+    }
+
+    fn small_programs(&self) -> Option<std::sync::MutexGuard<'_, PreparedModuleGroup>> {
+        self.group
+            .get_or_init(|| {
+                let group = self
+                    .file(None)
+                    .read_authenticated()
+                    .and_then(PreparedModuleGroup::index)
+                    .unwrap_or_default();
+                Mutex::new(group)
+            })
+            .lock()
+            .ok()
+    }
+
+    /// One advisory publication for the whole graph. Warm reads never
+    /// rewrite a file and an unused group never opens one.
+    pub(crate) fn publish_group(&self) {
+        if let Some(group) = self.group.get()
+            && let Ok(mut group) = group.lock()
+            && group.dirty
+            && self.file(None).publish(&group.bytes).is_some()
+        {
+            group.dirty = false;
+        }
     }
 }
 
-/// Sixteen fixed slots bound persistent application code to 128 MiB.
-/// A collision or concurrent replacement costs a cold compilation.
+/// One contiguous payload and a bounded index. Each member still has its
+/// own compiler input digest and is decoded only on a live authorized load.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PreparedModuleGroup {
+    bytes: Vec<u8>,
+    index: BTreeMap<ContentHash, std::ops::Range<usize>>,
+    dirty: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedModuleGroup {
+    const MAX_MEMBERS: usize = 256;
+    const PREFIX: usize = 32 + 4;
+
+    fn index(bytes: Vec<u8>) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > PreparedModuleFile::MAX_PAYLOAD {
+            return None;
+        }
+        let mut index = BTreeMap::new();
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            if index.len() >= Self::MAX_MEMBERS {
+                return None;
+            }
+            let prefix = bytes[cursor..].get(..Self::PREFIX)?;
+            let key = ContentHash::from_bytes(prefix[..32].try_into().ok()?);
+            let size = u32::from_le_bytes(prefix[32..].try_into().ok()?) as usize;
+            let start = cursor + Self::PREFIX;
+            let end = start.checked_add(size)?;
+            if size == 0 || end > bytes.len() || index.insert(key, start..end).is_some() {
+                return None;
+            }
+            cursor = end;
+        }
+        Some(Self {
+            bytes,
+            index,
+            dirty: false,
+        })
+    }
+
+    fn insert(&mut self, digest: ContentHash, bytes: &[u8]) -> Option<()> {
+        let start = self.bytes.len().checked_add(Self::PREFIX)?;
+        let end = start.checked_add(bytes.len())?;
+        if bytes.is_empty()
+            || self.index.len() >= Self::MAX_MEMBERS
+            || self.index.contains_key(&digest)
+            || end > PreparedModuleFile::MAX_PAYLOAD
+        {
+            return None;
+        }
+        let length = u32::try_from(bytes.len()).ok()?.to_le_bytes();
+        let additional = end - self.bytes.len();
+        if self.bytes.capacity() > PreparedModuleFile::MAX_PAYLOAD / 2 {
+            self.bytes.try_reserve_exact(additional).ok()?;
+        } else {
+            self.bytes.try_reserve(additional).ok()?;
+        }
+        self.bytes.extend_from_slice(digest.as_bytes());
+        self.bytes.extend_from_slice(&length);
+        self.bytes.extend_from_slice(bytes);
+        self.index.insert(digest, start..end);
+        self.dirty = true;
+        Some(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) struct PreparedModuleSlot {
     store: Arc<PreparedModuleStore>,
     digest: ContentHash,
+    grouped: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl PreparedModuleSlot {
+    pub(super) fn load(&self, resolved: &str) -> Option<CompiledNativeProgram> {
+        if !self.store.private_directory() {
+            return None;
+        }
+        let program = if self.grouped {
+            let group = self.store.small_programs()?;
+            let range = group.index.get(&self.digest)?;
+            decode_payload(group.bytes.get(range.clone())?)?
+        } else {
+            decode_payload(&self.store.file(Some(self.digest)).read_authenticated()?)?
+        };
+        (program.module.header.source_label == resolved
+            && program.module.content_hash() == program.ir3_hash)
+            .then_some(program)
+    }
+
+    pub(super) fn store(&self, program: &CompiledNativeProgram) -> Option<()> {
+        if !self.store.private_directory() || estimate_entry_bytes(program) > MAX_BYTES {
+            return None;
+        }
+        let bytes = encode_payload(program)?;
+        if self.grouped {
+            self.store.small_programs()?.insert(self.digest, &bytes)
+        } else {
+            self.store.file(Some(self.digest)).publish(&bytes)
+        }
+    }
+}
+
+/// Keep all sixteen 8 MiB slots shared across projects. In one graph,
+/// individual modules use the fifteen slots outside its group. A concurrent
+/// replacement from another graph costs only a cold compilation.
+#[cfg(target_os = "linux")]
+struct PreparedModuleFile<'a> {
+    store: &'a PreparedModuleStore,
+    individual: Option<ContentHash>,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedModuleFile<'_> {
     const LIMIT: u64 = 8 * 1024 * 1024;
     const HEADER: usize = 64;
+    const MAX_PAYLOAD: usize = Self::LIMIT as usize - Self::HEADER;
+
+    fn digest(&self) -> &ContentHash {
+        self.individual.as_ref().unwrap_or(&self.store.group_digest)
+    }
 
     fn path(&self) -> PathBuf {
         use std::os::fd::AsRawFd as _;
 
         let fd = self.store.directory.as_raw_fd();
-        let slot = self.digest.as_bytes()[0] % 16;
+        let group = self.store.group_digest.as_bytes()[0] % 16;
+        let slot = self
+            .individual
+            .map_or(group, |digest| (group + 1 + digest.as_bytes()[0] % 15) % 16);
         PathBuf::from(format!("/proc/self/fd/{fd}/dependency-v1-{slot:02x}.ir3"))
     }
 
@@ -163,13 +320,17 @@ impl PreparedModuleSlot {
         use hmac::Mac as _;
 
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&*self.store.secret).ok()?;
-        mac.update(b"franken-engine.prepared-module.payload.v1\0");
-        mac.update(self.digest.as_bytes());
+        if self.individual.is_some() {
+            mac.update(b"franken-engine.prepared-module.payload.v1\0");
+        } else {
+            mac.update(b"franken-engine.prepared-group.payload.v1\0");
+        }
+        mac.update(self.digest().as_bytes());
         mac.update(bytes);
         Some(mac)
     }
 
-    pub(super) fn load(&self, resolved: &str) -> Option<CompiledNativeProgram> {
+    fn read_authenticated(&self) -> Option<Vec<u8>> {
         use hmac::Mac as _;
         use rustix::fs::{Mode, OFlags, open};
 
@@ -187,7 +348,7 @@ impl PreparedModuleSlot {
         }
         let mut header = [0; Self::HEADER];
         file.read_exact(&mut header).ok()?;
-        if &header[..32] != self.digest.as_bytes() {
+        if &header[..32] != self.digest().as_bytes() {
             return None;
         }
         let mut bytes = vec![0; meta.len() as usize - Self::HEADER];
@@ -200,16 +361,13 @@ impl PreparedModuleSlot {
         self.authenticate(&bytes)?
             .verify_slice(&header[32..])
             .ok()?;
-        let program = decode_payload(&bytes)?;
-        (program.module.header.source_label == resolved
-            && program.module.content_hash() == program.ir3_hash)
-            .then_some(program)
+        Some(bytes)
     }
 
-    pub(super) fn store(&self, program: &CompiledNativeProgram) -> Option<()> {
+    fn publish(&self, bytes: &[u8]) -> Option<()> {
         use hmac::Mac as _;
 
-        if !self.store.private_directory() || estimate_entry_bytes(program) > MAX_BYTES {
+        if !self.store.private_directory() || bytes.is_empty() || bytes.len() > Self::MAX_PAYLOAD {
             return None;
         }
         let path = self.path();
@@ -218,15 +376,11 @@ impl PreparedModuleSlot {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return None,
         }
-        let bytes = encode_payload(program)?;
-        if bytes.len() > Self::LIMIT as usize - Self::HEADER {
-            return None;
-        }
-        let tag = self.authenticate(&bytes)?.finalize().into_bytes();
+        let tag = self.authenticate(bytes)?.finalize().into_bytes();
         let mut staged = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
-        staged.write_all(self.digest.as_bytes()).ok()?;
+        staged.write_all(self.digest().as_bytes()).ok()?;
         staged.write_all(&tag).ok()?;
-        staged.write_all(&bytes).ok()?;
+        staged.write_all(bytes).ok()?;
         staged.persist(&path).ok()?;
         Some(())
     }
@@ -1226,6 +1380,133 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn prepared_dependency_group_obeys_member_and_byte_limits_and_rejects_bad_frames() {
+        let mut group = PreparedModuleGroup::default();
+        let key = ContentHash::compute(b"first");
+        assert!(group.insert(key, &[]).is_none());
+        group.insert(key, b"body").unwrap();
+        assert!(group.insert(key, b"replacement").is_none());
+        let one = group.bytes.clone();
+        for end in 0..one.len() {
+            assert!(PreparedModuleGroup::index(one[..end].to_vec()).is_none());
+        }
+        for size in [0_u32, 3, 5, u32::MAX] {
+            let mut bad = one.clone();
+            bad[32..36].copy_from_slice(&size.to_le_bytes());
+            assert!(PreparedModuleGroup::index(bad).is_none());
+        }
+        assert!(PreparedModuleGroup::index([&one[..], &one].concat()).is_none());
+        for i in 1..PreparedModuleGroup::MAX_MEMBERS {
+            group
+                .insert(ContentHash::compute(&i.to_le_bytes()), b"value")
+                .unwrap();
+        }
+        let next = ContentHash::compute(b"overflow");
+        assert!(group.insert(next, b"one too many").is_none());
+        let mut full = PreparedModuleGroup::index(group.bytes).unwrap();
+        assert_eq!(&full.bytes[full.index[&key].clone()], b"body");
+        assert!(!full.dirty);
+        full.bytes.extend_from_slice(next.as_bytes());
+        full.bytes.extend_from_slice(&1_u32.to_le_bytes());
+        full.bytes.push(0);
+        assert!(PreparedModuleGroup::index(full.bytes).is_none());
+
+        let mut exact = PreparedModuleGroup::default();
+        let limit = PreparedModuleFile::MAX_PAYLOAD - PreparedModuleGroup::PREFIX;
+        let payload = vec![1; limit + 1];
+        assert!(exact.insert(key, &payload).is_none());
+        exact.insert(key, &payload[..limit]).unwrap();
+        assert_eq!(exact.bytes.len(), PreparedModuleFile::MAX_PAYLOAD);
+        assert!(exact.insert(next, b"x").is_none());
+        assert!(PreparedModuleGroup::index(exact.bytes).is_some());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn prepared_dependency_group_loads_only_authenticated_exact_programs() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let open = |key| {
+            Arc::new(
+                PreparedModuleStore::open(dir.path(), zeroize::Zeroizing::new([key; 32])).unwrap(),
+            )
+        };
+        let writer = open(43);
+        let parser = ParserOptions::default();
+        let ctx = context();
+        let label = "native-cache-test";
+        let slot = |store: &Arc<PreparedModuleStore>, source: &str| {
+            store
+                .slot(label, source, ParseGoal::Script, &parser, &ctx, false)
+                .unwrap()
+        };
+        let path = writer.file(None).path();
+        let mut originals = Vec::new();
+        for source in [
+            include_str!("../lowering_pipeline/async_hooks_module.js"),
+            include_str!("../lowering_pipeline/string_decoder_module.js"),
+        ] {
+            let handle = slot(&writer, source);
+            assert!(handle.grouped);
+            assert!(handle.load(label).is_none());
+            let lowered = lower_ir0_to_ir3(&ir0(source), &ctx).unwrap();
+            let program = CompiledNativeProgram {
+                ir3_hash: lowered.ir3.content_hash(),
+                module: Arc::new(lowered.ir3),
+                flow_ceiling: crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
+                    &lowered.ir2,
+                    ctx.host_io_exception_provenance,
+                ),
+                static_bounded_ceiling: None,
+                cjs_scan_summary: CjsExportScanSummary::default(),
+            };
+            handle.store(&program).unwrap();
+            originals.push((source, program));
+        }
+        assert!(!path.exists());
+        writer.publish_group();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let inode = fs::metadata(&path).unwrap().ino();
+        let reader = open(43);
+        for (source, original) in &originals {
+            let hit = slot(&reader, source).load(label).unwrap();
+            assert_eq!(hit.module, original.module);
+            assert_eq!(hit.flow_ceiling, original.flow_ceiling);
+            assert_eq!(hit.ir3_hash, original.ir3_hash);
+            assert!(slot(&reader, source).load("other").is_none());
+            assert!(slot(&reader, &format!("{source}\n")).load(label).is_none());
+            let mut tight = parser.clone();
+            tight.budget.max_token_count = 64;
+            assert!(
+                reader
+                    .slot(label, source, ParseGoal::Script, &tight, &ctx, false)
+                    .unwrap()
+                    .load(label)
+                    .is_none()
+            );
+            assert!(slot(&open(47), source).load(label).is_none());
+        }
+        reader.publish_group();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        let raw = fs::read(&path).unwrap();
+        let mut corrupted = raw.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        fs::write(&path, corrupted).unwrap();
+        // A bad byte in the last member invalidates even the first one.
+        assert!(slot(&open(43), originals[0].0).load(label).is_none());
+        fs::write(&path, raw).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(slot(&open(43), originals[0].0).load(label).is_none());
+        for byte in u8::MIN..=u8::MAX {
+            let digest = ContentHash::from_bytes([byte; 32]);
+            assert_ne!(writer.file(Some(digest)).path(), path);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn prepared_dependency_binds_exact_inputs_and_rejects_substituted_code() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
@@ -1271,7 +1552,7 @@ mod tests {
         assert_eq!(hit.flow_ceiling, original.flow_ceiling);
         assert_eq!(hit.ir3_hash, ir3_hash);
         assert!(slot.load("captured:other").is_none());
-        let path = slot.path();
+        let path = store.file(Some(slot.digest)).path();
         let raw = fs::read(&path).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
         let mut tight = parser.clone();

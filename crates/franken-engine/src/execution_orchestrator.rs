@@ -4863,12 +4863,21 @@ impl ExecutionOrchestrator {
         resolver: ExecutionModuleResolver,
     ) -> Result<OrchestratorResult, OrchestratorError> {
         let process_spawn_attempt = self.begin_execution_attempt()?;
-        self.execute_resolved_entry_with_resolver_admitted(
+        #[cfg(target_os = "linux")]
+        let prepared = resolver.prepared_modules.clone();
+        let result = self.execute_resolved_entry_with_resolver_admitted(
             package,
             resolved,
             resolver,
             process_spawn_attempt,
-        )
+        );
+        #[cfg(target_os = "linux")]
+        if result.is_ok()
+            && let Some(store) = prepared
+        {
+            store.publish_group();
+        }
+        result
     }
 
     fn execute_resolved_entry_with_resolver_admitted(

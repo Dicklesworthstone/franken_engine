@@ -3374,7 +3374,8 @@ impl ModuleSourceLocation {
 }
 
 impl ExecutionModuleResolver {
-    /// Avoid the fixed cost of persistent compilation for small dependencies.
+    /// Minimum aggregate dependency size for the host to opt in. Smaller
+    /// individual modules share one authenticated file for the admitted graph.
     pub const MIN_PREPARED_SOURCE_BYTES: usize = 8192;
 
     /// Opt in to deterministic replay using a serializable, immutable policy.

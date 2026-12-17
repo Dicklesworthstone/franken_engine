@@ -7,11 +7,16 @@ use frankenengine_engine::baseline_interpreter::LaneChoice;
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
 };
-use frankenengine_engine::runtime_config::RuntimeConfig;
+use frankenengine_engine::runtime_config::{NodeBuiltinTarget, RuntimeConfig};
 
 fn check(source: &str, expected: &[&str]) {
+    check_target(source, expected, NodeBuiltinTarget::default());
+}
+
+fn check_target(source: &str, expected: &[&str], target: NodeBuiltinTarget) {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let mut runtime_config = RuntimeConfig::default();
+        runtime_config.execution.node_builtins = target;
         runtime_config.execution.deterministic_budget = 3_000_000;
         runtime_config.execution.throughput_budget = 3_000_000;
         let mut engine = ExecutionOrchestrator::new_lab_with_runtime_config(
@@ -46,7 +51,33 @@ fn check(source: &str, expected: &[&str]) {
             .into_iter()
             .map(|line| line.message)
             .collect();
-        assert_eq!(actual, expected, "lane {lane:?}");
+        assert_eq!(actual, expected, "lane {lane:?}, target {target:?}");
+    }
+}
+
+#[test]
+fn closed_byob_public_read_adoption_follows_the_selected_node_target() {
+    let source = r#"
+const {ReadableStream}=require('node:stream/web');
+(async function() {
+  const stream=new ReadableStream({type:'bytes',start(c){c.close();}});
+  const r=stream.getReader({mode:'byob'});
+  const order=[];
+  const request=r.read(new Uint8Array(2));
+  const result=request.then(item=>{order.push('read');return item.done;});
+  const turns=Promise.resolve().then(()=>{order.push('one');}).then(()=>{order.push('two');});
+  const done=await result;
+  await turns;
+  r.releaseLock();
+  console.log('BYOB',order.join(','),done,stream.locked);
+})();
+"#;
+    for (target, line) in [
+        (NodeBuiltinTarget::Node22, "BYOB one,two,read true false"),
+        (NodeBuiltinTarget::Node24, "BYOB one,two,read true false"),
+        (NodeBuiltinTarget::Node26, "BYOB read,one,two true false"),
+    ] {
+        check_target(source, &[line], target);
     }
 }
 

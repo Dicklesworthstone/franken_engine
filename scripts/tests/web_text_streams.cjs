@@ -7,7 +7,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const reference = require('node:stream/web');
 const moduleRoot = path.join(__dirname, '../../crates/franken-engine/src/lowering_pipeline');
-const base = fs.readFileSync(process.env.WEB_STREAM_SOURCE || path.join(moduleRoot, 'web_stream_module.js'), 'utf8');
+const { webStreamSource } = require('../web_stream_factory_source.cjs');
+const base = webStreamSource(process.env.WEB_STREAM_SOURCE || undefined);
 const text = fs.readFileSync(path.join(moduleRoot, 'web_text_stream_module.js'), 'utf8');
 function candidate(globals) {
   const source = '(' + text + ')(' + base + ')';

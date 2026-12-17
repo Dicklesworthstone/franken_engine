@@ -5,7 +5,7 @@
 // Node is a behavioral oracle only; no host stream enters the candidate factory.
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const fs = require('node:fs');
+const { createWebStreams, webStreamSource } = require('../web_stream_factory_source.cjs');
 const path = require('node:path');
 const vm = require('node:vm');
 const reference = require('node:stream/web');
@@ -17,7 +17,7 @@ const primitiveNames = ['ArrayBuffer','DataView','Int8Array','Uint8Array','Uint8
 function candidate(extra = {}) {
   const context = {AbortController,AbortSignal,EventTarget, ...extra};
   for (const name of primitiveNames) if (!(name in context)) context[name] = globalThis[name];
-  return vm.runInNewContext(fs.readFileSync(source,'utf8'), context, {filename:source});
+  return vm.runInNewContext(webStreamSource(source), context, {filename:source});
 }
 function flat(value) { return JSON.parse(JSON.stringify(value)); }
 function view(value) {
@@ -33,7 +33,8 @@ function bounded(promise, role) {
 }
 function compare(name, operation) {
   test(name,{timeout:5000},async()=> {
-    const expected=await bounded(operation(reference),'reference: '+name), actual=await bounded(operation(candidate()),'candidate: '+name);
+    const expected=await bounded(operation(reference),'reference: '+name);
+    const actual=await bounded(operation(createWebStreams(source)),'candidate: '+name);
     assert.deepEqual(flat(actual),flat(expected));
   });
 }
@@ -186,12 +187,19 @@ compare('a complete final chunk is delivered when the producer immediately close
  const end=await Promise.all([ra.read(new Uint8Array(8)),rb.read(new Uint8Array(8))]);ra.releaseLock();rb.releaseLock();
  return [pulls,data.map(readResult),end.map(readResult)];
 });
-compare('512 seeded tee partitions match data, alignment and terminal minimum failures',async w=>{
+async function partitions(w, explicitThenable = false) {
  let seed=0xD0B0;function random(n){seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed%n;}
  const out=[];for(let trial=0;trial<512;trial++){
   const total=8*random(12),stride=1+random(7),modes=[random(4),random(4)],widths=[Uint8Array,Uint16Array,Uint32Array,DataView];let at=0,pulls=0,active=0,max=0;
-  const s=new w.ReadableStream({type:'bytes',autoAllocateChunkSize:8,async pull(c){active++;max=Math.max(max,active);pulls++;await Promise.resolve();const q=c.byobRequest;
-   if(at===total){c.close();q.respond(0)}else{const n=Math.min(q.view.byteLength,total-at,stride);for(let i=0;i<n;i++)q.view[i]=at++%251;q.respond(n)}active--;}});
+  async function pull(c) {
+   active++;max=Math.max(max,active);pulls++;await Promise.resolve();const q=c.byobRequest;
+   if(at===total){c.close();q.respond(0)}else{const n=Math.min(q.view.byteLength,total-at,stride);for(let i=0;i<n;i++)q.view[i]=at++%251;q.respond(n)}active--;
+  }
+  function pullThenable(c) {
+    const pending = pull(c);
+    return { then(resolve, reject) { pending.then(resolve, reject); } };
+  }
+  const s=new w.ReadableStream({type:'bytes',autoAllocateChunkSize:8,pull:explicitThenable ? pullThenable : pull});
   const [a,b]=s.tee();const counts=[1+random(5),1+random(5)],mins=counts.map(n=>1+random(n));
   async function consume(stream,i){const C=widths[modes[i]],size=C.BYTES_PER_ELEMENT||1,r=stream.getReader({mode:'byob'}),bytes=[];let buffer=new ArrayBuffer(8+counts[i]*size);
    // A queued remainder smaller than min at EOF is a specified rejection,
@@ -207,6 +215,36 @@ compare('512 seeded tee partitions match data, alignment and terminal minimum fa
   const values=await Promise.all([consume(a,0),consume(b,1)]);const expected=Array.from({length:total},(_,i)=>i%251);
   for(const value of values)assert.deepEqual(value.bytes,expected.slice(0,value.bytes.length));out.push([values,max,pulls]);
  }return out;
+}
+
+test('512 seeded tee partitions match data, alignment and terminal minimum failures', {timeout:5000}, async () => {
+  // Both readers see promises created by a caller in a different realm.
+  // Putting only the candidate across that boundary changes the number of
+  // jobs before EOF, even in a comparison of Node with itself.
+  const caller = vm.runInNewContext('(' + partitions.toString() + ')', {assert});
+  const expected = await bounded(caller(reference), 'external Node caller');
+  const actual = await bounded(partitions(candidate()), 'external factory caller');
+  assert.equal(actual.length, 512);
+  assert.deepEqual(flat(actual), flat(expected));
+});
+
+test('same-realm byte tee adopts all 512 pull results according to Web IDL', {timeout:10000}, async t => {
+  // https://webidl.spec.whatwg.org/#js-to-promise requires a fresh promise.
+  // A plain thenable forces this adoption on both implementations. Also
+  // check the original async callback against that independent result.
+  const api = createWebStreams(source);
+  const expected = await bounded(partitions(reference, true), 'Node thenable');
+  const thenables = await bounded(partitions(api, true), 'factory thenable');
+  const actual = await bounded(partitions(api), 'factory async pull');
+  assert.equal(actual.length, 512);
+  assert.deepEqual(thenables, expected);
+  assert.deepEqual(actual, expected);
+
+  // Report the separate Node shortcut for same-realm promises. It bypasses
+  // observable then overrides on newer hosts (covered in web_streams.cjs).
+  const direct = await bounded(partitions(reference), 'Node async pull');
+  const changed = direct.filter((item, i) => JSON.stringify(item) !== JSON.stringify(actual[i]));
+  t.diagnostic(`${process.version} same-realm async pull differences from Web IDL: ${changed.length}/${direct.length}`);
 });
 compare('4096 asynchronous chunks keep one upstream pull and preserve both outputs',async w=>{
  let produced=0,active=0,max=0;const s=new w.ReadableStream({type:'bytes',autoAllocateChunkSize:8,async pull(c){

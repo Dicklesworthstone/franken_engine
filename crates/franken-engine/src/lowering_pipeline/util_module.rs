@@ -3833,12 +3833,14 @@ mod web_stream_tests {
     fn web_stream_source_has_only_declared_realm_dependencies() {
         let names: BTreeSet<String> = WEB_STREAMS_GLOBALS.iter().map(|s| (*s).into()).collect();
         let mut source = parse_module_source(PureModule::WebStreams).expect("native parser");
-        assert_eq!(super::tests::free_names(&mut source), names);
+        let mut expected = names.clone();
+        expected.insert("__franken_node_major".into());
+        assert_eq!(super::tests::free_names(&mut source), expected);
         let mut protected =
             module_source_with_runtime_sources(&names, PureModule::WebStreams, true).unwrap();
         assert_eq!(
             super::tests::free_names(&mut protected),
-            BTreeSet::from(["globalThis".to_string()]),
+            BTreeSet::from(["globalThis".to_string(), "%NodeBuiltinMajor".to_string()]),
         );
         assert_eq!(parse_module_source(PureModule::WebStreams).unwrap(), source);
         let mut public = module_source(&names, PureModule::WebStreams).unwrap();

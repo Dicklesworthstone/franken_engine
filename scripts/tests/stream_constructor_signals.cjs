@@ -475,10 +475,9 @@ test('Web adoption: the no-signal fast path does not add a construction job', ()
 // The adapter and both complete stream kernels run together here. This is
 // still JavaScript-on-Node: language, Buffer, native emitter/decoder, signals
 // and scheduling are host primitives, not a Rust interpreter execution.
-const webSource = fs.readFileSync(path.join(__dirname,
-  '../../crates/franken-engine/src/lowering_pipeline/web_stream_module.js'), 'utf8');
+const { createWebStreams } = require('../web_stream_factory_source.cjs');
 function fullBridgeCandidate() {
-  const kernel = new Function('return ' + webSource)();
+  const kernel = createWebStreams();
   const io = new Function('return ' + bridgeSource)()(load().stream, () => kernel);
   assert.notEqual(kernel.ReadableStream, web.ReadableStream);
   assert.notEqual(io.Readable, node.Readable);

@@ -101,6 +101,7 @@ checks:
     scripts/tests/util_integer_arrays.cjs
     scripts/tests/util_mime.cjs
     scripts/tests/util_parse_env.cjs
+    scripts/tests/web_byte_stream_tee.cjs
     scripts/tests/web_stream_bytes.cjs
     scripts/tests/web_stream_tee.cjs
     scripts/tests/web_streams.cjs

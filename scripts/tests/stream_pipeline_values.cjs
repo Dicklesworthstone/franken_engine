@@ -37,7 +37,7 @@ function load(webOverride) {
   const bridge = fs.readFileSync(process.env.STREAM_BRIDGE_SOURCE || path.join(sources, 'stream_web_bridge.js'), 'utf8');
   let loads=0;
   const web = webOverride !== undefined ? webOverride : process.env.PIPELINE_ENGINE_WEB === '1' ?
-    new Function('return '+fs.readFileSync(path.join(sources,'web_stream_module.js'),'utf8'))() : require('node:stream/web');
+    require('../web_stream_factory_source.cjs').createWebStreams() : require('node:stream/web');
   new Function('return '+bridge)()(stream, () => {loads++; return web;});
   return {stream, web, loads:()=>loads, conversions:()=>conversions};
 }

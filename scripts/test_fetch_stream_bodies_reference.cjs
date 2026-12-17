@@ -12,8 +12,9 @@ async function protocolCases() {
   // This mode executes the production JavaScript stream algorithms with Node
   // intrinsics. It does not execute the native loader, interpreter, GC or IFC.
   const vm = require('node:vm');
+  const { webStreamSource } = require('./web_stream_factory_source.cjs');
   const filename = path.resolve(__dirname, '../crates/franken-engine/src/lowering_pipeline/web_stream_module.js');
-  const factory = new vm.Script(fs.readFileSync(filename, 'utf8'), {filename});
+  const factory = new vm.Script(webStreamSource(filename), {filename});
   const deadline = setTimeout(() => { throw new Error('Fetch stream protocol did not complete'); }, 15_000);
   let passed = 0;
   const tests = [];

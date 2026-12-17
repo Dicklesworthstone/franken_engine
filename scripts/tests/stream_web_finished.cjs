@@ -7,11 +7,12 @@ const path = require('node:path');
 const {load} = require('./stream_pipeline_values.cjs');
 const native = require('node:stream');
 const nativeWeb = require('node:stream/web');
+const { createWebStreams, webStreamSource } = require('../web_stream_factory_source.cjs');
 const root = path.resolve(__dirname, '../../crates/franken-engine/src/lowering_pipeline');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function loadFinished() {
-  const web = process.env.FINISHED_NODE_WEB === '1' ? nativeWeb : new Function('return '+
-    fs.readFileSync(process.env.FINISHED_WEB_SOURCE || path.join(root, 'web_stream_module.js'), 'utf8'))();
+  const web = process.env.FINISHED_NODE_WEB === '1' ? nativeWeb :
+    createWebStreams(process.env.FINISHED_WEB_SOURCE || undefined);
   const lane = load(web);
   let loads = 0;
   if (process.env.FINISHED_BEFORE !== '1') {
@@ -187,7 +188,8 @@ compare('monitored Web endpoints share the same Node/Web pipeline adapters',asyn
   assert.equal(Buffer.concat(out).toString(),'CAFÉ');assert.equal(r.locked,false);assert.equal(w.locked,true);
 });
 candidate('completion promises are lazy and shared by repeated observers',async()=>{
-  const source=fs.readFileSync(process.env.FINISHED_WEB_SOURCE || path.join(root,'web_stream_module.js'),'utf8');let allocations=0;
+  const source = webStreamSource(process.env.FINISHED_WEB_SOURCE || undefined);
+  let allocations=0;
   function Counted(executor){allocations++;return new Promise(executor);}
   Object.setPrototypeOf(Counted,Promise);Counted.prototype=Promise.prototype;
   const web=new Function('Promise','return '+source)(Counted),key=Symbol.for('nodejs.webstream.isClosedPromise');

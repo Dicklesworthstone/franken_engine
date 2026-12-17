@@ -612,7 +612,7 @@
       lockReader(s, stream, this, true);
     }
     get closed() { try { return byobState(this).closed.promise; } catch (error) { return rejected(error); } }
-    read(view, options) {
+    read(view, options = undefined) {
       try { return readInto(byobState(this), view, options); } catch (error) { return rejected(error); }
     }
     cancel(reason) {
@@ -623,6 +623,14 @@
       } catch (error) { return rejected(error); }
     }
     releaseLock() { releaseReader(byobState(this)); }
+  }
+  // Node 22 and 24 expose an async method. Its adoption of the pending
+  // request affects which sibling has already queued a read at EOF. Node 26
+  // returns the request directly. Internal tee reads always use readInto.
+  if (__franken_node_major() < 26) {
+    property(ReadableStreamBYOBReader.prototype, 'read', async function read(view, options = undefined) {
+      return readInto(byobState(this), view, options);
+    });
   }
 
   class ReadableStreamDefaultController {

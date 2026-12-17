@@ -3,12 +3,10 @@
 // They do NOT prove that the Rust parser, lowerer, GC or VM executes it.
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const fs = require('node:fs');
-const path = require('node:path');
+const { webStreamSource } = require('../web_stream_factory_source.cjs');
 const vm = require('node:vm');
 const reference = require('node:stream/web');
-const source = fs.readFileSync(path.join(__dirname,
-  '../../crates/franken-engine/src/lowering_pipeline/web_stream_module.js'), 'utf8');
+const source = webStreamSource();
 function candidate() { return vm.runInThisContext(source, { filename: 'web_stream_module.js' }); }
 function deferred() { let resolve, reject; const promise = new Promise((a,b) => { resolve=a;reject=b; }); return { promise, resolve, reject }; }
 async function collect(stream) { const values=[]; for await(const value of stream) values.push(value); return values; }

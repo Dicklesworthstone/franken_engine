@@ -156,7 +156,8 @@ test('function sources must still return an iterable rather than a Blob',async()
   await assert.rejects(s.promises.pipeline(()=>new Blob(['not iterable']),target),e=>e.code==='ERR_INVALID_RETURN_VALUE');
 }));
 test('Blob input composes with Node and engine-owned Web transforms',async()=>{
-  const actualWeb=new Function('return '+fs.readFileSync(path.join(root,'web_stream_module.js'),'utf8'))();
+  const { createWebStreams } = require('../web_stream_factory_source.cjs');
+  const actualWeb = createWebStreams();
   for(const [s,w] of [[reference,web],[load().stream,web],[load(actualWeb).stream,actualWeb]]) {
     const rows=[];let writes=0,flushes=0;
     const transform=new w.TransformStream({transform(value,controller){writes++;controller.enqueue(new Uint8Array(value));},flush(){flushes++;}});

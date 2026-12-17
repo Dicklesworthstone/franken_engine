@@ -3,13 +3,9 @@
 // Node's independent stream implementation. This is NOT native-engine proof.
 // Run: node scripts/tests/web_stream_tee.cjs [path/to/web_stream_module.js]
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
+const { createWebStreams } = require('../web_stream_factory_source.cjs');
 const reference = require('node:stream/web');
-const sourcePath = process.argv[2] || path.resolve(__dirname,
-  '../../crates/franken-engine/src/lowering_pipeline/web_stream_module.js');
-const candidate = vm.runInThisContext(fs.readFileSync(sourcePath, 'utf8'), { filename: sourcePath });
+const candidate = createWebStreams(process.argv[2] || undefined);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const collect = async stream => { const values = []; for await (const value of stream) values.push(value); return values; };
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };

@@ -2,13 +2,13 @@
 // Exact production factory on host primitives, NOT native-engine execution.
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+const { webStreamSource } = require('../web_stream_factory_source.cjs');
 const path = require('node:path');
 const vm = require('node:vm');
 const reference = require('node:stream/web');
 const sourcePath = process.env.WEB_STREAM_SOURCE || path.resolve(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/web_stream_module.js');
-const source = fs.readFileSync(sourcePath, 'utf8');
+const source = webStreamSource(sourcePath);
 const primitives = {Promise, Reflect, Object, TypeError, RangeError, WeakMap, Symbol,
   AbortController, AbortSignal, EventTarget, ArrayBuffer, DataView, Uint8Array,
   Uint8ClampedArray, Int8Array, Int16Array, Uint16Array, Int32Array, Uint32Array,

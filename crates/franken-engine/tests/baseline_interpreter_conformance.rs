@@ -13,66 +13,200 @@ use frankenengine_engine::ir_contract::{
 const BASELINE_INTERPRETER: &str =
     frankenengine_engine::baseline_interpreter::COMBINED_PRODUCTION_SOURCE;
 
-fn render_dispatch_arm_snapshot(source: &str) -> String {
-    let dispatch_tail = source
-        .split_once("fn dispatch_builtin_hostcall_inner(")
-        .expect("baseline interpreter must define dispatch_builtin_hostcall_inner")
-        .1;
-    let next_fn_pos = dispatch_tail
-        .find("\n    pub(super) fn ")
-        .into_iter()
-        .chain(dispatch_tail.find("\n    fn "))
-        .min()
-        .expect("dispatch_builtin_hostcall_inner must be followed by another method");
-    let dispatch_source = &dispatch_tail[..next_fn_pos];
-    let mut capabilities = Vec::new();
-    for line in dispatch_source.lines() {
-        // rustfmt indents the direct `match cap` arms by twelve spaces. Keep
-        // the scanner at that exact depth so nested capability selectors and
-        // helper matches elsewhere in the source cannot masquerade as a
-        // second dispatch arm.
-        let Some(trimmed) = line.strip_prefix("            ") else {
-            continue;
-        };
-        if trimmed.starts_with(' ') || trimmed.starts_with('\t') {
-            continue;
+type Bindings = BTreeMap<String, String>;
+
+// The wrapper has its own match nested in the data-view fast path. Stop
+// at its selector so a second match inside a handler cannot mask a loss.
+#[derive(Default)]
+struct Selector<'a>(Option<&'a syn::ExprMatch>);
+
+impl<'a> syn::visit::Visit<'a> for Selector<'a> {
+    fn visit_expr_match(&mut self, expr: &'a syn::ExprMatch) {
+        if matches!(expr.expr.as_ref(), syn::Expr::Path(p) if p.path.is_ident("cap")) {
+            assert!(
+                self.0.replace(expr).is_none(),
+                "ambiguous builtin dispatcher"
+            );
+        } else {
+            syn::visit::visit_expr_match(self, expr);
         }
-        if !trimmed.starts_with("\"builtin:") || !trimmed.contains("\" =>") {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix('"')
-            && let Some((capability, _)) = rest.split_once('"')
+    }
+}
+
+fn string_bindings(module: &str, source: &str) -> Bindings {
+    let mut constants = Bindings::new();
+    for item in syn::parse_file(source)
+        .expect("parse dispatch constants")
+        .items
+    {
+        if let syn::Item::Const(item) = item
+            && let syn::Expr::Lit(expr) = *item.expr
+            && let syn::Lit::Str(value) = expr.lit
         {
-            capabilities.push(capability.to_string());
+            let path = format!("crate::{module}::{}", item.ident);
+            assert!(constants.insert(path, value.value()).is_none());
         }
     }
+    constants
+}
 
-    capabilities.sort();
-    let unique = capabilities.iter().cloned().collect::<BTreeSet<_>>().len();
-    let duplicate_count = capabilities.len().saturating_sub(unique);
-
-    let mut counts = BTreeMap::new();
-    for capability in &capabilities {
-        *counts.entry(capability.clone()).or_insert(0_usize) += 1;
-    }
-
-    let mut snapshot = format!(
-        "total={}\nunique={unique}\nduplicates={duplicate_count}\n\n",
-        capabilities.len()
-    );
-    for capability in &capabilities {
-        snapshot.push_str(capability);
-        snapshot.push('\n');
-    }
-
-    for (capability, count) in counts {
-        assert_eq!(
-            count, 1,
-            "duplicate baseline builtin dispatch arm for {capability}"
+fn record_label(
+    pattern: &syn::Pat,
+    constants: &Bindings,
+    labels: &mut BTreeSet<String>,
+) -> syn::Result<()> {
+    let name = match pattern {
+        syn::Pat::Or(group) => {
+            for case in &group.cases {
+                record_label(case, constants, labels)?;
+            }
+            return Ok(());
+        }
+        syn::Pat::Paren(inner) => return record_label(&inner.pat, constants, labels),
+        syn::Pat::Lit(literal) => {
+            let syn::Lit::Str(name) = &literal.lit else {
+                return Err(syn::Error::new_spanned(
+                    literal,
+                    "expected a string dispatch label",
+                ));
+            };
+            name.value()
+        }
+        syn::Pat::Path(path) => {
+            let key = path
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            constants
+                .get(&key)
+                .ok_or_else(|| {
+                    syn::Error::new_spanned(path, format!("unknown dispatch constant {key}"))
+                })?
+                .clone()
+        }
+        // A guarded binding, such as a disposal operation, names no literal.
+        syn::Pat::Ident(binding) if binding.subpat.is_none() => return Ok(()),
+        syn::Pat::Wild(_) => return Ok(()),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                pattern,
+                "unhandled builtin dispatch pattern",
+            ));
+        }
+    };
+    if name.starts_with("builtin:") {
+        assert!(
+            labels.insert(name.clone()),
+            "duplicate baseline builtin dispatch arm for {name}"
         );
     }
+    Ok(())
+}
 
+fn dispatch_labels(file: &syn::File, method: &str, constants: &Bindings) -> BTreeSet<String> {
+    use syn::visit::Visit;
+
+    let mut selector = Selector::default();
+    for item in &file.items {
+        if let syn::Item::Impl(block) = item
+            && matches!(block.self_ty.as_ref(), syn::Type::Path(ty) if ty.path.is_ident("InterpreterCore"))
+        {
+            for member in &block.items {
+                if let syn::ImplItem::Fn(function) = member
+                    && function.sig.ident == method
+                {
+                    selector.visit_block(&function.block);
+                }
+            }
+        }
+    }
+    let mut labels = BTreeSet::new();
+    for arm in &selector.0.expect("missing builtin dispatcher").arms {
+        record_label(&arm.pat, constants, &mut labels).expect("parse dispatch pattern");
+    }
+    assert!(!labels.is_empty(), "empty dispatcher {method}");
+    labels
+}
+
+fn render_dispatch_arm_snapshot(source: &str) -> String {
+    let file = syn::parse_file(source).expect("parse the production builtin handlers");
+    let mut constants = string_bindings("capability", include_str!("../src/capability.rs"));
+    constants.extend(string_bindings(
+        "lowering_pipeline",
+        include_str!("../src/lowering_pipeline/flow_and_builtins.rs"),
+    ));
+    let outer = dispatch_labels(
+        &file,
+        "dispatch_builtin_hostcall_with_prepared_data_view",
+        &constants,
+    );
+    let inner = dispatch_labels(&file, "dispatch_builtin_hostcall_inner", &constants);
+    let total = outer.len() + inner.len();
+    let shared = outer.intersection(&inner).count();
+    let unique = total - shared;
+    let mut snapshot = format!("total={total}\nunique={unique}\nshared={shared}\n\n");
+    for name in outer.union(&inner) {
+        snapshot.push_str(name);
+        snapshot.push('\n');
+    }
+    snapshot.push_str("\nShared by wrapper and inner dispatcher\n");
+    for name in outer.intersection(&inner) {
+        snapshot.push_str(name);
+        snapshot.push('\n');
+    }
     snapshot
+}
+
+#[test]
+fn dispatch_labels_include_alternatives_and_exclude_nested_selectors() {
+    let file = syn::parse_file(
+        r#"
+        impl InterpreterCore {
+            fn dispatch() {
+                match prepared {
+                    None => match cap {
+                        "builtin:A" | "builtin:B"
+                          | crate::capability::THIRD if enabled => match cap {
+                              "builtin:A" | "builtin:Nested" => 1,
+                              _ => 0,
+                          },
+                        _ => 0,
+                    },
+                    _ => 0,
+                }
+            }
+        }
+    "#,
+    )
+    .expect("parse grouped alternatives");
+    let constants = string_bindings("capability", r#"const THIRD: &str = "builtin:C";"#);
+    assert_eq!(
+        dispatch_labels(&file, "dispatch", &constants),
+        BTreeSet::from(["builtin:A".into(), "builtin:B".into(), "builtin:C".into()]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "duplicate baseline builtin dispatch arm for builtin:B")]
+fn dispatch_labels_reject_duplicate_alternatives() {
+    let file = syn::parse_file(
+        r#"
+        impl InterpreterCore {
+            fn dispatch() {
+                match cap {
+                    "builtin:A" | "builtin:B" => 1,
+                    "builtin:B" => 2,
+                    _ => 0,
+                }
+            }
+        }
+    "#,
+    )
+    .expect("parse duplicate alternatives");
+    dispatch_labels(&file, "dispatch", &Bindings::new());
 }
 
 fn builtin_ids_for(capability: &str) -> Vec<u32> {
@@ -96,7 +230,9 @@ fn builtin_ids_for(capability: &str) -> Vec<u32> {
 
 #[test]
 fn baseline_dispatch_arm_snapshot_matches_golden() {
-    let actual = render_dispatch_arm_snapshot(BASELINE_INTERPRETER);
+    let actual = render_dispatch_arm_snapshot(include_str!(
+        "../src/baseline_interpreter/core_objects_and_descriptors.rs"
+    ));
     insta::assert_snapshot!("baseline_dispatch_arm_snapshot", actual);
 }
 

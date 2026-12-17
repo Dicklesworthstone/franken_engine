@@ -16231,6 +16231,28 @@ impl InterpreterCore {
                 code: interpreter_error_telemetry_code(err),
             },
         };
+        let args_label = self
+            .join_arg_range_label(args)
+            .unwrap_or(crate::ifc_artifacts::Label::Public);
+        self.record_completed_hostcall(
+            cap,
+            timestamp_ns,
+            arguments_hash,
+            result_status,
+            args_label,
+        );
+    }
+
+    /// Both dispatchers record at the completion tick. A compact frame's
+    /// argument slots may be above the currently materialized register base.
+    pub(super) fn record_completed_hostcall(
+        &mut self,
+        cap: &str,
+        timestamp_ns: u64,
+        arguments_hash: ContentHash,
+        result_status: TelemetryHostcallResult,
+        args_label: Label,
+    ) {
         let extension_id = if self.trace_id.is_empty() {
             "anonymous-execution".to_string()
         } else {
@@ -16242,20 +16264,8 @@ impl InterpreterCore {
             // capability every JS execution already requires, so the schema
             // field stays meaningful instead of being silently dropped.
             .unwrap_or(RuntimeCapability::VmDispatch);
-        // bd-f1w0r: replace the previously-hardcoded
-        // `FlowLabel::new("public", "public")` with the real label dimension
-        // surfaced by bd-n2mjy (HostCall now joins arg labels onto dst).
-        // label_class = join over the input registers' IFC labels — falls
-        // back to Public if the join walks off the register file (which
-        // would also be the previous hardcoded value, so no regression).
-        // clearance_class = "internal" — the engine's baseline operating
-        // clearance, an honest default that beats the prior "public" since
-        // the capability gate has already approved this hostcall by the
-        // time we get here. Wiring a per-capability clearance (e.g. from
-        // the gate's HostcallCapabilityClass) is tracked separately.
-        let args_label = self
-            .join_arg_range_label(args)
-            .unwrap_or(crate::ifc_artifacts::Label::Public);
+        // bd-f1w0r: the label joins the arguments and active execution
+        // context. Clearance remains the engine's baseline "internal".
         let input = RecordInput {
             extension_id,
             hostcall_type: TelemetryHostcallType::from_capability_tag(cap),
@@ -16284,11 +16294,8 @@ impl InterpreterCore {
     /// the hot path.
     pub(super) fn hostcall_arguments_hash(&self, args: RegRange) -> ContentHash {
         let unreadable = || ContentHash::compute(b"hostcall-args/unreadable");
-        let mut digest = Sha256::new();
-        digest.update(b"hostcall-args/v1\n");
-        digest.update(args.count.to_le_bytes());
         if args.count == 0 {
-            return ContentHash::from_bytes(digest.finalize().into());
+            return self.hostcall_values_hash(&[]);
         }
         // Check the whole range before reserving scratch space. A malformed
         // register count must not turn into a multi-gigabyte allocation.
@@ -16304,6 +16311,17 @@ impl InterpreterCore {
         else {
             return unreadable();
         };
+        self.hostcall_values_hash(values)
+    }
+
+    pub(super) fn hostcall_values_hash(&self, values: &[Value]) -> ContentHash {
+        let unreadable = || ContentHash::compute(b"hostcall-args/unreadable");
+        let Ok(count) = u32::try_from(values.len()) else {
+            return unreadable();
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"hostcall-args/v1\n");
+        digest.update(count.to_le_bytes());
         // The entire v1 preimage is fixed for one flat string. Only reuse
         // the digest for the live, shared allocation. Dispatch, labels and
         // telemetry ordering are still observed on every call.
@@ -16324,12 +16342,12 @@ impl InterpreterCore {
             && let Some(s) = text.as_str()
         {
             let cache = &self.heap.hostcall_prefix;
-            if let Some(resumed) = cache.resume(text, args.count) {
+            if let Some(resumed) = cache.resume(text, count) {
                 digest = resumed;
             } else {
                 Self::hash_flat_hostcall_string(&mut digest, s.as_bytes(), &mut scratch);
                 if let Some(owner) = text.weak_handle() {
-                    cache.remember(owner, args.count, &digest);
+                    cache.remember(owner, count, &digest);
                 }
             }
             rest
@@ -16337,6 +16355,19 @@ impl InterpreterCore {
             values
         };
         for value in remaining {
+            // A tagged Float stores the u64 bit pattern in at most 20 digits.
+            // Keep serde as the wire authority and fall through to the
+            // growable buffer if a future encoding outgrows this window.
+            if matches!(value, Value::Int(_) | Value::Float(_)) {
+                let mut bytes = [0u8; 32];
+                let mut free = bytes.as_mut_slice();
+                if serde_json::to_writer(&mut free, value).is_ok() {
+                    let len = 32 - free.len();
+                    digest.update((len as u64).to_le_bytes());
+                    digest.update(&bytes[..len]);
+                    continue;
+                }
+            }
             // The v1 argument frame contains the length of the externally
             // tagged serde value, followed by its exact compact JSON. Borrow
             // a contiguous payload directly, escaping only bounded windows.

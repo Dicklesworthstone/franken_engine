@@ -14293,6 +14293,13 @@ impl InterpreterCore {
                     let callee_val = self.read_reg(callee)?;
 
                     if let Value::BuiltinFunction(builtin) = callee_val {
+                        if compact_tier1.is_some()
+                            && profile_start.is_none()
+                            && self.state_capture_tick.is_none()
+                            && self.try_dispatch_numeric_call(callee, None, args, dst)?
+                        {
+                            continue;
+                        }
                         // `Promise(...)` without `new` throws (ES2020 25.6.3.1
                         // step 1, bd-auy04); only [[Construct]] reaches
                         // `construct_promise`.
@@ -15044,6 +15051,14 @@ impl InterpreterCore {
                     }
 
                     if let Value::BuiltinFunction(builtin) = callee_val {
+                        if compact_tier1.is_some()
+                            && profile_start.is_none()
+                            && self.state_capture_tick.is_none()
+                            && apply_arguments.is_none()
+                            && self.try_dispatch_numeric_call(callee, Some(receiver), args, dst)?
+                        {
+                            continue;
+                        }
                         return Ok(DispatchOutcome::BuiltinCall {
                             builtin,
                             callee,

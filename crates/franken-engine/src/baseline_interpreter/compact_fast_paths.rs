@@ -970,32 +970,41 @@ fn copy_public_prop_value(
         Value::Closure(cid) => {
             is_public_closure_prop(closure_meta, *cid).then_some(Value::Closure(*cid))
         }
-        Value::BuiltinFunction(b) if is_numeric_math_builtin(b) => Some(value.clone()),
+        Value::BuiltinFunction(b) if numeric_math_tag(b).is_some() => Some(value.clone()),
         other => copy_static_value(other),
     }
 }
 
 #[inline]
-fn is_numeric_math_builtin(builtin: &super::BuiltinFunction) -> bool {
+fn numeric_math_tag(builtin: &super::BuiltinFunction) -> Option<&'static str> {
     use BuiltinFunctionKind as K;
-    matches!(
-        builtin.kind,
-        K::MathAbs
-            | K::MathCeil
-            | K::MathFloor
-            | K::MathRound
-            | K::MathTrunc
-            | K::MathMin
-            | K::MathMax
-            | K::MathSqrt
-            | K::MathPow
-            | K::MathImul
-            | K::MathAtan2
-            | K::MathHypot
-            | K::MathFround
-    ) && builtin.bound_object.is_none()
-        && builtin.iterator_handle.is_none()
-        && builtin.module_specifier.is_empty()
+    if builtin.bound_object.is_some()
+        || builtin.iterator_handle.is_some()
+        || !builtin.module_specifier.is_empty()
+    {
+        return None;
+    }
+    Some(match builtin.kind {
+        K::MathAbs => "builtin:MathAbs",
+        K::MathCeil => "builtin:MathCeil",
+        K::MathFloor => "builtin:MathFloor",
+        K::MathRound => "builtin:MathRound",
+        K::MathTrunc => "builtin:MathTrunc",
+        K::MathMin => "builtin:MathMin",
+        K::MathMax => "builtin:MathMax",
+        K::MathSqrt => "builtin:MathSqrt",
+        K::MathPow => "builtin:MathPow",
+        K::MathImul => "builtin:MathImul",
+        K::MathAtan2 => "builtin:MathAtan2",
+        K::MathHypot => "builtin:MathHypot",
+        K::MathFround => "builtin:MathFround",
+        K::MathSin => "builtin:MathSin",
+        K::MathCos => "builtin:MathCos",
+        K::MathTan => "builtin:MathTan",
+        K::MathExp => "builtin:MathExp",
+        K::MathLog => "builtin:MathLog",
+        _ => return None,
+    })
 }
 
 /// Copy a fast value safe for plain property writes (excludes `Value::Symbol`
@@ -3945,10 +3954,58 @@ impl InterpreterCore {
         Ok(true)
     }
 
-    /// A numeric Math call has no guest effects. The normal dispatcher
-    /// handles every retained event, including its argument digest. Once
-    /// full, record the identical refusal at the call's completion tick.
-    /// No fallible work may follow that counter update.
+    /// An allocation, e.g. an object literal in a loop, may end a compact
+    /// batch immediately before a Math call. The ordinary dispatcher already
+    /// charged that call. Reuse the same numeric operation and telemetry at
+    /// the current tick, without creating a reentrant builtin frame.
+    pub(super) fn try_dispatch_numeric_call(
+        &mut self,
+        callee: u32,
+        receiver: Option<u32>,
+        args: super::RegRange,
+        dst: u32,
+    ) -> Result<bool, InterpreterError> {
+        let base = self.register_base;
+        let width = self
+            .registers
+            .len()
+            .min(self.register_labels.len())
+            .saturating_sub(base)
+            .min(self.config.max_registers as usize);
+        let Some(end) = args.start.checked_add(args.count) else {
+            return Ok(false);
+        };
+        // Keep staged arguments, pending callback provenance and all
+        // fallible register accesses on ordinary dispatch. A numeric result
+        // with a Public label can only shrink this existing slot. Preflight
+        // the zero-byte label join before committing the telemetry event.
+        if callee.max(dst) as usize >= width
+            || receiver.is_some_and(|r| r as usize >= width)
+            || end as usize > width
+            || self.pending_hostcall_result_label.is_some()
+            || self.memory_request_exceeds_budget(
+                self.estimated_memory_bytes,
+                self.config.max_total_memory_bytes,
+            )
+        {
+            return Ok(false);
+        }
+        let Some(result) = self.quantum_numeric_call(
+            base + callee as usize,
+            receiver.map(|r| base + r as usize),
+            base + args.start as usize..base + end as usize,
+            self.instructions_executed,
+        ) else {
+            return Ok(false);
+        };
+        self.write_reg_with_label(dst, result.into_value(), Label::Public)?;
+        self.ip += 1;
+        Ok(true)
+    }
+
+    /// Only commit a numeric call after all guards and the result conversion
+    /// succeed. Both a retained record and a counted refusal are observable.
+    /// No fallible work may follow either one.
     fn quantum_numeric_call(
         &mut self,
         callee: usize,
@@ -3956,16 +4013,16 @@ impl InterpreterCore {
         args: std::ops::Range<usize>,
         tick: u64,
     ) -> Option<FastScalar> {
-        if self.telemetry_recorder.remaining_capacity() != 0
-            || !self.inline_callback_start_probes.is_empty()
-        {
+        if !self.inline_callback_start_probes.is_empty() {
             return None;
         }
         let Value::BuiltinFunction(builtin) = &self.registers.value[callee] else {
             return None;
         };
-        if !is_numeric_math_builtin(builtin)
-            || Self::native_value_host_effect_tag(builtin).is_some()
+        let tag = numeric_math_tag(builtin)?;
+        if Self::native_value_host_effect_tag(builtin).is_some()
+            || !self.all_register_labels_public
+            || !self.public_quantum_context()
         {
             return None;
         }
@@ -3980,10 +4037,21 @@ impl InterpreterCore {
         {
             return None;
         }
-        let value = Self::numeric_math_result(builtin.kind, self.registers.value.get(args)?)?;
+        let values = self.registers.value.get(args)?;
+        let value = Self::numeric_math_result(builtin.kind, values)?;
         let result = FastScalar::from_value(&value)?;
         if !self.telemetry_recorder.refuse_while_full(tick) {
-            return None;
+            // The quantum admits only public registers and public control
+            // context. Hash the physical window before a possibly aliased
+            // write. Virtual callees do not change self.register_base.
+            let hash = self.hostcall_values_hash(values);
+            self.record_completed_hostcall(
+                tag,
+                tick,
+                hash,
+                super::TelemetryHostcallResult::Success,
+                Label::Public,
+            );
         }
         self.builtin_dispatch_hit_unknown_member = false;
         Some(result)
@@ -15461,6 +15529,11 @@ mod tests {
             (K::MathSqrt, 1),
             (K::MathFround, 1),
             (K::MathTrunc, 1),
+            (K::MathSin, 1),
+            (K::MathCos, 1),
+            (K::MathTan, 1),
+            (K::MathExp, 1),
+            (K::MathLog, 1),
             (K::MathImul, 2),
             (K::MathAtan2, 2),
             (K::MathPow, 2),
@@ -15469,6 +15542,10 @@ mod tests {
             (K::MathHypot, 2),
         ] {
             let tag = format!("builtin:{kind:?}");
+            assert_eq!(
+                super::numeric_math_tag(&BuiltinFunction::new_kind(kind)),
+                Some(tag.as_str())
+            );
             core.seed_register(0, Value::BuiltinFunction(BuiltinFunction::new_kind(kind)))
                 .unwrap();
             let args = RegRange {
@@ -15513,6 +15590,202 @@ mod tests {
             core.telemetry_recorder.drop_counts().channel_full,
             calls * 2
         );
+    }
+
+    #[test]
+    fn fast_method_numeric_math_records_the_live_physical_window_once() {
+        use crate::baseline_interpreter::{BuiltinFunction, BuiltinFunctionKind as K};
+        use crate::hostcall_telemetry::{RecorderConfig, TelemetryRecorder};
+        use crate::ir_contract::RegRange;
+
+        let make_core = || {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            let mut core = InterpreterCore::new(cfg, "physical-window");
+            core.telemetry_recorder = TelemetryRecorder::new(RecorderConfig {
+                channel_capacity: 3,
+                ..Default::default()
+            });
+            core
+        };
+        let mut slow = make_core();
+        let mut fast = make_core();
+        let target = Value::BuiltinFunction(BuiltinFunction::new_kind(K::MathMax));
+        fast.seed_register(8, target.clone()).unwrap();
+        fast.seed_register(1, Value::Int(999)).unwrap();
+        fast.seed_register(2, Value::Int(123)).unwrap();
+        // A speculative coercion, a non-public context and a secret
+        // argument must all exit before appending anything.
+        fast.seed_register(9, Value::str("2")).unwrap();
+        fast.seed_register(10, Value::Int(2)).unwrap();
+        assert!(fast.quantum_numeric_call(8, None, 9..11, 6).is_none());
+        fast.seed_register(9, Value::Int(0)).unwrap();
+        fast.active_inline_callback_context_label = Some(super::Label::Secret);
+        assert!(fast.quantum_numeric_call(8, None, 9..11, 7).is_none());
+        fast.active_inline_callback_context_label = None;
+        let mut labelled = make_core();
+        labelled.seed_register(8, target).unwrap();
+        labelled.seed_register(10, Value::Int(2)).unwrap();
+        labelled
+            .write_reg_with_label(9, Value::Int(1), super::Label::Secret)
+            .unwrap();
+        assert!(labelled.quantum_numeric_call(8, None, 9..11, 8).is_none());
+        assert!(labelled.telemetry_recorder.is_empty());
+        assert!(fast.telemetry_recorder.is_empty());
+
+        // Include an out-of-order tick before and after the channel fills.
+        for (i, tick) in [10, 9, 11, 11, 12, 8].into_iter().enumerate() {
+            let left = Value::Int(i64::MIN + i as i64);
+            let right = Value::Float(Float64::new(f64::from_bits(u64::MAX - i as u64)));
+            slow.seed_register(1, left.clone()).unwrap();
+            slow.seed_register(2, right.clone()).unwrap();
+            slow.instructions_executed = tick;
+            slow.dispatch_builtin_hostcall(
+                "builtin:MathMax",
+                RegRange { start: 1, count: 2 },
+                None,
+            )
+            .unwrap();
+            fast.seed_register(9, left).unwrap();
+            fast.seed_register(10, right).unwrap();
+            assert!(fast.quantum_numeric_call(8, None, 9..11, tick).is_some());
+            let a = fast.hostcall_telemetry();
+            let b = slow.hostcall_telemetry();
+            assert_eq!(a.records(), b.records());
+            assert_eq!(a.rolling_hash(), b.rolling_hash());
+            assert_eq!(a.drop_counts(), b.drop_counts());
+        }
+        assert_eq!(fast.telemetry_recorder.len(), 3);
+        assert_eq!(fast.telemetry_recorder.drop_counts().channel_full, 1);
+        assert_eq!(
+            fast.telemetry_recorder.drop_counts().monotonicity_violation,
+            2
+        );
+    }
+
+    #[test]
+    fn fast_method_numeric_math_direct_dispatch_preserves_aliases_and_charges() {
+        use crate::baseline_interpreter::{BuiltinFunction, BuiltinFunctionKind as K};
+        use crate::hostcall_telemetry::{RecorderConfig, TelemetryRecorder};
+        use crate::ir_contract::RegRange;
+
+        let module = lower_script("0;");
+        let args = RegRange { start: 2, count: 2 };
+        let builtin = BuiltinFunction::new_kind(K::MathMax);
+        for receiver in [None, Some(1)] {
+            for dst in 0..=4 {
+                let start = || {
+                    let mut core =
+                        InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "direct-math");
+                    core.telemetry_recorder = TelemetryRecorder::new(RecorderConfig {
+                        channel_capacity: usize::from(dst != 4),
+                        ..Default::default()
+                    });
+                    core.instructions_executed = 23;
+                    core.seed_register(5, Value::BuiltinFunction(builtin.clone()))
+                        .unwrap();
+                    core.seed_register(6, Value::str("receiver")).unwrap();
+                    core.seed_register(7, Value::Int(-13)).unwrap();
+                    core.seed_register(8, Value::Int(17)).unwrap();
+                    core.seed_register(9, Value::str("old destination"))
+                        .unwrap();
+                    core.register_base = 5;
+                    core.sync_estimated_memory_bytes().unwrap();
+                    core
+                };
+                let mut direct = start();
+                let mut reference = start();
+                assert!(
+                    direct
+                        .try_dispatch_numeric_call(0, receiver, args, dst)
+                        .unwrap()
+                );
+                reference
+                    .finish_builtin_dispatch(
+                        &module,
+                        builtin.clone(),
+                        0,
+                        args,
+                        dst,
+                        receiver.map(|r| (Value::str("receiver"), r)),
+                    )
+                    .unwrap();
+                assert_eq!(direct.read_reg(dst).unwrap(), Value::Int(17));
+                assert_eq!(direct.instructions_executed, 23);
+                assert_eq!(direct.register_dirty_end, reference.register_dirty_end);
+                assert_eq!(
+                    direct.registers_value_bytes.get(),
+                    reference.registers_value_bytes.get()
+                );
+                assert_call_state(&direct, &reference);
+                let a = direct.hostcall_telemetry();
+                let b = reference.hostcall_telemetry();
+                assert_eq!(a.len(), usize::from(dst != 4));
+                assert_eq!(a.records(), b.records());
+                assert_eq!(a.rolling_hash(), b.rolling_hash());
+                assert_eq!(a.drop_counts(), b.drop_counts());
+            }
+        }
+    }
+
+    #[test]
+    fn fast_method_numeric_math_misses_preserve_full_channel_and_pending_state() {
+        use super::Label;
+        use crate::baseline_interpreter::{BuiltinFunction, BuiltinFunctionKind as K};
+        use crate::hostcall_telemetry::{RecorderConfig, TelemetryRecorder};
+        use crate::ir_contract::RegRange;
+
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "miss");
+        core.telemetry_recorder = TelemetryRecorder::new(RecorderConfig {
+            channel_capacity: 0,
+            ..Default::default()
+        });
+        let mut builtin = BuiltinFunction::new_kind(K::MathAbs);
+        core.seed_register(0, Value::BuiltinFunction(builtin.clone()))
+            .unwrap();
+        core.seed_register(1, Value::Int(-9)).unwrap();
+        let args = RegRange { start: 1, count: 1 };
+        let staged = RegRange {
+            start: core.config.max_registers,
+            count: 1,
+        };
+        for (f, this, range, dst) in [
+            (u32::MAX, None, args, 1),
+            (0, Some(u32::MAX), args, 1),
+            (0, None, staged, 1),
+            (
+                0,
+                None,
+                RegRange {
+                    start: u32::MAX,
+                    count: 2,
+                },
+                1,
+            ),
+            (0, None, args, u32::MAX),
+        ] {
+            assert!(!core.try_dispatch_numeric_call(f, this, range, dst).unwrap());
+        }
+        core.active_inline_callback_context_label = Some(Label::Secret);
+        assert!(!core.try_dispatch_numeric_call(0, None, args, 1).unwrap());
+        core.active_inline_callback_context_label = None;
+        core.inline_callback_start_probes.push(false);
+        assert!(!core.try_dispatch_numeric_call(0, None, args, 1).unwrap());
+        assert_eq!(core.inline_callback_start_probes.pop(), Some(false));
+        core.replace_pending_hostcall_result_label(Some(Label::Secret))
+            .unwrap();
+        assert!(!core.try_dispatch_numeric_call(0, None, args, 1).unwrap());
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        builtin.bound_object = Some(0);
+        core.seed_register(0, Value::BuiltinFunction(builtin))
+            .unwrap();
+        assert!(!core.try_dispatch_numeric_call(0, None, args, 1).unwrap());
+        assert_eq!(core.ip, 0);
+        assert_eq!(core.read_reg(1).unwrap(), Value::Int(-9));
+        assert_eq!(core.hostcall_telemetry().drop_counts().total(), 0);
     }
 
     #[test]

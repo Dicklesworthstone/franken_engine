@@ -939,6 +939,14 @@ impl InterpreterCore {
             (K::MathTrunc, [x]) => js_number_to_value(number(x)?.trunc()),
             (K::MathRound, [x]) => Self::math_round_number(number(x)?),
             (K::MathSqrt, [x]) => js_number_to_value(number(x)?.sqrt()),
+            (K::MathSin, [x]) => Value::Float(number(x)?.sin().into()),
+            (K::MathCos, [x]) => Value::Float(number(x)?.cos().into()),
+            (K::MathTan, [x]) => Value::Float(number(x)?.tan().into()),
+            (K::MathExp, [x]) => Value::Float(number(x)?.exp().into()),
+            (K::MathLog, [x]) => {
+                let x = number(x)?;
+                Value::Float(if x < 0.0 { f64::NAN } else { x.ln() }.into())
+            }
             (K::MathFround, [x]) => Value::Float(Float64::new(number(x)? as f32 as f64)),
             (K::MathImul, [x, y]) => Value::Int(i64::from(int32(x)?.wrapping_mul(int32(y)?))),
             (K::MathPow, [x, y]) => js_number_to_value(js_exponentiate(number(x)?, number(y)?)),

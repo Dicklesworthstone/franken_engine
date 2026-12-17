@@ -13,16 +13,18 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(test, not(feature = "governance-surfaces")))]
+use crate::quarantine_propagation;
 use frankenengine_engine::fleet_immune_protocol::NodeId;
 use frankenengine_engine::hash_tiers::ContentHash;
 use frankenengine_engine::proof_artifact::{
     PROOF_EVENT_SCHEMA_VERSION, PROOF_MANIFEST_SCHEMA_VERSION, PROOF_REPORT_SCHEMA_VERSION,
     ProofArtifactPaths, ProofCommand,
 };
-use frankenengine_engine::quarantine_propagation::{
-    QuarantineAck, QuarantineDecision, QuarantineState,
-};
+#[cfg(any(not(test), feature = "governance-surfaces"))]
+use frankenengine_engine::quarantine_propagation;
 use frankenengine_engine::security_epoch::SecurityEpoch;
+use quarantine_propagation::{QuarantineAck, QuarantineDecision, QuarantineState};
 
 pub const EXAMPLE_BEAD_ID: &str = "bd-1py8v";
 pub const EXAMPLE_COMPONENT: &str = "live_quarantine_propagation_example";

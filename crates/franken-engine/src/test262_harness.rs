@@ -542,6 +542,15 @@ impl Test262Harness {
         file_path: &Path,
         relative_path: String,
     ) -> Result<Test262TestCase, Test262HarnessError> {
+        Self::parse_test_file_with_esid(file_path, relative_path).map(|(case, _)| case)
+    }
+
+    /// Include the declared `esid` in metadata exports. The execution clause
+    /// falls back to older edition IDs, so it cannot identify a missing esid.
+    pub fn parse_test_file_with_esid(
+        file_path: &Path,
+        relative_path: String,
+    ) -> Result<(Test262TestCase, Option<String>), Test262HarnessError> {
         let harness = Self {
             test262_path: PathBuf::new(),
             pins: Test262PinSet {
@@ -558,7 +567,7 @@ impl Test262Harness {
                 excludes: Vec::new(),
             },
         };
-        harness.parse_test_file(file_path, relative_path)
+        harness.read_test_file(file_path, relative_path)
     }
 
     /// Parse a single Test262 .js test file.
@@ -567,17 +576,26 @@ impl Test262Harness {
         file_path: &Path,
         relative_path: String,
     ) -> Result<Test262TestCase, Test262HarnessError> {
+        self.read_test_file(file_path, relative_path)
+            .map(|(case, _)| case)
+    }
+
+    fn read_test_file(
+        &self,
+        file_path: &Path,
+        relative_path: String,
+    ) -> Result<(Test262TestCase, Option<String>), Test262HarnessError> {
         let content = fs::read_to_string(file_path)
             .map_err(|e| Test262HarnessError::IoError(format!("{relative_path}: {e}")))?;
         let (frontmatter, _) = self
             .split_frontmatter(&content)
             .map_err(|e| Test262HarnessError::ParseError(format!("{relative_path}: {e}")))?;
-        let metadata = self
+        let mut metadata = self
             .parse_frontmatter(&frontmatter)
             .map_err(|e| Test262HarnessError::ParseError(format!("{relative_path}: {e}")))?;
 
         let flags = self.parse_list_field(&metadata, "flags");
-        Ok(Test262TestCase {
+        let case = Test262TestCase {
             file_path: relative_path,
             es_clause: metadata
                 .get("esid")
@@ -592,7 +610,8 @@ impl Test262Harness {
             flags,
             includes: self.parse_list_field(&metadata, "includes"),
             negative: self.parse_negative_field(&metadata),
-        })
+        };
+        Ok((case, metadata.remove("esid")))
     }
 
     /// Split Test262 file into frontmatter and source code.
@@ -2273,6 +2292,34 @@ mod tests {
             .split_frontmatter("/*---\rflags: [raw]\r\nflags: [async]\n---*/")
             .unwrap();
         assert!(h.parse_frontmatter(&mixed).is_err());
+    }
+
+    #[test]
+    fn metadata_export_distinguishes_declared_esid_from_the_execution_clause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clause.js");
+        for (fields, esid, clause) in [
+            (
+                "esid: sec-block\nes6id: 13.2",
+                Some("sec-block"),
+                "sec-block",
+            ),
+            ("es6id: 13.2", None, "13.2"),
+            ("es5id: 12.1", None, "12.1"),
+            ("description: no clause", None, "unknown"),
+        ] {
+            let source = format!("/*---\r\n{fields}\r\n---*/\r\n{{}}\r\n");
+            fs::write(&path, &source).unwrap();
+            let (case, declared) =
+                Test262Harness::parse_test_file_with_esid(&path, "clause.js".into()).unwrap();
+            assert_eq!(declared.as_deref(), esid);
+            assert_eq!(case.es_clause, clause);
+            assert_eq!(case.source, source);
+            assert_eq!(
+                case,
+                Test262Harness::parse_test_file_standalone(&path, "clause.js".into()).unwrap()
+            );
+        }
     }
 
     #[test]

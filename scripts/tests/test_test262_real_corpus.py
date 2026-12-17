@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -17,6 +18,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "scripts/lib/test262_pinned_tree.sh"
 DRIVER = ROOT / "scripts/run_test262_real_corpus_pass_rate.sh"
+AUDIT = ROOT / "scripts/audit_test262_yaml_differential.py"
 CONFIG = Path("crates/franken-engine/tests")
 
 
@@ -102,6 +104,59 @@ class Test262Corpus(unittest.TestCase):
                         original.replace(self.pin, self.pin + "f")]:
             self.pins.write_text(invalid)
             self.assertIn("one full", self.resolve(False).stderr)
+
+    def test_metadata_audit_matches_runner_output_and_checks_independent_selection(self):
+        test = self.suite / "test/language/b.js"
+        # A legacy edition clause is distinct from a missing modern esid.
+        # Helper order, original CRLF bytes and the negative descriptor matter.
+        test.write_bytes(
+            b"/*---\r\nes6id: 13.2\r\nflags: [noStrict]\r\n"
+            b"includes: [sta.js, assert.js]\r\nfeatures: [Symbol.iterator]\r\n"
+            b"negative: {phase: runtime, type: Error}\r\n---*/\r\nthrow new Error();\r\n"
+        )
+        self.git("commit", "-qam", "exercise independent metadata extraction")
+        pin = self.git("rev-parse", "HEAD")
+        self.pins.write_text(self.pins.read_text().replace(self.pin, pin))
+        report = self.base / "metadata.json"
+        command = [sys.executable, AUDIT, "--suite-root", self.suite, "--pins", self.pins,
+                   "--runner-bin", self.binary(), "--out-report", report]
+        result = subprocess.run(command, cwd=self.base, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        summary = json.loads(report.read_bytes())
+        self.assertEqual((summary["test262_commit"], summary["verdict"]), (pin, "PASS"))
+        self.assertEqual((summary["expected_files"], summary["total_files_audited"]), (2, 2))
+        test.write_bytes(test.read_bytes() + b"\n")
+        changed = subprocess.run(command, cwd=self.base, capture_output=True, text=True, timeout=30)
+        self.assertEqual(changed.returncode, 2, changed.stderr)
+        self.assertIn("modified or extra inputs", changed.stderr)
+
+    def test_metadata_audit_rejects_repeated_missing_and_changed_records(self):
+        from scripts.audit_test262_yaml_differential import audit, pinned_inputs
+
+        pin, files = pinned_inputs(self.suite, self.pins)
+        self.assertEqual(pin, self.pin)
+        self.assertEqual(sorted(files), ["language/a.js", "language/b.js"])
+        rows = [dict(test_id=key, source_sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
+                     esid="sec-scripts", flags=["noStrict"], features=[], includes=[],
+                     negative_phase=None, negative_type=None, parse_error=None)
+                for key, file in sorted(files.items())]
+        first, second = map(json.dumps, rows)
+        self.assertEqual(audit(files, [first, second])["verdict"], "PASS")
+        for records, error in [
+            ([first], "missing_count"),
+            ([first, first], "invalid_row_count"),
+            ([first, second, first], "invalid_row_count"),
+            ([first, second.replace("language/b", "../other")], "invalid_row_count"),
+            ([first, '{"test_id":"unrelated",' + second[1:]], "invalid_row_count"),
+            ([first, "{"], "invalid_row_count"),
+            ([first, second.replace("sec-scripts", "sec-unrelated")], "discrepancy_count"),
+            ([first, json.dumps(dict(rows[1], source_sha256="0" * 64))], "discrepancy_count"),
+            ([first, json.dumps({k: v for k, v in rows[1].items() if k != "includes"})],
+             "discrepancy_count"),
+        ]:
+            with self.subTest(records=records):
+                result = audit(files, records)
+                self.assertEqual((result["verdict"], result[error]), ("FAIL", 1), result)
 
     def measure(self, sample="", runner=None, expected=0):
         scripts = self.base / "scripts"

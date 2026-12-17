@@ -1235,10 +1235,12 @@ fn run_extract_metadata_jsonl(suite_root: &Path) -> Result<(), Box<dyn Error>> {
     let mut handle = io::BufWriter::new(stdout.lock());
     use std::io::Write as _;
     for (rel, path) in files {
-        match Test262Harness::parse_test_file_standalone(&path, rel.clone()) {
-            Ok(tc) => {
+        match Test262Harness::parse_test_file_with_esid(&path, rel.clone()) {
+            Ok((tc, esid)) => {
                 let record = serde_json::json!({
                     "test_id": tc.file_path,
+                    "esid": esid,
+                    "source_sha256": format!("{:x}", Sha256::digest(tc.source.as_bytes())),
                     "flags": tc.flags,
                     "features": tc.features,
                     "includes": tc.includes,

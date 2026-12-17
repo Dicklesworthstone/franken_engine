@@ -629,6 +629,115 @@ mod dynamic_value_label_tests {
     }
 
     #[test]
+    fn public_copy_and_delegation_recheck_a_deep_alias_after_a_storage_write() {
+        let mut core = test_core();
+        let (root, leaf) = deep_graph(&mut core, 256);
+        let buffer = core.alloc_buffer_from_bytes(b"abcd").unwrap();
+        let backing = core.array_buffer_id_for_object(buffer).unwrap();
+        let alias = core.alloc_buffer_view_object(backing, 1, 2).unwrap();
+        core.set_object_property(leaf, "view".to_string(), Value::Object(alias))
+            .unwrap();
+        let graph = Value::Object(root);
+        let list = core
+            .alloc_array_from_values(&[graph.clone(), Value::Int(9)])
+            .unwrap();
+        let source = core
+            .alloc_object_with_properties(&[("payload", graph.clone())])
+            .unwrap();
+        let target = core.alloc_object_with_prototype(None).unwrap();
+        let key = RuntimePropertyKey::String("payload".into());
+
+        assert!(!core.may_have_dynamic_argument_labels());
+        // A consumer asking for visited identities still reaches the public
+        // backing. A label-only join can omit that contribution.
+        let mut visited = BTreeSet::new();
+        assert_eq!(
+            core.process_dynamic_value_label_ref(&graph, &mut visited),
+            Some(&Label::Public)
+        );
+        assert!(visited.contains(&leaf) && visited.contains(&alias));
+        assert_eq!(core.dynamic_argument_label_ref(&graph), None);
+        for expected in [
+            Label::Public,
+            Label::Custom {
+                level: 7,
+                name: "shared-view".repeat(12),
+            },
+        ] {
+            if expected != Label::Public {
+                core.join_binary_storage_label(buffer, &expected).unwrap();
+            }
+            let before = core.estimated_memory_bytes();
+            let prepared = core
+                .prepare_delegated_hostcall_arguments(Value::Object(list))
+                .unwrap();
+            assert_eq!(prepared.values, [graph.clone(), Value::Int(9)]);
+            assert_eq!(prepared.labels, [expected.clone(), Label::Public]);
+            core.release_delegated_hostcall_arguments(prepared);
+            assert_eq!(core.estimated_memory_bytes(), before);
+
+            core.copy_data_properties_with_label(
+                None,
+                target,
+                Value::Object(source),
+                &BTreeSet::new(),
+                false,
+                &Label::Public,
+            )
+            .unwrap();
+            assert_eq!(core.runtime_property_label(target, &key), expected);
+            assert_eq!(
+                core.heap[target.0 as usize].properties.get("payload"),
+                Some(&graph)
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn public_graph_does_not_discard_a_copy_source_or_element_label() {
+        let mut core = test_core();
+        let (root, _) = deep_graph(&mut core, 32);
+        let list = core
+            .alloc_array_from_values(&[Value::Object(root)])
+            .unwrap();
+        core.set_own_property_label(list, "0", &Label::Secret)
+            .unwrap();
+        assert!(!core.may_have_dynamic_argument_labels());
+        let prepared = core
+            .prepare_delegated_hostcall_arguments(Value::Object(list))
+            .unwrap();
+        assert_eq!(prepared.labels, [Label::Secret]);
+        core.release_delegated_hostcall_arguments(prepared);
+        let target = core.alloc_object_with_prototype(None).unwrap();
+        core.copy_data_properties_with_label(
+            None,
+            target,
+            Value::Object(root),
+            &BTreeSet::new(),
+            true,
+            &Label::Confidential,
+        )
+        .unwrap();
+        let key = RuntimePropertyKey::String("next".into());
+        assert_eq!(
+            core.runtime_property_label(target, &key),
+            Label::Confidential
+        );
+        assert_eq!(
+            core.object_mutation_labels.get(&target),
+            Some(&Label::Confidential)
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
     fn object_assign_preserves_a_deep_leafs_confidentiality() {
         let mut core = test_core();
         let (root, leaf) = deep_graph(&mut core, 16_384);

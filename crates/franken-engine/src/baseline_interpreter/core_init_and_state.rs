@@ -1753,6 +1753,17 @@ impl InterpreterCore {
             || self.heap.may_have_labeled_storage()
     }
 
+    /// Only for joins where an absent contribution means Public. Recheck
+    /// the live heap on each use, including after any guest getter or setter.
+    /// Callers observing visited identities still use the full traversal.
+    #[inline]
+    pub(super) fn dynamic_argument_label_ref(&self, value: &Value) -> Option<&Label> {
+        if !matches!(value, Value::Object(_)) || !self.may_have_dynamic_argument_labels() {
+            return None;
+        }
+        self.process_dynamic_value_label_ref(value, &mut BTreeSet::new())
+    }
+
     pub(super) fn join_arg_range_with_object_mutation_label(
         &self,
         args: RegRange,
@@ -2802,9 +2813,10 @@ impl InterpreterCore {
         // sent to the process. Preserve the actual payload's register and
         // backing-storage provenance, including the active callback context.
         // A Public alias of a Secret Buffer must not launder its stored bytes.
-        let request_label = self
-            .writable_invocation_label(args)?
-            .join(&self.process_dynamic_value_label(&chunk, &mut BTreeSet::new()));
+        let request_label = self.writable_invocation_label(args)?.join(
+            self.dynamic_argument_label_ref(&chunk)
+                .unwrap_or(&Label::Public),
+        );
         let data = self.fs_value_bytes(&chunk)?;
         match self.perform_process_request(
             ProcessSpawnRequest::WriteStdin { handle, data },
@@ -2961,9 +2973,10 @@ impl InterpreterCore {
             .zip(logical.iter())
             .take(request_argument_count)
             .fold(request_label_seed, |joined, (label, value)| {
-                joined
-                    .join(label)
-                    .join(&self.process_dynamic_value_label(value, &mut BTreeSet::new()))
+                joined.join(label).join(
+                    self.dynamic_argument_label_ref(value)
+                        .unwrap_or(&Label::Public),
+                )
             });
         let options = self.process_call_options(options_value)?;
         let force_shell = matches!(discriminator, "\0processop:exec_sync" | "\0processop:exec");

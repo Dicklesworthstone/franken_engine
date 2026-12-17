@@ -11592,7 +11592,10 @@ impl InterpreterCore {
         ))?;
         let prior_pending = self.take_pending_hostcall_result_label();
         let mut structural_label = source_label
-            .join(&self.process_dynamic_value_label(&source, &mut BTreeSet::new()))
+            .join(
+                self.dynamic_argument_label_ref(&source)
+                    .unwrap_or(&Label::Public),
+            )
             .join(&self.stream_state_label(source_id));
         if let Some(storage) = self.binary_storage_label_ref(source_id) {
             structural_label = structural_label.join(storage);

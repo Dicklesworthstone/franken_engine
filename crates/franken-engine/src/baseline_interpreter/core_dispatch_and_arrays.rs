@@ -3866,13 +3866,11 @@ impl InterpreterCore {
                     self.append_legacy_client_request_body(req_id, chunk, &end_label)?;
                 }
                 self.join_object_mutation_label(req_id, &end_label)?;
-                let reachable_request_label = self.process_dynamic_value_label(
-                    &Value::Object(req_id),
-                    &mut BTreeSet::new(),
-                );
+                let reachable_request_label = self.dynamic_argument_label_ref(&Value::Object(req_id))
+                    .unwrap_or(&Label::Public);
                 let request_label = self.join_owned_label_with_temporary_budget(
                     end_label,
-                    &reachable_request_label,
+                    reachable_request_label,
                 )?;
                 let response_label = hostcall_result_contract("net:request")
                     .result_label(&request_label, None);

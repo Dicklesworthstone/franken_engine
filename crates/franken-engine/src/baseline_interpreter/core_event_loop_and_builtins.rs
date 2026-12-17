@@ -15491,8 +15491,7 @@ impl InterpreterCore {
         {
             winner = Some(candidate);
         }
-        if let Some(candidate) = value
-            .and_then(|value| self.process_dynamic_value_label_ref(value, &mut BTreeSet::new()))
+        if let Some(candidate) = value.and_then(|value| self.dynamic_argument_label_ref(value))
             && winner.is_none_or(|current| candidate > current)
         {
             winner = Some(candidate);

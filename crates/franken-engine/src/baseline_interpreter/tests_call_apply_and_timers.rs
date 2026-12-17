@@ -639,6 +639,141 @@ mod function_prototype_call_apply_tests_current {
     }
 
     #[test]
+    fn packed_apply_matches_sparse_get_at_every_work_boundary() {
+        use crate::deterministic_replay::WitnessMode;
+
+        let items: Vec<_> = (0..13).map(Value::Int).collect();
+        let list_label = Label::Custom {
+            name: "source".repeat(7),
+            level: 30,
+        };
+        for mode in [
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::ComposableV1,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::BoundaryOnly,
+        ] {
+            for scoped in [false, true] {
+                let per_get = 1 + u64::from(scoped);
+                let full_cost = 14 * per_get;
+                for budget in 0..=full_cost {
+                    let run = |sparse: bool| {
+                        let mut core = test_interpreter();
+                        core.config.witness_mode = mode;
+                        let id = core.alloc_array_from_values(&items).unwrap();
+                        let source = Value::Object(id);
+                        if sparse {
+                            core.mutate_heap(|heap| {
+                                heap[id.0 as usize]
+                                    .properties
+                                    .materialize_all_to_fallback_mut();
+                            });
+                        }
+                        assert_eq!(
+                            core.packed_apply_array(&source, items.len()),
+                            (!sparse).then_some(id)
+                        );
+                        core.join_object_mutation_label(id, &Label::Secret).unwrap();
+                        if scoped {
+                            core.json_observe_label(Label::Public).unwrap();
+                        }
+                        let before = core.instructions_executed;
+                        core.config.instruction_budget = before + budget;
+                        let mut reserved = 0;
+                        let result = core.observable_apply_arguments(
+                            None,
+                            source,
+                            list_label.clone(),
+                            &mut reserved,
+                            false,
+                            13,
+                        );
+                        assert_eq!(core.instructions_executed - before, budget);
+                        assert_eq!(core.simple_callback_temporary_bytes, reserved);
+                        let events = if mode == WitnessMode::BoundaryOnly {
+                            0
+                        } else {
+                            budget / per_get
+                        };
+                        assert_eq!(
+                            core.nondeterminism_trace.deterministic_witness.event_count,
+                            events
+                        );
+                        assert_eq!(result.is_ok(), budget == full_cost);
+                        if let Ok((values, labels, selected)) = &result {
+                            assert_eq!(values, &items);
+                            assert_eq!(labels, &vec![list_label.clone(); 13]);
+                            assert_eq!(selected, &list_label);
+                            assert_eq!(
+                                core.active_inline_callback_context_label,
+                                scoped.then_some(Label::Secret)
+                            );
+                        }
+                        (
+                            result,
+                            core.nondeterminism_trace.clone(),
+                            reserved,
+                            core.active_inline_callback_context_label.clone(),
+                        )
+                    };
+                    assert_eq!(
+                        run(false),
+                        run(true),
+                        "{mode:?} scoped={scoped} budget={budget}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_apply_reads_live_entries_without_projecting_the_array() {
+        let mut core = test_interpreter();
+        let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
+        let items = [Value::Int(0), Value::Float((-3.25).into()), Value::Int(12)];
+        let id = core.alloc_array_from_values(&items).unwrap();
+        let source = Value::Object(id);
+        core.set_reg(0, Value::Function(0));
+        core.set_reg(1, Value::Null);
+        core.set_reg(2, source.clone());
+        let before = core.instructions_executed;
+        let found = core
+            .unobservable_apply_arguments(&module, &[], 0, 1, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found, items);
+        assert_eq!(core.instructions_executed - before, 4);
+        assert!(
+            !core.heap[id.0 as usize]
+                .properties
+                .is_materialized_view_cached()
+        );
+
+        core.set_own_property_label(id, "1", &Label::Secret)
+            .unwrap();
+        assert!(core.packed_apply_array(&source, items.len()).is_none());
+        assert!(
+            core.unobservable_apply_arguments(&module, &[], 0, 1, 2)
+                .unwrap()
+                .is_none()
+        );
+        let mut reserved = 0;
+        let (values, labels, selected) = core
+            .observable_apply_arguments(
+                Some(&module),
+                source,
+                Label::Public,
+                &mut reserved,
+                false,
+                3,
+            )
+            .unwrap();
+        assert_eq!(values, items);
+        assert_eq!(labels, [Label::Public, Label::Secret, Label::Public]);
+        assert_eq!(selected, Label::Public);
+    }
+
+    #[test]
     fn function_prototype_apply_spreads_array_like_arguments() {
         let mut module = test_module_with_functions(
             vec![

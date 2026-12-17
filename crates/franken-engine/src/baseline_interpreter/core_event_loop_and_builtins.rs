@@ -15122,17 +15122,15 @@ impl InterpreterCore {
         if !object.is_array || object.typed_array.is_some() || !object.property_labels_is_empty() {
             return Ok(None);
         }
-        let length = match object.properties.get("length") {
-            Some(Value::Int(length)) if (0..=i64::from(MAX_CALL_ARGUMENTS)).contains(length) => {
-                *length as u32
-            }
+        let length = match object.properties.get_ordinary_int("length") {
+            Some(length) if (0..=i64::from(MAX_CALL_ARGUMENTS)).contains(&length) => length as u32,
             _ => return Ok(None),
         };
         let mut values = Vec::with_capacity(length as usize);
         for index in 0..length {
-            match object.properties.get_index(index) {
+            match object.properties.get_index_value(index) {
                 None | Some(Value::Accessor { .. }) => return Ok(None),
-                Some(value) => values.push(value.clone()),
+                Some(value) => values.push(value),
             }
         }
         for _ in 0..=length {
@@ -15205,6 +15203,28 @@ impl InterpreterCore {
         );
         self.check_temporary_memory_budget(bytes)?;
         Ok(self.install_argument_overflow(values, labels, bytes))
+    }
+
+    /// Only after the observable length read and conversion. A packed array
+    /// has an own entry for every index, but a tagged entry can still be an
+    /// accessor. The first such entry ends this proof for the entire suffix.
+    pub(super) fn packed_apply_array(&self, source: &Value, length: usize) -> Option<ObjectId> {
+        let Value::Object(id) = *source else {
+            return None;
+        };
+        let object = self.heap.get(id.0 as usize)?;
+        (object.is_array
+            && object.properties.is_dense_elems_active()
+            && object.properties.dense_elems_len() as usize == length
+            && object.property_labels_exact_empty()
+            && !object.properties.has_exact_only_keys()
+            && object.brand() != Some(PROXY_TYPE_TAG)
+            && !object.is_import_meta
+            && object.primitive_value().is_none()
+            && object.typed_array.is_none()
+            && object.array_buffer.is_none()
+            && object.data_view.is_none())
+        .then_some(id)
     }
 
     /// CreateListFromArrayLike for apply, not iterable spread. Read length
@@ -15286,11 +15306,34 @@ impl InterpreterCore {
         labels
             .try_reserve_exact(length)
             .map_err(|_| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
-        for index in 0..length {
+        let mut packed = if module.is_some() && self.hook.is_some() {
+            None
+        } else {
+            self.packed_apply_array(&source, length)
+        };
+        for index in 0..length as u32 {
             self.json_charge_work()?;
-            let key = RuntimePropertyKey::String(index.to_string().into());
             let mut label = source_label.clone();
-            let value = if let Some(object_id) = backing {
+            let value = if let Some(id) = packed
+                && let Some(data) = self.heap[id.0 as usize].properties.get_index_value(index)
+                && !matches!(data, Value::Accessor { .. })
+            {
+                // The stored label is Public. A scoped Get still observes the
+                // owner's mutation label and charges before recording success.
+                if self.active_inline_callback_context_label.is_some() {
+                    self.reflect_observe_own_data_property(id, &Label::Public)?;
+                }
+                shape_ic::fold_own_index_property_found_mode(
+                    self.config.witness_mode,
+                    &mut self.nondeterminism_trace.deterministic_witness,
+                    index,
+                    id,
+                );
+                data
+            } else if let Some(object_id) = backing {
+                // An indexed getter can replace or relabel later entries.
+                packed = None;
+                let key = RuntimePropertyKey::String(index.to_string().into());
                 if let Some(module) = module {
                     self.run_pre_runtime_property_access_hook(module, object_id, &key)?;
                 }

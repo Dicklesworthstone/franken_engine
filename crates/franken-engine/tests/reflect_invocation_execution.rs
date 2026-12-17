@@ -148,6 +148,34 @@ fn reflect_apply_reads_length_then_live_indices_before_calling_target() {
 }
 
 #[test]
+fn packed_apply_stops_direct_reads_when_a_getter_replaces_the_suffix() {
+    assert_output(
+        r#"
+        function read(which) {
+            const list = [65, 66, 67, 68];
+            const seen = [];
+            Object.defineProperty(list, '1', { get() {
+                seen.push('1');
+                list[0] = 90;
+                Object.defineProperty(list, '2', { get() {
+                    seen.push('2');
+                    list[3] = 89;
+                    return 88;
+                } });
+                return 87;
+            } });
+            const result = which ? String.fromCharCode.apply(null, list)
+                                 : Reflect.apply(String.fromCharCode, null, list);
+            log(result, seen.join(','), list[0], list[3]);
+        }
+        read(true);
+        read(false);
+    "#,
+        &["AWXY 1,2 90 89", "AWXY 1,2 90 89"],
+    );
+}
+
+#[test]
 fn reflect_argument_list_uses_get_not_iteration_or_own_only_lookup() {
     assert_output(
         r#"

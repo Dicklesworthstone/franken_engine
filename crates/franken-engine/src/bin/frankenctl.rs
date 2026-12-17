@@ -18210,7 +18210,7 @@ fn execute_gates(args: GatesArgs) -> Result<i32, String> {
                     effective_root.as_deref(),
                     "src",
                 )
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| format!("{e} You can also pass `--scan-src <DIR>` to scan a source directory directly."))?,
             };
             let binary = resolve_sibling_binary_checked(
                 "franken_zero_placeholder_gate",
@@ -18605,7 +18605,7 @@ fn execute_test(args: TestArgs) -> Result<i32, String> {
 /// in the same crate as `frankenctl`. Prefers a sibling of the running
 /// executable (the cargo target layout), then falls back to `PATH` lookup.
 /// Fails closed with `SiblingBinarySkewError` if the sibling binary does not
-/// match `frankenctl`'s `FRANKENENGINE_BUILD_FINGERPRINT` and CLI ABI version,
+/// report the expected operator, fingerprint schema, build fingerprint and CLI ABI version,
 /// unless `allow_skew` is explicitly set.
 fn resolve_sibling_binary_checked(name: &str, allow_skew: bool) -> Result<PathBuf, String> {
     let candidate = locate_sibling_binary_path(name)?;

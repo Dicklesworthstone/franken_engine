@@ -384,11 +384,11 @@ pub fn env_allows_sibling_skew() -> bool {
         .unwrap_or(false)
 }
 
-/// Verify that `sibling_path` reports a matching `build_fingerprint` and `abi_version`
-/// via `<sibling> --build-fingerprint`.
+/// Verify that `sibling_path` reports the expected operator, schema, build fingerprint
+/// and ABI via `<sibling> --build-fingerprint`. Different operators can share a build.
 ///
 /// Reuse verified matches only while the same executable remains at the canonical path
-/// and the expected fingerprint and ABI still match. Skew or missing support fails closed unless
+/// and all four fields still match. Skew or missing support fails closed unless
 /// `allow_skew` is `true`, in which case a structured warning event is returned.
 pub fn verify_sibling_binary_fingerprint(
     parent_binary: &str,
@@ -398,13 +398,36 @@ pub fn verify_sibling_binary_fingerprint(
     expected_abi_version: &str,
     allow_skew: bool,
 ) -> Result<SiblingVerificationOutcome, Box<SiblingBinarySkewError>> {
+    let mismatch = |payload: &BuildFingerprintPayload| {
+        if payload.schema_version != BUILD_FINGERPRINT_SCHEMA_VERSION {
+            Some(format!(
+                "fingerprint schema mismatch (expected `{BUILD_FINGERPRINT_SCHEMA_VERSION}`, got `{}`)",
+                payload.schema_version
+            ))
+        } else if payload.binary != sibling_binary {
+            Some(format!(
+                "operator mismatch (expected `{sibling_binary}`, got `{}`)",
+                payload.binary
+            ))
+        } else if payload.abi_version != expected_abi_version {
+            Some(format!(
+                "ABI version mismatch (expected `{expected_abi_version}`, got `{}`)",
+                payload.abi_version
+            ))
+        } else if payload.build_fingerprint != expected_fingerprint {
+            Some(
+                "build fingerprint mismatch (stale or differently built sibling binary)"
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    };
     let identity = sibling_identity(sibling_path);
     if let Some((path, stamp)) = &identity
         && let Some(cached) = verified_sibling_cache().lock().ok().and_then(|cache| {
             let entry = cache.get(path)?;
-            (entry.stamp == *stamp
-                && entry.payload.build_fingerprint == expected_fingerprint
-                && entry.payload.abi_version == expected_abi_version)
+            (entry.stamp == *stamp && mismatch(&entry.payload).is_none())
                 .then(|| entry.payload.clone())
         })
     {
@@ -426,11 +449,9 @@ pub fn verify_sibling_binary_fingerprint(
     }
 
     let probe = run_sibling_fingerprint_probe(sibling_path, SIBLING_PROBE_TIMEOUT);
-    match probe {
-        Ok(payload)
-            if payload.build_fingerprint == expected_fingerprint
-                && payload.abi_version == expected_abi_version =>
-        {
+    let rejected = probe.as_ref().ok().and_then(mismatch);
+    match (probe, rejected) {
+        (Ok(payload), None) => {
             if identity.is_some()
                 && identity == sibling_identity(sibling_path)
                 && let Some((path, stamp)) = identity
@@ -460,15 +481,7 @@ pub fn verify_sibling_binary_fingerprint(
                 payload: Some(payload),
             })
         }
-        Ok(payload) => {
-            let reason = if payload.abi_version != expected_abi_version {
-                format!(
-                    "ABI version mismatch (expected `{expected_abi_version}`, got `{}`)",
-                    payload.abi_version
-                )
-            } else {
-                "build fingerprint mismatch (stale or differently built sibling binary)".to_string()
-            };
+        (Ok(payload), Some(reason)) => {
             let skew_err = SiblingBinarySkewError {
                 parent_binary: parent_binary.to_string(),
                 sibling_binary: sibling_binary.to_string(),
@@ -501,7 +514,7 @@ pub fn verify_sibling_binary_fingerprint(
                 Err(Box::new(skew_err))
             }
         }
-        Err(probe_reason) => {
+        (Err(probe_reason), _) => {
             let skew_err = SiblingBinarySkewError {
                 parent_binary: parent_binary.to_string(),
                 sibling_binary: sibling_binary.to_string(),
@@ -928,7 +941,7 @@ mod tests {
             path
         };
 
-        let matching_json = render_build_fingerprint_json("fake_sibling");
+        let matching_json = render_build_fingerprint_json("good_sibling");
         let good_script = make_script(
             "good_sibling",
             &format!("#!/usr/bin/env sh\nprintf '%s\\n' '{matching_json}'\n"),
@@ -956,6 +969,42 @@ mod tests {
             )
         };
         assert_eq!(verify_again().unwrap().diagnostic_event["cached"], true);
+        let wrong_operator = verify_sibling_binary_fingerprint(
+            "frankenctl",
+            "different_sibling",
+            &good_script,
+            BUILD_FINGERPRINT,
+            SIBLING_CLI_ABI_VERSION,
+            false,
+        )
+        .expect_err("a cached match for another operator must not be reused");
+        assert!(wrong_operator.reason.contains("operator mismatch"));
+        assert!(wrong_operator.reason.contains("good_sibling"));
+        assert!(wrong_operator.reason.contains("different_sibling"));
+        assert_eq!(verify_again().unwrap().diagnostic_event["cached"], true);
+
+        let wrong_schema = matching_json.replace(BUILD_FINGERPRINT_SCHEMA_VERSION, "unknown");
+        let other_script = make_script(
+            "unexpected_schema",
+            &format!("#!/usr/bin/env sh\nprintf '%s\\n' '{wrong_schema}'\n"),
+        );
+        let check_schema = |allow_skew| {
+            verify_sibling_binary_fingerprint(
+                "frankenctl",
+                "good_sibling",
+                &other_script,
+                BUILD_FINGERPRINT,
+                SIBLING_CLI_ABI_VERSION,
+                allow_skew,
+            )
+        };
+        let schema_err = check_schema(false).expect_err("reject an unknown fingerprint protocol");
+        assert!(schema_err.reason.contains("schema mismatch"));
+        let overridden = check_schema(true).expect("explicit override must report the mismatch");
+        assert!(overridden.skew_overridden && !overridden.verified);
+        assert_eq!(overridden.diagnostic_event["reason"], schema_err.reason);
+        assert_eq!(check_schema(false).unwrap_err(), schema_err);
+
         fs::rename(&good_script, good_script.with_extension("prior")).expect("move first build");
         let missing = verify_again().expect_err("a removed sibling must be probed again");
         assert_eq!(missing.sibling_path, good_script);

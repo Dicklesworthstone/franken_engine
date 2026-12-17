@@ -648,6 +648,45 @@ input.on("close", () => console.log(events.join(",")));
         self.assertTrue(measured["behavior_equivalent"], measured["equivalence_detail"])
         self.assertTrue(measured["measured_lifecycle_equivalent"], measured["measured_lifecycle_detail"])
 
+    def test_missing_scan_source_explains_both_recovery_paths(self):
+        proc = subprocess.run(
+            [self.binary, "gates", "zero-placeholder", "--out-dir", "result"],
+            cwd=self.cwd, capture_output=True, text=True, timeout=15,
+            env={"PATH": os.environ["PATH"], "HOME": str(self.cwd)},
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("--workspace-root", proc.stderr)
+        self.assertIn("--scan-src", proc.stderr)
+        self.assertNotIn("panicked", proc.stderr)
+        self.assertFalse((self.cwd / "result").exists())
+
+    def test_same_build_cannot_substitute_a_different_operator(self):
+        # A packaging error can ship a valid binary from the same build
+        # under another operator's name. Only its role differs on the wire.
+        cli = self.cwd / "frankenctl"
+        sibling = self.cwd / "franken_test262_runner"
+        for src, dst in [(self.binary, cli), (self.binary.with_name("franken_lockstep_runner"), sibling)]:
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+
+        def identity(exe):
+            return json.loads(subprocess.check_output([exe, "--build-fingerprint"], timeout=10))
+
+        self.assertEqual(identity(sibling), dict(identity(cli), binary="franken_lockstep_runner"))
+        proc = subprocess.run(
+            [cli, "test", "test262", "--out-dir", "result"], cwd=self.cwd,
+            env={"PATH": os.environ["PATH"], "HOME": str(self.cwd)},
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("SiblingBinarySkewError", proc.stderr)
+        self.assertIn("franken_lockstep_runner", proc.stderr)
+        self.assertIn("franken_test262_runner", proc.stderr)
+        self.assertNotIn("unknown argument", proc.stderr)
+        self.assertFalse((self.cwd / "result").exists())
+
     def test_lockstep_parser(self):
         # Run the release helper in a private workspace with the shipped runtime
         # specs and adapters. Supply both goals in the catalog the CLI reads.

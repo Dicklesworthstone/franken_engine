@@ -8615,7 +8615,11 @@ impl InterpreterCore {
     /// the original prototype registered for the constructor's own module.
     /// Never execute user code to print a diagnostic. In particular, reading
     /// obj.constructor.name or calling toString could invoke another throw.
-    fn public_throw_constructor(&self, module: &Ir3Module, id: ObjectId) -> Option<String> {
+    pub(super) fn public_throw_constructor_name(
+        &self,
+        module: &Ir3Module,
+        id: ObjectId,
+    ) -> Option<String> {
         use frankenengine_core::parser::{is_identifier_part_char, is_identifier_start_char};
 
         let instance = self.heap.get(id.0 as usize)?;
@@ -8653,7 +8657,7 @@ impl InterpreterCore {
         {
             return None;
         }
-        Some(format!("[object {name}]"))
+        Some(name.to_owned())
     }
 
     pub(super) fn uncaught_exception_description(&self, value: &Value) -> String {
@@ -8673,7 +8677,9 @@ impl InterpreterCore {
             Value::Undefined => "undefined".to_string(),
             Value::Null => "null".to_string(),
             Value::Object(id) => self.error_object_to_string(*id).unwrap_or_else(|| {
-                let kind = public_origin.and_then(|m| self.public_throw_constructor(m, *id));
+                let kind = public_origin
+                    .and_then(|m| self.public_throw_constructor_name(m, *id))
+                    .map(|name| format!("[object {name}]"));
                 match self.chain_data_property(*id, "message") {
                     Some(Value::Str(message)) if !message.is_empty() => {
                         format!("{}: {message}", kind.as_deref().unwrap_or("[object]"))

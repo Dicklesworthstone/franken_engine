@@ -31,8 +31,9 @@ use crate::anti_entropy::{
 use crate::ast::ParseGoal;
 use crate::baseline_interpreter::{
     CompactTier1Program, ConsoleEntry, ExecutionResult, FailedConsoleSink,
-    FailedExecutionCaptureSink, HookAction, InterpreterConfig, InterpreterError, InterpreterHook,
-    LaneChoice, LaneReason, LaneRouter, ModuleSourceIntegrity, RoutedResult,
+    FailedExecutionCaptureSink, GuestExceptionClass, HookAction, InterpreterConfig,
+    InterpreterError, InterpreterHook, LaneChoice, LaneReason, LaneRouter, ModuleSourceIntegrity,
+    RoutedResult,
 };
 use crate::bayesian_posterior::{Evidence, Posterior, RiskState, UpdateResult, UpdaterStore};
 use crate::capability::RuntimeCapability;
@@ -1885,6 +1886,9 @@ impl FailedExecutionReplayContext {
 #[derive(Debug)]
 pub struct PostCellFailure {
     pub primary_error: Box<OrchestratorError>,
+    /// Diagnostic observed on the matched interpreter failure. Only available
+    /// after clean finalization. Kept outside the signed replay context.
+    pub guest_exception: Option<GuestExceptionClass>,
     pub additional_errors: Vec<OrchestratorError>,
     /// Exact signed terminal batch appended after successful execution cleanup.
     pub committed_evidence_chain: Option<EvidenceChainArtifact>,
@@ -5025,6 +5029,7 @@ impl ExecutionOrchestrator {
         // and the signed ledger batch have all committed successfully.
         let mut pending_adaptive_router: Option<StagedAdaptiveRouterUpdate> = None;
         let mut pending_failed_execution_replay_context = None;
+        let mut pending_guest_exception = None;
         let mut pending_validated_batch: Option<ValidatedChainedBatch> = None;
         let mut execution_cx = Self::build_cell_close_context(
             &trace_id,
@@ -5391,11 +5396,18 @@ impl ExecutionOrchestrator {
                     } else {
                         self.module_resolver.is_none()
                     };
-                    let capture = self
+                    let mut capture = self
                         .failed_execution_capture
                         .lock()
                         .ok()
-                        .and_then(|mut captured| captured.take());
+                        .and_then(|mut captured| captured.take())
+                        .filter(|observed| {
+                            matches!(failure.primary_error.as_ref(),
+                                OrchestratorError::Interpreter(error) if *error == observed.error)
+                        });
+                    pending_guest_exception = capture
+                        .as_mut()
+                        .and_then(|observed| observed.exception_class.take());
                     let host_effects_recorded = self.host_io.is_none()
                         || self.host_io_recorder.is_some()
                         || host_effect_journal.is_some();
@@ -5409,10 +5421,7 @@ impl ExecutionOrchestrator {
                         && !has_process_effect
                         && module_inputs_recorded
                         && let Some(capture) = capture
-                        && let OrchestratorError::Interpreter(error) =
-                            failure.primary_error.as_ref()
-                        && *error == capture.error
-                        && !matches!(error, InterpreterError::Cancelled)
+                        && !matches!(capture.error, InterpreterError::Cancelled)
                     {
                         let context = FailedExecutionReplayContext {
                             error: capture.error,
@@ -5741,6 +5750,7 @@ impl ExecutionOrchestrator {
                     return Err(OrchestratorError::PostCellFailure(Box::new(
                         PostCellFailure {
                             primary_error: Box::new(storage_error),
+                            guest_exception: None,
                             additional_errors: Vec::new(),
                             committed_evidence_chain: None,
                             uncommitted_evidence_chain: Some(uncommitted_evidence_chain),
@@ -5777,6 +5787,7 @@ impl ExecutionOrchestrator {
                     return Err(OrchestratorError::PostCellFailure(Box::new(
                         PostCellFailure {
                             primary_error: Box::new(OrchestratorError::Ledger(ledger_error)),
+                            guest_exception: None,
                             additional_errors: Vec::new(),
                             committed_evidence_chain: None,
                             uncommitted_evidence_chain: Some(uncommitted_evidence_chain),
@@ -5826,6 +5837,7 @@ impl ExecutionOrchestrator {
                 Err(OrchestratorError::PostCellFailure(Box::new(
                     PostCellFailure {
                         primary_error: Box::new(OrchestratorError::Cell(close_error)),
+                        guest_exception: None,
                         additional_errors: Vec::new(),
                         committed_evidence_chain: None,
                         uncommitted_evidence_chain: Some(uncommitted_evidence_chain),
@@ -5889,6 +5901,15 @@ impl ExecutionOrchestrator {
                 Err(OrchestratorError::PostCellFailure(Box::new(
                     PostCellFailure {
                         primary_error: failure.primary_error,
+                        guest_exception: if failure.additional_errors.is_empty()
+                            && failure.containment_saga_failure.is_none()
+                            && cleanup.close_succeeded()
+                            && cleanup.cell_execution_transcript.is_some()
+                        {
+                            pending_guest_exception
+                        } else {
+                            None
+                        },
                         additional_errors: failure.additional_errors,
                         committed_evidence_chain,
                         uncommitted_evidence_chain: failure
@@ -9642,6 +9663,49 @@ mod tests {
             OrchestratorError::Interpreter(InterpreterError::UncaughtException { value })
                 if value.contains("bd-9rhwp")
         ));
+    }
+
+    #[test]
+    fn terminal_exception_class_uses_the_allocation_and_resets_on_both_lanes() {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+                force_lane: Some(lane),
+                ..OrchestratorConfig::default()
+            });
+            for (source, expected) in [
+                (
+                    "const e = new TypeError('ReferenceError'); e.name = 'RangeError'; throw e;",
+                    Some(GuestExceptionClass::Intrinsic("TypeError".into())),
+                ),
+                ("throw 'TypeError: looks real';", None),
+                (
+                    "throw { name: 'TypeError', message: 'ReferenceError' };",
+                    None,
+                ),
+                (
+                    "function DispatchError() {} throw new DispatchError();",
+                    Some(GuestExceptionClass::PublicConstructor(
+                        "DispatchError".into(),
+                    )),
+                ),
+                ("throw Object.create(ReferenceError.prototype);", None),
+                (
+                    "let x = x;",
+                    Some(GuestExceptionClass::Intrinsic("ReferenceError".into())),
+                ),
+                ("throw null;", None),
+            ] {
+                let mut package = package_with_source(source);
+                package.capabilities.push("builtin".to_string());
+                let error = orchestrator.execute(&package).expect_err("terminal throw");
+                let failure = assert_successful_post_cell_cleanup(&error);
+                assert!(failure.additional_errors.is_empty(), "{error}");
+                assert_eq!(
+                    failure.guest_exception, expected,
+                    "{lane:?} {source}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

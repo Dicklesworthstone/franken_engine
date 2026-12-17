@@ -17549,12 +17549,22 @@ pub struct ConsoleEntry {
 /// program printed before throwing would be lost.
 pub type FailedConsoleSink = Arc<std::sync::Mutex<Vec<ConsoleEntry>>>;
 
+/// Allocation identity observed before the failing guest heap is released.
+/// A guest can give an ordinary function the same name as an intrinsic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "origin", content = "name", rename_all = "snake_case")]
+pub enum GuestExceptionClass {
+    Intrinsic(String),
+    PublicConstructor(String),
+}
+
 /// State observed at an interpreter failure, before its ephemeral core is
 /// dropped. Finalizing this prefix records where execution stopped; it does
 /// not emit a completion witness or turn the failure into a successful run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FailedExecutionCapture {
     pub error: InterpreterError,
+    pub exception_class: Option<GuestExceptionClass>,
     pub instructions_executed: u64,
     pub console_output: Vec<ConsoleEntry>,
     pub dropped_console_entries: u64,

@@ -6,6 +6,38 @@ pub(super) enum ExecutionObservation {
     Diagnostics(crate::EvalObservation),
 }
 
+impl InterpreterCore {
+    /// Only the terminal throw slot and typed interpreter errors identify the
+    /// exception. Formatting the thrown value would trust guest-controlled text.
+    fn terminal_exception_class(
+        &self,
+        module: &Ir3Module,
+        error: &InterpreterError,
+    ) -> Option<GuestExceptionClass> {
+        let intrinsic = match error {
+            InterpreterError::UncaughtException { .. } => {
+                if self.pending_exception_label != Label::Public {
+                    return None;
+                }
+                let value @ Value::Object(id) = self.pending_exception.as_ref()? else {
+                    return None;
+                };
+                let Some(name) = self.thrown_builtin_error_name(value) else {
+                    return self
+                        .public_throw_constructor_name(module, *id)
+                        .map(GuestExceptionClass::PublicConstructor);
+                };
+                name
+            }
+            InterpreterError::HostFilesystem { .. }
+            | InterpreterError::HostProcess { .. }
+            | InterpreterError::StackOverflow { .. } => return None,
+            error => Self::js_catchable_error_name(error)?,
+        };
+        Some(GuestExceptionClass::Intrinsic(intrinsic.to_owned()))
+    }
+}
+
 struct StackSegmentView<'a> {
     module: Option<&'a Ir3Module>,
     fallback_specifier: Option<&'a str>,
@@ -2376,6 +2408,7 @@ pub(super) fn execute_lane_with_provisioned_stack(
                     .finalise(core.instructions_executed);
                 *captured = Some(FailedExecutionCapture {
                     error: error.clone(),
+                    exception_class: core.terminal_exception_class(module, error),
                     instructions_executed: core.instructions_executed,
                     console_output: std::mem::take(&mut core.console_output),
                     dropped_console_entries: core.dropped_console_entries,

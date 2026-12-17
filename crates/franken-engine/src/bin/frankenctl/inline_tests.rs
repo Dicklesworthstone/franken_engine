@@ -5498,11 +5498,15 @@ fn parse_gates_zero_placeholder_command_parses_advertised_flags() {
             out_dir,
             waivers,
             scan_src,
+            workspace_root,
+            allow_sibling_skew,
         } = gates_args.mode
         {
             assert_eq!(out_dir, PathBuf::from("test/gates/out"));
             assert_eq!(waivers, Some(PathBuf::from("waivers.json")));
             assert_eq!(scan_src, Some(PathBuf::from("crates/franken-engine/src")));
+            assert_eq!(workspace_root, None);
+            assert!(!allow_sibling_skew);
         } else {
             panic!("expected ZeroPlaceholder mode");
         }
@@ -5523,9 +5527,15 @@ fn parse_gates_signature_drift_command_parses_advertised_flags() {
     ];
     let result = parse_command(&args).expect("should parse valid signature-drift command");
     if let CommandSpec::Gates(gates_args) = result {
-        if let GatesMode::SignatureDrift { out_dir, config } = gates_args.mode {
+        if let GatesMode::SignatureDrift {
+            out_dir,
+            config,
+            allow_sibling_skew,
+        } = gates_args.mode
+        {
             assert_eq!(out_dir, PathBuf::from("test/gates/signature"));
             assert_eq!(config, Some(PathBuf::from("signature-drift.json")));
+            assert!(!allow_sibling_skew);
         } else {
             panic!("expected SignatureDrift mode");
         }
@@ -5584,6 +5594,7 @@ fn signature_drift_validates_config_before_touching_the_filesystem() {
         mode: GatesMode::SignatureDrift {
             out_dir: out_dir.clone(),
             config: Some(config.clone()),
+            allow_sibling_skew: false,
         },
     })
     .expect_err("missing --config must be refused before creating out_dir");
@@ -5597,6 +5608,7 @@ fn signature_drift_validates_config_before_touching_the_filesystem() {
         mode: GatesMode::SignatureDrift {
             out_dir: out_dir.clone(),
             config: Some(config),
+            allow_sibling_skew: false,
         },
     })
     .expect_err("malformed --config JSON must fail closed");
@@ -5758,11 +5770,11 @@ fn sibling_resolution_helpers_are_fail_closed() {
     );
 
     assert!(
-        !which_on_path("franken_no_such_operator_binary_zzz"),
+        which_on_path_resolved("franken_no_such_operator_binary_zzz").is_none(),
         "absent binary must not resolve on PATH"
     );
 
-    let error = resolve_sibling_binary("franken_no_such_operator_binary_zzz")
+    let error = resolve_sibling_binary_checked("franken_no_such_operator_binary_zzz", false)
         .expect_err("unresolvable binary must fail with build guidance");
     assert!(
         error.contains("cargo build --release"),
@@ -5850,10 +5862,14 @@ fn parse_test_test262_command_parses_advertised_flags() {
         if let TestMode::Test262 {
             out_dir,
             suite_path,
+            workspace_root,
+            allow_sibling_skew,
         } = test_args.mode
         {
             assert_eq!(out_dir, PathBuf::from("test/262/out"));
             assert_eq!(suite_path, Some(PathBuf::from("test262/suite")));
+            assert_eq!(workspace_root, None);
+            assert!(!allow_sibling_skew);
         } else {
             panic!("expected Test262 mode");
         }

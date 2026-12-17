@@ -13,7 +13,8 @@
 //! - `estimated_memory_bytes` and `registers_value_bytes`
 //! - `jit_loop_iteration_counts` and exact `tier_promotion` event timing
 //! - `gc_remembered_set` write barriers
-//! - IFC non-interference (strictly Public-only admission; any taint/accessor/proxy/miss bails at exact IP)
+//! - IFC non-interference (hoisted property and method batches require Public
+//!   labels. Individual string calls in ordinary dispatch join their live labels.)
 //! - `#![forbid(unsafe_code)]`, zero `#[allow]`.
 
 mod branch_loop;
@@ -4073,6 +4074,14 @@ impl InterpreterCore {
         args: std::ops::Range<usize>,
     ) -> Option<FastScalar> {
         let (kind, string, index) = self.quantum_string_position(callee, receiver, args)?;
+        Self::string_code_at_position(kind, string, index)
+    }
+
+    fn string_code_at_position(
+        kind: BuiltinFunctionKind,
+        string: &JsString,
+        index: i64,
+    ) -> Option<FastScalar> {
         // A trailing surrogate always addresses its own unit, even if it
         // also forms a pair with the preceding high surrogate.
         let index = usize::try_from(index).ok();
@@ -4090,6 +4099,74 @@ impl InterpreterCore {
             ),
             _ => None,
         }
+    }
+
+    /// One already charged CallMethod, outside the Public-only batches. A
+    /// primitive receiver has no mutable backing-store label, and these four
+    /// positions cannot reenter the guest or produce a host effect. Check the
+    /// actual method after index evaluation, including any intervening getter.
+    /// Keep staged arguments and malformed windows on ordinary dispatch.
+    pub(super) fn try_dispatch_string_position(
+        &mut self,
+        receiver: u32,
+        callee: u32,
+        args: super::RegRange,
+        dst: u32,
+    ) -> Result<bool, InterpreterError> {
+        let base = self.register_base;
+        let width = self
+            .registers
+            .len()
+            .min(self.register_labels.len())
+            .saturating_sub(base)
+            .min(self.config.max_registers as usize);
+        if receiver.max(callee) as usize >= width
+            || !matches!(
+                self.registers.value[base + receiver as usize],
+                Value::Str(_)
+            )
+        {
+            return Ok(false);
+        }
+        let positions = match args.count {
+            0 => base..base,
+            1 if (args.start as usize) < width => {
+                let start = base + args.start as usize;
+                start..start + 1
+            }
+            _ => return Ok(false),
+        };
+        let Some((kind, text, index)) = self.quantum_string_position(
+            base + callee as usize,
+            base + receiver as usize,
+            positions,
+        ) else {
+            return Ok(false);
+        };
+        let result = match kind {
+            BuiltinFunctionKind::StringCharAt => Self::string_char_at_position(text, index),
+            BuiltinFunctionKind::StringAt => Self::string_at_position(text, index),
+            _ => {
+                let Some(code) = Self::string_code_at_position(kind, text, index) else {
+                    return Ok(false);
+                };
+                code.into_value()
+            }
+        };
+
+        // As in finish_builtin_dispatch, consume the prior result label and
+        // mark the callback before the first fallible operation. Read every
+        // source label before an aliased write. The ordinary join and write
+        // account for Custom labels, control context and dynamic old slots.
+        self.clear_pending_hostcall_result_label();
+        self.mark_inline_callback_started();
+        let label = self
+            .join_arg_range_label(args)?
+            .join(self.get_register_label(receiver)?)
+            .join(self.get_register_label(callee)?);
+        self.write_reg_with_label(dst, result, label)?;
+        self.ip += 1;
+        Ok(true)
     }
 
     /// A numeric Math call has no guest effects. The normal dispatcher
@@ -14240,6 +14317,220 @@ mod tests {
             core.seed_register(0, Value::BuiltinFunction(builtin))
                 .unwrap();
             assert!(core.quantum_string_code(0, 1, 2..2).is_none());
+        }
+    }
+
+    #[test]
+    fn direct_string_positions_preserve_aliases_labels_and_callback_state() {
+        use super::{JsString, Label};
+        use crate::baseline_interpreter::BuiltinFunction;
+        use crate::ir_contract::RegRange;
+
+        let module = lower_script("0;");
+        let args = RegRange { start: 2, count: 1 };
+        let text = Value::Str(JsString::from_code_units(&[65, 0xd83d, 0xde00, 0xd800]));
+        let high = Value::Str(JsString::from_code_units(&[0xd83d]));
+        let custom = Label::Custom {
+            name: "invoice".into(),
+            level: 3,
+        };
+        for (builtin, index, expected) in [
+            (
+                BuiltinFunction::string_char_code_at(),
+                1,
+                Value::Int(0xd83d),
+            ),
+            (
+                BuiltinFunction::string_code_point_at(),
+                1,
+                Value::Int(0x1f600),
+            ),
+            (
+                BuiltinFunction::string_code_point_at(),
+                2,
+                Value::Int(0xde00),
+            ),
+            (BuiltinFunction::string_char_at(), 1, high.clone()),
+            (BuiltinFunction::string_at(), -3, high),
+            (BuiltinFunction::string_at(), -5, Value::Undefined),
+        ] {
+            for dst in 0..=3 {
+                let start = || {
+                    let mut core =
+                        InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "position");
+                    core.seed_register(5, Value::BuiltinFunction(builtin.clone()))
+                        .unwrap();
+                    core.seed_register(6, text.clone()).unwrap();
+                    core.seed_register(7, Value::Int(index)).unwrap();
+                    core.seed_register(8, Value::str("replace this old string"))
+                        .unwrap();
+                    core.register_base = 5;
+                    core.set_register_label(0, Label::Internal).unwrap();
+                    core.set_register_label(1, Label::Confidential).unwrap();
+                    core.set_register_label(2, Label::Secret).unwrap();
+                    if dst == 3 {
+                        core.active_inline_callback_context_label = Some(custom.clone());
+                    } else {
+                        core.set_register_label(dst, custom.clone()).unwrap();
+                    }
+                    core.inline_callback_start_probes.push(false);
+                    core.replace_pending_hostcall_result_label(Some(Label::TopSecret))
+                        .unwrap();
+                    core.sync_estimated_memory_bytes().unwrap();
+                    core
+                };
+                let mut direct = start();
+                let mut reference = start();
+                assert!(
+                    direct
+                        .try_dispatch_string_position(1, 0, args, dst)
+                        .unwrap()
+                );
+                reference
+                    .finish_builtin_dispatch(
+                        &module,
+                        builtin.clone(),
+                        0,
+                        args,
+                        dst,
+                        Some((text.clone(), 1)),
+                    )
+                    .unwrap();
+                assert_eq!(direct.read_reg(dst).unwrap(), expected);
+                assert_eq!(direct.get_register_label(dst).unwrap(), &custom);
+                assert_eq!(direct.pending_hostcall_result_label, None);
+                assert_eq!(direct.inline_callback_start_probes, [true]);
+                assert_eq!(direct.register_dirty_end, reference.register_dirty_end);
+                assert_eq!(
+                    direct.registers_value_bytes.get(),
+                    reference.registers_value_bytes.get()
+                );
+                assert_call_state(&direct, &reference);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_string_positions_decline_without_consuming_the_call() {
+        use super::Label;
+        use crate::baseline_interpreter::BuiltinFunction;
+        use crate::ir_contract::RegRange;
+
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "decline");
+        let mut method = BuiltinFunction::string_code_point_at();
+        core.seed_register(0, Value::BuiltinFunction(method.clone()))
+            .unwrap();
+        core.seed_register(1, Value::str("text")).unwrap();
+        core.seed_register(2, Value::str("0x2")).unwrap();
+        core.inline_callback_start_probes.push(false);
+        core.replace_pending_hostcall_result_label(Some(Label::Secret))
+            .unwrap();
+        let arg = RegRange { start: 2, count: 1 };
+        for args in [
+            arg,
+            RegRange { start: 2, count: 2 },
+            RegRange {
+                start: u32::MAX,
+                count: 1,
+            },
+        ] {
+            assert!(!core.try_dispatch_string_position(1, 0, args, 1).unwrap());
+        }
+        core.seed_register(2, Value::Int(1)).unwrap();
+        method.bound_object = Some(0);
+        core.seed_register(0, Value::BuiltinFunction(method))
+            .unwrap();
+        assert!(!core.try_dispatch_string_position(1, 0, arg, 1).unwrap());
+        assert!(
+            !core
+                .try_dispatch_string_position(1, u32::MAX, arg, 1)
+                .unwrap()
+        );
+        assert_eq!(core.ip, 0);
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert_eq!(core.inline_callback_start_probes, [false]);
+        assert_eq!(core.read_reg(1).unwrap(), Value::str("text"));
+    }
+
+    #[test]
+    fn direct_string_positions_observe_budget_cancellation_and_allocation_limits() {
+        use super::{InterpreterError, Label};
+        use crate::baseline_interpreter::BuiltinFunction;
+        use crate::checkpoint::CancellationToken;
+        use crate::ir_contract::RegRange;
+
+        let mut module = lower_script("0;");
+        module.instructions = vec![
+            Ir3Instruction::LoadInt { dst: 2, value: 1 },
+            Ir3Instruction::CallMethod {
+                receiver: 1,
+                callee: 0,
+                args: RegRange { start: 2, count: 1 },
+                dst: 3,
+            },
+            Ir3Instruction::Return { value: 3 },
+        ];
+        let program = CompactTier1Program::compile(&module).unwrap();
+        for (budget, cancel, tight) in [
+            (1, false, false),
+            (2, false, false),
+            (3, true, false),
+            (3, false, true),
+            (3, false, false),
+        ] {
+            let run = |plan| {
+                let mut cfg = InterpreterConfig::quickjs_defaults();
+                cfg.instruction_budget = budget;
+                if cancel {
+                    let token = CancellationToken::new();
+                    token.cancel();
+                    cfg.cancellation_token = Some(token);
+                    cfg.checkpoint_density = 2;
+                }
+                let mut core = InterpreterCore::new(cfg, "position-limits");
+                core.seed_register(0, Value::BuiltinFunction(BuiltinFunction::string_char_at()))
+                    .unwrap();
+                core.seed_register(1, Value::str("ABC")).unwrap();
+                core.set_register_label(1, Label::Internal).unwrap();
+                core.set_register_label(
+                    0,
+                    Label::Custom {
+                        level: 3,
+                        name: "line-item".into(),
+                    },
+                )
+                .unwrap();
+                core.sync_estimated_memory_bytes().unwrap();
+                if tight {
+                    core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+                }
+                let result = core.run_loop_labeled_with_compact_tier1(&module, plan);
+                (result, core)
+            };
+            let (actual, direct) = run(Some(&program));
+            let (expected, reference) = run(None);
+            assert_eq!(actual, expected);
+            assert_call_state(&direct, &reference);
+            if cancel {
+                assert_eq!(actual, Err(InterpreterError::Cancelled));
+                assert_eq!(direct.instructions_executed, 2);
+                assert_eq!(direct.read_reg(3).unwrap(), Value::Undefined);
+            } else if tight {
+                assert!(matches!(
+                    actual,
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+            } else if budget < 3 {
+                assert_eq!(
+                    actual,
+                    Err(InterpreterError::BudgetExhausted {
+                        executed: budget,
+                        budget
+                    })
+                );
+            } else {
+                assert_eq!(actual.unwrap().value, Value::str("B"));
+            }
         }
     }
 

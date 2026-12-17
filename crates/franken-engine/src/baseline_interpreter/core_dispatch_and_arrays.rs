@@ -14863,6 +14863,14 @@ impl InterpreterCore {
                     args,
                     dst,
                 } => {
+                    if compact_tier1.is_some()
+                        && profile_start.is_none()
+                        && self.state_capture_tick.is_none()
+                        && spread_apply_arguments.is_none()
+                        && self.try_dispatch_string_position(receiver, callee, args, dst)?
+                    {
+                        continue;
+                    }
                     let mut receiver_val = self.read_reg(receiver)?;
                     let mut callee_val = self.read_reg(callee)?;
                     let (mut receiver, mut callee, mut args) = (receiver, callee, args);

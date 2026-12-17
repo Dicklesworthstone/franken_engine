@@ -68,6 +68,49 @@ fn run_frankenctl(
     )
 }
 
+#[test]
+fn next_tick_queues_register_values_but_nested_closures_observe_later_writes() {
+    let (success, stderr, messages) = run_frankenctl(
+        "fe_register_ticks",
+        "register-ticks",
+        r#"
+let total = 0;
+function receive(value, index) {
+  total += value + index;
+  console.log('tick', value, index, total);
+}
+function enqueue(value, index) {
+  value += index;
+  if (index >= 0) process.nextTick(receive, value, index);
+  return value;
+}
+function retained(value) {
+  process.nextTick(() => receive(value, -1));
+  value += 1;
+}
+function direct(value) {
+  process.nextTick(receive, arguments[0], -2);
+}
+console.log('sync', enqueue(10, -1), enqueue(11, 0), enqueue(13, 2), total);
+retained(6);
+direct(3);
+Promise.resolve().then(() => console.log('promise', total));
+"#,
+    );
+    assert!(success, "{stderr}");
+    assert_eq!(
+        messages,
+        [
+            "sync 9 11 15 0",
+            "tick 11 0 11",
+            "tick 15 2 28",
+            "tick 7 -1 34",
+            "tick 3 -2 35",
+            "promise 35",
+        ]
+    );
+}
+
 /// Node's canonical interleaving: sync body first, then the tick queue, then
 /// Promise microtasks, and a tick enqueued by a microtask runs once the
 /// microtask queue has drained (here it holds no other job; the rounds are

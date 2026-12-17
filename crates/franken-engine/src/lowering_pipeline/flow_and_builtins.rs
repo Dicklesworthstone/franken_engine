@@ -20144,11 +20144,9 @@ pub(super) fn function_reads_arguments(
 /// Resolved binding loads/stores do not read the legacy source-name mirror;
 /// captured outer bindings have their own exact IDs and scope-cell names.
 ///
-/// This deliberately excludes nested functions (including nested eval or
-/// with rewrites), dynamic name operations, and hostcall/suspension seams.
-/// Such bodies keep their original environment until their name-observation
-/// contract has been proved separately. In particular, an unrecognized
-/// hostcall is never assumed unable to inspect the current environment.
+/// Check nested bodies for dynamic name lookups as well. Except for direct
+/// next-tick queue writes, hostcalls and suspension keep the environment.
+/// An unrecognized hostcall may inspect the caller's names.
 pub(super) fn function_parameter_names_are_unobserved(
     body_ops: &[Ir1Op],
     param_names: &[String],
@@ -20173,6 +20171,19 @@ pub(super) fn function_parameter_names_are_unobserved(
                         return false;
                     }
                 }
+                // Both intrinsics construct a NextTickTask from the callback,
+                // forwarded registers and their joined label. They neither
+                // run guest code now nor pass a caller scope to the drainer.
+                // A closure that needs a parameter still forces its cell via
+                // param_captured_by_child at the IR3 emission site.
+                Ir1Op::HostCall {
+                    capability,
+                    arg_count: 1..,
+                } if depth == 0
+                    && matches!(
+                        capability.as_str(),
+                        "builtin:ProcessNextTick" | "builtin:UtilCallbackifyNextTick"
+                    ) => {}
                 Ir1Op::ResolveNameStatus { .. }
                 | Ir1Op::DeleteName { .. }
                 | Ir1Op::PutName { .. }

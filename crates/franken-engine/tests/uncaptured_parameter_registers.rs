@@ -96,8 +96,40 @@ fn captured_outer_reads_do_not_mirror_uncaptured_parameters() {
 }
 
 #[test]
+fn next_tick_enqueue_needs_the_register_values_but_no_named_parameter_copies() {
+    let module = lower(
+        "function receive(value, index) { return value + index; } \
+         function enqueue(value, index) { value += index; \
+           if (index >= 0) process.nextTick(receive, value, index); \
+           return value; } enqueue(13, 2);",
+    );
+    let body = function_instructions(&module, "enqueue");
+    assert!(
+        body.iter()
+            .any(|op| matches!(op, Ir3Instruction::LoadScoped { .. }))
+    );
+    assert!(body.iter().any(|op| matches!(
+        op, Ir3Instruction::HostCall { capability, args, .. }
+            if capability.0 == "builtin:ProcessNextTick" && args.count == 3
+    )));
+    assert!(
+        !body.iter().any(|op| matches!(
+            op,
+            Ir3Instruction::PushScope
+                | Ir3Instruction::DeclareBinding { .. }
+                | Ir3Instruction::InitBinding { .. }
+        )),
+        "unobservable parameter copies in {body:?}"
+    );
+}
+
+#[test]
 fn observable_parameter_environments_keep_the_named_mirror() {
     for source in [
+        "function g(x) { return x; } function f(value) { process.nextTick(() => g(value)); \
+         value += 1; } f(2);",
+        "function g(x) { return x; } function f(value) { process.nextTick(g, arguments[0]); } f(2);",
+        "let outer = 1; function f(value) { console.log(outer, value); } f(2);",
         "let outer = 1; function f(value) { return () => value + outer; } f(2);",
         "let outer = 1; function f(value) { return arguments[0] + outer; } f(2);",
         "let outer = 1; function f(value = 2) { return value + outer; } f();",

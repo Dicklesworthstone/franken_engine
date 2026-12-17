@@ -209,6 +209,44 @@ fn bd_qsiov_exec_file_request_label_excludes_only_callable_callbacks() {
 }
 
 #[test]
+fn next_tick_parameter_elision_accepts_only_the_two_direct_queue_operations() {
+    let names = ["value".to_owned()];
+    let host = |name: &str, arg_count| Ir1Op::HostCall {
+        capability: name.to_owned(),
+        arg_count,
+    };
+    for queue in ["builtin:ProcessNextTick", "builtin:UtilCallbackifyNextTick"] {
+        assert!(function_parameter_names_are_unobserved(
+            &[host(queue, 1)],
+            &names
+        ));
+        assert!(function_parameter_names_are_unobserved(
+            &[host(queue, 3)],
+            &names
+        ));
+        assert!(!function_parameter_names_are_unobserved(
+            &[host(queue, 0)],
+            &names
+        ));
+        for barrier in [
+            host("builtin:ProcessNextTickExtra", 1),
+            host("builtin:ArgumentsObject", 1),
+            host("builtin:Eval", 1),
+            Ir1Op::Await,
+            Ir1Op::LoadName {
+                name: "value".into(),
+                allow_missing: false,
+            },
+        ] {
+            assert!(!function_parameter_names_are_unobserved(
+                &[host(queue, 2), barrier],
+                &names
+            ));
+        }
+    }
+}
+
+#[test]
 fn lower_ir0_to_ir1_emits_witness_and_scope() {
     let ir0 = script_ir0();
     let result = lower_ir0_to_ir1(&ir0).expect("IR0->IR1 should succeed");

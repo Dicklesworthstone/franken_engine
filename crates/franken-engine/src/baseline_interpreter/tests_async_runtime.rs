@@ -102,6 +102,76 @@ fn cancelled_native_promise_jobs_preserve_the_unexecuted_queue() {
 }
 
 #[test]
+fn next_tick_register_parameters_preserve_argument_snapshot_and_joined_label() {
+    use crate::ir_contract::Ir0Module;
+    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use crate::parser_api_stability::parse_script;
+
+    let tree = parse_script(
+        "function recv(x) { return x; } \
+         function schedule(value) { process.nextTick(recv, 7, value); value = 0; } \
+         schedule(442211);",
+    )
+    .unwrap();
+    let mut module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "parameter-queue.js"),
+        &LoweringContext::new("parameters", "next-tick", "native"),
+    )
+    .unwrap()
+    .ir3;
+    // The guest cannot supply a labelled literal. Load the real input from
+    // an otherwise unused register at the single call site instead.
+    let src = module.function_table[0].frame_size;
+    module.function_table[0].frame_size += 1;
+    let marker = module
+        .instructions
+        .iter_mut()
+        .find(|op| matches!(op, Ir3Instruction::LoadInt { value: 442211, .. }))
+        .unwrap();
+    let Ir3Instruction::LoadInt { dst, .. } = *marker else {
+        unreachable!()
+    };
+    *marker = Ir3Instruction::Move { src, dst };
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.granted_capabilities.extend([
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::Builtin,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Timer,
+        ]);
+        let label = Label::Custom {
+            name: "queued-parameter".repeat(5),
+            level: 4,
+        };
+        let mut core = InterpreterCore::new(config, "parameter-queue");
+        core.seed_register(src, Value::Int(442211)).unwrap();
+        core.set_register_label(src, label.clone()).unwrap();
+        core.prepare_execution(&module).unwrap();
+        core.run_loop_labeled(&module).unwrap();
+        assert_eq!(core.next_tick_queue.len(), 1);
+        let task = core.next_tick_queue.front().unwrap();
+        assert_eq!(task.args, [Value::Int(7), Value::Int(442211)]);
+        assert_eq!(task.label, label);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        let mut drained = 0;
+        core.drain_next_tick_queue(Some(&module), &mut drained)
+            .unwrap();
+        assert_eq!(drained, 1);
+        assert!(core.next_tick_queue.is_empty());
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
 fn next_tick_admission_charges_the_new_payload_and_preserves_a_full_queue() {
     use crate::object_model::JsValue;
     use crate::promise_model::PromiseState;

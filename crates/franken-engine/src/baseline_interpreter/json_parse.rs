@@ -475,29 +475,19 @@ impl InterpreterCore {
             Ok(Some(value)) => {
                 Self::json_skip_ws(units, &mut pos);
                 if pos == units.len() {
-                    // Empty-container shape is provenance too. Publish labels
-                    // only after parsing commits, so a syntax rollback cannot
-                    // leave an ObjectId-keyed sidecar pointing into discarded
-                    // heap storage. No guest callbacks have run in this suffix.
-                    let label = self.json_parse_context_label()?;
-                    if label != Label::Public {
-                        let label_bytes = Self::estimate_label_bytes(&label);
-                        self.json_reserve_temporary(label_bytes)?;
-                        let outcome = (|| {
-                            for index in heap_checkpoint..self.heap.len() {
-                                let id = ObjectId(u32::try_from(index).map_err(|_| {
-                                    InterpreterError::RangeError {
-                                        message: "JSON object id exceeds heap index range"
-                                            .to_string(),
-                                    }
-                                })?);
-                                self.join_direct_object_mutation_label(id, &label)?;
-                            }
-                            Ok::<(), InterpreterError>(())
-                        })();
-                        drop(label);
-                        self.json_release_temporary(label_bytes);
-                        outcome?;
+                    // Even an empty container carries provenance. Until these
+                    // labels commit, no guest can observe any object in the
+                    // suffix. A refusal must retire its ObjectId keys too.
+                    if let Err(error) = self.json_label_containers(heap_checkpoint) {
+                        while self
+                            .object_mutation_labels
+                            .last_key_value()
+                            .is_some_and(|(id, _)| id.0 as usize >= heap_checkpoint)
+                        {
+                            self.object_mutation_labels.pop_last();
+                        }
+                        self.rollback_json_parse(heap_checkpoint, memory_checkpoint);
+                        return Err(error);
                     }
                     return Ok(value);
                 }
@@ -510,6 +500,51 @@ impl InterpreterCore {
         }
         self.rollback_json_parse(heap_checkpoint, memory_checkpoint);
         self.json_syntax_error(pos)
+    }
+
+    fn json_label_containers(&mut self, start: usize) -> Result<(), InterpreterError> {
+        let label = self.json_parse_context_label()?;
+        if label == Label::Public {
+            return Ok(());
+        }
+        let label_bytes = Self::estimate_label_bytes(&label);
+        self.json_reserve_temporary(label_bytes)?;
+        let outcome = (|| {
+            let end = self.heap.len();
+            // Fresh ids have no previous label to join. With no pending seed
+            // to materialize, each write adds the same charge and no other
+            // component changes. A tight budget still takes the ordinary
+            // path so the first rejected request has its exact byte count.
+            if start < end
+                && u32::try_from(end - 1).is_ok()
+                && self.pending_lazy_seeds.is_empty()
+                && self
+                    .object_mutation_labels
+                    .last_key_value()
+                    .is_none_or(|(id, _)| (id.0 as usize) < start)
+            {
+                let bytes = Self::estimate_object_mutation_label_entry_bytes(&label)
+                    .saturating_mul((end - start) as u64);
+                if self.apply_memory_component_delta(0, bytes).is_ok() {
+                    for index in start..end {
+                        self.before_seed_surface_write();
+                        self.object_mutation_labels
+                            .insert(ObjectId(index as u32), label.clone());
+                    }
+                    return Ok(());
+                }
+            }
+            for index in start..end {
+                let id = u32::try_from(index).map_err(|_| InterpreterError::RangeError {
+                    message: "JSON object id exceeds heap index range".to_string(),
+                })?;
+                self.join_direct_object_mutation_label(ObjectId(id), &label)?;
+            }
+            Ok(())
+        })();
+        drop(label);
+        self.json_release_temporary(label_bytes);
+        outcome
     }
 
     fn json_syntax_error(&mut self, position: usize) -> Result<Value, InterpreterError> {
@@ -1106,6 +1141,141 @@ mod tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    fn labeled_core(label: &Label) -> InterpreterCore {
+        let mut core = core();
+        core.ensure_builtin_prototype("Object").unwrap();
+        core.ensure_builtin_prototype("Array").unwrap();
+        let prior = core.alloc_object_with_prototype(None).unwrap();
+        core.join_direct_object_mutation_label(prior, &Label::Internal)
+            .unwrap();
+        core.active_inline_callback_context_label = Some(label.clone());
+        core.sync_estimated_memory_bytes().unwrap();
+        core.json_reserve_temporary(77).unwrap();
+        core
+    }
+
+    #[test]
+    fn container_label_refusal_retires_only_the_unpublished_suffix() {
+        // Several objects per element keep the final label charge above the
+        // earlier peak for projecting the array's property labels.
+        let text = format!("[{}]", [r#"{"a":{"b":{}}}"#; 64].join(","));
+        let units: Vec<_> = text.encode_utf16().collect();
+        for label in [
+            Label::Secret,
+            Label::Custom {
+                name: "invoice".repeat(32),
+                level: 8,
+            },
+        ] {
+            let mut reference = labeled_core(&label);
+            let start = reference.heap.len();
+            let prior = reference.object_mutation_labels.clone();
+            // Build the reference with the ordinary per-object join. The
+            // module reader also charges entry and each full lexical block.
+            let mut pos = 0;
+            let value = reference
+                .json_parse_document_value(&units, &mut pos)
+                .unwrap();
+            let Some(Value::Object(root)) = value else {
+                panic!("array expected");
+            };
+            assert_eq!(pos, units.len());
+            let work = reference.instructions_executed + 1 + ((units.len() - 1) / 256) as u64;
+            assert_eq!(root.0 as usize, start);
+            assert_eq!(reference.heap.len(), start + 193);
+            assert_eq!(reference.own_property_label(root, "length"), label);
+            assert_eq!(reference.own_property_label(root, "63"), label);
+            for index in start..reference.heap.len() {
+                reference
+                    .join_direct_object_mutation_label(ObjectId(index as u32), &label)
+                    .unwrap();
+            }
+            let peak = reference.recompute_estimated_memory_bytes()
+                + units.len() as u64 * 2
+                + InterpreterCore::estimate_label_bytes(&label);
+            let entry = InterpreterCore::estimate_object_mutation_label_entry_bytes(&label);
+            for request in [peak, peak - entry, peak - 16 * entry] {
+                let mut limited = labeled_core(&label);
+                let before = limited.estimated_memory_bytes();
+                limited.config.max_total_memory_bytes = request - 1;
+                assert_eq!(
+                    limited.json_parse_module_source(&text),
+                    Err(InterpreterError::MemoryBudgetExceeded {
+                        requested_bytes: request,
+                        max_bytes: request - 1,
+                        requested_heap_objects: reference.heap_object_count_u32(),
+                        max_heap_objects: limited.config.max_heap_objects,
+                    })
+                );
+                assert_eq!(limited.instructions_executed, work);
+                assert_eq!(limited.heap.len(), start);
+                assert_eq!(limited.object_mutation_labels, prior);
+                assert_eq!(limited.estimated_memory_bytes(), before);
+                assert_eq!(limited.recompute_estimated_memory_bytes(), before);
+                assert!(limited.pending_exception.is_none());
+                assert_eq!(limited.json_parse_temporary_bytes, 77);
+                limited.json_release_temporary(77);
+                limited.active_inline_callback_context_label = None;
+                limited.sync_estimated_memory_bytes().unwrap();
+                assert_eq!(
+                    limited.json_parse_module_source("{}"),
+                    Ok(Value::Object(root))
+                );
+                assert_eq!(limited.object_mutation_labels, prior);
+                assert_eq!(limited.json_parse_temporary_bytes, 0);
+            }
+            let mut exact = labeled_core(&label);
+            exact.config.max_total_memory_bytes = peak;
+            assert_eq!(
+                exact.json_parse_module_source(&text),
+                Ok(Value::Object(root))
+            );
+            assert_eq!(
+                exact.object_mutation_labels,
+                reference.object_mutation_labels
+            );
+            assert_eq!(
+                exact.estimated_memory_bytes(),
+                reference.estimated_memory_bytes()
+            );
+            assert_eq!(
+                exact.estimated_memory_bytes(),
+                exact.recompute_estimated_memory_bytes()
+            );
+            assert_eq!(exact.instructions_executed, work);
+            assert_eq!(exact.json_parse_temporary_bytes, 77);
+            assert_eq!(exact.seed_epoch, reference.seed_epoch);
+        }
+    }
+
+    #[test]
+    fn context_clone_refusal_after_parsing_an_empty_object_releases_the_object() {
+        let label = Label::Custom {
+            name: "customer".repeat(64),
+            level: 9,
+        };
+        let mut core = labeled_core(&label);
+        let start = core.heap.len();
+        let labels = core.object_mutation_labels.clone();
+        let before = core.estimated_memory_bytes();
+        let request = before
+            + 4 // two UTF-16 units
+            + MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+            + InterpreterCore::estimate_label_bytes(&label);
+        core.config.max_total_memory_bytes = request - 1;
+        assert!(matches!(
+            core.json_parse_module_source("{}"),
+            Err(InterpreterError::MemoryBudgetExceeded { requested_bytes, requested_heap_objects, .. })
+                if requested_bytes == request && requested_heap_objects == core.heap_object_count_u32() + 1
+        ));
+        assert_eq!(core.heap.len(), start);
+        assert_eq!(core.object_mutation_labels, labels);
+        assert_eq!(core.json_parse_temporary_bytes, 77);
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(core.recompute_estimated_memory_bytes(), before);
+        assert!(core.pending_exception.is_none());
     }
 
     fn parse_record(core: &mut InterpreterCore, text: &str) -> (JsonParseRecords, u64, Vec<u16>) {

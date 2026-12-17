@@ -1367,7 +1367,11 @@ mod lazy_seed_tests {
         module
             .instructions
             .push(Ir3Instruction::Return { value: 0 });
-        compare_assignment_dispatch_at_every_cut(&module, Value::Int(22));
+        compare_compact_dispatch_at_every_cut(
+            &module,
+            module.instructions.len() as u64,
+            Value::Int(22),
+        );
     }
 
     #[test]
@@ -1403,14 +1407,133 @@ mod lazy_seed_tests {
             ]);
         }
         module.instructions.push(I::Return { value: 0 });
-        compare_assignment_dispatch_at_every_cut(&module, Value::Int(MAX_SAFE_INTEGER - 23));
+        compare_compact_dispatch_at_every_cut(
+            &module,
+            module.instructions.len() as u64,
+            Value::Int(MAX_SAFE_INTEGER - 23),
+        );
     }
 
-    fn compare_assignment_dispatch_at_every_cut(module: &Ir3Module, result: Value) {
+    #[test]
+    fn compact_tier1_conditional_fallthrough_matches_every_cut_on_both_paths() {
+        use Ir3Instruction as I;
+
+        for taken in [false, true] {
+            for (input, branch) in [
+                (
+                    I::LoadBool {
+                        dst: 1,
+                        value: taken,
+                    },
+                    I::JumpIf { cond: 1, target: 5 },
+                ),
+                (
+                    I::LoadBool {
+                        dst: 1,
+                        value: !taken,
+                    },
+                    I::JumpIfNot { cond: 1, target: 5 },
+                ),
+                (
+                    if taken {
+                        I::LoadNull { dst: 1 }
+                    } else {
+                        I::LoadInt { dst: 1, value: 0 }
+                    },
+                    I::JumpIfNullish { cond: 1, target: 5 },
+                ),
+            ] {
+                let mut module = Ir3Module::new(ContentHash::compute(b"branch"), "branch.js");
+                module.instructions = vec![
+                    input,
+                    branch,
+                    I::LoadInt { dst: 0, value: 7 },
+                    I::Move { dst: 2, src: 0 },
+                    I::Jump { target: 7 },
+                    I::LoadInt { dst: 2, value: 9 },
+                    I::Move { dst: 0, src: 2 },
+                    I::LoadInt { dst: 3, value: 55 },
+                    I::Return { value: 0 },
+                ];
+                let plan = CompactTier1Program::compile(&module).unwrap();
+                // Include the fallthrough assignments and stop at the unconditional jump.
+                assert_eq!(plan.block_slice_at(0).unwrap().len(), 5);
+                assert_eq!(plan.block_slice_at(1).unwrap().len(), 4);
+                assert!(plan.block_slice_at(4).is_none());
+                let (steps, result) = if taken { (6, 9) } else { (7, 7) };
+                compare_compact_dispatch_at_every_cut(&module, steps, Value::Int(result));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_tier1_fallthrough_stops_at_maximum_counter_without_wrapping() {
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"last step"), "last.js");
+        module.instructions = vec![
+            I::JumpIf { cond: 0, target: 2 },
+            I::LoadInt { dst: 1, value: 7 },
+            I::Return { value: 1 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        for dispatch in [None, Some(&plan)] {
+            let mut core = test_core();
+            core.set_reg(0, Value::Bool(false));
+            core.set_reg(1, Value::Int(42));
+            core.config.instruction_budget = u64::MAX;
+            core.instructions_executed = u64::MAX - 1;
+            assert_eq!(
+                core.run_loop_labeled_with_compact_tier1(&module, dispatch),
+                Err(InterpreterError::BudgetExhausted {
+                    executed: u64::MAX,
+                    budget: u64::MAX,
+                })
+            );
+            assert_eq!(core.ip, 1);
+            assert_eq!(core.read_reg(1).unwrap(), Value::Int(42));
+        }
+    }
+
+    #[test]
+    fn compact_tier1_tainted_fallthrough_reconverges_before_the_public_assignment() {
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"pc label"), "label.js");
+        module.instructions = vec![
+            I::JumpIf { cond: 0, target: 3 },
+            I::LoadInt { dst: 1, value: 7 },
+            I::Move { dst: 2, src: 1 },
+            I::LoadInt { dst: 3, value: 9 },
+            I::Return { value: 3 },
+        ];
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        assert_eq!(plan.block_slice_at(0).unwrap().len(), 4);
+        for dispatch in [None, Some(&plan)] {
+            let mut core = test_core();
+            core.set_reg(0, Value::Bool(false));
+            core.set_register_label(0, Label::Secret).unwrap();
+            let result = core
+                .run_loop_labeled_with_compact_tier1(&module, dispatch)
+                .unwrap();
+            assert_eq!(
+                result,
+                LabeledReturn {
+                    value: Value::Int(9),
+                    label: Label::Public
+                }
+            );
+            assert_eq!(core.get_register_label(1).unwrap(), &Label::Secret);
+            assert_eq!(core.get_register_label(2).unwrap(), &Label::Secret);
+            assert!(core.pc_label_stack.is_empty());
+            assert_eq!(core.instructions_executed, 5);
+        }
+    }
+
+    fn compare_compact_dispatch_at_every_cut(module: &Ir3Module, total: u64, result: Value) {
         use crate::checkpoint::CancellationToken;
 
         let plan = CompactTier1Program::compile(module).unwrap();
-        let total = module.instructions.len() as u64;
         let compare = |budget, cancellation: Option<u64>, context: Option<Label>| {
             let make_core = || {
                 let mut core = test_core();
@@ -1441,6 +1564,7 @@ mod lazy_seed_tests {
             assert_eq!(fast.registers.value, baseline.registers.value);
             assert_eq!(fast.register_dirty_end, baseline.register_dirty_end);
             assert_eq!(fast.register_labels, baseline.register_labels);
+            assert_eq!(fast.pc_label_stack, baseline.pc_label_stack);
             assert_eq!(fast.seed_epoch, baseline.seed_epoch);
             assert_eq!(
                 fast.estimated_memory_bytes(),

@@ -17860,9 +17860,9 @@ enum CompactTier1Opcode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CompactTier1Instruction {
     opcode: CompactTier1Opcode,
-    /// Straight-line instruction budget run starting at this IP (`[RC-E1]`
-    /// AARA basic-block hoisting). `0` for `Baseline`; `1` for block-ending
-    /// branches/`Halt`; `2..=255` for straight-line compact instruction runs.
+    /// Upper bound on sequential compact steps from this IP, capped at 255.
+    /// A conditional can fall through. Dispatch exits the run as soon as the
+    /// next IP is nonsequential or a branch pushes a control-flow label.
     aara_block_run: u8,
     dst: u16,
     lhs: u16,
@@ -18019,11 +18019,7 @@ impl CompactTier1Program {
         for idx in (0..cells.len()).rev() {
             let run = match cells[idx].opcode {
                 CompactTier1Opcode::Baseline => 0,
-                CompactTier1Opcode::Jump
-                | CompactTier1Opcode::JumpIf
-                | CompactTier1Opcode::JumpIfNot
-                | CompactTier1Opcode::JumpIfNullish
-                | CompactTier1Opcode::Halt => 1,
+                CompactTier1Opcode::Jump | CompactTier1Opcode::Halt => 1,
                 _ => cells
                     .get(idx + 1)
                     .map_or(0, |next| next.aara_block_run)

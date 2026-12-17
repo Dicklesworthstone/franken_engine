@@ -13928,10 +13928,10 @@ impl InterpreterCore {
                 }
             }
 
-            // [RC-E1] Hoist budget and trampoline checks to basic-block entry
-            // for straight-line Compact Tier-I runs.
-            // Yield at a loop header or the beginning of a global access run.
-            // The IC runner can resume here even after an earlier side exit.
+            // [RC-E1] Budget for the entire fallthrough path, but charge only
+            // executed cells. A branch can stay in this slice only when the
+            // next IP is adjacent and no PC label needs reconvergence. Always
+            // yield at eligible headers so the IC runner can resume there.
             if !declined_compact
                 && self.profiling_data.is_none()
                 && self.state_capture_tick.is_none()
@@ -13939,10 +13939,11 @@ impl InterpreterCore {
                 && !self.gc_safe_point_due()
                 && let Some(program) = compact_tier1
                 && let Some(block) = program.block_slice_at(self.ip)
-                && self
-                    .instructions_executed
-                    .saturating_add(block.len() as u64)
-                    <= self.config.instruction_budget
+                && block.len() as u64
+                    <= self
+                        .config
+                        .instruction_budget
+                        .saturating_sub(self.instructions_executed)
             {
                 let mut ran_any = false;
                 let mut pending = block;

@@ -71,6 +71,7 @@ mod function_methods;
 mod generator;
 mod property_descriptors;
 mod string_methods;
+pub mod windows_path;
 use async_generator::{
     AsyncGeneratorAwaitKind, AsyncGeneratorContinuation, AsyncGeneratorObject,
     AsyncGeneratorResumeKind,
@@ -251,6 +252,7 @@ const KNOWN_INTERNAL_HOSTCALLS: &[&str] = &[
     "builtin:PathParse",
     "builtin:PathFormat",
     "builtin:PathWin32Join",
+    "builtin:PathWin32Normalize",
     "builtin:PathWin32Basename",
     "builtin:PathWin32IsAbsolute",
     "builtin:QuerystringParse",
@@ -17677,7 +17679,11 @@ impl InterpreterCore {
             }
             "builtin:PathWin32Join" => {
                 let parts = self.path_string_args(args, "paths")?;
-                Ok(Value::str(node_path_win32_join(&parts)))
+                Ok(Value::Str(windows_path::join(&parts)))
+            }
+            "builtin:PathWin32Normalize" => {
+                let path = self.path_string_arg(args, 0, "path")?;
+                Ok(Value::Str(windows_path::normalize(&path)))
             }
             "builtin:PathWin32Basename" => {
                 let path = self.path_string_arg(args, 0, "path")?;
@@ -17691,7 +17697,7 @@ impl InterpreterCore {
             }
             "builtin:PathWin32IsAbsolute" => {
                 let path = self.path_string_arg(args, 0, "path")?;
-                Ok(Value::Bool(node_path_win32_is_absolute(&path)))
+                Ok(Value::Bool(windows_path::is_absolute(&path)))
             }
 
             // Node `querystring` builtins (bd-qmy52): pure-compute parse/
@@ -17868,11 +17874,11 @@ impl InterpreterCore {
         &self,
         args: RegRange,
         arg_name: &str,
-    ) -> Result<Vec<String>, InterpreterError> {
+    ) -> Result<Vec<JsString>, InterpreterError> {
         let mut parts = Vec::with_capacity(args.count as usize);
         for offset in 0..args.count {
             match self.read_arg(args, offset)? {
-                Value::Str(s) => parts.push(s.to_string()),
+                Value::Str(s) => parts.push(s),
                 other => {
                     return Err(InterpreterError::TypeError {
                         expected: format!("string `{arg_name}[{offset}]` path argument"),
@@ -17921,10 +17927,10 @@ impl InterpreterCore {
         args: RegRange,
         offset: u32,
         arg_name: &str,
-    ) -> Result<String, InterpreterError> {
+    ) -> Result<JsString, InterpreterError> {
         let value = self.optional_arg(args, offset)?.unwrap_or(Value::Undefined);
         match value {
-            Value::Str(s) => Ok(s.to_string()),
+            Value::Str(s) => Ok(s),
             other => Err(InterpreterError::TypeError {
                 expected: format!("string `{arg_name}` path argument"),
                 got: other.type_name().to_string(),
@@ -21382,15 +21388,14 @@ fn requested_hook_action_from_error(action: &str, reason: Option<String>) -> Opt
 // Pure-compute string algorithms backing the `builtin:Path*` hostcalls emitted
 // by the lowering pipeline's path-module interception. Posix semantics follow
 // Node's `path.posix` implementation (the default `path` on linux IS posix);
-// the win32 helpers cover the small separator-sensitive subset the lowering
-// recognizes (join/basename/isAbsolute). Mirror of the canonical copy in
-// `franken-engine/src/baseline_interpreter.rs` — keep the two in lockstep.
+// the Windows root and segment algorithms in `windows_path` are shared by
+// both interpreters. Keep the remaining POSIX and basename behavior in sync.
 // ---------------------------------------------------------------------------
 
 /// Resolve `.`/`..` segments of `path`: splits on `separators`, drops empty
 /// and `.` segments, pops a stack entry for `..` (keeping leading `..`s only
 /// when `allow_above_root`, i.e. for relative paths), then joins with `sep`.
-/// Shared by normalize/join/resolve for both separator families.
+/// Shared by the POSIX normalize, join and resolve operations.
 fn node_path_normalize_segments(
     path: &str,
     allow_above_root: bool,
@@ -21459,7 +21464,7 @@ fn node_path_posix_normalize(path: &str) -> String {
 
 /// Node `path.posix.join`: empty segments dropped, joined with `/`, then
 /// normalized; no segments (or all empty) -> `'.'`.
-fn node_path_posix_join(parts: &[String]) -> String {
+fn node_path_posix_join(parts: &[JsString]) -> String {
     let mut joined = String::new();
     for part in parts {
         if part.is_empty() {
@@ -21726,141 +21731,6 @@ fn node_path_posix_format(root: &str, dir: &str, base: &str, name: &str, ext: &s
     } else {
         format!("{dir_part}/{base_part}")
     }
-}
-
-/// Node `path.win32.isAbsolute`: a leading separator (either kind, incl. UNC)
-/// or a drive letter followed by `:` and a separator.
-fn node_path_win32_is_absolute(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    if bytes[0] == b'/' || bytes[0] == b'\\' {
-        return true;
-    }
-    bytes.len() > 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
-}
-
-/// Node `path.win32.normalize`: both separators accepted, output uses `\`.
-/// Handles drive-letter roots (`C:\`, drive-relative `C:x`), UNC roots
-/// (`\\server\share`), and bare separator roots; `\\?\`-style device
-/// namespaces are not modeled (outside the recognized corpus surface).
-fn node_path_win32_normalize(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_string();
-    }
-    let bytes = path.as_bytes();
-    let is_sep = |b: u8| b == b'/' || b == b'\\';
-    let mut device = String::new();
-    let mut is_absolute = false;
-    let mut root_len = 0usize;
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        device.push(bytes[0] as char);
-        device.push(':');
-        root_len = 2;
-        if bytes.len() > 2 && is_sep(bytes[2]) {
-            is_absolute = true;
-            root_len = 3;
-        }
-    } else if is_sep(bytes[0]) {
-        is_absolute = true;
-        root_len = 1;
-        if bytes.len() > 1 && is_sep(bytes[1]) {
-            // Candidate UNC root: `\\server\share`.
-            let mut cursor = 2usize;
-            let server_start = cursor;
-            while cursor < bytes.len() && !is_sep(bytes[cursor]) {
-                cursor += 1;
-            }
-            if cursor > server_start && cursor < bytes.len() {
-                let server_end = cursor;
-                while cursor < bytes.len() && is_sep(bytes[cursor]) {
-                    cursor += 1;
-                }
-                let share_start = cursor;
-                while cursor < bytes.len() && !is_sep(bytes[cursor]) {
-                    cursor += 1;
-                }
-                if cursor > share_start {
-                    device = format!(
-                        "\\\\{}\\{}",
-                        &path[server_start..server_end],
-                        &path[share_start..cursor]
-                    );
-                    root_len = cursor;
-                }
-            }
-        }
-    }
-    let tail = &path[root_len..];
-    let trailing_separator = tail.ends_with(['/', '\\']);
-    let mut normalized = node_path_normalize_segments(tail, !is_absolute, '\\', &['/', '\\']);
-    if normalized.is_empty() && !is_absolute {
-        normalized.push('.');
-    }
-    if trailing_separator {
-        normalized.push('\\');
-    }
-    if is_absolute {
-        format!("{device}\\{normalized}")
-    } else {
-        format!("{device}{normalized}")
-    }
-}
-
-/// Node `path.win32.join`: empty segments dropped, joined with `\`, Node's
-/// UNC-safety heuristic applied (a joined result must not ACCIDENTALLY read as
-/// UNC unless the first part already matched a UNC root), then win32
-/// normalization.
-fn node_path_win32_join(parts: &[String]) -> String {
-    let mut joined = String::new();
-    let mut first_part: Option<&str> = None;
-    for part in parts {
-        if part.is_empty() {
-            continue;
-        }
-        if joined.is_empty() {
-            first_part = Some(part.as_str());
-            joined.push_str(part);
-        } else {
-            joined.push('\\');
-            joined.push_str(part);
-        }
-    }
-    if joined.is_empty() {
-        return ".".to_string();
-    }
-    let is_sep = |b: u8| b == b'/' || b == b'\\';
-    let first_bytes = first_part.unwrap_or("").as_bytes();
-    let mut needs_replace = true;
-    let mut slash_count = 0usize;
-    if !first_bytes.is_empty() && is_sep(first_bytes[0]) {
-        slash_count += 1;
-        if first_bytes.len() > 1 && is_sep(first_bytes[1]) {
-            slash_count += 1;
-            if first_bytes.len() > 2 {
-                if is_sep(first_bytes[2]) {
-                    slash_count += 1;
-                } else {
-                    // The first part matched a UNC root (`\\server`); keep it.
-                    needs_replace = false;
-                }
-            }
-        }
-    }
-    if needs_replace {
-        let joined_bytes = joined.as_bytes();
-        while slash_count < joined_bytes.len() && is_sep(joined_bytes[slash_count]) {
-            slash_count += 1;
-        }
-        if slash_count >= 2 {
-            joined = format!("\\{}", &joined[slash_count..]);
-        }
-    }
-    node_path_win32_normalize(&joined)
 }
 
 // ---------------------------------------------------------------------------

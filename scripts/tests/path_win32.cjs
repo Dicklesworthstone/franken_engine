@@ -16,6 +16,7 @@ for (const name of ['normalize', 'resolve', 'relative', 'basename', 'dirname', '
 }
 globals.__franken_path_is_absolute = path.posix.isAbsolute;
 globals.__franken_path_win32_join = path.win32.join;
+globals.__franken_path_win32_normalize = path.win32.normalize;
 globals.__franken_path_win32_basename = path.win32.basename;
 globals.__franken_path_win32_is_absolute = path.win32.isAbsolute;
 const candidate = vm.runInNewContext(source, globals);
@@ -70,6 +71,23 @@ for (let i=0;i<10000;i++) {
   compare('join',[a,b,c]); compare('resolve',[a,b,c]); compare('relative',[a,b]);
 }
 for (const a of edges) for (const method of ['normalize','basename','dirname','extname','parse','resolve','toNamespacedPath']) compare(method,[a],'posix');
+// Namespace devices and actual UNC shares have different parent boundaries.
+// In particular, normalization of protected device names differs from join.
+const roots = ['//?/', '//./', '//server/share/', '\\\\?\\', '\\\\.\\', '\\\\server\\share\\'];
+const devices = ['C:', 'pipe', 'UNC', 'NUL:', 'cOm¹:', 'LPT²:', 'COM9:', 'COM0:', 'aux:ads', '\ud800'];
+for (const name of devices) {
+  for (const tail of ['', '/', '/x/..', '/../../y', '\\x\\..\\..\\', '//./\udfff']) {
+    for (const prefix of ['', ...roots]) {
+      const input = prefix + name + tail;
+      for (const method of ['normalize', 'resolve', 'join', 'dirname', 'parse', 'toNamespacedPath']) {
+        compare(method, [input]);
+      }
+      compare('join', [prefix, name, tail]);
+      compare('resolve', [prefix + name, tail, '..']);
+      compare('relative', [prefix + name, input]);
+    }
+  }
+}
 console.log(`PASS ${checks} exact factory/reference outcomes on ${process.version}`);
 // Admission must preserve observable getters/coercions, not merely strings.
 function formatOrder(api) {

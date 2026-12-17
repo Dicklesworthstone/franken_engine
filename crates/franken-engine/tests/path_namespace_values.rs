@@ -66,6 +66,36 @@ try{format([]);}catch(error){console.log('ERROR',error.code);}
 "#;
 
 #[test]
+fn windows_paths_keep_devices_distinct_from_shares_and_preserve_utf16() {
+    // Node 22.24.0, 24.22.3 and 26.15.0 agree on these exact observations.
+    let source = r#"
+const w=require('node:path').win32;
+console.log(JSON.stringify([w.normalize('//?/C:/x/..'),w.resolve('//?/C:/x','..'),w.resolve('//?/C:/x','../..'),w.parse('//?/C:/x').root]));
+console.log(JSON.stringify([w.resolve('//./pipe','../socket'),w.relative('//?/C:/app','//?/C:/logs'),w.toNamespacedPath('//?/C:/a/..'),w.normalize('//?/UNC/server/share/../../..')]));
+console.log(JSON.stringify([w.normalize('//server/share//a/../'),w.join('//server','share','../'),w.normalize('C:/a/../'),w.normalize('C:foo/../'),w.normalize('/a/../')]));
+console.log(JSON.stringify([w.normalize('foo/../C:job'),w.normalize('sub/aux:/x'),w.normalize('file:stream'),w.normalize('COM¹:/a/../b'),w.join('COM¹:','a','..','b')]));
+console.log(JSON.stringify([w.normalize('//./NUL:/../x'),w.join('base','AUX:','..','x'),w.normalize('base\\AUX:\\..\\x'),w.normalize('lpt0:job')]));
+console.log(JSON.stringify([w.normalize('C:/\ud800/\udfff'),w.join('x\ud800','y\udcff'),w.resolve('//?/\ud800/a','..'),w.normalize('😀/..//\udfff')]));
+try{w.normalize(3)}catch(e){console.log(e.name,e.code)}
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run(source, lane),
+            [
+                r#"["\\\\?\\C:","\\\\?\\C:","\\\\?\\","//?/C:/"]"#,
+                r#"["\\\\.\\socket","..\\logs","\\\\?\\C:","\\\\?\\"]"#,
+                r#"["\\\\server\\share\\","\\\\server\\share\\","C:\\","C:.\\","\\"]"#,
+                r#"[".\\C:job",".\\sub\\aux:\\x","file:stream",".\\COM¹:b","COM¹:\\a\\..\\b"]"#,
+                r#"["\\\\?\\NUL:\\x","base\\AUX:\\..\\x",".\\base\\x","lpt0:job"]"#,
+                r#"["C:\\\ud800\\\udfff","x\ud800\\y\udcff","\\\\?\\\ud800","\udfff"]"#,
+                "TypeError ERR_INVALID_ARG_TYPE",
+            ],
+            "{lane:?}"
+        );
+    }
+}
+
+#[test]
 fn windows_and_posix_values_share_one_native_namespace_pair() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         assert_eq!(

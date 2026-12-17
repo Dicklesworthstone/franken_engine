@@ -9740,7 +9740,7 @@ impl InterpreterCore {
         &mut self,
         args: RegRange,
         arg_name: &str,
-    ) -> Result<Vec<String>, InterpreterError> {
+    ) -> Result<Vec<JsString>, InterpreterError> {
         let mut parts = Vec::with_capacity(args.count as usize);
         for offset in 0..args.count {
             let reg =
@@ -9752,7 +9752,7 @@ impl InterpreterCore {
                     })?;
             let value = self.read_reg(reg)?;
             match value {
-                Value::Str(s) => parts.push(s.to_string()),
+                Value::Str(s) => parts.push(s),
                 other => {
                     return Err(self.throw_path_arg_type_error(
                         &format!("{arg_name}[{offset}]"),
@@ -9813,7 +9813,7 @@ impl InterpreterCore {
         args: RegRange,
         offset: u32,
         arg_name: &str,
-    ) -> Result<String, InterpreterError> {
+    ) -> Result<JsString, InterpreterError> {
         let value = if offset < args.count {
             let reg =
                 args.start
@@ -9827,7 +9827,7 @@ impl InterpreterCore {
             Value::Undefined
         };
         match value {
-            Value::Str(s) => Ok(s.to_string()),
+            Value::Str(s) => Ok(s),
             other => Err(self.throw_path_arg_type_error(arg_name, "string", &other)),
         }
     }
@@ -12947,7 +12947,11 @@ impl InterpreterCore {
             }
             "builtin:PathWin32Join" => {
                 let parts = self.path_string_args(args, "paths")?;
-                Ok(Value::str(node_path_win32_join(&parts)))
+                Ok(Value::Str(windows_path::join(&parts)))
+            }
+            "builtin:PathWin32Normalize" => {
+                let path = self.path_string_arg(args, 0, "path")?;
+                Ok(Value::Str(windows_path::normalize(&path)))
             }
             "builtin:PathWin32Basename" => {
                 let path = self.path_string_arg(args, 0, "path")?;
@@ -12961,7 +12965,7 @@ impl InterpreterCore {
             }
             "builtin:PathWin32IsAbsolute" => {
                 let path = self.path_string_arg(args, 0, "path")?;
-                Ok(Value::Bool(node_path_win32_is_absolute(&path)))
+                Ok(Value::Bool(windows_path::is_absolute(&path)))
             }
 
             // Node `querystring` builtins (bd-qmy52): pure-compute parse/

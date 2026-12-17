@@ -666,31 +666,12 @@ impl InterpreterCore {
 fn node_url_resolve_windows_path(path: &str) -> String {
     let bytes = path.as_bytes();
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    let absolute = if node_path_win32_is_absolute(path) {
-        path.to_owned()
+    let absolute = if windows_path::is_absolute(path) {
+        return windows_path::resolve_absolute(path);
     } else if drive {
         format!("{}\\{}", &path[..2], &path[2..])
     } else {
         format!("\\{path}")
     };
-    let mut resolved = node_path_win32_normalize(&absolute);
-    // Unlike normalize, resolve removes a non-root trailing separator.
-    let minimum = if let Some(rest) = resolved.strip_prefix("\\\\") {
-        let server_end = rest.find('\\').map(|index| index + 2);
-        server_end
-            .and_then(|server_end| {
-                resolved[server_end + 1..]
-                    .find('\\')
-                    .map(|index| server_end + index + 2)
-            })
-            .unwrap_or(resolved.len())
-    } else if drive {
-        3
-    } else {
-        1
-    };
-    while resolved.len() > minimum && resolved.ends_with('\\') {
-        resolved.pop();
-    }
-    resolved
+    windows_path::resolve_absolute(&absolute)
 }

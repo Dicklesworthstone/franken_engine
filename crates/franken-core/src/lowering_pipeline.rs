@@ -928,7 +928,7 @@ enum PathModuleNamespace {
 /// bd-tu0c3: capability tag for a recognized `path` method in `namespace`.
 /// Single source of truth shared by the usage-lookahead scan and the call-site
 /// recognizer. The win32 surface is deliberately the small separator-sensitive
-/// subset (join/basename/isAbsolute).
+/// subset (join/normalize/basename/isAbsolute).
 fn path_method_capability(namespace: PathModuleNamespace, method: &str) -> Option<&'static str> {
     match namespace {
         PathModuleNamespace::Posix => match method {
@@ -946,6 +946,7 @@ fn path_method_capability(namespace: PathModuleNamespace, method: &str) -> Optio
         },
         PathModuleNamespace::Win32 => match method {
             "join" => Some("builtin:PathWin32Join"),
+            "normalize" => Some("builtin:PathWin32Normalize"),
             "basename" => Some("builtin:PathWin32Basename"),
             "isAbsolute" => Some("builtin:PathWin32IsAbsolute"),
             _ => None,

@@ -128,8 +128,7 @@
     return { end: end, device: device, absolute: absolute };
   }
   function winNormalize(value) {
-    if (typeof value !== 'string') return __franken_path_normalize(value);
-    return __franken_path_win32_join(value);
+    return __franken_path_win32_normalize(value);
   }
   function winJoin() {
     var joined = '', first = '';

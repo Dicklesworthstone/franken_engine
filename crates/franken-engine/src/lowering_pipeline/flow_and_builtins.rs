@@ -249,8 +249,8 @@ pub(super) enum PathModuleNamespace {
 /// recognizer, so the confirmed-alias gate can never diverge from what the
 /// lowering actually rewrites (an alias is confirmed only by a usage the call
 /// arm will really intercept). The win32 surface is deliberately the small
-/// separator-sensitive subset (join/basename/isAbsolute); everything else on
-/// `path.win32` is unrecognized and falls through fail-closed.
+/// separator-sensitive subset (join/normalize/basename/isAbsolute). Other
+/// Windows methods need the module factory.
 pub(super) fn path_method_capability(
     namespace: PathModuleNamespace,
     method: &str,
@@ -271,6 +271,7 @@ pub(super) fn path_method_capability(
         },
         PathModuleNamespace::Win32 => match method {
             "join" => Some("builtin:PathWin32Join"),
+            "normalize" => Some("builtin:PathWin32Normalize"),
             "basename" => Some("builtin:PathWin32Basename"),
             "isAbsolute" => Some("builtin:PathWin32IsAbsolute"),
             _ => None,

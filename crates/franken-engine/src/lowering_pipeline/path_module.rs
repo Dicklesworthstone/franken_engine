@@ -47,7 +47,7 @@ const MODULE_BINDING: &str = "%path_module";
 
 /// PATH_SOURCE spells the facade's HostCalls with these names, which the
 /// parser accepts, and the rewrite renames them to their `%` forms.
-const INTRINSICS: [(&str, &str, &str); 12] = [
+const INTRINSICS: [(&str, &str, &str); 13] = [
     (
         "__franken_path_normalize",
         "%PathNormalize",
@@ -89,6 +89,11 @@ const INTRINSICS: [(&str, &str, &str); 12] = [
         "__franken_path_win32_join",
         "%PathWin32Join",
         "builtin:PathWin32Join",
+    ),
+    (
+        "__franken_path_win32_normalize",
+        "%PathWin32Normalize",
+        "builtin:PathWin32Normalize",
     ),
     (
         "__franken_path_win32_basename",
@@ -728,5 +733,10 @@ mod win32_tests {
             Some("builtin:PathWin32Join")
         );
         assert_eq!(intrinsic_capability("__franken_path_win32_join"), None);
+        assert_eq!(
+            intrinsic_capability("%PathWin32Normalize"),
+            Some("builtin:PathWin32Normalize")
+        );
+        assert_eq!(intrinsic_capability("__franken_path_win32_normalize"), None);
     }
 }

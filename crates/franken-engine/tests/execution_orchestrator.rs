@@ -198,7 +198,7 @@ fn bd_90u6o_normal_orchestrator_e2e_uses_runtime_owned_signer() {
         assert_eq!(envelope.verification_key, trusted_identity.verification_key);
     }
     let chain_artifact = EvidenceChainArtifact::new(
-        result.evidence_entries.clone(),
+        result.evidence_entries.to_vec(),
         result.evidence_chain_receipt.clone(),
     );
     chain_artifact
@@ -282,9 +282,55 @@ fn bd_8yhg4_reused_orchestrator_extends_one_contiguous_evidence_chain() {
     let first = orchestrator
         .execute(&simple_package("bd-8yhg4-first", "40 + 1"))
         .expect("first execution");
+    let original = orchestrator.ledger().clone();
+    assert!(!first.evidence_entries.is_empty());
+    assert!(std::ptr::eq(original.entries(), &*first.evidence_entries));
+    let first_bytes = serde_json::to_vec(original.entries()).expect("original evidence");
+    let mut exported = first.evidence_entries.clone().into_vec();
+    exported[0].decision_id.push_str("-edited");
+    assert!(
+        first
+            .evidence_chain_receipt
+            .verify_exact_batch(
+                &exported,
+                &first.evidence_verification_identity,
+                orchestrator.evidence_ledger_id(),
+                &first.trace_id,
+                0,
+                None,
+            )
+            .is_err()
+    );
+    assert_eq!(orchestrator.ledger().entries(), &*first.evidence_entries);
     let second = orchestrator
         .execute(&simple_package("bd-8yhg4-second", "40 + 2"))
         .expect("second execution");
+
+    let (prefix, suffix) = orchestrator
+        .ledger()
+        .entries()
+        .split_at(first.evidence_entries.len());
+    assert_eq!(prefix, original.entries());
+    assert_eq!(suffix, &*second.evidence_entries);
+    assert_eq!(
+        serde_json::to_vec(&first.evidence_entries).expect("retained evidence"),
+        first_bytes
+    );
+    assert_eq!(
+        original.evidence_chain_head(),
+        Some(first.evidence_chain_receipt.head_chain_hash.as_str())
+    );
+    first
+        .evidence_chain_receipt
+        .verify_exact_batch(
+            &first.evidence_entries,
+            &first.evidence_verification_identity,
+            orchestrator.evidence_ledger_id(),
+            &first.trace_id,
+            0,
+            None,
+        )
+        .expect("first snapshot remains independently verifiable after a second run");
 
     assert_eq!(
         second.evidence_chain_receipt.first_sequence(),
@@ -451,7 +497,7 @@ fn bd_8yhg4_external_artifact_and_bound_ledger_reject_all_chain_mutations() {
     let trusted_identity = result.evidence_verification_identity.clone();
     let ledger_id = orchestrator.evidence_ledger_id().to_string();
     let artifact = EvidenceChainArtifact::new(
-        result.evidence_entries.clone(),
+        result.evidence_entries.to_vec(),
         result.evidence_chain_receipt.clone(),
     );
     artifact
@@ -646,7 +692,7 @@ fn hostcall_guard_has_signed_contained_witness_before_console_effect_bd_9vouw_7(
             actual_hash.to_hex()
         );
         EvidenceChainArtifact::new(
-            result.evidence_entries.clone(),
+            result.evidence_entries.to_vec(),
             result.evidence_chain_receipt.clone(),
         )
         .verify_genesis(

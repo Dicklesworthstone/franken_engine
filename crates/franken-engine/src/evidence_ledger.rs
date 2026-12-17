@@ -1727,11 +1727,41 @@ fn prepare_evidence_rows_with_width<'a, T: Sync, U: Send + 'a>(
     })
 }
 
+/// Immutable entries from one execution, in the order sealed by its receipt.
+/// A snapshot can outlive the ledger. It contains no commit authority.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct EvidenceEntries(Arc<Vec<EvidenceEntry>>);
+
+impl EvidenceEntries {
+    /// Take ownership for an editable artifact, copying only if still shared.
+    pub fn into_vec(self) -> Vec<EvidenceEntry> {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl std::ops::Deref for EvidenceEntries {
+    type Target = [EvidenceEntry];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a EvidenceEntries {
+    type Item = &'a EvidenceEntry;
+    type IntoIter = std::slice::Iter<'a, EvidenceEntry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// A signed, chained evidence batch pre-validated against an [`InMemoryLedger`]
 /// tip so fallible post-validation lifecycle work can commit without redoing
 /// per-entry Ed25519 verification when the ledger tip is unchanged.
 pub(crate) struct ValidatedChainedBatch {
-    entries: Vec<EvidenceEntry>,
+    entries: Arc<Vec<EvidenceEntry>>,
     receipt: EvidenceChainReceipt,
     pending_ids: BTreeSet<String>,
     next_sequence: u64,
@@ -1744,8 +1774,12 @@ pub(crate) struct ValidatedChainedBatch {
 }
 
 impl ValidatedChainedBatch {
-    pub(crate) fn entries(&self) -> &[EvidenceEntry] {
-        &self.entries
+    pub(crate) fn into_parts(self) -> (Vec<EvidenceEntry>, EvidenceChainReceipt) {
+        (Arc::unwrap_or_clone(self.entries), self.receipt)
+    }
+
+    pub(crate) fn entries(&self) -> EvidenceEntries {
+        EvidenceEntries(Arc::clone(&self.entries))
     }
 
     pub(crate) fn receipt(&self) -> &EvidenceChainReceipt {
@@ -2626,7 +2660,7 @@ struct AuthorizedEvidenceProducer {
 
 #[derive(Debug)]
 pub struct InMemoryLedger {
-    entries: Vec<EvidenceEntry>,
+    entries: Arc<Vec<EvidenceEntry>>,
     entry_ids: std::collections::BTreeSet<String>,
     current_epoch: Option<SecurityEpoch>,
     allow_lab_authority: bool,
@@ -2684,7 +2718,7 @@ impl Default for InMemoryLedger {
 impl InMemoryLedger {
     fn empty_for_epoch(current_epoch: Option<SecurityEpoch>, allow_lab_authority: bool) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Arc::default(),
             entry_ids: BTreeSet::new(),
             current_epoch,
             allow_lab_authority,
@@ -3339,7 +3373,7 @@ impl InMemoryLedger {
                 reason: "evidence chain sequence overflow".to_string(),
             })?;
         Ok(ValidatedChainedBatch {
-            entries,
+            entries: Arc::new(entries),
             receipt,
             pending_ids,
             next_sequence,
@@ -3372,10 +3406,22 @@ impl InMemoryLedger {
                 .iter()
                 .all(|entry_id| !self.entry_ids.contains(entry_id));
         if !tip_unchanged {
-            return self.emit_chained_batch(batch.entries, batch.receipt);
+            let (entries, receipt) = batch.into_parts();
+            return self.emit_chained_batch(entries, receipt);
         }
         self.entry_ids.extend(batch.pending_ids);
-        self.entries.extend(batch.entries);
+        // A fresh ledger can adopt the exact allocation already held by
+        // the execution result. Later commits detach any retained snapshot
+        // before extending the contiguous history in insertion order.
+        if self.entries.is_empty() {
+            self.entries = batch.entries;
+        } else {
+            let history = Arc::make_mut(&mut self.entries);
+            match Arc::try_unwrap(batch.entries) {
+                Ok(entries) => history.extend(entries),
+                Err(shared) => history.extend_from_slice(&shared),
+            }
+        }
         self.evidence_chain_next_sequence = batch.next_sequence;
         self.evidence_chain_head = Some(batch.receipt.head_chain_hash);
         Ok(())
@@ -3391,7 +3437,7 @@ impl InMemoryLedger {
         let (pending_ids, next_sequence) = self.validate_chained_batch_inner(&entries, &receipt)?;
 
         self.entry_ids.extend(pending_ids);
-        self.entries.extend(entries);
+        Arc::make_mut(&mut self.entries).extend(entries);
         self.evidence_chain_next_sequence = next_sequence;
         self.evidence_chain_head = Some(receipt.head_chain_hash);
         Ok(())
@@ -3630,7 +3676,7 @@ impl EvidenceEmitter for InMemoryLedger {
         }
         self.validate_entry(&entry)?;
         self.entry_ids.insert(entry.entry_id.clone());
-        self.entries.push(entry);
+        Arc::make_mut(&mut self.entries).push(entry);
         Ok(())
     }
 
@@ -3643,7 +3689,9 @@ impl EvidenceEmitter for InMemoryLedger {
         let pending_ids = self.validate_pending_entry_ids(&entries)?;
 
         self.entry_ids.extend(pending_ids);
-        self.entries.extend(entries);
+        if !entries.is_empty() {
+            Arc::make_mut(&mut self.entries).extend(entries);
+        }
         Ok(())
     }
 }
@@ -5399,6 +5447,33 @@ mod tests {
 
         let err = ledger.emit(entry).unwrap_err();
         assert!(matches!(err, LedgerError::DuplicateEntryId { .. }));
+    }
+
+    #[test]
+    fn cloned_ledger_detaches_only_after_accepting_a_write() {
+        let mut original = InMemoryLedger::new();
+        let first = batch_entry("first");
+        original.emit(first.clone()).expect("first record");
+        let mut single = original.clone();
+        let mut batch = original.clone();
+        assert!(single.emit(first.clone()).is_err());
+        assert!(
+            batch
+                .emit_batch(vec![batch_entry("second"), first.clone()])
+                .is_err()
+        );
+        batch.emit_batch(Vec::new()).expect("empty batch");
+        assert!(Arc::ptr_eq(&original.entries, &single.entries));
+        assert!(Arc::ptr_eq(&original.entries, &batch.entries));
+        let second = batch_entry("second");
+        let third = batch_entry("third");
+        batch
+            .emit_batch(vec![second.clone(), third.clone()])
+            .expect("new batch");
+        single.emit(third.clone()).expect("new single");
+        assert_eq!(original.entries(), std::slice::from_ref(&first));
+        assert_eq!(single.entries(), [first.clone(), third.clone()]);
+        assert_eq!(batch.entries(), [first, second, third]);
     }
 
     #[test]
@@ -8347,6 +8422,8 @@ mod tests {
         let validated2b = ledger
             .issue_and_validate_chained_batch_for_commit(batch2b_entries, &authority_a)
             .expect("validate 2b");
+        let snapshot = validated2b.entries();
+        let before = ledger.clone();
         ledger
             .commit_validated_chained_batch(validated2a)
             .expect("commit 2a");
@@ -8355,6 +8432,10 @@ mod tests {
             "stale pre-validated batch must fail closed after tip advanced"
         );
         assert_eq!(ledger.len(), 3);
+        assert_eq!(before.entries(), batch1_entries);
+        assert_eq!(snapshot[0].decision_id, "dec-2b");
+        assert_eq!(ledger.entries()[2].decision_id, "dec-2a");
+        assert_eq!(ledger.evidence_chain_next_sequence(), 3);
 
         // 3. Mid-flight policy restriction invalidates registry_revision and fails closed.
         let batch3_entries = vec![make_entry(&authority_a, "dec-3")];

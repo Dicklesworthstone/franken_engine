@@ -56,9 +56,10 @@ use crate::entropy_evidence_compressor::{
 };
 use crate::evidence_ledger::{
     CandidateAction, ChosenAction, DecisionType, EvidenceChainArtifact, EvidenceChainReceipt,
-    EvidenceEntry, EvidenceEntryBuilder, EvidenceSigningAuthority, EvidenceVerificationIdentity,
-    InMemoryLedger, LabEvidenceAuthority, LedgerError, RuntimeEvidenceAuthority,
-    ValidatedChainedBatch, Witness, derive_runtime_evidence_ledger_id, prepare_evidence_rows,
+    EvidenceEntries, EvidenceEntry, EvidenceEntryBuilder, EvidenceSigningAuthority,
+    EvidenceVerificationIdentity, InMemoryLedger, LabEvidenceAuthority, LedgerError,
+    RuntimeEvidenceAuthority, ValidatedChainedBatch, Witness, derive_runtime_evidence_ledger_id,
+    prepare_evidence_rows,
 };
 use crate::execution_cell::{
     CellEffectGuard, CellError, CellEvent, CellExecutionAuthority, CellExecutionAuthoritySnapshot,
@@ -1493,7 +1494,8 @@ pub struct OrchestratorResult {
     pub optimal_stopping_certificate: Option<OptimalStoppingCertificate>,
 
     // Evidence
-    pub evidence_entries: Vec<EvidenceEntry>,
+    /// Ordered, immutable snapshot of the entries sealed by this run.
+    pub evidence_entries: EvidenceEntries,
     /// Signed sequence/predecessor receipt sealing the exact entries above.
     pub evidence_chain_receipt: EvidenceChainReceipt,
     /// Public trust coordinates for every evidence entry emitted by this run.
@@ -5030,7 +5032,6 @@ impl ExecutionOrchestrator {
         let mut pending_adaptive_router: Option<StagedAdaptiveRouterUpdate> = None;
         let mut pending_failed_execution_replay_context = None;
         let mut pending_guest_exception = None;
-        let mut pending_validated_batch: Option<ValidatedChainedBatch> = None;
         let mut execution_cx = Self::build_cell_close_context(
             &trace_id,
             self.host_effect_cx_budget_ms.unwrap_or(u64::MAX),
@@ -5592,10 +5593,6 @@ impl ExecutionOrchestrator {
                     aara_enforced_budgets: aara_enforced_budgets.as_ref(),
                     capability_summary: evidence_capability_summary,
                 })?;
-            let evidence_entries = validated_batch.entries().to_vec();
-            let evidence_chain_receipt = validated_batch.receipt().clone();
-            pending_validated_batch = Some(validated_batch);
-
             // Step 10: Execute any selected containment action and attach a saga
             // only for the actions that require follow-up orchestration.
             let (containment_receipt, saga_id) = match self.phase_execute_containment(
@@ -5620,10 +5617,11 @@ impl ExecutionOrchestrator {
                         ),
                         ContainmentPhaseError::Pipeline(_) => (None, None, None),
                     };
+                    let (entries, receipt) = validated_batch.into_parts();
                     let mut uncommitted_evidence_chain = self
                         .build_uncommitted_evidence_chain_evidence(
-                            evidence_entries.clone(),
-                            evidence_chain_receipt.clone(),
+                            entries,
+                            receipt,
                             containment_receipt,
                             saga_id,
                         );
@@ -5663,8 +5661,8 @@ impl ExecutionOrchestrator {
                 expected_loss_millionths,
                 action_decision,
                 optimal_stopping_certificate,
-                evidence_entries,
-                evidence_chain_receipt,
+                evidence_entries: validated_batch.entries(),
+                evidence_chain_receipt: validated_batch.receipt().clone(),
                 evidence_verification_identity: self
                     .evidence_signing_authority
                     .verification_identity(),
@@ -5687,7 +5685,7 @@ impl ExecutionOrchestrator {
                 ir4_witness,
                 epoch: self.config.epoch,
             };
-            Ok((result, ir4_witness_hash))
+            Ok((result, ir4_witness_hash, validated_batch))
         })();
 
         // Synchronize extension-host `Cx` effect budget consumption back into
@@ -5732,16 +5730,17 @@ impl ExecutionOrchestrator {
         let cell_events = cell.drain_events();
 
         match (pipeline_result, close_result) {
-            (Ok((mut result, ir4_witness_hash)), Ok(finalize_result)) => {
+            (Ok((mut result, ir4_witness_hash, validated_batch)), Ok(finalize_result)) => {
                 if let Err(storage_error) =
                     self.persist_replay_index_entry(&result, ir4_witness_hash)
                 {
+                    drop(validated_batch);
                     let uncommitted_evidence_chain = self
                         .build_uncommitted_evidence_chain_evidence(
-                            result.evidence_entries.clone(),
-                            result.evidence_chain_receipt.clone(),
-                            result.containment_receipt.clone(),
-                            result.saga_id.clone(),
+                            result.evidence_entries.into_vec(),
+                            result.evidence_chain_receipt,
+                            result.containment_receipt,
+                            result.saga_id,
                         );
                     let cleanup = CellCleanupEvidence {
                         cell_id,
@@ -5764,21 +5763,15 @@ impl ExecutionOrchestrator {
                         },
                     )));
                 }
-                let commit_result = if let Some(validated_batch) = pending_validated_batch.take() {
+                if let Err(ledger_error) =
                     self.commit_validated_evidence_chain_batch(validated_batch)
-                } else {
-                    self.commit_evidence_chain_batch(
-                        result.evidence_entries.clone(),
-                        result.evidence_chain_receipt.clone(),
-                    )
-                };
-                if let Err(ledger_error) = commit_result {
+                {
                     let uncommitted_evidence_chain = self
                         .build_uncommitted_evidence_chain_evidence(
-                            result.evidence_entries.clone(),
-                            result.evidence_chain_receipt.clone(),
-                            result.containment_receipt.clone(),
-                            result.saga_id.clone(),
+                            result.evidence_entries.into_vec(),
+                            result.evidence_chain_receipt,
+                            result.containment_receipt,
+                            result.saga_id,
                         );
                     let cleanup = CellCleanupEvidence {
                         cell_id,
@@ -5823,9 +5816,10 @@ impl ExecutionOrchestrator {
                 self.last_failed_trace_id = None;
                 Ok(result)
             }
-            (Ok((result, _)), Err(close_error)) => {
+            (Ok((result, _, validated_batch)), Err(close_error)) => {
+                drop(validated_batch);
                 let uncommitted_evidence_chain = self.build_uncommitted_evidence_chain_evidence(
-                    result.evidence_entries,
+                    result.evidence_entries.into_vec(),
                     result.evidence_chain_receipt,
                     result.containment_receipt,
                     result.saga_id,
@@ -9575,7 +9569,7 @@ mod tests {
             .execute(&simple_package())
             .expect("follow-up run");
         EvidenceChainArtifact::new(
-            follow_up.evidence_entries.clone(),
+            follow_up.evidence_entries.into_vec(),
             follow_up.evidence_chain_receipt.clone(),
         )
         .verify_with_context(

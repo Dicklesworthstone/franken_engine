@@ -3439,6 +3439,86 @@ fn isolated_callback_reuses_a_grown_window_without_retaining_its_tail() {
 }
 
 #[test]
+fn isolated_callback_recycles_only_the_bounded_file_from_a_deep_caller() {
+    let mut core = quickjs_test_core();
+    let window = core.config.max_registers as usize;
+    let cap = window * SPARE_REGISTER_FILE_WINDOWS;
+    let caller_base = cap + 5;
+    let caller_label = Label::Custom {
+        name: "deep caller".repeat(12),
+        level: 8,
+    };
+    core.register_base = caller_base;
+    core.clear_current_register_frame_width(2);
+    core.write_reg_with_label(1, Value::str("caller"), caller_label.clone())
+        .unwrap();
+    let caller_len = core.register_labels.len();
+    assert_eq!(caller_len, caller_base + window);
+    let baseline = core.estimated_memory_bytes();
+    let snapshot_bytes = core.module_execution_snapshot_memory_bytes();
+    let budget = core.config.max_total_memory_bytes;
+    let mut allocation = None;
+    for _ in 0..3 {
+        // Charging the full deep snapshot is required even on a pool hit.
+        core.config.max_total_memory_bytes = baseline + snapshot_bytes - 1;
+        assert!(matches!(
+            core.isolate_module_execution(),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.estimated_memory_bytes(), baseline);
+        assert_eq!(core.module_snapshot_in_flight_bytes, 0);
+        core.config.max_total_memory_bytes = budget;
+        let snapshot = core.isolate_module_execution().unwrap();
+        assert_eq!(core.module_snapshot_in_flight_bytes, snapshot_bytes);
+        assert_eq!(core.registers.len(), window);
+        assert_eq!(core.register_labels.len(), caller_len);
+        assert!(core.register_labels.is_range_public(0..caller_len));
+        assert!(core.registers.iter().all(|v| matches!(v, Value::Undefined)));
+        if let Some(address) = allocation {
+            assert_eq!(core.registers.as_ptr(), address);
+        }
+        core.register_base = 5;
+        core.clear_current_register_frame_width(2);
+        core.write_reg_with_label(0, Value::str("callback"), Label::Secret)
+            .unwrap();
+        core.write_reg_with_label(
+            core.config.max_registers - 1,
+            Value::str("tail"),
+            Label::Custom {
+                name: "discard".repeat(32),
+                level: u32::MAX,
+            },
+        )
+        .unwrap();
+        let address = core.registers.as_ptr();
+        allocation = Some(address);
+        core.restore_module_execution(snapshot, true);
+        assert_eq!(core.register_base, caller_base);
+        assert_eq!(core.read_reg(1).unwrap(), Value::str("caller"));
+        assert_eq!(core.get_register_label(1).unwrap(), &caller_label);
+        assert_eq!(core.estimated_memory_bytes(), baseline);
+        assert_eq!(core.recompute_estimated_memory_bytes(), baseline);
+        assert_eq!(core.spare_register_files.len(), 1);
+        let (values, labels) = &core.spare_register_files[0];
+        assert_eq!(values.as_ptr(), address);
+        assert!(values.capacity() <= cap);
+        assert!(values.iter().all(|v| matches!(v, Value::Undefined)));
+        assert!(labels.is_empty());
+        assert!(labels.taint_words().is_empty());
+    }
+
+    // A genuinely oversized value allocation is still excluded.
+    let snapshot = core.isolate_module_execution().unwrap();
+    core.register_base = cap;
+    core.clear_current_register_frame_width(1);
+    assert!(core.registers.value.capacity() > cap);
+    core.restore_module_execution(snapshot, true);
+    assert!(core.spare_register_files.is_empty());
+    assert_eq!(core.estimated_memory_bytes(), baseline);
+    assert_eq!(core.recompute_estimated_memory_bytes(), baseline);
+}
+
+#[test]
 fn scope_chain_snapshot_respects_memory_budget() {
     let mut config = InterpreterConfig::quickjs_defaults();
     config.max_scope_depth = 4;

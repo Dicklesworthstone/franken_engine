@@ -11662,7 +11662,6 @@ impl InterpreterCore {
         if window == 0
             || self.registers.len() < window
             || self.registers.value.capacity() > cap
-            || self.register_labels.len() > cap
             || self.spare_register_files.len() >= SPARE_REGISTER_FILES
         {
             return;
@@ -11675,14 +11674,21 @@ impl InterpreterCore {
         // so the next isolation can take the exact-length spare, retaining
         // enough capacity to grow the same wrapper without reallocating.
         values.truncate(window);
-        // The untouched tail is Undefined. Label files can be longer than
-        // the value file, so clear all their set bits independently.
+        // The untouched tail is Undefined.
         for value in values.iter_mut().take(self.register_dirty_end) {
             if !matches!(value, Value::Undefined) {
                 *value = Value::Undefined;
             }
         }
-        labels.clear_range_returning_released_bytes(0..labels.len());
+        // Isolation inherits the caller's label extent, even for a tiny
+        // callback on a deep stack. Discard an oversized bitset independently
+        // of the value file. Both spare consumers resize fresh Public labels
+        // to the required logical length before exposing any register.
+        if labels.len() > cap {
+            labels = RegisterTaintBitset::default();
+        } else {
+            labels.clear_range_returning_released_bytes(0..labels.len());
+        }
         self.keep_spare_register_files(values, labels);
     }
 

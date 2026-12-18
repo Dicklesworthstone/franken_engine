@@ -340,7 +340,7 @@ impl Eq for SmallKey {}
 
 /// Storage for [`OrderedStringMap`]'s well-formed keys: a vector in insertion
 /// order while it holds at most [`SMALL_KEYED_VALUES`] entries, and a
-/// slot-indexed backing with a deterministic B-tree name index beyond.
+/// slot-indexed backing with a deterministic hash index beyond.
 ///
 /// Most objects have a handful of properties. A B-tree allocates a full leaf
 /// node (eleven key and eleven value slots) for its first entry, so a
@@ -389,7 +389,13 @@ struct LargeKeyedValues<V> {
     /// `slot_of`, `remove`, and in-place `insert` O(1) without maintaining
     /// a redundant `BTreeMap<String, usize>` on every insertion.
     buckets: Vec<u32>,
-    tombstones: usize,
+    // At most one outstanding bucket tombstone per removed physical slot.
+    // Beyond MAX_INDEXABLE_SLOT the index and this count are both cleared.
+    tombstones: u32,
+    /// Appends, deletions and stable compaction keep live slots in creation
+    /// order, even when the name and value vectors compact at different times.
+    /// A positional restore can append a slot for an earlier name.
+    slots_in_creation_order: bool,
 }
 
 impl<V> LargeKeyedValues<V> {
@@ -411,6 +417,7 @@ impl<V> LargeKeyedValues<V> {
                 vec![EMPTY_BUCKET; bucket_cap]
             },
             tombstones: 0,
+            slots_in_creation_order: true,
         }
     }
 
@@ -433,6 +440,7 @@ impl<V> LargeKeyedValues<V> {
             string_insertion_order,
             buckets: Vec::new(),
             tombstones: 0,
+            slots_in_creation_order: true,
         };
         large.rebuild_buckets();
         large
@@ -505,7 +513,7 @@ impl<V> LargeKeyedValues<V> {
             self.tombstones = 0;
             return;
         }
-        let used = self.live_len.saturating_add(self.tombstones);
+        let used = self.live_len.saturating_add(self.tombstones as usize);
         if self.buckets.is_empty() || used.saturating_mul(2) >= self.buckets.len() {
             self.rebuild_buckets();
             return;
@@ -543,7 +551,7 @@ impl<V> LargeKeyedValues<V> {
             if raw == target_raw {
                 self.buckets[idx] = TOMBSTONE_BUCKET;
                 self.tombstones += 1;
-                if self.tombstones.saturating_mul(4) >= len {
+                if (self.tombstones as usize).saturating_mul(4) >= len {
                     self.rebuild_buckets();
                 }
                 return;
@@ -624,6 +632,7 @@ impl<V> LargeKeyedValues<V> {
 
     fn insert_new_at_order_position(&mut self, key: String, value: V, position: usize) -> usize {
         let position = position.min(self.string_insertion_order.len());
+        self.slots_in_creation_order &= position == self.string_insertion_order.len();
         self.string_insertion_order.insert(position, key.clone());
         let hash = hash_key(&key);
         let slot = self.values.len();
@@ -1443,6 +1452,10 @@ impl<V> OrderedStringMap<V> {
     fn live_named_entries(&self) -> OrderedNamedIter<'_, V> {
         match &self.by_key {
             KeyedValues::Small(entries) => OrderedNamedIter::Small(entries.iter()),
+            KeyedValues::Large(large) if large.slots_in_creation_order => OrderedNamedIter::Slots {
+                keys: large.keys.iter(),
+                values: large.values.iter(),
+            },
             KeyedValues::Large(large) => OrderedNamedIter::Large {
                 named: large.string_insertion_order.iter().enumerate(),
                 named_tombstones: self
@@ -2003,10 +2016,9 @@ impl<V> OrderedStringMap<V> {
     }
 
     /// The values of [`Self::values`], in no particular order: the indexed
-    /// entries, then the named ones by key. `values` keeps own-property
-    /// order by looking each named key up again; an order-insensitive fold,
-    /// such as a label join over an object's values, needs neither
-    /// (bd-9vouw.333).
+    /// entries, then named values in slot order. An order-insensitive fold
+    /// such as a label join never needs keys, even after a positional
+    /// restore (bd-9vouw.333).
     pub fn values_unordered(&self) -> impl Iterator<Item = &V> {
         self.array_entries.values_only().chain(self.by_key.values())
     }
@@ -2261,6 +2273,10 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for OrderedStringMap<V> {
 
 enum OrderedNamedIter<'a, V> {
     Small(std::slice::Iter<'a, (SmallKey, V)>),
+    Slots {
+        keys: std::slice::Iter<'a, Option<String>>,
+        values: std::slice::Iter<'a, Option<V>>,
+    },
     Large {
         named: std::iter::Enumerate<std::slice::Iter<'a, String>>,
         named_tombstones: Option<&'a NamedStringTombstones>,
@@ -2274,6 +2290,9 @@ impl<'a, V> Iterator for OrderedNamedIter<'a, V> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Small(entries) => entries.next().map(|(key, value)| (key.as_string(), value)),
+            Self::Slots { keys, values } => keys
+                .zip(values)
+                .find_map(|(key, value)| key.as_ref().zip(value.as_ref())),
             Self::Large {
                 named,
                 named_tombstones,
@@ -2321,6 +2340,10 @@ impl<'a, V> IntoIterator for &'a OrderedStringMap<V> {
 
 enum OrderedNamedIntoIter<V> {
     Small(std::vec::IntoIter<(SmallKey, V)>),
+    Slots {
+        keys: std::vec::IntoIter<Option<String>>,
+        values: std::vec::IntoIter<Option<V>>,
+    },
     Large {
         keys: std::vec::IntoIter<String>,
         large: Box<LargeKeyedValues<V>>,
@@ -2344,6 +2367,9 @@ impl<V> Iterator for OrderedStringMapIntoIter<V> {
             OrderedNamedIntoIter::Small(entries) => entries
                 .next()
                 .map(|(key, value)| (key.into_string(), value)),
+            OrderedNamedIntoIter::Slots { keys, values } => {
+                keys.zip(values).find_map(|(key, value)| key.zip(value))
+            }
             OrderedNamedIntoIter::Large { keys, large } => {
                 for key in keys.by_ref() {
                     if let Some(value) = large.remove(&key) {
@@ -2361,9 +2387,17 @@ impl<V> IntoIterator for OrderedStringMap<V> {
     type IntoIter = OrderedStringMapIntoIter<V>;
 
     fn into_iter(mut self) -> Self::IntoIter {
-        self.maybe_compact_named_string_order(true);
+        if matches!(&self.by_key, KeyedValues::Large(large) if !large.slots_in_creation_order) {
+            self.maybe_compact_named_string_order(true);
+        }
         let named = match self.by_key {
             KeyedValues::Small(entries) => OrderedNamedIntoIter::Small(entries.into_iter()),
+            KeyedValues::Large(large) if large.slots_in_creation_order => {
+                OrderedNamedIntoIter::Slots {
+                    keys: large.keys.into_iter(),
+                    values: large.values.into_iter(),
+                }
+            }
             KeyedValues::Large(mut large) => {
                 let keys = std::mem::take(&mut large.string_insertion_order).into_iter();
                 OrderedNamedIntoIter::Large { keys, large }
@@ -11049,6 +11083,70 @@ mod tests {
         let dst = heap.alloc_plain();
         let err = heap.spread_into(dst, proxy).unwrap_err();
         assert!(matches!(err, ObjectError::TypeError(_)));
+    }
+
+    #[test]
+    fn ordered_string_map_slot_iteration_survives_independent_compaction_and_restore() {
+        fn check(map: &OrderedStringMap<u32>, expected: &[(String, u32)]) {
+            assert!(
+                map.iter()
+                    .eq(expected.iter().map(|(key, value)| (key, value)))
+            );
+            assert!(map.values().copied().eq(expected.iter().map(|(_, v)| *v)));
+            assert!(map.clone().into_iter().eq(expected.iter().cloned()));
+            let pairs = expected
+                .iter()
+                .map(|(key, value)| format!(r#""{key}":{value}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(serde_json::to_string(map).unwrap(), format!("{{{pairs}}}"));
+        }
+
+        for capacity in [0, 96] {
+            let mut map = OrderedStringMap::with_capacity(capacity);
+            let mut expected = Vec::new();
+            check(&map, &expected);
+            // Descending names distinguish creation order from a sorted walk.
+            for value in (0..96).rev() {
+                let name = format!("field_{value}");
+                map.insert(name.clone(), value);
+                expected.push((name, value));
+            }
+            map.insert("12".into(), 1200);
+            map.insert("1".into(), 100);
+            expected.insert(0, ("12".into(), 1200));
+            expected.insert(0, ("1".into(), 100));
+            check(&map, &expected);
+            // Half deletion compacts the name chronology first. One more
+            // deletion compacts the slots. Both versions must be iterable.
+            for value in 0..49 {
+                assert_eq!(map.remove(&format!("field_{value}")), Some(value));
+                expected.pop();
+                if value >= 46 {
+                    check(&map, &expected);
+                }
+            }
+            map.insert("field_1".into(), 101);
+            expected.push(("field_1".into(), 101));
+            map.retain(|_, value| *value != 71);
+            expected.retain(|(_, value)| *value != 71);
+            assert!(matches!(
+                map.live_named_entries(),
+                OrderedNamedIter::Slots { .. }
+            ));
+            check(&map, &expected);
+
+            map.insert_exact_at_string_position(JsString::from("restored"), 999, 1);
+            expected.insert(3, ("restored".into(), 999));
+            assert!(matches!(
+                map.live_named_entries(),
+                OrderedNamedIter::Large { .. }
+            ));
+            check(&map, &expected);
+            assert_eq!(map.remove("field_85"), Some(85));
+            expected.retain(|(_, value)| *value != 85);
+            check(&map, &expected);
+        }
     }
 
     #[test]

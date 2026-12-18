@@ -18956,6 +18956,10 @@ mod tests {
 
     const FRESH_RECORD_CASES: &[(&str, i64)] = &[
         (
+            "var i=0,s=0;while(i<511){var o={left:i,high:i+3,stage:i+1,next:i+2};s=s+o.left;i=i+1;}s+o.stage+o.high;",
+            131329,
+        ),
+        (
             "var i=0,s=0;while(i<511){var o={left:i,next:i+1,tail:i+2};s=s+o.left;i=i+1;}s+o.next+o.tail;",
             131328,
         ),

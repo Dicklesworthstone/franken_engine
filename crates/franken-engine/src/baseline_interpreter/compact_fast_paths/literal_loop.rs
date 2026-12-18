@@ -311,9 +311,13 @@ impl Plan {
     }
 
     pub(super) fn overhead(&self) -> (u64, u64, u64) {
+        // The per-op count already covers the destination register of
+        // NewObject and one write for each CreateDataProperty. Tier R also
+        // publishes the heap object and joins a mutation label per field.
+        // Constructor plans account for their own allocation in call.cost.
         self.instance
             .as_ref()
-            .map_or((0, 0, self.shape.len() as u64), |call| call.cost)
+            .map_or((0, 0, 1 + self.shape.len() as u64), |call| call.cost)
     }
 
     pub(super) fn callee_end(&self) -> usize {

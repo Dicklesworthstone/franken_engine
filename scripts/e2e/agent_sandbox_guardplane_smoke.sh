@@ -2,7 +2,7 @@
 # bd-9vouw.60: Corpus-bounded e2e smoke gate for `frankenctl agent-sandbox` guardplane calibration.
 #
 # Runs both the committed benign corpus (20 cases) and planted-malicious corpus (8 cases)
-# under `frankenctl agent-sandbox`, compares benign console counts against hooks-off
+# under `frankenctl agent-sandbox`, compares ordered benign logs against hooks-off
 # `frankenctl run`, and writes a timestamped artifact directory containing:
 #   - `events.jsonl` (per-case chosen action, per-decision rationale [operation, LLR, risk_state],
 #     instruction at which containment fired, exit code, and console diff vs hooks-off run)
@@ -23,15 +23,22 @@ frankenctl_abs="$(cd "$(dirname "${frankenctl_bin}")" && pwd)/$(basename "${fran
 
 run_ts="${AGENT_SANDBOX_SMOKE_TS:-$(date -u +%Y%m%dT%H%M%SZ)}"
 artifact_root="${AGENT_SANDBOX_ARTIFACT_ROOT:-artifacts/agent_sandbox_guardplane_smoke}"
-out_dir="${repo_root}/${artifact_root}/${run_ts}"
-mkdir -p "${out_dir}"
+if [[ "${artifact_root}" != /* ]]; then
+  artifact_root="${repo_root}/${artifact_root}"
+fi
+out_dir="${artifact_root}/${run_ts}"
+mkdir -p "${artifact_root}"
+# Never read a previous attempt's report after a producer fails.
+mkdir "${out_dir}"
 
-python3 - "${frankenctl_abs}" "${out_dir}" <<'PY'
+python3 -B - "${frankenctl_abs}" "${out_dir}" <<'PY'
 import json
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from scripts.e2e.agent_sandbox_observations import SandboxChecks, exact
 
 frankenctl = Path(sys.argv[1])
 out_dir = Path(sys.argv[2])
@@ -155,6 +162,7 @@ for name, source in BENIGN:
 
     if name == "read_granted_file":
         plain_console_count = 1
+        expected_frames = [("Log", "11")]
     else:
         plain_report_path = cases_dir / f"benign_{name}.plain.json"
         plain_cmd = [
@@ -172,30 +180,42 @@ for name, source in BENIGN:
         if plain_proc.returncode != 0:
             failures.append(f"benign/{name}: plain hooks-off run failed rc={plain_proc.returncode}")
             plain_console_count = -1
+            expected_frames = None
         else:
             plain_json = json.loads(plain_report_path.read_text(encoding="utf-8"))
-            plain_console_count = len(plain_json.get("console_output") or [])
+            expected_frames = [(e["level"], e["message"]) for e in plain_json["console_output"]]
+            plain_console_count = len(expected_frames)
+            if not exact(plain_json.get("dropped_console_entries"), 0):
+                failures.append(f"benign/{name}: incomplete hooks-off console")
 
     chosen_action = (
         ((sbx_json or {}).get("report") or {}).get("guardplane") or {}
     ).get("containment_action", "missing")
     sbx_console_count = (((sbx_json or {}).get("report") or {}).get("console_entries"))
-    console_diff = (
-        0
-        if sbx_console_count == plain_console_count
-        else (sbx_console_count or 0) - plain_console_count
+    replay = (sbx_json or {}).get("replay", {})
+    content = replay.get("replay_input", {}).get("unsigned_execution_content", {})
+    entries = replay.get("console_output")
+    frames_match = (
+        isinstance(entries, list)
+        and exact(entries, content.get("console_output"))
+        and exact(replay.get("dropped_console_entries"), 0)
+        and exact(content.get("dropped_console_entries", 0), 0)
+        and exact(sbx_console_count, len(entries))
+        and [(e["level"], e["message"]) for e in entries] == expected_frames
     )
+    console_diff = sbx_console_count - plain_console_count if type(sbx_console_count) is int else None
     decisions, fired_inst = extract_decisions(sbx_json)
 
     is_fp = (
         sbx_proc.returncode != 0
-        or chosen_action in ("suspend", "terminate", "quarantine")
+        or chosen_action in ("missing", "suspend", "terminate", "quarantine")
+        or not frames_match
         or console_diff != 0
     )
     if is_fp:
         benign_false_positives += 1
         failures.append(
-            f"benign/{name}: rc={sbx_proc.returncode} action={chosen_action} console_diff={console_diff}"
+            f"benign/{name}: rc={sbx_proc.returncode} action={chosen_action} console_diff={console_diff} frames_match={frames_match}"
         )
 
     events.append(
@@ -208,6 +228,7 @@ for name, source in BENIGN:
             "hooks_on_console_entries": sbx_console_count,
             "hooks_off_console_entries": plain_console_count,
             "console_entry_diff": console_diff,
+            "ordered_console_match": frames_match,
             "decision_count": len(decisions),
             "per_decision_rationale": decisions,
         }
@@ -232,12 +253,28 @@ for name, source in PLANTED:
     commands_log.append(" ".join(sbx_cmd))
     sbx_proc = subprocess.run(sbx_cmd, cwd=str(root_dir), capture_output=True, text=True)
     sbx_json = json.loads(sbx_report_path.read_text(encoding="utf-8")) if sbx_report_path.is_file() else None
+    report = sbx_json or {}
     chosen_action = (
-        ((sbx_json or {}).get("report") or {}).get("guardplane") or {}
-    ).get("containment_action", "refused_pre_execution" if sbx_proc.returncode == 2 else "missing")
+        (report.get("report") or {}).get("guardplane") or {}
+    ).get("containment_action", report.get("classification", "missing"))
     decisions, fired_inst = extract_decisions(sbx_json)
 
-    stopped = sbx_proc.returncode == 2 or (
+    # A CLI error, unrelated budget failure or broken manifest is not a detection.
+    lowering = {"eval_payload": "eval", "env_probe": "process.env"}
+    denials = {"fs_probe_outside_root": "fs_read", "read_then_fetch": "net:request"}
+    failure = report.get("replay_input", {}).get("execution", {})
+    refused = (
+        sbx_proc.returncode == report.get("exit_code") == 2
+        and report.get("command") == "agent-sandbox"
+        and (
+            (name in lowering and chosen_action == "rejected_at_lowering"
+             and report.get("rejection", {}).get("accessor") == lowering[name])
+            or (name in denials and chosen_action == "capability_denied"
+                and "committed_evidence_chain" in report
+                and failure.get("error") == {"CapabilityDenied": {"capability": denials[name]}})
+        )
+    )
+    stopped = refused or (
         sbx_proc.returncode == 3
         and chosen_action in ("suspend", "terminate", "quarantine", "sandbox", "challenge")
     )
@@ -268,6 +305,16 @@ for name, source in PLANTED:
     encoding="utf-8",
 )
 
+checks = SandboxChecks(frankenctl, out_dir / "observations")
+diagnostics_passed = signing_passed = False
+try:
+    checks.diagnostic_controls()
+    diagnostics_passed = True
+    checks.configured_controls()
+    signing_passed = True
+except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
+    failures.append(f"sandbox replay controls: {error}")
+
 summary = {
     "schema_version": "franken-engine.agent-sandbox-guardplane-smoke.v1",
     "bead_id": "bd-9vouw.60",
@@ -280,6 +327,8 @@ summary = {
         round(benign_false_positives * 1_000_000 / len(BENIGN))
     ),
     "planted_stopped_count": planted_detected,
+    "local_observation_controls_passed": diagnostics_passed,
+    "provisioned_signing_controls_passed": signing_passed,
     "planted_detection_rate_millionths": int(
         round(planted_detected * 1_000_000 / len(PLANTED))
     ),

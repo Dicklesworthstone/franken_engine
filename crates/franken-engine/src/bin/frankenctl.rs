@@ -642,6 +642,7 @@ struct AgentSandboxArgs {
     out: Option<PathBuf>,
     /// Export the runtime's public replay trust anchor, including failed runs.
     emit_evidence_trust: Option<PathBuf>,
+    evidence_authority: Option<RunEvidenceAuthorityArgs>,
     data_contract: Option<PathBuf>,
     /// Purpose override; falls back to the manifest purpose, then the
     /// data-contract default purpose.
@@ -835,6 +836,17 @@ struct LoadedRunEvidenceAuthority {
     authority: RuntimeEvidenceAuthority,
     snapshot: EvidenceTrustSnapshot,
     digest: String,
+}
+
+impl LoadedRunEvidenceAuthority {
+    fn certificate_authority(&self) -> Option<&RuntimeEvidenceAuthority> {
+        let producer_id = self.authority.producer_id();
+        (producer_id == E8_CERTIFIER_PRODUCER_ID
+            || producer_id
+                .strip_prefix(E8_CERTIFIER_PRODUCER_ID)
+                .is_some_and(|suffix| suffix.starts_with(':') && suffix.len() > 1))
+        .then_some(&self.authority)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1539,6 +1551,8 @@ struct ReplayableFailedRunReport {
     schema_version: String,
     command: String,
     trace_id: String,
+    #[serde(default)]
+    error: Option<String>,
     #[serde(default)]
     outcome: Option<String>,
     #[serde(default)]
@@ -3330,6 +3344,58 @@ fn parse_expected_trust_digest(value: &str) -> Result<String, String> {
     Ok(value.to_ascii_lowercase())
 }
 
+/// Run and agent-sandbox must agree on what constitutes a configured
+/// authority. Only the complete absence of these flags selects local trust.
+#[derive(Default)]
+struct EvidenceSigningFlags {
+    key_file: Option<PathBuf>,
+    producer_id: Option<String>,
+    snapshot: Option<PathBuf>,
+    digest: Option<String>,
+}
+
+impl EvidenceSigningFlags {
+    fn parse_flag(&mut self, args: &[String], index: &mut usize) -> Result<bool, String> {
+        let Some(flag) = args.get(*index).map(String::as_str) else {
+            return Ok(false);
+        };
+        let mut value = |present: bool| {
+            if present {
+                return Err(format!("{flag} may be specified only once"));
+            }
+            let value = next_arg(args, index, flag)?;
+            if value.trim().is_empty() {
+                return Err(format!("{flag} must not be empty"));
+            }
+            Ok(value)
+        };
+        match flag {
+            "--evidence-key-file" => self.key_file = Some(value(self.key_file.is_some())?.into()),
+            "--evidence-producer-id" => self.producer_id = Some(value(self.producer_id.is_some())?),
+            "--trust-snapshot" => self.snapshot = Some(value(self.snapshot.is_some())?.into()),
+            "--expected-trust-digest" => {
+                self.digest = Some(parse_expected_trust_digest(&value(self.digest.is_some())?)?);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn finish(self) -> Result<Option<RunEvidenceAuthorityArgs>, String> {
+        match (self.key_file, self.producer_id, self.snapshot, self.digest) {
+            (None, None, None, None) => Ok(None),
+            (Some(key_file), Some(producer_id), Some(snapshot), Some(expected_digest)) => {
+                Ok(Some(RunEvidenceAuthorityArgs {
+                    key_file,
+                    producer_id,
+                    trust: ReplayEvidenceTrustArgs { snapshot, expected_digest },
+                }))
+            }
+            _ => Err("configured evidence signing requires --evidence-key-file, --evidence-producer-id, --trust-snapshot, and --expected-trust-digest together".to_string()),
+        }
+    }
+}
+
 fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     if has_help_flag(args) {
         return Ok(CommandSpec::HelpTopic(HelpTopic::Run));
@@ -3349,10 +3415,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut emit_profile: Option<PathBuf> = None;
     let mut clock_epoch: Option<ClockEpochSelection> = None;
     let mut emit_evidence_trust: Option<PathBuf> = None;
-    let mut evidence_key_file = None;
-    let mut evidence_producer_id = None;
-    let mut trust_snapshot = None;
-    let mut expected_trust_digest = None;
+    let mut signing = EvidenceSigningFlags::default();
     let mut data_contract: Option<PathBuf> = None;
     let mut data_contract_purpose = DEFAULT_DATA_CONTRACT_PURPOSE.to_string();
     let mut certificate_out: Option<PathBuf> = None;
@@ -3503,36 +3566,10 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
                     "--emit-evidence-trust",
                 )?));
             }
-            "--evidence-key-file" => {
-                evidence_key_file = Some(PathBuf::from(next_arg(
-                    args,
-                    &mut index,
-                    "--evidence-key-file",
-                )?));
-            }
-            "--evidence-producer-id" => {
-                let producer = next_arg(args, &mut index, "--evidence-producer-id")?;
-                if producer.trim().is_empty() {
-                    return Err("--evidence-producer-id must not be empty".to_string());
-                }
-                evidence_producer_id = Some(producer);
-            }
-            "--trust-snapshot" => {
-                trust_snapshot = Some(PathBuf::from(next_arg(
-                    args,
-                    &mut index,
-                    "--trust-snapshot",
-                )?));
-            }
-            "--expected-trust-digest" => {
-                expected_trust_digest = Some(parse_expected_trust_digest(&next_arg(
-                    args,
-                    &mut index,
-                    "--expected-trust-digest",
-                )?)?);
-            }
             flag => {
-                if !overrides.parse_flag(args, &mut index)? {
+                if !signing.parse_flag(args, &mut index)?
+                    && !overrides.parse_flag(args, &mut index)?
+                {
                     return Err(format!("unknown run flag `{flag}`"));
                 }
             }
@@ -3551,17 +3588,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     if witness.is_some() != witness_trust.is_some() {
         return Err("--witness requires --witness-trust-root, --expected-witness-trust-digest, and --witness-epoch together".to_string());
     }
-    let evidence_authority = match (evidence_key_file, evidence_producer_id, trust_snapshot, expected_trust_digest) {
-        (None, None, None, None) => None,
-        (Some(key_file), Some(producer_id), Some(snapshot), Some(expected_digest)) => {
-            Some(RunEvidenceAuthorityArgs {
-                key_file,
-                producer_id,
-                trust: ReplayEvidenceTrustArgs { snapshot, expected_digest },
-            })
-        }
-        _ => return Err("configured evidence signing requires --evidence-key-file, --evidence-producer-id, --trust-snapshot, and --expected-trust-digest together".to_string()),
-    };
+    let evidence_authority = signing.finish()?;
     // Without --goal, the extension decides as Node's does: `.mjs` / `.mts`
     // is an ES module and `.cjs` / `.cts` a CommonJS module (bd-9vouw.415);
     // a `.js` / `.ts` file is an ES module in a `"type": "module"` package
@@ -3636,6 +3663,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut goal = ParseGoal::Script;
     let mut out: Option<PathBuf> = None;
     let mut emit_evidence_trust: Option<PathBuf> = None;
+    let mut signing = EvidenceSigningFlags::default();
     let mut data_contract: Option<PathBuf> = None;
     let mut purpose: Option<String> = None;
     let mut certificate_out: Option<PathBuf> = None;
@@ -3684,7 +3712,9 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
                 instruction_budget = Some(parse_instruction_budget_flag(args, &mut index)?);
             }
             flag => {
-                if !overrides.parse_flag(args, &mut index)? {
+                if !signing.parse_flag(args, &mut index)?
+                    && !overrides.parse_flag(args, &mut index)?
+                {
                     return Err(format!("unknown agent-sandbox flag `{flag}`"));
                 }
             }
@@ -3705,6 +3735,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
         parse_goal: goal,
         out,
         emit_evidence_trust,
+        evidence_authority: signing.finish()?,
         data_contract,
         purpose,
         certificate_out,
@@ -7024,6 +7055,338 @@ mod configured_evidence_tests {
     }
 
     #[test]
+    fn sandbox_signing_flags_are_all_or_none_and_unique() {
+        let base = ["--manifest", "manifest.json", "--input", "guest.js"].map(String::from);
+        let digest = "ab".repeat(32);
+        let flags = [
+            ["--evidence-key-file", "signer.seed"],
+            ["--evidence-producer-id", "signer"],
+            ["--trust-snapshot", "pinned.json"],
+            ["--expected-trust-digest", digest.as_str()],
+        ];
+        for mask in 0..16 {
+            let mut args = base.to_vec();
+            for (index, pair) in flags.iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    args.extend(pair.map(String::from));
+                }
+            }
+            let parsed = parse_agent_sandbox_command(&args);
+            if mask == 0 || mask == 15 {
+                let CommandSpec::AgentSandbox(sandbox) = parsed.expect("valid selection") else {
+                    panic!("expected sandbox command");
+                };
+                assert_eq!(sandbox.evidence_authority.is_some(), mask == 15);
+                if mask == 15 {
+                    for pair in flags {
+                        let mut duplicate = args.clone();
+                        duplicate.extend(pair.map(String::from));
+                        assert!(parse_agent_sandbox_command(&duplicate).is_err());
+                    }
+                }
+            } else {
+                assert!(parsed.expect_err("partial signer").contains("together"));
+            }
+        }
+    }
+
+    fn sandbox_fixture(dir: &Path, authority: RunEvidenceAuthorityArgs) -> AgentSandboxArgs {
+        let guest = dir.join("guest");
+        let root = dir.join("root");
+        fs::create_dir(&guest).expect("module root");
+        fs::create_dir(&root).expect("host root");
+        let input = guest.join("agent.js");
+        fs::write(&input, "require('fs').writeFileSync('effect', 'ran');").expect("source");
+        let manifest = dir.join("manifest.json");
+        write_json_file(
+            &manifest,
+            &serde_json::json!({
+                "schema_version": AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION,
+                "agent_id": "signing-test",
+                "host_io_root": root,
+                "tool_grants": [
+                    {"tool_name": "js", "capability_tag": "builtin"},
+                    {"tool_name": "write", "capability_tag": "fs_write"}
+                ]
+            }),
+        )
+        .expect("manifest");
+        AgentSandboxArgs {
+            manifest,
+            input,
+            parse_goal: ParseGoal::Script,
+            out: Some(dir.join("report.json")),
+            emit_evidence_trust: Some(dir.join("export.json")),
+            evidence_authority: Some(authority),
+            data_contract: None,
+            purpose: None,
+            certificate_out: None,
+            cell_close_budget_ms: None,
+            instruction_budget: None,
+            overrides: ExecutionOverrides::default(),
+        }
+    }
+
+    #[test]
+    fn sandbox_rejects_aliases_and_exposed_keys_before_a_guest_write() {
+        use std::os::unix::fs::symlink;
+        let dir = directory();
+        let (init, authority) = initialize(&dir);
+        let args = sandbox_fixture(&dir, authority.clone());
+        let key = fs::read(&init.key_out).expect("original key");
+        let trust = fs::read(&init.trust_out).expect("original trust");
+        let reject = |attempt: AgentSandboxArgs, reason: &str| {
+            let error = execute_agent_sandbox(attempt).expect_err("refuse before guest");
+            assert!(error.contains(reason), "{error}");
+            assert!(!dir.join("root/effect").exists());
+            assert!(!dir.join("report.json").exists());
+            assert!(!dir.join("export.json").exists());
+            assert!(fs::read(&init.key_out).expect("key retained") == key);
+            assert_eq!(fs::read(&init.trust_out).expect("trust retained"), trust);
+        };
+        let alias = dir.join("alias");
+        symlink(&init.key_out, &alias).expect("key alias");
+        for path in [
+            alias,
+            init.trust_out.clone(),
+            args.input.clone(),
+            args.manifest.clone(),
+            dir.join("export.json"),
+        ] {
+            reject(
+                AgentSandboxArgs {
+                    out: Some(path),
+                    ..args.clone()
+                },
+                "conflicts",
+            );
+        }
+        let linked_root = dir.join("linked-root");
+        symlink(dir.join("root"), &linked_root).expect("root alias");
+        reject(
+            AgentSandboxArgs {
+                out: Some(linked_root.join("trace")),
+                ..args.clone()
+            },
+            "host_io_root",
+        );
+        reject(
+            AgentSandboxArgs {
+                input: dir.join("same-directory.js"),
+                ..args.clone()
+            },
+            "source directory",
+        );
+        reject(
+            AgentSandboxArgs {
+                certificate_out: Some(dir.clone()),
+                ..args.clone()
+            },
+            "certificate bundle",
+        );
+        let mut wrong = authority.clone();
+        wrong.trust.expected_digest = "00".repeat(32);
+        reject(
+            AgentSandboxArgs {
+                evidence_authority: Some(wrong),
+                ..args.clone()
+            },
+            "independent pin",
+        );
+        let mut changed = authority.clone();
+        changed.key_file = dir.join("wrong.seed");
+        write_private(&changed.key_file, &[0x62; 32]);
+        reject(
+            AgentSandboxArgs {
+                evidence_authority: Some(changed),
+                ..args.clone()
+            },
+            "not registered",
+        );
+        let mut exposed = authority;
+        exposed.key_file = dir.join("root/private.seed");
+        reject(
+            AgentSandboxArgs {
+                evidence_authority: Some(exposed),
+                ..args.clone()
+            },
+            "host_io_root",
+        );
+        fs::hard_link(&init.key_out, dir.join("second-name")).expect("alias");
+        reject(args, "hard links");
+    }
+
+    #[test]
+    fn sandbox_rotates_the_signer_for_both_committed_outcomes_and_rejects_stale_signatures() {
+        let dir = directory();
+        let (_, initial) = initialize(&dir);
+        let mut args = sandbox_fixture(&dir, initial.clone());
+        let report = args.out.clone().expect("report");
+        let export = args.emit_evidence_trust.clone().expect("export path");
+        let snapshot: EvidenceTrustSnapshot =
+            load_json_file(&initial.trust.snapshot).expect("snapshot");
+        let successor = RuntimeEvidenceAuthority::from_signing_key(
+            &initial.producer_id,
+            SigningKey::from_bytes([0x64; 32]).expect("test key"),
+            SecurityEpoch::from_raw(8),
+            2,
+            Some(snapshot.identities[0].key_provenance.key_id.clone()),
+        )
+        .expect("successor");
+        let rotated = EvidenceTrustSnapshot::from_runtime_identities(
+            SecurityEpoch::from_raw(8),
+            [
+                snapshot.identities[0].clone(),
+                successor.verification_identity(),
+            ],
+        )
+        .expect("rotated snapshot");
+        let mut active = initial.clone();
+        active.trust.snapshot = dir.join("rotated.json");
+        active.trust.expected_digest = rotated.canonical_digest().expect("pin").to_hex();
+        write_json_file(&active.trust.snapshot, &rotated).expect("write rotation");
+        args.evidence_authority = Some(active.clone());
+        let error = execute_agent_sandbox(args.clone()).expect_err("retired predecessor");
+        assert!(error.contains("retired at successor activation"), "{error}");
+        assert!(!dir.join("root/effect").exists());
+        assert!(!report.exists() && !export.exists());
+        active.key_file = dir.join("new.seed");
+        write_private(&active.key_file, &[0x64; 32]);
+        args.evidence_authority = Some(active.clone());
+        let replay = ReplayArgs {
+            trace: report.clone(),
+            compare_trace: None,
+            mode: ReplayMode::Strict,
+            out: Some(dir.join("replay.json")),
+            fleet_trace: None,
+            evidence_trust: Some(active.trust.clone()),
+            witness_trust: None,
+            tui_snapshot: None,
+        };
+        assert_eq!(
+            execute_agent_sandbox(args.clone()).expect("signed write"),
+            0
+        );
+        let success: serde_json::Value = load_json_file(&report).expect("report");
+        assert_eq!(
+            success["evidence_trust_snapshot_digest"],
+            active.trust.expected_digest
+        );
+        assert_eq!(success["replay"]["replay_input"]["policy_epoch"], 8);
+        assert_eq!(
+            load_json_file::<EvidenceTrustSnapshot>(&export).expect("registry"),
+            rotated
+        );
+        let receiver = dir.join("root/effect");
+        assert_eq!(fs::read(&receiver).expect("write"), b"ran");
+        fs::write(&receiver, "sentinel").expect("reset receiver");
+        assert_eq!(execute_replay(replay.clone()).expect("strict success"), 0);
+        assert_eq!(fs::read(&receiver).expect("no repeat write"), b"sentinel");
+        let reject_edit = |edited: &serde_json::Value, reason: &str| {
+            let trace = dir.join("edited.json");
+            write_json_file(&trace, edited).expect("edited copy");
+            let error = execute_replay(ReplayArgs {
+                trace,
+                ..replay.clone()
+            })
+            .expect_err("reject inconsistent sandbox report");
+            assert!(error.contains(reason), "{error}");
+        };
+        let mut missing = success.clone();
+        missing["replay"]
+            .as_object_mut()
+            .expect("replay")
+            .remove("dropped_console_entries");
+        reject_edit(&missing, "explicit outer dropped_console_entries");
+        let mut mixed = success.clone();
+        mixed["replay_input"] = serde_json::json!({});
+        reject_edit(&mixed, "conflicting failure fields");
+        let stale_trust = ReplayArgs {
+            evidence_trust: Some(initial.trust),
+            ..replay.clone()
+        };
+        assert!(execute_replay(stale_trust).is_err());
+
+        args.instruction_budget = Some(1);
+        args.emit_evidence_trust = None;
+        assert_eq!(
+            execute_agent_sandbox(args).expect("signed budget failure"),
+            2
+        );
+        let mut failure: serde_json::Value = load_json_file(&report).expect("failure");
+        assert_eq!(
+            failure["evidence_trust_snapshot_digest"],
+            active.trust.expected_digest
+        );
+        assert_eq!(failure["replay_input"]["policy_epoch"], 8);
+        assert_eq!(
+            failure["replay_input"]["execution"]["error"]["BudgetExhausted"]["budget"],
+            1
+        );
+        assert_eq!(execute_replay(replay.clone()).expect("strict failure"), 0);
+        let mut edited = failure.clone();
+        edited["exit_code"] = serde_json::json!(0);
+        reject_edit(&edited, "exit_code 2");
+        edited = failure.clone();
+        edited["error"] = serde_json::json!("success");
+        reject_edit(&edited, "error text differs");
+        edited = failure.clone();
+        edited["replay_input"]["execution"]
+            .as_object_mut()
+            .expect("execution")
+            .remove("dropped_console_entries");
+        reject_edit(&edited, "dropped_console_entries");
+        failure["replay_input_signature"] = success["replay"]["replay_input_signature"].clone();
+        write_json_file(&report, &failure).expect("swap signature");
+        let error = execute_replay(replay).expect_err("wrong signed input");
+        assert!(error.contains("signed replay input"), "{error}");
+        assert_eq!(
+            fs::read(&receiver).expect("receiver unchanged"),
+            b"sentinel"
+        );
+    }
+
+    #[test]
+    fn sandbox_replay_distinguishes_disabled_capture_from_silence() {
+        let dir = directory();
+        let (_, authority) = initialize(&dir);
+        let mut args = sandbox_fixture(&dir, authority.clone());
+        fs::write(&args.input, "console.log('lost');").expect("logging program");
+        // Zero disables capture in the engine. Public CLI limits remain positive.
+        args.overrides.max_console_entries = Some(0);
+        let trace = args.out.clone().expect("signed report");
+        assert_eq!(execute_agent_sandbox(args).expect("disabled capture"), 0);
+        let mut report: serde_json::Value = load_json_file(&trace).expect("success");
+        let outer = &mut report["replay"];
+        assert_eq!(outer["console_output"], serde_json::json!([]));
+        assert_eq!(outer["dropped_console_entries"], 1);
+        let signed = &mut outer["replay_input"]["unsigned_execution_content"];
+        assert_eq!(signed["dropped_console_entries"], 1);
+        let replay = ReplayArgs {
+            trace: trace.clone(),
+            compare_trace: None,
+            mode: ReplayMode::Strict,
+            out: None,
+            fleet_trace: None,
+            evidence_trust: Some(authority.trust),
+            witness_trust: None,
+            tui_snapshot: None,
+        };
+        assert_eq!(
+            execute_replay(replay.clone()).expect("replay recorded loss"),
+            0
+        );
+        signed
+            .as_object_mut()
+            .expect("content")
+            .remove("dropped_console_entries");
+        outer["dropped_console_entries"] = serde_json::json!(0);
+        write_json_file(&trace, &report).expect("edited count");
+        let error = execute_replay(replay).expect_err("cannot conceal dropped entries");
+        assert!(error.contains("signed replay input"), "{error}");
+    }
+
+    #[test]
     fn initialized_private_identity_reopens_and_signs_against_one_public_pin() {
         let dir = directory();
         let (init, args) = initialize(&dir);
@@ -7249,6 +7612,23 @@ mod configured_evidence_tests {
     }
 }
 
+fn certificate_output_paths(directory: &Path) -> [PathBuf; 6] {
+    use frankenengine_engine::non_use_certificate::{
+        AUDIT_FILE, CAPABILITY_TRACE_FILE, DECLASSIFICATION_RECEIPTS_FILE,
+        NON_USE_CERTIFICATE_FILE, REPRO_LOCK_FILE, USE_CERTIFICATE_FILE,
+    };
+
+    [
+        NON_USE_CERTIFICATE_FILE,
+        USE_CERTIFICATE_FILE,
+        DECLASSIFICATION_RECEIPTS_FILE,
+        CAPABILITY_TRACE_FILE,
+        REPRO_LOCK_FILE,
+        AUDIT_FILE,
+    ]
+    .map(|name| directory.join(name))
+}
+
 /// Keep the unsigned telemetry file separate from inputs and replay artifacts.
 /// This must run before opening the state store or executing any guest code.
 fn validate_run_profile_path(args: &RunArgs) -> Result<(), String> {
@@ -7257,22 +7637,10 @@ fn validate_run_profile_path(args: &RunArgs) -> Result<(), String> {
     };
     let profile_identity = resolve_run_profile_path(profile, "--emit-profile")?;
     let explain = resolve_run_explain_path(args);
-    let certificate_paths = args.certificate_out.as_ref().map(|directory| {
-        use frankenengine_engine::non_use_certificate::{
-            AUDIT_FILE, CAPABILITY_TRACE_FILE, DECLASSIFICATION_RECEIPTS_FILE,
-            NON_USE_CERTIFICATE_FILE, REPRO_LOCK_FILE, USE_CERTIFICATE_FILE,
-        };
-
-        [
-            NON_USE_CERTIFICATE_FILE,
-            USE_CERTIFICATE_FILE,
-            DECLASSIFICATION_RECEIPTS_FILE,
-            CAPABILITY_TRACE_FILE,
-            REPRO_LOCK_FILE,
-            AUDIT_FILE,
-        ]
-        .map(|name| directory.join(name))
-    });
+    let certificate_paths = args
+        .certificate_out
+        .as_deref()
+        .map(certificate_output_paths);
     let mut protected = vec![("--input", args.input.as_path())];
     protected.extend(
         [
@@ -7331,7 +7699,7 @@ fn resolve_run_profile_path(path: &Path, flag: &str) -> Result<PathBuf, String> 
     };
     resolve().map_err(|error| {
         format!(
-            "failed to resolve {flag} path `{}` for --emit-profile: {error}",
+            "failed to resolve {flag} path `{}`: {error}",
             path.display()
         )
     })
@@ -7442,6 +7810,37 @@ fn anchor_run_module_paths(args: &mut RunArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Use one authority for the execution chain and its detached replay input.
+/// A rotated key needs the full pinned lineage even when no export is requested.
+fn new_cli_orchestrator(
+    config: OrchestratorConfig,
+    runtime: RuntimeConfig,
+    configured: Option<&LoadedRunEvidenceAuthority>,
+    producer_prefix: &str,
+    source_hash: &ContentHash,
+) -> Result<(ExecutionOrchestrator, RuntimeEvidenceAuthority), String> {
+    let authority = if let Some(configured) = configured {
+        configured.authority.clone()
+    } else {
+        RuntimeEvidenceAuthority::generate_runtime_owned(
+            fresh_runtime_evidence_producer_id(producer_prefix, &source_hash.to_hex())?,
+            config.epoch,
+            1,
+            None,
+        )
+        .map_err(|error| format!("failed to initialize runtime evidence authority: {error}"))?
+    };
+    let orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_authority_and_identities(
+        config,
+        runtime,
+        AmbientAuthorityGrant::DenyAll,
+        authority.clone(),
+        configured.map_or(&[], |configured| configured.snapshot.identities.as_slice()),
+    )
+    .map_err(|error| format!("failed to initialize execution orchestrator: {error}"))?;
+    Ok((orchestrator, authority))
+}
+
 fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     validate_run_profile_path(&args)?;
     anchor_run_module_paths(&mut args)?;
@@ -7525,28 +7924,13 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     )?;
     let replay_cell_close_budget_ms = orchestrator_config.cell_close_budget_ms;
     let run_epoch = orchestrator_config.epoch;
-    let evidence_authority = if let Some(configured) = configured_evidence.as_ref() {
-        configured.authority.clone()
-    } else {
-        RuntimeEvidenceAuthority::generate_runtime_owned(
-            fresh_runtime_evidence_producer_id("frankenctl.run", &source_hash.to_hex())?,
-            orchestrator_config.epoch,
-            1,
-            None,
-        )
-        .map_err(|error| format!("failed to initialize runtime evidence authority: {error}"))?
-    };
-    let mut orchestrator =
-        ExecutionOrchestrator::try_new_with_runtime_config_authority_and_identities(
-            orchestrator_config,
-            run_runtime_config(args.instruction_budget, &args.overrides),
-            AmbientAuthorityGrant::DenyAll,
-            evidence_authority.clone(),
-            configured_evidence
-                .as_ref()
-                .map_or(&[], |configured| configured.snapshot.identities.as_slice()),
-        )
-        .map_err(|error| format!("failed to initialize execution orchestrator: {error}"))?;
+    let (mut orchestrator, evidence_authority) = new_cli_orchestrator(
+        orchestrator_config,
+        run_runtime_config(args.instruction_budget, &args.overrides),
+        configured_evidence.as_ref(),
+        "frankenctl.run",
+        &source_hash,
+    )?;
     if args.emit_profile.is_some() {
         orchestrator.enable_profiling(ProfilingConfig::default());
     }
@@ -7654,28 +8038,12 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         .map_err(|error| {
             format!("generated run evidence chain failed exact verification: {error}")
         })?;
-    let evidence_trust_snapshot_digest = if let Some(configured) = configured_evidence.as_ref() {
-        if let Some(path) = args.emit_evidence_trust.as_ref() {
-            // A rotated key alone is not a complete registry. Preserve every
-            // externally pinned predecessor, successor, and declared tip.
-            write_json_file(path, &configured.snapshot)?;
-        }
-        Some(configured.digest.clone())
-    } else if let Some(path) = args.emit_evidence_trust.as_ref() {
-        let snapshot = EvidenceTrustSnapshot::from_runtime_identities(
-            result.epoch,
-            [trusted_runtime_identity],
-        )
-        .map_err(|error| format!("failed to export runtime evidence trust: {error}"))?;
-        let digest = snapshot
-            .canonical_digest()
-            .map_err(|error| format!("failed to hash runtime evidence trust: {error}"))?
-            .to_hex();
-        write_json_file(path, &snapshot)?;
-        Some(digest)
-    } else {
-        None
-    };
+    let evidence_trust_snapshot_digest = export_run_evidence_trust_snapshot(
+        args.emit_evidence_trust.as_deref(),
+        configured_evidence.as_ref(),
+        result.epoch,
+        trusted_runtime_identity,
+    )?;
     // bd-9mr8o: hand operators the exact trace `frankenctl replay debug
     // --trace` consumes, enabling the end-to-end --input inspection loop.
     if let Some(path) = args.emit_trace.as_ref() {
@@ -7714,16 +8082,6 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
             let receipt = e8_preflight_receipt
                 .as_ref()
                 .expect("data-contract runs always build a preflight receipt");
-            let explicit_cert_authority = configured_evidence
-                .as_ref()
-                .map(|configured| &configured.authority)
-                .filter(|authority| {
-                    let producer_id = authority.producer_id();
-                    producer_id == E8_CERTIFIER_PRODUCER_ID
-                        || producer_id
-                            .strip_prefix(E8_CERTIFIER_PRODUCER_ID)
-                            .is_some_and(|suffix| suffix.starts_with(':') && suffix.len() > 1)
-                });
             Some(write_certificate_bundle(
                 dir,
                 contract,
@@ -7734,7 +8092,9 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
                 &policy_id,
                 args.parse_goal,
                 run_cli_capability_set(args.parse_goal, args.commonjs_entry),
-                explicit_cert_authority,
+                configured_evidence
+                    .as_ref()
+                    .and_then(LoadedRunEvidenceAuthority::certificate_authority),
             )?)
         }
         (Some(_), None) => {
@@ -8495,10 +8855,125 @@ struct ReplayableAgentSandboxReport {
     replay: ReplayableRunReport,
 }
 
+/// Resolve aliases before interpreting any file (including the manifest) as
+/// public data. Keep the resolved trust and output paths for the root check.
+fn sandbox_evidence_paths(
+    args: &AgentSandboxArgs,
+    authority: &RunEvidenceAuthorityArgs,
+) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let mut files = vec![
+        ("--evidence-key-file", authority.key_file.as_path()),
+        ("--trust-snapshot", authority.trust.snapshot.as_path()),
+    ];
+    if let Some(path) = args.out.as_deref() {
+        files.push(("--out", path));
+    }
+    if let Some(path) = args.emit_evidence_trust.as_deref() {
+        files.push(("--emit-evidence-trust", path));
+    }
+    let certificate_paths = args
+        .certificate_out
+        .as_deref()
+        .map(certificate_output_paths);
+    if let Some(paths) = &certificate_paths {
+        files.extend(
+            paths
+                .iter()
+                .map(|path| ("--certificate-out", path.as_path())),
+        );
+    }
+    let protected_count = files.len();
+    files.push(("--manifest", &args.manifest));
+    files.push(("--input", &args.input));
+    if let Some(path) = args.data_contract.as_deref() {
+        files.push(("--data-contract", path));
+    }
+
+    let mut resolved: Vec<(&str, PathBuf)> = Vec::new();
+    for (flag, path) in files {
+        let identity = resolve_run_profile_path(path, flag)?;
+        for (other_flag, other) in &resolved {
+            if identity.starts_with(other)
+                || other.starts_with(&identity)
+                || run_profile_paths_alias(&identity, other).map_err(|error| {
+                    format!("failed to compare {flag} with {other_flag}: {error}")
+                })?
+            {
+                return Err(format!("{flag} conflicts with {other_flag}"));
+            }
+        }
+        resolved.push((flag, identity));
+    }
+    resolved.truncate(protected_count);
+    Ok(resolved)
+}
+
+fn validate_sandbox_evidence_roots(
+    args: &AgentSandboxArgs,
+    manifest: &AgentSandboxManifest,
+    protected: &[(&str, PathBuf)],
+) -> Result<(), String> {
+    // Match module_root_for_execution: imports resolve against the entry's
+    // parent, even for an entry that is itself a symlink.
+    let parent = args
+        .input
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let module_root = resolve_run_profile_path(parent, "--input")?;
+    let host_root = manifest
+        .host_io_root
+        .as_deref()
+        .map(|path| resolve_run_profile_path(Path::new(path), "host_io_root"))
+        .transpose()?;
+    let bundle = args
+        .certificate_out
+        .as_deref()
+        .map(|path| resolve_run_profile_path(path, "--certificate-out"))
+        .transpose()?;
+    for &(flag, ref path) in protected {
+        if host_root
+            .as_ref()
+            .is_some_and(|root| path.starts_with(root))
+        {
+            return Err(format!("{flag} must be outside host_io_root"));
+        }
+        if flag == "--evidence-key-file"
+            && (path.starts_with(&module_root)
+                || bundle.as_ref().is_some_and(|dir| path.starts_with(dir)))
+        {
+            return Err(
+                "private evidence key must be outside the source directory and certificate bundle"
+                    .to_string(),
+            );
+        }
+        // A second name in the guest tree would bypass path containment.
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                if !metadata.is_file() {
+                    return Err(format!("{flag} must be a regular file"));
+                }
+                #[cfg(unix)]
+                if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+                    return Err(format!("{flag} must not have hard links"));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect {flag}: {error}")),
+        }
+    }
+    Ok(())
+}
+
 /// `frankenctl agent-sandbox` (bd-fqlfw.8.5, E8.T5): execute agent-generated
 /// code under the manifest's tool authority, with the guardplane armed as a
 /// behavior firewall, and hand the certificate bundle back on exit.
 fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
+    let signing = args
+        .evidence_authority
+        .as_ref()
+        .map(|authority| sandbox_evidence_paths(&args, authority).map(|paths| (authority, paths)))
+        .transpose()?;
     let manifest: AgentSandboxManifest = load_json_file(&args.manifest)?;
     manifest.validate().map_err(|error| {
         format!(
@@ -8507,6 +8982,12 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         )
     })?;
 
+    let configured_evidence = if let Some((authority, protected)) = signing {
+        validate_sandbox_evidence_roots(&args, &manifest, &protected)?;
+        Some(load_configured_run_evidence_authority(authority)?)
+    } else {
+        None
+    };
     let source = fs::read_to_string(&args.input)
         .map_err(|error| format!("failed to read source `{}`: {error}", args.input.display()))?;
     let source_hash = ContentHash::compute(source.as_bytes());
@@ -8565,22 +9046,18 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     if let Some(cell_close_budget_ms) = args.cell_close_budget_ms {
         orchestrator_config.cell_close_budget_ms = cell_close_budget_ms;
     }
+    if let Some(configured) = configured_evidence.as_ref() {
+        orchestrator_config.epoch = configured.snapshot.current_epoch;
+    }
     let replay_cell_close_budget_ms = orchestrator_config.cell_close_budget_ms;
     let run_epoch = orchestrator_config.epoch;
-    let evidence_authority = RuntimeEvidenceAuthority::generate_runtime_owned(
-        fresh_runtime_evidence_producer_id("frankenctl.agent-sandbox", &source_hash.to_hex())?,
-        orchestrator_config.epoch,
-        1,
-        None,
-    )
-    .map_err(|error| format!("failed to initialize runtime evidence authority: {error}"))?;
-    let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
+    let (mut orchestrator, evidence_authority) = new_cli_orchestrator(
         orchestrator_config,
         run_runtime_config(args.instruction_budget, &args.overrides),
-        AmbientAuthorityGrant::DenyAll,
-        evidence_authority.clone(),
-    )
-    .map_err(|error| format!("failed to initialize execution orchestrator: {error}"))?;
+        configured_evidence.as_ref(),
+        "frankenctl.agent-sandbox",
+        &source_hash,
+    )?;
     let data_contract_ingress = bound_contract
         .as_ref()
         .map(|(contract, binding)| contract.ifc_ingress(binding))
@@ -8629,7 +9106,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 replay_cell_close_budget_ms,
                 clock_epoch_ms: None,
                 evidence_authority: &evidence_authority,
-                configured_evidence: None,
+                configured_evidence: configured_evidence.as_ref(),
                 capability_witness: None,
                 data_contract_ingress: data_contract_ingress.as_ref(),
                 agent_sandbox_manifest: Some(&manifest),
@@ -8673,7 +9150,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         })?;
     let evidence_trust_snapshot_digest = export_run_evidence_trust_snapshot(
         args.emit_evidence_trust.as_deref(),
-        None,
+        configured_evidence.as_ref(),
         result.epoch,
         trusted_runtime_identity,
     )?;
@@ -8704,7 +9181,9 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 &policy_id,
                 args.parse_goal,
                 granted,
-                None,
+                configured_evidence
+                    .as_ref()
+                    .and_then(LoadedRunEvidenceAuthority::certificate_authority),
             )?)
         }
         _ => None,
@@ -14040,12 +14519,75 @@ fn snapshot_module_root_hashes(root: &Path) -> Result<BTreeMap<String, String>, 
     Ok(hashes)
 }
 
+/// Inspect the original shape before serde applies historical defaults or
+/// ignores a second, contradictory payload. Only the signed *inner* success
+/// object may omit its zero drop count. Legacy diagnostic replay stays readable.
+fn validate_authenticated_sandbox_shape(raw: &serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+    match raw.get("schema_version").and_then(Value::as_str) {
+        Some(AGENT_SANDBOX_COMMAND_SCHEMA_VERSION) => {
+            if [
+                "replay_input",
+                "replay_input_signature",
+                "committed_evidence_chain",
+                "uncommitted_evidence_chain",
+                "exit_code",
+                "error",
+                "classification",
+                "outcome",
+            ]
+            .iter()
+            .any(|field| raw.get(*field).is_some())
+            {
+                return Err("agent-sandbox success contains conflicting failure fields".to_string());
+            }
+            if raw
+                .pointer("/replay/dropped_console_entries")
+                .and_then(Value::as_u64)
+                .is_none()
+            {
+                return Err(
+                    "agent-sandbox replay requires an explicit outer dropped_console_entries"
+                        .to_string(),
+                );
+            }
+        }
+        Some(ORCHESTRATION_FAILURE_SCHEMA_VERSION)
+            if raw.get("command").and_then(Value::as_str) == Some("agent-sandbox")
+                && raw.get("committed_evidence_chain").is_some() =>
+        {
+            if raw.get("replay").is_some() || raw.get("uncommitted_evidence_chain").is_some() {
+                return Err(
+                    "agent-sandbox failure contains conflicting replay material".to_string()
+                );
+            }
+            if raw.get("exit_code").and_then(Value::as_i64) != Some(2) {
+                return Err("committed agent-sandbox failure requires exit_code 2".to_string());
+            }
+            if raw.get("input_path").and_then(Value::as_str)
+                != raw
+                    .pointer("/replay_input/source_label")
+                    .and_then(Value::as_str)
+            {
+                return Err(
+                    "agent-sandbox failure input path differs from replay source".to_string(),
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
     let raw_value = load_json_file::<serde_json::Value>(&args.trace).map_err(|error| {
         format!(
             "replay without --compare-trace requires a replayable frankenctl run report: {error}"
         )
     })?;
+    if args.evidence_trust.is_some() {
+        validate_authenticated_sandbox_shape(&raw_value)?;
+    }
     if raw_value
         .get("schema_version")
         .and_then(serde_json::Value::as_str)
@@ -14718,6 +15260,21 @@ fn execute_failed_run_report_replay(
         }
         Err(replayed_error) => {
             if let Some(expected) = input.execution.as_ref() {
+                if input.agent_sandbox_manifest.is_some()
+                    && evidence_trust_snapshot_digest.is_some()
+                {
+                    let message = format_orchestration_error(
+                        input.command(),
+                        Path::new(&input.source_label),
+                        &replayed_error,
+                    );
+                    if report.error.as_deref() != Some(message.as_str()) {
+                        divergences.push(
+                            "agent-sandbox error text differs from the re-executed failure"
+                                .to_string(),
+                        );
+                    }
+                }
                 match orchestrator.last_failed_execution_replay_context() {
                     Some(actual) => {
                         ir3_hash_match = Some(actual.ir3_hash == expected.ir3_hash);
@@ -20355,6 +20912,8 @@ fn agent_sandbox_usage() -> String {
         "  frankenctl agent-sandbox --manifest <agent_sandbox_manifest.json> --input <generated.js>",
         "      [--goal script|module] [--out <report.json>]",
         "      [--emit-evidence-trust <public-trust.json>]",
+        "      [--evidence-key-file <private.seed> --evidence-producer-id <id>",
+        "       --trust-snapshot <public.json> --expected-trust-digest <hex>]",
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>]",
         "      [--cell-close-budget-ms <n>] [--instruction-budget <n>] [--max-heap-objects <n>]",
         "      [--max-heap-bytes <n>] [--max-console-entries <n>] [--max-source-bytes <n>]",
@@ -20385,9 +20944,12 @@ fn agent_sandbox_usage() -> String {
         "  commit signed failure evidence after successful recorder/module/cell",
         "  finalization. replay run restores the manifest and recorded prefix",
         "  without opening host_io_root or dispatching live writes or network I/O.",
-        "  --emit-evidence-trust exports the public signer snapshot and prints",
-        "  its canonical digest; retain and pin it independently for authenticated",
-        "  replay of successful or failed sandbox runs.",
+        "  Supply all four signing flags to use an independently pinned signer",
+        "  and the snapshot's current epoch for both success and committed failure.",
+        "  Keep the private key outside the source directory, host_io_root and",
+        "  certificate bundle. Keep trust inputs and outputs outside host_io_root.",
+        "  --emit-evidence-trust exports a public copy. Without the four flags",
+        "  the fresh local signer supports diagnostics only.",
         "",
         "  exit codes: 0 = the agent ran to completion (allow/challenge/sandbox),",
         "  3 = the guardplane contained it (suspend/terminate/quarantine; the",

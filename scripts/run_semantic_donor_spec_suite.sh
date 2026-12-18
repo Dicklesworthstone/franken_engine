@@ -2,24 +2,24 @@
 set -euo pipefail
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root_dir"
+cd "$root_dir" || exit 1
 
 mode="${1:-ci}"
 component="semantic_donor_spec"
 bead_id="bd-3u5"
 doc_path="docs/SEMANTIC_DONOR_SPEC.md"
-plan_path="PLAN_TO_CREATE_FRANKEN_ENGINE.md"
+plan_path="docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-run_dir="artifacts/semantic_donor_spec/${timestamp}"
+mkdir -p "artifacts/${component}"
+run_dir="$(mktemp -d "artifacts/${component}/${timestamp}.XXXXXXXX")"
 manifest_path="${run_dir}/run_manifest.json"
 events_path="${run_dir}/semantic_donor_spec_events.jsonl"
-
-mkdir -p "$run_dir"
 
 declare -a commands_run=()
 failed_command=""
 failed_error_code=""
 manifest_written=false
+declared_entries="null"
 
 run_step() {
   local command_text="$1"
@@ -46,8 +46,31 @@ require_literal() {
   fi
 }
 
-count_semantic_entries() {
-  rg -n -- "SEM-[A-Z]{3}-[0-9]{3}" "$doc_path" | wc -l | tr -d ' '
+semantic_entries() {
+  # Examples in section 2 and references inside a description are not
+  # declarations. Check every required ID, including both native epoch cases.
+  python3 - "$1" <<'PY'
+import collections
+import json
+import re
+import sys
+from pathlib import Path
+
+document = Path(sys.argv[1]).read_text(encoding="utf-8")
+sections = re.findall(r"^## 4\. Compatibility-Critical Semantic Entries\s*$(.*?)(?=^## )",
+                      document, re.M | re.S)
+if len(sections) != 1:
+    sys.exit("expected one complete semantic declaration section")
+entries = re.findall(r"^- `(SEM-[A-Z]{3}-[0-9]{3})`:[ \t]+\S", sections[0], re.M)
+duplicates = sorted(name for name, count in collections.Counter(entries).items() if count > 1)
+minimum = dict(LEX=2, FUN=2, OBJ=4, EQL=2, NUM=1, ARR=1, ITR=1, GEN=1,
+               PRM=3, ASY=2, MOD=2, ERR=2, JSN=4, REG=1, SEC=2)
+required = {f"SEM-{domain}-{n:03}" for domain, size in minimum.items() for n in range(1, size + 1)}
+missing = sorted(required.difference(entries))
+if missing or duplicates:
+    sys.exit(f"invalid semantic declarations, missing {missing}, duplicates {duplicates}")
+print(json.dumps(entries))
+PY
 }
 
 validate_machine_readable_fixture() {
@@ -65,9 +88,13 @@ validate_machine_readable_fixture() {
   )
   local field
   for field in "${required_fields[@]}"; do
-    if ! rg -nF -- "$field" "$file" >/dev/null; then
+    if rg -nF -- "$field" "$file" >/dev/null; then
+      continue
+    elif [[ $? == 1 ]]; then
       echo "fixture ${file} missing required field ${field}" >&2
       return 1
+    else
+      return 2
     fi
   done
 }
@@ -87,20 +114,15 @@ check_document_structure() {
   require_literal "observable semantics" "$doc_path" "FE-SEM-DONOR-0002" || return 1
   require_literal "not HOW donor engines implement it" "$doc_path" "FE-SEM-DONOR-0002" || return 1
 
-  require_literal '- [x] Add semantic donor spec document (observable behavior, edge cases, compatibility-critical semantics) as implementation source of truth (`docs/SEMANTIC_DONOR_SPEC.md`).' "$plan_path" "FE-SEM-DONOR-0003" || return 1
+  require_literal "- [x] Add semantic donor spec document (observable behavior, edge cases, compatibility-critical semantics) as implementation source of truth (\`docs/SEMANTIC_DONOR_SPEC.md\`)." "$plan_path" "FE-SEM-DONOR-0003" || return 1
 
-  require_literal '`trace_id`' "$doc_path" "FE-SEM-DONOR-0005" || return 1
-  require_literal '`decision_id`' "$doc_path" "FE-SEM-DONOR-0005" || return 1
-  require_literal '`policy_id`' "$doc_path" "FE-SEM-DONOR-0005" || return 1
-  require_literal '`component`' "$doc_path" "FE-SEM-DONOR-0005" || return 1
-  require_literal '`event`' "$doc_path" "FE-SEM-DONOR-0005" || return 1
-  require_literal '`outcome`' "$doc_path" "FE-SEM-DONOR-0005" || return 1
-  require_literal '`error_code`' "$doc_path" "FE-SEM-DONOR-0005" || return 1
+  local field
+  for field in trace_id decision_id policy_id component event outcome error_code; do
+    require_literal "\`${field}\`" "$doc_path" "FE-SEM-DONOR-0005" || return 1
+  done
 
-  local entry_count
-  entry_count="$(count_semantic_entries)"
-  if [[ "$entry_count" -lt 20 ]]; then
-    echo "semantic entry count too low: ${entry_count} (expected >= 20)" >&2
+  if ! declared_entries="$(semantic_entries "$doc_path")"; then
+    declared_entries="null"
     failed_error_code="FE-SEM-DONOR-0002"
     return 1
   fi
@@ -143,9 +165,26 @@ EOF
     return 1
   fi
 
-  if ( validate_machine_readable_fixture "$fail_fixture" >/dev/null 2>&1 ); then
+  if validate_machine_readable_fixture "$fail_fixture"; then
     echo "expected fail fixture to be rejected by schema validator" >&2
     failed_error_code="FE-SEM-DONOR-0004"
+    return 1
+  elif [[ $? != 1 ]]; then
+    return 1
+  fi
+
+  # Exercise real declarations, including a deletion whose references remain.
+  local invalid="${run_dir}/invalid_declarations.md"
+  semantic_entries "$doc_path" >/dev/null || return 1
+  awk '/^- `SEM-OBJ-004`:/ {print} {print}' "$doc_path" >"$invalid" || return 1
+  if semantic_entries "$invalid"; then
+    echo "duplicate semantic declaration accepted" >&2
+    return 1
+  fi
+  local missing="${run_dir}/missing_declaration.md"
+  awk '!/^- `SEM-OBJ-004`:/' "$doc_path" >"$missing" || return 1
+  if semantic_entries "$missing"; then
+    echo "cross-reference counted as a semantic declaration" >&2
     return 1
   fi
 }
@@ -184,8 +223,8 @@ write_manifest() {
     outcome="fail"
   fi
 
-  git_commit="$(git rev-parse HEAD 2>/dev/null || echo "unknown")"
-  if git diff --quiet --ignore-submodules HEAD -- >/dev/null 2>&1; then
+  git_commit="$(git rev-parse HEAD || echo "unknown")"
+  if git diff --quiet --ignore-submodules HEAD --; then
     dirty_worktree=false
   else
     dirty_worktree=true
@@ -199,6 +238,8 @@ write_manifest() {
     echo "  \"component\": \"${component}\","
     echo "  \"bead_id\": \"${bead_id}\","
     echo "  \"mode\": \"${mode}\","
+    echo '  "evidence_scope": "structure_and_schema_only",'
+    echo "  \"declared_entries\": ${declared_entries},"
     echo "  \"generated_at_utc\": \"${timestamp}\","
     echo "  \"git_commit\": \"${git_commit}\","
     echo "  \"dirty_worktree\": ${dirty_worktree},"

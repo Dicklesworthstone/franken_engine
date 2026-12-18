@@ -5,8 +5,8 @@ This document is the normative scope contract for donor-informed work in `franke
 It permits behavior-level semantic harvesting from donor corpora and forbids architectural/runtime transplantation into FrankenEngine core execution.
 
 Plan references:
-- `PLAN_TO_CREATE_FRANKEN_ENGINE.md` section `4.1` (Spec-First Hybrid Bootstrap)
-- `PLAN_TO_CREATE_FRANKEN_ENGINE.md` section `10.1` item `bd-10a`
+- `docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md` section `4.1` (Spec-First Hybrid Bootstrap)
+- `docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md` section `10.1` item `bd-10a`
 
 ## 1. Policy Objective
 
@@ -146,6 +146,10 @@ Reserved failure-code namespace:
 - `FE-DONOR-SCOPE-0004`: donor change record policy violation
 - `FE-DONOR-SCOPE-0005`: structured audit field contract missing
 - `FE-DONOR-SCOPE-0006`: suite execution failure
+- `FE-DONOR-SCOPE-0007`: engine binding in a manifest
+- `FE-DONOR-SCOPE-0008`: engine binding in source
+- `FE-DONOR-SCOPE-0009`: direct legacy corpus include
+- `FE-DONOR-SCOPE-0010`: possible delegate execution, inspect the reported call site
 
 Audit events for donor-scope controls must include:
 - `trace_id`
@@ -205,24 +209,27 @@ Mandatory controls:
 ./scripts/run_donor_extraction_scope_suite.sh ci
 ```
 
-2. Inspect generated artifacts:
+2. Inspect the manifest path printed by the suite. The scan lists candidate
+   references with their exact file, line, and source text. Inspect each hit
+   before attributing it to a runtime execution path.
 
 ```bash
-ls -la artifacts/donor_extraction_scope/
-cat artifacts/donor_extraction_scope/<timestamp>/run_manifest.json
-cat artifacts/donor_extraction_scope/<timestamp>/donor_extraction_scope_events.jsonl
+read -r -p 'Run manifest path  ' manifest
+cat "$manifest"
+cat "$(dirname "$manifest")/donor_extraction_scope_events.jsonl"
+cat "$(dirname "$manifest")/source_guardrail_scan.jsonl"
 ```
 
 3. Verify plan linkage:
 
 ```bash
-rg -n "donor-extraction scope document" PLAN_TO_CREATE_FRANKEN_ENGINE.md
+rg -n "donor-extraction scope document" docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md
 ```
 
 ## 11. Source Of Truth
 
 This scope contract is binding alongside:
 - `AGENTS.md`
-- `PLAN_TO_CREATE_FRANKEN_ENGINE.md`
+- `docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md`
 - `docs/RUNTIME_CHARTER.md`
 - `docs/REPO_SPLIT_CONTRACT.md`

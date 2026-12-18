@@ -9,8 +9,8 @@ Companion governance contracts:
 - `docs/RUNTIME_CHARTER.md` (native-only runtime ownership)
 
 Plan references:
-- `PLAN_TO_CREATE_FRANKEN_ENGINE.md` section `4.1` (Spec-First Hybrid Bootstrap)
-- `PLAN_TO_CREATE_FRANKEN_ENGINE.md` section `10.1` item `bd-3u5`
+- `docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md` section `4.1` (Spec-First Hybrid Bootstrap)
+- `docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md` section `10.1` item `bd-3u5`
 
 ## 1. Purpose And Scope
 
@@ -234,18 +234,21 @@ Semantic updates must follow:
 ./scripts/run_semantic_donor_spec_suite.sh ci
 ```
 
-2. Inspect generated artifacts:
+2. Inspect the generated artifacts. The manifest lists the declarations in section 4.
+   The suite checks document structure and example schemas. A pass establishes
+   neither Test262 coverage nor lockstep agreement. The two SEC declarations
+   also need native evidence for epoch validation and restart behavior.
 
 ```bash
-ls -la artifacts/semantic_donor_spec/
-cat artifacts/semantic_donor_spec/<timestamp>/run_manifest.json
-cat artifacts/semantic_donor_spec/<timestamp>/semantic_donor_spec_events.jsonl
+read -r -p 'Run manifest path  ' manifest
+cat "$manifest"
+cat "$(dirname "$manifest")/semantic_donor_spec_events.jsonl"
 ```
 
 3. Verify plan linkage:
 
 ```bash
-rg -n "semantic donor spec document" PLAN_TO_CREATE_FRANKEN_ENGINE.md
+rg -n "semantic donor spec document" docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md
 ```
 
 ## 11. Downstream Dependencies

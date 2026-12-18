@@ -15652,6 +15652,16 @@ impl InterpreterCore {
                 }
             }
             if let Some(object) = self.heap.get(object_id.0 as usize) {
+                // A view exposes its backing through an inherited accessor,
+                // which need not appear in its own data properties. The byte
+                // label above does not cover mutations or children of the
+                // backing object. Visit it once, including across alias cycles.
+                if (object.typed_array.is_some() || object.data_view.is_some())
+                    && let Some(backing) = self.array_buffer_id_for_object(object_id)
+                    && visited.insert(backing)
+                {
+                    pending.extend(next.replace(backing));
+                }
                 if let Some(metadata) = self
                     .crypto_objects
                     .get(&object_id)

@@ -3840,6 +3840,72 @@ fn mutation_ceiling_covers_replacement_rollback_sweep_and_restored_seeds() {
 }
 
 #[test]
+fn mutation_cache_hits_and_misses_borrow_the_same_label() {
+    let mut labels = core_init_and_state::ObjectMutationLabels::default();
+    let id = ObjectId(1);
+    let collision = ObjectId(33);
+    labels.insert(collision, Label::Secret);
+    for label in Label::all_builtin().into_iter().chain([Label::Custom {
+        level: 0,
+        name: "same level".into(),
+    }]) {
+        labels.insert(id, label.clone());
+        let cold = labels.get(&id).unwrap();
+        assert_eq!(cold, &label);
+        assert!(std::ptr::eq(cold, labels.get(&id).unwrap()));
+        assert_eq!(labels.get(&collision), Some(&Label::Secret));
+        assert!(std::ptr::eq(cold, labels.get(&id).unwrap()));
+    }
+}
+
+#[test]
+fn view_label_walk_follows_backing_properties_across_aliases_and_cycles() {
+    let mut core = quickjs_test_core();
+    let buffer = core.alloc_buffer_from_bytes(b"abcd").unwrap();
+    let backing = core.array_buffer_id_for_object(buffer).unwrap();
+    let alias = core.alloc_buffer_view_object(backing, 1, 2).unwrap();
+    let data = core.alloc_data_view_object(backing, 0, 3).unwrap();
+    let leaf = core.alloc_object_with_prototype(None).unwrap();
+    core.set_object_property(backing, "child".into(), Value::Object(leaf))
+        .unwrap();
+    core.set_object_property(leaf, "cycle".into(), Value::Object(alias))
+        .unwrap();
+    core.join_binary_storage_label(buffer, &Label::Internal)
+        .unwrap();
+    core.join_direct_object_mutation_label(backing, &Label::Confidential)
+        .unwrap();
+    core.write_reg(0, Value::Object(alias)).unwrap();
+    core.write_reg(1, Value::Object(data)).unwrap();
+    let range = RegRange { start: 0, count: 2 };
+    assert_eq!(
+        core.join_arg_range_with_object_mutation_label(range)
+            .unwrap(),
+        Label::Confidential,
+    );
+    let high = Label::Custom {
+        name: "non-byte provenance".into(),
+        level: 6,
+    };
+    core.join_direct_object_mutation_label(leaf, &high).unwrap();
+    let mut visited = BTreeSet::new();
+    assert_eq!(
+        core.process_dynamic_value_label_ref(&Value::Object(data), &mut visited),
+        Some(&high),
+    );
+    assert!(visited.is_superset(&BTreeSet::from([data, alias, backing, leaf])));
+    assert_eq!(
+        core.join_arg_range_with_object_mutation_label(range)
+            .unwrap(),
+        high
+    );
+    assert_eq!(core.binary_storage_label_ref(alias), Some(&Label::Internal));
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn bounded_argument_join_matches_independent_walks_across_staged_graphs() {
     let mut config = test_quickjs_config();
     config.max_registers = 2;

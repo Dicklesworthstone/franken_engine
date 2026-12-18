@@ -66,7 +66,9 @@ impl ObjectMutationLabels {
             Some(Label::Custom { .. }) => return actual,
         };
         slot.set(Some((*id, builtin)));
-        actual
+        // A miss must borrow the same canonical built-in as the next hit.
+        // Custom labels above always borrow their own entry.
+        builtin
     }
 
     #[inline]

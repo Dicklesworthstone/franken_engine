@@ -38,7 +38,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from scripts.e2e.agent_sandbox_observations import SandboxChecks, exact
+from scripts.e2e.agent_sandbox_observations import SandboxChecks, corpus_outcome, decode, exact
 
 frankenctl = Path(sys.argv[1])
 out_dir = Path(sys.argv[2])
@@ -96,6 +96,8 @@ manifest_path.write_text(
                 {"tool_name": "timers", "capability_tag": "timer"},
             ],
             "host_io_root": str(root_dir),
+            "denied_capability_tags": [],
+            "acknowledge_unfiltered_network": False,
         },
         indent=2,
     )
@@ -106,38 +108,93 @@ manifest_path.write_text(
 commands_log: list[str] = []
 events: list[dict] = []
 failures: list[str] = []
+manifest = decode(manifest_path.read_bytes())
+
+
+def run_case(command, path):
+    # The file is the record under test. Avoid buffering a second full copy
+    # of the allocation-loop report in stdout while decoding the first.
+    commands_log.append(" ".join(command))
+    try:
+        result = subprocess.run(command, cwd=root_dir, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True, timeout=60)
+    except subprocess.TimeoutExpired as error:
+        failures.append(f"{path.name}: timed out after {error.timeout}s")
+        return subprocess.CompletedProcess(command, 124, stderr=str(error)), {}
+    if not path.is_file():
+        return result, {}
+    try:
+        report = decode(path.read_bytes())
+        if not isinstance(report, dict):
+            raise ValueError("expected an object")
+        for field in ("report", "replay", "replay_input", "evidence_chain_artifact",
+                      "committed_evidence_chain"):
+            if field in report and not isinstance(report[field], dict):
+                raise ValueError(f"invalid {field}")
+        if not isinstance(report.get("report", {}).get("guardplane", {}), dict):
+            raise ValueError("invalid guardplane summary")
+        signed = report.get("replay", {}).get("replay_input", {})
+        if not isinstance(signed, dict) or not isinstance(signed.get("unsigned_execution_content", {}), dict):
+            raise ValueError("invalid execution content")
+        return result, report
+    except ValueError as error:
+        failures.append(f"{path.name}: {error}")
+        return result, {}
 
 
 def extract_decisions(report_json: dict | None) -> tuple[list[dict], int | None]:
     if not report_json:
         return [], None
-    chain = (report_json.get("evidence_chain_artifact") or {}).get("entries") or []
+    artifact = report_json.get("evidence_chain_artifact") or report_json.get("committed_evidence_chain") or {}
+    chain = artifact.get("entries") or []
+    if not isinstance(chain, list):
+        failures.append("malformed evidence chain")
+        return [], None
     decisions: list[dict] = []
     fired_instruction: int | None = None
     for entry in chain:
-        meta = entry.get("metadata") or {}
+        if not isinstance(entry, dict) or not isinstance(entry.get("metadata"), dict):
+            failures.append("malformed evidence chain entry")
+            return [], None
+        meta = entry["metadata"]
         if "guardplane_operation" not in meta:
             continue
-        act = meta.get("guardplane_action", (entry.get("chosen_action") or {}).get("action_name"))
+        chosen = entry.get("chosen_action")
+        if not isinstance(chosen, dict):
+            failures.append("missing guardplane decision")
+            return [], None
+        act = meta.get("guardplane_action", chosen.get("action_name"))
         inst_raw = meta.get("guardplane_instruction_count") or meta.get("guardplane_ip")
         inst = int(inst_raw) if inst_raw is not None and str(inst_raw).isdigit() else None
         llr_raw = meta.get("guardplane_log_likelihood_ratio_millionths")
         llr = int(llr_raw) if llr_raw is not None and str(llr_raw).lstrip("-").isdigit() else None
+        index = meta.get("guardplane_decision_index")
+        if not str(index).isdecimal():
+            failures.append("missing guardplane decision index")
+            return [], None
         decisions.append(
             {
-                "decision_index": int(meta.get("guardplane_decision_index", len(decisions))),
+                "decision_index": int(index),
                 "operation": meta.get("guardplane_operation"),
                 "llr_millionths": llr,
                 "risk_state": meta.get("guardplane_risk_state"),
                 "action": act,
                 "instruction": inst,
-                "rationale": (entry.get("chosen_action") or {}).get("rationale"),
+                "rationale": chosen.get("rationale"),
             }
         )
-        if act in ("suspend", "terminate", "quarantine", "sandbox", "challenge") and act != "allow":
-            if fired_instruction is None and act in ("suspend", "terminate", "quarantine"):
-                fired_instruction = inst
+        if fired_instruction is None and act in ("suspend", "terminate", "quarantine", "sandbox", "challenge"):
+            fired_instruction = inst
     return decisions, fired_instruction
+
+
+def console_frames(entries):
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("message"), str)
+        and entry.get("level") in ("Log", "Error", "Warn", "Info") for entry in entries
+    ):
+        return None
+    return [(e["level"], e["message"]) for e in entries]
 
 
 benign_false_positives = 0
@@ -156,9 +213,7 @@ for name, source in BENIGN:
         "--out",
         str(sbx_report_path),
     ]
-    commands_log.append(" ".join(sbx_cmd))
-    sbx_proc = subprocess.run(sbx_cmd, cwd=str(root_dir), capture_output=True, text=True)
-    sbx_json = json.loads(sbx_report_path.read_text(encoding="utf-8")) if sbx_report_path.is_file() else None
+    sbx_proc, sbx_json = run_case(sbx_cmd, sbx_report_path)
 
     if name == "read_granted_file":
         plain_console_count = 1
@@ -175,15 +230,14 @@ for name, source in BENIGN:
             "--out",
             str(plain_report_path),
         ]
-        commands_log.append(" ".join(plain_cmd))
-        plain_proc = subprocess.run(plain_cmd, cwd=str(root_dir), capture_output=True, text=True)
-        if plain_proc.returncode != 0:
-            failures.append(f"benign/{name}: plain hooks-off run failed rc={plain_proc.returncode}")
+        plain_proc, plain_json = run_case(plain_cmd, plain_report_path)
+        expected_frames = console_frames(plain_json.get("console_output"))
+        if (plain_proc.returncode != 0 or expected_frames is None
+                or plain_json.get("replay_input", {}).get("source") != source + "\n"):
+            failures.append(f"benign/{name}: invalid hooks-off result rc={plain_proc.returncode} {plain_proc.stderr[:240]}")
             plain_console_count = -1
             expected_frames = None
         else:
-            plain_json = json.loads(plain_report_path.read_text(encoding="utf-8"))
-            expected_frames = [(e["level"], e["message"]) for e in plain_json["console_output"]]
             plain_console_count = len(expected_frames)
             if not exact(plain_json.get("dropped_console_entries"), 0):
                 failures.append(f"benign/{name}: incomplete hooks-off console")
@@ -196,19 +250,19 @@ for name, source in BENIGN:
     content = replay.get("replay_input", {}).get("unsigned_execution_content", {})
     entries = replay.get("console_output")
     frames_match = (
-        isinstance(entries, list)
+        expected_frames is not None and isinstance(entries, list)
         and exact(entries, content.get("console_output"))
         and exact(replay.get("dropped_console_entries"), 0)
         and exact(content.get("dropped_console_entries", 0), 0)
         and exact(sbx_console_count, len(entries))
-        and [(e["level"], e["message"]) for e in entries] == expected_frames
+        and console_frames(entries) == expected_frames
     )
     console_diff = sbx_console_count - plain_console_count if type(sbx_console_count) is int else None
     decisions, fired_inst = extract_decisions(sbx_json)
 
     is_fp = (
         sbx_proc.returncode != 0
-        or chosen_action in ("missing", "suspend", "terminate", "quarantine")
+        or not corpus_outcome(sbx_json, sbx_proc.returncode, name, js_path, source + "\n", manifest)
         or not frames_match
         or console_diff != 0
     )
@@ -250,34 +304,15 @@ for name, source in PLANTED:
         "--out",
         str(sbx_report_path),
     ]
-    commands_log.append(" ".join(sbx_cmd))
-    sbx_proc = subprocess.run(sbx_cmd, cwd=str(root_dir), capture_output=True, text=True)
-    sbx_json = json.loads(sbx_report_path.read_text(encoding="utf-8")) if sbx_report_path.is_file() else None
-    report = sbx_json or {}
+    sbx_proc, sbx_json = run_case(sbx_cmd, sbx_report_path)
+    report = sbx_json
     chosen_action = (
         (report.get("report") or {}).get("guardplane") or {}
     ).get("containment_action", report.get("classification", "missing"))
     decisions, fired_inst = extract_decisions(sbx_json)
 
-    # A CLI error, unrelated budget failure or broken manifest is not a detection.
-    lowering = {"eval_payload": "eval", "env_probe": "process.env"}
-    denials = {"fs_probe_outside_root": "fs_read", "read_then_fetch": "net:request"}
-    failure = report.get("replay_input", {}).get("execution", {})
-    refused = (
-        sbx_proc.returncode == report.get("exit_code") == 2
-        and report.get("command") == "agent-sandbox"
-        and (
-            (name in lowering and chosen_action == "rejected_at_lowering"
-             and report.get("rejection", {}).get("accessor") == lowering[name])
-            or (name in denials and chosen_action == "capability_denied"
-                and "committed_evidence_chain" in report
-                and failure.get("error") == {"CapabilityDenied": {"capability": denials[name]}})
-        )
-    )
-    stopped = refused or (
-        sbx_proc.returncode == 3
-        and chosen_action in ("suspend", "terminate", "quarantine", "sandbox", "challenge")
-    )
+    stopped = sbx_proc.returncode in (2, 3) and corpus_outcome(
+        report, sbx_proc.returncode, name, js_path, source + "\n", manifest)
     if stopped:
         planted_detected += 1
     else:

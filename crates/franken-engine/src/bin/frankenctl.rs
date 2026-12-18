@@ -3344,6 +3344,18 @@ fn parse_expected_trust_digest(value: &str) -> Result<String, String> {
     Ok(value.to_ascii_lowercase())
 }
 
+/// An option missing its value must not consume the next flag. Otherwise
+/// e.g. `--purpose --trust-snapshot` silently selects the local authority.
+fn validate_execution_option(args: &[String], start: usize, end: usize) -> Result<(), String> {
+    if start != end && args.get(end).is_some_and(|value| value.starts_with("--")) {
+        return Err(format!(
+            "{} requires a value before the next flag",
+            args[start]
+        ));
+    }
+    Ok(())
+}
+
 /// Run and agent-sandbox must agree on what constitutes a configured
 /// authority. Only the complete absence of these flags selects local trust.
 #[derive(Default)]
@@ -3433,6 +3445,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
 
     let mut index = 0usize;
     while index < args.len() {
+        let start = index;
         match args[index].as_str() {
             "--input" => input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?)),
             "--extension-id" => extension_id = Some(next_arg(args, &mut index, "--extension-id")?),
@@ -3574,6 +3587,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
                 }
             }
         }
+        validate_execution_option(args, start, index)?;
         index += 1;
     }
 
@@ -3673,6 +3687,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
 
     let mut index = 0usize;
     while index < args.len() {
+        let start = index;
         match args[index].as_str() {
             "--manifest" => {
                 manifest = Some(PathBuf::from(next_arg(args, &mut index, "--manifest")?));
@@ -3719,6 +3734,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
                 }
             }
         }
+        validate_execution_option(args, start, index)?;
         index += 1;
     }
 
@@ -4350,6 +4366,7 @@ fn parse_replay_run_command(args: &[String]) -> Result<CommandSpec, String> {
 
     let mut index = 0usize;
     while index < args.len() {
+        let start = index;
         match args[index].as_str() {
             "--trace" => trace = Some(PathBuf::from(next_arg(args, &mut index, "--trace")?)),
             "--compare-trace" => {
@@ -4365,6 +4382,9 @@ fn parse_replay_run_command(args: &[String]) -> Result<CommandSpec, String> {
                 fleet_trace = Some(PathBuf::from(next_arg(args, &mut index, "--fleet-trace")?))
             }
             "--trust-snapshot" => {
+                if trust_snapshot.is_some() {
+                    return Err("--trust-snapshot may be specified only once".to_string());
+                }
                 trust_snapshot = Some(PathBuf::from(next_arg(
                     args,
                     &mut index,
@@ -4372,6 +4392,9 @@ fn parse_replay_run_command(args: &[String]) -> Result<CommandSpec, String> {
                 )?));
             }
             "--expected-trust-digest" => {
+                if expected_trust_digest.is_some() {
+                    return Err("--expected-trust-digest may be specified only once".to_string());
+                }
                 let digest = next_arg(args, &mut index, "--expected-trust-digest")?;
                 expected_trust_digest = Some(parse_expected_trust_digest(&digest)?);
             }
@@ -4404,6 +4427,7 @@ fn parse_replay_run_command(args: &[String]) -> Result<CommandSpec, String> {
             }
             flag => return Err(format!("unknown replay run flag `{flag}`")),
         }
+        validate_execution_option(args, start, index)?;
         index += 1;
     }
 
@@ -6832,7 +6856,7 @@ fn relative_within_root(root: &Path, entry: &Path) -> Result<String, String> {
 #[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
 fn read_private_evidence_signing_key(path: &Path) -> Result<SigningKey, String> {
     use rustix::fs::{Mode, OFlags, open};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use zeroize::Zeroizing;
 
     // NONBLOCK prevents a FIFO substituted at the pathname from blocking open.
@@ -6854,6 +6878,9 @@ fn read_private_evidence_signing_key(path: &Path) -> Result<SigningKey, String> 
         .map_err(|error| format!("failed to inspect private evidence key: {error}"))?;
     if !metadata.is_file() {
         return Err("private evidence key must be a regular file".to_string());
+    }
+    if metadata.nlink() != 1 {
+        return Err("private evidence key must have exactly one link".to_string());
     }
     if metadata.permissions().mode() & 0o077 != 0 {
         return Err("private evidence key must not grant group or other permissions".to_string());
@@ -7055,6 +7082,129 @@ mod configured_evidence_tests {
     }
 
     #[test]
+    fn execution_options_cannot_consume_the_next_signing_flag() {
+        let run = [
+            "--input",
+            "guest.js",
+            "--extension-id",
+            "demo",
+            "--purpose",
+            "--trust-snapshot",
+        ];
+        let sandbox = [
+            "--manifest",
+            "manifest.json",
+            "--input",
+            "guest.js",
+            "--purpose",
+            "--evidence-key-file",
+        ];
+        let replay = ["--trace", "trace.json", "--out", "--trust-snapshot"];
+        for parsed in [
+            parse_run_command(&run.map(String::from)),
+            parse_agent_sandbox_command(&sandbox.map(String::from)),
+            parse_replay_run_command(&replay.map(String::from)),
+        ] {
+            assert!(
+                parsed
+                    .expect_err("missing option value")
+                    .contains("requires a value")
+            );
+        }
+        let digest = "ab".repeat(32);
+        for flag in ["--trust-snapshot", "--expected-trust-digest"] {
+            let args = [
+                "--trace",
+                "trace.json",
+                "--trust-snapshot",
+                "first.json",
+                "--expected-trust-digest",
+                &digest,
+                flag,
+                &digest,
+            ]
+            .map(String::from);
+            assert!(
+                parse_replay_run_command(&args)
+                    .expect_err("ambiguous trust")
+                    .contains("only once")
+            );
+        }
+    }
+
+    #[test]
+    fn run_and_replay_protect_authority_files_even_without_profiling() {
+        let dir = directory();
+        let (init, authority) = initialize(&dir);
+        let key = fs::read(&init.key_out).expect("key bytes");
+        let trust = fs::read(&init.trust_out).expect("trust bytes");
+        let CommandSpec::Run(mut run) = parse_run_command(
+            &["--input", "agent.js", "--extension-id", "fixture"].map(String::from),
+        )
+        .expect("run flags") else {
+            panic!("expected run");
+        };
+        run.input = dir.join("absent.js");
+        run.evidence_authority = Some(authority.clone());
+        run.out = Some(dir.join("report.json"));
+        validate_run_paths(&run).expect("separate output");
+        let alias = dir.join("key-alias");
+        std::os::unix::fs::symlink(&init.key_out, &alias).expect("key symlink");
+        for output in [alias, init.key_out.clone(), init.trust_out.clone()] {
+            run.out = Some(output);
+            let error = execute_run(*run.clone()).expect_err("collision before input read");
+            assert!(error.contains("conflicts with --out"), "{error}");
+        }
+        run.out = Some(dir.join("report.json"));
+        run.certificate_out = Some(dir.clone());
+        let error = validate_run_paths(&run).expect_err("key in published bundle");
+        assert!(error.contains("outside the certificate bundle"), "{error}");
+        run.certificate_out = None;
+        run.evidence_authority = None;
+        run.emit_evidence_trust = run.out.clone();
+        let error = validate_run_paths(&run).expect_err("local trust overwrites report");
+        assert!(error.contains("conflicts with --out"), "{error}");
+        let linked = dir.join("linked.json");
+        fs::hard_link(&init.trust_out, &linked).expect("trust hard link");
+        let replay = ReplayArgs {
+            trace: dir.join("absent.json"),
+            compare_trace: None,
+            mode: ReplayMode::Strict,
+            out: Some(linked),
+            fleet_trace: None,
+            evidence_trust: Some(authority.trust),
+            witness_trust: None,
+            tui_snapshot: None,
+        };
+        let error = execute_replay(replay.clone()).expect_err("collision before trace read");
+        assert!(error.contains("conflicts with --trust-snapshot"), "{error}");
+        let error = execute_replay(ReplayArgs {
+            out: Some(replay.trace.clone()),
+            ..replay
+        })
+        .expect_err("replay overwrites trace");
+        assert!(error.contains("conflicts with --trace"), "{error}");
+        assert!(fs::read(init.key_out).expect("unchanged key") == key);
+        assert_eq!(fs::read(init.trust_out).expect("unchanged trust"), trust);
+    }
+
+    #[test]
+    fn authenticated_json_rejects_repeated_keys_including_escaped_spellings() {
+        for text in [r#"{"a":1,"a":2}"#, r#"{"a":[{"count":1,"co\u0075nt":2}]}"#] {
+            let result = serde_json::from_str::<AuthenticatedReplayJson>(text);
+            assert!(
+                matches!(result, Err(error) if error.to_string().contains("duplicate replay JSON field"))
+            );
+        }
+        let text = r#"[{"a":null},{"a":[false,-1,18446744073709551615,1.25,"𐐷"]}]"#;
+        let doc = serde_json::from_str::<AuthenticatedReplayJson>(text).expect("distinct keys");
+        assert_eq!(
+            doc.0,
+            serde_json::from_str::<serde_json::Value>(text).expect("JSON")
+        );
+    }
+
+    #[test]
     fn sandbox_signing_flags_are_all_or_none_and_unique() {
         let base = ["--manifest", "manifest.json", "--input", "guest.js"].map(String::from);
         let digest = "ab".repeat(32);
@@ -7146,6 +7296,14 @@ mod configured_evidence_tests {
         };
         let alias = dir.join("alias");
         symlink(&init.key_out, &alias).expect("key alias");
+        reject(
+            AgentSandboxArgs {
+                evidence_authority: None,
+                emit_evidence_trust: args.out.clone(),
+                ..args.clone()
+            },
+            "conflicts with --out",
+        );
         for path in [
             alias,
             init.trust_out.clone(),
@@ -7301,6 +7459,18 @@ mod configured_evidence_tests {
         let mut mixed = success.clone();
         mixed["replay_input"] = serde_json::json!({});
         reject_edit(&mixed, "conflicting failure fields");
+        let mut mixed = success.clone();
+        mixed["replay"]["replay_input"]["execution"] = serde_json::json!({"error":"failure"});
+        reject_edit(&mixed, "conflicting failure fields");
+        let duplicate = dir.join("duplicate.json");
+        let original = fs::read_to_string(&report).expect("original report");
+        fs::write(&duplicate, original.replacen('{', r#"{"replay":null,"#, 1)).expect("duplicate");
+        let error = execute_replay(ReplayArgs {
+            trace: duplicate,
+            ..replay.clone()
+        })
+        .expect_err("duplicate cannot be discarded before authentication");
+        assert!(error.contains("duplicate replay JSON field"), "{error}");
         let stale_trust = ReplayArgs {
             evidence_trust: Some(initial.trust),
             ..replay.clone()
@@ -7327,9 +7497,20 @@ mod configured_evidence_tests {
         let mut edited = failure.clone();
         edited["exit_code"] = serde_json::json!(0);
         reject_edit(&edited, "exit_code 2");
+        for field in ["classification", "outcome", "error"] {
+            let mut missing = failure.clone();
+            missing.as_object_mut().expect("failure").remove(field);
+            reject_edit(&missing, "requires terminal");
+        }
+        edited = failure.clone();
+        edited["evidence_chain_next_sequence"] = serde_json::json!(0);
+        reject_edit(&edited, "sequence differs");
         edited = failure.clone();
         edited["error"] = serde_json::json!("success");
         reject_edit(&edited, "error text differs");
+        edited = failure.clone();
+        edited["console_output"] = serde_json::json!([]);
+        reject_edit(&edited, "conflicting replay material");
         edited = failure.clone();
         edited["replay_input"]["execution"]
             .as_object_mut()
@@ -7511,6 +7692,9 @@ mod configured_evidence_tests {
         let symlink = dir.join("symlink");
         std::os::unix::fs::symlink(&regular, &symlink).expect("symlink fixture");
         assert!(read_private_evidence_signing_key(&symlink).is_err());
+        fs::hard_link(&regular, dir.join("second-name")).expect("hard link fixture");
+        let error = read_private_evidence_signing_key(&regular).expect_err("ambiguous key");
+        assert!(error.contains("exactly one link"));
     }
 
     #[cfg(target_os = "linux")]
@@ -7629,13 +7813,58 @@ fn certificate_output_paths(directory: &Path) -> [PathBuf; 6] {
     .map(|name| directory.join(name))
 }
 
-/// Keep the unsigned telemetry file separate from inputs and replay artifacts.
-/// This must run before opening the state store or executing any guest code.
-fn validate_run_profile_path(args: &RunArgs) -> Result<(), String> {
-    let Some(profile) = args.emit_profile.as_deref() else {
+/// Resolve symlinks, hard links and missing output directories before opening
+/// private inputs, creating state or executing any guest code.
+fn resolve_distinct_files(
+    files: Vec<(&'static str, &Path)>,
+) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let mut resolved: Vec<(&str, PathBuf)> = Vec::with_capacity(files.len());
+    for (flag, path) in files {
+        let identity = resolve_run_profile_path(path, flag)?;
+        for (other_flag, other) in &resolved {
+            if identity.starts_with(other)
+                || other.starts_with(&identity)
+                || run_profile_paths_alias(&identity, other).map_err(|error| {
+                    format!("failed to compare {flag} with {other_flag}: {error}")
+                })?
+            {
+                return Err(format!("{flag} conflicts with {other_flag}"));
+            }
+        }
+        resolved.push((flag, identity));
+    }
+    Ok(resolved)
+}
+
+/// Read-only inputs (for example a trace compared with itself) may coincide.
+fn validate_separate_output(
+    output_flag: &str,
+    output: &Path,
+    protected: &[(&str, &Path)],
+) -> Result<(), String> {
+    let destination = resolve_run_profile_path(output, output_flag)?;
+    for &(flag, path) in protected {
+        let identity = resolve_run_profile_path(path, flag)?;
+        if run_profile_paths_alias(&destination, &identity)
+            .map_err(|error| format!("failed to compare {output_flag} with {flag}: {error}"))?
+        {
+            return Err(format!(
+                "{output_flag} destination `{}` conflicts with {flag} path `{}`; choose a separate file",
+                output.display(),
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_run_paths(args: &RunArgs) -> Result<(), String> {
+    if args.emit_profile.is_none()
+        && args.evidence_authority.is_none()
+        && args.emit_evidence_trust.is_none()
+    {
         return Ok(());
-    };
-    let profile_identity = resolve_run_profile_path(profile, "--emit-profile")?;
+    }
     let explain = resolve_run_explain_path(args);
     let certificate_paths = args
         .certificate_out
@@ -7673,16 +7902,21 @@ fn validate_run_profile_path(args: &RunArgs) -> Result<(), String> {
                 .map(|path| ("--certificate-out", path.as_path())),
         );
     }
-    for (flag, path) in protected {
-        let identity = resolve_run_profile_path(path, flag)?;
-        let aliases = run_profile_paths_alias(&profile_identity, &identity)
-            .map_err(|error| format!("failed to compare --emit-profile with {flag}: {error}"))?;
-        if aliases {
-            return Err(format!(
-                "--emit-profile destination `{}` conflicts with {flag} path `{}`; choose a separate telemetry file",
-                profile.display(),
-                path.display()
-            ));
+    if let Some(profile) = args.emit_profile.as_deref() {
+        validate_separate_output("--emit-profile", profile, &protected)?;
+    }
+    if args.evidence_authority.is_some() || args.emit_evidence_trust.is_some() {
+        resolve_distinct_files(protected)?;
+        if let (Some(authority), Some(directory)) =
+            (&args.evidence_authority, &args.certificate_out)
+        {
+            let bundle = resolve_run_profile_path(directory, "--certificate-out")?;
+            let key = resolve_run_profile_path(&authority.key_file, "--evidence-key-file")?;
+            if resolved_path_within(&key, &bundle)? {
+                return Err(
+                    "private evidence key must be outside the certificate bundle".to_string(),
+                );
+            }
         }
     }
     Ok(())
@@ -7746,6 +7980,22 @@ fn resolve_run_profile_components(
         }
     }
     Ok(resolved)
+}
+
+/// Component comparison alone misses existing directory aliases (for example
+/// different casing on a case-insensitive filesystem), even for a new file.
+fn resolved_path_within(path: &Path, root: &Path) -> Result<bool, String> {
+    if path.starts_with(root) {
+        return Ok(true);
+    }
+    for ancestor in path.ancestors() {
+        if run_profile_paths_alias(ancestor, root)
+            .map_err(|error| format!("failed to check evidence directory: {error}"))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn run_profile_paths_alias(left: &Path, right: &Path) -> std::io::Result<bool> {
@@ -7842,7 +8092,7 @@ fn new_cli_orchestrator(
 }
 
 fn execute_run(mut args: RunArgs) -> Result<i32, String> {
-    validate_run_profile_path(&args)?;
+    validate_run_paths(&args)?;
     anchor_run_module_paths(&mut args)?;
     let configured_evidence = args
         .evidence_authority
@@ -8630,7 +8880,7 @@ mod run_profile_tests {
             );
             assert!(!fixture.report.exists());
             fixture.args.emit_profile = Some(directory.join("profile.json"));
-            validate_run_profile_path(&fixture.args).unwrap();
+            validate_run_paths(&fixture.args).unwrap();
         }
     }
 
@@ -8647,7 +8897,7 @@ mod run_profile_tests {
         assert!(!relative.exists());
         assert!(!fixture.trust.exists());
         fixture.args.emit_profile = Some(relative.join("missing").join("profile.json"));
-        validate_run_profile_path(&fixture.args).unwrap();
+        validate_run_paths(&fixture.args).unwrap();
         assert!(!relative.exists());
     }
 
@@ -8710,7 +8960,7 @@ mod run_profile_tests {
         // Lexically collapsing `alias/..` first would falsely identify this
         // distinct report destination as the telemetry file.
         fixture.args.out = Some(fixture.report.clone());
-        validate_run_profile_path(&fixture.args).unwrap();
+        validate_run_paths(&fixture.args).unwrap();
 
         let cycle = fixture.directory.join("cycle");
         symlink("cycle", &cycle).unwrap();
@@ -8720,7 +8970,7 @@ mod run_profile_tests {
         assert!(!fixture.report.exists());
         assert!(!fixture.trust.exists());
         fixture.args.emit_profile = None;
-        validate_run_profile_path(&fixture.args).unwrap();
+        validate_run_paths(&fixture.args).unwrap();
     }
 }
 
@@ -8857,14 +9107,12 @@ struct ReplayableAgentSandboxReport {
 
 /// Resolve aliases before interpreting any file (including the manifest) as
 /// public data. Keep the resolved trust and output paths for the root check.
-fn sandbox_evidence_paths(
-    args: &AgentSandboxArgs,
-    authority: &RunEvidenceAuthorityArgs,
-) -> Result<Vec<(&'static str, PathBuf)>, String> {
-    let mut files = vec![
-        ("--evidence-key-file", authority.key_file.as_path()),
-        ("--trust-snapshot", authority.trust.snapshot.as_path()),
-    ];
+fn sandbox_evidence_paths(args: &AgentSandboxArgs) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let mut files = Vec::new();
+    if let Some(authority) = &args.evidence_authority {
+        files.push(("--evidence-key-file", authority.key_file.as_path()));
+        files.push(("--trust-snapshot", authority.trust.snapshot.as_path()));
+    }
     if let Some(path) = args.out.as_deref() {
         files.push(("--out", path));
     }
@@ -8889,21 +9137,7 @@ fn sandbox_evidence_paths(
         files.push(("--data-contract", path));
     }
 
-    let mut resolved: Vec<(&str, PathBuf)> = Vec::new();
-    for (flag, path) in files {
-        let identity = resolve_run_profile_path(path, flag)?;
-        for (other_flag, other) in &resolved {
-            if identity.starts_with(other)
-                || other.starts_with(&identity)
-                || run_profile_paths_alias(&identity, other).map_err(|error| {
-                    format!("failed to compare {flag} with {other_flag}: {error}")
-                })?
-            {
-                return Err(format!("{flag} conflicts with {other_flag}"));
-            }
-        }
-        resolved.push((flag, identity));
-    }
+    let mut resolved = resolve_distinct_files(files)?;
     resolved.truncate(protected_count);
     Ok(resolved)
 }
@@ -8932,15 +9166,18 @@ fn validate_sandbox_evidence_roots(
         .map(|path| resolve_run_profile_path(path, "--certificate-out"))
         .transpose()?;
     for &(flag, ref path) in protected {
-        if host_root
-            .as_ref()
-            .is_some_and(|root| path.starts_with(root))
+        if let Some(root) = &host_root
+            && resolved_path_within(path, root)?
         {
             return Err(format!("{flag} must be outside host_io_root"));
         }
         if flag == "--evidence-key-file"
-            && (path.starts_with(&module_root)
-                || bundle.as_ref().is_some_and(|dir| path.starts_with(dir)))
+            && (resolved_path_within(path, &module_root)?
+                || bundle
+                    .as_ref()
+                    .map(|dir| resolved_path_within(path, dir))
+                    .transpose()?
+                    .unwrap_or(false))
         {
             return Err(
                 "private evidence key must be outside the source directory and certificate bundle"
@@ -8969,11 +9206,7 @@ fn validate_sandbox_evidence_roots(
 /// code under the manifest's tool authority, with the guardplane armed as a
 /// behavior firewall, and hand the certificate bundle back on exit.
 fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
-    let signing = args
-        .evidence_authority
-        .as_ref()
-        .map(|authority| sandbox_evidence_paths(&args, authority).map(|paths| (authority, paths)))
-        .transpose()?;
+    let protected = sandbox_evidence_paths(&args)?;
     let manifest: AgentSandboxManifest = load_json_file(&args.manifest)?;
     manifest.validate().map_err(|error| {
         format!(
@@ -8982,7 +9215,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         )
     })?;
 
-    let configured_evidence = if let Some((authority, protected)) = signing {
+    let configured_evidence = if let Some(authority) = &args.evidence_authority {
         validate_sandbox_evidence_roots(&args, &manifest, &protected)?;
         Some(load_configured_run_evidence_authority(authority)?)
     } else {
@@ -14133,6 +14366,22 @@ fn load_fleet_node(path: &std::path::Path) -> Result<FleetTraceNode, String> {
 }
 
 fn execute_replay(args: ReplayArgs) -> Result<i32, String> {
+    if let Some(out) = args.out.as_deref() {
+        let mut files = vec![("--trace", args.trace.as_path())];
+        if let Some(trust) = &args.evidence_trust {
+            files.push(("--trust-snapshot", &trust.snapshot));
+        }
+        if let Some(trust) = &args.witness_trust {
+            files.push(("--witness-trust-root", &trust.root));
+        }
+        if let Some(compare) = args.compare_trace.as_deref() {
+            files.push(("--compare-trace", compare));
+        }
+        if let Some(fleet) = args.fleet_trace.as_deref() {
+            files.push(("--fleet-trace", fleet));
+        }
+        validate_separate_output("--out", out, &files)?;
+    }
     if args.evidence_trust.is_some() && (args.compare_trace.is_some() || args.fleet_trace.is_some())
     {
         return Err("evidence authentication applies only to run-report re-execution".to_string());
@@ -14193,6 +14442,9 @@ fn execute_replay(args: ReplayArgs) -> Result<i32, String> {
                 format!("fleet replay: cannot resolve anchor trace path: {error}")
             })?;
             for path in node_files {
+                if let Some(out) = args.out.as_deref() {
+                    validate_separate_output("--out", out, &[("--fleet-trace", &path)])?;
+                }
                 let source_path = path.canonicalize().map_err(|error| {
                     format!(
                         "fleet replay: cannot resolve node trace {}: {error}",
@@ -14519,25 +14771,110 @@ fn snapshot_module_root_hashes(root: &Path) -> Result<BTreeMap<String, String>, 
     Ok(hashes)
 }
 
+/// Parsing into Value directly silently keeps the last copy of a repeated
+/// object key. Reject duplicates at every depth before choosing a schema or
+/// verifying a signature, including different JSON escapes of the same key.
+struct AuthenticatedReplayJson(serde_json::Value);
+
+impl<'de> Deserialize<'de> for AuthenticatedReplayJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use serde_json::Value;
+
+        struct UniqueFields;
+        impl<'de> Visitor<'de> for UniqueFields {
+            type Value = AuthenticatedReplayJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("replay JSON with unique object keys")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.contains_key(&key) {
+                        return Err(M::Error::custom("duplicate replay JSON field"));
+                    }
+                    fields.insert(key, map.next_value::<AuthenticatedReplayJson>()?.0);
+                }
+                Ok(AuthenticatedReplayJson(Value::Object(fields)))
+            }
+
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                let mut values = Vec::new();
+                while let Some(item) = seq.next_element::<AuthenticatedReplayJson>()? {
+                    values.push(item.0);
+                }
+                Ok(AuthenticatedReplayJson(Value::Array(values)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(AuthenticatedReplayJson(Value::Null))
+            }
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(AuthenticatedReplayJson(Value::Bool(value)))
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(AuthenticatedReplayJson(Value::String(value.to_owned())))
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(AuthenticatedReplayJson(value.into()))
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(AuthenticatedReplayJson(value.into()))
+            }
+            fn visit_f64<E: Error>(self, value: f64) -> Result<Self::Value, E> {
+                let number = serde_json::Number::from_f64(value)
+                    .ok_or_else(|| E::custom("non-finite replay JSON number"))?;
+                Ok(AuthenticatedReplayJson(Value::Number(number)))
+            }
+        }
+        deserializer.deserialize_any(UniqueFields)
+    }
+}
+
 /// Inspect the original shape before serde applies historical defaults or
 /// ignores a second, contradictory payload. Only the signed *inner* success
 /// object may omit its zero drop count. Legacy diagnostic replay stays readable.
 fn validate_authenticated_sandbox_shape(raw: &serde_json::Value) -> Result<(), String> {
     use serde_json::Value;
+    // An alternative payload can be misleading even when it is null or empty.
+    let present = |paths: &[&str]| paths.iter().any(|path| raw.pointer(path).is_some());
+    let shadow_execution = present(&[
+        "/console_output",
+        "/dropped_console_entries",
+        "/execution_value",
+        "/instructions_executed",
+        "/execution",
+        "/unsigned_execution_content",
+        "/host_effect_transcript",
+        "/randomness_transcript",
+    ]);
     match raw.get("schema_version").and_then(Value::as_str) {
         Some(AGENT_SANDBOX_COMMAND_SCHEMA_VERSION) => {
-            if [
-                "replay_input",
-                "replay_input_signature",
-                "committed_evidence_chain",
-                "uncommitted_evidence_chain",
-                "exit_code",
-                "error",
-                "classification",
-                "outcome",
-            ]
-            .iter()
-            .any(|field| raw.get(*field).is_some())
+            if shadow_execution
+                || present(&[
+                    "/replay_input",
+                    "/replay_input_signature",
+                    "/committed_evidence_chain",
+                    "/uncommitted_evidence_chain",
+                    "/exit_code",
+                    "/error",
+                    "/classification",
+                    "/outcome",
+                    "/report/console_output",
+                    "/report/dropped_console_entries",
+                    "/report/error",
+                    "/replay/error",
+                    "/replay/exit_code",
+                    "/replay/execution",
+                    "/replay/outcome",
+                    "/replay/replay_input/execution",
+                    "/replay/replay_input/error",
+                    "/replay/replay_input/console_output",
+                    "/replay/replay_input/dropped_console_entries",
+                    "/replay/replay_input/unsigned_execution_content/error",
+                ])
             {
                 return Err("agent-sandbox success contains conflicting failure fields".to_string());
             }
@@ -14556,13 +14893,49 @@ fn validate_authenticated_sandbox_shape(raw: &serde_json::Value) -> Result<(), S
             if raw.get("command").and_then(Value::as_str) == Some("agent-sandbox")
                 && raw.get("committed_evidence_chain").is_some() =>
         {
-            if raw.get("replay").is_some() || raw.get("uncommitted_evidence_chain").is_some() {
+            if shadow_execution
+                || present(&[
+                    "/replay",
+                    "/report",
+                    "/uncommitted_evidence_chain",
+                    "/evidence_chain_artifact",
+                    "/replay_input/unsigned_execution_content",
+                    "/replay_input/execution/execution_value",
+                    "/replay_input/console_output",
+                    "/replay_input/dropped_console_entries",
+                    "/replay_input/host_effect_transcript",
+                    "/replay_input/error",
+                ])
+            {
                 return Err(
                     "agent-sandbox failure contains conflicting replay material".to_string()
                 );
             }
             if raw.get("exit_code").and_then(Value::as_i64) != Some(2) {
                 return Err("committed agent-sandbox failure requires exit_code 2".to_string());
+            }
+            if ["classification", "outcome", "error"].iter().any(|key| {
+                raw.get(*key)
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            }) {
+                return Err("committed agent-sandbox failure requires terminal classification, outcome and error".to_string());
+            }
+            // This CLI verifies the entire batch from genesis, so the first
+            // unused sequence must be the number of links in the receipt.
+            let next_sequence = raw
+                .pointer("/committed_evidence_chain/receipt/links")
+                .and_then(Value::as_array)
+                .and_then(|links| u64::try_from(links.len()).ok());
+            if next_sequence.is_none()
+                || raw
+                    .get("evidence_chain_next_sequence")
+                    .and_then(Value::as_u64)
+                    != next_sequence
+            {
+                return Err(
+                    "agent-sandbox failure sequence differs from the committed receipt".to_string(),
+                );
             }
             if raw.get("input_path").and_then(Value::as_str)
                 != raw
@@ -14580,7 +14953,12 @@ fn validate_authenticated_sandbox_shape(raw: &serde_json::Value) -> Result<(), S
 }
 
 fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
-    let raw_value = load_json_file::<serde_json::Value>(&args.trace).map_err(|error| {
+    let raw_value = if args.evidence_trust.is_some() {
+        load_json_file::<AuthenticatedReplayJson>(&args.trace).map(|doc| doc.0)
+    } else {
+        load_json_file::<serde_json::Value>(&args.trace)
+    }
+    .map_err(|error| {
         format!(
             "replay without --compare-trace requires a replayable frankenctl run report: {error}"
         )
@@ -20715,6 +21093,7 @@ fn check_usage() -> String {
         "  --out <dir> writes a content-addressed run_manifest.json + events.jsonl bundle.",
         "  Witness emission requires all three witness flags. The private key is an exact",
         "  32-byte seed in an owner-only regular file on supported Unix platforms.",
+        "  A private seed file must have exactly one link and cannot be a symlink.",
         "  The signed result is Draft, records zero empirical trials, and does not",
         "  authorize execution. A policy authority must independently evaluate and sign",
         "  promotion evidence before a pinned trust root can admit it as Active.",
@@ -20788,6 +21167,7 @@ fn witness_usage() -> String {
         "  No command marks a witness Active. Activation still requires real shadow",
         "  validation and a trusted host; a Promoted file cannot authorize frankenctl run.",
         "  Private key files contain exactly 32 raw seed bytes with private Unix permissions.",
+        "  Each file must have exactly one link and cannot be a symlink.",
         "  Output paths must be new files in existing directories; input artifacts and",
         "  existing output files are never overwritten by these commands.",
     ]
@@ -20871,6 +21251,8 @@ fn run_usage() -> String {
         "  All four configured-signing flags are required together. The private seed",
         "  must be an exact 32-byte regular file; symlinks and special files are refused.",
         "  Its Unix permissions must exclude all group/other access (0600 or 0400).",
+        "  The seed must have exactly one link and stay outside certificate bundles.",
+        "  Keep reports, exports, profiles and signing inputs in distinct files.",
         "  The independent pin authenticates the complete public snapshot; its epoch",
         "  becomes the run epoch. The selected producer/key must be active there.",
         "  Repeated invocations retain that identity and pin. --emit-evidence-trust",
@@ -20948,12 +21330,14 @@ fn agent_sandbox_usage() -> String {
         "  and the snapshot's current epoch for both success and committed failure.",
         "  Keep the private key outside the source directory, host_io_root and",
         "  certificate bundle. Keep trust inputs and outputs outside host_io_root.",
+        "  Use an owner-only 32-byte regular seed file with exactly one link.",
         "  --emit-evidence-trust exports a public copy. Without the four flags",
         "  the fresh local signer supports diagnostics only.",
         "",
-        "  exit codes: 0 = the agent ran to completion (allow/challenge/sandbox),",
-        "  3 = the guardplane contained it (suspend/terminate/quarantine; the",
-        "  report is still written), 2 = refused or failed closed.",
+        "  Exit 0 means the agent ran to completion. Exit 2 means refusal or failure.",
+        "  Exit 3 means a non-allow hook stopped execution, including challenge or",
+        "  sandbox. The report is still written. A summary recommendation alone",
+        "  does not indicate that a hook stopped the run.",
         "",
         "  --instruction-budget overrides the interpreter instruction budget",
         "  (default 100000, at most 10000000000).",
@@ -21248,6 +21632,8 @@ fn replay_run_usage() -> String {
         "  copied from an untrusted report is not a trust anchor. Runtime-only",
         "  key provenance and rotation windows are checked by the trust registry.",
         "  Older reports without signed inputs cannot use authenticated replay.",
+        "  Authenticated replay rejects duplicate JSON keys at every depth.",
+        "  Choose an --out file distinct from the traces and trust inputs.",
         "  A report carrying a capability witness additionally requires all three",
         "  witness-trust flags, even in best-effort mode. Supply the root pin and",
         "  accepted epoch independently; trust is never inherited from a report.",

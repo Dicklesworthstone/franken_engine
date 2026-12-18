@@ -156,11 +156,34 @@ run_check() {
     run_rch cargo check -p frankenengine-engine --bin franken_ifc_conformance_runner
 }
 
+run_ifc_interpreter_tests() {
+  local test_name log_path
+  local -a tests=(
+    configured_evidence_tests::sandbox_replays_actual_ifc_checks_and_rejects_an_edited_denial
+    configured_evidence_tests::sandbox_network_timing_denial_is_signed_and_replayed_before_connect
+    baseline_interpreter::tests_regressions_and_ifc::ifc_taint_closures_rc_c1::network_timing_survives_reconvergence_and_return_in_both_lanes
+    baseline_interpreter::tests_regressions_and_ifc::ifc_taint_closures_rc_c1::network_timing_joins_custom_labels_and_accounts_for_retained_names
+  )
+  local -a command=(cargo test -p frankenengine-engine --lib --bin frankenctl --
+    --exact --color never --format pretty "${tests[@]}")
+  run_step "${command[*]}" run_rch "${command[@]}" || return 1
+  # A renamed or filtered test in one target must not be hidden by
+  # the passing summary of the other target.
+  log_path="${command_logs[$(( ${#command_logs[@]} - 1 ))]}"
+  for test_name in "${tests[@]}"; do
+    if ! grep -Fxq "test $test_name ... ok" "$log_path"; then
+      failed_command="missing passing IFC regression $test_name"
+      failed_log_path="$log_path"
+      echo "$failed_command" >&2
+      return 1
+    fi
+  done
+}
+
 run_test() {
   run_step "python3 -B -m unittest scripts.tests.test_ifc_release_gate" \
     python3 -B -m unittest scripts.tests.test_ifc_release_gate
-  run_step "cargo test -p frankenengine-engine --bin frankenctl configured_evidence_tests::sandbox_replays_actual_ifc_checks_and_rejects_an_edited_denial -- --exact" \
-    run_rch cargo test -p frankenengine-engine --bin frankenctl configured_evidence_tests::sandbox_replays_actual_ifc_checks_and_rejects_an_edited_denial -- --exact
+  run_ifc_interpreter_tests
   run_step "cargo test -p frankenengine-engine --bin franken_ifc_conformance_runner" \
     run_rch cargo test -p frankenengine-engine --bin franken_ifc_conformance_runner
   run_step "cargo test -p frankenengine-engine --test ifc_release_gate" \

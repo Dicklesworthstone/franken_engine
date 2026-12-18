@@ -21178,6 +21178,10 @@ pub struct InterpreterCore {
     active_inline_callback_context_label: Option<Label>,
     /// Post-dominator implicit-flow PC-label stack (`g2vrp.8`).
     pc_label_stack: Vec<PcLabelFrame>,
+    /// A peer can observe when an outgoing request arrives even if its
+    /// bytes are public. Keep branch history for the entire execution,
+    /// outside restorable module, callback and suspended activation frames.
+    network_timing_label: Label,
     /// Bounded cache of immediate post-dominator tables keyed by the
     /// deterministic CFG control-flow fingerprint of the `Ir3Module`
     /// (immune to heap-pointer reuse across transient modules).

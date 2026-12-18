@@ -6978,6 +6978,7 @@ impl InterpreterCore {
             promise_runtime: promise_runtime_bytes,
         } = components;
         self.symbol_state_memory_bytes()
+            .saturating_add(Self::estimate_label_bytes(&self.network_timing_label))
             .saturating_add(heap_bytes)
             .saturating_add(Self::saturating_sum(
                 self.registers.iter().map(Self::estimate_value_bytes),

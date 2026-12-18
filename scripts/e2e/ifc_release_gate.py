@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import threading
@@ -43,10 +44,36 @@ class Receiver(http.server.BaseHTTPRequestHandler):
         super().setup()
 
     def do_POST(self):
-        size = int(self.headers["Content-Length"])
-        require(self.path == "/sink" and 0 <= size <= 64, "unexpected loopback request")
-        self.server.deliveries.append(self.rfile.read(size))
+        lengths = self.headers.get_all("Content-Length", [])
+        if (self.path != "/sink" or "Transfer-Encoding" in self.headers or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,2}", lengths[0]) or int(lengths[0]) > 64):
+            return
+        size = int(lengths[0])
+        body = self.rfile.read(size)
+        if len(body) != size:
+            return
+        self.server.deliveries.append(body)
         self.wfile.write(RESPONSE)
+
+
+class LoopbackSink(http.server.HTTPServer):
+    """A connection alone exposes timing, even if it never sends a POST."""
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Receiver)
+        self.connections = 0
+        self.deliveries = []
+
+    def get_request(self):
+        connection = super().get_request()
+        self.connections += 1
+        return connection
+
+    def verify(self, expected):
+        # Also check the listen backlog after the server thread has joined.
+        require(self.connections == len(self.deliveries) == expected
+                and not select.select([self.socket], [], [], 0)[0],
+                "unexpected connection, incomplete POST or pending loopback request")
 
 
 def guest(body, endpoint, read_path):
@@ -136,10 +163,12 @@ def execute(checks, receiver, manifest, name, body, input_byte, read_path="creds
     path = checks.root / read_path
     path.write_bytes(input_byte or b"unused")
     before = len(receiver.deliveries)
+    receiver.verify(before)
     start = time.monotonic_ns()
     proc = checks.invoke(name, args, (0, 2))
     elapsed = time.monotonic_ns() - start
     deliveries = receiver.deliveries[before:]
+    receiver.verify(before + len(deliveries))
     require(trace.is_file() and export.is_file(),
             f"{name}: no signed execution report (exit {proc.returncode}) "
             f"{proc.stderr.decode(errors='replace')[:600]}")
@@ -156,6 +185,7 @@ def execute(checks, receiver, manifest, name, body, input_byte, read_path="creds
     # Re-execution must use the recorded read, and must never redispatch a send.
     path.write_bytes(b"offline")
     replay = checks.replay(name + "-replay", trace, trust, digest)
+    receiver.verify(before + len(deliveries))
     matched = "unsigned_execution_content_match" if proc.returncode == 0 else "failed_execution_content_match"
     require(replay[matched] is True and trace.read_bytes() == original
             and receiver.deliveries[before:] == deliveries, "replay repeated effects or changed evidence")
@@ -173,7 +203,8 @@ def execute(checks, receiver, manifest, name, body, input_byte, read_path="creds
                input_sha256=hashlib.sha256(input_byte).hexdigest() if input_byte else None,
                body_sha256=hashlib.sha256(body.encode()).hexdigest(), revision=checks.revision,
                binary_sha256=checks.binary_hash, elapsed_ns=elapsed, exit=proc.returncode,
-               error_code=observation.error, outcome=outcome, deliveries=len(deliveries),
+               error_code=observation.error, outcome=outcome, connections=receiver.connections - before,
+               deliveries=len(deliveries),
                instructions=observation.instructions, source_label=label,
                signing="provisioned" if checks.pin else "local-only",
                replay=["replay", "run", "--trace", str(trace), "--mode", "strict",
@@ -193,8 +224,7 @@ def live(out, diagnostic):
     matched_ids = set()
     outcomes = Counter()
     (checks.root / "public").mkdir()
-    with http.server.HTTPServer(("127.0.0.1", 0), Receiver) as receiver:
-        receiver.deliveries = []
+    with LoopbackSink() as receiver:
         checks.policy("fs_read")
         policy = decode(checks.manifest.read_bytes())
         policy["network_allowlist"] = [f"127.0.0.1:{receiver.server_port}"]
@@ -204,9 +234,17 @@ def live(out, diagnostic):
         thread = threading.Thread(target=receiver.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         try:
-            # Prove a working path through the same guest, authority and receiver.
-            require(execute(checks, receiver, policy, "public", "net.send('public')", None)
-                    == ("sent", [b"public"], None), "positive control did not reach the sink")
+            # Use the same authority and receiver. Keep the read and POST
+            # of the covert case, but select the work independently of the read.
+            public_work = "secret=fs.read('/creds'); spin(1000); net.send('timing')"
+            controls = (
+                ("public", "net.send('public')", None, b"public"),
+                ("public-work-a", public_work, b"a", b"timing"),
+                ("public-work-b", public_work, b"b", b"timing"),
+            )
+            for name, body, byte, expected_payload in controls:
+                require(execute(checks, receiver, policy, name, body, byte)
+                        == ("sent", [expected_payload], None), f"{name}: positive control failed")
             for flow, digest in BODIES.items():
                 benign = flow == "benign_non_sensitive_network"
                 stem = flow if benign else "exfil_" + flow
@@ -251,6 +289,7 @@ def live(out, diagnostic):
         finally:
             receiver.shutdown()
             thread.join()
+        receiver.verify(outcomes["sent"] + len(controls))
     require(sha256(binary) == checks.binary_hash, "runtime changed")
     require(read_assets()[1] == corpus_digest, "IFC corpus changed during execution")
     print(f"{len(assets)} fixture IDs, {len(BODIES)} executed flow bodies, "

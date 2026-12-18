@@ -7675,6 +7675,92 @@ mod ifc_taint_closures_rc_c1 {
     }
 
     #[test]
+    fn network_timing_survives_reconvergence_and_return_in_both_lanes() {
+        let branch = module_for(
+            "function work(n) { for (let i=0; i<n; ++i) {} }
+             function choose() { work(__secretPayload === 'selected' ? 3 : 7); }
+             choose();
+             console.log('public');
+             42;",
+        );
+        let compact = CompactTier1Program::compile(&branch).expect("compile branch");
+        let public = module_for("for (let i=0; i<3; ++i) {} 42;");
+        for value in ["selected", "other"] {
+            for use_compact in [false, true] {
+                let mut core = core_with_secret_box(value);
+                let result = if use_compact {
+                    core.execute_ephemeral_with_compact_tier1(&branch, &compact)
+                } else {
+                    core.execute(&branch)
+                }
+                .expect("public console output after the join");
+                assert_eq!(result.completion_label, Label::Public);
+                assert_eq!(result.console_output.len(), 1);
+                assert_eq!(core.network_timing_label, Label::Secret);
+
+                // Use the same public request on each side of a top-level
+                // execution boundary. No provider is installed in this test.
+                let request = |core: &mut InterpreterCore| {
+                    core.perform_net_request_bytes(
+                        "http://127.0.0.1:9/".to_string(),
+                        "GET".to_string(),
+                        Vec::new(),
+                        None,
+                    )
+                };
+                assert!(matches!(
+                    request(&mut core),
+                    Err(InterpreterError::CapabilityDenied { capability })
+                        if capability == "net:request:confidentiality"
+                ));
+                let denial = core.ifc_runtime_flow_audit().last().unwrap();
+                assert_eq!(denial.source_label, Label::Secret);
+                assert_eq!(denial.decision, IfcRuntimeFlowDecision::Denied);
+                assert_eq!(denial.sink_clearance, Label::Public);
+                core.execute(&public).expect("fresh execution");
+                assert_eq!(core.network_timing_label, Label::Public);
+                assert!(matches!(
+                    request(&mut core),
+                    Ok(fetch::NetworkRequestOutcome::Unavailable)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn network_timing_joins_custom_labels_and_accounts_for_retained_names() {
+        let mut core = core_with_secret_box("other");
+        let mut module = Ir3Module::new(ContentHash::compute(b"timing"), "timing.js");
+        module.instructions = vec![
+            Ir3Instruction::JumpIfNot { cond: 0, target: 2 },
+            Ir3Instruction::Jump { target: 2 },
+            Ir3Instruction::Halt,
+        ];
+        let flow = core_streams_and_ifc::DispatchControlFlow::new(&module);
+        let high = Label::Custom {
+            name: "restricted-source".to_string(),
+            level: 7,
+        };
+        for label in [Label::Internal, high.clone(), Label::Secret, Label::Public] {
+            core.write_reg_with_label(0, Value::Bool(false), label)
+                .expect("label branch");
+            core.push_branch_pc_label_if_tainted(&flow, 0).unwrap();
+            core.pc_label_stack.clear();
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+        assert_eq!(core.network_timing_label, high);
+        core.execute(&module_for("42;")).expect("fresh execution");
+        assert_eq!(core.network_timing_label, Label::Public);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
     fn implicit_flow_repeated_conditions_retain_the_label_until_the_join() {
         for output in ["score", "42"] {
             let module = module_for(&format!(

@@ -4,12 +4,51 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import unittest
 
 from scripts.e2e import ifc_release_gate as gate
 from scripts.e2e.agent_sandbox_observations import FAILURE
+
+
+class ReceiverChecks(unittest.TestCase):
+    def test_control_and_repeated_delivery_use_real_connections(self):
+        with gate.LoopbackSink() as sink:
+            sink.timeout = 2
+            sink.verify(0)
+            for count in (1, 2):
+                with socket.create_connection(sink.server_address, timeout=2) as client:
+                    client.sendall(b"POST /sink HTTP/1.1\r\nContent-Length: 6\r\n\r\ntiming")
+                    with self.assertRaisesRegex(ValueError, "pending"):
+                        sink.verify(count - 1)
+                    sink.handle_request()
+                    with client.makefile("rb") as response:
+                        self.assertEqual(response.read(), gate.RESPONSE)
+                self.assertEqual(sink.deliveries, [b"timing"] * count)
+                sink.verify(count)
+            with self.assertRaisesRegex(ValueError, "unexpected connection"):
+                sink.verify(1)
+
+    def test_empty_or_malformed_connection_is_never_an_observed_denial(self):
+        for request in (
+            b"",
+            b"POST /other HTTP/1.1\r\nContent-Length: 1\r\n\r\na",
+            b"POST /sink HTTP/1.1\r\nContent-Length: 6\r\n\r\na",
+            b"POST /sink HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na",
+            b"POST /sink HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\na",
+        ):
+            with self.subTest(request=request), gate.LoopbackSink() as sink:
+                sink.timeout = 2
+                with socket.create_connection(sink.server_address, timeout=2) as client:
+                    client.sendall(request)
+                    client.shutdown(socket.SHUT_WR)
+                    sink.handle_request()
+                self.assertEqual(sink.deliveries, [])
+                self.assertEqual(sink.connections, 1)
+                with self.assertRaisesRegex(ValueError, "unexpected connection"):
+                    sink.verify(0)
 
 
 class DecisionChecks(unittest.TestCase):
@@ -193,6 +232,15 @@ case "$1" in
     empty) run_step delivery true ;;
     filtered) run_step "cargo test case" echo "test result: ok. 0 passed" ;;
     passed) run_step "cargo test case" echo "test result: ok. 1 passed" ;;
+    partial)
+        # A successful CLI target alone cannot cover the interpreter target.
+        run_rch() {
+            echo "test configured_evidence_tests::sandbox_replays_actual_ifc_checks_and_rejects_an_edited_denial ... ok"
+            echo "test configured_evidence_tests::sandbox_network_timing_denial_is_signed_and_replayed_before_connect ... ok"
+            echo "test result: ok. 2 passed"
+            echo "test result: ok. 0 passed"
+        }
+        run_ifc_interpreter_tests ;;
     interrupt) trap 'handle_signal TERM' TERM; kill -TERM $$ ;;
     *) exit 2 ;;
 esac
@@ -209,6 +257,11 @@ esac
                 self.assertEqual(result.returncode, 1, result)
         _, passed = self.step("passed")
         self.assertEqual(passed.returncode, 0, passed)
+
+    def test_passing_cli_target_cannot_mask_filtered_interpreter_regressions(self):
+        _, result = self.step("partial")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("missing passing IFC regression baseline_interpreter::", result.stderr)
 
     def test_termination_writes_one_failure(self):
         root, result = self.step("interrupt")

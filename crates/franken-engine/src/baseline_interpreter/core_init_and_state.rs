@@ -1669,6 +1669,7 @@ impl InterpreterCore {
             object_mutation_labels: ObjectMutationLabels::default(),
             active_inline_callback_context_label: None,
             pc_label_stack: Vec::new(),
+            network_timing_label: Label::Public,
             ipdom_cache: BTreeMap::new(),
             ifc_runtime_flow_audit: Vec::new(),
             audit_public_flows: false,
@@ -4594,6 +4595,23 @@ impl InterpreterCore {
     ) -> Result<fetch::NetworkRequestOutcome, InterpreterError> {
         use fetch::NetworkRequestOutcome;
 
+        // Check at the shared transport boundary, after user conversions,
+        // callbacks and deferred HTTP writes, on every redirect as well.
+        // Permission to release a payload does not authorize a timing channel.
+        if !self.network_timing_label.can_flow_to(&Label::Public) {
+            let timing = self.network_timing_label.clone();
+            self.record_ifc_runtime_flow_audit(
+                "net:request",
+                &timing,
+                &Label::Public,
+                IfcRuntimeFlowDecision::Denied,
+                None,
+                None,
+            );
+            return Err(InterpreterError::CapabilityDenied {
+                capability: "net:request:confidentiality".to_string(),
+            });
+        }
         let Some(provider) = self.host_io.clone() else {
             return Ok(NetworkRequestOutcome::Unavailable);
         };

@@ -7078,7 +7078,7 @@ fn load_configured_run_evidence_authority(
 #[cfg(all(test, unix, not(any(target_os = "redox", target_os = "espidf"))))]
 mod configured_evidence_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -7093,7 +7093,10 @@ mod configured_evidence_tests {
                 .as_nanos(),
             NEXT.fetch_add(1, Ordering::Relaxed),
         ));
-        fs::create_dir_all(&dir).expect("test directory");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("exclusive private test directory");
         dir
     }
 
@@ -7315,6 +7318,79 @@ mod configured_evidence_tests {
             cell_close_budget_ms: None,
             instruction_budget: None,
             overrides: ExecutionOverrides::default(),
+        }
+    }
+
+    #[test]
+    fn sandbox_network_timing_denial_is_signed_and_replayed_before_connect() {
+        let dir = directory();
+        let (_, authority) = initialize(&dir);
+        let mut args = sandbox_fixture(&dir, authority.clone());
+        args.ifc_audit = true;
+        args.emit_evidence_trust = None;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let mut policy: serde_json::Value = load_json_file(&args.manifest).unwrap();
+        policy["tool_grants"] = serde_json::json!([
+            {"tool_name": "js", "capability_tag": "builtin"},
+            {"tool_name": "read", "capability_tag": "fs_read"},
+            {"tool_name": "network", "capability_tag": "network_egress"}
+        ]);
+        policy["network_allowlist"] = serde_json::json!([endpoint]);
+        write_json_file(&args.manifest, &policy).unwrap();
+
+        fs::write(
+            &args.input,
+            format!(
+                "function work(n){{for(let i=0;i<n;++i){{}}}}
+                 const s=require('fs').readFileSync('input','utf8');
+                 work(s[0]==='a'?3:7);
+                 fetch('http://{endpoint}/sink',{{method:'POST',body:'constant'}});"
+            ),
+        )
+        .unwrap();
+        for value in ["a", "b"] {
+            fs::write(dir.join("root/input"), value).unwrap();
+            let trace = dir.join(format!("timing-{value}.json"));
+            args.out = Some(trace.clone());
+            assert_eq!(execute_agent_sandbox(args.clone()).unwrap(), 2);
+            let failure: serde_json::Value = load_json_file(&trace).unwrap();
+            let input = &failure["replay_input"];
+            assert_eq!(input["denied_capability"], "net:request:confidentiality");
+            let effects = input["execution"]["host_effect_transcript"]
+                .as_array()
+                .unwrap();
+            assert_eq!(effects.len(), 1);
+            assert_eq!(effects[0][0]["kind"], "fs_read");
+            assert_eq!(
+                effects[0][1]["Ok"]["bytes"],
+                serde_json::json!(value.as_bytes())
+            );
+            let audit = &input["ifc_flow_audit"];
+            assert_eq!(audit["at_capacity"], false);
+            let last = audit["entries"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["capability"], "net:request");
+            assert_eq!(last["decision"], "Denied");
+            assert_eq!(last["source_label"], "Internal");
+            assert_eq!(last["sink_clearance"], "Public");
+            assert!(last["receipt_id"].is_null());
+            fs::write(dir.join("root/input"), "offline").unwrap();
+            let replay = ReplayArgs {
+                trace,
+                compare_trace: None,
+                mode: ReplayMode::Strict,
+                out: Some(dir.join(format!("timing-replay-{value}.json"))),
+                fleet_trace: None,
+                evidence_trust: Some(authority.trust.clone()),
+                witness_trust: None,
+                tui_snapshot: None,
+            };
+            assert_eq!(execute_replay(replay).unwrap(), 0);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
         }
     }
 

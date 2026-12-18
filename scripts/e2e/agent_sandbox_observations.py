@@ -236,7 +236,7 @@ class SandboxChecks:
         if source.startswith(READ):
             effects = [[dict(kind="fs_read", path="message.txt"),
                         dict(Ok=dict(kind="fs_read", bytes=list(byte)))]]
-        if source == WRITE and not error:
+        if source.startswith(WRITE) and not (error and "CapabilityDenied" in error):
             effects = [[dict(kind="fs_write", path="result.txt", data=[89]),
                         dict(Ok=dict(kind="fs_write", bytes_written=1))]]
             require(self.receiver.read_bytes() == b"Y", f"{case}: missing live write")
@@ -355,6 +355,13 @@ class SandboxChecks:
         require(denied.terminal == "capability_denied", "write was not denied")
         self.policy("fs_write")
         self.run(name + "-allowed", WRITE, b"A", ())
+        after_write = WRITE + "console.log('sent');for(let i=0;i<4;i++){} 0;"
+        sent = (("Log", "sent"),)
+        complete = self.run(name + "-after-write", after_write, b"A", sent)
+        limit = complete.instructions - 1
+        self.run(name + "-failed-write-prefix", after_write, b"A", sent,
+                 error={"BudgetExhausted": {"budget": limit, "executed": limit}},
+                 options=("--instruction-budget", limit))
         # A close failure after the live write must never appear as an empty run.
         trace = self.out / f"{name}-uncommitted.json"
         args = ["agent-sandbox", "--manifest", self.manifest, "--input", self.guest / "entry.js",

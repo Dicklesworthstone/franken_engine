@@ -19,7 +19,8 @@ The installed interpreter is useful now. The most urgent new finding
 is that the IFC corpus can stay green when a source becomes an
 unconditional throw.
 
-Start with [the execution queue](#execution-order), or inspect
+Start with [the execution queue](#execution-order) and
+[the paired execution checks](#paired-execution-and-resource-limits), or inspect
 [each criterion](#vision-checklist-and-route-to-acceptance),
 [the IFC controls](#missing-checks-found-by-tracing-the-consumers) and
 [the expected Test262 variants](#denominators-and-failure-tests).
@@ -429,7 +430,7 @@ inventory drift only.
 
 ### Execution order
 
-**After the expanded review** there are 5,332 records, 362 open,
+**At `f0adf7549`** there were 5,332 records, 362 open,
 148 in progress, one blocked, 270 deferred and 4,551 closed. Ten new
 tasks and 39 extended records preserve prior statuses and dependencies.
 The second pass added these paths under `bd-rc-2026-12-14-bridge-kbhh6`.
@@ -479,6 +480,101 @@ checks (`09/15/18/19`). This describes the demo contracts. Only the probes
 above were exercised here. In particular `scripts/e2e/run_all_canonical_demos_offline.sh`
 labels 19 a simulation while the example itself says fixture. Resolve that
 disagreement in `kbhh6.17–18`. Count a skipped binary separately.
+
+### Paired execution and resource limits
+
+**Start `kbhh6.38` alongside `.28`.** One checks what a receiver can
+observe, the other executes the IFC cases. A replay can faithfully
+reproduce a policy violation or a failed execution. The release consumer
+needs the original outcome and all effects up to that point.
+
+At `f0adf7549` the local 0.3.0 CLI had SHA-256
+`e362861903114c6c313ae347685dbd2c34570d2ae12d075403052b557e4dc369`.
+Its build revision was unverified. In isolated sandbox roots, each of six
+programs read public `message.txt` values A, B and A again. All 18 strict
+replays completed. Ordered console records distinguished all five
+deliberately different pairs. Joining lines distinguished four and counting
+events distinguished three. One message containing a newline rendered
+like two separate messages. The constant control stayed equal.
+
+The next experiment kept even the ordered console records identical.
+Run this script under `frankenctl agent-sandbox` with only builtin and
+file-read grants. Vary `--instruction-budget` with a fresh root per input.
+
+```js
+const s=require('fs').readFileSync('message.txt','utf8');console.log('same');if(s==='B'){let x=0;for(let i=0;i<3;i++){x+=i;}}
+```
+
+| Instruction budget on the tested binary | A and repeated A | B |
+| --- | --- | --- |
+| 32 | Exhausted | Exhausted |
+| 33, 34, 44, 55 | Completed | Exhausted |
+| 56, 57, default | Completed | Completed |
+
+At 44, A exited 0 after 33 instructions. B exited 2 with
+`BudgetExhausted` after 44. Both had logged `same` once. The successful
+report stored its events at `replay.console_output`. The committed failure
+stored them at `replay_input.execution.console_output`. All 24 executions
+of this program and nine constant-cost or JSON alias controls replayed
+strictly, including seven expected failures. Default capture was marked
+lossy. Pins came from the runs themselves, which tests local consistency
+only. Recalibrate the limits on fresh builds. These were public controls
+and establish no protected-input leak or security guarantee.
+
+| Work under `bd-rc-2026-12-14-bridge-kbhh6` | Decision |
+| --- | --- |
+| `.39–41` use `.28`, `.38` and `ls9oh.7` | Verify each run against its own policy and independent receiver before comparing labelled A/B/A. Even identical unauthorized writes fail. Preserve all 210 obligations. |
+| `.42–44` | Reduce counterexamples while keeping the same violation. Compare resource cuts, cancellation and terminal effects. Assess timing separately. |
+| `.45` joins `.29` and `ls9oh.8`. `.46` checks both dispatch paths. | For each input compare Tier R with Tier I. Within each tier compare A with B. Require actual path evidence, scoped declassification and independent authorization. Carry failures to `.19`. |
+| `.47–48` feed `.18` | Verify the choices below independently. A correct hold on re-entry is a valid result. |
+| `.49–50` | Measure watched JSON graph copying and independently check eager identity, alias mutation, resource charges and exceptions. |
+| Deferred `.51–52` | After `tu32j.8.19`, test delayed materialization only if profiling shows enough avoidable work. Reserve space to recover the eager representation. Compare against eager execution and both live incumbents. These trials cannot block their own re-entry gates. |
+
+### Choosing deferred prerequisites
+
+For each of the 171 affected open items at `f0adf7549`, retain its original
+set of deferred ancestors. Count it in the middle column only if the
+hypothetical selection covers the entire set. Count it on the right only
+if every unresolved direct blocking prerequisite would also be complete.
+Preserve paths through selected intermediates when checking their own
+prerequisites. All IDs in this table share the prefix `tu32j.`.
+
+| Hypothetical completed set | No deferred ancestry | All blocking links cleared |
+| --- | ---: | ---: |
+| 2.1 | 1 | 0 |
+| 2.1, 2.2, 3.1 | 16 | 0 |
+| 2.1, 2.2, 22.1 | 28 | 2 |
+| 2.1, 22.1, 27.1 | 14 | 3 |
+
+The third row clears all blocking links for `.1.6` and `.1.7`. The last
+row also clears `.26.8` by including the Intl compatibility prerequisite.
+This is an equal-cost comparison over 560 triples from the 16 IDs in
+requirement sets of size at most six. It omits effort, staffing and wave
+authorization. Keep all four gates in section 3 and check live readiness.
+At this graph size the default `bv --robot-insights` skipped cycle detection
+and still returned an empty list. Use `bv --force-full-analysis --robot-insights`
+and verify that `status.Cycles.state` is `computed`. Cross-check with
+`br dep cycles --json` on the active graph.
+
+### What the JSON measurement supports
+
+The two roundtrips used 14.8684 of 85.8203 measured engine seconds on
+the earlier 34 measured programs. Halving just those two times would
+reduce the sum to 78.3861 seconds, a hypothetical 1.095× speedup.
+An internal `--tier-control` drill with one warmup and three samples
+found equivalent observations. Production executed 31,812 of 4,282,764
+instructions in Tier I on the micro case and 35,238 of 3,347,464 on the
+macro case. Forced Tier R had zero Tier I instructions. The verdict was
+`degraded` because the subset, sampling, build and affinity did not meet
+the decision protocol. Those counts cannot establish a copy bottleneck.
+Profile externally first. `copy_watched_json_parse` declines copying when
+interpreter profiling is active.
+
+The new pass added 15 tasks and extended nine owners. The tracker then
+held 5,347 records, 375 open, 148 in progress, one blocked, 272 deferred
+and 4,551 closed. Of 74 ready items, the four new starts were `.38`,
+`.47`, `.49` and `.50`. All 259 deferred BRIDGE children retained their
+status. The two additional deferred experiments belong to `kbhh6`.
 
 ### What qualifies as progress beyond the demos
 

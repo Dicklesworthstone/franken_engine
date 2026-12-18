@@ -12,6 +12,18 @@ implementation, production containment, or a throughput advantage. The
 strongest immediate reason to hold is reproducible even without a build.
 The release matrix rejects every currently observed claim.
 
+Of the 39 success criteria in §13, **one worked in the tested scope,
+22 were partial and 16 remained unproven**. This is a count of goals
+with different scopes and importance. It is not a completion percentage.
+The installed interpreter is useful now. The most urgent new finding
+is that the IFC corpus can stay green when a source becomes an
+unconditional throw.
+
+Start with [the execution queue](#execution-order), or inspect
+[each criterion](#vision-checklist-and-route-to-acceptance),
+[the IFC controls](#missing-checks-found-by-tracing-the-consumers) and
+[the expected Test262 variants](#denominators-and-failure-tests).
+
 The review used engine revision `8e8cff072d676d5443281f08df87d95fcf035924`.
 The December 14 tables below are the original allocation of work. Read the
 deliverables in section 2 as acceptance targets. Use this review to decide
@@ -52,10 +64,12 @@ action or a missing check. **No** means no active owner for the named
 outcome. An owner is a route to evidence, never evidence itself.
 
 **Impact / size** is a prioritization judgment. C means critical to a
-release or core claim, M means a major program gap, m means a minor
-correction. S is a focused fix, M one component, L a cross-component
-change and XL a campaign or cross-system rollout. These are scope
-estimates, independent of tracker priority and elapsed time.
+release or core claim (31 goals), M a major program gap (eight).
+No entire program goal is minor. S is a focused fix, M one component,
+L a cross-component change and XL a campaign or cross-system rollout.
+These are scope estimates, independent of tracker priority and elapsed
+time. The underlying queue specified the remaining work for 21 goals,
+partly covered 17 and had only deferred ownership for one.
 
 | §13 | Goal and current evidence | Queue | Impact / size | Owner, prerequisites and decisive test |
 | --- | --- | --- | --- | --- |
@@ -67,7 +81,7 @@ estimates, independent of tracker priority and elapsed time.
 | 6 | **Partial** ES2020. `test262_harness` refuses realm creation. The profile reproduces but includes disputed tags. Two semantic checks fail before testing behavior. | Part | C / XL | `kbhh6.7–8`, `tu32j.13–19` compare exact variants to two references, require 100% applicable coverage, zero unwaived semantic failures, aggregate and weakest view. Separately repair donor mapping and both MUST metrics below. |
 | 7 | **Unproven** throughput. `differential_oracle_perf` admitted four joint cases. `aot_entrygraph_compiler` hashes compilation inputs. ADR-0010 still withholds implementation authority. | Part | C / XL | `ls9oh.9–10/.32–33`, `kbhh6.13–16`, `g2vrp.16–17` separate interpreter, authorized native execution and §14 publication. Require both live scores ≥3 with all 15 cells equivalent. |
 | 8 | **Unproven** compromise reduction. The red-team gate lacks a qualifying live comparison here. | Yes | C / XL | `bd-0lim8` requires all ten v2 scenarios, stable repeats and linked Rust verdict. On distinct compromised scenarios require `min(B_node, B_bun) / max(F, 1) ≥ 10`. Report attempts, misses and controls by platform. |
-| 9 | **Unproven** enforcement latency. `containment_latency_metric_gate` requires measured input. A recommendation timestamp is insufficient. | Yes | C / L | `tu32j.10.10`, `kbhh6.25` measure threshold crossing to effective enforcement under defined load. Require median ≤250 ms, retain missed actions, tails and clock uncertainty. |
+| 9 | **Unproven** enforcement latency. `containment_latency_metric_gate` requires measured input. A recommendation timestamp is insufficient. | Part | C / L | `tu32j.10.10` needs deferred `.3.4` and `.20.2`. Measure threshold crossing to effective enforcement under defined load. Require median ≤250 ms, retain missed actions, tails and clock uncertainty. `kbhh6.25` tests contention separately. |
 | 10 | **Partial** incident replay. Three declared decisions replayed. A wrong pin admitted only two. | Yes | C / L | `ls9oh.1–2/.11–12/.17` independently enumerate high-severity decisions and incidents. Re-execute 100% with fixed code, policy, model, effects and randomness. Change only policy and verify both outcomes. |
 | 11 | **Partial** canonical context. `control_plane` and the shared epoch types exist. Full identity and budget propagation remain unverified. | Yes | C / L | `g2vrp.12/.23` check nominal type identity and one inherited capability and budget through cancellation, nested calls and remote retry. Reject substituted context. |
 | 12 | **Partial** decision evidence. `safety_decision_router` and `evidence_ledger` supply contracts and signatures for selected paths. | Yes | C / L | `ls9oh.13–14/.24–25` enumerate actions independently and join each to a verified decision, epoch and ledger entry. Include unsigned overrides, unavailable ledger and replay after crash. |
@@ -249,7 +263,8 @@ operator message and offline receipt.
 
 ### Reproducing the disputed results
 
-The disk preflight reported 15.5 GiB available against a 20 GiB minimum.
+The disk preflight reported 15.5 GiB available in the first review and
+10.4 GiB at the final check against a 20 GiB minimum.
 These are SHA-256 identities of the tested bytes. No build provenance was
 inferred from a filename or the revision written by a surrounding script.
 
@@ -385,7 +400,7 @@ more appear. The successive additions were 57, 58, 30, 24 and 2. Count
 distinct open dependents for each seed separately. `tu32j.2.1` (semantic
 ownership) reaches 151, `.2.2` (drift detection) 144 and `.3.1` (workload
 contracts) 133. The sets overlap. Parent and related links do not count.
-The oldest high-impact blocker is not necessarily a task ready to claim.
+Check readiness separately before claiming any of these tasks.
 
 | Decision | Eligible work now or after listed inputs | What must wait |
 | --- | --- | --- |
@@ -414,11 +429,31 @@ inventory drift only.
 
 ### Execution order
 
+**After the expanded review** there are 5,332 records, 362 open,
+148 in progress, one blocked, 270 deferred and 4,551 closed. Ten new
+tasks and 39 extended records preserve prior statuses and dependencies.
+The second pass added these paths under `bd-rc-2026-12-14-bridge-kbhh6`.
+
+| Start | Independent check | Consumer and stopping condition |
+| --- | --- | --- |
+| `.28` execute the IFC corpus through the real host | `.29` reproduce source, observation, policy and integrity controls | `.19` requires the observed effects and signed decisions. Block on an unseen sink or a fixture substituted for execution. |
+| `.30` restore donor validation and map all 30 entries | `.31` runs the cases independently and needs `ls9oh.25` for durable restart | `.19` requires actual results and explicit unresolved mappings. A schema-only run cannot qualify. |
+| `.32` bind requirements to actual outcomes | `.33` recompute both measures and challenge the denominator | `.19` requires accurate reporting including adverse results. A correct red report establishes measurement only. |
+| After `.32`, `.34` extends existing harnesses and `.36` covers missing families | `.35` verifies `.34` and `.33`. `.37` joins `.35` and `.36`. | `.37` checks both MUST thresholds. Language qualification also requires the independent full-profile gate. Do not make the entire campaign a prerequisite to packaging. |
+
+`br ready --limit 0 --json` returned 70 tasks including `.20`, `.24`,
+`.26`, `.28`, `.30` and `.32`. Start `.28` first for the misleading
+IFC signal. The other five can proceed in parallel where ownership
+allows. `bv --robot-plan` singled out the already in-progress
+`tu32j.13.1` because three tasks depend on it. The forecast starts on
+deferred `tu32j.3.1` with average confidence about 0.45. No delivery
+date follows from that forecast. The final graph has zero active cycles.
+
 1. **Establish the candidate.** In parallel, qualify extracted binaries
    outside the source tree, repair claim verification, bind Test262
-   selection and start the three implementation paths `.20/.24/.26`.
+   selection and start the six eligible tasks listed above.
    Run the shared-contract verification and release wiring after `.20`.
-   Feed `.23/.25/.27` to `kbhh6.19` alongside its original nine checks.
+   Feed `.23/.25/.27/.29/.31/.33` to `kbhh6.19` alongside its original checks.
    Hold publication if any required command, result, target or signer is
    missing. Keep the existing four BRIDGE re-entry gates unchanged.
 2. **Measure equivalent work.** For G0–G2 freeze Tier R as reference,

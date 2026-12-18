@@ -12,7 +12,9 @@ use std::path::PathBuf;
 // Exercise the real propagation protocol even on a runtime-only build.
 // The feature build uses the public module through the example itself.
 #[cfg(not(feature = "governance-surfaces"))]
-use frankenengine_engine::{fleet_immune_protocol, fleet_simulator, hash_tiers, security_epoch};
+use frankenengine_engine::{
+    fleet_convergence, fleet_immune_protocol, fleet_simulator, hash_tiers, security_epoch,
+};
 #[cfg(not(feature = "governance-surfaces"))]
 #[path = "../src/quarantine_propagation.rs"]
 pub mod quarantine_propagation;

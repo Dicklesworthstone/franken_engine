@@ -602,7 +602,7 @@ fn native_stream_prefix_keeps_hidden_state_labels_and_checks_each_live_descripto
          input.push('A😀bcdefghijklmnop');
          input.push(null);
          input.read(1);
-         input._readableState;",
+         module.exports = input._readableState;",
         ParseGoal::Script,
         true,
     );
@@ -620,7 +620,11 @@ fn native_stream_prefix_keeps_hidden_state_labels_and_checks_each_live_descripto
     )
     .unwrap();
     let mut core = InterpreterCore::new(config, "prefix-label");
-    let Value::Object(state) = core.execute(&module).unwrap().value else {
+    // A CommonJS entry discards its completion. Inspect the same live
+    // export a subsequent require would see, without re-running the body.
+    assert_eq!(core.execute(&module).unwrap().value, Value::Undefined);
+    let entry = &core.module_state.modules[&module.header.source_label];
+    let Some(Value::Object(state)) = entry.exports.get(&JsString::from("default")).cloned() else {
         panic!("missing readable state");
     };
     let get = |core: &InterpreterCore, id: ObjectId, key: &str| {

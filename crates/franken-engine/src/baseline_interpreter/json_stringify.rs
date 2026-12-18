@@ -3551,7 +3551,7 @@ mod tests {
     #[test]
     fn plain_json_final_escape_reserves_its_exact_spelling() {
         let mut core = core();
-        for byte in (0u8..=31).chain([b'"', b'\\']) {
+        for byte in (0u8..=31).chain(*b"\"\\") {
             let text = format!("π{}", char::from(byte));
             let expected = serde_json::to_string(&text).unwrap();
             let input = Value::str(&text);

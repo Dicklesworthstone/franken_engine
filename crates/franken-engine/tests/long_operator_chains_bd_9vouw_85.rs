@@ -150,7 +150,7 @@ fn ten_thousand_term_addition_logical_and_comma_chains_match_node() {
 #[test]
 fn logical_and_comma_chains_reuse_registers_and_preserve_short_circuit_semantics() {
     let (_, small_and_frame) = fixed_lane_eval_and_frame(
-        &format!("const t = true; String({});", vec!["t"; 10].join(" && ")),
+        &format!("const t = true; String({});", ["t"; 10].join(" && ")),
         100_000,
     );
     let (large_and_val, large_and_frame) = fixed_lane_eval_and_frame(
@@ -166,7 +166,7 @@ fn logical_and_comma_chains_reuse_registers_and_preserve_short_circuit_semantics
     let (_, small_comma_frame) = fixed_lane_eval_and_frame(
         &format!(
             "let n = 0; const r = ({}); String([n, r]);",
-            vec!["n = n + 1"; 10].join(", ")
+            ["n = n + 1"; 10].join(", ")
         ),
         100_000,
     );

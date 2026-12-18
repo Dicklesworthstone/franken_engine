@@ -5525,6 +5525,149 @@ fn apply_hostcall_scratch_frame_is_label_exact_and_failure_atomic_bd_z1peg_3() {
 }
 
 #[test]
+fn http_terminal_slots_commit_once_at_the_exact_client_budget() {
+    for dictionary in [false, true] {
+        let make = || {
+            let mut core = test_interpreter();
+            core.loopback_ports
+                .insert(43_231, LoopbackPortState::Closed { generation: 1 });
+            core.write_reg(0, Value::str("http://127.0.0.1:43231/path"))
+                .unwrap();
+            core.sync_estimated_memory_bytes().unwrap();
+            let Value::Object(request) = core
+                .construct_http_client_request(RegRange { start: 0, count: 1 }, false)
+                .unwrap()
+            else {
+                panic!("expected request")
+            };
+            if dictionary {
+                core.mutate_heap(|heap| {
+                    heap[request.0 as usize]
+                        .properties
+                        .materialize_all_to_fallback_mut();
+                });
+                core.sync_estimated_memory_bytes().unwrap();
+            }
+            assert_eq!(
+                core.heap[request.0 as usize].properties.is_shaped(),
+                !dictionary
+            );
+            (core, request)
+        };
+        let (mut reference, request) = make();
+        let before = reference.heap[request.0 as usize]
+            .properties
+            .estimated_bytes();
+        reference.finish_http_client_request(request).unwrap();
+        let exact = reference.recompute_estimated_memory_bytes();
+        assert_eq!(reference.estimated_memory_bytes(), exact);
+
+        let (mut core, request) = make();
+        let index = request.0 as usize;
+        let initial = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = exact - 1;
+        assert!(matches!(
+            core.finish_http_client_request(request),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert!(!core.http_client_requests[&request].ended);
+        assert!(core.pending_http_tasks.is_empty());
+        assert!(!core.event_loop.has_pending_work());
+        assert_eq!(
+            core.heap[index].properties.get("writable"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            core.heap[index].properties.get("writableEnded"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(core.estimated_memory_bytes(), initial);
+        assert_eq!(core.recompute_estimated_memory_bytes(), initial);
+        core.config.max_total_memory_bytes = exact;
+        for _ in 0..2 {
+            core.finish_http_client_request(request).unwrap();
+            assert!(core.http_client_requests[&request].ended);
+            assert_eq!(core.pending_http_tasks.len(), 1);
+            assert!(matches!(core.pending_http_tasks.values().next(),
+                Some(PendingHttpTask::ClientError { code, .. }) if code == "ECONNREFUSED"));
+            let props = &core.heap[index].properties;
+            assert_eq!(props.is_shaped(), !dictionary);
+            assert_eq!(props.estimated_bytes(), before);
+            assert_eq!(props.get("writable"), Some(&Value::Bool(false)));
+            assert_eq!(props.get("writableEnded"), Some(&Value::Bool(true)));
+            assert_eq!(core.estimated_memory_bytes(), exact);
+            assert_eq!(core.recompute_estimated_memory_bytes(), exact);
+        }
+    }
+}
+
+#[test]
+fn http_terminal_slots_validate_both_flags_before_response_publication() {
+    let mut core = test_interpreter();
+    let request = core.alloc_branded_object("HttpClientRequest", &[]).unwrap();
+    let server = core.alloc_branded_object("HttpServer", &[]).unwrap();
+    let response = core
+        .alloc_branded_object(
+            "HttpServerResponse",
+            &[
+                ("statusCode", Value::Int(200)),
+                ("statusMessage", Value::str("OK")),
+                ("writable", Value::Bool(true)),
+                ("writableEnded", Value::Int(0)),
+            ],
+        )
+        .unwrap();
+    core.http_server_responses.insert(
+        response,
+        HttpServerResponseState {
+            client_request: request,
+            server,
+            server_generation: 1,
+            request_method: "GET".into(),
+            status_code: 200,
+            status_message: "OK".into(),
+            headers: HttpHeaders::new(),
+            body: Vec::new(),
+            ended: false,
+            lifecycle_label: Label::Internal,
+        },
+    );
+    let index = response.0 as usize;
+    let initial = core.sync_estimated_memory_bytes().unwrap();
+    assert!(matches!(core.finish_http_server_response(response),
+        Err(InterpreterError::InternalError { details }) if details.contains("writableEnded")));
+    assert!(!core.http_server_responses[&response].ended);
+    assert_eq!(
+        core.heap[index].properties.get("writable"),
+        Some(&Value::Bool(true))
+    );
+    assert!(core.pending_http_tasks.is_empty());
+    assert!(!core.event_loop.has_pending_work());
+    assert_eq!(core.estimated_memory_bytes(), initial);
+    core.set_object_property(response, "writableEnded".into(), Value::Bool(false))
+        .unwrap();
+    let before = core.heap[index].properties.estimated_bytes();
+    assert!(core.heap[index].properties.is_shaped());
+    for _ in 0..2 {
+        core.finish_http_server_response(response).unwrap();
+        assert!(core.http_server_responses[&response].ended);
+        assert_eq!(core.pending_http_tasks.len(), 1);
+        assert!(matches!(core.pending_http_tasks.values().next(), Some(
+            PendingHttpTask::DeliverResponse { request: target, .. }) if *target == request));
+        let props = &core.heap[index].properties;
+        assert!(props.is_shaped());
+        assert_eq!(props.estimated_bytes(), before);
+        assert_eq!(props.get("writable"), Some(&Value::Bool(false)));
+        assert_eq!(props.get("writableEnded"), Some(&Value::Bool(true)));
+        assert_eq!(props.get("statusMessage"), Some(&Value::str("OK")));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
 fn modern_http_lifecycle_retains_dynamic_and_receiver_provenance_bd_z1peg() {
     let mut construction_core = test_interpreter();
     let classified_options = construction_core

@@ -9227,50 +9227,64 @@ impl InterpreterCore {
         Ok(Value::Object(error))
     }
 
-    pub(super) fn validate_http_client_terminal_slots(
+    // Both flags must be writable in place before publishing any task or
+    // provider effect. No guest code runs between this check and the commit.
+    fn http_terminal_slots(
+        object: &HeapObject,
+        kind: &str,
+    ) -> Result<[usize; 2], InterpreterError> {
+        let boolean_slot = |property: &str| {
+            object
+                .properties
+                .ordinary_slot_of(property)
+                .filter(|&slot| {
+                    matches!(
+                        object.properties.read_ordinary_slot(slot).as_deref(),
+                        Some(Value::Bool(_))
+                    )
+                })
+                .ok_or_else(|| InterpreterError::InternalError {
+                    details: format!("authenticated HTTP {kind} lacks Boolean {property} slot"),
+                })
+        };
+        Ok([boolean_slot("writable")?, boolean_slot("writableEnded")?])
+    }
+
+    fn commit_http_terminal_slots(&mut self, object: ObjectId, slots: [usize; 2]) {
+        self.mutate_heap(|heap| {
+            let properties = &mut heap[object.0 as usize].properties;
+            // get_mut(name) would convert the entire shape to a dictionary
+            // after admission. Boolean replacements have zero storage delta.
+            for (slot, value) in slots.into_iter().zip([false, true]) {
+                assert!(
+                    properties.overwrite_ordinary_slot_static_ref(slot, &Value::Bool(value)),
+                    "HTTP terminal slot was validated before commit"
+                );
+            }
+        });
+    }
+
+    fn validate_http_client_terminal_slots(
         &self,
         request: ObjectId,
-    ) -> Result<(), InterpreterError> {
+    ) -> Result<[usize; 2], InterpreterError> {
         let object = self
             .heap
             .get(request.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: request.0 })?;
-        for property in ["writable", "writableEnded"] {
-            if !matches!(object.properties.get(property), Some(Value::Bool(_))) {
-                return Err(InterpreterError::InternalError {
-                    details: format!(
-                        "authenticated HTTP ClientRequest lacks Boolean {property} slot"
-                    ),
-                });
-            }
-        }
+        let slots = Self::http_terminal_slots(object, "ClientRequest")?;
         if !self.http_client_requests.contains_key(&request) {
             return Err(InterpreterError::ObjectNotFound { id: request.0 });
         }
-        Ok(())
+        Ok(slots)
     }
 
-    pub(super) fn mark_http_client_request_ended(
-        &mut self,
-        request: ObjectId,
-    ) -> Result<(), InterpreterError> {
-        self.validate_http_client_terminal_slots(request)?;
+    fn mark_http_client_request_ended(&mut self, request: ObjectId, slots: [usize; 2]) {
         self.http_client_requests
             .get_mut(&request)
             .expect("HTTP request existence was validated before terminal commit")
             .ended = true;
-        self.mutate_heap(|heap| {
-            let properties = &mut heap[request.0 as usize].properties;
-            *properties
-                .get_mut("writable")
-                .expect("HTTP writable slot was validated before terminal commit") =
-                Value::Bool(false);
-            *properties
-                .get_mut("writableEnded")
-                .expect("HTTP writableEnded slot was validated before terminal commit") =
-                Value::Bool(true);
-        });
-        Ok(())
+        self.commit_http_terminal_slots(request, slots);
     }
 
     pub(super) fn http_effect_headers(headers: &HttpHeaders) -> Vec<(String, String)> {
@@ -9309,22 +9323,22 @@ impl InterpreterCore {
                 Some(LoopbackPortState::Live { server, generation })
                     if self.http_servers.contains_key(&server) =>
                 {
-                    self.validate_http_client_terminal_slots(request)?;
+                    let slots = self.validate_http_client_terminal_slots(request)?;
                     self.schedule_http_task(PendingHttpTask::DispatchRequest {
                         request,
                         server,
                         generation,
                     })?;
-                    self.mark_http_client_request_ended(request)?;
+                    self.mark_http_client_request_ended(request, slots);
                 }
                 Some(LoopbackPortState::Live { .. }) | Some(LoopbackPortState::Closed { .. }) => {
-                    self.validate_http_client_terminal_slots(request)?;
+                    let slots = self.validate_http_client_terminal_slots(request)?;
                     self.schedule_http_task(PendingHttpTask::ClientError {
                         request,
                         code: "ECONNREFUSED".to_string(),
                         label: lifecycle_label.clone(),
                     })?;
-                    self.mark_http_client_request_ended(request)?;
+                    self.mark_http_client_request_ended(request, slots);
                 }
                 None => {}
             }
@@ -9405,7 +9419,7 @@ impl InterpreterCore {
                 (!state.body.is_empty()).then(|| state.body.clone()),
             )
         };
-        self.validate_http_client_terminal_slots(request)?;
+        let slots = self.validate_http_client_terminal_slots(request)?;
         if self
             .evaluate_sink_flow_decision("net:request", &egress_label, &Label::Public)
             .is_err()
@@ -9425,7 +9439,7 @@ impl InterpreterCore {
                 self.cancel_http_task_registration(error_sequence);
                 return Err(error);
             }
-            self.mark_http_client_request_ended(request)?;
+            self.mark_http_client_request_ended(request, slots);
             return Ok(Value::Undefined);
         }
         let delivery_sequence =
@@ -9433,7 +9447,7 @@ impl InterpreterCore {
                 request,
                 response: None,
             })?;
-        self.mark_http_client_request_ended(request)?;
+        self.mark_http_client_request_ended(request, slots);
         let response = self.perform_net_request_effect(url, method, headers, body)?;
         if let Value::Object(response_id) = response {
             let Some(PendingHttpTask::DeliverExternalResponse { response, .. }) =
@@ -9796,18 +9810,7 @@ impl InterpreterCore {
             .heap
             .get(response_index)
             .ok_or(InterpreterError::ObjectNotFound { id: response.0 })?;
-        for property in ["writable", "writableEnded"] {
-            if !matches!(
-                response_object.properties.get(property),
-                Some(Value::Bool(_))
-            ) {
-                return Err(InterpreterError::InternalError {
-                    details: format!(
-                        "authenticated HTTP ServerResponse lacks Boolean {property} slot"
-                    ),
-                });
-            }
-        }
+        let slots = Self::http_terminal_slots(response_object, "ServerResponse")?;
         let effective_status = response_object
             .properties
             .get("statusCode")
@@ -9964,17 +9967,7 @@ impl InterpreterCore {
                 message,
             })?;
             self.http_server_responses.insert(response, next);
-            self.mutate_heap(|heap| {
-                let properties = &mut heap[response_index].properties;
-                *properties
-                    .get_mut("writable")
-                    .expect("HTTP writable slot was validated before terminal commit") =
-                    Value::Bool(false);
-                *properties
-                    .get_mut("writableEnded")
-                    .expect("HTTP writableEnded slot was validated before terminal commit") =
-                    Value::Bool(true);
-            });
+            self.commit_http_terminal_slots(response, slots);
             Ok(())
         })();
         if result.is_err() {

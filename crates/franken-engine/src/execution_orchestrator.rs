@@ -83,8 +83,8 @@ use crate::ifc_artifacts::{ClearanceClass, DeclassificationReceipt, Label};
 use crate::ifc_provenance_index::{FlowDecision, FlowEventRecord, IfcProvenanceIndex};
 use crate::ir_contract::{ExecutionOutcome, Ir0Module, Ir3Module, Ir4Module, verify_ir4_linkage};
 use crate::lowering_pipeline::{
-    AmbientAuthorityGrant, Ir2FlowProofArtifact, LoweringContext, LoweringEvent,
-    LoweringPipelineError, LoweringPipelineOutput, PassWitness, lower_ir0_to_ir3_with_hash,
+    AmbientAuthorityGrant, EntryLowering, Ir2FlowProofArtifact, LoweringContext, LoweringEvent,
+    LoweringPipelineError, PassWitness, lower_ir0_to_ir3_with_hash,
 };
 use crate::module_resolver::{
     CapabilityPolicyHook, DeliveredModuleReplayInputs, ExecutionModuleResolver,
@@ -1977,7 +1977,7 @@ struct ReservedExecutionContext {
 struct PreparedLoweringOutput {
     source_label: String,
     source_ingestion: SourceIngestionSummary,
-    lowering_output: LoweringPipelineOutput,
+    lowering_output: EntryLowering,
     ir3_hash: ContentHash,
     /// The entry's flow label ceiling, for import edges that cycle back to
     /// the entry (bd-j8f7q).
@@ -5019,12 +5019,11 @@ impl ExecutionOrchestrator {
             source_label,
             source_ingestion,
             lowering_output:
-                LoweringPipelineOutput {
+                EntryLowering {
                     ir3,
                     ir2_flow_proof_artifact,
                     events: lowering_events,
                     witnesses: lowering_witnesses,
-                    ..
                 },
             ir3_hash,
             entry_flow_label_ceiling,
@@ -5036,7 +5035,6 @@ impl ExecutionOrchestrator {
             delivered_entry.map(|entry| &entry.module.record),
         )?;
         self.ensure_not_cancelled()?;
-        let ir3 = Arc::new(ir3);
 
         // Step 2: Create execution cell.
         let mut cell = ExecutionCell::with_context(
@@ -6300,7 +6298,7 @@ impl ExecutionOrchestrator {
                         normalized_source_hash: source_hash,
                         ..SourceIngestionSummary::default()
                     },
-                    package.source.clone(),
+                    std::borrow::Cow::Borrowed(package.source.as_str()),
                     delivered_record.and_then(|record| record.typed_hostcall_annotations.clone()),
                 )
             } else {
@@ -6317,10 +6315,80 @@ impl ExecutionOrchestrator {
                     .map(|out| out.typed_hostcall_annotations.clone());
                 (
                     prepared.source_ingestion,
-                    prepared.prepared_source,
+                    std::borrow::Cow::Owned(prepared.prepared_source),
                     typed_caps,
                 )
             };
+        let file_module = self.file_module_entry(package, delivered_record);
+        let commonjs_entry = self.commonjs_entry();
+        let ir0_source_label = if delivered_record.is_some()
+            || self.config.parse_goal == ParseGoal::Module
+            || commonjs_entry
+        {
+            effective_source_label
+        } else {
+            &source_label
+        };
+        // A missing entry must still reject syntax before consulting host
+        // providers. The outer lookup covers the exact parser inputs. Only
+        // an authenticated candidate or a successful parse needs the live
+        // provenance floor and the full lowering context.
+        let lowering_ctx = std::cell::LazyCell::new(|| {
+            let mut context = LoweringContext::new(trace_id, decision_id, &self.config.policy_id)
+                .with_ambient_authority_grant(self.ambient_authority_grant)
+                .with_host_io_exception_provenance(
+                    self.entry_exception_provenance(host_effect_journal),
+                )
+                .with_typed_hostcall_annotations(typed_hostcall_annotations);
+            if commonjs_entry {
+                context = context.with_authenticated_commonjs_runtime_bindings();
+            }
+            if self.module_resolver.is_some() {
+                context.with_preserved_runtime_module_loads()
+            } else if !commonjs_entry
+                && self.config.parse_goal == ParseGoal::Module
+                && package.module_root.is_some()
+            {
+                context.with_preserved_runtime_esm_core_imports()
+            } else {
+                context
+            }
+        });
+        #[cfg(target_os = "linux")]
+        let entry_slot = if file_module
+            && delivered_record.is_some()
+            && !self.safe_mode
+            && !self.native_program_cache_disabled
+            && self.process_spawn_attempt.is_none()
+            && let Some((resolver, _)) = &self.module_resolver
+            && resolver.capture_policy().is_none()
+            && let Some(store) = &resolver.prepared_modules
+        {
+            store.entry_slot(
+                ir0_source_label,
+                &source_ingestion.normalized_source_hash,
+                self.config.parse_goal,
+                &self.config.parser_options,
+                commonjs_entry,
+                &self.config.policy_id,
+            )
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(slot) = &entry_slot
+            && slot.has_candidate()
+            && let Some((lowering_output, ir3_hash, entry_flow_label_ceiling)) =
+                slot.restore(ir0_source_label, &lowering_ctx)
+        {
+            return Ok(PreparedLoweringOutput {
+                source_label: ir0_source_label.to_owned(),
+                source_ingestion,
+                lowering_output,
+                ir3_hash,
+                entry_flow_label_ceiling,
+            });
+        }
         let script_strict = self.config.parse_goal == ParseGoal::Module
             || crate::parser::source_has_use_strict_directive(
                 &parse_source,
@@ -6328,9 +6396,8 @@ impl ExecutionOrchestrator {
             );
         let parser_source = ParserSource {
             label: effective_source_label.to_string(),
-            text: parse_source,
+            text: parse_source.into_owned(),
         };
-        let file_module = self.file_module_entry(package, delivered_record);
         let syntax_tree = if file_module {
             self.parser.parse_module_file_with_options(
                 parser_source,
@@ -6344,9 +6411,6 @@ impl ExecutionOrchestrator {
                 &self.config.parser_options,
             )
         }?;
-        // A module entry, ESM or host-declared CommonJS, is labelled with its
-        // own path so relative specifiers resolve from the entry's directory.
-        let commonjs_entry = self.commonjs_entry();
         // Enforce ES2020 static-semantics early errors consistently with
         // `HybridRouter::eval` (`g2vrp.19`), deferring runtime-only classes
         // (`TemporalDeadZone` -> ReferenceError, `AssignmentToConst` -> TypeError)
@@ -6379,20 +6443,42 @@ impl ExecutionOrchestrator {
                 },
             )));
         }
-        let ir0_source_label = if delivered_record.is_some()
-            || self.config.parse_goal == ParseGoal::Module
-            || commonjs_entry
-        {
-            effective_source_label
-        } else {
-            &source_label
-        };
         let mut ir0 = if file_module {
             Ir0Module::from_module_file(syntax_tree, ir0_source_label)
         } else {
             Ir0Module::from_syntax_tree(syntax_tree, ir0_source_label)
         };
         ir0.script_strict = Some(script_strict);
+        let (output, ir3_hash) = lower_ir0_to_ir3_with_hash(&ir0, &lowering_ctx, false)?;
+        let entry_flow_label_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
+            &output.ir2,
+            lowering_ctx.host_io_exception_provenance,
+        );
+        let lowering_output = EntryLowering::from(output);
+        #[cfg(target_os = "linux")]
+        if let Some(slot) = entry_slot {
+            // Staging stays in memory. Publication remains conditional on
+            // successful execution of the whole graph.
+            let _ = slot.stage(
+                &lowering_output,
+                ir3_hash,
+                &entry_flow_label_ceiling,
+                &lowering_ctx,
+            );
+        }
+        Ok(PreparedLoweringOutput {
+            source_label: ir0_source_label.to_string(),
+            source_ingestion,
+            lowering_output,
+            ir3_hash,
+            entry_flow_label_ceiling,
+        })
+    }
+
+    fn entry_exception_provenance(
+        &self,
+        host_effect_journal: Option<&InMemoryHostEffectJournal>,
+    ) -> HostIoExceptionProvenance {
         // bd-9vouw.115: with no external provider, recorder, or process-spawn
         // attempt installed, nothing outside the engine can supply a hostcall's
         // exceptional completion, so failures are engine-owned
@@ -6430,38 +6516,7 @@ impl ExecutionOrchestrator {
                     .combine(attempt.journal.filesystem_exception_provenance())
             },
         );
-        let host_io_exception_provenance = host_io_provenance.combine(process_spawn_provenance);
-        let lowering_ctx = LoweringContext::new(trace_id, decision_id, &self.config.policy_id)
-            .with_ambient_authority_grant(self.ambient_authority_grant)
-            .with_host_io_exception_provenance(host_io_exception_provenance)
-            .with_typed_hostcall_annotations(typed_hostcall_annotations);
-        let lowering_ctx = if commonjs_entry {
-            lowering_ctx.with_authenticated_commonjs_runtime_bindings()
-        } else {
-            lowering_ctx
-        };
-        let lowering_ctx = if self.module_resolver.is_some() {
-            lowering_ctx.with_preserved_runtime_module_loads()
-        } else if !commonjs_entry
-            && self.config.parse_goal == ParseGoal::Module
-            && package.module_root.is_some()
-        {
-            lowering_ctx.with_preserved_runtime_esm_core_imports()
-        } else {
-            lowering_ctx
-        };
-        let (lowering_output, ir3_hash) = lower_ir0_to_ir3_with_hash(&ir0, &lowering_ctx, false)?;
-        let entry_flow_label_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
-            &lowering_output.ir2,
-            host_io_exception_provenance,
-        );
-        Ok(PreparedLoweringOutput {
-            source_label: ir0_source_label.to_string(),
-            source_ingestion,
-            lowering_output,
-            ir3_hash,
-            entry_flow_label_ceiling,
-        })
+        host_io_provenance.combine(process_spawn_provenance)
     }
 
     fn build_cell_close_context(trace_id: &str, budget_ms: u64) -> KernelContext<'static, NoCaps> {
@@ -10742,6 +10797,127 @@ mod tests {
             Arc::new(DeterministicModuleResolver::default()),
             Arc::new(AllowAllPolicy),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepared_entry_reopens_code_with_fresh_decisions_and_live_admission() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut resolved = resolved_entry_for_attempt_test();
+        let package = package_with_source("throw 'only delivered code may execute';");
+        let resolver = || {
+            let mut resolver = resolver_for_attempt_test("delivered:attempt-entry");
+            resolver.install_prepared_module_store(dir.path(), zeroize::Zeroizing::new([47; 32]));
+            resolver
+        };
+        let config = OrchestratorConfig {
+            parse_goal: ParseGoal::Module,
+            ..OrchestratorConfig::default()
+        };
+        for safe_mode in [true, false] {
+            let mut host = ExecutionOrchestrator::new(config.clone());
+            if safe_mode {
+                host.set_safe_mode(true);
+            } else {
+                host.disable_native_program_cache();
+            }
+            host.execute_resolved_entry_with_resolver(&package, &resolved, resolver())
+                .expect("opt-out retains delivered execution");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+
+        let mut host = ExecutionOrchestrator::new(config.clone());
+        let cold = host
+            .execute_resolved_entry_with_resolver(&package, &resolved, resolver())
+            .unwrap();
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .expect("successful entry published the authenticated group")
+            .unwrap()
+            .path();
+        let frame = std::fs::read(&path).unwrap();
+        let warm = host
+            .execute_resolved_entry_with_resolver(&package, &resolved, resolver())
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), frame);
+        assert_ne!(cold.trace_id, warm.trace_id);
+        assert_ne!(cold.decision_id, warm.decision_id);
+        assert_eq!(warm.execution_value, "42");
+        assert_eq!(warm.console_output.len(), 1);
+        assert_eq!(warm.console_output[0].message, "delivered entry");
+        assert_eq!(warm.lowering_witnesses, cold.lowering_witnesses);
+        assert_eq!(warm.instructions_executed, cold.instructions_executed);
+        assert_eq!(warm.source_ingestion, cold.source_ingestion);
+        assert_eq!(warm.lowering_events.len(), 4);
+        for event in &warm.lowering_events {
+            assert_eq!(event.trace_id, warm.trace_id);
+            assert_eq!(event.decision_id, warm.decision_id);
+            assert_eq!(event.policy_id, config.policy_id);
+        }
+        assert!(!warm.evidence_entries.is_empty());
+        for row in warm.evidence_entries.iter() {
+            row.verify_with_trusted_identity(&host.evidence_verification_identity())
+                .unwrap();
+        }
+
+        let mut tighter = ExecutionOrchestrator::new(config);
+        tighter.config.parser_options.budget.max_source_bytes = 1;
+        assert!(matches!(
+            tighter.execute_resolved_entry_with_resolver(&package, &resolved, resolver()),
+            Err(OrchestratorError::Parse(error))
+                if error.code == crate::parser::ParseErrorCode::BudgetExceeded
+        ));
+        resolved.module.record.source.push_str(" const = ;");
+        assert!(matches!(
+            host.execute_resolved_entry_with_resolver(&package, &resolved, resolver()),
+            Err(OrchestratorError::ResolvedEntryRejected { .. })
+        ));
+        resolved.module.content_hash = resolved.module.record.canonical_hash();
+        assert!(matches!(
+            host.execute_resolved_entry_with_resolver(&package, &resolved, resolver()),
+            Err(OrchestratorError::Parse(_))
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), frame);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepared_entry_declines_dynamic_guards_and_non_success_events() {
+        use crate::lowering_pipeline::{RuntimeCheckpointArtifactEntry, StaticEntryEvidence};
+
+        let host = ExecutionOrchestrator::with_defaults();
+        let mut entry = host
+            .prepare_lowering_output(&simple_package(), "trace", "decision")
+            .unwrap()
+            .lowering_output;
+        let context = LoweringContext::new("trace", "decision", &host.config.policy_id);
+        assert!(StaticEntryEvidence::capture(&entry, &context).is_some());
+        let required = artifact_with_required_declassification("trace", "obligation", "decision");
+        entry.ir2_flow_proof_artifact.required_declassifications =
+            required.required_declassifications;
+        assert!(StaticEntryEvidence::capture(&entry, &context).is_none());
+        entry
+            .ir2_flow_proof_artifact
+            .required_declassifications
+            .clear();
+        entry
+            .ir2_flow_proof_artifact
+            .runtime_checkpoints
+            .push(RuntimeCheckpointArtifactEntry {
+                op_index: 4,
+                source_label: Label::Secret,
+                sink_clearance: Label::Internal,
+                capability: Some("hostcall.invoke".to_string()),
+                reason: "dynamic_capability".to_string(),
+            });
+        assert!(StaticEntryEvidence::capture(&entry, &context).is_none());
+        entry.ir2_flow_proof_artifact.runtime_checkpoints.clear();
+        entry.events[0].error_code = Some("failed".into());
+        assert!(StaticEntryEvidence::capture(&entry, &context).is_none());
     }
 
     fn authority_for_attempt_test() -> ProcessSpawnAttemptAuthority {

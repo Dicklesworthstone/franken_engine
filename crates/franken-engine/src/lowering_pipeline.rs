@@ -829,6 +829,113 @@ pub struct LoweringPipelineOutput {
     pub events: Vec<LoweringEvent>,
 }
 
+/// What an execution cell actually consumes. The intermediate modules can
+/// be released as soon as the import ceiling has been derived from IR2.
+pub(crate) struct EntryLowering {
+    pub(crate) ir3: std::sync::Arc<Ir3Module>,
+    pub(crate) ir2_flow_proof_artifact: Ir2FlowProofArtifact,
+    pub(crate) witnesses: Vec<PassWitness>,
+    pub(crate) events: Vec<LoweringEvent>,
+}
+
+impl From<LoweringPipelineOutput> for EntryLowering {
+    fn from(output: LoweringPipelineOutput) -> Self {
+        Self {
+            ir3: std::sync::Arc::new(output.ir3),
+            ir2_flow_proof_artifact: output.ir2_flow_proof_artifact,
+            witnesses: output.witnesses,
+            events: output.events,
+        }
+    }
+}
+
+/// Only facts established by successful static lowering. No trace, prior
+/// decision, runtime checkpoint, release obligation or authorization can
+/// be represented here. The private module store authenticates this and
+/// the compiled program together before decoding either one.
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StaticEntryEvidence<'a> {
+    proved_flows: std::borrow::Cow<'a, [FlowProofArtifactEntry]>,
+    witnesses: std::borrow::Cow<'a, [PassWitness]>,
+    event_names: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> StaticEntryEvidence<'a> {
+    pub(crate) fn capture(entry: &'a EntryLowering, context: &LoweringContext) -> Option<Self> {
+        let proof = &entry.ir2_flow_proof_artifact;
+        if !proof.denied_flows.is_empty()
+            || !proof.required_declassifications.is_empty()
+            || !proof.runtime_checkpoints.is_empty()
+            || proof.module_id != entry.ir3.header.source_label
+            || proof.trace_id != context.trace_id
+            || proof.decision_id != context.decision_id
+            || proof.policy_id != context.policy_id
+            || entry
+                .events
+                .iter()
+                .any(|event| *event != success_event(context, &event.event))
+        {
+            return None;
+        }
+        Some(Self {
+            proved_flows: std::borrow::Cow::Borrowed(&proof.proved_flows),
+            witnesses: std::borrow::Cow::Borrowed(&entry.witnesses),
+            event_names: entry
+                .events
+                .iter()
+                .map(|event| event.event.clone())
+                .collect(),
+        })
+    }
+
+    pub(crate) fn restore(
+        self,
+        ir3: std::sync::Arc<Ir3Module>,
+        ir3_hash: ContentHash,
+        context: &LoweringContext,
+    ) -> Option<EntryLowering> {
+        let [first, second, last] = self.witnesses.as_ref() else {
+            return None;
+        };
+        // CommonJS can add the wrapper's module_load capability to IR2
+        // after its pass witness is issued. Its final input hash can then
+        // differ from the second pass output even on a fresh compile.
+        if first.pass_id != "ir0_to_ir1"
+            || second.pass_id != "ir1_to_ir2"
+            || last.pass_id != "ir2_to_ir3"
+            || first.output_hash != second.input_hash
+            || (!context.authenticated_commonjs_runtime_bindings
+                && second.output_hash != last.input_hash)
+            || last.output_hash != hash_string(&ir3_hash)
+            || self.witnesses.iter().any(|witness| {
+                witness.input_hash != witness.rollback_token
+                    || witness.invariant_checks.iter().any(|check| !check.passed)
+            })
+            || self
+                .proved_flows
+                .iter()
+                .any(|flow| flow.proof_method != ProofMethod::StaticAnalysis)
+        {
+            return None;
+        }
+        let mut proof = Ir2FlowProofArtifact::new(&ir3.header.source_label, context);
+        proof.proved_flows = self.proved_flows.into_owned();
+        Some(EntryLowering {
+            ir3,
+            ir2_flow_proof_artifact: proof.finalize(),
+            witnesses: self.witnesses.into_owned(),
+            events: self
+                .event_names
+                .iter()
+                .map(|name| success_event(context, name))
+                .collect(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FlowInferenceMetrics {
     total_flow_ops: u64,
@@ -860,6 +967,21 @@ pub struct Ir2FlowProofArtifact {
 }
 
 impl Ir2FlowProofArtifact {
+    fn new(module_id: &str, context: &LoweringContext) -> Self {
+        Self {
+            schema_version: IFC_FLOW_PROOF_SCHEMA_VERSION.to_string(),
+            artifact_id: String::new(),
+            trace_id: context.trace_id.clone(),
+            decision_id: context.decision_id.clone(),
+            policy_id: context.policy_id.clone(),
+            module_id: module_id.to_owned(),
+            proved_flows: Vec::new(),
+            denied_flows: Vec::new(),
+            required_declassifications: Vec::new(),
+            runtime_checkpoints: Vec::new(),
+        }
+    }
+
     /// Check the serialized proof's own identity. This does not authenticate
     /// its producer or repeat flow inference over the IR2 module.
     pub fn has_valid_id(&self) -> bool {
@@ -15678,18 +15800,7 @@ fn build_ir2_flow_proof_artifact_with_fixpoint(
 ) -> Result<Ir2FlowProofArtifact, LoweringPipelineError> {
     let mut lattice =
         Ir2FlowLattice::with_decision_id(context.policy_id.clone(), context.decision_id.clone());
-    let mut artifact = Ir2FlowProofArtifact {
-        schema_version: IFC_FLOW_PROOF_SCHEMA_VERSION.to_string(),
-        artifact_id: String::new(),
-        trace_id: context.trace_id.clone(),
-        decision_id: context.decision_id.clone(),
-        policy_id: context.policy_id.clone(),
-        module_id: ir2.header.source_label.clone(),
-        proved_flows: Vec::new(),
-        denied_flows: Vec::new(),
-        required_declassifications: Vec::new(),
-        runtime_checkpoints: Vec::new(),
-    };
+    let mut artifact = Ir2FlowProofArtifact::new(&ir2.header.source_label, context);
 
     // Nested bodies are checked under the same authenticated host-I/O
     // provenance and whole-program bound as the top-level pass.

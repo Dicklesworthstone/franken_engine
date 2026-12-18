@@ -1,7 +1,7 @@
 //! Bounded reuse of successfully lowered module programs.
 //!
-//! Only immutable code, its digest, static flow ceilings and deterministic
-//! CommonJS export scan summaries cross realm or process boundaries. Live exports, closures,
+//! Only immutable code, its digest, static flow facts, pass witnesses and
+//! deterministic CommonJS scan summaries cross launches. Live exports, closures,
 //! module records, grants and lowering receipts never do. Admission,
 //! import-flow checks, CommonJS export work/memory charges and the full
 //! per-realm memory charge still run on every load. A miss, poisoned lock,
@@ -29,6 +29,8 @@ use crate::ir_contract::{
     RegRange,
 };
 use crate::js_string::JsString;
+#[cfg(target_os = "linux")]
+use crate::lowering_pipeline::{EntryLowering, StaticEntryEvidence};
 
 const MAX_ENTRIES: usize = 32;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -143,6 +145,40 @@ impl PreparedModuleStore {
         }
     }
 
+    /// Entry files always use the file parser. Bind those inputs here so
+    /// syntax failures still precede provider queries on a cold launch.
+    /// The authenticated record also binds the full lowering context,
+    /// including the host's current exception provenance and typed calls.
+    pub(crate) fn entry_slot(
+        &self,
+        resolved: &str,
+        source_hash: &str,
+        goal: crate::ast::ParseGoal,
+        parser: &crate::parser::ParserOptions,
+        commonjs: bool,
+        policy_id: &str,
+    ) -> Option<PreparedEntrySlot<'_>> {
+        if !self.private_directory() {
+            return None;
+        }
+        let inputs = serde_json::to_vec(&(
+            "franken-engine.prepared-entry.v1",
+            self.image,
+            IrSchemaVersion::CURRENT,
+            resolved,
+            source_hash,
+            goal,
+            parser,
+            commonjs,
+            policy_id,
+        ))
+        .ok()?;
+        Some(PreparedEntrySlot {
+            store: self,
+            digest: ContentHash::compute(&inputs),
+        })
+    }
+
     fn small_programs(&self) -> Option<std::sync::MutexGuard<'_, PreparedModuleGroup>> {
         self.group
             .get_or_init(|| {
@@ -235,6 +271,89 @@ impl PreparedModuleGroup {
         self.index.insert(digest, start..end);
         self.dirty = true;
         Some(())
+    }
+}
+
+/// Entry and dependencies share the same bounded, authenticated publication.
+/// A separate key domain prevents an import from selecting entry code or
+/// vice versa, including when a cycle imports the entry itself.
+#[cfg(target_os = "linux")]
+pub(crate) struct PreparedEntrySlot<'a> {
+    store: &'a PreparedModuleStore,
+    digest: ContentHash,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedEntrySlot<'_> {
+    pub(crate) fn has_candidate(&self) -> bool {
+        self.store
+            .small_programs()
+            .is_some_and(|group| group.index.contains_key(&self.digest))
+    }
+
+    pub(crate) fn restore(
+        &self,
+        resolved: &str,
+        context: &LoweringContext,
+    ) -> Option<(EntryLowering, ContentHash, Label)> {
+        if !self.store.private_directory() {
+            return None;
+        }
+        let expected = NativeProgramKey::semantic_context_hash(context)?;
+        let group = self.store.small_programs()?;
+        let range = group.index.get(&self.digest)?;
+        let (body, length) = group.bytes.get(range.clone())?.split_last_chunk::<4>()?;
+        let (payload, trailer) = body.split_at_checked(u32::from_le_bytes(*length) as usize)?;
+        let (bound, metadata) = trailer.split_first_chunk::<32>()?;
+        if bound != expected.as_bytes() {
+            return None;
+        }
+        let evidence: StaticEntryEvidence<'_> = serde_json::from_slice(metadata).ok()?;
+        let program = decode_payload(payload)?;
+        drop(group);
+        if program.module.header.source_label != resolved
+            || program.module.content_hash() != program.ir3_hash
+            || program.static_bounded_ceiling.is_some()
+            || program.cjs_scan_summary != CjsExportScanSummary::default()
+        {
+            return None;
+        }
+        let output = evidence.restore(program.module, program.ir3_hash, context)?;
+        Some((output, program.ir3_hash, program.flow_ceiling))
+    }
+
+    pub(crate) fn stage(
+        &self,
+        entry: &EntryLowering,
+        ir3_hash: ContentHash,
+        ceiling: &Label,
+        context: &LoweringContext,
+    ) -> Option<()> {
+        if !self.store.private_directory() || self.has_candidate() {
+            return None;
+        }
+        let program = CompiledNativeProgram {
+            module: Arc::clone(&entry.ir3),
+            ir3_hash,
+            flow_ceiling: ceiling.clone(),
+            static_bounded_ceiling: None,
+            cjs_scan_summary: CjsExportScanSummary::default(),
+        };
+        if estimate_entry_bytes(&program) > MAX_BYTES {
+            return None;
+        }
+        let evidence = StaticEntryEvidence::capture(entry, context)?;
+        // Append to the packed program in place. The group has no room
+        // for even the fixed trailer if the code alone fills the slot.
+        let mut bytes = encode_payload(&program)?;
+        let length = bytes.len();
+        if length > PreparedModuleFile::MAX_PAYLOAD - PreparedModuleGroup::PREFIX - 36 {
+            return None;
+        }
+        bytes.extend_from_slice(NativeProgramKey::semantic_context_hash(context)?.as_bytes());
+        serde_json::to_writer(&mut bytes, &evidence).ok()?;
+        append_len(&mut bytes, length)?;
+        self.store.small_programs()?.insert(self.digest, &bytes)
     }
 }
 
@@ -1375,6 +1494,132 @@ mod tests {
             flow_ceiling: Label::Internal,
             static_bounded_ceiling: None,
             cjs_scan_summary: CjsExportScanSummary::default(),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn prepared_entry_matches_fresh_lowering_and_binds_the_compiler_inputs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let open =
+            || PreparedModuleStore::open(dir.path(), zeroize::Zeroizing::new([54; 32])).unwrap();
+        let label = "captured:decoder";
+        let source = include_str!("../lowering_pipeline/string_decoder_module.js");
+        let source_hash = format!(
+            "sha256:{}",
+            ContentHash::compute(source.as_bytes()).to_hex()
+        );
+        let parser = ParserOptions::default();
+        let policy_id = "policy-decoder";
+        for (goal, commonjs) in [(ParseGoal::Script, true), (ParseGoal::Module, false)] {
+            let context = |trace, decision| {
+                let context = LoweringContext::new(trace, decision, policy_id)
+                    .with_preserved_runtime_module_loads();
+                if commonjs {
+                    context.with_authenticated_commonjs_runtime_bindings()
+                } else {
+                    context
+                }
+            };
+            let first = context("trace-private-first", "decision-private-first");
+            let next = context("trace-private-second", "decision-private-second");
+            let lower = |ctx: &LoweringContext| {
+                let tree = CanonicalEs2020Parser
+                    .parse_module_file_with_options(
+                        ParserSource {
+                            label: label.into(),
+                            text: source.into(),
+                        },
+                        goal,
+                        &parser,
+                    )
+                    .unwrap();
+                let mut ir0 = Ir0Module::from_module_file(tree, label);
+                ir0.script_strict = Some(goal == ParseGoal::Module);
+                lower_ir0_to_ir3(&ir0, ctx).unwrap()
+            };
+            let writer = open();
+            let slot = writer
+                .entry_slot(label, &source_hash, goal, &parser, commonjs, policy_id)
+                .unwrap();
+            assert!(!slot.has_candidate());
+            let output = lower(&first);
+            let ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
+                &output.ir2,
+                first.host_io_exception_provenance,
+            );
+            let hash = output.ir3.content_hash();
+            let lowered = EntryLowering::from(output);
+            slot.stage(&lowered, hash, &ceiling, &first).unwrap();
+            writer.publish_group();
+            let path = writer.file(None).path();
+            let frame = fs::read(&path).unwrap();
+            for id in [&first.trace_id, &first.decision_id, &first.policy_id] {
+                assert!(
+                    !frame
+                        .windows(id.len())
+                        .any(|window| window == id.as_bytes())
+                );
+            }
+            let reader = open();
+            let slot = reader
+                .entry_slot(label, &source_hash, goal, &parser, commonjs, policy_id)
+                .unwrap();
+            let (restored, actual_hash, actual_ceiling) = slot.restore(label, &next).unwrap();
+            let fresh = lower(&next);
+            assert_eq!(restored.ir3.as_ref(), &fresh.ir3);
+            assert_eq!(actual_hash, fresh.ir3.content_hash());
+            assert_eq!(actual_ceiling, ceiling);
+            assert_eq!(restored.witnesses, fresh.witnesses);
+            assert_eq!(restored.events, fresh.events);
+            assert!(restored.ir2_flow_proof_artifact.has_valid_id());
+            assert_ne!(
+                lowered.ir2_flow_proof_artifact.artifact_id,
+                restored.ir2_flow_proof_artifact.artifact_id
+            );
+            assert_eq!(
+                restored.ir2_flow_proof_artifact,
+                fresh.ir2_flow_proof_artifact
+            );
+            assert_eq!(
+                InterpreterCore::retained_module_program_bytes(&restored.ir3, label),
+                InterpreterCore::retained_module_program_bytes(&fresh.ir3, label)
+            );
+
+            let mut tight = parser.clone();
+            tight.budget.max_token_count = 64;
+            for changed in [
+                reader.entry_slot(label, "other", goal, &parser, commonjs, policy_id),
+                reader.entry_slot("other", &source_hash, goal, &parser, commonjs, policy_id),
+                reader.entry_slot(label, &source_hash, goal, &tight, commonjs, policy_id),
+                reader.entry_slot(label, &source_hash, goal, &parser, !commonjs, policy_id),
+                reader.entry_slot(label, &source_hash, goal, &parser, commonjs, "other"),
+            ] {
+                assert!(!changed.unwrap().has_candidate());
+            }
+            for changed in [
+                next.clone()
+                    .with_typed_hostcall_annotations(Some(Vec::new())),
+                next.clone()
+                    .with_ambient_authority_grant(AmbientAuthorityGrant::TrustedProcessShape),
+                next.clone()
+                    .with_host_io_exception_provenance(HostIoExceptionProvenance::ProviderInternal),
+            ] {
+                assert!(slot.restore(label, &changed).is_none());
+            }
+            let mut corrupt = frame;
+            *corrupt.last_mut().unwrap() ^= 1;
+            fs::write(&path, corrupt).unwrap();
+            let rejected = open();
+            assert!(
+                !rejected
+                    .entry_slot(label, &source_hash, goal, &parser, commonjs, policy_id)
+                    .unwrap()
+                    .has_candidate()
+            );
         }
     }
 

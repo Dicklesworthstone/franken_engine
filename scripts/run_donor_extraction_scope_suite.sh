@@ -39,7 +39,7 @@ require_literal() {
   local literal="$1"
   local file="$2"
   local code="$3"
-  if ! rg -nFi -- "$literal" "$file" >/dev/null; then
+  if ! rg --no-config -nFi -- "$literal" "$file" >/dev/null; then
     echo "missing required literal in ${file}: ${literal}" >&2
     failed_error_code="$code"
     return 1
@@ -56,13 +56,13 @@ scan_guardrail_pattern() {
   # containing colons and quotes, and propagate every scan or decoding error.
   local matches
   if ! matches="$(
-    { rg --no-config --json -n -e "$regex" -- "$@" || [[ $? == 1 ]]; } |
+    { rg --no-config --hidden --no-ignore --text --sort path --json -n -e "$regex" "$@" || [[ $? == 1 ]]; } |
       jq -c --arg code "$code" --arg pattern "$pattern_name" '
+        if .type == "summary" and .data.stats.searches == 0 then error("no files scanned") else . end |
         select(.type == "match") | .data
         | {error_code: $code, pattern: $pattern,
            file: (.path.text // error("unreadable path")), line: .line_number,
-           text: ((.lines.text // error("unreadable source")) | rtrimstr("\n"))}
-        | select(.text | contains("donor-scope-allow:") | not)'
+           text: ((.lines.text // error("unreadable source")) | rtrimstr("\n"))}'
   )"; then
     failed_error_code="FE-DONOR-SCOPE-0006"
     echo "could not complete $pattern_name scan" >&2
@@ -79,18 +79,6 @@ scan_guardrail_pattern() {
   return 0
 }
 
-collect_manifest_scan_targets() {
-  printf '%s\n' Cargo.toml
-  [[ ! -f Cargo.lock ]] || printf '%s\n' Cargo.lock
-  find crates fuzz -name Cargo.toml -type f | sort
-}
-
-collect_source_scan_targets() {
-  find crates scripts \
-    \( -path '*/target' -o -path '*/target_*' -o -path '*/legacy_v8' -o -path '*/legacy_quickjs' \) -prune \
-    -o -type f \( -name '*.rs' -o -name '*.sh' -o -name '*.py' -o -name 'build.rs' \) -print | sort
-}
-
 check_source_and_manifest_guardrails() {
   : >"$source_scan_path" || return 1
 
@@ -100,43 +88,35 @@ check_source_and_manifest_guardrails() {
   legacy_include_regex='(?i)(include_(str|bytes)![[:space:]]*\([[:space:]]*"[^"]*legacy_(quickjs|v8)/|#\[path[[:space:]]*=[[:space:]]*"[^"]*legacy_(quickjs|v8)/)'
   delegate_exec_regex='(?i)(std::process::)?Command::new[[:space:]]*\([[:space:]]*"(node|deno|bun|qjs|quickjs|d8)"'
 
-  local manifest_targets=()
-  local source_targets=()
-  local paths path
-  paths="$(collect_manifest_scan_targets)" || return 1
-  [[ -n "$paths" ]] || return 1
-  while IFS= read -r path; do manifest_targets+=("$path"); done <<<"$paths"
-  paths="$(collect_source_scan_targets)" || return 1
-  [[ -n "$paths" ]] || return 1
-  while IFS= read -r path; do source_targets+=("$path"); done <<<"$paths"
+  # Let rg traverse the trees directly. File names can contain newlines and
+  # the full source list already exceeds some systems' argument size limit.
+  local manifest_targets=(--glob Cargo.toml -- Cargo.toml crates fuzz)
+  [[ ! -f Cargo.lock ]] || manifest_targets+=(Cargo.lock)
+  local source_targets=(--glob '*.rs' --glob '*.sh' --glob '*.py'
+    --glob '!**/target/**' --glob '!**/target_*/**'
+    --glob '!**/legacy_v8/**' --glob '!**/legacy_quickjs/**' -- crates scripts)
 
   local failed=false
-  if ((${#manifest_targets[@]} > 0)); then
-    scan_guardrail_pattern \
+  scan_guardrail_pattern \
       "FE-DONOR-SCOPE-0007" \
       "forbidden-engine-binding-manifest-entry" \
       "$manifest_regex" \
       "${manifest_targets[@]}" || failed=true
-  fi
-
-  if ((${#source_targets[@]} > 0)); then
-    scan_guardrail_pattern \
+  scan_guardrail_pattern \
       "FE-DONOR-SCOPE-0008" \
       "forbidden-engine-binding-source-reference" \
       "$source_binding_regex" \
       "${source_targets[@]}" || failed=true
-    scan_guardrail_pattern \
+  scan_guardrail_pattern \
       "FE-DONOR-SCOPE-0009" \
       "direct-legacy-corpus-source-include" \
       "$legacy_include_regex" \
       "${source_targets[@]}" || failed=true
-    scan_guardrail_pattern \
+  scan_guardrail_pattern \
       "FE-DONOR-SCOPE-0010" \
       "delegate-engine-execution-path" \
       "$delegate_exec_regex" \
       "${source_targets[@]}" || failed=true
-  fi
-
   if [[ "$failed" == true ]]; then
     echo "source guardrail scan found forbidden donor/native-scope references: ${source_scan_path}" >&2
     return 1
@@ -173,7 +153,11 @@ validate_change_record_fixture() {
 
   local field
   for field in "${required_fields[@]}"; do
-    if rg -nF "$field" "$file" >/dev/null; then
+    local pattern="^${field}[[:blank:]]+[^#[:space:]]"
+    if [[ "$field" == "error_code:" ]]; then
+      pattern="^error_code:([[:blank:]]|$)"
+    fi
+    if rg --no-config -n -- "$pattern" "$file" >/dev/null; then
       continue
     elif [[ $? == 1 ]]; then
       echo "fixture ${file} missing required field ${field}" >&2
@@ -185,7 +169,7 @@ validate_change_record_fixture() {
 
   local phrase
   for phrase in "${forbidden_phrases[@]}"; do
-    if rg -nFi "$phrase" "$file" >/dev/null; then
+    if rg --no-config -nFi -- "$phrase" "$file" >/dev/null; then
       echo "fixture ${file} contains forbidden donor phrase: ${phrase}" >&2
       return 1
     elif [[ $? != 1 ]]; then
@@ -198,6 +182,7 @@ check_scope_document_structure() {
   require_literal "## 1. Policy Objective" "$doc_path" "FE-DONOR-SCOPE-0001" || return 1
   require_literal "## 2. Allowlist: Permitted Donor Outputs" "$doc_path" "FE-DONOR-SCOPE-0001" || return 1
   require_literal "## 3. Denylist: Prohibited Donor Imports" "$doc_path" "FE-DONOR-SCOPE-0001" || return 1
+  require_literal "## 4. Required Provenance Record For Donor-Informed Changes" "$doc_path" "FE-DONOR-SCOPE-0001" || return 1
   require_literal "## 5. Workflow Stages (Collect -> Normalize -> Approve -> Integrate)" "$doc_path" "FE-DONOR-SCOPE-0001" || return 1
   require_literal "## 6. PR/Review Gate Checklist (Blocking)" "$doc_path" "FE-DONOR-SCOPE-0001" || return 1
   require_literal "## 7. CI Guardrails And Audit Logging" "$doc_path" "FE-DONOR-SCOPE-0001" || return 1
@@ -224,7 +209,7 @@ run_policy_fixtures() {
   local fail_missing_fixture="${run_dir}/fixture_fail_missing_field.md"
   local fail_forbidden_fixture="${run_dir}/fixture_fail_forbidden_phrase.md"
 
-  cat >"$pass_fixture" <<'EOF'
+  cat >"$pass_fixture" <<'EOF' || return 1
 source_corpus_ref: legacy_v8/test262/promises.json#v1
 extracted_behavior: Promise job ordering for chained then/catch handlers.
 native_mapping: crates/franken-engine/src/scheduler_lane.rs
@@ -238,8 +223,9 @@ outcome: approved
 error_code:
 EOF
 
-  cat >"$fail_missing_fixture" <<'EOF'
+  cat >"$fail_missing_fixture" <<'EOF' || return 1
 source_corpus_ref: legacy_quickjs/tests/iterators.json#v1
+# native_mapping: a comment does not provide a mapping
 extracted_behavior: Iterator closing semantics on abrupt completion.
 equivalence_artifact_ref: artifacts/lockstep/iterator_close_20260222.json
 trace_id: trace-donor-0002
@@ -251,7 +237,7 @@ outcome: approved
 error_code:
 EOF
 
-  cat >"$fail_forbidden_fixture" <<'EOF'
+  cat >"$fail_forbidden_fixture" <<'EOF' || return 1
 source_corpus_ref: legacy_v8/v8/src/objects#shape
 extracted_behavior: Object property reads.
 native_mapping: crates/franken-engine/src/runtime_observability.rs
@@ -296,16 +282,17 @@ test_source_scanner() {
   local source_scan_path="${run_dir}/fixture_scan.jsonl"
   local failed_error_code=""
   local input="${run_dir}/fixture:scan.txt"
-  printf '%s\n' 'clean' 'marker: "quoted"' >"$input" || return 1
-  scan_guardrail_pattern "fixture" "marker" "absent" "$input" || return 1
-  if scan_guardrail_pattern "fixture" "marker" "marker" "$input"; then
+  printf '%s\n' 'clean' 'marker: "quoted"' 'marker donor-scope-allow: unapproved' >"$input" || return 1
+  scan_guardrail_pattern "fixture" "marker" "absent" -- "$input" || return 1
+  if scan_guardrail_pattern "fixture" "marker" "marker" -- "$input"; then
     return 1
   fi
   jq -es --arg input "$input" '
-    length == 1 and .[0].file == $input and .[0].line == 2 and
-    .[0].error_code == "fixture" and .[0].text == "marker: \"quoted\""
+    length == 2 and .[0].file == $input and .[0].line == 2 and
+    .[0].error_code == "fixture" and .[0].text == "marker: \"quoted\"" and
+    .[1].line == 3 and .[1].text == "marker donor-scope-allow: unapproved"
   ' "$source_scan_path" >/dev/null || return 1
-  if scan_guardrail_pattern "fixture" "unreadable input control" "marker" "${input}.missing"; then
+  if scan_guardrail_pattern "fixture" "unreadable input control" "marker" -- "${input}.missing"; then
     return 1
   fi
   [[ "$failed_error_code" == "FE-DONOR-SCOPE-0006" ]]
@@ -335,11 +322,13 @@ run_mode() {
 write_manifest() {
   local exit_code="${1:-0}"
   local outcome git_commit dirty_worktree idx comma
+  local run_id="${run_dir##*/}" mode_json
 
   if [[ "$manifest_written" == true ]]; then
     return
   fi
   manifest_written=true
+  mode_json="$(jq -cn --arg mode "$mode" '$mode')" || return 1
 
   if [[ "$exit_code" -eq 0 ]]; then
     outcome="pass"
@@ -361,7 +350,7 @@ write_manifest() {
     echo '  "schema_version": "franken-engine.donor-extraction-scope.run-manifest.v1",'
     echo "  \"component\": \"${component}\","
     echo "  \"bead_id\": \"${bead_id}\","
-    echo "  \"mode\": \"${mode}\","
+    printf '  "mode": %s,\n' "$mode_json"
     echo "  \"generated_at_utc\": \"${timestamp}\","
     echo "  \"git_commit\": \"${git_commit}\","
     echo "  \"dirty_worktree\": ${dirty_worktree},"
@@ -387,7 +376,9 @@ write_manifest() {
     echo "    \"command_log\": \"${run_dir}/commands.txt\","
     echo "    \"manifest\": \"${manifest_path}\","
     echo "    \"events\": \"${events_path}\","
-    echo "    \"source_guardrail_scan\": \"${source_scan_path}\","
+    if [[ -f "$source_scan_path" ]]; then
+      echo "    \"source_guardrail_scan\": \"${source_scan_path}\","
+    fi
     echo "    \"scope_doc\": \"${doc_path}\","
     echo "    \"plan_doc\": \"${plan_path}\""
     echo '  },'
@@ -395,18 +386,17 @@ write_manifest() {
     echo "    \"cat ${manifest_path}\","
     echo "    \"cat ${events_path}\","
     echo "    \"cat ${run_dir}/commands.txt\","
-    echo "    \"${0} ci\""
+    echo '    "./scripts/run_donor_extraction_scope_suite.sh ci"'
     echo '  ]'
     echo "}"
   } >"${manifest_path}"
 
-  {
-    if [[ -n "$failed_error_code" ]]; then
-      echo "{\"trace_id\":\"trace-donor-scope-${timestamp}\",\"decision_id\":\"decision-donor-scope-${timestamp}\",\"policy_id\":\"policy-donor-scope-v1\",\"component\":\"${component}\",\"event\":\"suite_completed\",\"outcome\":\"${outcome}\",\"error_code\":\"${failed_error_code}\"}"
-    else
-      echo "{\"trace_id\":\"trace-donor-scope-${timestamp}\",\"decision_id\":\"decision-donor-scope-${timestamp}\",\"policy_id\":\"policy-donor-scope-v1\",\"component\":\"${component}\",\"event\":\"suite_completed\",\"outcome\":\"${outcome}\",\"error_code\":null}"
-    fi
-  } >"${events_path}"
+  jq -cn --arg run "$run_id" --arg component "$component" --arg outcome "$outcome" \
+    --arg error "$failed_error_code" '{
+      trace_id: ("trace-donor-scope-" + $run), decision_id: ("decision-donor-scope-" + $run),
+      policy_id: "policy-donor-scope-v1", component: $component, event: "suite_completed",
+      outcome: $outcome, error_code: (if $error == "" then null else $error end)
+    }' >"$events_path"
 
   echo "donor extraction scope run manifest: ${manifest_path}"
   echo "donor extraction scope events: ${events_path}"

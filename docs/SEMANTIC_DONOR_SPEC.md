@@ -228,7 +228,9 @@ Semantic updates must follow:
 
 ## 10. Verification Runbook
 
-1. Run semantic donor spec suite:
+1. Run the semantic donor spec suite with Python 3 and PyYAML available.
+   The fixture checks read YAML mappings and reject duplicate keys, empty
+   reference lists and comments in place of required fields.
 
 ```bash
 ./scripts/run_semantic_donor_spec_suite.sh ci

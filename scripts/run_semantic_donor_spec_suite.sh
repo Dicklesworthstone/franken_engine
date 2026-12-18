@@ -39,7 +39,7 @@ require_literal() {
   local literal="$1"
   local file="$2"
   local code="$3"
-  if ! rg -nFi -- "$literal" "$file" >/dev/null; then
+  if ! rg --no-config -nFi -- "$literal" "$file" >/dev/null; then
     echo "missing required literal in ${file}: ${literal}" >&2
     failed_error_code="$code"
     return 1
@@ -56,47 +56,87 @@ import re
 import sys
 from pathlib import Path
 
+def invalid(message):
+    print(message, file=sys.stderr)
+    sys.exit(3)
+
+
 document = Path(sys.argv[1]).read_text(encoding="utf-8")
-sections = re.findall(r"^## 4\. Compatibility-Critical Semantic Entries\s*$(.*?)(?=^## )",
-                      document, re.M | re.S)
-if len(sections) != 1:
-    sys.exit("expected one complete semantic declaration section")
-entries = re.findall(r"^- `(SEM-[A-Z]{3}-[0-9]{3})`:[ \t]+\S", sections[0], re.M)
+entries = []
+fence = None
+inside = found = False
+for line in re.sub(r"<!--.*?(?:-->|\Z)", "", document, flags=re.S).splitlines():
+    if fence:
+        if re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
+            fence = None
+        continue
+    opening = re.match(r" {0,3}(`{3,}|~{3,})", line)
+    if opening:
+        fence = opening[1]
+    elif line.startswith("## "):
+        inside = line.rstrip() == "## 4. Compatibility-Critical Semantic Entries"
+        if inside and found:
+            invalid("duplicate semantic declaration section")
+        found |= inside
+    elif inside and re.match(r"\s*[-+*]\s+`?SEM-", line):
+        entry = re.fullmatch(r"- `(SEM-[A-Z]{3}-[0-9]{3})`:[ \t]+\S.*", line)
+        if not entry:
+            invalid(f"malformed semantic declaration: {line}")
+        entries.append(entry[1])
+if not found or inside or fence:
+    invalid("expected one complete semantic declaration section")
 duplicates = sorted(name for name, count in collections.Counter(entries).items() if count > 1)
 minimum = dict(LEX=2, FUN=2, OBJ=4, EQL=2, NUM=1, ARR=1, ITR=1, GEN=1,
                PRM=3, ASY=2, MOD=2, ERR=2, JSN=4, REG=1, SEC=2)
 required = {f"SEM-{domain}-{n:03}" for domain, size in minimum.items() for n in range(1, size + 1)}
 missing = sorted(required.difference(entries))
 if missing or duplicates:
-    sys.exit(f"invalid semantic declarations, missing {missing}, duplicates {duplicates}")
+    invalid(f"invalid semantic declarations, missing {missing}, duplicates {duplicates}")
 print(json.dumps(entries))
 PY
 }
 
 validate_machine_readable_fixture() {
-  local file="$1"
-  local required_fields=(
-    "semantic_id:"
-    "category:"
-    "observable_contract:"
-    "edge_cases:"
-    "compatibility_impact:"
-    "test262_refs:"
-    "lockstep_fixture_refs:"
-    "waiver_policy:"
-    "status:"
-  )
-  local field
-  for field in "${required_fields[@]}"; do
-    if rg -nF -- "$field" "$file" >/dev/null; then
-      continue
-    elif [[ $? == 1 ]]; then
-      echo "fixture ${file} missing required field ${field}" >&2
-      return 1
-    else
-      return 2
-    fi
-  done
+  python3 - "$1" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+
+def invalid(message):
+    print(f"fixture {sys.argv[1]}: {message}", file=sys.stderr)
+    sys.exit(3)
+
+
+def text(node):
+    return isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:str" and node.value.strip()
+
+
+try:
+    record = yaml.compose(Path(sys.argv[1]).read_text(encoding="utf-8"), Loader=yaml.SafeLoader)
+except yaml.YAMLError as error:
+    invalid(error)
+if not isinstance(record, yaml.MappingNode):
+    invalid("expected a mapping")
+fields = {}
+for key, value in record.value:
+    if not text(key) or key.value in fields:
+        invalid("invalid or duplicate field")
+    fields[key.value] = value
+for name in ("semantic_id", "category", "observable_contract", "compatibility_impact", "waiver_policy", "status"):
+    if not text(fields.get(name)):
+        invalid(f"missing or invalid {name}")
+if not re.fullmatch(r"SEM-[A-Z]{3}-[0-9]{3}", fields["semantic_id"].value):
+    invalid("invalid semantic_id")
+for name in ("edge_cases", "test262_refs", "lockstep_fixture_refs"):
+    values = fields.get(name)
+    if not isinstance(values, yaml.SequenceNode) or not values.value or not all(map(text, values.value)):
+        invalid(f"missing or invalid {name}")
+    if len({item.value.strip() for item in values.value}) != len(values.value):
+        invalid(f"duplicate value in {name}")
+PY
 }
 
 check_document_structure() {
@@ -132,7 +172,7 @@ run_schema_fixtures() {
   local pass_fixture="${run_dir}/semantic_fixture_pass.yml"
   local fail_fixture="${run_dir}/semantic_fixture_fail_missing_field.yml"
 
-  cat >"$pass_fixture" <<'EOF'
+  cat >"$pass_fixture" <<'EOF' || return 1
 semantic_id: SEM-PRM-001
 category: promise-microtasks
 observable_contract: FIFO microtask ordering for promise jobs.
@@ -147,7 +187,7 @@ waiver_policy: explicit-waiver-required
 status: required
 EOF
 
-  cat >"$fail_fixture" <<'EOF'
+  cat >"$fail_fixture" <<'EOF' || return 1
 semantic_id: SEM-PRM-002
 category: promise-microtasks
 observable_contract: rejection propagation ordering
@@ -156,6 +196,7 @@ edge_cases:
 compatibility_impact: high
 test262_refs:
   - test/built-ins/Promise/prototype/catch/name.js
+# lockstep_fixture_refs: this comment is not a field
 waiver_policy: explicit-waiver-required
 status: required
 EOF
@@ -169,7 +210,15 @@ EOF
     echo "expected fail fixture to be rejected by schema validator" >&2
     failed_error_code="FE-SEM-DONOR-0004"
     return 1
-  elif [[ $? != 1 ]]; then
+  elif [[ $? != 3 ]]; then
+    return 1
+  fi
+  local invalid_record="${run_dir}/duplicate_key.yml"
+  { cat "$pass_fixture" && printf '%s\n' 'semantic_id: SEM-PRM-002'; } >"$invalid_record" || return 1
+  if validate_machine_readable_fixture "$invalid_record"; then
+    echo "duplicate fixture key accepted" >&2
+    return 1
+  elif [[ $? != 3 ]]; then
     return 1
   fi
 
@@ -180,11 +229,23 @@ EOF
   if semantic_entries "$invalid"; then
     echo "duplicate semantic declaration accepted" >&2
     return 1
+  elif [[ $? != 3 ]]; then
+    return 1
   fi
   local missing="${run_dir}/missing_declaration.md"
   awk '!/^- `SEM-OBJ-004`:/' "$doc_path" >"$missing" || return 1
   if semantic_entries "$missing"; then
     echo "cross-reference counted as a semantic declaration" >&2
+    return 1
+  elif [[ $? != 3 ]]; then
+    return 1
+  fi
+  local fenced="${run_dir}/fenced_declaration.md"
+  awk '/^- `SEM-OBJ-004`:/ {print "~~~"; print; print "~~~"; next} {print}' "$doc_path" >"$fenced" || return 1
+  if semantic_entries "$fenced"; then
+    echo "fenced example counted as a semantic declaration" >&2
+    return 1
+  elif [[ $? != 3 ]]; then
     return 1
   fi
 }
@@ -211,11 +272,13 @@ run_mode() {
 write_manifest() {
   local exit_code="${1:-0}"
   local outcome git_commit dirty_worktree idx comma
+  local run_id="${run_dir##*/}" mode_json
 
   if [[ "$manifest_written" == true ]]; then
     return
   fi
   manifest_written=true
+  mode_json="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$mode")" || return 1
 
   if [[ "$exit_code" -eq 0 ]]; then
     outcome="pass"
@@ -237,7 +300,7 @@ write_manifest() {
     echo '  "schema_version": "franken-engine.semantic-donor-spec.run-manifest.v1",'
     echo "  \"component\": \"${component}\","
     echo "  \"bead_id\": \"${bead_id}\","
-    echo "  \"mode\": \"${mode}\","
+    printf '  "mode": %s,\n' "$mode_json"
     echo '  "evidence_scope": "structure_and_schema_only",'
     echo "  \"declared_entries\": ${declared_entries},"
     echo "  \"generated_at_utc\": \"${timestamp}\","
@@ -272,18 +335,20 @@ write_manifest() {
     echo "    \"cat ${manifest_path}\","
     echo "    \"cat ${events_path}\","
     echo "    \"cat ${run_dir}/commands.txt\","
-    echo "    \"${0} ci\""
+    echo '    "./scripts/run_semantic_donor_spec_suite.sh ci"'
     echo '  ]'
     echo "}"
   } >"${manifest_path}"
 
-  {
-    if [[ -n "$failed_error_code" ]]; then
-      echo "{\"trace_id\":\"trace-sem-donor-${timestamp}\",\"decision_id\":\"decision-sem-donor-${timestamp}\",\"policy_id\":\"policy-sem-donor-v1\",\"component\":\"${component}\",\"event\":\"suite_completed\",\"outcome\":\"${outcome}\",\"error_code\":\"${failed_error_code}\"}"
-    else
-      echo "{\"trace_id\":\"trace-sem-donor-${timestamp}\",\"decision_id\":\"decision-sem-donor-${timestamp}\",\"policy_id\":\"policy-sem-donor-v1\",\"component\":\"${component}\",\"event\":\"suite_completed\",\"outcome\":\"${outcome}\",\"error_code\":null}"
-    fi
-  } >"${events_path}"
+  python3 - "$run_id" "$component" "$outcome" "$failed_error_code" >"$events_path" <<'PY'
+import json
+import sys
+
+run, component, outcome, error = sys.argv[1:]
+print(json.dumps(dict(trace_id="trace-sem-donor-" + run, decision_id="decision-sem-donor-" + run,
+                      policy_id="policy-sem-donor-v1", component=component, event="suite_completed",
+                      outcome=outcome, error_code=error or None)))
+PY
 
   echo "semantic donor spec run manifest: ${manifest_path}"
   echo "semantic donor spec events: ${events_path}"

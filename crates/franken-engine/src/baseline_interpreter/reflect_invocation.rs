@@ -696,6 +696,20 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         let label = self.json_parse_context_label()?;
         let bytes = Self::estimate_label_bytes(&label);
+        // The context clone just checked the same temporary budget. With
+        // no payload to reserve, a direct receiver has exactly one visit.
+        // Every visit still charges work, admits the label delta and crosses
+        // the seed write barrier, even on consecutive writes to one object.
+        if bytes == 0
+            && self
+                .heap
+                .get(object.0 as usize)
+                .is_some_and(|receiver| receiver.brand() != Some(PROXY_TYPE_TAG))
+            && self.array_buffer_id_for_object(object).is_none()
+        {
+            self.json_charge_work()?;
+            return self.join_direct_object_mutation_label(object, &label);
+        }
         self.json_reserve_temporary(bytes)?;
         let outcome = (|| {
             // Include transparent Proxy targets and aliased binary storage.
@@ -1428,6 +1442,106 @@ mod constructor_property_tests {
                 Reflect.deleteProperty(Date, 'value') && parent.value === 17;
             "#,
         );
+    }
+
+    #[test]
+    fn mutation_admission_preserves_charges_and_error_order() -> Result<(), InterpreterError> {
+        for mut config in [
+            InterpreterConfig::quickjs_defaults(),
+            InterpreterConfig::v8_defaults(),
+        ] {
+            config
+                .granted_capabilities
+                .insert(RuntimeCapability::HeapAllocate);
+            let mut core = InterpreterCore::new(config, "direct-mutation");
+            let target = core.alloc_object_with_properties(&[])?;
+            core.active_inline_callback_context_label = Some(Label::Internal);
+            core.replace_pending_hostcall_result_label(Some(Label::Secret))?;
+            core.json_reserve_temporary(13)?;
+            let before = core.estimated_memory_bytes();
+            let start = core.instructions_executed;
+            let epoch = core.seed_epoch;
+            let token = CancellationToken::new();
+            token.cancel();
+            core.config.cancellation_token = Some(token);
+            core.config.max_total_memory_bytes = before - 1;
+            assert!(matches!(
+                core.reflect_admit_mutation_label(target),
+                Err(InterpreterError::MemoryBudgetExceeded { .. })
+            ));
+            core.config.max_total_memory_bytes = before;
+            assert_eq!(
+                core.reflect_admit_mutation_label(target),
+                Err(InterpreterError::Cancelled)
+            );
+            assert_eq!(core.instructions_executed, start);
+            core.config.cancellation_token = None;
+            // The context fits, but the new entry needs additional memory.
+            assert!(matches!(
+                core.reflect_admit_mutation_label(target),
+                Err(InterpreterError::MemoryBudgetExceeded { .. })
+            ));
+            assert_eq!(core.instructions_executed, start + 1);
+            assert!(!core.object_mutation_labels.contains_key(&target));
+            assert_eq!(core.seed_epoch, epoch);
+            core.config.max_total_memory_bytes = u64::MAX;
+            core.config.instruction_budget = start + 3;
+            core.reflect_admit_mutation_label(target)?;
+            let retained = core.estimated_memory_bytes();
+            assert!(retained > before);
+            core.reflect_admit_mutation_label(target)?;
+            assert!(matches!(
+                core.reflect_admit_mutation_label(target),
+                Err(InterpreterError::BudgetExhausted { .. })
+            ));
+            assert_eq!(core.instructions_executed, start + 3);
+            assert_eq!(core.seed_epoch, epoch.wrapping_add(2));
+            assert_eq!(
+                core.object_mutation_labels.get(&target),
+                Some(&Label::Secret)
+            );
+            assert_eq!(core.estimated_memory_bytes(), retained);
+            assert_eq!(core.json_parse_temporary_bytes, 13);
+            core.json_release_temporary(13);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mutation_admission_follows_proxy_and_binary_aliases() -> Result<(), InterpreterError> {
+        for kind in 0..3 {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config
+                .granted_capabilities
+                .insert(RuntimeCapability::HeapAllocate);
+            let mut core = InterpreterCore::new(config, "mutation-aliases");
+            let buffer = core.alloc_array_buffer_object(8)?;
+            let view = match kind {
+                0 => buffer,
+                1 => core.alloc_typed_array_view_object(TypedArrayKind::Uint8, buffer, 1, 4, 4)?,
+                _ => core.alloc_data_view_object(buffer, 2, 4)?,
+            };
+            let handler = core.alloc_object_with_properties(&[])?;
+            let proxy = core.create_proxy_object(view, Value::Object(handler))?;
+            core.active_inline_callback_context_label = Some(Label::Confidential);
+            let start = core.instructions_executed;
+            core.reflect_admit_mutation_label(proxy)?;
+            assert_eq!(core.instructions_executed, start + 2);
+            for id in [proxy, view] {
+                assert_eq!(
+                    core.object_mutation_labels.get(&id),
+                    Some(&Label::Confidential)
+                );
+            }
+            assert_eq!(core.binary_storage_label(buffer), Label::Confidential);
+            assert!(!core.object_mutation_labels.contains_key(&handler));
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+        }
+        Ok(())
     }
 
     #[test]

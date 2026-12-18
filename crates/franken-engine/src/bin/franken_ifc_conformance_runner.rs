@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use frankenengine_engine::conformance_harness::{
-    ConformanceEvidenceCollector, ConformanceRunner, ConformanceWaiverSet,
+    ConformanceEvidenceCollector, ConformanceRunResult, ConformanceRunner, ConformanceWaiverSet,
 };
 use frankenengine_engine::workspace_locator::{
     maybe_handle_build_fingerprint_flag, resolve_engine_asset,
@@ -17,6 +17,7 @@ struct CliArgs {
     manifest_path: PathBuf,
     output_root: PathBuf,
     waiver_path: Option<PathBuf>,
+    attempt_id: Option<String>,
 }
 
 fn default_manifest_path(workspace_root: Option<&std::path::Path>) -> Result<PathBuf, String> {
@@ -36,10 +37,21 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut workspace_root: Option<PathBuf> = None;
     let mut output_root = default_output_root();
     let mut waiver_path = None;
+    let mut attempt_id = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--attempt-id" => {
+                let id = args.next().ok_or("--attempt-id requires a value")?;
+                if attempt_id.is_some()
+                    || id.len() != 32
+                    || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Err("expected a single 32-hex --attempt-id".to_string());
+                }
+                attempt_id = Some(id);
+            }
             "--manifest" => {
                 let value = args
                     .next()
@@ -66,7 +78,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: franken_ifc_conformance_runner [--manifest <path>] [--workspace-root <path>] [--output-root <path>] [--waivers <path>]".to_string(),
+                    "usage: franken_ifc_conformance_runner [--manifest <path>] [--workspace-root <path>] [--output-root <path>] [--waivers <path>] [--attempt-id <32-hex>]".to_string(),
                 );
             }
             other => {
@@ -84,6 +96,7 @@ fn parse_args() -> Result<CliArgs, String> {
         manifest_path,
         output_root,
         waiver_path,
+        attempt_id,
     })
 }
 
@@ -106,41 +119,38 @@ struct IfcSummaryMetrics {
 }
 
 fn read_ifc_summary_metrics(
-    ifc_evidence_path: &PathBuf,
+    ifc_evidence_path: &std::path::Path,
+    run: &ConformanceRunResult,
 ) -> Result<IfcSummaryMetrics, Box<dyn Error>> {
     let bytes = fs::read_to_string(ifc_evidence_path)?;
+    // Check the entire canonical stream before parsing any numbers. This
+    // also rejects duplicate JSON members, truncated tails and stale rows.
+    let expected = run
+        .ifc_fixture_evidence()?
+        .ok_or("no IFC assets in the current run")?;
+    if bytes.as_bytes() != expected.as_slice() {
+        return Err("delivered IFC evidence differs from the current fixture run".into());
+    }
     let first_line = bytes
         .lines()
         .next()
         .ok_or_else(|| "ifc evidence file is empty".to_string())?;
     let summary: Value = serde_json::from_str(first_line)?;
-    let category_counts = summary["category_counts"].as_object();
-    let benign_total = category_counts
-        .and_then(|counts| counts.get("benign"))
-        .and_then(|value| value.get("total"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let exfil_total = category_counts
-        .and_then(|counts| counts.get("exfil"))
-        .and_then(|value| value.get("total"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let declassify_total = category_counts
-        .and_then(|counts| counts.get("declassify"))
-        .and_then(|value| value.get("total"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let counter = |path: &str| {
+        summary
+            .pointer(path)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("missing or invalid IFC counter {path}"))
+    };
 
     Ok(IfcSummaryMetrics {
-        ci_blocking_failures: summary["ci_blocking_failures"].as_u64().unwrap_or(0),
-        false_positive_count: summary["false_positive_count"].as_u64().unwrap_or(0),
-        false_negative_count: summary["false_negative_count"].as_u64().unwrap_or(0),
-        false_negative_direct_indirect_count: summary["false_negative_direct_indirect_count"]
-            .as_u64()
-            .unwrap_or(0),
-        benign_total,
-        exfil_total,
-        declassify_total,
+        ci_blocking_failures: counter("/ci_blocking_failures")?,
+        false_positive_count: counter("/false_positive_count")?,
+        false_negative_count: counter("/false_negative_count")?,
+        false_negative_direct_indirect_count: counter("/false_negative_direct_indirect_count")?,
+        benign_total: counter("/category_counts/benign/total")?,
+        exfil_total: counter("/category_counts/exfil/total")?,
+        declassify_total: counter("/category_counts/declassify/total")?,
     })
 }
 
@@ -156,7 +166,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         parse_args().map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
 
     let waivers = load_waivers(args.waiver_path.as_ref())?;
-    let runner = ConformanceRunner::default();
+    let mut runner = ConformanceRunner::default();
+    if let Some(attempt) = &args.attempt_id {
+        runner.config.trace_prefix = format!("trace-conformance-{attempt}");
+        // Release collection must never reuse another invocation's files.
+        fs::create_dir(&args.output_root)?;
+    }
     let run = runner.run(&args.manifest_path, &waivers)?;
     run.enforce_ci_gate()?;
 
@@ -164,7 +179,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let artifacts = collector.collect(&run)?;
 
     if let Some(ifc_path) = artifacts.ifc_conformance_evidence_path.as_ref() {
-        let metrics = read_ifc_summary_metrics(ifc_path)?;
+        let metrics = read_ifc_summary_metrics(ifc_path, &run)?;
+        run.enforce_ci_gate()?;
         if metrics.ci_blocking_failures > 0 {
             return Err(format!(
                 "IFC CI gate blocked: ci_blocking_failures={} (see {})",
@@ -174,6 +190,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             .into());
         }
 
+        println!("ifc stage=fixture");
+        if let Some(attempt) = &args.attempt_id {
+            println!("ifc attempt_id={attempt}");
+        }
         println!(
             "ifc metric.ci_blocking_failures={}",
             metrics.ci_blocking_failures

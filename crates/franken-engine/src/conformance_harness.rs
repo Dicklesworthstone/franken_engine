@@ -862,6 +862,22 @@ pub struct ConformanceRunResult {
 }
 
 impl ConformanceRunResult {
+    /// Encode the fixture summary and every corresponding event in runner
+    /// order. A consumer can compare the delivered file with the exact run
+    /// before using any counts. This does not attest guest execution.
+    pub fn ifc_fixture_evidence(&self) -> io::Result<Option<Vec<u8>>> {
+        let Some(summary) = build_ifc_conformance_summary(self) else {
+            return Ok(None);
+        };
+        let mut bytes = canonical_json_bytes(&summary)?;
+        bytes.push(b'\n');
+        for event in self.logs.iter().filter(|event| event.category.is_some()) {
+            serde_json::to_writer(&mut bytes, event).map_err(io::Error::other)?;
+            bytes.push(b'\n');
+        }
+        Ok(Some(bytes))
+    }
+
     pub fn enforce_ci_gate(&self) -> Result<(), ConformanceCiGateError> {
         if self.summary.failed > 0 || self.summary.errored > 0 {
             Err(ConformanceCiGateError {
@@ -1374,22 +1390,9 @@ impl ConformanceEvidenceCollector {
         write_atomic(&conformance_evidence_path, evidence_lines.as_bytes())?;
 
         let mut ifc_conformance_evidence_path = None;
-        if let Some(ifc_summary) = build_ifc_conformance_summary(run) {
-            let mut ifc_lines = String::new();
-            let summary_line = serde_json::to_string(&ifc_summary)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-            ifc_lines.push_str(&summary_line);
-            ifc_lines.push('\n');
-
-            for event in run.logs.iter().filter(|event| event.category.is_some()) {
-                let line = serde_json::to_string(event)
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                ifc_lines.push_str(&line);
-                ifc_lines.push('\n');
-            }
-
+        if let Some(ifc_lines) = run.ifc_fixture_evidence()? {
             let path = run_root.join("ifc_conformance_evidence.jsonl");
-            write_atomic(&path, ifc_lines.as_bytes())?;
+            write_atomic(&path, &ifc_lines)?;
             ifc_conformance_evidence_path = Some(path);
         }
 

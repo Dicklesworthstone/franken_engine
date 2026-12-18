@@ -480,6 +480,11 @@ checks (`09/15/18/19`). This describes the demo contracts. Only the probes
 above were exercised here. In particular `scripts/e2e/run_all_canonical_demos_offline.sh`
 labels 19 a simulation while the example itself says fixture. Resolve that
 disagreement in `kbhh6.17–18`. Count a skipped binary separately.
+Example 17 delegates to 22. Check the shared declassification verifier
+once and exercise the real sink independently. The audited guest path
+uses a fixed `declassify.audit` sentinel with absent, approved and
+tampered receipts. Separate those executions from the Rust scenarios
+and illustrative JavaScript when evaluating `.39`.
 
 ### Paired execution and resource limits
 
@@ -634,7 +639,7 @@ plan. Both arms can enter the shared parse builtin. Profiling disables
 watched copying and safe mode can change the lane. For `.49–50` compare
 the same lane with copying and the candidate explicitly disabled against
 normal operation. Confirm zero eager copies and real watched hits on
-eligible inputs. Parse the same immutable stringify result twice, then
+eligible inputs. Parse the same eligible ASCII stringify result twice, then
 use equal bytes in a fresh allocation and invalidate the original graph.
 The tiny alias example cannot cross the 1,024-byte minimum. Check the
 256 KiB and 16,384-container upper bounds separately. Profile externally.
@@ -642,6 +647,14 @@ Require the geometric mean of the two ratios of median candidate to
 eager latency to be at most 0.90 in each phase, with the original tail,
 memory and equivalence requirements. The share of total time alone
 cannot justify the deferred experiment.
+
+For `.13–14` check what the optimizer can prove at each stage.
+`ir_contract.rs::verify_static_purity_witness` covers a contiguous
+slice of IR2. Identify the corresponding IR3 instructions, including
+those inserted during lowering. Verify effects and exits again, and
+establish dominance and a trip bound independently. A cyclic region
+alone establishes none of these. Test an authentic IR2 witness paired
+with the wrong IR3 region and require conservative fallback.
 
 ### A counterexample to the performance test
 
@@ -737,7 +750,7 @@ The `259` deferred `bd-performance-conformance-bridge-tu32j.*` tasks remain defe
 After Gates 1–4 pass, retain the authorized wave order of ES2020
 conformance, Tier B native code generation and fleet/TEE hardware.
 Within each wave verify the applicable BRIDGE-01, 02 and 21 prerequisites
-in dependency order. Require the exact child and evidence checks in the
-closeout manifest, live authorization and an owner before reactivating
-each eligible task. A prerequisite outside the authorized wave holds
-the dependent task.
+in dependency order. Apply the closeout manifest’s child and evidence
+checks to prerequisites claimed as complete. Require live authorization
+and an owner before reactivating each eligible task. An outstanding
+prerequisite outside the authorized wave holds the dependent task.

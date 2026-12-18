@@ -3363,6 +3363,10 @@ fn external_source_callbacks_and_backings_keep_contract_floors_bd_z1peg() {
     // A successful read from a provider with fail-high exception
     // provenance is still an Internal result, not a TopSecret exception.
     let mut read_core = test_interpreter();
+    read_core
+        .config
+        .granted_capabilities
+        .insert(RuntimeCapability::FsRead);
     read_core.set_host_io(Arc::new(SuccessfulUnknownFs), None);
     read_core
         .write_reg_with_label(0, Value::str("read.txt"), Label::Public)
@@ -3400,6 +3404,10 @@ fn external_source_callbacks_and_backings_keep_contract_floors_bd_z1peg() {
 
     // A write acknowledgement introduces no host source above its inputs.
     let mut write_core = test_interpreter();
+    write_core
+        .config
+        .granted_capabilities
+        .insert(RuntimeCapability::FsWrite);
     write_core.set_host_io(Arc::new(SuccessfulUnknownFs), None);
     write_core
         .write_reg_with_label(0, Value::str("write.txt"), Label::Public)
@@ -3823,8 +3831,28 @@ fn fs_promise_native_route_cannot_smuggle_operations_or_classified_paths() {
 
 #[test]
 fn fs_promise_native_fatal_errors_do_not_become_rejections() {
+    // A provider denial and an untyped I/O fault both roll back the Promise,
+    // but only the latter is an internal error. Neither is guest-catchable.
     let (mut core, calls) = fs_promise_read_test_core(Err(HostIoError::Denied {
         reason: "provider policy".into(),
+    }));
+    let before = core.promise_store.len();
+    assert!(matches!(
+        core.dispatch_fs_promise_read(RegRange { start: 0, count: 3 }),
+        Err(InterpreterError::CapabilityDenied { capability })
+            if capability == RuntimeCapability::FsRead.to_string()
+    ));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(core.promise_store.len(), before);
+    assert!(core.pending_fs_promise_reads.is_empty());
+    assert!(!core.event_loop.has_pending_work());
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+
+    let (mut core, calls) = fs_promise_read_test_core(Err(HostIoError::Io {
+        detail: "untyped provider failure".into(),
     }));
     let before = core.promise_store.len();
     assert!(matches!(
@@ -5729,6 +5757,9 @@ fn hostcall_fs_dispatch_performs_real_io_through_provider_bd_f5b04_2_7() {
     let recorder = Arc::new(InMemoryHostIoTranscript::recording());
 
     let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .extend([RuntimeCapability::FsRead, RuntimeCapability::FsWrite]);
     let recorder_dyn: Arc<dyn HostIoRecorder> = recorder.clone();
     core.set_host_io(provider, Some(recorder_dyn));
     // reg0 = relative path, reg1 = content (string operands).
@@ -6072,6 +6103,9 @@ fn filesystem_provider_error_labels_deferred_callback_bd_padqo() {
     let provider =
         Arc::new(SandboxedHostIo::with_root(scratch.path()).expect("canonical sandbox provider"));
     let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::FsRead);
     core.set_host_io(provider, None);
     core.write_reg_with_label(0, Value::str("secret-token"), Label::Secret)
         .expect("secret path register");
@@ -6143,6 +6177,9 @@ fn hostcall_net_request_dispatch_performs_real_egress_bd_656a2() {
     let provider = Arc::new(SandboxedHostIo::with_root(&root).expect("sandboxed provider"));
     let recorder = Arc::new(InMemoryHostIoTranscript::recording());
     let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::NetworkEgress);
     let recorder_dyn: Arc<dyn HostIoRecorder> = recorder.clone();
     core.set_host_io(provider, Some(recorder_dyn));
 
@@ -6271,6 +6308,9 @@ fn hostcall_net_request_dispatch_frames_post_body_from_options_bd_3894s() {
     let provider = Arc::new(SandboxedHostIo::with_root(&root).expect("sandboxed provider"));
     let recorder = Arc::new(InMemoryHostIoTranscript::recording());
     let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::NetworkEgress);
     let recorder_dyn: Arc<dyn HostIoRecorder> = recorder.clone();
     core.set_host_io(provider, Some(recorder_dyn));
 
@@ -6741,6 +6781,9 @@ fn net_request_with_response_callback_schedules_delivery_bd_3894s() {
     let provider = Arc::new(SandboxedHostIo::with_root(&root).expect("sandboxed provider"));
     let recorder = Arc::new(InMemoryHostIoTranscript::recording());
     let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::NetworkEgress);
     let recorder_dyn: Arc<dyn HostIoRecorder> = recorder.clone();
     core.set_host_io(provider, Some(recorder_dyn));
 
@@ -8010,6 +8053,9 @@ fn hostcall_net_request_denied_records_and_continues_bd_656a2() {
 
     let recorder = Arc::new(InMemoryHostIoTranscript::recording());
     let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::NetworkEgress);
     let recorder_dyn: Arc<dyn HostIoRecorder> = recorder.clone();
     core.set_host_io(Arc::new(DenyNetworkHostIo), Some(recorder_dyn));
 
@@ -8094,6 +8140,9 @@ fn hostcall_net_request_io_failure_records_and_continues_bd_3894s() {
 
     let recorder = Arc::new(InMemoryHostIoTranscript::recording());
     let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::NetworkEgress);
     let recorder_dyn: Arc<dyn HostIoRecorder> = recorder.clone();
     core.set_host_io(Arc::new(IoFailNetworkHostIo), Some(recorder_dyn));
 

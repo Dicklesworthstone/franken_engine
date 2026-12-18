@@ -630,6 +630,25 @@ The installed sandbox generated its own signing authority. `.53` must
 carry the configured signer through both outcomes before `.39` can
 authenticate the producer against an independently provisioned pin.
 
+**A signed display string can hide a type difference.** On the same
+CLI, keep the file read above and replace everything after it with
+`console.log('same');const x=s==='B'?'3':3;x;`. A/B/A logged `same`
+once at instruction 25. Each signed `execution_value` was the string
+`"3"` and each IR4 outcome was `Completed`. Total instructions were
+37/38/37. A separate program logging `typeof x` after the assignment
+printed `number`, `string`, `number`. All six strict replays completed.
+These synthetic inputs expose a limit of the display field. The
+transcripts differ and the second program cannot authenticate a type
+for the first one.
+
+For `.38`, `.41` and `.45–46` specify which receiver sees a typed
+value, displayed text or neither. `UnsignedExecutionContent` in
+`frankenctl.rs` carries a string. `EvalOutcome` in `lib.rs` has
+`completion_type`, `value_wtf16` and `completion_label`. Bind the
+required information before display conversion. A `typeof` tag alone
+cannot distinguish null from an object or recover exact string units.
+Keep a typed comparison unresolved when only display evidence exists.
+
 | Work under `bd-rc-2026-12-14-bridge-kbhh6` | Decision |
 | --- | --- |
 | `.39–41` use `.28`, `.38`, `.53` and `ls9oh.7` | Check each contributing origin and each observer’s clearance against policy. A joined label can lose an origin-specific prohibition. Even identical unauthorized writes fail. Preserve all 210 obligations. |
@@ -715,6 +734,24 @@ in 2/2 and 7/7 cases respectively, with **0/2 and 0/7 admitted**.
 Both returned `degraded`. The samples and build failed the decision
 requirements. Inspect those checks even when the process succeeds.
 
+Recompute both arms from the ordered events and the selected files.
+Check the full lengths of every array, integral counts, route, matched
+logical work, artifact commitments, statistics and reasons. A checker
+that only walks the expected indices can accept a surplus sample. A
+matching stream hash alone cannot detect an inconsistent reported mean.
+These checks establish internal consistency. Independent execution
+and build provenance remain required.
+
+External v3 timing in `differential_oracle_perf.rs` compares flattened
+stdout and stderr plus a restricted undefined completion. A single
+`console.log("a\nb")`, two calls for `a` and `b`, and a single
+`console.info("a\nb")` produce identical stdout in the controls below.
+The CLI preserved one Log, two Logs and one Info respectively. Flattening
+also loses relative order across streams. Keep `.13–14` timing scoped to
+that protocol and test ordered effects separately. The internal tier
+comparison already compares `EvalOutcome` after zeroing only the two
+Tier I counters.
+
 **Forced Tier R can still copy watched JSON.** It removes the compact
 plan. Both arms can enter the shared parse builtin. Profiling disables
 watched copying and safe mode can change the lane. For `.49–50` compare
@@ -722,12 +759,49 @@ the same lane with copying and the candidate explicitly disabled against
 normal operation. Confirm zero eager copies and real watched hits on
 eligible inputs. Parse the same eligible ASCII stringify result twice, then
 use equal bytes in a fresh allocation and invalidate the original graph.
+Verify that allocation independently while both strings are live.
+`json_stringify.rs::remember_json_render` can reuse an earlier allocation
+for equal output from another root. Changing objects alone cannot
+establish a fresh-owner miss.
 The tiny alias example cannot cross the 1,024-byte minimum. Check the
 256 KiB and 16,384-container upper bounds separately. Profile externally.
 Require the geometric mean of the two ratios of median candidate to
 eager latency to be at most 0.90 in each phase, with the original tail,
 memory and equivalence requirements. The share of total time alone
 cannot justify the deferred experiment.
+
+On the same CLI, 22 small programs ran under both `frankenctl run`
+modes, Node 26.15.0 and Bun 1.4.5. All expected console results matched.
+The 44 local strict replays succeeded with self-supplied pins and lossy
+capture. Both CLI modes reported the deterministic baseline lane with
+different route reasons. These checks cover selected behavior only.
+Node here differs from the campaign pins.
+
+Four controls reused ASCII stringify results of 1,023, 1,024, 1,025
+and 4,096 bytes. Others checked key order, numeric edge cases, lone
+surrogates, reviver mutation and throwing coercion. Two more built
+the manifest payloads once, parsed the same text twice and mutated one
+first row. The second stayed intact. The small and large inputs had
+2,236 and 55,781 bytes with 101 and 2,001 containers respectively.
+Both CLI modes recorded `allow` for the small probe and `sandbox` for
+the large one. The reason for the difference, copy activation and
+the cost of the full loops remain unverified.
+
+In `baseline_interpreter/json_parse.rs` the copy requires an eligible
+public ASCII parse without a callable reviver. Check owner, watch,
+prototype, shape, profile and instruction limits. The full additional
+tree must fit with scratch of `128 × text length + 4,096` bytes under
+the quantum-adjusted memory bound. For `.49–50` measure real hits and
+misses in the unchanged loops. In `.52` require the upper uncertainty
+bound on the declared geometric mean to meet 0.90 in each phase.
+
+**Thirty samples give little information about p99.** For independent
+draws from a continuous distribution the probability of observing
+nothing above the true p99 is `0.99^30 ≈ 0.740`. It takes 299 draws to
+bring that probability below 5%. Even that only addresses seeing one
+tail observation. In `.25` and `.52` predeclare the sampling unit,
+dependence, censoring, error control and power for each tail comparison.
+Keep unresolved tails visible and the fixed Tier 3/30 protocol intact.
 
 For `.13–14` check what the optimizer can prove at each stage.
 `ir_contract.rs::verify_static_purity_witness` covers a contiguous

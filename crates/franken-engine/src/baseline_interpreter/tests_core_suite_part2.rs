@@ -3440,6 +3440,26 @@ fn isolated_callback_reuses_a_grown_window_without_retaining_its_tail() {
 
 #[test]
 fn isolated_callback_recycles_only_the_bounded_file_from_a_deep_caller() {
+    fn enter_callback(core: &mut InterpreterCore) -> ModuleExecutionSnapshot {
+        // As in the isolated-call wrapper, parking the file is a separate
+        // charge from replacing the active payload. Only the latter makes
+        // restore_module_execution(..., true) valid.
+        let values = core.registers_memory_bytes();
+        let labels = core.register_context_labels_memory_bytes();
+        let scope = core.scope_chain_memory_bytes();
+        let stack = core.call_stack_memory_bytes();
+        assert!(values > 0 && labels > 0);
+        let snapshot = core.isolate_module_execution().unwrap();
+        core.register_base = 0;
+        core.apply_register_context_scope_call_stack_memory_delta(values, labels, scope, stack)
+            .unwrap();
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        snapshot
+    }
+
     let mut core = quickjs_test_core();
     let window = core.config.max_registers as usize;
     let cap = window * SPARE_REGISTER_FILE_WINDOWS;
@@ -3468,7 +3488,7 @@ fn isolated_callback_recycles_only_the_bounded_file_from_a_deep_caller() {
         assert_eq!(core.estimated_memory_bytes(), baseline);
         assert_eq!(core.module_snapshot_in_flight_bytes, 0);
         core.config.max_total_memory_bytes = budget;
-        let snapshot = core.isolate_module_execution().unwrap();
+        let snapshot = enter_callback(&mut core);
         assert_eq!(core.module_snapshot_in_flight_bytes, snapshot_bytes);
         assert_eq!(core.registers.len(), window);
         assert_eq!(core.register_labels.len(), caller_len);
@@ -3492,6 +3512,10 @@ fn isolated_callback_recycles_only_the_bounded_file_from_a_deep_caller() {
         .unwrap();
         let address = core.registers.as_ptr();
         allocation = Some(address);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
         core.restore_module_execution(snapshot, true);
         assert_eq!(core.register_base, caller_base);
         assert_eq!(core.read_reg(1).unwrap(), Value::str("caller"));
@@ -3508,7 +3532,7 @@ fn isolated_callback_recycles_only_the_bounded_file_from_a_deep_caller() {
     }
 
     // A genuinely oversized value allocation is still excluded.
-    let snapshot = core.isolate_module_execution().unwrap();
+    let snapshot = enter_callback(&mut core);
     core.register_base = cap;
     core.clear_current_register_frame_width(1);
     assert!(core.registers.value.capacity() > cap);

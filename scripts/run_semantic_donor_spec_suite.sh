@@ -20,6 +20,8 @@ failed_command=""
 failed_error_code=""
 manifest_written=false
 declared_entries="null"
+evidence_scope="structure_and_schema_only"
+behavior_dir="${run_dir}/behavior"
 
 run_step() {
   local command_text="$1"
@@ -250,6 +252,23 @@ EOF
   fi
 }
 
+run_behavior() {
+  local tree pins=crates/franken-engine/tests/test262_conformance_pins.toml
+  # shellcheck source=scripts/lib/test262_pinned_tree.sh
+  source scripts/lib/test262_pinned_tree.sh || return 1
+  tree="$(test262_pinned_tree "${TEST262_SUITE_PATH:-/data/projects/test262_corpus}" "$pins")" || {
+    failed_error_code="FE-SEM-DONOR-0007"
+    return 1
+  }
+  evidence_scope="selected_test262_variants_lockstep_and_external_epoch_pin_checks"
+  python3 -B -m scripts.e2e.semantic_donor --suite "$tree" --out "$behavior_dir" \
+    --declarations "$declared_entries" || {
+    failed_error_code="FE-SEM-DONOR-0008"
+    return 1
+  }
+  test262_verify_tree "$tree" "$(test262_pinned_commit "$pins")" || return 1
+}
+
 run_mode() {
   case "$mode" in
     check)
@@ -257,13 +276,20 @@ run_mode() {
       ;;
     test)
       run_step "semantic donor schema fixtures" run_schema_fixtures
+      run_step "python3 -B -m unittest scripts.tests.test_semantic_donor" python3 -B -m unittest scripts.tests.test_semantic_donor
+      ;;
+    behavior)
+      run_step "semantic donor spec structure checks" check_document_structure
+      run_step "pinned Test262, Node/Bun comparison and authenticated replay" run_behavior
       ;;
     ci)
       run_step "semantic donor spec structure checks" check_document_structure
       run_step "semantic donor schema fixtures" run_schema_fixtures
+      run_step "python3 -B -m unittest scripts.tests.test_semantic_donor" python3 -B -m unittest scripts.tests.test_semantic_donor
+      run_step "pinned Test262, Node/Bun comparison and authenticated replay" run_behavior
       ;;
     *)
-      echo "usage: $0 [check|test|ci]" >&2
+      echo "usage: $0 [check|test|behavior|ci]" >&2
       exit 2
       ;;
   esac
@@ -301,7 +327,10 @@ write_manifest() {
     echo "  \"component\": \"${component}\","
     echo "  \"bead_id\": \"${bead_id}\","
     printf '  "mode": %s,\n' "$mode_json"
-    echo '  "evidence_scope": "structure_and_schema_only",'
+    echo "  \"evidence_scope\": \"${evidence_scope}\","
+    if [[ -d "$behavior_dir" ]]; then
+      echo '  "unverified": ["SEM-SEC-002 durable frontier recovery", "SEM-JSN-004 stdlib unsupported-surface policy"],'
+    fi
     echo "  \"declared_entries\": ${declared_entries},"
     echo "  \"generated_at_utc\": \"${timestamp}\","
     echo "  \"git_commit\": \"${git_commit}\","
@@ -325,6 +354,12 @@ write_manifest() {
     done
     echo '  ],'
     echo '  "artifacts": {'
+    if [[ -f "$behavior_dir/observations.jsonl" ]]; then
+      echo "    \"observations\": \"${behavior_dir}/observations.jsonl\","
+    fi
+    if [[ -f "$behavior_dir/processes.jsonl" ]]; then
+      echo "    \"processes\": \"${behavior_dir}/processes.jsonl\","
+    fi
     echo "    \"command_log\": \"${run_dir}/commands.txt\","
     echo "    \"manifest\": \"${manifest_path}\","
     echo "    \"events\": \"${events_path}\","

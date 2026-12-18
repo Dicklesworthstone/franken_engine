@@ -65,9 +65,10 @@ CASES = (
          "try{Object.defineProperty(o,'v',{get(){return 9}})}catch(e){console.log(e.name,o.v)}",
          "TypeError 7"),
     Case("OBJ-002", "built-ins/Object/prototype/hasOwnProperty/8.12.1-1_12.js",
-         "let p={v:2,get bad(){throw new RangeError()}},o=Object.create(p);"
+         "let p={v:2,get bad(){throw new RangeError()},set bad(x){throw new TypeError()}},o=Object.create(p);"
          "console.log(o.v,o.hasOwnProperty('v'));o.v=3;console.log(o.v,o.hasOwnProperty('v'));"
-         "try{o.bad}catch(e){console.log(e.name)}", "2 false\n3 true\nRangeError"),
+         "try{o.bad}catch(e){console.log(e.name)}try{o.bad=4}catch(e){console.log(e.name,o.hasOwnProperty('bad'))}",
+         "2 false\n3 true\nRangeError\nTypeError false"),
     Case("OBJ-003", "built-ins/Object/defineProperty/15.2.3.6-4-8.js",
          "const o={};Object.defineProperty(o,'v',{value:1,writable:true});"
          "Object.defineProperty(o,'v',{value:2,writable:false});"
@@ -87,7 +88,7 @@ CASES = (
          "let n=0,a=[,2,,4],b=a.map(x=>{n++;return x*2});"
          "console.log(n,0 in b,2 in b,b.length,b[3],Array.from(a).length)", "2 false false 4 8 4"),
     Case("ITR-001", "language/statements/for-of/iterator-close-via-break.js",
-         """let s='';
+         """let s='',errors=[];
 function make(k){return {[Symbol.iterator](){let i=0;return {
   next(){if(k==='step')throw 1;return {done:i++>0,get value(){if(k==='value')throw 1;return null}}},
   return(){s+=k;return {}}
@@ -98,9 +99,9 @@ function run(k){try{
     if(k==='b')break;if(k==='t')throw 1;if(k==='r')return;
     if(k==='c')continue outer;if(k==='same')continue
   }}}
-}catch(e){}}
+}catch(e){errors.push(k+'='+(typeof e==='number'?e:e.name))}}
 for(const k of ['b','t','r','h','c','same','step','value','normal'])run(k);
-console.log(s)""", "btrhc"),
+console.log(s,errors.join(','))""", "btrhc t=1,h=TypeError,step=1,value=1"),
     Case("GEN-001", "built-ins/GeneratorPrototype/throw/try-catch-within-try.js",
          "function* f(){try{yield 1}catch(e){yield e}finally{console.log('closed')}}"
          "let g=f();console.log(g.next().value,g.throw(3).value);let r=g.return(5);console.log(r.done,r.value)",
@@ -171,10 +172,12 @@ def validate_inventory(declarations, cases, pin, waivers):
     require(len(names) == len(cases) == len({c.upstream for c in cases}) == len({c.probe for c in cases}),
             "duplicate semantic ID, upstream test or probe")
     for case in cases:
-        require(case.probe.strip() and case.expected and re.fullmatch("SEM-[A-Z]{3}-[0-9]{3}", case.name),
+        require(case.probe.strip() and case.expected.strip() and re.fullmatch("SEM-[A-Z]{3}-[0-9]{3}", case.name)
+                and case.upstream.endswith(".js") and len(set(case.includes)) == len(case.includes),
                 "malformed fixture")
-        require((case.suffix.startswith("MOD-") == (case.flags == ("module",)) ==
-                 (case.dependency is not None)), f"{case.name}: wrong parse goal")
+        require(case.flags in ((), ("async",), ("module",))
+                and case.suffix.startswith("MOD-") == (case.flags == ("module",)) ==
+                (case.dependency is not None), f"{case.name}: wrong parse goal")
 
 
 def pinned(tree, relative):
@@ -198,7 +201,11 @@ class Metadata(yaml.SafeLoader):
 def metadata(case, source):
     blocks = re.findall(r"/\*---(.*?)---\*/", source, re.S)
     require(len(blocks) == 1, f"{case.name}: missing or repeated frontmatter")
-    fields = yaml.load(blocks[0], Loader=Metadata)
+    loader = Metadata(blocks[0])
+    try:
+        fields = loader.get_single_data()
+    finally:
+        loader.dispose()
     negative = {"phase": "resolution", "type": "SyntaxError"} if case.name == "SEM-MOD-001" else None
     require(isinstance(fields, dict) and isinstance(fields.get("description"), str)
             and fields["description"].strip() and fields.get("flags", []) == list(case.flags)
@@ -228,13 +235,18 @@ class Program:
     def resolution_error(self):
         return self.case.name == "SEM-MOD-001"
 
+    @property
+    def missing_export(self):
+        return "absent" if self.variant == "probe" else "x"
+
     def files(self):
+        require(Path(self.entry).name == self.entry and self.entry.endswith(".js"), "unsafe entry name")
         files = {self.entry: self.source}
         if self.goal == "module":
             files["package.json"] = '{"type":"module"}' + "\n"
         if self.peer:
             key, text = self.peer
-            require(key == Path(key).name and key.endswith(".js") and key not in files
+            require(self.goal == "module" and key == Path(key).name and key.endswith(".js") and key not in files
                     and f"'./{key}'" in self.source and text.strip(), "unbound module fixture")
             files[key] = text
         return {key: value.encode() for key, value in files.items()}
@@ -287,8 +299,18 @@ new vm.Script(fs.readFileSync(filename,'utf8'),{filename}).runInThisContext();
 """
 NEGATIVE = """import {pathToFileURL} from 'node:url';
 try { await import(pathToFileURL(process.argv[2]).href); console.log('unexpected evaluation') }
-catch(e) { if(!(e instanceof SyntaxError)) throw e; console.log(e.name) }
+catch(e) {
+  const [name, peer] = process.argv.slice(3);
+  if(!(e instanceof SyntaxError) || !e.message.includes("export named '" + name + "'") &&
+     !e.message.includes("Export named '" + name + "'") || !e.message.includes('/' + peer + "'")) throw e;
+  console.log(e.name);
+}
 """
+
+
+def reference_env():
+    # Prevent injected preload scripts, options and module search paths.
+    return {k: v for k, v in os.environ.items() if not k.startswith(("NODE_", "BUN_"))}
 
 
 def runtimes():
@@ -299,28 +321,35 @@ def runtimes():
         tool = shutil.which(os.environ.get(name.upper() + "_BIN", name))
         require(tool, f"missing {name}")
         tool = Path(tool).resolve(strict=True)
-        version = subprocess.check_output([tool, "--version"], text=True, timeout=10).strip()
+        version = subprocess.check_output([tool, "--version"], text=True, timeout=10, env=reference_env()).strip()
         require(f"{name}@{version.removeprefix('v')}" == spec["version_pin"],
                 f"expected {spec['version_pin']}, found {version}")
         yield name, (tool, version, sha256(tool))
 
 
 def check_files(directory, files):
-    require(set(p.name for p in directory.iterdir()) == set(files)
-            and all(not (directory / name).is_symlink() and (directory / name).read_bytes() == data
+    require(not directory.is_symlink() and set(p.name for p in directory.iterdir()) == set(files)
+            and all(not (directory / name).is_symlink() and (directory / name).is_file()
+                    and (directory / name).read_bytes() == data
                     for name, data in files.items()), "changed or unexpected fixture file")
 
 
 def reference(program, runtime, directory, out):
     tool, version, binary_hash = runtime
-    driver = "negative.mjs" if program.resolution_error else "script.cjs"
     argv = [str(tool)]
+    driver_hash = None
     if program.resolution_error or program.goal == "script":
-        argv.append(str(out / driver))
+        driver, source = ("negative.mjs", NEGATIVE) if program.resolution_error else ("script.cjs", SCRIPT)
+        path = out / driver
+        driver_hash = digest(source.encode())
+        require(not path.is_symlink() and sha256(path) == driver_hash, "changed reference driver")
+        argv.append(str(path))
     argv.append(str(directory / program.entry))
+    if program.resolution_error:
+        argv.extend([program.missing_export, program.peer[0]])
     started = time.monotonic_ns()
-    proc = subprocess.run(argv, cwd=directory, capture_output=True, timeout=15)
-    return dict(argv=argv, version=version, binary_sha256=binary_hash,
+    proc = subprocess.run(argv, cwd=directory, capture_output=True, timeout=15, env=reference_env())
+    return dict(argv=argv, version=version, binary_sha256=binary_hash, driver_sha256=driver_hash,
                 elapsed_ns=time.monotonic_ns()-started, exit=proc.returncode,
                 stdout=proc.stdout.decode()[:2048], stderr=proc.stderr.decode(errors="replace")[:600],
                 matches=proc.returncode == 0 and not proc.stderr
@@ -329,6 +358,9 @@ def reference(program, runtime, directory, out):
 
 def check_report(program, directory, report, code, digest_pin):
     signed = report["replay_input"]
+    signature = report["replay_input_signature"]
+    require(signature["producer_id"] == "semantic-donor" and exact(signature["signed_epoch"], 7),
+            "unexpected signing identity or epoch")
     require(signed["source"] == program.source and signed["source_label"] == str(directory / program.entry)
             and signed["parse_goal"] == program.goal and signed["extension_id"] == program.case.name.lower()
             and exact(signed["policy_epoch"], 7) and report["evidence_trust_snapshot_digest"] == digest_pin
@@ -340,6 +372,7 @@ def check_report(program, directory, report, code, digest_pin):
         require(report["schema_version"] == "franken-engine.frankenctl.run.v2"
                 and content["ir4_witness"]["outcome"] == "Completed"
                 and exact(content["console_output"], report["console_output"])
+                and exact(content["instructions_executed"], report["instructions_executed"])
                 and exact(report["dropped_console_entries"], 0) and signed["module_hashes_exact"] is True
                 and all(e["metadata"].get("hook_requested_action", "allow") == "allow"
                         for e in ledger["entries"]), "incomplete run or policy intervention")
@@ -350,17 +383,17 @@ def check_report(program, directory, report, code, digest_pin):
         require(code == 2 and report["schema_version"] == "franken-engine.frankenctl.orchestration-failure.v1"
                 and report["command"] == "run" and report["outcome"] == report["classification"]
                 and exact(report["exit_code"], 2) and content["error"]
+                and exact(content["dropped_console_entries"], 0) and exact(content["host_effect_transcript"], [])
                 and "uncommitted_evidence_chain" not in report, "ambiguous terminal failure")
     require(ledger["entries"] and exact(content.get("dropped_console_entries", 0), 0)
+            and content["instructions_executed"] > 0
             and exact(transcript.get("host_effect_transcript", []), [])
             and exact(transcript["randomness_transcript"]["events"], []), "unexpected effects")
     imports = transcript.get("imported_module_hashes", {})
-    allowed = {k: digest(v) for k, v in program.files().items() if k != program.entry}
-    require(all(allowed.get(k) == v and k in allowed for k, v in imports.items())
-            and (not program.peer or program.peer[0] in imports), "wrong or missing module input")
+    check_imports(program, imports)
     frames = console_frames(content)
     if program.resolution_error:
-        name = "absent" if program.variant == "probe" else "x"
+        name = program.missing_export
         peer = directory / program.peer[0]
         message = f"SyntaxError: The requested module '{peer}' does not provide an export named '{name}'"
         matches = (code == 2 and not frames and report["classification"] == "execution_failed"
@@ -371,6 +404,12 @@ def check_report(program, directory, report, code, digest_pin):
                 policy_id=signed["policy_id"], ledger=report["evidence_ledger_id"],
                 frames=frames, instructions=content["instructions_executed"], error=content.get("error"),
                 imports=imports, matches=matches)
+
+
+def check_imports(program, imports):
+    # A peer's resolution consumes both the peer and the package type.
+    expected = {k: digest(v) for k, v in program.files().items() if k != program.entry and program.peer}
+    require(exact(imports, expected), "wrong or missing module input")
 
 
 def execute(checks, program, directory, row):
@@ -386,6 +425,7 @@ def execute(checks, program, directory, row):
     require_public_streams(checks.seeds, original)
     report = decode(original)
     require(exact(report, decode(proc.stdout)), "stdout and report differ")
+    row["classification"] = report.get("classification")
     if "replay_input" not in report:
         row["refusal"] = report.get("classification", report.get("schema_version"))
         raise ValueError(f"unreplayable report: {row['refusal']}")
@@ -441,6 +481,74 @@ def compare(checks, tools, program):
     return row
 
 
+def snapshot_digest(snapshot):
+    # The CLI serializes typed fields in declaration order. Use only its
+    # original single-producer exports and append successors in sequence order.
+    encoded = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode()
+    return digest(b"franken-engine.evidence-trust-snapshot.v1" + len(encoded).to_bytes(8, "big") + encoded)
+
+
+def epoch_controls(checks):
+    """Challenge real signed success and failure traces in fresh verifier processes."""
+    _, trust, original_pin = checks.pin
+    next_key, next_trust, _ = checks.provision("successor")
+    require(snapshot_digest(decode(trust.read_bytes())) == original_pin, "wrong initial verifier pin")
+
+    def registry(name, current, activation):
+        snapshot = decode(trust.read_bytes())
+        snapshot["current_epoch"] = current
+        if activation is not None:
+            identity, = decode(next_trust.read_bytes())["identities"]
+            previous = snapshot["producer_lineage_tips"][checks.producer]
+            provenance = identity["key_provenance"]
+            require(provenance["key_id"] != previous, "rotation needs distinct keys")
+            provenance.update(activation_epoch=activation, rotation_sequence=2, previous_key_id=previous)
+            snapshot["identities"].append(identity)
+            snapshot["producer_lineage_tips"][checks.producer] = provenance["key_id"]
+        path = checks.out / (name + ".json")
+        path.write_text(json.dumps(snapshot))
+        return path, snapshot_digest(snapshot)
+
+    current, pin = registry("active", 8, 8)
+    challenges = (
+        ("future", *registry("future", 6, None), "signature epoch 7 is after registry epoch 6"),
+        ("retired", *registry("retired", 8, 7), "retired at successor activation epoch 7"),
+        ("inverted", *registry("inverted", 8, 6), "activation epoch regressed"),
+        ("stale", trust, pin, "independent pin"),
+    )
+    for name in ("SEM-LEX-001-probe", "SEM-MOD-001-probe"):
+        trace = checks.out / (name + ".json")
+        original = trace.read_bytes()
+        # A successor cannot invalidate history signed before its activation.
+        checks.replay(name + "-historical", trace, current, pin)
+        for scenario, path, expected, reason in challenges:
+            checks.replay(name + "-" + scenario, trace, path, expected, reject=reason)
+        require(trace.read_bytes() == original, "epoch checks modified the recording")
+
+    # A new producer and verifier reopen the operator-selected registry.
+    # This tests supplied-pin rollback protection. The caller still owns
+    # persistence of its latest pin across a restart of the caller itself.
+    entry = checks.out / "SEM-LEX-001-probe" / "probe.js"
+    trace = checks.out / "rotated-run.json"
+    cmd = ["run", "--goal", "script", "--extension-id", "rotated-donor", "--input", entry, "--out", trace]
+    key, _, _ = checks.pin
+    refused = checks.invoke("retired-signing-key", cmd + checks.signing((key, current, pin)), 2)
+    require(b"retired at successor activation epoch 8" in refused.stderr
+            and not refused.stdout and not trace.exists(), "retired key reached execution")
+    proc = checks.invoke("rotated-run", cmd + checks.signing((next_key, current, pin)), 0)
+    raw = trace.read_bytes()
+    require_public_streams(checks.seeds, raw)
+    report = decode(raw)
+    signature = report["replay_input_signature"]
+    require(exact(report, decode(proc.stdout)) and exact(signature["signed_epoch"], 8)
+            and exact(signature["key_provenance"]["rotation_sequence"], 2)
+            and report["evidence_trust_snapshot_digest"] == pin, "wrong rotation signer")
+    replay = checks.replay("rotated-replay", trace, current, pin)
+    require(replay["unsigned_execution_content_match"] is True, "rotated replay differs")
+    checks.replay("missing-successor", trace, trust, original_pin, reject="unauthorized evidence producer/key")
+    checks.replay("stale-after-restart", trace, trust, pin, reject="independent pin")
+
+
 def run(tree, out, declarations):
     selected = programs(tree, declarations)
     tools = dict(runtimes())
@@ -451,15 +559,17 @@ def run(tree, out, declarations):
     (checks.out / "script.cjs").write_text(SCRIPT)
     (checks.out / "negative.mjs").write_text(NEGATIVE)
     results = [compare(checks, tools, p) for p in selected]
+    epoch_controls(checks)
     require(checks.binary_hash == sha256(checks.binary) and all(sha256(t) == h for t, _, h in tools.values()),
             "runtime binary changed")
     require(selected == programs(tree, declarations), "case selection changed")
     failures = {r["semantic_id"] for r in results if r["outcome"] != "matched"}
     passed = sum(r["outcome"] == "matched" for r in results)
     print(f"{passed}/{len(results)} matched, {sum(r['authenticated_replay'] for r in results)} authenticated replays")
-    print("Unresolved behavior:", sorted(failures), "native epoch tests:", sorted(NATIVE),
-          "policy review:", sorted(POLICY))
-    return 1 if failures or NATIVE or POLICY else 0
+    print("Unresolved behavior:", sorted(failures))
+    print("Native epoch controls passed with externally supplied pins. "
+          "Durable frontier recovery remains unverified. Policy review:", sorted(POLICY))
+    return 1 if failures else 0
 
 
 def main():

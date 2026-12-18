@@ -1785,12 +1785,17 @@ mod tests {
             custom(4, "a"),
             custom(u32::MAX, ""),
         ];
+        // Sensitivity flow is a preorder. Equal levels flow both ways even
+        // when join and meet distinguish exact names.
+        let sensitivity = [0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 4, 4, u32::MAX];
+        assert_eq!(labels.len(), sensitivity.len());
         let others = labels.clone();
         for (i, left) in labels.iter().enumerate() {
+            assert_eq!(left.level(), sensitivity[i]);
             for (j, right) in others.iter().enumerate() {
                 assert_eq!(left.cmp(right), i.cmp(&j));
                 assert_eq!(left.partial_cmp(right), Some(i.cmp(&j)));
-                assert_eq!(left.can_flow_to(right), i <= j);
+                assert_eq!(left.can_flow_to(right), sensitivity[i] <= sensitivity[j]);
                 assert_eq!(left.join(right), labels[i.max(j)]);
                 assert_eq!(left.meet(right), labels[i.min(j)]);
             }

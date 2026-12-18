@@ -1146,7 +1146,7 @@ fn numeric_write_refreshes_the_buffer_after_value_conversion_detaches_it() {
     "#;
     assert_eq!(
         eval_console(source),
-        vec!["ERR_BUFFER_OUT_OF_BOUNDS 1 1111111111111111"; 4].join("\n")
+        ["ERR_BUFFER_OUT_OF_BOUNDS 1 1111111111111111"; 4].join("\n")
     );
 }
 

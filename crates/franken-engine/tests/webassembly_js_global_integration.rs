@@ -869,8 +869,10 @@ fn webassembly_table_explicit_undefined_dual_global_alias_and_multi_table_cap() 
     // 3. InstanceTables::grow enforces instance-wide total_slots() + delta <= max_state_entries
     //    across multiple tables (t1 has 2 + t2 has 2 = 4; growing t1 by 3 hits 7 == max_state_entries;
     //    growing t1 by 1 more would leave t1 at 6 <= 7 individually, yet push total_slots to 8 > 7).
-    let mut limits = WasmNumericLimits::default();
-    limits.max_state_entries = 7;
+    let limits = WasmNumericLimits {
+        max_state_entries: 7,
+        ..WasmNumericLimits::default()
+    };
     let vm = Arc::new(WasmNumericVm::parse(&dual_bytes_raw, limits).expect("parse multi-table"));
     let (inst_res, _) = vm.instantiate_owned_with_budget(10_000);
     let mut owned = inst_res.expect("instantiate multi-table with 4 total slots");

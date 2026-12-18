@@ -42,7 +42,7 @@ fn test_parser_oracle_rejects_placeholder_backfills() {
         panic!("Parser oracle artifacts directory should exist after running script");
     }
 
-    let mut run_dirs: Vec<_> = fs::read_dir(&artifacts_dir)
+    let mut run_dirs: Vec<_> = fs::read_dir(artifacts_dir)
         .expect("Should be able to read artifacts directory")
         .filter_map(|entry| {
             let entry = entry.ok()?;

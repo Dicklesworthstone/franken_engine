@@ -1,9 +1,9 @@
-//! Bounded output storage for Brotli codecs and HTTP content decoding.
+//! Bounded output storage for Brotli, gzip and HTTP content decoding.
 use super::ZlibOperationFailure;
 use crate::baseline_interpreter::InterpreterError;
 use std::io::{self, Read, Write};
 
-struct Output {
+pub(super) struct Output {
     bytes: Vec<u8>,
     limit: usize,
     exceeded: bool,
@@ -19,15 +19,30 @@ impl Output {
     }
 
     fn for_http(limit: usize) -> Result<Self, ZlibOperationFailure> {
+        Self::reserved(limit, "failed to allocate admitted HTTP decoded body")
+    }
+
+    pub(super) fn reserved(
+        limit: usize,
+        allocation_error: &'static str,
+    ) -> Result<Self, ZlibOperationFailure> {
         let mut output = Self::new(limit);
         // Reserve once after the caller admits the entire output. Growing this
         // Vec alongside the previous stacked layer could retain three buffers.
         output.bytes.try_reserve_exact(limit).map_err(|_| {
             ZlibOperationFailure::Resource(InterpreterError::InternalError {
-                details: "failed to allocate admitted HTTP decoded body".to_string(),
+                details: allocation_error.to_string(),
             })
         })?;
         Ok(output)
+    }
+
+    pub(super) fn into_bytes(self) -> Result<Vec<u8>, ZlibOperationFailure> {
+        if self.exceeded {
+            Err(ZlibOperationFailure::OutputLimit)
+        } else {
+            Ok(self.bytes)
+        }
     }
 }
 
@@ -76,10 +91,7 @@ pub(super) fn compress(
             .map_err(|_| ZlibOperationFailure::OutputLimit)?;
     }
     // CompressorWriter emits final bytes from Drop, which cannot return errors.
-    if output.exceeded {
-        return Err(ZlibOperationFailure::OutputLimit);
-    }
-    Ok(output.bytes)
+    output.into_bytes()
 }
 
 pub(super) fn decompress(input: &[u8], limit: usize) -> Result<Vec<u8>, ZlibOperationFailure> {

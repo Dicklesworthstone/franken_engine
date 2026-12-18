@@ -15503,6 +15503,94 @@ fn zlib_buffer_and_dictionary_backing_labels_reach_output_bd_fdqd4() {
 }
 
 #[test]
+fn zlib_windowed_output_preserves_wire_bytes_dictionaries_and_capacity() {
+    let core = test_interpreter();
+    let limit = MAX_ARRAY_BUFFER_BYTE_LENGTH as usize;
+    let dictionary = b"known response prefixes and request identifiers".as_slice();
+    // Seeded, poorly compressible bytes force multiple output windows at
+    // nonzero compression levels. Level zero also covers stored blocks.
+    let mut state = 0x92e4_71b3_u32;
+    let bytes: Vec<u8> = (0..ZLIB_IO_CHUNK_BYTES * 3 + 17)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    for (input, level) in [
+        (&bytes[..0], 6),
+        (&bytes[..13], 6),
+        (&bytes[..ZLIB_IO_CHUNK_BYTES - 1], 0),
+        (&bytes[..ZLIB_IO_CHUNK_BYTES], 1),
+        (&bytes[..ZLIB_IO_CHUNK_BYTES + 1], 9),
+        (bytes.as_slice(), 6),
+    ] {
+        for (format, header) in [(ZlibFormat::Zlib, true), (ZlibFormat::Raw, false)] {
+            for preset in [None, Some(dictionary)] {
+                let mut reference = zlib_rs::Deflate::new(level, header, 15);
+                if let Some(dict) = preset {
+                    reference.set_dictionary(dict).unwrap();
+                }
+                let mut expected = vec![0; zlib_rs::compress_bound(input.len()) + 32];
+                assert_eq!(
+                    reference
+                        .compress(input, &mut expected, zlib_rs::DeflateFlush::Finish)
+                        .unwrap(),
+                    zlib_rs::Status::StreamEnd,
+                );
+                expected.truncate(reference.total_out() as usize);
+                let encoded = core
+                    .zlib_deflate_bytes(format, input, preset, level)
+                    .unwrap();
+                assert_eq!(encoded.capacity(), limit);
+                assert_eq!(encoded, expected, "{format:?}, length {}", input.len());
+                let decoded = core.zlib_inflate_bytes(format, &encoded, preset).unwrap();
+                assert_eq!(decoded.capacity(), limit);
+                assert_eq!(decoded, input);
+            }
+        }
+        let mut writer = GzBuilder::new()
+            .mtime(0)
+            .write(Vec::new(), Compression::new(level as u32));
+        writer.write_all(input).unwrap();
+        let expected = writer.finish().unwrap();
+        let gzip = core
+            .zlib_deflate_bytes(ZlibFormat::Gzip, input, None, level)
+            .unwrap();
+        assert_eq!(gzip.capacity(), limit);
+        assert_eq!(gzip, expected);
+        assert_eq!(core.zlib_gunzip_bytes(&gzip).unwrap(), input);
+    }
+}
+
+#[test]
+fn zlib_windowed_gunzip_checks_trailer_and_combined_member_limit() {
+    let core = test_interpreter();
+    let member = |bytes: &[u8]| {
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), Compression::fast());
+        writer.write_all(bytes).unwrap();
+        writer.finish().unwrap()
+    };
+    let limit = MAX_ARRAY_BUFFER_BYTE_LENGTH as usize;
+    let original = vec![0x61; limit];
+    let mut stream = member(&original[..limit - 1]);
+    stream.extend(member(b"a"));
+    let decoded = core.zlib_gunzip_bytes(&stream).unwrap();
+    assert_eq!(decoded.capacity(), limit);
+    assert_eq!(decoded, original);
+    assert!(matches!(
+        core.zlib_gunzip_bytes(&stream[..stream.len() - 1]),
+        Err(ZlibOperationFailure::Data { .. })
+    ));
+    stream.extend(member(b"b"));
+    assert!(matches!(
+        core.zlib_gunzip_bytes(&stream),
+        Err(ZlibOperationFailure::OutputLimit)
+    ));
+}
+
+#[test]
 fn zlib_decompression_limit_refuses_without_heap_publication_bd_fdqd4() {
     let oversized = vec![b'x'; MAX_ARRAY_BUFFER_BYTE_LENGTH as usize + 1];
     let mut storage = vec![0u8; zlib_rs::compress_bound(oversized.len())];

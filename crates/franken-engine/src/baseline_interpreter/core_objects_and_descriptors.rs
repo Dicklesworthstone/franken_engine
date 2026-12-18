@@ -3,6 +3,16 @@ pub(super) mod brotli_codec;
 use super::core_math_and_registers::{NumberFormat, PreparedDataView};
 use super::*;
 
+// The operation has already admitted and reserved the full output cap.
+// Initialize one writable window at a time, keeping all prior bytes and
+// the same allocation through publication. At the cap the codec must
+// still use its separate one-byte overflow probe.
+fn zlib_output_window(output: &mut Vec<u8>, offset: usize, limit: usize) -> &mut [u8] {
+    let end = offset.saturating_add(ZLIB_IO_CHUNK_BYTES).min(limit);
+    output.resize(end, 0);
+    &mut output[offset..end]
+}
+
 impl InterpreterCore {
     pub(super) fn eval_arith_values(
         left: &Value,
@@ -3527,28 +3537,28 @@ impl InterpreterCore {
         self.zlib_codec_preflight(input.len(), dictionary.map_or(0, <[u8]>::len))?;
         let output_limit =
             usize::try_from(MAX_ARRAY_BUFFER_BYTE_LENGTH).expect("8 MiB zlib limit fits usize");
-        let mut output = vec![0u8; output_limit];
-
         if format == ZlibFormat::Gzip {
-            let cursor = Cursor::new(output.as_mut_slice());
+            let output = brotli_codec::Output::reserved(
+                output_limit,
+                "failed to allocate admitted gzip output",
+            )?;
             let mut encoder = GzBuilder::new()
                 .mtime(0)
-                .write(cursor, Compression::new(u32::try_from(level).unwrap_or(6)));
+                .write(output, Compression::new(u32::try_from(level).unwrap_or(6)));
             encoder
                 .write_all(input)
                 .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-            let cursor = encoder
+            return encoder
                 .finish()
-                .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-            let written = usize::try_from(cursor.position())
-                .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-            if written > output_limit {
-                return Err(ZlibOperationFailure::OutputLimit);
-            }
-            output.truncate(written);
-            return Ok(output);
+                .map_err(|_| ZlibOperationFailure::OutputLimit)?
+                .into_bytes();
         }
 
+        // The size of the first output window can affect stored-block
+        // boundaries. Give the encoder the full admitted compression bound.
+        let mut output = Vec::with_capacity(output_limit);
+        let bound = zlib_rs::compress_bound(input.len()).saturating_add(32);
+        output.resize(bound.min(output_limit), 0);
         let zlib_header = format == ZlibFormat::Zlib;
         let mut encoder = zlib_rs::Deflate::new(level, zlib_header, 15);
         if let Some(dictionary) = dictionary {
@@ -3565,6 +3575,9 @@ impl InterpreterCore {
             let output_offset =
                 usize::try_from(before_out).map_err(|_| ZlibOperationFailure::OutputLimit)?;
             let output_slice = if output_offset < output_limit {
+                if output_offset == output.len() {
+                    output.resize(output_limit, 0);
+                }
                 &mut output[output_offset..]
             } else {
                 &mut overflow[..]
@@ -3608,7 +3621,7 @@ impl InterpreterCore {
         self.zlib_codec_preflight(input.len(), dictionary.map_or(0, <[u8]>::len))?;
         let output_limit =
             usize::try_from(MAX_ARRAY_BUFFER_BYTE_LENGTH).expect("8 MiB zlib limit fits usize");
-        let mut output = vec![0u8; output_limit];
+        let mut output = Vec::with_capacity(output_limit);
         let mut overflow = [0u8; 1];
         let mut decoder = zlib_rs::Inflate::new(zlib_header, 15);
         let mut dictionary_installed = false;
@@ -3629,7 +3642,7 @@ impl InterpreterCore {
             let output_offset =
                 usize::try_from(before_out).map_err(|_| ZlibOperationFailure::OutputLimit)?;
             let output_slice = if output_offset < output_limit {
-                &mut output[output_offset..]
+                zlib_output_window(&mut output, output_offset, output_limit)
             } else {
                 &mut overflow[..]
             };
@@ -3682,15 +3695,12 @@ impl InterpreterCore {
         self.zlib_codec_preflight(input.len(), 0)?;
         let output_limit =
             usize::try_from(MAX_ARRAY_BUFFER_BYTE_LENGTH).expect("8 MiB zlib limit fits usize");
-        let mut output = vec![0u8; output_limit];
+        let mut output = Vec::with_capacity(output_limit);
         let mut decoder = MultiGzDecoder::new(input);
         let mut written = 0usize;
         while written < output_limit {
-            let end = written
-                .saturating_add(ZLIB_IO_CHUNK_BYTES)
-                .min(output_limit);
             let count = decoder
-                .read(&mut output[written..end])
+                .read(zlib_output_window(&mut output, written, output_limit))
                 .map_err(|error| ZlibOperationFailure::data(error.to_string()))?;
             if count == 0 {
                 output.truncate(written);

@@ -44,7 +44,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
 use std::fmt;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, OnceLock};
@@ -1174,6 +1174,7 @@ enum ZlibFormat {
     Brotli,
 }
 
+#[derive(Debug)]
 enum ZlibOperationFailure {
     Data { code: &'static str, message: String },
     OutputLimit,

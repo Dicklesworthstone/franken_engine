@@ -10474,6 +10474,18 @@ pub(super) fn pop_flow_value(
         .ok_or(LoweringPipelineError::ValueStackUnderflow)
 }
 
+// A static key has no stack operand. Public is the identity for the full
+// label order used by Label::join, including named labels at the same level.
+fn pop_property_key_label(
+    stack: &mut Vec<FlowValue>,
+    key: &Ir1PropertyKey,
+) -> Result<Label, LoweringPipelineError> {
+    match key {
+        Ir1PropertyKey::Static(_) => Ok(Label::Public),
+        Ir1PropertyKey::Dynamic => Ok(pop_flow_value(stack)?.label),
+    }
+}
+
 pub(super) fn pop_flow_values(
     value_stack: &mut Vec<FlowValue>,
     count: usize,
@@ -13539,13 +13551,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 label
             }
             Ir1Op::GetProperty { key } => {
-                let mut inputs = Vec::with_capacity(2);
-                if matches!(key, Ir1PropertyKey::Dynamic) {
-                    inputs.push(pop_flow_value(&mut value_stack)?);
-                }
+                let key_label = pop_property_key_label(&mut value_stack, key)?;
                 let object = pop_flow_value(&mut value_stack)?;
                 let object_shape = object.shape;
-                let result_origins = flow_value_all_cells(&object);
                 let result_opaque = object.opaque_external;
                 let result_is_global_root = object.is_global_root
                     || matches!(
@@ -13829,11 +13837,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     }
                     _ => FlowValueShape::Unknown,
                 };
-                inputs.push(object);
-                let mut label = join_flow_values(&inputs);
-                if object_shape != FlowValueShape::ConstantsObject
-                    && let Some(poison) = env.active_global_poison()
-                {
+                let mut label = key_label.max(object.label);
+                let reads_constants = matches!(object_shape, FlowValueShape::ConstantsObject);
+                if !reads_constants && let Some(poison) = env.active_global_poison() {
                     label = label.join(poison);
                 }
                 // Finite Object.keys `.join` lookup and engine-owned array
@@ -13857,14 +13863,15 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         | FlowValueShape::ConsoleIntrinsicMethod
                         | FlowValueShape::EventEmitterFluentMethod
                         | FlowValueShape::EventEmitterEmitMethod
-                ) && inputs.last().map(|obj| obj.shape) != Some(FlowValueShape::ConstantsObject)
+                ) && !reads_constants
                 {
                     invalidate_nonprimitive_flow_shapes(&mut value_stack);
                     invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 }
                 let mut result = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
                 if shape != FlowValueShape::Primitive {
-                    result.origin_cells = result_origins;
+                    result.origin_cells = object.origin_cells;
+                    result.origin_cells.extend(object.contained_cells);
                     result.opaque_external = result_opaque;
                     result.is_global_root = result_is_global_root;
                 }
@@ -13873,19 +13880,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             }
             Ir1Op::SetProperty { key, .. } => {
                 let mut value = pop_flow_value(&mut value_stack)?;
-                let value_is_callable = value.shape == FlowValueShape::Callable;
-                let mut write_label = value.label.clone();
-                let mut inputs = vec![value.clone()];
-                if matches!(key, Ir1PropertyKey::Dynamic) {
-                    let key_val = pop_flow_value(&mut value_stack)?;
-                    write_label = write_label.join(&key_val.label);
-                    inputs.push(key_val);
-                }
-                let mut object = pop_flow_value(&mut value_stack)?;
+                // The mutation and the operation join the computed key.
+                // The assignment expression still pushes the original RHS.
+                let key_label = pop_property_key_label(&mut value_stack, key)?;
+                let write_label = value.label.join(&key_label);
+                let object = pop_flow_value(&mut value_stack)?;
                 let object_was_closed = object.shape.is_closed();
-                if value_is_callable {
-                    object.shape = FlowValueShape::CallableContainer;
-                }
                 bindings_changed |= env.record_mutation(
                     &object.origin_cells,
                     &object.contained_cells,
@@ -13906,8 +13906,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     let val_cells = flow_value_all_cells(&value);
                     bindings_changed |= env.link_contains(&obj_cells, &val_cells);
                 }
-                inputs.push(object);
-                let label = join_flow_values(&inputs);
+                let label = write_label.max(object.label);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_flow_shapes(std::slice::from_mut(&mut value));
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
@@ -13919,14 +13918,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             Ir1Op::DefineAccessor { key, .. } | Ir1Op::DefineMethod { key } => {
                 let function = pop_flow_value(&mut value_stack)?;
                 let function_is_summarized = function.shape == FlowValueShape::Callable;
-                let mut write_label = function.label.clone();
-                let function_cells = flow_value_all_cells(&function);
-                let mut inputs = vec![function];
-                if matches!(key, Ir1PropertyKey::Dynamic) {
-                    let key_val = pop_flow_value(&mut value_stack)?;
-                    write_label = write_label.join(&key_val.label);
-                    inputs.push(key_val);
-                }
+                let key_label = pop_property_key_label(&mut value_stack, key)?;
+                let write_label = function.label.max(key_label);
                 let mut object = pop_flow_value(&mut value_stack)?;
                 let object_was_closed = object.shape.is_closed();
                 // Adding an accessor or method mutates an object literal so it
@@ -13950,11 +13943,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     bindings_changed |= env.record_global_surface_mutation();
                 }
                 let obj_cells = flow_value_all_cells(&object);
+                let mut function_cells = function.origin_cells;
+                function_cells.extend(function.contained_cells);
                 bindings_changed |= env.link_contains(&obj_cells, &function_cells);
-                let mut next_contained = object.contained_cells.clone();
+                let mut next_contained = object.contained_cells;
                 next_contained.extend(function_cells);
-                inputs.push(object.clone());
-                let label = join_flow_values(&inputs);
+                let label = write_label.max(object.label);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 value_stack.push(FlowValue {
@@ -13977,13 +13971,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 label
             }
             Ir1Op::DeleteProperty { key } => {
-                let mut inputs = Vec::with_capacity(2);
-                let mut write_label = Label::Public;
-                if matches!(key, Ir1PropertyKey::Dynamic) {
-                    let key_val = pop_flow_value(&mut value_stack)?;
-                    write_label = write_label.join(&key_val.label);
-                    inputs.push(key_val);
-                }
+                let write_label = pop_property_key_label(&mut value_stack, key)?;
                 let object = pop_flow_value(&mut value_stack)?;
                 bindings_changed |= env.record_mutation(
                     &object.origin_cells,
@@ -13996,8 +13984,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 } else if !object.shape.is_closed() {
                     bindings_changed |= env.record_global_surface_mutation();
                 }
-                inputs.push(object);
-                let label = join_flow_values(&inputs);
+                let label = write_label.max(object.label);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 invalidate_heap_backed_flow_shapes(&mut value_stack);
@@ -21651,6 +21638,48 @@ mod scalar_flow_graph_tests {
             }
         }
         panic!("scalar reference failed to converge");
+    }
+
+    #[test]
+    fn computed_property_labels_preserve_names_and_the_assignment_value() {
+        let tenant = |name: &str| Label::Custom {
+            name: name.into(),
+            level: 3,
+        };
+        let assignment = module(vec![
+            Ir1Op::LoadBinding { binding_id: 0 },
+            Ir1Op::LoadBinding { binding_id: 1 },
+            Ir1Op::LoadLiteral {
+                value: Ir1Literal::Integer(7),
+            },
+            Ir1Op::SetProperty {
+                key: Ir1PropertyKey::Dynamic,
+                strict: false,
+            },
+            Ir1Op::Return,
+        ]);
+        let deletion = module(vec![
+            Ir1Op::LoadBinding { binding_id: 0 },
+            Ir1Op::LoadBinding { binding_id: 1 },
+            Ir1Op::DeleteProperty {
+                key: Ir1PropertyKey::Dynamic,
+            },
+            Ir1Op::Return,
+        ]);
+        for (object, key) in [
+            (Label::Secret, tenant("z")),
+            (tenant("z"), Label::Secret),
+            (tenant("a"), tenant("z")),
+            (tenant("z"), tenant("a")),
+        ] {
+            let labels = BTreeMap::from([(0, object), (1, key)]);
+            let (store, _) = reference(&assignment.ops, labels.clone(), false, false);
+            assert_eq!(store[3], tenant("z"));
+            assert_eq!(store[4], Label::Public);
+            let (delete, _) = reference(&deletion.ops, labels, false, false);
+            assert_eq!(delete[2], tenant("z"));
+            assert_eq!(delete[3], tenant("z"));
+        }
     }
 
     #[test]

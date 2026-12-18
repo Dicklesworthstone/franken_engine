@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn both_codecs_accept_exact_limits_and_reject_one_byte_less() {
         let input = b"a bounded Brotli round trip".repeat(600);
-        let encoded = compress(&input, 4, 16, 4096).ok().expect("compress");
+        let encoded = compress(&input, 4, 16, 4096).expect("compress");
         assert_eq!(
             compress(&input, 4, 16, encoded.len()).ok(),
             Some(encoded.clone())
@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn empty_output_and_invalid_input_remain_distinct() {
-        let encoded = compress(&[], 4, 16, 64).ok().expect("encode empty");
+        let encoded = compress(&[], 4, 16, 64).expect("encode empty");
         assert_eq!(decompress(&encoded, 0).ok(), Some(Vec::new()));
         assert!(matches!(
             decompress(&[], 64),
@@ -393,9 +393,7 @@ mod tests {
                 writer.write_all(input).expect("deflate fixture");
                 writer.finish().expect("finish deflate fixture")
             }
-            "br" => compress(input, 4, 16, input.len() + 4096)
-                .ok()
-                .expect("Brotli fixture"),
+            "br" => compress(input, 4, 16, input.len() + 4096).expect("Brotli fixture"),
             _ => panic!("unsupported fixture coding"),
         }
     }
@@ -419,7 +417,6 @@ mod tests {
             let encoded = encode_http(coding, &input);
             for alias in aliases {
                 let decoded = decode_http_unmetered(alias, &encoded, input.len())
-                    .ok()
                     .expect("decode HTTP fixture");
                 assert_eq!(decoded, input, "{alias}");
                 assert!(matches!(
@@ -516,7 +513,6 @@ mod tests {
                 chunks += usize::from(count != 0);
                 Ok(())
             })
-            .ok()
             .expect("metered decode");
             assert_eq!(decoded, input);
             assert_eq!(charged, input.len());
@@ -575,7 +571,7 @@ mod tests {
             ))
         ));
 
-        let mut output = Output::for_http(20_000).ok().expect("reserve HTTP output");
+        let mut output = Output::for_http(20_000).expect("reserve HTTP output");
         let capacity = output.bytes.capacity();
         for _ in 0..20 {
             output.write_all(&[7; 1000]).expect("write admitted output");

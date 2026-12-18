@@ -15532,7 +15532,8 @@ fn zlib_windowed_output_preserves_wire_bytes_dictionaries_and_capacity() {
                 if let Some(dict) = preset {
                     reference.set_dictionary(dict).unwrap();
                 }
-                let mut expected = vec![0; zlib_rs::compress_bound(input.len()) + 32];
+                // The independent wire reference uses the original full-capacity slice.
+                let mut expected = vec![0; limit];
                 assert_eq!(
                     reference
                         .compress(input, &mut expected, zlib_rs::DeflateFlush::Finish)

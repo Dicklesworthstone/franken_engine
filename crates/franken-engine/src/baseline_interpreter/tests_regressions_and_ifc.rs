@@ -2578,6 +2578,98 @@ mod lazy_seed_tests {
     }
 
     #[test]
+    fn on_demand_branch_respects_owner_join_and_observable_boundaries() {
+        use Ir3Instruction as I;
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"on-demand"), "compare.js");
+        module.instructions = vec![
+            I::StrictEq {
+                dst: 0,
+                lhs: 0,
+                rhs: 1,
+            },
+            I::JumpIfNot { cond: 0, target: 3 },
+            I::LoadInt { dst: 1, value: 7 },
+            I::Return { value: 0 },
+        ];
+        let comparison = CompactTier1Program::compile_instruction(&module.instructions[0]).unwrap();
+        let make = || {
+            let mut core = test_core_with_registers(vec![Value::Int(1), Value::Int(2)]);
+            core.active_inline_callback_context_label = Some(Label::Internal);
+            core.set_register_label(1, Label::Secret).unwrap();
+            core.config.instruction_budget = 2;
+            core
+        };
+        let run = |core: &mut InterpreterCore, owner: &Ir3Module| {
+            let flow = core_streams_and_ifc::DispatchControlFlow::new(owner);
+            core.try_on_demand_branch(&flow, comparison, &mut None)
+                .unwrap()
+        };
+        let mut fast = make();
+        assert!(run(&mut fast, &module));
+        assert_eq!(fast.ip, 3);
+        assert_eq!(fast.read_reg(0).unwrap(), Value::Bool(false));
+        assert_eq!(fast.get_register_label(0).unwrap(), &Label::Secret);
+        assert_eq!(fast.instructions_executed, 2);
+        assert_eq!(fast.tier_i_instructions_executed, 2);
+        let mut reference = make();
+        let flow = core_streams_and_ifc::DispatchControlFlow::new(&module);
+        for op in &module.instructions[..2] {
+            let cell = CompactTier1Program::compile_instruction(op).unwrap();
+            assert!(
+                reference
+                    .try_execute_compact_tier1_instruction(&flow, cell, &mut None)
+                    .unwrap()
+            );
+        }
+        assert_eq!(fast.ip, reference.ip);
+        assert_eq!(fast.pc_label_stack, reference.pc_label_stack);
+        assert_eq!(
+            fast.tier_i_specialized_instructions_executed,
+            reference.tier_i_specialized_instructions_executed
+        );
+        assert_eq!(fast.register_labels, reference.register_labels);
+        assert_eq!(fast.seed_epoch, reference.seed_epoch);
+
+        let declines = |mut core: InterpreterCore, owner: &Ir3Module| {
+            let registers = core.registers.value.clone();
+            let labels = core.register_labels.clone();
+            let seed = core.seed_epoch;
+            assert!(!run(&mut core, owner));
+            assert_eq!(core.instructions_executed, 0);
+            assert_eq!(core.ip, 0);
+            assert_eq!(core.registers.value, registers);
+            assert_eq!(core.register_labels, labels);
+            assert_eq!(core.seed_epoch, seed);
+        };
+        let mut core = make();
+        core.config.instruction_budget = 1;
+        declines(core, &module);
+        let mut core = make();
+        core.state_capture_tick = Some(1);
+        declines(core, &module);
+        let mut core = make();
+        core.pc_label_stack.push(PcLabelFrame {
+            label: Label::TopSecret,
+            call_depth: 0,
+            reconvergence_ip: 1,
+        });
+        declines(core, &module);
+        let mut core = make();
+        core.set_reg(0, Value::str("1"));
+        declines(core, &module);
+        module.instructions[1] = I::JumpIf { cond: 1, target: 3 };
+        declines(make(), &module);
+        module.instructions[1] = I::JumpIf {
+            cond: 65_536,
+            target: 3,
+        };
+        declines(make(), &module);
+        module.instructions.truncate(1);
+        declines(make(), &module);
+    }
+
+    #[test]
     fn compact_labeled_branch_backedge_matches_tier_r_at_every_cut() {
         use crate::checkpoint::CancellationToken;
         use Ir3Instruction as I;
@@ -2621,6 +2713,26 @@ mod lazy_seed_tests {
             let actual = fast.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
             let expected = scalar.run_loop_labeled_with_compact_tier1(&module, None);
             assert_eq!(actual, expected, "budget {budget} density {density}");
+            let mut on_demand = make();
+            let decoded =
+                on_demand.run_loop_labeled_with_trampoline(&module, DispatchMode::OnDemand, &[]);
+            assert_eq!(
+                decoded, expected,
+                "on demand, budget {budget} density {density}"
+            );
+            assert_eq!(on_demand.ip, scalar.ip);
+            assert_eq!(
+                on_demand.instructions_executed,
+                scalar.instructions_executed
+            );
+            assert_eq!(on_demand.registers.value, scalar.registers.value);
+            assert_eq!(on_demand.register_labels, scalar.register_labels);
+            assert_eq!(on_demand.pc_label_stack, scalar.pc_label_stack);
+            assert_eq!(on_demand.events, scalar.events);
+            assert_eq!(
+                on_demand.jit_get_loop_iteration_count(3),
+                scalar.jit_get_loop_iteration_count(3)
+            );
             assert_eq!(fast.ip, scalar.ip);
             assert_eq!(fast.instructions_executed, scalar.instructions_executed);
             assert_eq!(fast.registers.value, scalar.registers.value);

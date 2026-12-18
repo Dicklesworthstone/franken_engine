@@ -13785,24 +13785,72 @@ impl InterpreterCore {
     /// can pop at this depth. A caller's join belongs to its own instruction
     /// stream, and a join behind us can only be reached by leaving this run.
     #[inline]
+    fn compact_fallthrough_len(&self, limit: usize) -> usize {
+        if let Some(frame) = self.pc_label_stack.last() {
+            let depth = self.call_stack.len();
+            if frame.call_depth > depth {
+                return 0;
+            }
+            if frame.call_depth == depth
+                && let Some(distance) = frame.reconvergence_ip.checked_sub(self.ip)
+            {
+                return distance.min(limit);
+            }
+        }
+        limit
+    }
+
+    #[inline]
     pub(super) fn compact_fallthrough_block<'p>(
         &self,
         program: &'p CompactTier1Program,
     ) -> Option<&'p [CompactTier1Instruction]> {
         let block = program.block_slice_at(self.ip)?;
-        if let Some(frame) = self.pc_label_stack.last() {
-            let depth = self.call_stack.len();
-            if frame.call_depth > depth {
-                return None;
-            }
-            if frame.call_depth == depth
-                && let Some(distance) = frame.reconvergence_ip.checked_sub(self.ip)
-                && distance < block.len()
-            {
-                return (distance >= 2).then_some(&block[..distance]);
-            }
+        let len = self.compact_fallthrough_len(block.len());
+        (len >= 2).then_some(&block[..len])
+    }
+
+    /// Reuse the two-step handler without allocating a table for an
+    /// oversized import. Both instructions must belong to this verified
+    /// owner. A comparison at the end cannot consume a trampoline branch.
+    #[inline]
+    pub(super) fn try_on_demand_branch(
+        &mut self,
+        flow: &core_streams_and_ifc::DispatchControlFlow<'_>,
+        cell: CompactTier1Instruction,
+        guard: &mut Option<CheckpointGuard>,
+    ) -> Result<bool, InterpreterError> {
+        use CompactTier1Opcode as Op;
+        if !matches!(
+            cell.opcode,
+            Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte
+                | Op::Eq
+                | Op::StrictEq
+                | Op::NotEq
+                | Op::StrictNotEq
+        ) || self.state_capture_tick.is_some()
+            || self
+                .config
+                .instruction_budget
+                .saturating_sub(self.instructions_executed)
+                < 2
+            || self.compact_fallthrough_len(2) != 2
+            || self.gc_safe_point_due()
+        {
+            return Ok(false);
         }
-        Some(block)
+        let Some(next @ (Ir3Instruction::JumpIf { .. } | Ir3Instruction::JumpIfNot { .. })) =
+            flow.module().instructions.get(self.ip + 1)
+        else {
+            return Ok(false);
+        };
+        let Some(branch) = CompactTier1Program::compile_instruction(next) else {
+            return Ok(false);
+        };
+        self.try_compact_labeled_branch(flow, cell, branch, guard)
     }
 
     #[inline(never)]
@@ -14083,7 +14131,9 @@ impl InterpreterCore {
                         .get(self.ip)
                         .and_then(CompactTier1Program::compile_instruction),
                 }
-                && self.try_execute_compact_tier1_instruction(flow, cell, checkpoint_guard)?
+                && ((matches!(mode, DispatchMode::OnDemand)
+                    && self.try_on_demand_branch(flow, cell, checkpoint_guard)?)
+                    || self.try_execute_compact_tier1_instruction(flow, cell, checkpoint_guard)?)
             {
                 continue;
             }

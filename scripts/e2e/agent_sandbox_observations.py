@@ -173,6 +173,11 @@ def observe(report, exit_code, source, manifest, effects):
     require(exact(recorded, effects), "unexpected host crossing")
     require(transcript["randomness_transcript"]["events"] == [], "unexpected randomness")
     require(type(dropped) is int and dropped >= 0, "invalid dropped count")
+    frames = console_frames(content)
+    return Observation(tuple(frames), dropped, content["instructions_executed"], terminal, error, display)
+
+
+def console_frames(content):
     require(type(content["instructions_executed"]) is int and content["instructions_executed"] >= 0,
             "invalid instruction count")
     entries = content["console_output"]
@@ -186,7 +191,16 @@ def observe(report, exit_code, source, manifest, effects):
                 and isinstance(event["message"], str), "invalid console entry")
         frames.append((event["level"], event["message"]))
         previous = index
-    return Observation(tuple(frames), dropped, content["instructions_executed"], terminal, error, display)
+    return frames
+
+
+def require_public_streams(seeds, *streams):
+    for seed in seeds:
+        for representation in (seed, seed.hex().encode(), base64.b64encode(seed),
+                               json.dumps(list(seed)).encode(),
+                               json.dumps(list(seed), separators=(",", ":")).encode()):
+            require(all(representation not in stream for stream in streams),
+                    "private key appeared in a public stream")
 
 
 class SandboxChecks:
@@ -222,14 +236,6 @@ class SandboxChecks:
                             for tag in ("builtin", capability)],
         }))
 
-    def public_only(self, *streams):
-        for seed in self.seeds:
-            for representation in (seed, seed.hex().encode(), base64.b64encode(seed),
-                                   json.dumps(list(seed)).encode(),
-                                   json.dumps(list(seed), separators=(",", ":")).encode()):
-                require(all(representation not in stream for stream in streams),
-                        "private key appeared in a public stream")
-
     def invoke(self, case, args, expected):
         command = list(map(str, [self.binary, *args]))
         start = time.monotonic()
@@ -240,7 +246,7 @@ class SandboxChecks:
                 seed = key.read_bytes()
                 require(len(seed) == 32, "unexpected seed length")
                 self.seeds.append(seed)
-        self.public_only(result.stdout, result.stderr)
+        require_public_streams(self.seeds, result.stdout, result.stderr)
         stderr = result.stderr.decode(errors="replace")[:600]
         with (self.out / "processes.jsonl").open("a") as log:
             log.write(json.dumps(dict(case=case, argv=command, elapsed_ms=round(
@@ -257,7 +263,7 @@ class SandboxChecks:
         trust = self.out / f"{name}.json"
         init = self.invoke(name, ["evidence", "init", "--producer-id", PRODUCER, "--key-out",
                                   key, "--trust-out", trust, "--epoch", 7], 0)
-        self.public_only(trust.read_bytes())
+        require_public_streams(self.seeds, trust.read_bytes())
         require(key.stat().st_mode & 0o077 == 0, "seed permissions")
         return key, trust, decode(init.stdout)["evidence_trust_snapshot_digest"]
 
@@ -296,7 +302,7 @@ class SandboxChecks:
             args.extend(self.signing(self.pin))
         before = self.receiver.read_bytes()
         result = self.invoke(case, args, 2 if error else 0)
-        self.public_only(trace.read_bytes(), export.read_bytes())
+        require_public_streams(self.seeds, trace.read_bytes(), export.read_bytes())
         report = decode(trace.read_bytes())
         require(exact(decode(result.stdout), report), f"{case}: stdout differs from trace")
         if error:
@@ -491,7 +497,7 @@ class SandboxChecks:
         if self.pin:
             args.extend(self.signing(self.pin))
         self.invoke(name + "-close", args, 2)
-        self.public_only(trace.read_bytes())
+        require_public_streams(self.seeds, trace.read_bytes())
         doc = decode(trace.read_bytes())
         require(self.receiver.read_bytes() == b"Y" and doc["exit_code"] == 2
                 and doc["uncommitted_evidence_chain"]["commit_state"] == "uncommitted"

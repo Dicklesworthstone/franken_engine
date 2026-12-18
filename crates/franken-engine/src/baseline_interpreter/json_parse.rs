@@ -30,10 +30,15 @@ pub struct JsonParseProbe {
     pub calls: u64,
     pub container_attempts: u64,
     pub registrations: u64,
+    pub no_render: u64,
+    pub no_parse: u64,
+    pub config_misses: u64,
     pub owner_misses: u64,
     pub invalidated: u64,
     pub watch_hits: u64,
     pub scratch_misses: u64,
+    pub interrupted_copies: u64,
+    pub interrupted_work: u64,
     pub copied_trees: u64,
     pub copied_containers: u64,
     pub copied_heap_bytes: u64,
@@ -61,10 +66,15 @@ impl JsonParseProbe {
             calls: 0,
             container_attempts: 0,
             registrations: 0,
+            no_render: 0,
+            no_parse: 0,
+            config_misses: 0,
             owner_misses: 0,
             invalidated: 0,
             watch_hits: 0,
             scratch_misses: 0,
+            interrupted_copies: 0,
+            interrupted_work: 0,
             copied_trees: 0,
             copied_containers: 0,
             copied_heap_bytes: 0,
@@ -399,6 +409,7 @@ impl InterpreterCore {
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
             {
+                JsonParseProbe::record(|probe| probe.interrupted_copies += 1);
                 return Some(Err(InterpreterError::Cancelled));
             }
             let Some(copy) = self.heap.slot(index).and_then(|slot| {
@@ -421,8 +432,14 @@ impl InterpreterCore {
         }
         self.estimated_memory_bytes = bytes;
         if self.config.cancellation_token.is_some() {
-            for _ in 0..work {
+            for charged in 0..work {
                 if let Err(error) = self.json_charge_work() {
+                    // This tree will roll back. Account for the completed
+                    // prefix separately from successfully published copies.
+                    JsonParseProbe::record(|probe| {
+                        probe.interrupted_copies += 1;
+                        probe.interrupted_work += charged;
+                    });
                     return Some(Err(error));
                 }
             }

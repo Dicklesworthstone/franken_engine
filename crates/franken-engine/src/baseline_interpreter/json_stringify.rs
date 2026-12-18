@@ -245,12 +245,19 @@ impl Heap {
         max_string_size: usize,
     ) -> Option<(std::ops::RangeInclusive<usize>, u64)> {
         let reuse = self.json_reuse.borrow();
-        let saved = reuse.0.as_ref()?;
-        let parsed = saved.parsed.as_ref()?;
+        let Some(saved) = reuse.0.as_ref() else {
+            JsonParseProbe::record(|probe| probe.no_render += 1);
+            return None;
+        };
+        let Some(parsed) = saved.parsed.as_ref() else {
+            JsonParseProbe::record(|probe| probe.no_parse += 1);
+            return None;
+        };
         if parsed.root.object_proto != Some(object_proto)
             || parsed.root.array_proto != Some(array_proto)
             || parsed.root.max_string_size != max_string_size
         {
+            JsonParseProbe::record(|probe| probe.config_misses += 1);
             return None;
         }
         if !saved.text.is_owner(text) {
@@ -4462,7 +4469,29 @@ mod tests {
                 _ => unreachable!(),
             }
             COPIED_JSON_TREES.set(0);
-            let later = parse_copy(&mut vm, &text);
+            let (later, stats) = JsonParseProbe::measure(Some(JsonParseMode::Watched), || {
+                parse_copy(&mut vm, &text)
+            });
+            let probe = stats.expect("probe");
+            assert_eq!(probe.calls, 1);
+            assert_eq!(probe.copied_trees, 0);
+            assert_eq!(
+                probe.container_attempts,
+                probe.no_render
+                    + probe.no_parse
+                    + probe.config_misses
+                    + probe.owner_misses
+                    + probe.invalidated
+                    + probe.watch_hits,
+                "{case}"
+            );
+            match case {
+                "mutation" => assert_eq!(probe.invalidated, 1),
+                "limits" => assert_eq!(probe.config_misses, 1),
+                "label" => assert_eq!(probe.container_attempts, 0),
+                "profile" | "shape" => assert_eq!(probe.watch_hits, 1),
+                _ => {}
+            }
             assert_ne!(parsed, later);
             assert_eq!(COPIED_JSON_TREES.get(), 0, "{case}");
             let Some(Value::Object(row)) = vm.heap[later.0 as usize].properties.get_index_value(30)
@@ -4509,6 +4538,13 @@ mod tests {
             let probe = probe.expect("copy diagnostics");
             assert_eq!(probe.copied_trees, hits as u64);
             assert_eq!(probe.copied_work, probe.polled_work);
+            if probe.interrupted_copies != 0 {
+                assert_eq!(probe.interrupted_copies, 1);
+                assert_eq!(probe.watch_hits, 1);
+                assert_eq!(probe.copied_trees, 0);
+                assert!(matches!(result, Err(InterpreterError::Cancelled)));
+                assert_eq!(probe.interrupted_work + 1, vm.instructions_executed - start);
+            }
             assert_accounted(&vm);
             if result.is_err() {
                 assert_eq!(vm.heap.len(), len);

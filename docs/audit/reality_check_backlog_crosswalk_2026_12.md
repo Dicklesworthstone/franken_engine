@@ -457,7 +457,7 @@ date follows from that forecast. The final graph has zero active cycles.
    Feed `.23/.25/.27/.29/.31/.33` to `kbhh6.19` alongside its original checks.
    Hold publication if any required command, result, target or signer is
    missing. Keep the existing four BRIDGE re-entry gates unchanged.
-2. **Measure equivalent work.** For G0–G2 freeze Tier R as reference,
+2. **Measure equivalent work.** For G0–G2 freeze Tier R as a dispatch reference,
    reconcile outputs, exceptions, effect classes, capabilities, labels and
    replay across Tier I and external references, and separate cold, warm
    and steady runs. The 35-case raw suite measures interpreter behavior.
@@ -488,13 +488,32 @@ observe, the other executes the IFC cases. A replay can faithfully
 reproduce a policy violation or a failed execution. The release consumer
 needs the original outcome and all effects up to that point.
 
+At `ea9c02521` the 210 IFC assets had **58 distinct rows after removing
+only `asset_id`**. The 100 benign, 80 exfiltration and 30 declassification
+rows reduced to 20, 26 and 12 respectively. That measures duplicated
+metadata. Actual behavior remains unknown. Ninety benign IDs use the same
+read, hash and log pseudocode. Ten read a public-looking file despite
+protected source metadata. All 30 declassification cases send to the
+network in the pseudocode, while the named sinks vary. In `.28–29`
+review and verify the actual executable binding, source label, flow and
+receiver for each ID before scoring. Preserve unresolved IDs. In `.40`
+630 is an upper bound on the base A/B/A runs. Account for justified
+public controls separately.
+
+Make the release scripts use the exact attempt and independent receiver.
+Second-resolution directory names can collide. A prior complete report
+can be displayed for a new incomplete attempt even when the script
+preserves the failing exit. Challenge both cases, a remote success with
+missing artifacts and absent counters that `read_ifc_summary_metrics`
+can default to zero. Verify the actual case set at the consumer.
+
 At `f0adf7549` the local 0.3.0 CLI had SHA-256
 `e362861903114c6c313ae347685dbd2c34570d2ae12d075403052b557e4dc369`.
 Its build revision was unverified. In isolated sandbox roots, each of six
-programs read public `message.txt` values A, B and A again. All 18 strict
+programs read synthetic `message.txt` values A, B and A again. All 18 strict
 replays completed. Ordered console records distinguished all five
 deliberately different pairs. Joining lines distinguished four and counting
-events distinguished three. One message containing a newline rendered
+console entries distinguished three. One message containing a newline rendered
 like two separate messages. The constant control stayed equal.
 
 The next experiment kept even the ordered console records identical.
@@ -518,17 +537,28 @@ stored them at `replay_input.execution.console_output`. All 24 executions
 of this program and nine constant-cost or JSON alias controls replayed
 strictly, including seven expected failures. Default capture was marked
 lossy. Pins came from the runs themselves, which tests local consistency
-only. Recalibrate the limits on fresh builds. These were public controls
-and establish no protected-input leak or security guarantee.
+only. Recalibrate the limits on fresh builds. Harmless test bytes do not
+establish a runtime `Public` label, a protected-input leak or a security
+guarantee.
+
+The repeat checked all 33 signed file reads and matched successful
+console output to `replay.replay_input.unsigned_execution_content`.
+For a committed failure, inspect `replay_input.execution` including the
+error and prefix. The replay counters here count randomness events.
+They stayed zero even with a read and a log. Require explicit dropped
+entry counts and independent channel completeness for qualification.
+The installed sandbox generated its own signing authority. `.53` must
+carry the configured signer through both outcomes before `.39` can
+authenticate the producer against an independently provisioned pin.
 
 | Work under `bd-rc-2026-12-14-bridge-kbhh6` | Decision |
 | --- | --- |
-| `.39–41` use `.28`, `.38` and `ls9oh.7` | Verify each run against its own policy and independent receiver before comparing labelled A/B/A. Even identical unauthorized writes fail. Preserve all 210 obligations. |
+| `.39–41` use `.28`, `.38`, `.53` and `ls9oh.7` | Check each contributing origin and each observer’s clearance against policy. A joined label can lose an origin-specific prohibition. Even identical unauthorized writes fail. Preserve all 210 obligations. |
 | `.42–44` | Reduce counterexamples while keeping the same violation. Compare resource cuts, cancellation and terminal effects. Assess timing separately. |
-| `.45` joins `.29` and `ls9oh.8`. `.46` checks both dispatch paths. | For each input compare Tier R with Tier I. Within each tier compare A with B. Require actual path evidence, scoped declassification and independent authorization. Carry failures to `.19`. |
+| `.45` requires `.29`, `.41`, `.43–44` and `ls9oh.8`. `.46` checks the `.14` candidate. | Repeat A/B/A in **each** tier. Six executions cover four distinct cells. Compare each input across tiers and each pair within a tier. Fix external choices, retain input-dependent effects, check scoped releases independently and carry failures to `.19`. |
 | `.47–48` feed `.18` | Verify the choices below independently. A correct hold on re-entry is a valid result. |
 | `.49–50` | Measure watched JSON graph copying and independently check eager identity, alias mutation, resource charges and exceptions. |
-| Deferred `.51–52` | After `tu32j.8.19`, test delayed materialization only if profiling shows enough avoidable work. Reserve space to recover the eager representation. Compare against eager execution and both live incumbents. These trials cannot block their own re-entry gates. |
+| Deferred `.51–52` | After `tu32j.8.19`, require actual Tier O execution, a forced bailout and verified recovery space. Compare against eager execution, shipping watched copies and both live incumbents. These trials cannot block their own re-entry gates. |
 
 ### Choosing deferred prerequisites
 
@@ -537,7 +567,9 @@ set of deferred ancestors. Count it in the middle column only if the
 hypothetical selection covers the entire set. Count it on the right only
 if every unresolved direct blocking prerequisite would also be complete.
 Preserve paths through selected intermediates when checking their own
-prerequisites. All IDs in this table share the prefix `tu32j.`.
+prerequisites. All IDs in the tables below share the prefix `tu32j.`.
+The first calculation uses only `blocks` links. It treats a parent as
+one task, which rules out using these numbers to schedule work.
 
 | Hypothetical completed set | No deferred ancestry | All blocking links cleared |
 | --- | ---: | ---: |
@@ -548,9 +580,32 @@ prerequisites. All IDs in this table share the prefix `tu32j.`.
 
 The third row clears all blocking links for `.1.6` and `.1.7`. The last
 row also clears `.26.8` by including the Intl compatibility prerequisite.
-This is an equal-cost comparison over 560 triples from the 16 IDs in
-requirement sets of size at most six. It omits effort, staffing and wave
-authorization. Keep all four gates in section 3 and check live readiness.
+The 16 IDs in requirement sets of size at most six yield 560 triples
+and 8,008 six-item sets. The last two triples above both rely on `.22.1`.
+Run `python3 scripts/bridge_closeout_verify.py --issue bd-performance-conformance-bridge-tu32j.22.1 --json`.
+The verifier rejected closeout. Its manifest requires seven children.
+Only `.22.1.1` and `.22.1.3` were closed. The other five were deferred.
+
+**Restrict the comparison to individual tasks.** Check the content hash
+of `docs/bridge_closeout_manifest_v1.json` and compare the children to
+the same issue snapshot. Exclude that parent and the superseded
+`g2vrp.4`. Require a manifest leaf with no children and no
+`non-actionable-meta` label. Of 364 triples within the remaining 14 IDs,
+only 11 contain all of their own unresolved blocking prerequisites.
+Maximize each count separately, break ties by the other count and
+then by sorted full IDs.
+
+| Hypothetical completed leaves | No deferred ancestry | All blocking links cleared | IDs with all blocking links cleared |
+| --- | ---: | ---: | --- |
+| 2.1, 2.2, 2.3 | 18 | 1 | 5.1 |
+| 2.1, 2.3, 27.1 | 4 | 2 | 5.1, 26.8 |
+
+For selections of one through six leaves the two series of maxima are
+`2, 16, 18, 30, 34, 36` and `1, 1, 2, 2, 3, 3`. The same results held
+at `9787f3b45`. These equal-cost counts omit staffing, effort, approval
+and evidence requirements. Recheck all prerequisites on the live graph,
+including those outside this pool. Keep all four gates in section 3.
+
 At this graph size the default `bv --robot-insights` skipped cycle detection
 and still returned an empty list. Use `bv --force-full-analysis --robot-insights`
 and verify that `status.Cycles.state` is `computed`. Cross-check with
@@ -567,14 +622,60 @@ instructions in Tier I on the micro case and 35,238 of 3,347,464 on the
 macro case. Forced Tier R had zero Tier I instructions. The verdict was
 `degraded` because the subset, sampling, build and affinity did not meet
 the decision protocol. Those counts cannot establish a copy bottleneck.
-Profile externally first. `copy_watched_json_parse` declines copying when
-interpreter profiling is active.
+The repeat again found two equivalent results and **zero admitted**.
+Three measurements fell below the ten-sample admission floor. The
+decision protocol requires exactly seven ordered programs, three warmups,
+30 measurements, the prescribed variability and interval checks, a
+`release-perf` build and one-CPU affinity. It contains neither JSON case.
+Keep the 35-case dispatch diagnostic and all its per-case targets separate.
 
-The new pass added 15 tasks and extended nine owners. The tracker then
+**Forced Tier R can still copy watched JSON.** It removes the compact
+plan. Both arms can enter the shared parse builtin. Profiling disables
+watched copying and safe mode can change the lane. For `.49–50` compare
+the same lane with copying and the candidate explicitly disabled against
+normal operation. Confirm zero eager copies and real watched hits on
+eligible inputs. Parse the same immutable stringify result twice, then
+use equal bytes in a fresh allocation and invalidate the original graph.
+The tiny alias example cannot cross the 1,024-byte minimum. Check the
+256 KiB and 16,384-container upper bounds separately. Profile externally.
+Require the geometric mean of the two ratios of median candidate to
+eager latency to be at most 0.90 in each phase, with the original tail,
+memory and equivalence requirements. The share of total time alone
+cannot justify the deferred experiment.
+
+### A counterexample to the performance test
+
+At `ea9c02521` the recurrence in `perf_eprocess_gate.rs:138–175` scales
+and clips the shifted log ratio. A zero mean before clipping can produce
+a positive mean afterward. For a target of 3, take independent
+`(incumbent_ns, engine_ns)` pairs of `(6000000, 1000000)` with
+probability 19/20 and `(3000, 524288000)` otherwise. The shifted values
+are `ln(2)` and `−19 ln(2)` with exactly zero mean.
+
+The probability of 30 common outcomes is `(19/20)^30 ≈ 0.214639`.
+The recurrence then gives `log E ≈ 5.94533` and `E ≈ 381.97`, above
+the 1% threshold of 100. Every resample gives speedup 6. This is a
+lower bound on false wins for this synthetic distribution using the
+source formula. No comparison against a live runtime follows.
+
+`.54` must repair and independently validate the test before `.13–14`
+use it. Keep the original raw weighted log ratio, report the assumptions
+and the old and new decisions, and evaluate paired BCa intervals at
+their declared horizon. The 500 seeded trials are a calibration check.
+Require matched cold, warm and steady execution from `ls9oh.9–10`.
+Keep manifest-pinned peers separate from the requested Node 26.3.0
+and Bun 1.4.5 campaign and the 15-cell §14 claim.
+
+The pass at `ea9c02521` added 15 tasks and extended nine owners. The tracker then
 held 5,347 records, 375 open, 148 in progress, one blocked, 272 deferred
 and 4,551 closed. Of 74 ready items, the four new starts were `.38`,
 `.47`, `.49` and `.50`. All 259 deferred BRIDGE children retained their
 status. The two additional deferred experiments belong to `kbhh6`.
+
+The review at `9787f3b45` added `.53` and `.54`, extended 22 tasks
+and added five blocking links. There were 5,349 records, 377 open,
+148 in progress, one blocked, 272 deferred and 4,551 closed. The two
+new tasks raised the ready count to 76. No prior status changed.
 
 ### What qualifies as progress beyond the demos
 
@@ -633,4 +734,10 @@ The `259` deferred `bd-performance-conformance-bridge-tu32j.*` tasks remain defe
 3. **Test262 Monotonic Ratchet Gate (`kbhh6.7/.8` closed):** Packaged `frankenctl test test262` passes `6/6`, 53k-file `pyyaml` differential audit reports `0` discrepancies, and `run_test262_ratchet_gate.sh` guards the ES2020 pass set.
 4. **Same-Invocation Incumbent Perf Baseline (`kbhh6.13/.14` closed):** `35/35` benchmarks execute exact-match against live Node and Bun in the same invocation with zero Tier-I regressions (`<1.0x` vs Tier-R).
 
-Once Gates 1–4 pass, un-defer `tu32j` children strictly in wave order (ES2020 conformance slices -> Tier-B native codegen -> fleet/TEE hardware runs), never reopening deferred tasks speculatively.
+After Gates 1–4 pass, retain the authorized wave order of ES2020
+conformance, Tier B native code generation and fleet/TEE hardware.
+Within each wave verify the applicable BRIDGE-01, 02 and 21 prerequisites
+in dependency order. Require the exact child and evidence checks in the
+closeout manifest, live authorization and an owner before reactivating
+each eligible task. A prerequisite outside the authorized wave holds
+the dependent task.

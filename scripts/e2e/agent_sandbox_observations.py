@@ -203,38 +203,22 @@ def require_public_streams(seeds, *streams):
                     "private key appeared in a public stream")
 
 
-class SandboxChecks:
-    def __init__(self, binary, out):
+class ReplayChecks:
+    """Run the CLI with a separate signing identity and authenticate strict replay."""
+
+    def __init__(self, binary, out, *, producer=PRODUCER):
         self.binary = binary.resolve(strict=True)
         self.out = out
         out.mkdir()
         # The private test seeds are never part of a guest tree or artifact directory.
         self.work = Path(tempfile.mkdtemp(prefix="sandbox_signing_"))
-        self.guest = self.work / "guest"
-        self.root = self.work / "root"
-        self.guest.mkdir()
-        self.root.mkdir()
-        self.message = self.root / "message.txt"
-        self.receiver = self.root / "result.txt"
-        self.receiver.write_bytes(b"untouched")
+        self.producer = producer
         self.seeds = []
         self.pin = None
-        self.manifest = self.work / "manifest.json"
-        self.policy("fs_read")
+        self.manifest = None
         self.binary_hash = sha256(self.binary)
         self.revision = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True, timeout=10).strip()
-
-    def policy(self, capability):
-        self.manifest.write_text(json.dumps({
-            "schema_version": "franken-engine.agent-sandbox-manifest.v1",
-            "agent_id": "sandbox-observation",
-            "host_io_root": str(self.root),
-            "denied_capability_tags": [],
-            "acknowledge_unfiltered_network": False,
-            "tool_grants": [{"tool_name": tag, "capability_tag": tag}
-                            for tag in ("builtin", capability)],
-        }))
 
     def invoke(self, case, args, expected):
         command = list(map(str, [self.binary, *args]))
@@ -252,7 +236,8 @@ class SandboxChecks:
             log.write(json.dumps(dict(case=case, argv=command, elapsed_ms=round(
                 (time.monotonic() - start) * 1000), expected_exit=expected,
                 exit=result.returncode, stderr=stderr, binary_sha256=self.binary_hash,
-                cwd=str(self.work), checkout=self.revision, manifest_sha256=sha256(self.manifest),
+                cwd=str(self.work), checkout=self.revision,
+                manifest_sha256=sha256(self.manifest) if self.manifest else None,
                 source_sha256=sha256(args[args.index("--input")+1]) if "--input" in args else None)) + "\n")
         allowed = expected if isinstance(expected, tuple) else (expected,)
         require(result.returncode in allowed,
@@ -262,16 +247,15 @@ class SandboxChecks:
     def provision(self, name):
         key = self.work / f"{name}.seed"
         trust = self.out / f"{name}.json"
-        init = self.invoke(name, ["evidence", "init", "--producer-id", PRODUCER, "--key-out",
+        init = self.invoke(name, ["evidence", "init", "--producer-id", self.producer, "--key-out",
                                   key, "--trust-out", trust, "--epoch", 7], 0)
         require_public_streams(self.seeds, trust.read_bytes())
         require(key.stat().st_mode & 0o077 == 0, "seed permissions")
         return key, trust, decode(init.stdout)["evidence_trust_snapshot_digest"]
 
-    @staticmethod
-    def signing(pin):
+    def signing(self, pin):
         key, trust, digest = pin
-        return ["--evidence-key-file", key, "--evidence-producer-id", PRODUCER,
+        return ["--evidence-key-file", key, "--evidence-producer-id", self.producer,
                 "--trust-snapshot", trust, "--expected-trust-digest", digest]
 
     def replay(self, case, trace, trust, digest, *, reject=None):
@@ -291,6 +275,31 @@ class SandboxChecks:
                         "decisions_match", "ir3_hash_match", "randomness_transcript_match")),
                 f"{case}: strict replay failed")
         return replay
+
+
+class SandboxChecks(ReplayChecks):
+    def __init__(self, binary, out):
+        super().__init__(binary, out)
+        self.guest = self.work / "guest"
+        self.root = self.work / "root"
+        self.guest.mkdir()
+        self.root.mkdir()
+        self.message = self.root / "message.txt"
+        self.receiver = self.root / "result.txt"
+        self.receiver.write_bytes(b"untouched")
+        self.manifest = self.work / "manifest.json"
+        self.policy("fs_read")
+
+    def policy(self, capability):
+        self.manifest.write_text(json.dumps({
+            "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+            "agent_id": "sandbox-observation",
+            "host_io_root": str(self.root),
+            "denied_capability_tags": [],
+            "acknowledge_unfiltered_network": False,
+            "tool_grants": [{"tool_name": tag, "capability_tag": tag}
+                            for tag in ("builtin", capability)],
+        }))
 
     def run(self, case, source, byte, expected_frames, *, error=None, options=(), drops=0):
         self.message.write_bytes(byte)

@@ -1467,9 +1467,12 @@ impl EvidenceEntry {
     }
 
     fn checked_signature_preimage(&self) -> Result<Vec<u8>, LedgerError> {
+        self.check_identifiers(self.signature_preimage()?)
+    }
+
+    fn check_identifiers(&self, preimage: EntrySignaturePreimage) -> Result<Vec<u8>, LedgerError> {
         use subtle::ConstantTimeEq;
 
-        let preimage = self.signature_preimage()?;
         let hash_matches = self
             .evidence_hash
             .as_bytes()
@@ -1769,6 +1772,91 @@ impl<'a> IntoIterator for &'a EvidenceEntries {
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+/// Newly signed rows, held privately under a read borrow of the exact verifier.
+/// Only builders enter here. Imported entries always re-encode their contents.
+/// Neither callers nor other rows can edit a row between signing and sealing.
+pub(crate) struct FreshEvidenceBatch<'a> {
+    ledger: &'a InMemoryLedger,
+    entries: Vec<EvidenceEntry>,
+    pending: Result<BTreeSet<String>, LedgerError>,
+    build_error: Option<LedgerError>,
+}
+
+struct BuiltEvidenceEntry {
+    entry: EvidenceEntry,
+    checked: Result<(), LedgerError>,
+}
+
+impl<'a> FreshEvidenceBatch<'a> {
+    pub(crate) fn new(ledger: &'a InMemoryLedger, capacity: usize) -> Self {
+        Self {
+            ledger,
+            entries: Vec::with_capacity(capacity),
+            pending: Ok(BTreeSet::new()),
+            build_error: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &[EvidenceEntry] {
+        &self.entries
+    }
+
+    pub(crate) fn push(&mut self, builder: EvidenceEntryBuilder) -> Result<(), LedgerError> {
+        if let Some(error) = &self.build_error {
+            return Err(error.clone());
+        }
+        self.accept(self.ledger.build_and_check_entry(builder))
+    }
+
+    fn accept(
+        &mut self,
+        result: Result<BuiltEvidenceEntry, LedgerError>,
+    ) -> Result<(), LedgerError> {
+        // Builders used to finish before any ledger failure was surfaced.
+        // Preserve that order, including a late failure after a duplicate.
+        let BuiltEvidenceEntry { entry, checked } = result.inspect_err(|error| {
+            self.build_error = Some(error.clone());
+        })?;
+        if let Ok(ids) = &mut self.pending
+            && let Err(error) = self.ledger.reserve_entry_id(ids, &entry).and(checked)
+        {
+            self.pending = Err(error);
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub(crate) fn append<T: Sync>(
+        &mut self,
+        rows: &[T],
+        build: impl Fn(usize, &T) -> Result<EvidenceEntryBuilder, LedgerError> + Sync,
+    ) -> Result<(), LedgerError> {
+        if let Some(error) = &self.build_error {
+            return Err(error.clone());
+        }
+        let ledger = self.ledger;
+        let prepared = prepare_evidence_rows(rows, |index, row| {
+            ledger.build_and_check_entry(build(index, row)?)
+        });
+        for result in prepared {
+            self.accept(result)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        self,
+        authority: &EvidenceSigningAuthority,
+    ) -> Result<ValidatedChainedBatch, LedgerError> {
+        if let Some(error) = self.build_error {
+            return Err(error);
+        }
+        self.ledger
+            .seal_pending_batch(self.entries, authority, self.pending)
     }
 }
 
@@ -2549,6 +2637,13 @@ impl EvidenceEntryBuilder {
     ///
     /// Returns `Err` if `chosen_action` was not set.
     pub fn build(self) -> Result<EvidenceEntry, LedgerError> {
+        self.seal().map(|(entry, _)| entry)
+    }
+
+    // A caller outside this module can only obtain the finished entry. The
+    // ledger may use the just-signed bytes before the entry escapes to anyone
+    // who could modify its public fields.
+    fn seal(self) -> Result<(EvidenceEntry, EntrySignaturePreimage), LedgerError> {
         let signing_identity = self.signing_identity;
         let chosen_action = self.chosen_action.ok_or(LedgerError::MissingChosenAction)?;
         signing_identity.validate_for_entry_epoch(self.epoch_id)?;
@@ -2600,7 +2695,7 @@ impl EvidenceEntryBuilder {
         temp_entry.evidence_hash = preimage.evidence_hash().to_owned();
         temp_entry.signed_envelope.signature = signing_identity.sign_preimage(&preimage.json);
 
-        Ok(temp_entry)
+        Ok((temp_entry, preimage))
     }
 }
 
@@ -3303,6 +3398,19 @@ impl InMemoryLedger {
         )
     }
 
+    fn reserve_entry_id(
+        &self,
+        pending: &mut BTreeSet<String>,
+        entry: &EvidenceEntry,
+    ) -> Result<(), LedgerError> {
+        if self.entry_ids.contains(&entry.entry_id) || !pending.insert(entry.entry_id.clone()) {
+            return Err(LedgerError::DuplicateEntryId {
+                entry_id: entry.entry_id.clone(),
+            });
+        }
+        Ok(())
+    }
+
     // Keep ID admission ahead of validation for the same row, and after
     // validation of all earlier rows. Only the successful caller can commit.
     fn validate_pending_entry_ids(
@@ -3312,13 +3420,7 @@ impl InMemoryLedger {
         let mut pending_ids = BTreeSet::new();
         let mut checks = prepare_evidence_rows(entries, |_, entry| self.validate_entry(entry));
         for entry in entries {
-            if self.entry_ids.contains(&entry.entry_id)
-                || !pending_ids.insert(entry.entry_id.clone())
-            {
-                return Err(LedgerError::DuplicateEntryId {
-                    entry_id: entry.entry_id.clone(),
-                });
-            }
+            self.reserve_entry_id(&mut pending_ids, entry)?;
             checks.next().expect("one validation per entry")?;
         }
         Ok(pending_ids)
@@ -3406,18 +3508,25 @@ impl InMemoryLedger {
             .map(|_| ())
     }
 
-    /// Validate every entry against this ledger's trust registry once, seal the
-    /// exact batch with `authority`, verify the resulting receipt against the
-    /// registered producer key, and return an unforgeable commit token.
-    ///
-    /// Semantically identical to `EvidenceChainReceipt::issue_with_authority`
-    /// followed by [`Self::validate_chained_batch`], while verifying each
-    /// entry's Ed25519 signature once against the ledger's prepared key rather
-    /// than repeating per-entry verification across sealing and validation.
-    pub(crate) fn issue_and_validate_chained_batch_for_commit(
+    // Independent full re-encoding path for differential and mutation tests.
+    // Imported input must never use the builder-only preimage.
+    #[cfg(test)]
+    fn issue_and_validate_chained_batch_for_commit(
         &self,
         entries: Vec<EvidenceEntry>,
         authority: &EvidenceSigningAuthority,
+    ) -> Result<ValidatedChainedBatch, LedgerError> {
+        let pending = self.validate_pending_entry_ids(&entries);
+        self.seal_pending_batch(entries, authority, pending)
+    }
+
+    /// Seal exactly the rows checked under this ledger's immutable borrow.
+    /// Binding and nonempty-batch errors precede ordered validation errors.
+    fn seal_pending_batch(
+        &self,
+        entries: Vec<EvidenceEntry>,
+        authority: &EvidenceSigningAuthority,
+        pending: Result<BTreeSet<String>, LedgerError>,
     ) -> Result<ValidatedChainedBatch, LedgerError> {
         let ledger_id = self.evidence_chain_ledger_id.as_deref().ok_or_else(|| {
             LedgerError::SchemaValidationFailed {
@@ -3430,7 +3539,7 @@ impl InMemoryLedger {
             .ok_or_else(|| LedgerError::SchemaValidationFailed {
                 reason: "evidence chain receipt cannot seal an empty batch".to_string(),
             })?;
-        let pending_ids = self.validate_pending_entry_ids(&entries)?;
+        let pending_ids = pending?;
         let mut receipt = EvidenceChainReceipt::assemble(
             ledger_id,
             self.evidence_chain_next_sequence,
@@ -3460,7 +3569,7 @@ impl InMemoryLedger {
     }
 
     /// Commit a batch previously validated by
-    /// [`Self::issue_and_validate_chained_batch_for_commit`]. If the ledger
+    /// [`FreshEvidenceBatch::finish`]. If the ledger
     /// instance, tip, trust registry, epoch, or entry set changed since
     /// validation, falls back fail-closed to full [`Self::emit_chained_batch`]
     /// validation.
@@ -3546,7 +3655,25 @@ impl InMemoryLedger {
             .collect()
     }
 
+    fn build_and_check_entry(
+        &self,
+        builder: EvidenceEntryBuilder,
+    ) -> Result<BuiltEvidenceEntry, LedgerError> {
+        let (entry, preimage) = builder.seal()?;
+        let checked =
+            self.validate_entry_with_preimage(&entry, || entry.check_identifiers(preimage));
+        Ok(BuiltEvidenceEntry { entry, checked })
+    }
+
     fn validate_entry(&self, entry: &EvidenceEntry) -> Result<(), LedgerError> {
+        self.validate_entry_with_preimage(entry, || entry.checked_signature_preimage())
+    }
+
+    fn validate_entry_with_preimage(
+        &self,
+        entry: &EvidenceEntry,
+        checked_bytes: impl FnOnce() -> Result<Vec<u8>, LedgerError>,
+    ) -> Result<(), LedgerError> {
         let reader_version = current_schema_version();
         if !entry.schema_version.is_compatible_with(&reader_version) {
             return Err(LedgerError::IncompatibleSchema {
@@ -3554,7 +3681,7 @@ impl InMemoryLedger {
                 reader_version,
             });
         }
-        let preimage = entry.checked_signature_preimage()?;
+        let preimage = checked_bytes()?;
 
         if let Some(expected_epoch) = self.current_epoch
             && entry.epoch_id != expected_epoch
@@ -7903,6 +8030,16 @@ mod tests {
         decision_id: &str,
         timestamp_ns: u64,
     ) -> EvidenceEntry {
+        chain_entry_builder(authority, decision_id, timestamp_ns)
+            .build()
+            .expect("chain entry")
+    }
+
+    fn chain_entry_builder(
+        authority: &RuntimeEvidenceAuthority,
+        decision_id: &str,
+        timestamp_ns: u64,
+    ) -> EvidenceEntryBuilder {
         EvidenceEntryBuilder::new_with_runtime_authority(
             "trace-bd-8yhg4",
             decision_id,
@@ -7918,8 +8055,110 @@ mod tests {
             expected_loss_millionths: 0,
             rationale: "seal exact live evidence".to_string(),
         })
-        .build()
-        .expect("chain entry")
+    }
+
+    #[test]
+    fn fresh_evidence_matches_reencoded_rows_and_independent_receipt() {
+        let authority = perf_runtime_authority();
+        let trusted = authority.verification_identity();
+        let signing = EvidenceSigningAuthority::Runtime(authority.clone());
+        let mut ledger =
+            InMemoryLedger::for_verification_identity(SecurityEpoch::from_raw(1), &trusted)
+                .expect("trusted producer");
+        ledger.bind_evidence_chain("fresh-ledger").unwrap();
+        let build = |index: usize| {
+            chain_entry_builder(&authority, &format!("decision-{index}"), index as u64)
+                .meta("input", format!("nested \"value\"\\\nλ/{index}"))
+        };
+        let rows: Vec<_> = (1..=MIN_PARALLEL_ROWS + 8).collect();
+        let original: Vec<_> = (0..=rows.len())
+            .map(|i| build(i).build().unwrap())
+            .collect();
+        let separate = EvidenceChainReceipt::issue_with_authority(
+            "fresh-ledger",
+            0,
+            None,
+            &original,
+            &signing,
+        )
+        .expect("independent full signature checks");
+        let mut fresh = FreshEvidenceBatch::new(&ledger, original.len());
+        fresh.push(build(0)).unwrap();
+        fresh.append(&rows, |_, &i| Ok(build(i))).unwrap();
+        let batch = fresh.finish(&signing).expect("seal freshly signed rows");
+        assert_eq!(batch.entries.as_slice(), original);
+        assert_eq!(batch.receipt(), &separate);
+        batch
+            .receipt()
+            .verify_exact_batch(
+                &batch.entries,
+                &trusted,
+                "fresh-ledger",
+                "trace-bd-8yhg4",
+                0,
+                None,
+            )
+            .expect("verify after full re-encoding");
+        assert!(ledger.is_empty());
+        ledger.commit_validated_chained_batch(batch).unwrap();
+        assert_eq!(ledger.entries(), original);
+        let mut duplicate = FreshEvidenceBatch::new(&ledger, 1);
+        duplicate.push(build(0)).unwrap();
+        assert_eq!(
+            duplicate.finish(&signing).err(),
+            Some(LedgerError::DuplicateEntryId {
+                entry_id: original[0].entry_id.clone()
+            })
+        );
+        assert_eq!(ledger.entries(), original);
+    }
+
+    #[test]
+    fn fresh_evidence_rejects_unregistered_signers_and_orders_build_failures_before_checks() {
+        let authority = perf_runtime_authority();
+        let signing = EvidenceSigningAuthority::Runtime(authority.clone());
+        let other = RuntimeEvidenceAuthority::from_signing_key(
+            "other-runtime",
+            SigningKey::from_bytes([0x62; 32]).unwrap(),
+            SecurityEpoch::from_raw(1),
+            1,
+            None,
+        )
+        .unwrap();
+        let mut ledger = InMemoryLedger::for_verification_identity(
+            SecurityEpoch::from_raw(1),
+            &authority.verification_identity(),
+        )
+        .unwrap();
+        ledger.bind_evidence_chain("ordered-fresh").unwrap();
+        let first = || chain_entry_builder(&authority, "ordinary", 0);
+        let wrong = || chain_entry_builder(&other, "unregistered", 1);
+        let rejected = ledger
+            .validate_entry(&wrong().build().unwrap())
+            .unwrap_err();
+        let duplicate = LedgerError::DuplicateEntryId {
+            entry_id: first().build().unwrap().entry_id,
+        };
+        for (invalid, expected) in [(0, rejected), (2, duplicate)] {
+            let mut rows = FreshEvidenceBatch::new(&ledger, 3);
+            rows.append(&[0, 1, 2], |index, _| {
+                Ok(if index == invalid { wrong() } else { first() })
+            })
+            .unwrap();
+            assert_eq!(rows.finish(&signing).err(), Some(expected));
+        }
+        let mut rows = FreshEvidenceBatch::new(&ledger, 3);
+        rows.push(wrong()).unwrap();
+        let mut incomplete = first();
+        incomplete.chosen_action = None;
+        assert_eq!(rows.push(incomplete), Err(LedgerError::MissingChosenAction));
+        assert_eq!(rows.push(first()), Err(LedgerError::MissingChosenAction));
+        assert_eq!(
+            rows.finish(&signing).err(),
+            Some(LedgerError::MissingChosenAction)
+        );
+        assert!(ledger.entry_ids.is_empty() && ledger.is_empty());
+        assert_eq!(ledger.evidence_chain_next_sequence, 0);
     }
 
     #[test]

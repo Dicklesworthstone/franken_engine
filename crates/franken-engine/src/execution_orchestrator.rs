@@ -2622,6 +2622,7 @@ pub struct ExecutionOrchestrator {
     /// Lane-owned observation before the core is dropped. It is not a
     /// replay artifact until all surrounding execution boundaries finalize.
     execution_capture: Arc<LaneExecutionCapture>,
+    capture_ifc_audit: bool,
     last_failed_execution_replay_context: Option<FailedExecutionReplayContext>,
     /// `process.argv` the host launched the program with (bd-my9hk).
     process_argv: Vec<String>,
@@ -3004,6 +3005,7 @@ impl ExecutionOrchestrator {
             last_failed_trace_id: None,
             last_failed_console_output: Arc::default(),
             execution_capture: Arc::default(),
+            capture_ifc_audit: false,
             last_failed_execution_replay_context: None,
             process_argv: Vec::new(),
             clock_epoch_ms: None,
@@ -4416,11 +4418,17 @@ impl ExecutionOrchestrator {
         self.last_failed_execution_replay_context.as_ref()
     }
 
+    /// Include public lattice approvals alongside other sink decisions in
+    /// subsequent attempts. This changes neither labels nor permissions.
+    pub fn set_capture_ifc_audit(&mut self, enabled: bool) {
+        self.capture_ifc_audit = enabled;
+    }
+
     /// Ordered IFC checks from the last interpreter attempt. Missing before
-    /// dispatch. Check at_capacity before relying on completeness.
+    /// dispatch or if capture was disabled. Check at_capacity for truncation.
     #[must_use]
     pub fn last_ifc_runtime_flow_audit(&self) -> Option<&IfcRuntimeFlowAudit> {
-        self.execution_capture.ifc.get()
+        self.execution_capture.ifc.as_ref()?.get()
     }
 
     /// Set `process.argv` for later executions (bd-my9hk): the runtime path,
@@ -4953,7 +4961,10 @@ impl ExecutionOrchestrator {
         self.retained_host_effects = RetainedHostEffects::Empty;
         self.last_cx_effect_receipts.clear();
         self.last_failed_trace_id = None;
-        self.execution_capture = Arc::default();
+        self.execution_capture = Arc::new(LaneExecutionCapture {
+            ifc: self.capture_ifc_audit.then(std::sync::OnceLock::new),
+            ..LaneExecutionCapture::default()
+        });
         self.last_failed_execution_replay_context = None;
         if let Ok(mut captured) = self.last_failed_console_output.lock() {
             captured.clear();

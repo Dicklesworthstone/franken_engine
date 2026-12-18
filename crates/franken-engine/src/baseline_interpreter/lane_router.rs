@@ -2289,6 +2289,11 @@ pub(super) fn execute_lane_with_provisioned_stack(
                         trace_id: &str,
                         compact_tier1: Option<&CompactTier1Program>| {
         let mut core = InterpreterCore::new(config, trace_id);
+        let audit = match &execution_observation {
+            Some(ExecutionObservation::Replay(sink)) => sink.ifc.as_ref(),
+            _ => None,
+        };
+        core.audit_public_flows = audit.is_some();
         core.module_resolver = module_resolver;
         if let Some(hook) = hook {
             core.set_hook(hook);
@@ -2380,11 +2385,11 @@ pub(super) fn execute_lane_with_provisioned_stack(
                 let _ = sink.set(state);
             }
         }
-        if let Some(ExecutionObservation::Replay(sink)) = &execution_observation {
+        if let Some(audit) = audit {
             // The core bounds this log. At capacity there may be additional
             // unrecorded checks, so never export it as a complete audit.
             let entries = core.take_ifc_runtime_flow_audit();
-            let _ = sink.ifc.set(IfcRuntimeFlowAudit {
+            let _ = audit.set(IfcRuntimeFlowAudit {
                 at_capacity: entries.len() >= MAX_IFC_RUNTIME_FLOW_AUDIT_ENTRIES,
                 entries,
             });

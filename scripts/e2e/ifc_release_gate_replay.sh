@@ -2,11 +2,21 @@
 set -euo pipefail
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$root_dir"
+cd "$root_dir" || exit 2
 
 artifact_root="${IFC_RELEASE_GATE_ARTIFACT_ROOT:-artifacts/ifc_release_gate}"
 mode="${1:-gate}"
 main_exit=0
+
+# A release replay must read its own delivery even when another attempt
+# finishes concurrently. Never substitute a previous successful report.
+case "$mode" in
+  gate|ci)
+    mkdir -p "$artifact_root"
+    artifact_root="$(mktemp -d "$artifact_root/replay.XXXXXXXX")"
+    export IFC_RELEASE_GATE_ARTIFACT_ROOT="$artifact_root"
+    ;;
+esac
 
 "${root_dir}/scripts/run_ifc_release_gate.sh" "${mode}" || main_exit=$?
 

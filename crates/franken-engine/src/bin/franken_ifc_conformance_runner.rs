@@ -11,6 +11,7 @@ use frankenengine_engine::workspace_locator::{
     maybe_handle_build_fingerprint_flag, resolve_engine_asset,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
 struct CliArgs {
@@ -116,6 +117,7 @@ struct IfcSummaryMetrics {
     benign_total: u64,
     exfil_total: u64,
     declassify_total: u64,
+    stream_sha256: String,
 }
 
 fn read_ifc_summary_metrics(
@@ -151,6 +153,7 @@ fn read_ifc_summary_metrics(
         benign_total: counter("/category_counts/benign/total")?,
         exfil_total: counter("/category_counts/exfil/total")?,
         declassify_total: counter("/category_counts/declassify/total")?,
+        stream_sha256: format!("{:x}", Sha256::digest(&expected)),
     })
 }
 
@@ -196,6 +199,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("ifc stage=fixture");
         if let Some(attempt) = &args.attempt_id {
             println!("ifc attempt_id={attempt}");
+            println!("ifc stream_sha256={}", metrics.stream_sha256);
         }
         println!(
             "ifc metric.ci_blocking_failures={}",

@@ -2,39 +2,52 @@
 set -euo pipefail
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root_dir"
+cd "$root_dir" || exit 2
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+[[ -n "$toolchain" ]] || { echo "missing workspace toolchain pin" >&2; exit 2; }
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_franken_engine_ifc_release_gate}"
 artifact_root="${IFC_RELEASE_GATE_ARTIFACT_ROOT:-artifacts/ifc_release_gate}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 component="ifc_release_gate"
 bead_id="bd-eke"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-run_dir="${artifact_root}/${timestamp}"
+mkdir -p "$artifact_root"
+attempt_id="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+run_dir="${artifact_root}/${timestamp}-$attempt_id"
+mkdir "$run_dir"
 manifest_path="${run_dir}/run_manifest.json"
 events_path="${run_dir}/ifc_release_gate_events.jsonl"
 commands_path="${run_dir}/commands.txt"
 logs_dir="${run_dir}/logs"
-ifc_output_root="${run_dir}/ifc_conformance"
+ifc_result_dir="ifc_conformance/$attempt_id"
 replay_command="./scripts/e2e/ifc_release_gate_replay.sh ${mode}"
 
-trace_id="trace-ifc-release-gate-${timestamp}"
-decision_id="decision-ifc-release-gate-${timestamp}"
+trace_id="trace-ifc-release-gate-$attempt_id"
+decision_id="decision-ifc-release-gate-$attempt_id"
 policy_id="policy-ifc-release-gate-v1"
 
-mkdir -p "$logs_dir"
-mkdir -p "$ifc_output_root"
+mkdir "$logs_dir"
 
 run_rch() {
+  local -a options=()
+  if [[ "$1" == "--collect-fixtures" ]]; then
+    shift
+    local dest
+    dest="$(cd "$run_dir" && pwd -P)" || return 2
+    # Use a unique worker-relative path. A compiler artifact download
+    # alone does not deliver the runner's JSONL or manifest.
+    options=(--job --result-dir "$ifc_result_dir" --result-dest "$dest")
+  fi
+  sbh check --need 20G || return 2
   if ! command -v rch >/dev/null 2>&1; then
     echo "rch is required for IFC release gate heavy commands" >&2
     return 2
   fi
 
   timeout "${rch_timeout_seconds}" \
-    rch exec -q -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+    rch exec --require-remote -q "${options[@]}" -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
 }
 
 rch_reject_local_fallback() {
@@ -98,24 +111,33 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
+  local log_path
+  printf -v log_path '%s/step_%02d.log' "$logs_dir" "$step_index"
 
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
 
-  if ! "$@" > >(tee "$log_path") 2>&1; then
-    if rg -q "Remote command finished: exit=0" "$log_path"; then
-      echo "==> recovered: remote execution succeeded; artifact retrieval timed out" | tee -a "$log_path"
-    else
-      failed_command="$command_text"
-      failed_log_path="$log_path"
-      return 1
-    fi
+  # With pipefail, a failed retrieval or log write fails this step.
+  # Wait for tee before reading the log. Remote exit text is not delivery.
+  if ! "$@" 2>&1 | tee "$log_path"; then
+    failed_command="$command_text"
+    failed_log_path="$log_path"
+    return 1
   fi
 
   if ! rch_reject_local_fallback "$log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
+    failed_log_path="$log_path"
+    return 1
+  fi
+  if [[ ! -s "$log_path" ]] || grep -Eiq 'artifact retrieval timed out|failed to retrieve artifacts' "$log_path"; then
+    failed_command="$command_text (incomplete delivery)"
+    failed_log_path="$log_path"
+    return 1
+  fi
+  if [[ "$command_text" == "cargo test "* ]] && ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log_path"; then
+    failed_command="$command_text (no passing tests observed)"
     failed_log_path="$log_path"
     return 1
   fi
@@ -135,6 +157,12 @@ run_check() {
 }
 
 run_test() {
+  run_step "python3 -B -m unittest scripts.tests.test_ifc_release_gate" \
+    python3 -B -m unittest scripts.tests.test_ifc_release_gate
+  run_step "cargo test -p frankenengine-engine --bin frankenctl configured_evidence_tests::sandbox_replays_actual_ifc_checks_and_rejects_an_edited_denial -- --exact" \
+    run_rch cargo test -p frankenengine-engine --bin frankenctl configured_evidence_tests::sandbox_replays_actual_ifc_checks_and_rejects_an_edited_denial -- --exact
+  run_step "cargo test -p frankenengine-engine --bin franken_ifc_conformance_runner" \
+    run_rch cargo test -p frankenengine-engine --bin franken_ifc_conformance_runner
   run_step "cargo test -p frankenengine-engine --test ifc_release_gate" \
     run_rch cargo test -p frankenengine-engine --test ifc_release_gate
   run_runtime_guard_tests
@@ -145,37 +173,18 @@ run_clippy() {
     run_rch cargo clippy -p frankenengine-engine --test lowering_pipeline --test execution_orchestrator --test ifc_release_gate --bin franken_ifc_conformance_runner -- -D warnings
 }
 
-extract_metric_from_log() {
-  local key="$1"
-  local gate_log="$2"
-  grep -E "^ifc metric\.${key}=" "$gate_log" | tail -n 1 | awk -F= '{print $2}'
-}
-
 collect_gate_metrics() {
-  local gate_log
+  local gate_log verified run_id
   gate_log="${command_logs[$(( ${#command_logs[@]} - 1 ))]}"
-
-  if [[ ! -f "$gate_log" ]]; then
+  if ! verified="$(python3 -B -m scripts.e2e.ifc_release_gate fixtures \
+      --log "$gate_log" --attempt "$attempt_id" --out "$run_dir")"; then
     failed_command="ifc_release_gate_summary_parse"
+    failed_log_path="$gate_log"
     return 1
   fi
-
-  summary_path="$(grep -E '^ifc ifc_conformance_evidence=' "$gate_log" | tail -n 1 | awk -F= '{print $2}')"
-
-  ci_blocking_failures="$(extract_metric_from_log 'ci_blocking_failures' "$gate_log")"
-  false_positive_count="$(extract_metric_from_log 'false_positive_count' "$gate_log")"
-  false_negative_count="$(extract_metric_from_log 'false_negative_count' "$gate_log")"
-  false_negative_direct_indirect_count="$(extract_metric_from_log 'false_negative_direct_indirect_count' "$gate_log")"
-  benign_total="$(extract_metric_from_log 'benign_total' "$gate_log")"
-  exfil_total="$(extract_metric_from_log 'exfil_total' "$gate_log")"
-  declassify_total="$(extract_metric_from_log 'declassify_total' "$gate_log")"
-
-  if [[ -z "$ci_blocking_failures" || -z "$false_positive_count" || -z "$false_negative_count" || -z "$false_negative_direct_indirect_count" || -z "$benign_total" || -z "$exfil_total" || -z "$declassify_total" ]]; then
-    failed_command="ifc_release_gate_summary_parse"
-    return 1
-  fi
-
-  return 0
+  read -r run_id ci_blocking_failures false_positive_count false_negative_count \
+    false_negative_direct_indirect_count benign_total exfil_total declassify_total <<< "$verified"
+  summary_path="$run_dir/$ifc_result_dir/$run_id/ifc_conformance_evidence.jsonl"
 }
 
 validate_thresholds() {
@@ -219,13 +228,15 @@ validate_thresholds() {
 }
 
 run_gate() {
-  run_step "cargo run -p frankenengine-engine --bin franken_ifc_conformance_runner -- --manifest crates/franken-engine/tests/conformance/ifc_corpus/ifc_conformance_assets.json --output-root ${ifc_output_root}" \
-    run_rch cargo run -p frankenengine-engine --bin franken_ifc_conformance_runner -- \
+  run_step "cargo run -p frankenengine-engine --bin franken_ifc_conformance_runner -- --manifest crates/franken-engine/tests/conformance/ifc_corpus/ifc_conformance_assets.json --output-root $ifc_result_dir --attempt-id $attempt_id" \
+    run_rch --collect-fixtures cargo run -p frankenengine-engine --bin franken_ifc_conformance_runner -- \
       --manifest crates/franken-engine/tests/conformance/ifc_corpus/ifc_conformance_assets.json \
-      --output-root "$ifc_output_root"
+      --output-root "$ifc_result_dir" --attempt-id "$attempt_id"
 
   collect_gate_metrics
   validate_thresholds
+  run_step "python3 -B -m scripts.e2e.ifc_release_gate live --out $run_dir/live" \
+    python3 -B -m scripts.e2e.ifc_release_gate live --out "$run_dir/live"
 }
 
 handle_signal() {
@@ -265,7 +276,7 @@ run_mode() {
 
 write_manifest() {
   local exit_code="${1:-0}"
-  local outcome error_code_json idx comma failed_log_json
+  local outcome error_code_json idx comma failed_log_json manifest_json
 
   if [[ "$manifest_written" == true ]]; then
     return
@@ -305,13 +316,15 @@ write_manifest() {
 {"trace_id":"${trace_id}","decision_id":"${decision_id}","policy_id":"${policy_id}","component":"${component}","event":"suite_completed","outcome":"${outcome}","error_code":${error_code_json},"ci_blocking_failures":${ci_blocking_failures},"false_positive_count":${false_positive_count},"false_negative_direct_indirect_count":${false_negative_direct_indirect_count}}
 JSONL
 
-  {
+  manifest_json="$(
     echo "{"
     echo '  "schema_version": "franken-engine.ifc-release-gate.run-manifest.v1",'
     echo "  \"component\": \"${component}\","
     echo "  \"bead_id\": \"${bead_id}\","
     echo "  \"mode\": \"$(json_escape "$mode")\","
     echo "  \"generated_at_utc\": \"$(json_escape "$timestamp")\","
+    echo "  \"attempt_id\": \"$attempt_id\","
+    echo '  "observed_metrics_stage": "fixture",'
     echo "  \"toolchain\": \"$(json_escape "$toolchain")\","
     echo "  \"cargo_target_dir\": \"$(json_escape "$target_dir")\","
     echo "  \"trace_id\": \"$(json_escape "$trace_id")\","
@@ -377,13 +390,16 @@ JSONL
     echo "    \"${0} gate\""
     echo '  ]'
     echo "}"
-  } >"$manifest_path"
+  )"
+  printf '%s\n' "$manifest_json" >"$manifest_path"
 
   echo "ifc release gate run manifest: ${manifest_path}"
   echo "ifc release gate events: ${events_path}"
 }
 
-trap 'handle_signal INT' INT
-trap 'handle_signal TERM' TERM
-trap 'write_manifest $?' EXIT
-run_mode
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  trap 'handle_signal INT' INT
+  trap 'handle_signal TERM' TERM
+  trap 'write_manifest $?' EXIT
+  run_mode
+fi

@@ -7330,7 +7330,10 @@ mod configured_evidence_tests {
             {"tool_name": "read", "capability_tag": "fs_read"},
             {"tool_name": "network", "capability_tag": "network_egress"}
         ]);
-        policy["network_allowlist"] = serde_json::json!(["127.0.0.1:9"]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        policy["network_allowlist"] = serde_json::json!([endpoint]);
         write_json_file(&args.manifest, &policy).unwrap();
         fs::write(dir.join("root/input"), "private test byte").unwrap();
         let mut replay = ReplayArgs {
@@ -7348,14 +7351,18 @@ mod configured_evidence_tests {
         let success: serde_json::Value = load_json_file(&replay.trace).unwrap();
         let audit = &success["replay"]["replay_input"]["ifc_flow_audit"];
         assert_eq!(audit["at_capacity"], false);
-        assert!(audit["entries"].is_array());
+        assert!(audit["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["source_label"] == "Public" && entry["decision"] == "AllowedLattice"
+        }));
         assert_eq!(execute_replay(replay.clone()).unwrap(), 0);
 
         args.emit_evidence_trust = None;
         fs::write(
             &args.input,
-            "const s=require('fs').readFileSync('input','utf8');\
-             fetch('http://127.0.0.1:9/sink',{method:'POST',body:s});",
+            format!(
+                "const s=require('fs').readFileSync('input','utf8');\
+                 fetch('http://{endpoint}/sink',{{method:'POST',body:s}});"
+            ),
         )
         .unwrap();
         assert_eq!(execute_agent_sandbox(args).unwrap(), 2);
@@ -7375,6 +7382,10 @@ mod configured_evidence_tests {
         assert_eq!(denied["sink_clearance"], "Public");
         assert_ne!(denied["source_label"], "Public");
         assert_eq!(execute_replay(replay.clone()).unwrap(), 0);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         denied["source_label"] = "Public".into();
         replay.trace = dir.join("edited-sink.json");
         write_json_file(&replay.trace, &failure).unwrap();
@@ -9474,6 +9485,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         "frankenctl.agent-sandbox",
         &source_hash,
     )?;
+    orchestrator.set_capture_ifc_audit(args.ifc_audit);
     let data_contract_ingress = bound_contract
         .as_ref()
         .map(|(contract, binding)| contract.ifc_ingress(binding))
@@ -15359,6 +15371,7 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
         orchestrator.set_capability_witness_trust_root(trust_root);
     }
     orchestrator.set_clock_epoch_ms(input.clock_epoch_ms);
+    orchestrator.set_capture_ifc_audit(input.ifc_flow_audit.is_some());
     if let Some(ingress) = input.data_contract_ingress.as_ref() {
         orchestrator.set_data_contract_ingress(ingress.clone());
     }
@@ -15790,6 +15803,7 @@ fn execute_failed_run_report_replay(
         orchestrator.set_capability_witness_trust_root(trust_root);
     }
     orchestrator.set_clock_epoch_ms(input.clock_epoch_ms);
+    orchestrator.set_capture_ifc_audit(input.ifc_flow_audit.is_some());
     if let Some(ingress) = input.data_contract_ingress.as_ref() {
         orchestrator.set_data_contract_ingress(ingress.clone());
     }
@@ -21105,7 +21119,7 @@ fn usage() -> String {
         "      [--emit-profile <profile.json>] [--safe-mode]",
         "      [--json-parse-mode eager|watched]",
         "  frankenctl evidence init --producer-id <id> --key-out <private.seed> --trust-out <public.json> [--epoch <u64>]",
-        "  frankenctl agent-sandbox --manifest <manifest.json> --input <generated.js> [--goal script|module]",
+        "  frankenctl agent-sandbox --manifest <manifest.json> --input <generated.js> [--goal script|module] [--ifc-audit]",
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>] [--out <report.json>]",
         "      # run agent-generated code under manifest-declared tool authority; certificate bundle on exit",
         "  frankenctl explain <bundle.json> [--format summary|json] [--out <path>] [--emit-bundle <dir>]",

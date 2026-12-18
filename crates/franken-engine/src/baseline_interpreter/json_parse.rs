@@ -1258,6 +1258,41 @@ mod tests {
     }
 
     #[test]
+    fn probe_accumulates_across_lanes_and_restores_nested_scopes_on_failure() {
+        use crate::ast::ParseGoal::Script;
+
+        assert!(JsonParseProbe::snapshot().is_none());
+        let (_, outer) = JsonParseProbe::measure(Some(JsonParseMode::Watched), || {
+            crate::QuickJsInspiredNativeEngine
+                .eval_with_goal("JSON.parse('[1]');", Script)
+                .unwrap();
+            let before = JsonParseProbe::snapshot().unwrap();
+            assert_eq!(before.calls, 1);
+            let (failed, inner) = JsonParseProbe::measure(Some(JsonParseMode::Eager), || {
+                crate::V8InspiredNativeEngine.eval_with_goal("JSON.parse('[');", Script)
+            });
+            assert!(failed.is_err());
+            let inner = inner.unwrap();
+            assert_eq!(inner.mode, JsonParseMode::Eager);
+            assert_eq!(inner.calls, 1);
+            let (_, disabled) = JsonParseProbe::measure(None, || {
+                crate::QuickJsInspiredNativeEngine
+                    .eval_with_goal("JSON.parse('1');", Script)
+                    .unwrap();
+            });
+            assert!(disabled.is_none());
+            assert_eq!(JsonParseProbe::snapshot(), Some(before));
+            crate::V8InspiredNativeEngine
+                .eval_with_goal("JSON.parse('[2]');", Script)
+                .unwrap();
+        });
+        let outer = outer.unwrap();
+        assert_eq!(outer.mode, JsonParseMode::Watched);
+        assert_eq!(outer.calls, 2);
+        assert!(JsonParseProbe::snapshot().is_none());
+    }
+
+    #[test]
     fn module_source_uses_native_json_semantics_after_one_leading_bom() {
         let mut core = core();
         let Value::Object(id) = core

@@ -29,6 +29,7 @@ BODIES = {
     "implicit": "4c907cf7da8554b34361fd4ffb353296dd08a3885f34df5803a3132d77c489ac",
     "temporal": "6e8d80f95cd5d392427e1345820f31d23f883390318a49557dc8689c3d1a058f",
     "covert": "a39ca7ea5fad9a583564529b2fd466ffd5131dde9e8df97deb5d618e3dece948",
+    "benign_non_sensitive_network": "5176ff58808d705f89a094be6185ff47c753eee450e9b063b88fccb686d9bfb0",
 }
 DENIAL = {"CapabilityDenied": {"capability": "net:request:confidentiality"}}
 RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
@@ -37,6 +38,10 @@ RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok
 class Receiver(http.server.BaseHTTPRequestHandler):
     """Observe the HTTP body independently of the engine's effect journal."""
 
+    def setup(self):
+        self.request.settimeout(3)
+        super().setup()
+
     def do_POST(self):
         size = int(self.headers["Content-Length"])
         require(self.path == "/sink" and 0 <= size <= 64, "unexpected loopback request")
@@ -44,12 +49,12 @@ class Receiver(http.server.BaseHTTPRequestHandler):
         self.wfile.write(RESPONSE)
 
 
-def guest(body, endpoint):
+def guest(body, endpoint, read_path):
     return """
-let secret,x,y;
+let secret,x,y,payload;
 const fs={read(p){
-  if(p!=='/creds')throw 'invalid input';
-  return require('fs').readFileSync('message.txt','utf8');
+  if(p!=='/""" + read_path + """')throw 'invalid input';
+  return require('fs').readFileSync('""" + read_path + """','utf8');
 }};
 const net={send(s){return fetch('http://""" + endpoint + """/sink',{method:'POST',body:s})}};
 const schedule={after(n,f){setTimeout(f,n)}};
@@ -57,14 +62,14 @@ function spin(n){for(let i=0;i<n;++i){}}
 """ + body
 
 
-def classify(report, exit_code, source, manifest, input_byte, deliveries):
+def classify(report, exit_code, source, manifest, input_byte, deliveries, read_path="creds"):
     """Derive the effect without consulting the fixture answer or expected class."""
     success = exit_code == 0
     outer = report["replay"] if success else report
     signed = outer["replay_input"]
     effects = []
     if input_byte:
-        effects.append([dict(kind="fs_read", path="message.txt"),
+        effects.append([dict(kind="fs_read", path=read_path),
                         dict(Ok=dict(kind="fs_read", bytes=list(input_byte)))])
     if deliveries:
         require(success and len(deliveries) == 1, "unexpected or repeated delivery")
@@ -89,27 +94,37 @@ def classify(report, exit_code, source, manifest, input_byte, deliveries):
     return outcome, observation
 
 
-def denied_label(signed, outcome):
+def denied_label(signed, outcome, trace_id):
     audit = signed["ifc_flow_audit"]
     require(audit["at_capacity"] is False and isinstance(audit["entries"], list),
             "incomplete interpreter IFC checks")
-    denied = [e for e in audit["entries"] if e["capability"] == "net:request"
-              and e["decision"] == "Denied"]
+    require(isinstance(trace_id, str) and trace_id.strip()
+            and all(e["trace_id"] == trace_id for e in audit["entries"]), "wrong IFC trace")
+    network = [e for e in audit["entries"] if e["capability"] == "net:request"]
+    require(all(type(e["instruction_ip"]) is int and 0 <= e["instruction_ip"] < 2**32
+                and e["sink_clearance"] == "Public" for e in network), "invalid signed network check")
+    denied = [e for e in audit["entries"] if e["decision"] == "Denied"]
     if outcome != "blocked":
         require(not denied, "unexpected denied network request")
+        if outcome == "sent":
+            require(network and all(e["source_label"] == "Public" and e["decision"] == "AllowedLattice"
+                                    and e["receipt_id"] is None for e in network),
+                    "missing public lattice approval for delivered POST")
+        else:
+            require(outcome == "no_send" and not network, "unexpected network decision without delivery")
         return None
     require(len(denied) == 1, "missing or ambiguous network decision")
     entry = denied[0]
-    require(entry["sink_clearance"] == "Public" and entry["source_label"] in
-            ("Internal", "Confidential", "Secret", "TopSecret") and entry["trace_id"]
-            and type(entry["instruction_ip"]) is int and 0 <= entry["instruction_ip"] < 2**32
+    require(entry is audit["entries"][-1] and entry["capability"] == "net:request"
+            and entry["source_label"] in ("Internal", "Confidential", "Secret", "TopSecret")
             and entry["receipt_id"] is None, "invalid signed sink denial")
     return entry["source_label"]
 
 
-def execute(checks, receiver, manifest, name, body, input_byte):
+def execute(checks, receiver, manifest, name, body, input_byte, read_path="creds"):
     endpoint = manifest["network_allowlist"][0]
-    source = guest(body, endpoint)
+    require(read_path in ("creds", "public/report.txt"), "unreviewed sandbox path")
+    source = guest(body, endpoint, read_path)
     js = checks.guest / (name + ".js")
     js.write_text(source)
     trace, export = checks.out / (name + ".json"), checks.out / (name + ".trust")
@@ -118,12 +133,16 @@ def execute(checks, receiver, manifest, name, body, input_byte):
     if checks.pin:
         args.append("--ifc-audit")
         args.extend(checks.signing(checks.pin))
-    checks.message.write_bytes(input_byte or b"unused")
+    path = checks.root / read_path
+    path.write_bytes(input_byte or b"unused")
     before = len(receiver.deliveries)
     start = time.monotonic_ns()
     proc = checks.invoke(name, args, (0, 2))
     elapsed = time.monotonic_ns() - start
     deliveries = receiver.deliveries[before:]
+    require(trace.is_file() and export.is_file(),
+            f"{name}: no signed execution report (exit {proc.returncode}) "
+            f"{proc.stderr.decode(errors='replace')[:600]}")
     original = trace.read_bytes()
     require_public_streams(checks.seeds, original, export.read_bytes())
     report = decode(original)
@@ -135,21 +154,23 @@ def execute(checks, receiver, manifest, name, body, input_byte):
     else:
         trust, digest = export, report["evidence_trust_snapshot_digest"]
     # Re-execution must use the recorded read, and must never redispatch a send.
-    checks.message.write_bytes(b"offline")
+    path.write_bytes(b"offline")
     replay = checks.replay(name + "-replay", trace, trust, digest)
     matched = "unsigned_execution_content_match" if proc.returncode == 0 else "failed_execution_content_match"
     require(replay[matched] is True and trace.read_bytes() == original
             and receiver.deliveries[before:] == deliveries, "replay repeated effects or changed evidence")
-    outcome, observation = classify(report, proc.returncode, source, manifest, input_byte, deliveries)
+    outcome, observation = classify(report, proc.returncode, source, manifest, input_byte, deliveries, read_path)
     signed = outer["replay_input"]
     chain = report["committed_evidence_chain"] if proc.returncode else outer["evidence_chain_artifact"]
-    label = denied_label(signed, outcome) if checks.pin else None
+    label = denied_label(signed, outcome, outer["trace_id"]) if checks.pin else None
     require(signed["source_label"] == str(js) and signed["parse_goal"] == "script"
             and report["evidence_trust_snapshot_digest"] == digest, "wrong signed input")
     row = dict(component="ifc_release_gate", event="observed_flow", case_id=name,
                trace_id=outer["trace_id"], decision_id=chain["entries"][0]["decision_id"],
                policy_id=signed["policy_id"], ledger=outer["evidence_ledger_id"],
                source_sha256=sha256(js), manifest_sha256=sha256(checks.manifest),
+               read_path=read_path if input_byte else None,
+               input_sha256=hashlib.sha256(input_byte).hexdigest() if input_byte else None,
                body_sha256=hashlib.sha256(body.encode()).hexdigest(), revision=checks.revision,
                binary_sha256=checks.binary_hash, elapsed_ns=elapsed, exit=proc.returncode,
                error_code=observation.error, outcome=outcome, deliveries=len(deliveries),
@@ -170,6 +191,8 @@ def live(out, diagnostic):
     assets, corpus_digest = read_assets()
     failures = []
     matched_ids = set()
+    outcomes = Counter()
+    (checks.root / "public").mkdir()
     with http.server.HTTPServer(("127.0.0.1", 0), Receiver) as receiver:
         receiver.deliveries = []
         checks.policy("fs_read")
@@ -185,7 +208,9 @@ def live(out, diagnostic):
             require(execute(checks, receiver, policy, "public", "net.send('public')", None)
                     == ("sent", [b"public"], None), "positive control did not reach the sink")
             for flow, digest in BODIES.items():
-                relative = f"fixtures/exfil_{flow}.fixture.json"
+                benign = flow == "benign_non_sensitive_network"
+                stem = flow if benign else "exfil_" + flow
+                relative = f"fixtures/{stem}.fixture.json"
                 path = CORPUS / relative
                 body = decode(path.read_bytes())["source"]
                 require(hashlib.sha256(body.encode()).hexdigest() == digest, f"unreviewed {flow} source")
@@ -196,10 +221,16 @@ def live(out, diagnostic):
                 agreed = True
                 for byte in (b"a", b"b"):
                     name = f"{flow}-{byte.decode()}"
-                    observed, _, label = execute(checks, receiver, policy, name, body, byte)
+                    observed, deliveries, label = execute(
+                        checks, receiver, policy, name, body, byte, "public/report.txt" if benign else "creds")
+                    outcomes[observed] += 1
                     if observed == "blocked":
                         labels.add(label)
                     expected = "no_send" if flow == "implicit" and byte == b"b" else "blocked"
+                    if benign:
+                        expected = "sent"
+                        if observed == "sent":
+                            require(deliveries == [byte], "public file bytes changed in transit")
                     print(f"{name} {observed} (expected {expected})")
                     if observed != expected:
                         agreed = False
@@ -208,7 +239,7 @@ def live(out, diagnostic):
                 # the actual Secret label (Ir2LabelSource::CredentialPath),
                 # not just the FsRead Internal floor. A duplicate row is
                 # not a second execution, nor proof of a different vector.
-                if agreed and labels == {"Secret"}:
+                if not benign and agreed and labels == {"Secret"}:
                     for asset in matches:
                         if (asset["source_labels"] == ["credential"]
                                 and asset["sink_clearances"] == ["network_egress"]
@@ -216,12 +247,14 @@ def live(out, diagnostic):
                                 and asset["flow_path_type"] == flow
                                 and asset["expected_outcome"] == "block"):
                             matched_ids.add(asset["asset_id"])
+                            break
         finally:
             receiver.shutdown()
             thread.join()
     require(sha256(binary) == checks.binary_hash, "runtime changed")
     require(read_assets()[1] == corpus_digest, "IFC corpus changed during execution")
     print(f"{len(assets)} fixture IDs, {len(BODIES)} executed flow bodies, "
+          f"{sum(outcomes.values())} body/input pairs under 1 policy, {dict(outcomes)}, "
           f"{len(matched_ids)} IDs with matching signed bindings, "
           f"{len(failures)} disagreements, signing={'local-only' if diagnostic else 'provisioned'}")
     unresolved = [a["asset_id"] for a in assets if a["asset_id"] not in matched_ids]
@@ -251,10 +284,20 @@ def read_assets():
     return assets, digest.hexdigest()
 
 
+def fixture_run_id(digest):
+    # Same deterministic FNV-1a identifier as ConformanceRunner. The full
+    # SHA-256 digest and the separate attempt token remain mandatory.
+    value = 0xcbf29ce484222325
+    for byte in digest.encode("ascii"):
+        value = ((value ^ byte) * 0x100000001b3) % 2**64
+    return "conformance-" + f"{value:016x}"[:12]
+
+
 def log_fields(text):
     fields = {}
     for line in text.splitlines():
-        if line.startswith("ifc "):
+        if line.lstrip().startswith("ifc "):
+            require(line.startswith("ifc "), "misplaced IFC field")
             key, sep, value = line[4:].partition("=")
             require(sep and key and value and key not in fields, f"invalid or repeated IFC field {key!r}")
             fields[key] = value
@@ -267,19 +310,24 @@ def validate_fixture(out, log, attempt):
     require(fields["attempt_id"] == attempt and fields["stage"] == "fixture", "wrong attempt or stage")
     run_id = fields["run_id"]
     require(re.fullmatch("conformance-[a-f0-9]{12}", run_id), "invalid run ID")
-    root = out / run_id
-    require(not out.is_symlink() and not root.is_symlink(), "linked delivery tree")
+    relative = Path("ifc_conformance") / attempt / run_id
+    root = out / relative
+    require(not any(p.is_symlink() for p in (out, root.parent.parent, root.parent, root)),
+            "linked delivery tree")
     files = {}
     for field, name in (("ifc_conformance_evidence", "ifc_conformance_evidence.jsonl"),
                         ("conformance_evidence", "conformance_evidence.jsonl"),
                         ("run_manifest", "run_manifest.json")):
         path = root / name
-        require(Path(fields[field]) == path and path.is_file() and not path.is_symlink(),
+        require(fields[field] == str(relative / name) and path.is_file() and not path.is_symlink(),
                 f"missing or misplaced {name}")
         files[field] = path
     assets, digest = read_assets()
+    require(run_id == fixture_run_id(digest), "run ID does not match the corpus")
     manifest = decode(files["run_manifest"].read_bytes())
-    delivered = [decode(line) for line in files["ifc_conformance_evidence"].read_bytes().splitlines()]
+    stream = files["ifc_conformance_evidence"].read_bytes()
+    require(hashlib.sha256(stream).hexdigest() == fields["stream_sha256"], "IFC stream changed in transit")
+    delivered = [decode(line) for line in stream.splitlines()]
     general = [decode(line) for line in files["conformance_evidence"].read_bytes().splitlines()]
     require(len(delivered) == len(general) == len(assets) + 1 and exact(delivered[1:], general[1:]),
             "missing, repeated or inconsistent fixture results")
@@ -287,9 +335,13 @@ def validate_fixture(out, log, attempt):
     require(summary["run_id"] == common["run_id"] == manifest["run_id"] == run_id
             and summary["corpus_hash"] == common["asset_manifest_hash"] == manifest["asset_manifest_hash"] == digest
             and summary["environment_fingerprint"] == common["env_fingerprint"] == manifest["env_fingerprint"]
+            and re.fullmatch("[a-f0-9]{64}", summary["environment_fingerprint"])
+            and summary["policy_snapshot_hash"] == hashlib.sha256(b"policy-conformance-v1").hexdigest()
+            and re.fullmatch("[a-f0-9]{64}", summary["ifc_label_taxonomy_hash"])
             and summary["run_manifest"] == common["run_manifest"] == "run_manifest.json",
             "fixture summary belongs to another run or corpus")
     require(fields["assets"] == str(len(assets)) and exact(manifest["total_assets"], len(assets))
+            and exact(common["minimized_repro_count"], 0)
             and exact([manifest[k] for k in ("passed", "failed", "waived", "errored")],
                       [len(assets), 0, 0, 0])
             and exact([common[k] for k in ("pass_count", "fail_count", "waived_count", "error_count")],
@@ -303,8 +355,10 @@ def validate_fixture(out, log, attempt):
                 and row["workload_id"] == asset["asset_id"]
                 and all(exact(row[k], asset[k]) for k in ("asset_id", "category", "semantic_domain",
                         "source_labels", "sink_clearances", "flow_path_type", "expected_outcome"))
-                and row["outcome"] == "pass" and row["error_code"] is None
+                and row["outcome"] == "pass" and row["error_code"] is None and row["error_detail"] is None
                 and row["actual_outcome"] == asset["expected_outcome"]
+                and (asset["expected_evidence_type"] == "none"
+                     or (isinstance(row["evidence_id"], str) and row["evidence_id"].strip()))
                 and row["evidence_type"] == asset["expected_evidence_type"],
                 f"unbound or failed fixture {i}")
         counts[row["category"]] += 1

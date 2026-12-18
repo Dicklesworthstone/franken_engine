@@ -1671,6 +1671,7 @@ impl InterpreterCore {
             pc_label_stack: Vec::new(),
             ipdom_cache: BTreeMap::new(),
             ifc_runtime_flow_audit: Vec::new(),
+            audit_public_flows: false,
             ifc_validation_epoch_ms: None,
             inline_callback_start_probes: Vec::new(),
             proxy_trap_lookup_depth: 0,

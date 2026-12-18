@@ -443,7 +443,7 @@ impl InterpreterCore {
                 capability: format!("{capability}:confidentiality"),
             });
         }
-        if *label > Label::Public {
+        if self.audit_public_flows || *label > Label::Public {
             self.record_ifc_runtime_flow_audit(
                 capability,
                 label,

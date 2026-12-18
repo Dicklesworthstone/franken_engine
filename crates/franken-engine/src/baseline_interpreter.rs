@@ -17665,7 +17665,7 @@ pub(crate) struct FailedExecutionCapture {
 #[derive(Debug, Default)]
 pub(crate) struct LaneExecutionCapture {
     pub failure: std::sync::Mutex<Option<FailedExecutionCapture>>,
-    pub ifc: std::sync::OnceLock<IfcRuntimeFlowAudit>,
+    pub ifc: Option<std::sync::OnceLock<IfcRuntimeFlowAudit>>,
 }
 
 const MAX_IFC_RUNTIME_FLOW_AUDIT_ENTRIES: usize = 1024;
@@ -21184,6 +21184,8 @@ pub struct InterpreterCore {
     ipdom_cache: BTreeMap<[u8; 32], core_streams_and_ifc::CachedDominators>,
     /// Bounded structured audit trail of runtime IFC sink flow checks.
     ifc_runtime_flow_audit: Vec<IfcRuntimeFlowAuditEntry>,
+    /// Full replay audits also need positive evidence for public inputs.
+    audit_public_flows: bool,
     /// Optional deterministic epoch (ms) for runtime declassification-receipt
     /// freshness/expiry validation (`bd-9vouw.8`).
     ifc_validation_epoch_ms: Option<u64>,

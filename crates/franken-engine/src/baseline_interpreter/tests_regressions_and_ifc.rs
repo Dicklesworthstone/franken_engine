@@ -2670,6 +2670,210 @@ mod lazy_seed_tests {
     }
 
     #[test]
+    fn on_demand_literal_branch_preserves_boolean_labels_and_seed_writes() {
+        use Ir3Instruction as I;
+        let mut module = Ir3Module::new(ContentHash::compute(b"literal"), "literal.js");
+        let run = |core: &mut InterpreterCore, owner: &Ir3Module| {
+            let flow = core_streams_and_ifc::DispatchControlFlow::new(owner);
+            let cell = CompactTier1Program::compile_instruction(&owner.instructions[0]).unwrap();
+            core.try_on_demand_branch(&flow, cell, &mut None).unwrap()
+        };
+        let make = |lhs: Value, label: Label, context: Option<Label>| {
+            let mut core = test_core_with_registers(vec![Value::Int(-1), lhs]);
+            core.set_register_label(1, label).unwrap();
+            core.active_inline_callback_context_label = context;
+            core.config.instruction_budget = 3;
+            core
+        };
+        for (lhs, literal, expected) in [
+            (Value::Int(7), I::LoadInt { dst: 0, value: 7 }, true),
+            (Value::Int(8), I::LoadInt { dst: 0, value: 7 }, false),
+            (
+                Value::Int(0),
+                I::LoadFloat {
+                    dst: 0,
+                    bits: (-0.0_f64).to_bits(),
+                },
+                true,
+            ),
+            (
+                Value::Int(0),
+                I::LoadFloat {
+                    dst: 0,
+                    bits: f64::NAN.to_bits(),
+                },
+                false,
+            ),
+            // The IR literal outside the safe range uses the same rounded
+            // Number as an independent load, even next to an integer operand.
+            (
+                Value::Int(1_i64 << 53),
+                I::LoadInt {
+                    dst: 0,
+                    value: (1_i64 << 53) + 1,
+                },
+                true,
+            ),
+        ] {
+            for (jump, label, context) in [
+                (I::JumpIf { cond: 0, target: 4 }, Label::Public, None),
+                (
+                    I::JumpIfNot { cond: 0, target: 4 },
+                    Label::Secret,
+                    Some(Label::Internal),
+                ),
+                (
+                    I::JumpIf { cond: 0, target: 4 },
+                    Label::Internal,
+                    Some(Label::TopSecret),
+                ),
+            ] {
+                module.instructions = vec![
+                    literal.clone(),
+                    I::StrictEq {
+                        dst: 0,
+                        lhs: 1,
+                        rhs: 0,
+                    },
+                    jump,
+                    I::LoadInt { dst: 1, value: 9 },
+                    I::Return { value: 0 },
+                ];
+                let mut fast = make(lhs.clone(), label.clone(), context.clone());
+                let mut reference = make(lhs.clone(), label, context);
+                assert!(run(&mut fast, &module));
+                let flow = core_streams_and_ifc::DispatchControlFlow::new(&module);
+                for op in &module.instructions[..3] {
+                    let cell = CompactTier1Program::compile_instruction(op).unwrap();
+                    assert!(
+                        reference
+                            .try_execute_compact_tier1_instruction(&flow, cell, &mut None)
+                            .unwrap()
+                    );
+                }
+                assert_eq!(fast.instructions_executed, 3);
+                assert_eq!(fast.tier_i_instructions_executed, 3);
+                assert_eq!(fast.read_reg(0).unwrap(), Value::Bool(expected));
+                assert_eq!(fast.ip, reference.ip);
+                assert_eq!(fast.registers.value, reference.registers.value);
+                assert_eq!(fast.register_labels, reference.register_labels);
+                assert_eq!(fast.pc_label_stack, reference.pc_label_stack);
+                assert_eq!(fast.seed_epoch, reference.seed_epoch);
+                assert_eq!(
+                    fast.estimated_memory_bytes(),
+                    reference.estimated_memory_bytes()
+                );
+                assert_eq!(
+                    fast.tier_i_specialized_instructions_executed,
+                    reference.tier_i_specialized_instructions_executed
+                );
+            }
+        }
+        let normal = || make(Value::Int(0), Label::Secret, None);
+        let refuse = |mut core: InterpreterCore, module: &Ir3Module| {
+            let registers = core.registers.value.clone();
+            let labels = core.register_labels.clone();
+            let epoch = core.seed_epoch;
+            assert!(!run(&mut core, module));
+            assert_eq!(core.instructions_executed, 0);
+            assert_eq!(core.ip, 0);
+            assert_eq!(core.registers.value, registers);
+            assert_eq!(core.register_labels, labels);
+            assert_eq!(core.seed_epoch, epoch);
+        };
+        for ip in 1..=2 {
+            let mut core = normal();
+            core.pc_label_stack.push(PcLabelFrame {
+                call_depth: 0,
+                label: Label::Secret,
+                reconvergence_ip: ip,
+            });
+            refuse(core, &module);
+        }
+        let mut core = normal();
+        core.seeded_register_labels.insert(0);
+        refuse(core, &module);
+        let mut core = normal();
+        core.state_capture_tick = Some(2);
+        refuse(core, &module);
+        let mut core = normal();
+        core.config.instruction_budget = 2;
+        refuse(core, &module);
+        refuse(
+            make(
+                Value::Int(3),
+                Label::Custom {
+                    name: "audit".into(),
+                    level: 4,
+                },
+                None,
+            ),
+            &module,
+        );
+        refuse(make(Value::str("3"), Label::Public, None), &module);
+        module.instructions[2] = I::JumpIf { cond: 1, target: 4 };
+        refuse(normal(), &module);
+        module.instructions.truncate(2);
+        refuse(normal(), &module);
+    }
+
+    #[test]
+    fn on_demand_literal_branch_matches_every_cancellation_and_budget_cut() {
+        use crate::checkpoint::CancellationToken;
+        use Ir3Instruction as I;
+        let mut module = Ir3Module::new(ContentHash::compute(b"literal-loop"), "literal-loop.js");
+        module.instructions = vec![
+            I::LoadInt { dst: 0, value: 7 },
+            I::StrictEq {
+                dst: 0,
+                lhs: 1,
+                rhs: 0,
+            },
+            I::JumpIf { cond: 0, target: 0 },
+            I::Return { value: 0 },
+        ];
+        for (budget, density) in (0..=10).map(|b| (b, 0)).chain((1..=10).map(|d| (11, d))) {
+            let run = |mode: DispatchMode<'_>| {
+                let mut core = test_core();
+                core.set_reg(1, Value::Int(7));
+                core.set_register_label(1, Label::Secret).unwrap();
+                core.jit_set_hot_threshold(2);
+                core.config.instruction_budget = budget;
+                if density > 0 {
+                    let token = CancellationToken::new();
+                    token.cancel();
+                    core.config.cancellation_token = Some(token);
+                    core.config.checkpoint_density = density;
+                }
+                let result = core.run_loop_labeled_with_trampoline(&module, mode, &[]);
+                (core, result)
+            };
+            let (fast, actual) = run(DispatchMode::OnDemand);
+            let (reference, expected) = run(DispatchMode::Tables(None));
+            assert_eq!(actual, expected, "budget {budget} density {density}");
+            assert_eq!(fast.ip, reference.ip);
+            assert_eq!(fast.instructions_executed, reference.instructions_executed);
+            assert_eq!(fast.registers.value, reference.registers.value);
+            assert_eq!(fast.register_labels, reference.register_labels);
+            assert_eq!(fast.seed_epoch, reference.seed_epoch);
+            assert_eq!(fast.pc_label_stack, reference.pc_label_stack);
+            assert_eq!(fast.events, reference.events);
+            assert_eq!(
+                fast.jit_get_loop_iteration_count(2),
+                reference.jit_get_loop_iteration_count(2)
+            );
+            if density > 0 {
+                assert_eq!(actual, Err(InterpreterError::Cancelled));
+                if density == 3 {
+                    assert_eq!(fast.ip, 2);
+                    assert_eq!(fast.read_reg(0).unwrap(), Value::Bool(true));
+                    assert_eq!(fast.get_register_label(0).unwrap(), &Label::Secret);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compact_labeled_branch_backedge_matches_tier_r_at_every_cut() {
         use crate::checkpoint::CancellationToken;
         use Ir3Instruction as I;

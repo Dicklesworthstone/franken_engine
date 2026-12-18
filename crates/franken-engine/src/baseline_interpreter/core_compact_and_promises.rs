@@ -1054,6 +1054,86 @@ impl InterpreterCore {
         self.commit_static_register_pair(actual_reg, value, Label::Public);
     }
 
+    /// Strict equality often overwrites its own literal temporary, as in
+    /// numeric switch arms. Only fold the load when the comparison must
+    /// finish before the next checkpoint. The branch keeps its own charge,
+    /// sees the committed Boolean and still computes its ordinary PC join.
+    pub(super) fn try_compact_literal_branch(
+        &mut self,
+        flow: &core_streams_and_ifc::DispatchControlFlow<'_>,
+        literal: CompactTier1Instruction,
+        guard: &mut Option<CheckpointGuard>,
+    ) -> Result<bool, InterpreterError> {
+        use Ir3Instruction as I;
+        let Some(
+            [
+                I::StrictEq { dst, lhs, rhs },
+                next @ (I::JumpIf { .. } | I::JumpIfNot { .. }),
+                ..,
+            ],
+        ) = flow.module().instructions.get(self.ip + 1..)
+        else {
+            return Ok(false);
+        };
+        if *rhs != u32::from(literal.dst)
+            || dst != rhs
+            || lhs == rhs
+            || *lhs > u32::from(u16::MAX)
+            || self.state_capture_tick.is_some()
+            || !self.pending_lazy_seeds.is_empty()
+            || self.compact_fallthrough_len(3) != 3
+            || self
+                .config
+                .instruction_budget
+                .saturating_sub(self.instructions_executed)
+                < 3
+            || self.compact_prefix_room(2, guard.is_some()) != 2
+            || self.gc_safe_point_due()
+        {
+            return Ok(false);
+        }
+        let Some(branch) = CompactTier1Program::compile_instruction(next) else {
+            return Ok(false);
+        };
+        if branch.lhs != literal.dst {
+            return Ok(false);
+        }
+        // The literal contributes only the context. Reusing the live operand
+        // on both sides checks its label and Number once in the same frame.
+        // A seeded temporary might retain a stronger label through the load.
+        let Some(operands) = self.compact_number_operands(*dst, *lhs, *lhs) else {
+            return Ok(false);
+        };
+        let slot = operands.slot.0;
+        if self.seeded_register_labels.contains(&slot) {
+            return Ok(false);
+        }
+        let label = operands.contextual_label.cloned();
+        let Some(number) = CompactNumber::from_value(&literal.scalar_literal()) else {
+            return Ok(false);
+        };
+        let Some(result) = operands.left.compare(number, CompactTier1Opcode::StrictEq) else {
+            return Ok(false);
+        };
+        self.charge_compact_prefix(2, guard);
+        // Account both writes even though the literal cannot be observed
+        // before the comparison overwrites the same physical slot.
+        self.before_seed_surface_write();
+        if let Some(label) = label {
+            self.commit_static_register_pair(slot, Value::Bool(result), label);
+        } else {
+            self.write_static_slot(StaticWriteSlot(slot), Value::Bool(result));
+            self.record_tier_i_specialization();
+        }
+        self.charge_compact_step(guard)?;
+        self.push_branch_pc_label_if_tainted(flow, *dst)?;
+        self.finish_compact_branch(
+            branch,
+            result == (branch.opcode == CompactTier1Opcode::JumpIf),
+        );
+        Ok(true)
+    }
+
     /// The caller has bounded this fallthrough window by the current PC join
     /// and fuel. Publish the Boolean even when the branch is its only reader:
     /// cancellation at the second charge must expose the first write.

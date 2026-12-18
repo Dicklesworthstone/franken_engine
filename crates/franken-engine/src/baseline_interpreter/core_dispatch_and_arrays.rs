@@ -13785,7 +13785,7 @@ impl InterpreterCore {
     /// can pop at this depth. A caller's join belongs to its own instruction
     /// stream, and a join behind us can only be reached by leaving this run.
     #[inline]
-    fn compact_fallthrough_len(&self, limit: usize) -> usize {
+    pub(super) fn compact_fallthrough_len(&self, limit: usize) -> usize {
         if let Some(frame) = self.pc_label_stack.last() {
             let depth = self.call_stack.len();
             if frame.call_depth > depth {
@@ -13821,6 +13821,9 @@ impl InterpreterCore {
         guard: &mut Option<CheckpointGuard>,
     ) -> Result<bool, InterpreterError> {
         use CompactTier1Opcode as Op;
+        if matches!(cell.opcode, Op::LoadInt | Op::LoadFloat) {
+            return self.try_compact_literal_branch(flow, cell, guard);
+        }
         if !matches!(
             cell.opcode,
             Op::Lt

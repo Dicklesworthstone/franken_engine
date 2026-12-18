@@ -12,6 +12,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -378,6 +379,115 @@ class ClaimGatePortability(unittest.TestCase):
                     events["FE-CLAIM-UNPROMOTED-CLOSED"]["reason"],
                 )
                 self.assertEqual(events["FE-CLAIM-UNPROMOTED-OPEN"]["status"], "pass")
+
+
+class P1ClaimReports(unittest.TestCase):
+    """Synthetic report checks use the real P1 consumer. They certify no claims."""
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        (ROOT / "artifacts").mkdir(exist_ok=True)
+        cls.work = Path(tempfile.mkdtemp(prefix="p1-reports-", dir=ROOT / "artifacts"))
+        cls.revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=15).strip()
+        cls.config = yaml.safe_load((ROOT / "scripts/dsr/franken_engine.yaml").read_text())
+        matrix = read_artifact(ROOT / "docs/claim_to_proof_matrix_v1.json")
+        cls.ids = [row["claim_id"] for row in matrix["claims"] if row["allowed_state"] == "observed"]
+
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp(dir=self.work))
+        repo = {k: self.config[k] for k in ("repo", "binary_name", "local_path", "build_cmd", "checks")}
+        self.info = dict(status="success", exit_code=0, details=dict(repos=[dict(repo, name="franken_engine")]))
+        env = "sha256:" + "a" * 64
+        self.scan = dict(schema_version="franken-engine.dsr-claim-recert-report.v1", mode="--dry-run",
+                         head_revision=self.revision, env_digest=env, observed_claims=len(self.ids),
+                         recertified_count=0, results=[])
+        self.result = dict(schema_version="franken-engine.matrix-truth-oracle.v1", mode="ci", env_digest=env,
+                           observed_total=len(self.ids), fresh_count=len(self.ids), stale_count=0,
+                           tamper_count=0, mmr_committed_ok=True, verdict="PASS", exit_code=0, claims=[])
+        for cid in self.ids:
+            root = hashlib.sha256(cid.encode()).hexdigest()
+            row = dict(claim_id=cid, live_cone_root=root, covered_file_count=4)
+            self.scan["results"].append(dict(row, action="unchanged", gate_exit_code=None, missing_files=[],
+                                             primary_mismatch_before=False, recorded_cone_root_before=root))
+            self.result["claims"].append(dict(row, allowed_state="observed", status={"status": "FRESH_VERIFIED"},
+                                              exit_code=0, recorded_cone_root=root, repro_lock_sha256="b" * 64,
+                                              primary_artifact_sha256="c" * 64))
+
+    def verify(self, expected, codes=(0, 0, 0), *, missing=False, printed=None):
+        data = {"registration.json": self.info, "recert_dry_run.json": self.scan, "recert.stdout": self.scan}
+        if not missing:
+            data["matrix_eval.json"] = self.result
+            data["matrix.stdout"] = self.result if printed is None else printed
+        attempt = Path(tempfile.mkdtemp(dir=self.out))
+        for name, value in data.items():
+            (attempt / name).write_text(json.dumps(value))
+        command = [sys.executable, "-O", "scripts/e2e/p1_claim_reports.py", str(attempt), self.revision,
+                   *map(str, codes)]
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=30)
+        (attempt / "stderr.log").write_bytes(result.stderr)
+        (attempt / "stdout.log").write_bytes(result.stdout)
+        summary = read_artifact(attempt / "summary.json")
+        events = read_artifact(attempt / "events.jsonl", lines=True)
+        self.assertEqual(len(events), 4)
+        self.assertEqual({e["check"] for e in events if e["outcome"] == "fail"}, expected, result.stderr)
+        self.assertEqual(summary["failed_checks"], len(expected))
+        self.assertEqual(summary["skipped_checks"], 0)
+        self.assertEqual(summary["verdict"], "FAIL" if expected else "PASS")
+        self.assertEqual(result.returncode, int(bool(expected)), result.stderr)
+
+    def test_p1_requires_real_success_and_fresh_reports(self):
+        bad = {"frankenctl_claims_evaluate_matrix"}
+        self.result["claims"].reverse()
+        self.verify(set())
+        self.verify(bad, (0, 0, 2))
+        self.verify(bad, (0, 0, 127), missing=True)
+        self.verify(bad, missing=True)
+        self.verify(bad, printed=dict(self.result, fresh_count=0))
+        for field, value in [("mmr_committed_ok", None), ("verdict", "FAIL_CLOSED_TAMPER"),
+                             ("exit_code", False), ("mode", "release"), ("fresh_count", 0),
+                             ("tamper_count", 1), ("env_digest", "sha256:" + "b" * 64)]:
+            with self.subTest(field=field):
+                old = self.result[field]
+                self.result[field] = value
+                self.verify(bad)
+                self.result[field] = old
+        self.result["claims"][0]["status"]["status"] = "STALE_CONE_DRIFT"
+        self.verify(bad)
+        self.result["verdict"] = "FAIL_CLOSED_TAMPER"
+        self.verify(bad, (0, 0, 2))
+
+    def test_p1_counts_do_not_replace_identity_or_audit(self):
+        bad = {"m6_covered_cone_dry_run"}
+        self.verify(bad, (0, 1, 0))
+        row = self.scan["results"][0]
+        for field, value in [("recorded_cone_root_before", None), ("primary_mismatch_before", True),
+                             ("missing_files", ["Cargo.lock"]), ("recorded_cone_root_before", "a" * 64)]:
+            with self.subTest(field=field):
+                old = row[field]
+                row[field] = value
+                self.verify(bad)
+                row[field] = old
+        self.result["claims"][0] = self.result["claims"][1]
+        self.verify({"frankenctl_claims_evaluate_matrix"})
+        self.scan["results"][0] = self.scan["results"][1]
+        self.verify(bad | {"frankenctl_claims_evaluate_matrix"})
+
+    def test_p1_registration_checks_command_identity(self):
+        repo = self.info["details"]["repos"][0]
+        repo["checks"] = list(reversed(repo["checks"]))
+        self.verify({"dsr_constitutional_registration"})
+
+    def test_p1_refuses_stale_output_before_launch(self):
+        sentinel = self.out / "matrix_eval.json"
+        sentinel.write_text("earlier attempt")
+        proc = subprocess.run(["bash", "scripts/e2e/p1_dsr_and_claim_matrix_smoke.sh"], cwd=ROOT,
+                              env=dict(os.environ, OUT_DIR=str(self.out)), capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(b"already exists", proc.stderr)
+        self.assertEqual(sentinel.read_text(), "earlier attempt")
+        self.assertFalse((self.out / "summary.json").exists())
 
 
 if __name__ == "__main__":

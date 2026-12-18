@@ -368,6 +368,53 @@ timestamps may differ. Compare the authenticated decisions and inputs.
    The SHA-256 of this diagnostic report was
    `6f4970c6695239d57321f6b666766b27d297e194f6bf924301a9fcb54f82ac0b`.
 
+### When P1 can report success
+
+At `0677b47b8` the P1 smoke script accepted three failed controls.
+All used the same checkout, the installed `dsr` and fresh output
+directories. The two executables below both reported version 0.3.0.
+Their build revisions were unverified.
+
+| `FRANKENCTL_BIN` | Direct CLI result | Old P1 summary |
+| --- | --- | --- |
+| `target_track_g/debug/frankenctl` (SHA-256 prefix `2a27e04627d5`) | Exit 2 with `FAIL_CLOSED_TAMPER`, zero fresh claims and a failed ledger check | PASS, four passed |
+| `target/release/frankenctl` (prefix `e36286190311`) | Exit 2, unknown subcommand | PASS, three passed and one skipped |
+| Absent file | No evaluation | PASS, only three checks |
+
+Use `OUT_DIR=<fresh-directory> FRANKENCTL_BIN=<path> bash scripts/e2e/p1_dsr_and_claim_matrix_smoke.sh`.
+Inspect all four events, stderr and process exit. The corrected consumer
+requires the installed build and check list to match the tracked /dsr
+definition, checks the preserved inventory by name, and reconciles the
+dry run with the actual CLI report. A failed command, omitted row,
+duplicate, unverified ledger or mismatched root blocks P1. The synthetic
+acceptance cases in `scripts/tests/test_claim_to_proof_matrix_gate.py`
+only test report handling. Real qualification still requires `.5–6`.
+
+The CLI with the evaluator reported eleven primary fingerprint
+mismatches, one directory read error (`FE-CLAIM-006`) and one missing
+recorded root (`009`). Its `FAIL_CLOSED_TAMPER` label describes a
+verification failure. Intent is unknown. The standalone prebuilt
+`target/debug/franken_claim_evidence_ledger verify` also exited 1.
+It found 28 leaves in both ledgers and different roots. Investigate the
+receipts and build inputs before any authorized regeneration.
+
+**The two environment inputs differ.** For `009` the recertification
+driver and evaluator hashed ten files. The driver uses 12 hex digits
+derived from OS, architecture and toolchain text. The Rust CLI defaults
+to the build fingerprint. Supplying the driver's `env_digest` through
+`--env-digest` made the independently recomputed roots agree for `009`.
+The release verdict still failed. Keep this override diagnostic only.
+
+**Seal only the final bytes.** The current producer binds the exact lock
+under `manifest.outputs.repro_lock_sha256` with the `sha256:` prefix.
+The Rust cone reader checks a separate optional top-level field.
+Replaying the recertification driver's final field additions in memory
+on the stored `009` bytes invalidated both schema seals and the nested
+lock binding. No producer or write-mode recertification ran. In `.5–6`
+derive the paths and recipe from the re-executed lock, preserve the
+directory fingerprint rules and validate the final sealed pair through
+the independent readers. Preserve strict drift and the release matrix.
+
 ### What the original queue missed
 
 Before these changes the tracker held 5,314 records. Of those, 344 were
@@ -447,6 +494,12 @@ the historical inventory intact pending review. Module counts measure
 inventory drift only.
 
 ### Execution order
+
+At `0677b47b8` the epic had 54 direct children. Following only blocking
+edges from `.19` reached 47 other children and six outside prerequisites.
+Keep `.34–37` for language promotion and the deferred `.51–52` experiments
+separate from that prerequisite path. Reconcile all six before claiming
+the epic complete. The original 19 tasks alone cannot establish closure.
 
 **At `f0adf7549`** there were 5,332 records, 362 open,
 148 in progress, one blocked, 270 deferred and 4,551 closed. Ten new

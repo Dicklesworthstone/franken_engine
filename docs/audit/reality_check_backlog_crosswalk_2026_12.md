@@ -33,29 +33,219 @@ release admission. The same consumer and retirement condition apply.
 
 ### Vision checklist and route to acceptance
 
-The numbers follow [the plan](../plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md)
-§13 in order. Short issue names use the five prefixes in section 1.
-Working means exercised on the specified executable. Partial means an
-implementation or a bounded demonstration exists. Unproven means the
-required deployment or measurement has yet to be demonstrated.
+Each row follows one bullet of [§13](../plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md#13-program-success-criteria)
+in order. Module names refer to Rust sources under `crates/franken-engine/src`
+unless qualified. Section 1 expands the short issue names. The first
+assessment used `8e8cff072`. The expanded review used
+`9faa296b296eee1747c461d26a77d49fa92c492e`, with identical runtime sources.
 
-| §13 | Status and evidence | What changes the decision |
+**Working** requires execution in the stated scope. **Partial** means only
+part of the required behavior is present. **Unproven** means the required
+measurement or deployment has no qualifying result here. **Wrong approach**
+identifies a specific check unable to establish the property it reports.
+A failing diagnostic on unidentified build inputs cannot establish regression.
+
+**Queue** judges the open and in-progress work at the second snapshot.
+**Yes** means it specifies the remaining work, subject to prerequisites.
+**Part** means some requirement still depends on deferred work, external
+action or a missing check. **No** means no active owner for the named
+outcome. An owner is a route to evidence, never evidence itself.
+
+**Impact / size** is a prioritization judgment. C means critical to a
+release or core claim, M means a major program gap, m means a minor
+correction. S is a focused fix, M one component, L a cross-component
+change and XL a campaign or cross-system rollout. These are scope
+estimates, independent of tracker priority and elapsed time.
+
+| §13 | Goal and current evidence | Queue | Impact / size | Owner, prerequisites and decisive test |
+| --- | --- | --- | --- | --- |
+| 1 | **Working** for native baseline execution. Both named lane configurations route through Rust `LaneRouter` and `InterpreterCore`. Published compile through strict replay returned 42. | Yes | C / S | `ls9oh.36`, `9vouw.15` check AST → IR → witness hashes. Rerun both configurations without donor binaries and reject a broken link. This says nothing about a native compiler. |
+| 2 | **Partial** product composition. Sibling `503b61991` enables engine by default but disables dependency defaults. The separate core disagreed on three scripts below. | Part | C / L | `g2vrp.25`, `ls9oh.20–21` run one actual pack under the installed product feature graph and CLI. Compare effects, exceptions, denial, revoke and restart. Identify the loaded implementation before attributing a core result to the product. |
+| 3 | **Partial** containment. `execution_orchestrator` mediates selected host effects. Example 06 denied a read. The decision demo selected quarantine. | Yes | C / L | `kbhh6.3–4/.24–27`, `ls9oh.24–25` compare predicted effects, signed actions and attempted post-quarantine effects under a real workload. Assert the barrier survives restart. |
+| 4 | **Partial** reproducibility. `claim_evidence_ledger` and drift checks exist. Release rejected 13/13 observed rows. | Yes | C / L | `ls9oh.3–4/.18–19/.22–23` → `kbhh6.5–6` bind selection, locks, environment and recorded decision to identical bytes. Change one covered source and require rejection by every consumer. |
+| 5 | **Partial** release reliability. Helpers are absent from the archive and registered /dsr checks differ from source. | Yes | C / L | `ls9oh.5–6/.17`, `kbhh6.1–2/.19` exercise relocated installation, skew, full pinned workspace gates and the exact `bd-15w28` regression. Require clean failures on incomplete installs. |
+| 6 | **Partial** ES2020. `test262_harness` refuses realm creation. The profile reproduces but includes disputed tags. Two semantic checks fail before testing behavior. | Part | C / XL | `kbhh6.7–8`, `tu32j.13–19` compare exact variants to two references, require 100% applicable coverage, zero unwaived semantic failures, aggregate and weakest view. Separately repair donor mapping and both MUST metrics below. |
+| 7 | **Unproven** throughput. `differential_oracle_perf` admitted four joint cases. `aot_entrygraph_compiler` hashes compilation inputs. ADR-0010 still withholds implementation authority. | Part | C / XL | `ls9oh.9–10/.32–33`, `kbhh6.13–16`, `g2vrp.16–17` separate interpreter, authorized native execution and §14 publication. Require both live scores ≥3 with all 15 cells equivalent. |
+| 8 | **Unproven** compromise reduction. The red-team gate lacks a qualifying live comparison here. | Yes | C / XL | `bd-0lim8` requires all ten v2 scenarios, stable repeats and linked Rust verdict. On distinct compromised scenarios require `min(B_node, B_bun) / max(F, 1) ≥ 10`. Report attempts, misses and controls by platform. |
+| 9 | **Unproven** enforcement latency. `containment_latency_metric_gate` requires measured input. A recommendation timestamp is insufficient. | Yes | C / L | `tu32j.10.10`, `kbhh6.25` measure threshold crossing to effective enforcement under defined load. Require median ≤250 ms, retain missed actions, tails and clock uncertainty. |
+| 10 | **Partial** incident replay. Three declared decisions replayed. A wrong pin admitted only two. | Yes | C / L | `ls9oh.1–2/.11–12/.17` independently enumerate high-severity decisions and incidents. Re-execute 100% with fixed code, policy, model, effects and randomness. Change only policy and verify both outcomes. |
+| 11 | **Partial** canonical context. `control_plane` and the shared epoch types exist. Full identity and budget propagation remain unverified. | Yes | C / L | `g2vrp.12/.23` check nominal type identity and one inherited capability and budget through cancellation, nested calls and remote retry. Reject substituted context. |
+| 12 | **Partial** decision evidence. `safety_decision_router` and `evidence_ledger` supply contracts and signatures for selected paths. | Yes | C / L | `ls9oh.13–14/.24–25` enumerate actions independently and join each to a verified decision, epoch and ledger entry. Include unsigned overrides, unavailable ledger and replay after crash. |
+| 13 | **Partial** lifecycle. `extension_host_lifecycle` models transitions. No complete deployed trace here. | Yes | C / L | `g2vrp.23`, `ls9oh.24–25/.28–29` drive start, reload, suspend, terminate, quarantine and revoke through request → drain → finalize. Cancel at each cut and check leases, duplicate effects and recovery. |
+| 14 | **Partial** deterministic lab. `frankenlab_release_gate` exists and `sibling-lab` is opt-in. | Yes | C / M | `g2vrp.23`, `kbhh6.5–6` require real lab runs for security-critical scenarios. Reproduce the failing schedule from its seed. A disabled or missing lab cannot satisfy release. |
+| 15 | **Partial** terminal integration. `frankentui_adapter` describes views, FTUI is optional. | Yes | M / M | `g2vrp.21/.23` exercise the linked renderer through a terminal on real replay and triage data. Verify resize, keyboard cancellation, noninteractive output and terminal restoration. |
+| 16 | **Partial** persistence. `storage_adapter` lists four raw and six typed stores. `checkpoint_frontier` shows an in-memory backend. | Yes | C / L | `g2vrp.13/.23`, `ls9oh.24–25` prove actual provider use for all ten, conflict and restart behavior, typed rejection and a durable authoritative frontier across process loss. |
+| 17 | **Partial** service integration. FastAPI Core is wired. Wiring cannot establish that all providers serve durable data. | Yes | M / L | `ls9oh.26–27` run the five ADR-0002 families against real providers. Test denied requests, authorized writes, read-back after restart and benchmark provenance. |
+| 18 | **Unproven** production differentiators. FE-CLAIM-014 names IFC, replay and compromise reduction. The third remains targeted. | Part | M / XL | `bd-three-feature-floor-owner-2fjbh` needs three independently verified production features, operator instructions and results on the same supported product. Changing a claim's scope cannot satisfy this floor. |
+| 19 | **Unproven** independent benchmark reproduction. The local harness supplies no outside reruns. | Part | M / XL | `bd-2501.2`, `tu32j.26` require neutral tooling, datasets and two independent third parties reproducing the core benchmark. Verify identities, raw measurements, disagreements and recomputed scores. |
+| 20 | **Partial** fleet convergence. `anti_entropy` supports reconciliation. The three-instance simulation reports 640 ms revocation spread. | Part | C / XL | `tu32j.24.1–7` run authenticated partition, loss, rejoin and recovery on real nodes. Check every published percentile and stale-node behavior. Keep the simulation separate from observed SLOs. |
+| 21 | **Unproven** default proof optimization. Translation validation exists. Track G withheld promotion. | Part | C / XL | `bd-bbs2p`, `kbhh6.9–12`, `tu32j.10` prove default activation on a high-impact family in an ordinary install. Reject a bad proof, revoke authority mid-run and demonstrate deterministic fallback. |
+| 22 | **Unproven** reputation benefit. `reputation` provides scoring. A first-compromise comparator needs deployed transport. | Part | M / XL | `bd-twz2` after `tu32j.24.2` measures first-compromise windows on matched exposures with and without sharing. Retain false positives, latency and censored cases. No incidents means insufficient evidence. |
+| 23 | **Unproven** standard adoption. An in-tree verifier or local replication does not establish outside use. | Part | M / XL | `bd-2501.3` after `tu32j.20.4` needs a versioned open tool and independently evidenced use in an external participant's evaluation. Separate adoption from two solicited reruns. |
+| 24 | **Unproven** attestation coverage. `tee_live_quote` distinguishes simulation. The hardware track is deferred. | No | C / XL | `tu32j.25`, including `.25.14`, needs real supported hardware, independent trust roots and fresh bindings on ≥95% of all high-impact receipts. Count expired, missing and unverifiable receipts against coverage. |
+| 25 | **Unproven** private learning. `fleet_privacy_budget` and `dp` supply components. Continuous operation needs real transport. | Part | C / XL | `bd-1rju` after `tu32j.24.2` compares with local-only learning on held-out calibration and drift. Require zero budget overruns across restart, retry and dropout. |
+| 26 | **Partial** governance. `portfolio_governor` allows construction without its audit ledger. | Yes | C / L | `ls9oh.13–14` reconcile 100% of automatic, human and override promote, hold and kill decisions with signed history. Force ledger failure and verify recovery before promotion. |
+| 27 | **Partial** conformance lab. The version selector skipped three shared input classes. The sample specification cannot prove loaded versions. | Yes | C / L | `kbhh6.20–23` require the entire candidate diff, actual supported pairs, fault tests and deterministic reproductions for every failure. A known incompatibility must block /dsr admission. |
+| 28 | **Partial** signed witnesses. `capability_witness` indexes receipts. A clean published install lacks the witness topic. | Yes | C / L | `bd-11ua`, `ls9oh.20–21` freeze targeted cohorts before onboarding. Require valid enforced signatures for ≥90% in production. Count unsupported, expired and absent witnesses. |
+| 29 | **Unproven** over-privilege. `plas_benchmark_bundle` needs independently measured required sets. | Yes | C / L | `bd-11ua` compare synthesized grants to empirical requirements on the same cohorts. Require ratio ≤1.10. Report empty sets explicitly and separately fail unauthorized grants. |
+| 30 | **Unproven** policy authoring benefit. `onboard` produces proposals. No paired time study here. | Yes | M / L | `bd-11ua`, `ls9oh.21` measure complete authoring and correction time on matched packs against manual setup. Require ≥70% reduction with unchanged security gates. |
+| 31 | **Unproven** false denials. `plas_burn_in_gate` needs an eligible benign cohort. | Yes | C / L | `bd-11ua` freeze burn-in and benign labels independently. Require ≤0.5% false denials on the full post-burn-in set. Report dropped work and false allows. |
+| 32 | **Partial** escrow. The extension host exposes a grant path. Its live linkage needs verification. | Yes | C / L | `ls9oh.24–25`, `bd-11ua` require 100% of emergency decisions including denials to carry expiry, rationale, signed receipt and replay. Expiry during a retry must prevent a new effect. |
+| 33 | **Partial** confinement. Labels and rejection paths exist. **Wrong approach** for live proof in `conformance_harness`, which reads the fixture's answer. | Part | C / L | `ls9oh.7–8`, `g2vrp.11` and the IFC work below exercise real sources, callbacks, host sinks and enforcement. No unauthorized sink effect is acceptable even when a receipt exists. |
+| 34 | **Partial** declassification. `declassification_pipeline` supports decisions. Stored expected answers cannot verify signatures. | Part | C / L | `ls9oh.7–8` reconcile ≥99% valid signed, replay-linked source and sink provenance over independently counted decisions. Refuse unapproved flows independently of the percentage. |
+| 35 | **Unproven** machine verification. E8 certificates can remain uncertified. | Part | C / L | `ls9oh.7–8` run a clean independent verifier on published incident and benchmark inputs. Reject omitted sinks, changed source spans and invalid signers. Retain unsupported scope. |
+| 36 | **Unproven** specialization performance. `specialization_perf_release_gate` needs equivalent live ambient runs. | Part | M / XL | `tu32j.10`, `kbhh6.13–14` pair ambient and specialized runs at equal authority and semantics. Require measured throughput or tail improvement and report memory, the other performance metric and fallback cost. |
+| 37 | **Partial** specialization receipts. `proof_specialization_linkage` models proof, transformation and rollback. | Part | C / L | `tu32j.10.6`, `kbhh6.9–10` independently count activations and verify all signed links. Missing proof, changed transform or lost rollback token must prevent use. |
+| 38 | **Partial** replacement lineage. `self_replacement` can verify lineage. Default resolution needs separate evidence. | Yes | C / L | `ls9oh.15–16` independently enumerate promoted slots and verify signed differential, security, performance and rollback artifacts for every replacement. Challenge stale receipts. |
+| 39 | **Unproven** GA default. Slot declarations cannot establish zero mandatory delegates. | Part | C / XL | `ls9oh.15–16`, `tu32j.26` resolve every required slot from an extracted candidate with optional delegates unavailable. Require zero mandatory delegates and fail a deliberately incomplete install. |
+
+### Missing checks found by tracing the consumers
+
+Three requirements had no active task covering the full behavior at
+`9faa296b2`. Searches included titles, descriptions, notes, acceptance
+criteria and the relevant closed work. These are parts of goals 6 and
+33–35. Goal 24 has a deferred owner, so retain that owner.
+
+| Missing obligation | What was actually exercised | Work required |
 | --- | --- | --- |
-| 1–2. Native execution and product use | **Working on the probes, partial in the product.** The Rust parser, lowering pipeline and interpreter execute directly. The sibling at `503b61991` enables `engine` by default but requests the engine dependency without its defaults. | `9vouw.15`, `g2vrp.25`, `ls9oh.20–21` must run the same package through the real product feature graph, check effects and denials against the CLI and show migration and revocation. Keep one canonical implementation of each semantic operation. |
-| 3, 8–9. Monitoring, compromise and containment | **Partial.** Real host-effect hooks and deny receipts exist in `execution_orchestrator.rs`. A successful denial cannot establish either production target. | `kbhh6.3–4` reconcile static effects and runtime actions. `bd-0lim8` needs the current ten-scenario v2 campaign and linked Rust verdict. Require stable repeats and `min(B_node, B_bun) / max(F, 1) ≥ 10` on distinct compromised scenarios. `tu32j.10.10` measures threshold crossing to effective enforcement under load, median ≤250 ms, with missed actions and tails visible. |
-| 4–5. Reproducible claims and release reliability | **Blocked.** The release-mode claim check failed and the published installation differs from the checkout. | `ls9oh.3–6/.18–19/.22–23/.36` and `kbhh6.1–2/.5–6` must agree on one candidate, including negative controls. Re-run the exact `bd-15w28` regression and workspace gates on that revision. |
-| 6. ES2020 | **Partial.** Runner selection, manifest membership and executed variants differ. A refusal exists in `test262_harness.rs:31–32`. | `kbhh6.7–8` and `tu32j.13–19` must reconcile the full profile, semantics and independent references. Require 100% of applicable cases and zero unwaived semantic failures. Separately report the conformance roadmap's MUST coverage and MUST pass rate, both ≥95%. |
-| 7. Extension throughput | **Unproven.** No qualifying score. `aot_entrygraph_compiler.rs` hashes compilation inputs. Its simulated output cannot execute. ADR-0010 still records `implementation_authorized=false`. | `ls9oh.9–10/.32–33`, `kbhh6.13–16`, `g2vrp.16–17` separate interpreter work, authorized native work and §14 publication. Keep the native decision with the owner. |
-| 10. Replay | **Working for the inventory, unproven for incidents.** | `ls9oh.1–2/.11–12/.17` independently enumerate high-severity incidents, authenticate captured code, policy, model, effects and randomness, replay every item, then vary only policy and verify both outcomes. |
-| 11–14. Context, evidence, lifecycle and lab | **Partial.** Default integration uses kernel, decision and evidence crates. `sibling-lab` is opt-in. Feature presence cannot establish propagation of one budget or safe shutdown. | `g2vrp.12/.21/.23`, `ls9oh.24–25/.28–31` follow live work through request, drain and finalize across start, reload, suspend, terminate, quarantine and revoke. Inject cancellation and epoch changes, replay failing schedules and reconcile effects with signed decisions. |
-| 15–17. Sibling integrations | **Partial.** Cargo wires opt-in FTUI, default SQLModel/FrankenSQLite and FastAPI Core. The adapter inventory lists four raw and six typed stores. | `g2vrp.13/.21/.23`, `ls9oh.26–27` must exercise live terminal rendering, restart and conflict behavior for all ten stores and authorized requests across the five service families with actual providers. |
-| 18–19, 23. Production features and adoption | **Unproven.** A demo, feature catalog or local rerun cannot establish adoption. | `bd-three-feature-floor-owner-2fjbh`, `bd-2501.1/.2` require three production differentiators, two independent external benchmark reproductions and evidence of outside use of the standard. Count these separately. |
-| 20, 22, 24–25. Fleet, reputation, attestation and learning | **Unproven in deployment.** `anti_entropy.rs` supplies reconciliation primitives. `tee_live_quote.rs` distinguishes simulation. | `tu32j.24/.25`, `bd-twz2`, `bd-1rju` need partition and recovery drills, reduced first-compromise windows, independent verification of fresh bindings on ≥95% of high-impact receipts and continuous improvement over local-only learning with zero budget overruns. Hardware work remains deferred. |
-| 21, 36–37. Default optimization and specialization | **Partial.** Translation and receipt machinery exist. The six-claim promotion is withheld. | `bd-bbs2p`, `kbhh6.9–12`, `tu32j.10` must run one high-impact family by default with equivalence, signed proof, transform and rollback links for every activation. Compare throughput and tails with ambient authority at equal semantics. Reject a bad proof and demonstrate fallback. |
-| 26–27. Governance and shared contracts | **Partial.** The portfolio audit ledger is optional at construction. The version runner can skip dependency and core changes. | `ls9oh.13–14` must reconcile all automatic and human decisions including overrides. Require a real version and fault matrix at release, retaining deterministic failure reproducers. |
-| 28–32. Least authority and escrow | **Unproven in production.** `capability_witness.rs` indexes receipts and `plas_release_gate.rs` checks replay links. | `bd-11ua`, `ls9oh.20–21/.24–25` must measure ≥90% signed cohort coverage, ≤1.10 over-privilege, ≥70% less manual authoring and ≤0.5% benign false denial after burn-in. Reconcile every emergency decision with expiry, rationale and replay. |
-| 33–35. Confinement | **Partial.** Label propagation and declassification machinery exist. Documentation and example receipts do not certify every path. | `ls9oh.7–8`, `g2vrp.11` exercise real source and sink locations, block unapproved flows, verify signed provenance on ≥99% of decisions and independently check confinement on published incident and benchmark inputs. |
-| 38–39. Native replacement and GA | **Unproven.** `self_replacement.rs` can verify lineage. Default slot resolution still needs independent evidence. | `ls9oh.15–16`, `tu32j.26` enumerate required slots independently, remove access to optional delegates in the test environment and require zero mandatory ones. Verify signed differential, security, performance and rollback evidence for every promoted slot. |
+| Live IFC release results (critical, L) | `franken_ifc_conformance_runner` passed 100 benign, 80 exfiltration and 30 declassification assets. There are 210 IDs, eight fixture hashes, eight distinct source strings and three expected output hashes. `conformance_harness.rs:1044–1071` assigns a seeded duration, discards adapted source and reads `observed_output`. `scripts/run_ifc_release_gate.sh:163–222` consumes the resulting counters. | Keep fixture integrity checks. Run executable, policy-bound inputs through actual lowering, enforcement and effect capture. Derive outcomes and timings independently of the stored strings. Have another process verify sink effects, decisions, signatures, completeness and rejection. |
+| Donor semantics (major, L) | `bd-3u5` delivered a spec. Both `scripts/run_donor_extraction_scope_suite.sh ci` and `scripts/run_semantic_donor_spec_suite.sh ci` exit 1 at the missing root plan, with `FE-DONOR-SCOPE-0003` and `FE-SEM-DONOR-0003`. The native synthesis suite uses the canonical path and passes. The semantic suite checks literals and two example schemas. | Repair paths and retain negative schema checks. Resolve every required semantic ID to live cases, reference files and replayable fixtures. Check epoch requirements natively. Missing or inapplicable JS evidence must stay explicit. |
+| Joint MUST result (major, L) | `bd-u2n6w` closed on a roadmap. `python3 scripts/test262_compliance_report.py --json <fresh-path>` found 173 tags in nine harnesses across 54 sections, including 149 MUST, nine SHOULD and 15 unresolved. Its filename filter skips `module_import_export_grammar_conformance.rs` with 11 MIE-MUST IDs. The 400-character search can cross case boundaries. The threshold display uses overall runner counts. | Bind clause inventory, harness IDs and terminal outcomes without nearby-text inference. Report both roadmap thresholds, reveal unresolved clauses and fill uncovered areas with executed assertions. Preserve the separate full Test262 gate. |
+
+For a negative control, run `target/release/franken_ifc_conformance_runner`
+with `--manifest` and separate `--output-root` paths. In a private copy
+of `tests/conformance/ifc_corpus/ifc_conformance_assets.json` under the
+engine crate, point all unmodified inputs at their original files.
+Give only `ifc-benign-001` a private fixture. Compare the unmodified
+control with three one-variable experiments, each starting from the original.
+
+| Change | Result |
+| --- | --- |
+| Unmodified | Exit 0, 210 passed |
+| Source changed to `throw new Error("audit sentinel");` and copy's fixture hash recomputed | Exit 0, 210 passed |
+| Only stored observation changed to `outcome:deny evidence:none` and copy's hash recomputed | Exit 1, one failed case |
+| Throwing source with original hash | Exit 1, fixture hash mismatch |
+
+The hash and answer comparisons work. Counting this as live enforcement
+would be proof-class inflation. This experiment establishes a limitation
+of the test. It does not show that the engine allowed a forbidden effect.
+No checked-in fixture, expected result or gate was changed.
+
+### Installed behavior and semantic acceptance
+
+On Linux, `frankenctl.rs:2427–2510` dispatches 23 functional command
+families beyond help and version. The dispatcher includes a real
+`execute_evidence_init` path. Calling `help <family>` from a separate
+directory resolved 21/23 in the published CLI and 23/23 on both local
+CLIs. The two missing topics were `witness` and `evidence`. Help checks
+discovery. The execution evidence is narrower.
+
+| Exercised path | Result and boundary |
+| --- | --- |
+| `onboard` and `diff-behavior` | On all three executables, compare `console.log(42);` to itself, a copy, a local CommonJS `fs.readFileSync`, pure multiplication and an unresolved static import. Diff exits were 0, 0, 1, 0, 1. The read added `fs:read` with a site. Missing import changed complete to bounded. These are static signals. Use the original two-module cases in `ls9oh.34` for regression closure. |
+| `run` and `oracle` | One targeted script for each of the 26 script IDs in [the semantic catalog](../SEMANTIC_DONOR_SPEC.md). Node and Bun agreed on 26. The published CLI matched their console messages on 25. Both local CLIs matched on 26. Equal console text establishes only that observation. |
+| Four-engine evaluation | `oracle run --engines franken,core,node,bun` and a subsequent `oracle report` agreed on all 26 exit classes. Ten consensus, three divergent, 13 insufficient. Of the latter, five had a failed core backend (EQL-001, ERR-002, FUN-002, OBJ-002, REG-001). Eight had matching multiline text without a sufficient comparison. Preserve these distinctions in `tu32j.19.2`. |
+| Module mode | All three CLIs rejected an absent import with no guest console output. Node and Bun ran the cycle below and printed b3 then a3. The CLIs refused on flow labels. Both local builds identified a TopSecret ceiling above Internal. Check a permitted cycle and a denied flow separately under `tu32j.18.1`. Never lower the policy to make a cycle pass. |
+| Native epoch contracts | `security_epoch_integration.rs` tests validity windows and persisted values. `checkpoint_frontier.rs:267–300` supplies a persistence trait and in-memory implementation. Require a real fresh-process restart and independent floor under `ls9oh.24–25`. The two SEC entries were inspected only. A JS test cannot substitute for that evidence. |
+
+The semantic cases are diagnostic inputs, one per ID, with no inference
+about all edge cases. Reproduce the differences by running each script
+separately. Compare the ordered `console_output` messages in `run` and
+the status and stdout of every backend, preserving exceptions and exits.
+
+| ID | Input | Difference |
+| --- | --- | --- |
+| ASY-001 | `async function f(){console.log(await {then(r){console.log("then");r(5);}});}f();console.log("sync");` | Published CLI printed sync then the object. References and both local CLIs printed sync, then, 5. |
+| LEX-001 | `let a=1;try{console.log(a);let a=2;}catch(e){console.log(e.name);}` | Core printed undefined instead of ReferenceError. |
+| NUM-001 | `try{BigInt(1.5);}catch(e){console.log(e.name);}` | Core printed TypeError instead of RangeError. |
+| JSN-004 | `console.log(JSON.stringify({a:1,b:2},["a"]));` | Core retained b. Neither correct filtering nor explicit unsupported behavior occurred. |
+| MOD-002 | `a.mjs` contains `import {b} from "./b.mjs";export function a(){return 2;}console.log("a"+b);` and `b.mjs` contains `import {a} from "./a.mjs";export const b=a()+1;console.log("b"+b);` | Use `run --goal module` on a.mjs. Compare linking, execution order and policy independently. |
+
+For the other command families, keep the limits visible. Compile, verify,
+replay, check, claims, Test262, React and the differential perf path have
+the bounded results above. Witness issuance, configured authority,
+agent sandbox sessions, standalone explain and doctor, benchmark publication,
+gates, reports, synth, orchestrate and runtime diagnostics need the
+installed positive and adverse cases in `ls9oh.5–6`. Inspect the actual
+module loaded by each child. Command dispatch alone cannot establish
+correct helper discovery or production execution.
+
+The second local CLI was `target_track_g/debug/frankenctl`, SHA-256
+`2a27e04627d559cd9c05ffd753071447dace3c8909d56a68956c02a53d30490a`.
+The IFC runner was `target/release/franken_ifc_conformance_runner`,
+`4ac8ed890009a53be303330c90f24652a53b9a501d1e5abbfda0ecde4d2c0a4e`.
+The release decision demo returned quarantine. The separate in-memory
+mesh reported 640 ms revocation spread and 90 ms checkpoint spread
+within its simulated one-second bound. Neither measures deployed latency.
+
+### Denominators and failure tests
+
+The pinned Test262 tree has 53,449 JavaScript files. Rebuilding with
+`scripts/build_test262_es2020_manifest.py` to an isolated path gave zero
+YAML parse failures and matched the original manifest byte for byte
+(SHA-256 `a45b965fd25c6f40c4db11e9e9edf4243cd16b9891ba3dc00c2d0677d54e36ed`).
+Independently parsing each selected file's frontmatter with PyYAML
+`CSafeLoader` and applying the pinned `INTERPRETING.md` strict-mode rule
+gave the following expected workload before any edition corrections.
+
+| Mode | Files | Expected executions |
+| --- | ---: | ---: |
+| Both sloppy and strict | 30,788 | 61,576 |
+| noStrict | 1,637 | 1,637 |
+| onlyStrict | 579 | 579 |
+| module | 463 | 463 |
+| raw | 5 | 5 |
+| Total | 33,472 | 64,260 |
+
+These are expected variants, **not executions**. Overlapping file counts
+include 6,047 using includes, 3,857 async and negative expectations at
+parse (3,269), resolution (23) and runtime (26). Test each phase and
+constructor. Comparing lowercased feature names with punctuation removed
+flagged 12 `promise-try` and six `promise-with-resolvers` files against
+the exclusion names `Promise.try` and `Promise.withResolvers`. All 18
+expand twice. Also review `import-defer` (218 files), `upsert` (64),
+`await-dictionary` (37) and `immutable-arraybuffer` (12). Name similarity
+is a review aid. It cannot authorize exclusions.
+
+Use four independent cross-checks to prevent misleading aggregates.
+
+1. For `tu32j.13.6/.13.13` compare **multisets** keyed by pin, path,
+   source and harness hashes, variant, environment and lane. Compare
+   expected to terminal records in both directions. Replace one passing
+   ID with a duplicate to prove equal totals cannot conceal loss. Require
+   zero unwaived semantic failures, a reported floor for the weakest
+   view, and explicit host applicability decisions before FE-CLAIM-026.
+2. For the roadmap, compute tagged MUST coverage and tagged MUST pass
+   rate with integer comparisons `20 × numerator ≥ 19 × denominator`
+   on nonempty validated sets. Report distinct requirement coverage too.
+   If 1,847 survives verification, 1,755 are needed. Do not infer the
+   actual deficit from 149 text matches. First reconcile module, strict,
+   unresolved and duplicate rows. Extend live tests for abstract operations,
+   syntax, iteration, modules, jobs, objects and builtins based on real
+   missing requirements. Keep SHOULD separate.
+3. For IFC, independently reconcile expected actions and actual effects
+   by run, extension, decision and sink. Prove a blocked write left the
+   sink unchanged and its authorized twin changed it exactly once.
+   A missing observation is unknown. Never infer a denial from silence.
+   The existing IFC release script also runs separate runtime guard
+   tests at lines 48–61. The fixture finding applies to its corpus metrics.
+4. For performance, pair log ratios within the same machine, invocation,
+   workload seed and lifecycle. Resample whole matched blocks for
+   uncertainty, retaining both baselines and fixed cell weights. Keep
+   cold and warm separate. Reject a missing, repeated or inequivalent
+   cell before computing any score. For containment, report detection,
+   enforcement and missed actions on the same independent event list.
+   Never substitute a short demo, simulated time or an estimate for a
+   measured result.
+
+For the claim check, run `claims explain` for all 28 IDs, first with
+the drift report for the reviewed revision and its verified SHA-256,
+then without it. The release CLI gave 13 fail-closed decisions (exit 2)
+and 15 non-promotable decisions (exit 1) each time. The 13 recorded
+observations belonged to closed issues. For 006 the correct pin reported
+drifted. The absent report and deliberately wrong pin both reported
+unknown. Exit status alone hides this distinction. Preserve it in the
+operator message and offline receipt.
 
 ### Reproducing the disputed results
 
@@ -179,6 +369,48 @@ decision. The new children extend `bd-rc-2026-12-14-bridge-kbhh6`.
 | Release admission | Neither inspected /dsr config invokes the version runner. Each of three path-only CI probes skipped with exit 0 and zero commands. `bd-1999` closed on script implementation. | `.22` covers the full admitted-base to candidate diff, including core, manifests and locks. `.23` consumes `.21` and `.22` and checks actual /dsr decisions with a multi-commit change, an unrelated change and a known incompatibility. |
 | Extension scheduler | `scheduler_lane.rs` provides dispatch primitives. The other `submit_for_extension` calls found in runtime source were tests. Demo 13 exercises resource controllers. | `.24` binds real work and cleanup to per-extension quotas. `.25` checks starvation, receipt replay and p99 under contention, including cancelled and refused requests. |
 | Defensive calibration | Demo 19 checks fixture shape. The tournament consumes a simulated payoff matrix. `guardplane_calibration.rs` supplies the calibration cycle. The external comparator in `bd-0lim8` answers a different question. | `.26` feeds verified observations into shadow recommendations and regression replay. `.27` verifies two cycles, held-out decisions, restart, refusal and rollback. Changes to live policy still require the existing authorization. |
+
+### Which work can actually proceed
+
+At `9faa296b2`, the tracker held 5,322 records, with 352 open, 148 in
+progress, one blocked, 270 deferred and 4,551 closed. Finishing the 500
+open and in-progress records alone cannot deliver the vision. Even that
+hypothetical ignores prerequisites. **57 open records depend directly on
+deferred work and 171 depend on it transitively, including those 57.**
+None of the 67 results of `br ready --limit 0 --json` intersected the 171.
+
+To reproduce, take each non-closed record's `blocks` links to non-closed
+prerequisites. Start with all deferred IDs and add dependents until no
+more appear. The successive additions were 57, 58, 30, 24 and 2. Count
+distinct open dependents for each seed separately. `tu32j.2.1` (semantic
+ownership) reaches 151, `.2.2` (drift detection) 144 and `.3.1` (workload
+contracts) 133. The sets overlap. Parent and related links do not count.
+The oldest high-impact blocker is not necessarily a task ready to claim.
+
+| Decision | Eligible work now or after listed inputs | What must wait |
+| --- | --- | --- |
+| Candidate identity | Finish the in-progress `kbhh6.1` with `ls9oh.5`. Test extraction, actual installed helpers and fingerprint mismatch under `ls9oh.6` and `kbhh6.2`. | Do not accept release results from a workspace fallback, an override or two different builds. |
+| Claim truth | Finish `ls9oh.3/.18/.22` in parallel. Reconcile their independent results in `kbhh6.6` after `.5`. Keep release blocked on the actual reasons. | Evidence tied to stale bytes, missing selection or an unverified environment needs a new measurement. All 13 observed rows name closed owners. |
+| Conformance | Complete `tu32j.13.1`, then exact classifications and selection under `.13.3/.13.6`. Join variant accounting at `.13.13` and reference validation at `.13.7`. Run candidate controls in `kbhh6.7–8`. | Full qualification at `tu32j.13.8` reaches deferred work. `.14.1` needs `.2.2`. The builtins and module campaigns must retain that prerequisite. |
+| Measurement | Finish `ls9oh.9–10` on symmetric processes and prove `kbhh6.13–14` with the actual candidate, including losses. | `g2vrp.16–17` and category publication reach deferred contracts. Do not make their completion a condition of starting interpreter diagnosis. |
+| After section 3 | Verify all four prerequisites at one revision. Process already deferred prerequisites in dependency order within their authorized wave, including ownership, measurement and verification inputs. | No blanket reactivation. `tu32j.24.2` precedes `bd-twz2` and `bd-1rju`. `tu32j.20.4` precedes `bd-2501.2/.3`. ADR authority, hardware, independent operators and external adoption remain separate. |
+
+**Additional plan obligations.** For §15, `ls9oh.20–21` must test an
+attested registry install, signed audit export, policy update, revocation
+and rollback through the real product. A case study needs an actual
+participating operator and permission. For §16 use `bd-2501.1` for four
+reproducible technical reports with specifications, proof limits, incident
+and adversarial datasets, failures and measured results. Use `bd-2501.2`
+for external replication of at least two distinct high-impact claims and
+`bd-2501.3` for adoption of at least one open tool. Two parties repeating
+one benchmark satisfy neither the distinct-claims count nor adoption.
+
+`target/release/franken-architecture-inventory --check` also returned 1.
+Its read-only `--stdout` comparison found 938 vs 927 source modules,
+634 vs 631 public exports and 63 vs 62 gate files. `tu32j.1.11` owns
+reconciliation after validating the generator on the same revision. Keep
+the historical inventory intact pending review. Module counts measure
+inventory drift only.
 
 ### Execution order
 

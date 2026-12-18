@@ -11789,14 +11789,17 @@ impl InterpreterCore {
             &source_object.properties,
         ))?;
         let prior_pending = self.take_pending_hostcall_result_label();
-        let mut structural_label = source_label
-            .join(
-                self.dynamic_argument_label_ref(&source)
-                    .unwrap_or(&Label::Public),
-            )
-            .join(&self.stream_state_label(source_id));
+        let mut structural_label = source_label.join(&self.stream_state_label(source_id));
         if let Some(storage) = self.binary_storage_label_ref(source_id) {
             structural_label = structural_label.join(storage);
+        }
+        // Check the live bound for each source. A previous source can
+        // have run getters or setters since the last property copy.
+        if self.dynamic_labels_may_exceed(&structural_label)
+            && let Some(label) = self.dynamic_argument_label_ref(&source)
+            && label > &structural_label
+        {
+            structural_label = label.clone();
         }
         let mut accumulated_label = structural_label.clone();
         let mut key_bytes = 0u64;

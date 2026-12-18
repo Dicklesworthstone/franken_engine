@@ -3786,6 +3786,177 @@ fn quickjs_test_core() -> InterpreterCore {
 }
 
 #[test]
+fn mutation_ceiling_covers_replacement_rollback_sweep_and_restored_seeds() {
+    let mut labels = core_init_and_state::ObjectMutationLabels::default();
+    let named = Label::all_builtin();
+    let custom = |level| Label::Custom {
+        level,
+        name: "same level".to_owned(),
+    };
+    let check = |labels: &core_init_and_state::ObjectMutationLabels| {
+        for joined in named
+            .iter()
+            .cloned()
+            .chain([custom(0), custom(3), custom(u32::MAX)])
+        {
+            if !labels.may_exceed(&joined) {
+                for actual in labels.values() {
+                    assert_eq!(joined.join(actual), joined);
+                }
+            }
+        }
+    };
+    let first = ObjectId(1);
+    let second = ObjectId(33);
+    for level in &named {
+        labels.insert(first, level.clone());
+        labels.insert(second, level.clone());
+        assert!(!labels.may_exceed(level));
+        check(&labels);
+    }
+    let clean = labels.clone();
+    labels.insert(second, custom(4));
+    assert!(labels.may_exceed(&Label::TopSecret));
+    assert!(!clean.may_exceed(&Label::TopSecret));
+    check(&labels);
+    check(&labels.snapshot().into());
+    labels.pop_last();
+    labels.retain(|_, label| {
+        *label = Label::Internal;
+        true
+    });
+    assert!(!labels.may_exceed(&Label::Internal));
+    check(&labels);
+    labels.retain(|_, label| {
+        *label = custom(u32::MAX);
+        true
+    });
+    check(&labels);
+    labels.remove(&first);
+    labels.insert(second, Label::Internal);
+    let restored = core_init_and_state::ObjectMutationLabels::from(labels.snapshot());
+    assert!(!restored.may_exceed(&Label::Internal));
+    check(&restored);
+}
+
+#[test]
+fn bounded_argument_join_matches_independent_walks_across_staged_graphs() {
+    let mut config = test_quickjs_config();
+    config.max_registers = 2;
+    let mut core = InterpreterCore::new(config, "test-graph-join");
+    let shared = core.alloc_object_with_prototype(None).unwrap();
+    let left = core
+        .alloc_object_with_properties(&[("shared", Value::Object(shared))])
+        .unwrap();
+    let right = core
+        .alloc_object_with_properties(&[("other", Value::Object(shared))])
+        .unwrap();
+    core.set_object_property(shared, "cycle".into(), Value::Object(left))
+        .unwrap();
+    let unrelated = core.alloc_object_with_prototype(None).unwrap();
+    core.join_direct_object_mutation_label(shared, &Label::Internal)
+        .unwrap();
+    core.write_reg_with_label(0, Value::Object(left), Label::Internal)
+        .unwrap();
+    core.write_reg(1, Value::Object(shared)).unwrap();
+    let depth = core.install_argument_overflow(
+        vec![Value::Object(right), Value::Object(left)],
+        vec![Label::Public, Label::Internal],
+        0,
+    );
+    let range = RegRange { start: 0, count: 4 };
+    let check = |core: &InterpreterCore, expected: &Label| {
+        let mut reference = core.clone_active_execution_context_label().unwrap();
+        for reg in 0..range.count {
+            let value = core.read_reg(reg).unwrap();
+            reference = reference
+                .join(core.get_register_label(reg).unwrap())
+                .join(&core.process_dynamic_value_label(&value, &mut BTreeSet::new()));
+        }
+        assert_eq!(&reference, expected);
+        assert_eq!(
+            core.join_arg_range_with_object_mutation_label(range)
+                .unwrap(),
+            reference
+        );
+    };
+    assert!(!core.dynamic_labels_may_exceed(&Label::Internal));
+    check(&core, &Label::Internal);
+    core.join_direct_object_mutation_label(unrelated, &Label::TopSecret)
+        .unwrap();
+    assert!(core.dynamic_labels_may_exceed(&Label::Internal));
+    check(&core, &Label::Internal);
+    core.join_direct_object_mutation_label(shared, &Label::Secret)
+        .unwrap();
+    check(&core, &Label::Secret);
+    for name in ["alpha", "zeta"] {
+        let label = Label::Custom {
+            level: 3,
+            name: name.into(),
+        };
+        core.join_direct_object_mutation_label(right, &label)
+            .unwrap();
+        check(&core, &label);
+    }
+    core.restore_argument_overflow(depth);
+    core.push_callee_pc_label(Label::TopSecret);
+    assert!(matches!(
+        core.join_arg_range_with_object_mutation_label(range),
+        Err(InterpreterError::RegisterOutOfBounds {
+            register: 2,
+            max: 2
+        })
+    ));
+}
+
+#[test]
+fn bounded_property_copy_rechecks_backing_storage_for_each_source() {
+    let mut core = quickjs_test_core();
+    let bytes = core.alloc_buffer_from_bytes(b"abcd").unwrap();
+    let backing = core.array_buffer_id_for_object(bytes).unwrap();
+    let alias = core.alloc_buffer_view_object(backing, 1, 2).unwrap();
+    let inner = core
+        .alloc_object_with_properties(&[("view", Value::Object(alias))])
+        .unwrap();
+    let source = core
+        .alloc_object_with_properties(&[("payload", Value::Object(inner))])
+        .unwrap();
+    core.join_direct_object_mutation_label(inner, &Label::Internal)
+        .unwrap();
+    let key = RuntimePropertyKey::String("payload".into());
+    for (write, expected) in [
+        (None, Label::Internal),
+        (Some(Label::Secret), Label::Secret),
+    ] {
+        if let Some(label) = write {
+            core.join_binary_storage_label(bytes, &label).unwrap();
+            assert!(core.dynamic_labels_may_exceed(&Label::Internal));
+        } else {
+            assert!(!core.dynamic_labels_may_exceed(&Label::Internal));
+        }
+        let target = core.alloc_object_with_prototype(None).unwrap();
+        core.copy_data_properties_with_label(
+            None,
+            target,
+            Value::Object(source),
+            &BTreeSet::new(),
+            false,
+            &Label::Internal,
+        )
+        .unwrap();
+        assert_eq!(core.runtime_property_label(target, &key), expected);
+        assert_eq!(
+            core.heap[target.0 as usize].properties.get("payload"),
+            Some(&Value::Object(inner))
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
 fn bigint_load_preflights_instruction_clone_and_arc_bd_aw8td() {
     let digits = "9".repeat(512);
     let module = test_module(vec![

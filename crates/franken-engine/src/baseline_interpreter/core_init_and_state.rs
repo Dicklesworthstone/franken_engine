@@ -16,9 +16,29 @@ type MutationLabelHit = (ObjectId, Option<&'static Label>);
 pub(super) struct ObjectMutationLabels {
     entries: BTreeMap<ObjectId, Label>,
     recent: [Cell<Option<MutationLabelHit>>; 32],
+    // Upper bound on *named* labels only. None makes no claim. A removal
+    // or replacement can leave this too high until the next collection.
+    // Like recent, this derived information never participates in a seed.
+    named_ceiling: Option<u32>,
 }
 
 impl ObjectMutationLabels {
+    fn extend_ceiling(level: u32, label: &Label) -> Option<u32> {
+        // A custom name can win a tie even at level zero.
+        if matches!(label, Label::Custom { .. }) {
+            return None;
+        }
+        Some(level.max(label.level()))
+    }
+
+    #[inline]
+    pub(super) fn may_exceed(&self, joined: &Label) -> bool {
+        !self.entries.is_empty()
+            && self
+                .named_ceiling
+                .is_none_or(|level| level > joined.level())
+    }
+
     #[inline]
     fn slot(&self, id: ObjectId) -> &Cell<Option<MutationLabelHit>> {
         &self.recent[id.0 as usize % self.recent.len()]
@@ -56,6 +76,12 @@ impl ObjectMutationLabels {
 
     pub(super) fn insert(&mut self, id: ObjectId, label: Label) -> Option<Label> {
         self.slot(id).set(None);
+        let bound = if self.entries.is_empty() {
+            Some(0)
+        } else {
+            self.named_ceiling
+        };
+        self.named_ceiling = bound.and_then(|level| Self::extend_ceiling(level, &label));
         self.entries.insert(id, label)
     }
 
@@ -70,9 +96,18 @@ impl ObjectMutationLabels {
         Some(entry)
     }
 
-    pub(super) fn retain(&mut self, keep: impl FnMut(&ObjectId, &mut Label) -> bool) {
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&ObjectId, &mut Label) -> bool) {
         self.recent.fill_with(Cell::default);
-        self.entries.retain(keep);
+        self.named_ceiling = None;
+        let mut ceiling = Some(0);
+        self.entries.retain(|id, label| {
+            let live = keep(id, label);
+            if live {
+                ceiling = ceiling.and_then(|level| Self::extend_ceiling(level, label));
+            }
+            live
+        });
+        self.named_ceiling = ceiling;
     }
 
     pub(super) fn snapshot(&self) -> BTreeMap<ObjectId, Label> {
@@ -83,6 +118,7 @@ impl ObjectMutationLabels {
 impl From<BTreeMap<ObjectId, Label>> for ObjectMutationLabels {
     fn from(entries: BTreeMap<ObjectId, Label>) -> Self {
         Self {
+            named_ceiling: entries.values().try_fold(0, Self::extend_ceiling),
             entries,
             ..Self::default()
         }
@@ -1847,6 +1883,7 @@ impl InterpreterCore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn process_dynamic_value_label(
         &self,
         value: &Value,
@@ -1869,6 +1906,18 @@ impl InterpreterCore {
             || self.heap.may_have_labeled_storage()
     }
 
+    // Only the result of a join can use this proof. A caller that needs
+    // visited identities, or the dynamic label itself, must still walk.
+    // Every contribution to process_dynamic_value_label_ref is covered:
+    // mutations by the named ceiling, backing stores and host slots by the
+    // heap barrier. Crypto state always takes the full path.
+    #[inline]
+    pub(super) fn dynamic_labels_may_exceed(&self, joined: &Label) -> bool {
+        self.object_mutation_labels.may_exceed(joined)
+            || !self.crypto_objects.is_empty()
+            || self.heap.may_have_labeled_storage()
+    }
+
     /// Only for joins where an absent contribution means Public. Recheck
     /// the live heap on each use, including after any guest getter or setter.
     /// Callers observing visited identities still use the full traversal.
@@ -1884,11 +1933,10 @@ impl InterpreterCore {
         &self,
         args: RegRange,
     ) -> Result<Label, InterpreterError> {
-        let mut label = self.clone_active_execution_context_label()?;
-        // No guest code runs between arguments. If no dynamic label can
-        // contribute, joining Public would leave the register/context join
-        // unchanged, even for Custom labels at level zero.
-        let walk = self.may_have_dynamic_argument_labels();
+        let context = self.clone_active_execution_context_label()?;
+        let mut winner = &context;
+        // Validate every argument, including both halves of staged values,
+        // even when the execution context already dominates the whole heap.
         for offset in 0..args.count {
             let register =
                 args.start
@@ -1897,16 +1945,33 @@ impl InterpreterCore {
                         register: args.start,
                         max: self.config.max_registers,
                     })?;
-            // The label lookup also validates both halves of an overflow
-            // argument. In-range value reads are infallible, so on the
-            // public path no argument value needs to be cloned.
-            label = label.join(self.get_register_label(register)?);
-            if walk {
-                let value = self.read_reg(register)?;
-                label = label.join(&self.process_dynamic_value_label(&value, &mut BTreeSet::new()));
+            let label = self.get_register_label(register)?;
+            if label > winner {
+                winner = label;
             }
         }
-        Ok(label)
+        if self.dynamic_labels_may_exceed(winner) {
+            // This join has no guest effects. The labels of any shared
+            // subgraph already contributed to the same maximum, so visit
+            // them once, even across argument and overflow boundaries.
+            let mut visited = BTreeSet::new();
+            for offset in 0..args.count {
+                let value = self.read_reg_ref(args.start + offset)?;
+                if let Some(label) = self.process_dynamic_value_label_ref(value, &mut visited)
+                    && label > winner
+                {
+                    winner = label;
+                    if !self.dynamic_labels_may_exceed(winner) {
+                        break;
+                    }
+                }
+            }
+        }
+        if std::ptr::eq(winner, &context) {
+            Ok(context)
+        } else {
+            Ok(winner.clone())
+        }
     }
 
     pub(super) fn process_string_argument(

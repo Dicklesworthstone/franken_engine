@@ -7374,6 +7374,16 @@ mod configured_evidence_tests {
             .unwrap();
         assert_eq!(effects.len(), 1);
         assert_eq!(effects[0][0]["kind"], "fs_read");
+        let expected: FailedExecutionReplayContext =
+            serde_json::from_value(input["execution"].clone()).unwrap();
+        let mut different = expected.clone();
+        different.ir3_hash = ContentHash::compute(b"other compilation");
+        different.instructions_executed += 3;
+        different.host_effect_transcript.clear();
+        assert_eq!(
+            failure_prefix_detail(&expected, &different),
+            "re-executed failure prefix differs in IR3 hash, instruction count, host effects"
+        );
         let audit = &mut input["ifc_flow_audit"];
         assert_eq!(audit["at_capacity"], false);
         let denied = audit["entries"].as_array_mut().unwrap().last_mut().unwrap();
@@ -15661,6 +15671,48 @@ fn authenticate_run_report_evidence(
         .map_err(|error| format!("run evidence authentication failed before re-execution: {error}"))
 }
 
+// An incompatible compilation can produce exactly the same terminal error
+// and host effects. Name the divergent fields without echoing private data.
+fn failure_prefix_detail(
+    expected: &FailedExecutionReplayContext,
+    actual: &FailedExecutionReplayContext,
+) -> String {
+    let fields = [
+        ("IR3 hash", actual.ir3_hash != expected.ir3_hash),
+        ("error", actual.error != expected.error),
+        (
+            "instruction count",
+            actual.instructions_executed != expected.instructions_executed,
+        ),
+        (
+            "console",
+            actual.console_output != expected.console_output
+                || actual.dropped_console_entries != expected.dropped_console_entries,
+        ),
+        (
+            "randomness",
+            actual.randomness_transcript != expected.randomness_transcript,
+        ),
+        (
+            "modules",
+            actual.imported_module_hashes != expected.imported_module_hashes
+                || actual.delivered_modules != expected.delivered_modules,
+        ),
+        (
+            "host effects",
+            actual.host_effect_transcript != expected.host_effect_transcript,
+        ),
+    ];
+    let changed: Vec<_> = fields
+        .into_iter()
+        .filter_map(|(name, differs)| differs.then_some(name))
+        .collect();
+    format!(
+        "re-executed failure prefix differs in {}",
+        changed.join(", ")
+    )
+}
+
 fn execute_failed_run_report_replay(
     args: ReplayArgs,
     report: ReplayableFailedRunReport,
@@ -15910,9 +15962,7 @@ fn execute_failed_run_report_replay(
                         execution_content_match = Some(actual == expected);
                         replayed_events = actual.randomness_transcript.events.len() as u64;
                         if actual != expected {
-                            divergences.push(
-                                "re-executed failure prefix differs from the recorded error, instructions, console, randomness, modules or host effects".to_string(),
-                            );
+                            divergences.push(failure_prefix_detail(expected, actual));
                         }
                     }
                     None => divergences.push(format!(

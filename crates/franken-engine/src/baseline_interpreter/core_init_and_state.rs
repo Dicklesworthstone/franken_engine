@@ -4186,13 +4186,6 @@ impl InterpreterCore {
             return Ok(result);
         }
         let args_label = self.join_arg_range_label(args)?;
-        let filesystem_result_label =
-            hostcall_result_contract(capability).result_label(&args_label, None);
-        let filesystem_exception_label = match self.filesystem_exception_provenance() {
-            HostIoExceptionProvenance::ProviderInternal => Label::Internal,
-            HostIoExceptionProvenance::Unknown => Label::TopSecret,
-        }
-        .join(&args_label);
         let mut raw_args = Vec::with_capacity(args.count as usize);
         for offset in 0..args.count {
             raw_args.push(self.read_reg(args.start + offset)?);
@@ -4328,6 +4321,24 @@ impl InterpreterCore {
         let Some(provider) = self.host_io.clone() else {
             return Ok(Value::Undefined);
         };
+        // Classify content at the host boundary, independent of path spelling,
+        // aliases and encoding. Opening a descriptor does not read its bytes.
+        let content_floor = match operation {
+            FsOperation::Read | FsOperation::ReadFd => {
+                self.config.file_read_class.map(|class| class.label())
+            }
+            _ => None,
+        };
+        let filesystem_result_label =
+            hostcall_result_contract(capability).result_label(&args_label, content_floor.as_ref());
+        let mut filesystem_exception_label = match self.filesystem_exception_provenance() {
+            HostIoExceptionProvenance::ProviderInternal => Label::Internal,
+            HostIoExceptionProvenance::Unknown => Label::TopSecret,
+        }
+        .join(&args_label);
+        if let Some(floor) = &content_floor {
+            filesystem_exception_label = filesystem_exception_label.join(floor);
+        }
         let effect = create_fs_effect(operation, path, operation_arguments, content);
         // A host boundary is also a cancellation checkpoint. Check before
         // replay/recording or provider entry, so revocation preserves exactly
@@ -4414,6 +4425,9 @@ impl InterpreterCore {
                 });
             }
         };
+        // Both direct and delegated HostCalls consume this provenance. The
+        // Promise wrapper takes it before scheduling the settlement task.
+        self.join_into_pending_hostcall_result_label(content_floor)?;
         Ok(match operation {
             FsOperation::Read => {
                 // bd-1xl17.d / bd-rul7k: Node parity for `readFileSync`'s return

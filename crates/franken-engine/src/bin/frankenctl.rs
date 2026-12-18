@@ -7350,9 +7350,19 @@ mod configured_evidence_tests {
             ),
         )
         .unwrap();
-        for value in ["a", "b"] {
+        for (case, value, class, label) in [
+            ("default-a", "a", None, "Internal"),
+            ("default-b", "b", None, "Internal"),
+            ("credential-a", "a", Some("credential"), "Secret"),
+            ("credential-b", "b", Some("credential"), "Secret"),
+            ("key", "a", Some("key_material"), "TopSecret"),
+        ] {
+            if let Some(class) = class {
+                policy["metadata"] = serde_json::json!({"ifc.file_read_class": class});
+                write_json_file(&args.manifest, &policy).unwrap();
+            }
             fs::write(dir.join("root/input"), value).unwrap();
-            let trace = dir.join(format!("timing-{value}.json"));
+            let trace = dir.join(format!("timing-{case}.json"));
             args.out = Some(trace.clone());
             assert_eq!(execute_agent_sandbox(args.clone()).unwrap(), 2);
             let failure: serde_json::Value = load_json_file(&trace).unwrap();
@@ -7372,7 +7382,11 @@ mod configured_evidence_tests {
             let last = audit["entries"].as_array().unwrap().last().unwrap();
             assert_eq!(last["capability"], "net:request");
             assert_eq!(last["decision"], "Denied");
-            assert_eq!(last["source_label"], "Internal");
+            assert_eq!(last["source_label"], label);
+            assert_eq!(
+                input["agent_sandbox_manifest"]["metadata"]["ifc.file_read_class"].as_str(),
+                class
+            );
             assert_eq!(last["sink_clearance"], "Public");
             assert!(last["receipt_id"].is_null());
             fs::write(dir.join("root/input"), "offline").unwrap();
@@ -7380,7 +7394,7 @@ mod configured_evidence_tests {
                 trace,
                 compare_trace: None,
                 mode: ReplayMode::Strict,
-                out: Some(dir.join(format!("timing-replay-{value}.json"))),
+                out: Some(dir.join(format!("timing-replay-{case}.json"))),
                 fleet_trace: None,
                 evidence_trust: Some(authority.trust.clone()),
                 witness_trust: None,
@@ -9705,6 +9719,16 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         _ => None,
     };
 
+    let ifc_flow_audit = if args.ifc_audit {
+        Some(
+            orchestrator
+                .last_ifc_runtime_flow_audit()
+                .cloned()
+                .ok_or("requested IFC audit missing after sandbox execution")?,
+        )
+    } else {
+        None
+    };
     drop(orchestrator);
     let ir4_witness_hash = result.ir4_witness.content_hash().to_hex();
     let unsigned_execution_content = UnsignedExecutionContent {
@@ -9734,11 +9758,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         commonjs_entry: false,
         profile_execution: false,
         json_parse_probe: None,
-        ifc_flow_audit: if args.ifc_audit {
-            orchestrator.last_ifc_runtime_flow_audit().cloned()
-        } else {
-            None
-        },
+        ifc_flow_audit,
         safe_mode: false,
         witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
         module_root: package.module_root.clone(),

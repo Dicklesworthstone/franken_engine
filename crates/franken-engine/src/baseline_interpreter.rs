@@ -17292,6 +17292,10 @@ pub struct InterpreterConfig {
     /// so generated code can never escalate to `Console` or `Timer` (bd-11ua).
     #[serde(default)]
     pub restrict_codegen_to_caller_grants: bool,
+    /// Optional additional floor for file payloads, including descriptor
+    /// reads. It cannot change a sink clearance or grant a capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_read_class: Option<crate::ifc_artifacts::ProtectedFileClass>,
     /// Optional explicit IFC flow policy enforced at runtime sink checks.
     #[serde(default)]
     pub ifc_flow_policy: Option<crate::ifc_artifacts::FlowPolicy>,
@@ -17340,6 +17344,7 @@ impl PartialEq for InterpreterConfig {
             && self.process_shape_read_allowed == other.process_shape_read_allowed
             && self.disallow_dynamic_codegen == other.disallow_dynamic_codegen
             && self.restrict_codegen_to_caller_grants == other.restrict_codegen_to_caller_grants
+            && self.file_read_class == other.file_read_class
             && self.ifc_flow_policy == other.ifc_flow_policy
             && self.declassification_receipts == other.declassification_receipts
             && self.trusted_declassification_authorizers
@@ -17376,6 +17381,7 @@ impl InterpreterConfig {
             process_shape_read_allowed: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
+            file_read_class: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -17412,6 +17418,7 @@ impl InterpreterConfig {
             process_shape_read_allowed: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
+            file_read_class: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -17454,6 +17461,7 @@ impl InterpreterConfig {
             process_shape_read_allowed: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
+            file_read_class: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -17496,6 +17504,7 @@ impl InterpreterConfig {
             process_shape_read_allowed: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
+            file_read_class: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),

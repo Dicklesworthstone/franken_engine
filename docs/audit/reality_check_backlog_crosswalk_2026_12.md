@@ -1,4 +1,4 @@
-# FrankenEngine release readiness and work across five epics
+# FrankenEngine release readiness and overlapping work
 
 - **Consumer:** `scripts/e2e/p8_offline_demos_and_graph_audit.sh` and operators triaging `br ready` across overlapping 2026 reality-check epics.
 - **Defect Class Justifying This Crosswalk:** Five concurrent reality-check / bridge epics (`tu32j`, `g2vrp`, `9vouw`, `ls9oh`, `kbhh6`) overlapped on CI migration, CLI portability, claim recertification, and Tier-I/B performance, while `259` `BRIDGE` child tasks were deferred without explicit re-entry gates.
@@ -221,6 +221,24 @@ the exclusion names `Promise.try` and `Promise.withResolvers`. All 18
 expand twice. Also review `import-defer` (218 files), `upsert` (64),
 `await-dictionary` (37) and `immutable-arraybuffer` (12). Name similarity
 is a review aid. It cannot authorize exclusions.
+
+**The metadata audit failed on the available runner.** At `b6be78afa`
+the pin `d0c1b4555b03dd404873fd6422a4b5da00136500` contained
+53,449 JS files under `test/`, including 275 `_FIXTURE` files.
+The metadata denominator is **53,174**, distinct from the ES2020
+selection and the historical 47,157. The extractor takes the suite root
+as its argument and streams JSONL to stdout.
+
+Run `python3 scripts/audit_test262_yaml_differential.py --runner-bin target_track_g/debug/franken_test262_runner --suite-root "$SUITE"`
+with `SUITE` set to the verified pin. The debug executable with SHA-256
+`5c3e1efb2390411dcaf0dc121580fb74a6267ffa3351e7133b509783bba5d437`
+returned all 53,174 IDs. The audit exited 1 with 53,174 discrepant rows
+and zero parser errors, invalid rows or missing IDs. A second extraction
+found that every row omitted both `source_sha256` and `esid`. The
+remaining fields matched the Python comparison. The checked-in
+`run_extract_metadata_jsonl` already emits both fields. The binary's build
+revision was unknown. Have `.7–8` repeat the complete audit on the
+identified installed helper. Preserve the requirement for zero discrepancies.
 
 Use four independent cross-checks to prevent misleading aggregates.
 
@@ -486,6 +504,43 @@ uses a fixed `declassify.audit` sentinel with absent, approved and
 tampered receipts. Separate those executions from the Rust scenarios
 and illustrative JavaScript when evaluating `.39`.
 
+### Offline demo coverage and graph membership
+
+The P8 runner at `b6be78afa` declares ten fixed demos and adds 02 only
+when the prebuilt binary passes an mtime check. Even with 02, it lists
+**eight of the 13 README obligations**. Demos 13, 14, 16, 17 and 20
+are absent. Keep 12, 23 and 26 as additional checks. The combined set
+has 16 IDs. Verify the actual prebuilt command for each required path.
+In particular, 20 runs a checkpoint integration test and several paths
+currently need a build tool. These counts describe the scripts only.
+
+The P8 parent sets `OUT_DIR` but its child reads `OFFLINE_DEMOS_OUT_DIR`.
+It discards the child's stdout and can record a pass without checking
+the child summary. Demos 23 and 26 clear fixed output directories.
+In `.17–18` isolate every attempt, preserve prior files and require a
+matching summary and event for every ID. Check build-tool launches
+independently. A literal `cargo` command can ignore the `CARGO` variable.
+
+P8 checks for five root names. Its work description also references
+`bd-cixqu` and `bd-rc-2026-12-10-epic-jjbob`. For `.17–18` reconcile
+the union by following `parent-child` edges independently of blockers.
+At `b6be78afa` these seven roots had 1,418 unique descendants excluding
+the roots, including 313 open, 62 in progress, 262 deferred and 781 closed.
+
+| Root | Direct children | All descendants | Non-closed descendants |
+| --- | ---: | ---: | ---: |
+| `bd-cixqu` | 49 | 273 | 4 |
+| `bd-9vouw` | 545 | 546 | 69 |
+| `bd-rc-2026-11-11-epic-g2vrp` | 25 | 25 | 14 |
+| `bd-rc-2026-12-10-epic-jjbob` | 19 | 19 | 5 |
+| `bd-performance-conformance-bridge-tu32j` | 27 | 465 | 455 |
+| `bd-rc-2026-12-14-bridge-kbhh6` | 54 | 54 | 54 |
+| `bd-rc-1212-ls9oh` | 36 | 36 | 36 |
+
+Searching by `bd-9vouw.` alone finds 538 descendants. The eight with
+independent IDs remain in scope. Keep the historical five-root table
+below separate. Membership alone gives no execution or closure credit.
+
 ### Paired execution and resource limits
 
 **Start `kbhh6.38` alongside `.28`.** One checks what a receiver can
@@ -546,12 +601,31 @@ only. Recalibrate the limits on fresh builds. Harmless test bytes do not
 establish a runtime `Public` label, a protected-input leak or a security
 guarantee.
 
-The repeat checked all 33 signed file reads and matched successful
+**The original control has a second observable difference.** At the
+default budget, A completed with `undefined` and B with `3`. A receiver
+with access to the result could distinguish them despite the same log.
+Keep that control for `.41`. For `.43` append a space, `0;` and a
+newline after the loop's closing brace. Both successful runs now return
+`0` and still log `same`. At the default budget A/B/A executed
+34/54/34 instructions. At 44 the exits were still 0/2/0.
+
+The additional program ran A/B/A at the default and at
+33, 34, 35, 44, 53, 54 and 55 instructions. All 24 strict replays
+completed, including seven expected budget failures. The two sets
+total 57 runs with 14 expected failures. Input bytes and host roots
+vary across these synthetic runs. No protected-flow inference follows.
+
+The repeat checked all 57 signed file reads and matched successful
 console output to `replay.replay_input.unsigned_execution_content`.
 For a committed failure, inspect `replay_input.execution` including the
 error and prefix. The replay counters here count randomness events.
-They stayed zero even with a read and a log. Require explicit dropped
-entry counts and independent channel completeness for qualification.
+They stayed zero even with a read and a log. Check the explicit outer
+success and committed failure drop counts. The signed inner success
+object `UnsignedExecutionContent` intentionally omits a zero count.
+Accept that representation only under the matching schema with an
+authenticated input, explicit outer zero and independent reconciliation.
+Hold any required observation with a missing outer count, an inconsistent
+count or a dropped entry.
 The installed sandbox generated its own signing authority. `.53` must
 carry the configured signer through both outcomes before `.39` can
 authenticate the producer against an independently provisioned pin.
@@ -634,6 +708,13 @@ decision protocol requires exactly seven ordered programs, three warmups,
 `release-perf` build and one-CPU affinity. It contains neither JSON case.
 Keep the 35-case dispatch diagnostic and all its per-case targets separate.
 
+On CPU 0 a fresh one-warmup, three-sample probe of the two JSON cases
+and a separate probe of the seven required cases both exited 0.
+Only the latter met the corpus identity check. The observations matched
+in 2/2 and 7/7 cases respectively, with **0/2 and 0/7 admitted**.
+Both returned `degraded`. The samples and build failed the decision
+requirements. Inspect those checks even when the process succeeds.
+
 **Forced Tier R can still copy watched JSON.** It removes the compact
 plan. Both arms can enter the shared parse builtin. Profiling disables
 watched copying and safe mode can change the lane. For `.49–50` compare
@@ -671,6 +752,23 @@ the 1% threshold of 100. Every resample gives speedup 6. This is a
 lower bound on false wins for this synthetic distribution using the
 source formula. No comparison against a live runtime follows.
 
+**The existing short tests also conflict with the stated null.**
+Applying the recurrence to the exact 40-pair win vector in
+`gro_eprocess_verifies_3_5x_live_win_and_blocks_regression` gives
+`E ≈ 14.84954`. Its assertion requires at least 20. This is a calculation
+from source, pending reproduction under pinned Rust.
+
+For each 40-pair unit and 24-pair integration vector, independently use
+its prescribed pair at each position with probability 0.94. Otherwise
+use `(1000, 131072000)` ns for wins and the reversed pair for regressions.
+With the specified win targets and regression boundary 1, the conditional
+mean of the tested log increment is negative at every position. Yet the
+exact prescribed paths occur with probability `0.94^40 ≈ 8.42%` or
+`0.94^24 ≈ 22.65%`. A deterministic test required to declare those
+outcomes cannot meet a 5% bound over this null. Retain the vectors.
+Resolve sample size and support assumptions before any gate change.
+Publish the old and new decisions and keep unsupported cases open.
+
 `.54` must repair and independently validate the test before `.13–14`
 use it. Keep the original raw weighted log ratio, report the assumptions
 and the old and new decisions, and evaluate paired BCa intervals at
@@ -689,6 +787,11 @@ The review at `9787f3b45` added `.53` and `.54`, extended 22 tasks
 and added five blocking links. There were 5,349 records, 377 open,
 148 in progress, one blocked, 272 deferred and 4,551 closed. The two
 new tasks raised the ready count to 76. No prior status changed.
+
+The subsequent review connects `.13` to the JSON attribution in `.49`,
+`.14` to the independent eager controls in `.50` and `.43` to the
+configured signing path in `.53`. These three prerequisites can start
+immediately. None requires the deferred Tier O experiments.
 
 ### What qualifies as progress beyond the demos
 
@@ -744,7 +847,7 @@ deferred status.
 The `259` deferred `bd-performance-conformance-bridge-tu32j.*` tasks remain deferred until ALL four prerequisite gates pass at a single revision:
 1. **Packaging & Portability Gate (`kbhh6.1/.2` closed):** Relocated `frankenctl` + sibling binaries pass `--build-fingerprint` skew checks with `0` production `CARGO_MANIFEST_DIR` sites.
 2. **Constitutional `/dsr` Truth Gate (`kbhh6.5/.6` closed):** `dsr repos validate` clean (`workflow: null`) and M6 covered-cone verifier passes with `0` tampered locks.
-3. **Test262 Monotonic Ratchet Gate (`kbhh6.7/.8` closed):** Packaged `frankenctl test test262` passes `6/6`, 53k-file `pyyaml` differential audit reports `0` discrepancies, and `run_test262_ratchet_gate.sh` guards the ES2020 pass set.
+3. **Test262 Monotonic Ratchet Gate (`kbhh6.7/.8` closed)** requires `6/6` packaged tests, exact coverage and zero discrepancies on all 53,174 non-fixture JS metadata rows at this pin, and protection of the ES2020 pass set by `run_test262_ratchet_gate.sh`.
 4. **Same-Invocation Incumbent Perf Baseline (`kbhh6.13/.14` closed):** `35/35` benchmarks execute exact-match against live Node and Bun in the same invocation with zero Tier-I regressions (`<1.0x` vs Tier-R).
 
 After Gates 1–4 pass, retain the authorized wave order of ES2020

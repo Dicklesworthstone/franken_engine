@@ -10569,7 +10569,9 @@ const fn root_cell_slot((scope, binding): CanonicalCell) -> Option<usize> {
 #[derive(Default)]
 pub(super) struct CellLabels {
     root: Vec<Option<Label>>,
-    sparse: BTreeMap<CanonicalCell, Label>,
+    // Lookup only. The simulator follows IR order and the alias adjacency
+    // lists, never the order of the buckets or the process hash seed.
+    sparse: std::collections::HashMap<CanonicalCell, Label>,
 }
 
 impl CellLabels {
@@ -10600,7 +10602,11 @@ impl CellLabels {
 
     #[cfg(test)]
     pub(super) fn ordered(&self) -> BTreeMap<CanonicalCell, Label> {
-        let mut all = self.sparse.clone();
+        let mut all: BTreeMap<_, _> = self
+            .sparse
+            .iter()
+            .map(|(&cell, label)| (cell, label.clone()))
+            .collect();
         for (binding, slot) in self.root.iter().enumerate() {
             if let Some(label) = slot {
                 assert!(all.insert((0, binding as u32), label.clone()).is_none());
@@ -10621,10 +10627,10 @@ pub(super) struct CellAliasGraph {
     // Keep these lookups direct without allocating by an untrusted ID.
     // Only the indexes are split: all traversals still follow insertion order.
     root_ids: Vec<Option<u32>>,
-    sparse_ids: BTreeMap<CanonicalCell, u32>,
+    sparse_ids: std::collections::HashMap<CanonicalCell, u32>,
     id_to_cell: Vec<CanonicalCell>,
     edge_rows: Vec<u128>,
-    sparse_edges: BTreeSet<(u32, u32)>,
+    sparse_edges: std::collections::HashSet<(u32, u32)>,
     contains: Vec<Vec<u32>>,
     contained_by: Vec<Vec<u32>>,
     /// Downward-closed monotonic propagation floor: when
@@ -10668,8 +10674,8 @@ impl CellAliasGraph {
             id
         } else {
             match self.sparse_ids.entry(cell) {
-                std::collections::btree_map::Entry::Occupied(entry) => return *entry.get(),
-                std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(next_id()),
+                std::collections::hash_map::Entry::Occupied(entry) => return *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(next_id()),
             }
         };
         self.id_to_cell.push(cell);
@@ -21358,6 +21364,54 @@ mod cell_alias_graph_tests {
         assert_eq!(graph.contains, forward);
         assert_eq!(graph.contained_by, reverse);
         assert_eq!(graph.id_to_cell, cells);
+    }
+
+    #[test]
+    fn sparse_cell_growth_keeps_directed_visit_order_and_mutation_floors() {
+        let parent = (usize::MAX, u32::MAX);
+        let external = (0, 5);
+        let mut expected = vec![parent];
+        expected.extend((0..513_u32).map(|id| (3 + id as usize % 5, u32::MAX - id * 103)));
+        expected.push(external);
+        let root = BTreeSet::from([parent]);
+        let empty = BTreeSet::new();
+        // Change growth and rehash points while the same cells cross the
+        // dense limit. The reverse arc goes up to the external observer.
+        for capacity in [0, 29, 1_024] {
+            let mut labels = CellLabels::default();
+            let mut graph = CellAliasGraph::default();
+            labels.sparse.reserve(capacity);
+            graph.sparse_edges.reserve(capacity);
+            graph.sparse_ids.reserve(capacity);
+            for &child in &expected[1..expected.len() - 1] {
+                assert!(join_cell_label(&mut labels, child, &Label::Internal));
+                assert!(graph.add_contains(parent, child, &labels));
+            }
+            assert!(graph.add_contains(external, expected[11], &labels));
+            for &child in expected[1..expected.len() - 1].iter().rev() {
+                assert!(!graph.add_contains(parent, child, &labels));
+            }
+            let mut visits = Vec::new();
+            assert!(!graph.reachable_for_mutation_any(&root, &empty, |cell| {
+                visits.push(cell);
+                false
+            }));
+            assert_eq!(visits, expected);
+            let secret = Label::Custom {
+                name: "restricted".to_owned(),
+                level: 8,
+            };
+            assert!(graph.taint_mutated_pair(&root, &empty, &secret, &mut labels));
+            assert!(!graph.taint_mutated_pair(&root, &empty, &secret, &mut labels));
+            assert_eq!(
+                labels.ordered(),
+                expected
+                    .iter()
+                    .map(|&cell| (cell, secret.clone()))
+                    .collect()
+            );
+            assert_eq!(labels.get(&(0, u32::MAX)), None);
+        }
     }
 
     #[test]

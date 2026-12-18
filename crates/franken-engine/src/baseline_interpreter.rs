@@ -99,6 +99,7 @@ mod intl_segmenter;
 mod iterator_helpers;
 mod json_module;
 mod json_parse;
+pub use json_parse::{JsonParseMode, JsonParseProbe};
 mod json_stringify;
 mod legacy_regexp;
 mod module_integrity;

@@ -19,7 +19,7 @@ use frankenengine_engine::authority_footprint::{
     AuthorityFootprintReport, CheckOutcome, analyze_authority_footprint,
 };
 use frankenengine_engine::baseline_interpreter::{
-    ConsoleEntry, InterpreterConfig, InterpreterError,
+    ConsoleEntry, InterpreterConfig, InterpreterError, JsonParseMode, JsonParseProbe,
 };
 use frankenengine_engine::behavioral_diff::{
     BehavioralDiffOutcome, BehavioralDiffReport, diff_package_behavior,
@@ -495,6 +495,7 @@ struct RunArgs {
     /// Collect canonical Tier-R opcode/allocation telemetry in a separate
     /// unsigned file. The selected dispatch mode is retained for replay.
     emit_profile: Option<PathBuf>,
+    json_parse_mode: Option<JsonParseMode>,
     /// Optional starting virtual wall-clock epoch override (`bd-9vouw.59`).
     clock_epoch: Option<ClockEpochSelection>,
     /// Export public verification material for an operator to retain and pin
@@ -1357,6 +1358,9 @@ struct RunReplayInput {
     /// without signing wall-clock telemetry or the operator's output path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     profile_execution: bool,
+    /// Path counters are deterministic and signed with the execution choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_parse_probe: Option<JsonParseProbe>,
     /// `--safe-mode` forces deterministic Tier-R fallback and disables
     /// Compact Tier-1 / Tier-B fast paths (`bd-perf-v8-qjs-gap-closure-e3bf8.8`).
     /// Absent when false so default run reports keep byte-identical encoding.
@@ -1482,6 +1486,8 @@ struct FailedRunReplayInput {
     commonjs_entry: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     profile_execution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_parse_probe: Option<JsonParseProbe>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     safe_mode: bool,
     #[serde(default, skip_serializing_if = "is_canonical_witness_mode")]
@@ -3425,6 +3431,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut emit_trace: Option<PathBuf> = None;
     let mut emit_guardplane_latency: Option<PathBuf> = None;
     let mut emit_profile: Option<PathBuf> = None;
+    let mut json_parse_mode = None;
     let mut clock_epoch: Option<ClockEpochSelection> = None;
     let mut emit_evidence_trust: Option<PathBuf> = None;
     let mut signing = EvidenceSigningFlags::default();
@@ -3548,6 +3555,18 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
             "--emit-profile" => {
                 emit_profile = Some(PathBuf::from(next_arg(args, &mut index, "--emit-profile")?));
             }
+            "--json-parse-mode" => {
+                if json_parse_mode.is_some() {
+                    return Err("--json-parse-mode may be specified only once".to_string());
+                }
+                json_parse_mode = Some(
+                    match next_arg(args, &mut index, "--json-parse-mode")?.as_str() {
+                        "eager" => JsonParseMode::Eager,
+                        "watched" => JsonParseMode::Watched,
+                        _ => return Err("--json-parse-mode expects eager or watched".to_string()),
+                    },
+                );
+            }
             "--safe-mode" => {
                 safe_mode = true;
             }
@@ -3592,6 +3611,12 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     }
 
     let input = input.ok_or_else(|| "run requires --input <path>".to_string())?;
+    if json_parse_mode.is_some() && emit_profile.is_some() {
+        return Err(
+            "--emit-profile disables watched copies and cannot be combined with --json-parse-mode"
+                .to_string(),
+        );
+    }
     let extension_id =
         extension_id.ok_or_else(|| "run requires --extension-id <id>".to_string())?;
     let witness_trust = parse_witness_trust_args(
@@ -3633,6 +3658,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
         emit_trace,
         emit_guardplane_latency,
         emit_profile,
+        json_parse_mode,
         clock_epoch,
         emit_evidence_trust,
         evidence_authority,
@@ -8213,7 +8239,9 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     if let Some(ingress) = data_contract_ingress.as_ref() {
         orchestrator.set_data_contract_ingress(ingress.clone());
     }
-    let result = match orchestrator.execute(&package) {
+    let (execution, json_parse_probe) =
+        JsonParseProbe::measure(args.json_parse_mode, || orchestrator.execute(&package));
+    let result = match execution {
         Ok(result) => result,
         Err(error) => {
             let failed_ctx = FailedRunEmitContext {
@@ -8225,6 +8253,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
                 overrides: args.overrides,
                 commonjs_entry: args.commonjs_entry,
                 profile_execution: args.emit_profile.is_some(),
+                json_parse_probe,
                 safe_mode: args.safe_mode,
                 witness_mode: args.witness_mode,
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
@@ -8383,6 +8412,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         overrides: args.overrides,
         commonjs_entry: args.commonjs_entry,
         profile_execution: args.emit_profile.is_some(),
+        json_parse_probe,
         safe_mode: args.safe_mode,
         witness_mode: args.witness_mode,
         module_root,
@@ -8560,6 +8590,75 @@ mod run_profile_tests {
         replay.trace = tampered;
         let error = execute_replay(replay).expect_err("dispatch mode must be authenticated");
         assert!(error.contains("signed replay input rejected"), "{error}");
+    }
+
+    #[test]
+    fn json_parse_control_rejects_conflicting_or_ambiguous_modes() {
+        let run = [
+            "--input",
+            "guest.js",
+            "--extension-id",
+            "json",
+            "--json-parse-mode",
+        ];
+        for suffix in [
+            &["other"][..],
+            &["eager", "--json-parse-mode", "watched"],
+            &["watched", "--emit-profile", "unsigned.json"],
+        ] {
+            let args = run
+                .into_iter()
+                .chain(suffix.iter().copied())
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert!(parse_run_command(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn json_parse_path_is_signed_and_rechecked_after_success_and_failure() {
+        let body = "const t=JSON.stringify({v:1,pad:'q'.repeat(1024)});\
+            const a=JSON.parse(t);const b=JSON.parse(t);a.v=2;console.log(a!==b,a.v,b.v);";
+        for (ending, exit) in [("", 0), ("throw 'after parse';", 2)] {
+            let mut observed = None;
+            for mode in [JsonParseMode::Eager, JsonParseMode::Watched] {
+                let mut fixture = fixture(&format!("{body}{ending}"), "script");
+                fixture.args.emit_profile = None;
+                fixture.args.json_parse_mode = Some(mode);
+                assert_eq!(execute_run(fixture.args.clone()).expect("execute"), exit);
+                let mut report: serde_json::Value =
+                    load_json_file(&fixture.report).expect("report");
+                let input = &report["replay_input"];
+                let probe: JsonParseProbe =
+                    serde_json::from_value(input["json_parse_probe"].clone()).expect("counters");
+                assert_eq!(probe.mode, mode);
+                assert_eq!((probe.calls, probe.container_attempts), (2, 2));
+                assert_eq!(
+                    probe.copied_trees,
+                    u64::from(mode == JsonParseMode::Watched)
+                );
+                let content = if exit == 0 {
+                    &input["unsigned_execution_content"]
+                } else {
+                    &input["execution"]
+                };
+                assert_eq!(content["console_output"][0]["message"], "true 2 1");
+                if let Some(expected) = observed.replace(content.clone()) {
+                    assert_eq!(&expected, content);
+                }
+                let mut replay = replay_args(&fixture);
+                assert_eq!(execute_replay(replay.clone()).expect("strict replay"), 0);
+                report["replay_input"]["json_parse_probe"]["copied_trees"] = 99.into();
+                let edited = fixture.directory.join("edited-count.json");
+                write_json_file(&edited, &report).expect("alter counters");
+                replay.trace = edited;
+                let error = execute_replay(replay.clone()).expect_err("authenticated counters");
+                assert!(error.contains("signed replay input"), "{error}");
+                replay.evidence_trust = None;
+                let error = execute_replay(replay).expect_err("strict recomputation");
+                assert!(error.contains("JSON parse path counts differ"), "{error}");
+            }
+        }
     }
 
     #[test]
@@ -9329,6 +9428,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 overrides: args.overrides,
                 commonjs_entry: false,
                 profile_execution: false,
+                json_parse_probe: None,
                 safe_mode: false,
                 witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
@@ -9450,6 +9550,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         overrides: args.overrides,
         commonjs_entry: false,
         profile_execution: false,
+        json_parse_probe: None,
         safe_mode: false,
         witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
         module_root: package.module_root.clone(),
@@ -11668,6 +11769,7 @@ struct FailedRunEmitContext<'a> {
     overrides: ExecutionOverrides,
     commonjs_entry: bool,
     profile_execution: bool,
+    json_parse_probe: Option<JsonParseProbe>,
     safe_mode: bool,
     witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
     emit_evidence_trust: Option<&'a Path>,
@@ -11860,6 +11962,7 @@ mod failed_run_input_compatibility_tests {
             overrides,
             commonjs_entry: true,
             profile_execution: false,
+            json_parse_probe: None,
             safe_mode: false,
             witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
             emit_evidence_trust: Some(&trust_path),
@@ -12029,6 +12132,7 @@ fn emit_orchestration_failure(
                     overrides: ctx.overrides,
                     commonjs_entry: ctx.commonjs_entry,
                     profile_execution: ctx.profile_execution,
+                    json_parse_probe: ctx.json_parse_probe,
                     safe_mode: ctx.safe_mode,
                     witness_mode: ctx.witness_mode,
                     module_root: if delivered_entry.is_some() {
@@ -15143,6 +15247,11 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
     if input.profile_execution {
         orchestrator.enable_profiling(ProfilingConfig::default());
     }
+    if input.json_parse_probe.is_some()
+        && (input.profile_execution || input.agent_sandbox_manifest.is_some())
+    {
+        return Err("JSON parse diagnostics require an unprofiled run".to_string());
+    }
     if input.safe_mode {
         orchestrator.set_safe_mode(true);
     }
@@ -15205,9 +15314,14 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
         provenance,
     ));
     orchestrator.set_host_io(replay_io.clone(), Some(replay_io));
-    let replayed = orchestrator
-        .execute(&package)
-        .map_err(|error| format!("re-execution failed: {error}"))?;
+    let (execution, probe) =
+        JsonParseProbe::measure(input.json_parse_probe.map(|p| p.mode), || {
+            orchestrator.execute(&package)
+        });
+    let replayed = execution.map_err(|error| format!("re-execution failed: {error}"))?;
+    if probe != input.json_parse_probe {
+        divergences.push("JSON parse path counts differ from the recording".to_string());
+    }
 
     let actual_unsigned = UnsignedExecutionContent {
         ir4_witness_hash: replayed.ir4_witness.content_hash().to_hex(),
@@ -15561,6 +15675,11 @@ fn execute_failed_run_report_replay(
     if input.profile_execution {
         orchestrator.enable_profiling(ProfilingConfig::default());
     }
+    if input.json_parse_probe.is_some()
+        && (input.profile_execution || input.agent_sandbox_manifest.is_some())
+    {
+        return Err("JSON parse diagnostics require an unprofiled run".to_string());
+    }
     if input.safe_mode {
         orchestrator.set_safe_mode(true);
     }
@@ -15621,15 +15740,22 @@ fn execute_failed_run_report_replay(
     let mut randomness_transcript_match = input.execution.as_ref().map(|_| false);
     let mut replayed_events = 0;
 
-    let execution = match delivered_replay {
-        Some((entry, Some(resolver))) => {
-            orchestrator.execute_resolved_entry_with_resolver(&package, &entry, resolver)
-        }
-        Some((_, None)) => {
-            return Err("delivered-module replay requires a sealed resolver".to_string());
-        }
-        None => orchestrator.execute(&package),
-    };
+    let (execution, probe) = JsonParseProbe::measure(
+        input.json_parse_probe.map(|p| p.mode),
+        || match delivered_replay {
+            Some((entry, Some(resolver))) => {
+                Ok(orchestrator.execute_resolved_entry_with_resolver(&package, &entry, resolver))
+            }
+            Some((_, None)) => {
+                Err("delivered-module replay requires a sealed resolver".to_string())
+            }
+            None => Ok(orchestrator.execute(&package)),
+        },
+    );
+    let execution = execution?;
+    if probe != input.json_parse_probe {
+        divergences.push("JSON parse path counts differ from the recorded failure".to_string());
+    }
     match execution {
         Ok(_) => {
             divergences.push(format!(
@@ -20868,6 +20994,7 @@ fn usage() -> String {
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>]",
         "      [--explain [bundle.json]] [--explain-out <bundle.json>]",
         "      [--emit-profile <profile.json>] [--safe-mode]",
+        "      [--json-parse-mode eager|watched]",
         "  frankenctl evidence init --producer-id <id> --key-out <private.seed> --trust-out <public.json> [--epoch <u64>]",
         "  frankenctl agent-sandbox --manifest <manifest.json> --input <generated.js> [--goal script|module]",
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>] [--out <report.json>]",
@@ -21241,6 +21368,12 @@ fn run_usage() -> String {
         "  these timings do not measure compact Tier-I performance. The signed",
         "  replay input retains the dispatch choice, but never the timing data.",
         "  Verified interpreter failures also export their collected prefix.",
+        "",
+        "  --json-parse-mode records deterministic JSON.parse path counters in",
+        "  replay_input.json_parse_probe. Strict replay checks the signed counts.",
+        "  eager skips watched-tree copying. watched keeps the normal copy guards.",
+        "  Both preserve lane selection and exclude --emit-profile. A watch hit",
+        "  records a matching tree. Only copied_trees counts completed copies.",
         "",
         "  --emit-evidence-trust exports only the run signer's public runtime",
         "  trust snapshot; the report prints its evidence_trust_snapshot_digest.",

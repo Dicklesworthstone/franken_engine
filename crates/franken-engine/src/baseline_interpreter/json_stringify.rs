@@ -232,6 +232,7 @@ impl Heap {
             data_work,
             cost,
         });
+        JsonParseProbe::record(|probe| probe.registrations += 1);
     }
 
     /// Only the immutable allocation passed to the successful ASCII parser
@@ -246,12 +247,21 @@ impl Heap {
         let reuse = self.json_reuse.borrow();
         let saved = reuse.0.as_ref()?;
         let parsed = saved.parsed.as_ref()?;
-        (parsed.root.object_proto == Some(object_proto)
-            && parsed.root.array_proto == Some(array_proto)
-            && parsed.root.max_string_size == max_string_size
-            && saved.text.is_owner(text)
-            && parsed.watched(self))
-        .then(|| (parsed.slots(), parsed.parse_work))
+        if parsed.root.object_proto != Some(object_proto)
+            || parsed.root.array_proto != Some(array_proto)
+            || parsed.root.max_string_size != max_string_size
+        {
+            return None;
+        }
+        if !saved.text.is_owner(text) {
+            JsonParseProbe::record(|probe| probe.owner_misses += 1);
+            return None;
+        }
+        if !parsed.watched(self) {
+            JsonParseProbe::record(|probe| probe.invalidated += 1);
+            return None;
+        }
+        Some((parsed.slots(), parsed.parse_work))
     }
 
     fn live_json_render(&self, root: PlainJsonRoot) -> Option<(JsString, u64, u64)> {
@@ -4236,6 +4246,113 @@ mod tests {
     }
 
     #[test]
+    fn json_probe_distinguishes_copy_from_lookup_and_restores_nested_scopes() {
+        use crate::baseline_interpreter::json_parse::COPIED_JSON_TREES;
+
+        let run = |mode| {
+            let mut vm = core();
+            let (_, text, _, _) = plain_copy_fixture(&mut vm, 31);
+            let first = vm.heap.len();
+            let base = vm.estimated_memory_bytes();
+            let start = vm.instructions_executed;
+            COPIED_JSON_TREES.set(0);
+            let (id, probe) = JsonParseProbe::measure(Some(mode), || parse_copy(&mut vm, &text));
+            let actual_copies = COPIED_JSON_TREES.get() as u64;
+            let probe = probe.expect("enabled");
+            let delta = (
+                vm.heap.len() - first,
+                vm.estimated_memory_bytes() - base,
+                vm.instructions_executed - start,
+            );
+            assert_eq!(id.0 as usize, first);
+            assert_eq!(delta.0, 63);
+            assert_eq!(
+                (probe.calls, probe.container_attempts, probe.registrations),
+                (1, 1, 1)
+            );
+            assert_eq!(probe.copied_trees, actual_copies);
+            if mode == JsonParseMode::Watched {
+                assert_eq!((actual_copies, probe.watch_hits), (1, 1));
+                assert_eq!(probe.copied_containers, 63);
+                assert_eq!(probe.copied_heap_bytes, delta.1);
+                // The builtin's ToString charge precedes the measured parse.
+                assert_eq!(probe.copied_work + 1, delta.2);
+            } else {
+                assert_eq!(
+                    (actual_copies, probe.watch_hits, probe.copied_work),
+                    (0, 0, 0)
+                );
+            }
+            assert_accounted(&vm);
+            delta
+        };
+        let ((), outer) = JsonParseProbe::measure(Some(JsonParseMode::Watched), || {
+            assert_eq!(run(JsonParseMode::Watched), run(JsonParseMode::Eager));
+            let mut vm = core();
+            let (_, text, _, _) = plain_copy_fixture(&mut vm, 31);
+            let (_, inner) = JsonParseProbe::measure(None, || parse_copy(&mut vm, &text));
+            assert!(inner.is_none());
+            parse_copy(&mut vm, &text);
+        });
+        assert_eq!(outer.expect("outer scope").copied_trees, 1);
+    }
+
+    #[test]
+    fn json_probe_checks_live_owner_mutation_and_scratch_before_copy_credit() {
+        let mut vm = core();
+        let (_, text, _, _) = plain_copy_fixture(&mut vm, 31);
+        let fresh = JsString::from(text.as_str().expect("ASCII"));
+        let (_, stats) = JsonParseProbe::measure(Some(JsonParseMode::Watched), || {
+            parse_copy(&mut vm, &fresh);
+        });
+        let miss = stats.expect("probe");
+        assert_eq!((miss.owner_misses, miss.copied_trees), (1, 0));
+        let original = parse_copy(&mut vm, &text);
+        let Some(Value::Object(child)) = vm.heap[original.0 as usize].properties.get_index_value(0)
+        else {
+            panic!("missing first row");
+        };
+        vm.set_object_property(child, "rate".into(), Value::Int(17))
+            .unwrap();
+        let (restored, stats) =
+            JsonParseProbe::measure(Some(JsonParseMode::Watched), || parse_copy(&mut vm, &text));
+        let miss = stats.expect("probe");
+        assert_eq!((miss.invalidated, miss.copied_trees), (1, 0));
+        assert_ne!(original, restored);
+
+        // The text and all new containers fit. The extra reservation does
+        // not, so a valid lookup must yield to the ordinary reader.
+        let limited = |mode| {
+            let mut vm = core();
+            let (_, text, _, _) = plain_copy_fixture(&mut vm, 31);
+            let base = vm.estimated_memory_bytes();
+            parse_copy(&mut vm, &text);
+            let bytes = vm.estimated_memory_bytes() - base;
+            vm.config.max_total_memory_bytes = vm.estimated_memory_bytes() + bytes + 8192;
+            vm.seed_register(0, Value::Str(text)).unwrap();
+            let (result, stats) = JsonParseProbe::measure(Some(mode), || {
+                vm.json_parse_builtin(None, RegRange { start: 0, count: 1 })
+            });
+            assert_accounted(&vm);
+            (
+                (
+                    result,
+                    vm.instructions_executed,
+                    vm.estimated_memory_bytes(),
+                    vm.heap.len(),
+                ),
+                stats.expect("probe"),
+            )
+        };
+        let (actual, miss) = limited(JsonParseMode::Watched);
+        assert_eq!(
+            (miss.watch_hits, miss.scratch_misses, miss.copied_trees),
+            (1, 1, 0)
+        );
+        assert_eq!(actual, limited(JsonParseMode::Eager).0);
+    }
+
+    #[test]
     fn plain_json_parse_copy_rebases_every_edge_and_keeps_each_result_independent() {
         use crate::baseline_interpreter::json_parse::COPIED_JSON_TREES;
 
@@ -4384,9 +4501,14 @@ mod tests {
             vm.config.cancellation_token = Some(CancellationToken::new());
             CANCEL_BEFORE_JSON_WORK.set(poll.map(|offset| start + offset));
             COPIED_JSON_TREES.set(0);
-            let result = vm.json_parse_builtin(None, RegRange { start: 0, count: 1 });
+            let (result, probe) = JsonParseProbe::measure(Some(JsonParseMode::Watched), || {
+                vm.json_parse_builtin(None, RegRange { start: 0, count: 1 })
+            });
             CANCEL_BEFORE_JSON_WORK.set(None);
             let hits = COPIED_JSON_TREES.get();
+            let probe = probe.expect("copy diagnostics");
+            assert_eq!(probe.copied_trees, hits as u64);
+            assert_eq!(probe.copied_work, probe.polled_work);
             assert_accounted(&vm);
             if result.is_err() {
                 assert_eq!(vm.heap.len(), len);

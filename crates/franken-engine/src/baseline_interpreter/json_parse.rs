@@ -12,6 +12,89 @@ mod raw_validation;
 mod reachable;
 mod records;
 
+/// Same interpreter and allocation policy in both arms. Eager skips only
+/// the watched-tree copy, leaving ordinary parsing and stringify reuse live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonParseMode {
+    Eager,
+    Watched,
+}
+
+/// Deterministic path evidence from one synchronous execution. No source
+/// bytes, pointer values, clock readings or input-derived labels are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonParseProbe {
+    pub mode: JsonParseMode,
+    pub calls: u64,
+    pub container_attempts: u64,
+    pub registrations: u64,
+    pub owner_misses: u64,
+    pub invalidated: u64,
+    pub watch_hits: u64,
+    pub scratch_misses: u64,
+    pub copied_trees: u64,
+    pub copied_containers: u64,
+    pub copied_heap_bytes: u64,
+    pub copied_work: u64,
+    pub polled_work: u64,
+}
+
+thread_local! {
+    static PARSE_PROBE: std::cell::RefCell<Option<JsonParseProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+impl JsonParseProbe {
+    /// Scope the experiment to the calling thread, including nested JS
+    /// callbacks. Restore the caller on normal return and unwind. A nested
+    /// invocation gets its own counts, even when it disables diagnostics.
+    pub fn measure<T>(mode: Option<JsonParseMode>, run: impl FnOnce() -> T) -> (T, Option<Self>) {
+        struct Restore(Option<JsonParseProbe>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PARSE_PROBE.set(self.0);
+            }
+        }
+        let _restore = Restore(PARSE_PROBE.replace(mode.map(|mode| Self {
+            mode,
+            calls: 0,
+            container_attempts: 0,
+            registrations: 0,
+            owner_misses: 0,
+            invalidated: 0,
+            watch_hits: 0,
+            scratch_misses: 0,
+            copied_trees: 0,
+            copied_containers: 0,
+            copied_heap_bytes: 0,
+            copied_work: 0,
+            polled_work: 0,
+        })));
+        let result = run();
+        (result, PARSE_PROBE.take())
+    }
+
+    #[inline]
+    pub(super) fn record(update: impl FnOnce(&mut Self)) {
+        PARSE_PROBE.with_borrow_mut(|probe| {
+            if let Some(probe) = probe {
+                update(probe);
+            }
+        });
+    }
+
+    fn allow_copy() -> bool {
+        PARSE_PROBE.with_borrow_mut(|probe| match probe {
+            Some(probe) => {
+                probe.container_attempts += 1;
+                probe.mode == JsonParseMode::Watched
+            }
+            None => true,
+        })
+    }
+}
+
 // Exercise the real token at deterministic work boundaries, including
 // checkpoints inside an unpublished parse transaction.
 #[cfg(test)]
@@ -163,6 +246,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
+        JsonParseProbe::record(|probe| probe.calls += 1);
         let input = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let reviver = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let context = self.join_arg_range_label(args)?;
@@ -245,6 +329,7 @@ impl InterpreterCore {
         let (slots, work) =
             self.heap
                 .watched_json_parse(text, prototypes, self.config.max_string_size)?;
+        JsonParseProbe::record(|probe| probe.watch_hits += 1);
         if self.profiling_data.is_some()
             || !self.pending_lazy_seeds.is_empty()
             || !self.object_mutation_labels.is_empty()
@@ -303,8 +388,10 @@ impl InterpreterCore {
         if bytes.checked_add(scratch)?
             > self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)?
         {
+            JsonParseProbe::record(|probe| probe.scratch_misses += 1);
             return None;
         }
+        let copied_bytes = bytes - self.estimated_memory_bytes;
         for index in slots {
             if self
                 .config
@@ -344,6 +431,15 @@ impl InterpreterCore {
         }
         #[cfg(test)]
         COPIED_JSON_TREES.set(COPIED_JSON_TREES.get() + 1);
+        JsonParseProbe::record(|probe| {
+            probe.copied_trees += 1;
+            probe.copied_containers += u64::from(count);
+            probe.copied_heap_bytes = probe.copied_heap_bytes.saturating_add(copied_bytes);
+            probe.copied_work += work;
+            if self.config.cancellation_token.is_some() {
+                probe.polled_work += work;
+            }
+        });
         Some(Ok(Value::Object(ObjectId(first))))
     }
 
@@ -397,7 +493,10 @@ impl InterpreterCore {
             let heap_checkpoint = self.heap.len();
             let memory_checkpoint = self.estimated_memory_bytes;
             let before = self.instructions_executed;
-            let result = match protos.and_then(|pair| self.copy_watched_json_parse(&text, pair)) {
+            let result = match protos
+                .filter(|_| JsonParseProbe::allow_copy())
+                .and_then(|pair| self.copy_watched_json_parse(&text, pair))
+            {
                 Some(result) => result.map(Some),
                 None => self.try_json_parse_ascii_document(ascii_text, protos),
             };

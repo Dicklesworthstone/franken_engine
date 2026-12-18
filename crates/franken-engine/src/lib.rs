@@ -3257,6 +3257,27 @@ fn lower_prepared_eval(
     Ok(lowering_output.ir3)
 }
 
+/// Freeze the final eval program with the same vector extents as the owned
+/// copy handed to a Tier-R worker. The realm charges retained capacities,
+/// including unused slots, so release lowering's scratch space here, once.
+fn retain_prepared_eval_program(mut module: Ir3Module) -> std::sync::Arc<Ir3Module> {
+    fn trim<T>(items: &mut Vec<T>) {
+        if items.capacity() > items.len() {
+            *items = std::mem::take(items).into_boxed_slice().into_vec();
+        }
+    }
+
+    trim(&mut module.instructions);
+    trim(&mut module.instruction_locations);
+    trim(&mut module.constant_pool);
+    trim(&mut module.function_table);
+    trim(&mut module.required_capabilities);
+    if let Some(linkage) = &mut module.specialization {
+        trim(&mut linkage.proof_input_ids);
+    }
+    std::sync::Arc::new(module)
+}
+
 fn compile_prepared_eval_detailed(
     mut prepared: PreparedEvalSource,
     route_reason: RouteReason,
@@ -3269,7 +3290,7 @@ fn compile_prepared_eval_detailed(
     // after expression statements. Patch the IR3 so the completion value ends
     // up in register 0 where the interpreter will read it.
     patch_eval_completion_value(&mut ir3);
-    let ir3 = std::sync::Arc::new(ir3);
+    let ir3 = retain_prepared_eval_program(ir3);
     let compact_tier1 = baseline_interpreter::CompactTier1Program::compile_prepared(&ir3);
 
     Ok(PreparedHybridEval {
@@ -4097,6 +4118,49 @@ mod tests {
             plain.tier_neutral_execution_artifact_sha256,
             composed.tier_neutral_execution_artifact_sha256
         );
+    }
+
+    #[test]
+    fn prepared_eval_releases_construction_slack_before_charging_each_realm() {
+        use baseline_interpreter::InterpreterCore;
+        let prepared = HybridRouter::prepare_eval(
+            "function wrap(value) { return {key:value}; } console.log(wrap(21).key);",
+        )
+        .expect("prepare a program with constants, functions and a host call");
+        let reference = prepared.ir3.as_ref().clone();
+        let measure = |module: &Ir3Module| {
+            InterpreterCore::retained_module_program_bytes(module, &module.header.source_label)
+        };
+        assert_eq!(measure(&prepared.ir3), measure(&reference));
+        let mut overallocated = reference.clone();
+        overallocated.specialization = Some(ir_contract::SpecializationLinkage {
+            proof_input_ids: vec!["proof".to_owned()],
+            optimization_class: "test".to_owned(),
+            validity_epoch: 7,
+            rollback_token: reference.content_hash(),
+        });
+        let owned = overallocated.clone();
+        overallocated.instructions.reserve(500);
+        overallocated.constant_pool.reserve(60);
+        overallocated.function_table.reserve(16);
+        overallocated.instruction_locations.reserve(25);
+        overallocated.required_capabilities.reserve(8);
+        overallocated
+            .specialization
+            .as_mut()
+            .unwrap()
+            .proof_input_ids
+            .reserve(10);
+        assert!(measure(&overallocated) > measure(&owned));
+        let shared = retain_prepared_eval_program(overallocated);
+        assert_eq!(shared.as_ref(), &owned);
+        assert_eq!(shared.instruction_locations, owned.instruction_locations);
+        assert_eq!(
+            shared.instruction_locations.capacity(),
+            owned.instruction_locations.len()
+        );
+        assert_eq!(shared.content_hash(), owned.content_hash());
+        assert_eq!(measure(&shared), measure(&owned));
     }
 
     #[test]

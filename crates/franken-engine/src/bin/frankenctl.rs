@@ -19,7 +19,8 @@ use frankenengine_engine::authority_footprint::{
     AuthorityFootprintReport, CheckOutcome, analyze_authority_footprint,
 };
 use frankenengine_engine::baseline_interpreter::{
-    ConsoleEntry, InterpreterConfig, InterpreterError, JsonParseMode, JsonParseProbe,
+    ConsoleEntry, IfcRuntimeFlowAudit, InterpreterConfig, InterpreterError, JsonParseMode,
+    JsonParseProbe,
 };
 use frankenengine_engine::behavioral_diff::{
     BehavioralDiffOutcome, BehavioralDiffReport, diff_package_behavior,
@@ -638,6 +639,7 @@ impl ExecutionOverrides {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentSandboxArgs {
     manifest: PathBuf,
+    ifc_audit: bool,
     input: PathBuf,
     parse_goal: ParseGoal,
     out: Option<PathBuf>,
@@ -1361,6 +1363,8 @@ struct RunReplayInput {
     /// Path counters are deterministic and signed with the execution choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     json_parse_probe: Option<JsonParseProbe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ifc_flow_audit: Option<IfcRuntimeFlowAudit>,
     /// `--safe-mode` forces deterministic Tier-R fallback and disables
     /// Compact Tier-1 / Tier-B fast paths (`bd-perf-v8-qjs-gap-closure-e3bf8.8`).
     /// Absent when false so default run reports keep byte-identical encoding.
@@ -1488,6 +1492,8 @@ struct FailedRunReplayInput {
     profile_execution: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     json_parse_probe: Option<JsonParseProbe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ifc_flow_audit: Option<IfcRuntimeFlowAudit>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     safe_mode: bool,
     #[serde(default, skip_serializing_if = "is_canonical_witness_mode")]
@@ -3699,6 +3705,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     }
 
     let mut manifest: Option<PathBuf> = None;
+    let mut ifc_audit = false;
     let mut input: Option<PathBuf> = None;
     let mut goal = ParseGoal::Script;
     let mut out: Option<PathBuf> = None;
@@ -3715,6 +3722,12 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     while index < args.len() {
         let start = index;
         match args[index].as_str() {
+            "--ifc-audit" => {
+                if ifc_audit {
+                    return Err("--ifc-audit may be specified only once".to_string());
+                }
+                ifc_audit = true;
+            }
             "--manifest" => {
                 manifest = Some(PathBuf::from(next_arg(args, &mut index, "--manifest")?));
             }
@@ -3773,6 +3786,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
 
     Ok(CommandSpec::AgentSandbox(Box::new(AgentSandboxArgs {
         manifest,
+        ifc_audit,
         input,
         parse_goal: goal,
         out,
@@ -7289,6 +7303,7 @@ mod configured_evidence_tests {
         .expect("manifest");
         AgentSandboxArgs {
             manifest,
+            ifc_audit: false,
             input,
             parse_goal: ParseGoal::Script,
             out: Some(dir.join("report.json")),
@@ -7301,6 +7316,73 @@ mod configured_evidence_tests {
             instruction_budget: None,
             overrides: ExecutionOverrides::default(),
         }
+    }
+
+    #[test]
+    fn sandbox_replays_actual_ifc_checks_and_rejects_an_edited_denial() {
+        let dir = directory();
+        let (_, authority) = initialize(&dir);
+        let mut args = sandbox_fixture(&dir, authority.clone());
+        args.ifc_audit = true;
+        let mut policy: serde_json::Value = load_json_file(&args.manifest).unwrap();
+        policy["tool_grants"] = serde_json::json!([
+            {"tool_name": "js", "capability_tag": "builtin"},
+            {"tool_name": "read", "capability_tag": "fs_read"},
+            {"tool_name": "network", "capability_tag": "network_egress"}
+        ]);
+        policy["network_allowlist"] = serde_json::json!(["127.0.0.1:9"]);
+        write_json_file(&args.manifest, &policy).unwrap();
+        fs::write(dir.join("root/input"), "private test byte").unwrap();
+        let mut replay = ReplayArgs {
+            trace: args.out.clone().unwrap(),
+            compare_trace: None,
+            mode: ReplayMode::Strict,
+            out: Some(dir.join("replay.json")),
+            fleet_trace: None,
+            evidence_trust: Some(authority.trust),
+            witness_trust: None,
+            tui_snapshot: None,
+        };
+        fs::write(&args.input, "console.log('public');").unwrap();
+        assert_eq!(execute_agent_sandbox(args.clone()).unwrap(), 0);
+        let success: serde_json::Value = load_json_file(&replay.trace).unwrap();
+        let audit = &success["replay"]["replay_input"]["ifc_flow_audit"];
+        assert_eq!(audit["at_capacity"], false);
+        assert!(audit["entries"].is_array());
+        assert_eq!(execute_replay(replay.clone()).unwrap(), 0);
+
+        args.emit_evidence_trust = None;
+        fs::write(
+            &args.input,
+            "const s=require('fs').readFileSync('input','utf8');\
+             fetch('http://127.0.0.1:9/sink',{method:'POST',body:s});",
+        )
+        .unwrap();
+        assert_eq!(execute_agent_sandbox(args).unwrap(), 2);
+        let mut failure: serde_json::Value = load_json_file(&replay.trace).unwrap();
+        let input = &mut failure["replay_input"];
+        assert_eq!(input["denied_capability"], "net:request:confidentiality");
+        let effects = input["execution"]["host_effect_transcript"]
+            .as_array()
+            .unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0][0]["kind"], "fs_read");
+        let audit = &mut input["ifc_flow_audit"];
+        assert_eq!(audit["at_capacity"], false);
+        let denied = audit["entries"].as_array_mut().unwrap().last_mut().unwrap();
+        assert_eq!(denied["capability"], "net:request");
+        assert_eq!(denied["decision"], "Denied");
+        assert_eq!(denied["sink_clearance"], "Public");
+        assert_ne!(denied["source_label"], "Public");
+        assert_eq!(execute_replay(replay.clone()).unwrap(), 0);
+        denied["source_label"] = "Public".into();
+        replay.trace = dir.join("edited-sink.json");
+        write_json_file(&replay.trace, &failure).unwrap();
+        let error = execute_replay(replay.clone()).expect_err("signature covers labels");
+        assert!(error.contains("signed replay input rejected"), "{error}");
+        replay.evidence_trust = None;
+        let error = execute_replay(replay).expect_err("recompute labels");
+        assert!(error.contains("IFC sink checks differ"), "{error}");
     }
 
     #[test]
@@ -8254,6 +8336,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
                 commonjs_entry: args.commonjs_entry,
                 profile_execution: args.emit_profile.is_some(),
                 json_parse_probe,
+                ifc_audit: false,
                 safe_mode: args.safe_mode,
                 witness_mode: args.witness_mode,
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
@@ -8413,6 +8496,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         commonjs_entry: args.commonjs_entry,
         profile_execution: args.emit_profile.is_some(),
         json_parse_probe,
+        ifc_flow_audit: None,
         safe_mode: args.safe_mode,
         witness_mode: args.witness_mode,
         module_root,
@@ -9429,6 +9513,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 commonjs_entry: false,
                 profile_execution: false,
                 json_parse_probe: None,
+                ifc_audit: args.ifc_audit,
                 safe_mode: false,
                 witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
@@ -9551,6 +9636,11 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         commonjs_entry: false,
         profile_execution: false,
         json_parse_probe: None,
+        ifc_flow_audit: if args.ifc_audit {
+            orchestrator.last_ifc_runtime_flow_audit().cloned()
+        } else {
+            None
+        },
         safe_mode: false,
         witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
         module_root: package.module_root.clone(),
@@ -11770,6 +11860,7 @@ struct FailedRunEmitContext<'a> {
     commonjs_entry: bool,
     profile_execution: bool,
     json_parse_probe: Option<JsonParseProbe>,
+    ifc_audit: bool,
     safe_mode: bool,
     witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
     emit_evidence_trust: Option<&'a Path>,
@@ -11963,6 +12054,7 @@ mod failed_run_input_compatibility_tests {
             commonjs_entry: true,
             profile_execution: false,
             json_parse_probe: None,
+            ifc_audit: false,
             safe_mode: false,
             witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
             emit_evidence_trust: Some(&trust_path),
@@ -12133,6 +12225,11 @@ fn emit_orchestration_failure(
                     commonjs_entry: ctx.commonjs_entry,
                     profile_execution: ctx.profile_execution,
                     json_parse_probe: ctx.json_parse_probe,
+                    ifc_flow_audit: if ctx.ifc_audit {
+                        orchestrator.last_ifc_runtime_flow_audit().cloned()
+                    } else {
+                        None
+                    },
                     safe_mode: ctx.safe_mode,
                     witness_mode: ctx.witness_mode,
                     module_root: if delivered_entry.is_some() {
@@ -15322,6 +15419,12 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
     if probe != input.json_parse_probe {
         divergences.push("JSON parse path counts differ from the recording".to_string());
     }
+    if let Some(expected) = &input.ifc_flow_audit
+        && (input.agent_sandbox_manifest.is_none()
+            || orchestrator.last_ifc_runtime_flow_audit() != Some(expected))
+    {
+        divergences.push("IFC sink checks differ from the recording".to_string());
+    }
 
     let actual_unsigned = UnsignedExecutionContent {
         ir4_witness_hash: replayed.ir4_witness.content_hash().to_hex(),
@@ -15755,6 +15858,12 @@ fn execute_failed_run_report_replay(
     let execution = execution?;
     if probe != input.json_parse_probe {
         divergences.push("JSON parse path counts differ from the recorded failure".to_string());
+    }
+    if let Some(expected) = &input.ifc_flow_audit
+        && (input.agent_sandbox_manifest.is_none()
+            || orchestrator.last_ifc_runtime_flow_audit() != Some(expected))
+    {
+        divergences.push("IFC sink checks differ from the recorded failure".to_string());
     }
     match execution {
         Ok(_) => {
@@ -21432,7 +21541,11 @@ fn agent_sandbox_usage() -> String {
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>]",
         "      [--cell-close-budget-ms <n>] [--instruction-budget <n>] [--max-heap-objects <n>]",
         "      [--max-heap-bytes <n>] [--max-console-entries <n>] [--max-source-bytes <n>]",
-        "      [--node-builtins node22|node24|node26]",
+        "      [--node-builtins node22|node24|node26] [--ifc-audit]",
+        "",
+        "  --ifc-audit signs ordered interpreter sink checks in the replay input",
+        "  on success and committed interpreter failure. Strict replay compares",
+        "  the recorded checks. A missing or at-capacity audit is incomplete.",
         "",
         "  Runs AI-agent-generated code under the tool authority the manifest",
         "  declares (franken-engine.agent-sandbox-manifest.v1): each tool grant",

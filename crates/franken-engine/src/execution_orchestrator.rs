@@ -30,10 +30,9 @@ use crate::anti_entropy::{
 };
 use crate::ast::ParseGoal;
 use crate::baseline_interpreter::{
-    CompactTier1Program, ConsoleEntry, ExecutionResult, FailedConsoleSink,
-    FailedExecutionCaptureSink, GuestExceptionClass, HookAction, InterpreterConfig,
-    InterpreterError, InterpreterHook, LaneChoice, LaneReason, LaneRouter, ModuleSourceIntegrity,
-    RoutedResult,
+    CompactTier1Program, ConsoleEntry, ExecutionResult, FailedConsoleSink, GuestExceptionClass,
+    HookAction, IfcRuntimeFlowAudit, InterpreterConfig, InterpreterError, InterpreterHook,
+    LaneChoice, LaneExecutionCapture, LaneReason, LaneRouter, ModuleSourceIntegrity, RoutedResult,
 };
 use crate::bayesian_posterior::{Evidence, Posterior, RiskState, UpdateResult, UpdaterStore};
 use crate::capability::RuntimeCapability;
@@ -2620,9 +2619,9 @@ pub struct ExecutionOrchestrator {
     /// failed. The lane writes it through this shared sink because a failed
     /// execution returns only its error.
     last_failed_console_output: FailedConsoleSink,
-    /// Lane-owned observation before a failing core is dropped. It is not a
+    /// Lane-owned observation before the core is dropped. It is not a
     /// replay artifact until all surrounding execution boundaries finalize.
-    failed_execution_capture: FailedExecutionCaptureSink,
+    execution_capture: Arc<LaneExecutionCapture>,
     last_failed_execution_replay_context: Option<FailedExecutionReplayContext>,
     /// `process.argv` the host launched the program with (bd-my9hk).
     process_argv: Vec<String>,
@@ -3004,7 +3003,7 @@ impl ExecutionOrchestrator {
             retained_host_effects: RetainedHostEffects::Empty,
             last_failed_trace_id: None,
             last_failed_console_output: Arc::default(),
-            failed_execution_capture: Arc::default(),
+            execution_capture: Arc::default(),
             last_failed_execution_replay_context: None,
             process_argv: Vec::new(),
             clock_epoch_ms: None,
@@ -4417,6 +4416,13 @@ impl ExecutionOrchestrator {
         self.last_failed_execution_replay_context.as_ref()
     }
 
+    /// Ordered IFC checks from the last interpreter attempt. Missing before
+    /// dispatch. Check at_capacity before relying on completeness.
+    #[must_use]
+    pub fn last_ifc_runtime_flow_audit(&self) -> Option<&IfcRuntimeFlowAudit> {
+        self.execution_capture.ifc.get()
+    }
+
     /// Set `process.argv` for later executions (bd-my9hk): the runtime path,
     /// the script path, then the program's own arguments, as Node reports
     /// them. Unset, the program sees an empty array.
@@ -4947,7 +4953,7 @@ impl ExecutionOrchestrator {
         self.retained_host_effects = RetainedHostEffects::Empty;
         self.last_cx_effect_receipts.clear();
         self.last_failed_trace_id = None;
-        self.failed_execution_capture = Arc::default();
+        self.execution_capture = Arc::default();
         self.last_failed_execution_replay_context = None;
         if let Ok(mut captured) = self.last_failed_console_output.lock() {
             captured.clear();
@@ -5406,7 +5412,8 @@ impl ExecutionOrchestrator {
                         self.module_resolver.is_none()
                     };
                     let mut capture = self
-                        .failed_execution_capture
+                        .execution_capture
+                        .failure
                         .lock()
                         .ok()
                         .and_then(|mut captured| captured.take())
@@ -6896,7 +6903,7 @@ impl ExecutionOrchestrator {
         }
         lane_router.set_timer_effect_authority(timer_effect_authority);
         lane_router.set_failed_console_output_sink(Arc::clone(&self.last_failed_console_output));
-        lane_router.set_failed_execution_capture_sink(Arc::clone(&self.failed_execution_capture));
+        lane_router.set_execution_capture(Arc::clone(&self.execution_capture));
         lane_router.set_entry_flow_label_ceiling(entry_flow_label_ceiling.clone());
         if let Some(epoch_ms) = self.clock_epoch_ms {
             lane_router.set_clock_epoch_ms(epoch_ms);

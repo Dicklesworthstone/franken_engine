@@ -170,6 +170,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(attempt) = &args.attempt_id {
         runner.config.trace_prefix = format!("trace-conformance-{attempt}");
         // Release collection must never reuse another invocation's files.
+        if let Some(parent) = args.output_root.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::create_dir(&args.output_root)?;
     }
     let run = runner.run(&args.manifest_path, &waivers)?;
@@ -229,4 +232,58 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivered_fixture_report_must_match_every_row_and_counter() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/conformance/ifc_corpus/ifc_conformance_assets.json");
+        let run = ConformanceRunner::default()
+            .run(path, &ConformanceWaiverSet::default())
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ifc-collection-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let file = ConformanceEvidenceCollector::new(&root)
+            .unwrap()
+            .collect(&run)
+            .unwrap()
+            .ifc_conformance_evidence_path
+            .unwrap();
+        let metrics = read_ifc_summary_metrics(&file, &run).unwrap();
+        assert_eq!(metrics.benign_total, 100);
+        assert_eq!(metrics.exfil_total, 80);
+        assert_eq!(metrics.declassify_total, 30);
+        let original = fs::read_to_string(&file).unwrap();
+        let field = "\"false_negative_count\":0";
+        for (index, replacement) in [
+            "\"other\":0",
+            "\"false_negative_count\":false",
+            "\"false_negative_count\":18446744073709551616",
+            "\"false_negative_count\":1,\"false_negative_count\":0",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let edited = root.join(format!("counter-{index}.jsonl"));
+            fs::write(&edited, original.replacen(field, replacement, 1)).unwrap();
+            assert!(read_ifc_summary_metrics(&edited, &run).is_err());
+        }
+        let truncated = root.join("missing-tail.jsonl");
+        fs::write(&truncated, original.lines().next().unwrap()).unwrap();
+        assert!(read_ifc_summary_metrics(&truncated, &run).is_err());
+        let mut other = run.clone();
+        other.logs[0].trace_id.push_str("-other");
+        assert!(read_ifc_summary_metrics(&file, &other).is_err());
+    }
 }

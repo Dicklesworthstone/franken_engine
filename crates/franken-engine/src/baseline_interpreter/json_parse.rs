@@ -51,17 +51,11 @@ thread_local! {
 }
 
 impl JsonParseProbe {
-    /// Scope the experiment to the calling thread, including nested JS
+    /// Scope the experiment to one synchronous execution, including nested JS
     /// callbacks. Restore the caller on normal return and unwind. A nested
     /// invocation gets its own counts, even when it disables diagnostics.
     pub fn measure<T>(mode: Option<JsonParseMode>, run: impl FnOnce() -> T) -> (T, Option<Self>) {
-        struct Restore(Option<JsonParseProbe>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                PARSE_PROBE.set(self.0);
-            }
-        }
-        let _restore = Restore(PARSE_PROBE.replace(mode.map(|mode| Self {
+        let initial = mode.map(|mode| Self {
             mode,
             calls: 0,
             container_attempts: 0,
@@ -80,7 +74,26 @@ impl JsonParseProbe {
             copied_heap_bytes: 0,
             copied_work: 0,
             polled_work: 0,
-        })));
+        });
+        Self::with_state(initial, run)
+    }
+
+    pub(super) fn snapshot() -> Option<Self> {
+        PARSE_PROBE.with_borrow(|probe| *probe)
+    }
+
+    pub(super) fn resume(state: Option<Self>) {
+        PARSE_PROBE.set(state);
+    }
+
+    pub(super) fn with_state<T>(state: Option<Self>, run: impl FnOnce() -> T) -> (T, Option<Self>) {
+        struct Restore(Option<JsonParseProbe>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PARSE_PROBE.set(self.0);
+            }
+        }
+        let _restore = Restore(PARSE_PROBE.replace(state));
         let result = run();
         (result, PARSE_PROBE.take())
     }

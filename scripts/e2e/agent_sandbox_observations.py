@@ -254,7 +254,8 @@ class SandboxChecks:
                 exit=result.returncode, stderr=stderr, binary_sha256=self.binary_hash,
                 cwd=str(self.work), checkout=self.revision, manifest_sha256=sha256(self.manifest),
                 source_sha256=sha256(args[args.index("--input")+1]) if "--input" in args else None)) + "\n")
-        require(result.returncode == expected,
+        allowed = expected if isinstance(expected, tuple) else (expected,)
+        require(result.returncode in allowed,
                 f"{case}: exit {result.returncode}, expected {expected}. {stderr}")
         return result
 

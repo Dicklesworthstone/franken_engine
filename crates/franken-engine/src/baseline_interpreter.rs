@@ -17660,9 +17660,24 @@ pub(crate) struct FailedExecutionCapture {
     pub randomness_transcript: NondeterminismTrace,
 }
 
-pub(crate) type FailedExecutionCaptureSink = Arc<std::sync::Mutex<Option<FailedExecutionCapture>>>;
+/// One fresh handoff per orchestrator attempt. The ephemeral interpreter
+/// owns the ordered sink checks until execution finishes on either lane.
+#[derive(Debug, Default)]
+pub(crate) struct LaneExecutionCapture {
+    pub failure: std::sync::Mutex<Option<FailedExecutionCapture>>,
+    pub ifc: std::sync::OnceLock<IfcRuntimeFlowAudit>,
+}
 
 const MAX_IFC_RUNTIME_FLOW_AUDIT_ENTRIES: usize = 1024;
+
+/// Ordered sink checks from one ephemeral interpreter. A full buffer
+/// cannot prove completeness, even if the last recorded check succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IfcRuntimeFlowAudit {
+    pub at_capacity: bool,
+    pub entries: Vec<IfcRuntimeFlowAuditEntry>,
+}
 
 /// Implicit-flow program-counter taint frame pushed at a conditional branch
 /// (`JumpIf` / `JumpIfNullish`) whose condition carries non-Public taint or at

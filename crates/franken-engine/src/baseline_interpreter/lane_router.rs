@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Debug)]
 pub(super) enum ExecutionObservation {
-    Replay(FailedExecutionCaptureSink),
+    Replay(Arc<LaneExecutionCapture>),
     Diagnostics(crate::EvalObservation),
 }
 
@@ -2025,7 +2025,7 @@ impl QuickJsLane {
         self.failed_console_output = Some(sink);
     }
 
-    pub(crate) fn set_failed_execution_capture_sink(&mut self, sink: FailedExecutionCaptureSink) {
+    pub(crate) fn set_execution_capture(&mut self, sink: Arc<LaneExecutionCapture>) {
         self.execution_observation = Some(ExecutionObservation::Replay(sink));
     }
 
@@ -2198,10 +2198,12 @@ where
     crate::parser::spawn_with_stack_reserve(name, host_stack_bytes, reserve, run)
 }
 
-pub(super) type BaselineWorkerOutcome =
-    std::thread::Result<Result<ExecutionResult, InterpreterError>>;
-pub(super) type BaselineWorkerTask =
-    Box<dyn FnOnce() -> Result<ExecutionResult, InterpreterError> + Send>;
+type BaselineWorkerResult = (
+    Result<ExecutionResult, InterpreterError>,
+    Option<JsonParseProbe>,
+);
+pub(super) type BaselineWorkerOutcome = std::thread::Result<BaselineWorkerResult>;
+pub(super) type BaselineWorkerTask = Box<dyn FnOnce() -> BaselineWorkerResult + Send>;
 
 pub(super) struct PooledBaselineWorker {
     stack_bytes: usize,
@@ -2378,6 +2380,15 @@ pub(super) fn execute_lane_with_provisioned_stack(
                 let _ = sink.set(state);
             }
         }
+        if let Some(ExecutionObservation::Replay(sink)) = &execution_observation {
+            // The core bounds this log. At capacity there may be additional
+            // unrecorded checks, so never export it as a complete audit.
+            let entries = core.take_ifc_runtime_flow_audit();
+            let _ = sink.ifc.set(IfcRuntimeFlowAudit {
+                at_capacity: entries.len() >= MAX_IFC_RUNTIME_FLOW_AUDIT_ENTRIES,
+                entries,
+            });
+        }
         // A failed execution keeps its observed state in the core. Preserve
         // the console compatibility surface, then move the replay prefix out
         // before the ephemeral core is dropped. No completion witness or
@@ -2403,7 +2414,7 @@ pub(super) fn execute_lane_with_provisioned_stack(
                 }
             }
             if let Some(ExecutionObservation::Replay(sink)) = &execution_observation
-                && let Ok(mut captured) = sink.lock()
+                && let Ok(mut captured) = sink.failure.lock()
             {
                 core.nondeterminism_trace
                     .finalise(core.instructions_executed);
@@ -2431,16 +2442,28 @@ pub(super) fn execute_lane_with_provisioned_stack(
         let trace_id = trace_id.to_owned();
         let compact_tier1 = compact_tier1.cloned();
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<BaselineWorkerOutcome>(1);
+        // The worker has independent TLS. Transfer the entire synchronous
+        // scope, including any earlier charges. Restore the worker's own
+        // state even on unwind and return counters on interpreter errors.
+        let state = JsonParseProbe::snapshot();
         // The channel needs owned input. Keep the exact prepared allocation
         // across the handoff so the fresh realm can retain that same code.
         let task: BaselineWorkerTask = if let Some(owner) = compact_tier1
             .as_ref()
             .and_then(|plan| plan.prepared_owner(module))
         {
-            Box::new(move || execute(&owner, &trace_id, compact_tier1.as_ref()))
+            Box::new(move || {
+                JsonParseProbe::with_state(state, || {
+                    execute(&owner, &trace_id, compact_tier1.as_ref())
+                })
+            })
         } else {
             let module = module.clone();
-            Box::new(move || execute(&module, &trace_id, compact_tier1.as_ref()))
+            Box::new(move || {
+                JsonParseProbe::with_state(state, || {
+                    execute(&module, &trace_id, compact_tier1.as_ref())
+                })
+            })
         };
         worker
             .task_tx
@@ -2457,7 +2480,10 @@ pub(super) fn execute_lane_with_provisioned_stack(
             })?;
         worker.release();
         match outcome {
-            Ok(result) => result,
+            Ok((result, state)) => {
+                JsonParseProbe::resume(state);
+                result
+            }
             Err(payload) => std::panic::resume_unwind(payload),
         }
     })
@@ -2533,7 +2559,7 @@ impl V8Lane {
         self.failed_console_output = Some(sink);
     }
 
-    pub(crate) fn set_failed_execution_capture_sink(&mut self, sink: FailedExecutionCaptureSink) {
+    pub(crate) fn set_execution_capture(&mut self, sink: Arc<LaneExecutionCapture>) {
         self.execution_observation = Some(ExecutionObservation::Replay(sink));
     }
 
@@ -3278,10 +3304,9 @@ impl LaneRouter {
         self.v8.execution_observation = Some(ExecutionObservation::Diagnostics(observation));
     }
 
-    pub(crate) fn set_failed_execution_capture_sink(&mut self, sink: FailedExecutionCaptureSink) {
-        self.quickjs
-            .set_failed_execution_capture_sink(Arc::clone(&sink));
-        self.v8.set_failed_execution_capture_sink(sink);
+    pub(crate) fn set_execution_capture(&mut self, sink: Arc<LaneExecutionCapture>) {
+        self.quickjs.set_execution_capture(Arc::clone(&sink));
+        self.v8.set_execution_capture(sink);
     }
 
     /// Give both lanes the entry module's flow label ceiling (bd-j8f7q), so

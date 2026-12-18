@@ -58,11 +58,12 @@ def failure_streams(stdout: bytes, stderr: bytes) -> dict[str, Any]:
             "output_truncated": truncated, "output_sha256": output_digest(stdout, stderr)}
 
 
-def execute(command: list[str], timeout: float, accepted_exit_codes: tuple[int, ...] = (0,)) -> dict[str, Any]:
+def execute(command: list[str], timeout: float, accepted_exit_codes: tuple[int, ...] = (0,), *,
+            env: dict[str, str] | None = None, cwd: Path | None = None) -> dict[str, Any]:
     start = time.perf_counter_ns()
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   start_new_session=(os.name == "posix"))
+                                   start_new_session=(os.name == "posix"), env=env, cwd=cwd)
     except OSError as error:
         return {"status": "launch_error", "detail": str(error), "command": command}
     try:
@@ -163,7 +164,8 @@ def decode_observable(name: str, raw: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def runtime(name: str, binary: str, expected_sha256: str) -> dict[str, Any]:
+def runtime(name: str, binary: str, expected_sha256: str, *,
+            env: dict[str, str] | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {"name": name, "requested_binary": binary,
                              "expected_sha256": expected_sha256}
     if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
@@ -194,7 +196,7 @@ def runtime(name: str, binary: str, expected_sha256: str) -> dict[str, Any]:
     # QuickJS's help intentionally exits 1. This exception applies ONLY to
     # the version probe; every measured guest must still exit successfully.
     version_codes = (0, 1) if name == "quickjs" else (0,)
-    probe = execute([str(path), *version_args], 10, accepted_exit_codes=version_codes)
+    probe = execute([str(path), *version_args], 10, accepted_exit_codes=version_codes, env=env)
     if probe["status"] != "ok":
         return dict(result, status="version_unavailable", version_probe=probe)
     text = (probe["stdout"] + probe["stderr"]).decode("utf-8", "replace")

@@ -228,23 +228,41 @@ Semantic updates must follow:
 
 ## 10. Verification Runbook
 
-1. Run the semantic donor spec suite with Python 3 and PyYAML available.
-   The fixture checks read YAML mappings and reject duplicate keys, empty
-   reference lists and comments in place of required fields.
+1. Use Python 3.11 or newer with PyYAML and an installed release
+   `frankenctl`. Set `FRANKENCTL_BIN` to override `target/release/frankenctl`.
+   The suite checks Node and Bun against the versions in
+   `crates/franken-engine/tests/fixtures/lockstep_runtimes.toml`. Use
+   `NODE_BIN` and `BUN_BIN` if those versions are outside your path.
+   Set `TEST262_SUITE_PATH` to a complete, clean Test262 checkout at the
+   revision in `crates/franken-engine/tests/test262_conformance_pins.toml`.
+   With no local copy, `TEST262_FETCH=1` permits fetching the pinned tree.
 
 ```bash
 ./scripts/run_semantic_donor_spec_suite.sh ci
 ```
 
-2. Inspect the generated artifacts. The manifest lists the declarations in section 4.
-   The suite checks document structure and example schemas. A pass establishes
-   neither Test262 coverage nor lockstep agreement. The two SEC declarations
-   also need native evidence for epoch validation and restart behavior.
+2. Inspect the generated artifacts. The manifest lists the declarations in
+   section 4. Use `check` for structure, `test` for schema and runner regressions,
+   or `behavior` for the live checks. The default `ci` runs all three.
+   Each of 26 scripts runs in sloppy and strict mode. Two modules run under
+   the module goal. Each of the 28 mappings in `scripts/e2e/semantic_donor.py`
+   also has a separate observable probe. The observations link each program
+   to its inputs, runtime hashes, output comparison and strict replay.
+   This covers selected Test262 cases only. The runner records the checkout
+   revision and executable digest separately because an installed binary can
+   predate the checkout.
+
+   The SEC controls use a verifier-supplied digest in fresh CLI processes.
+   They leave recovery of the latest trusted frontier after operator state
+   loss unverified. Donor agreement on JSON extensions also leaves the
+   `SEM-JSN-004` unsupported-surface policy unresolved.
 
 ```bash
 read -r -p 'Run manifest path  ' manifest
 cat "$manifest"
 cat "$(dirname "$manifest")/semantic_donor_spec_events.jsonl"
+jq -s 'group_by(.outcome) | map({outcome: .[0].outcome, count: length})' \
+  "$(jq -er .artifacts.observations "$manifest")"
 ```
 
 3. Verify plan linkage:

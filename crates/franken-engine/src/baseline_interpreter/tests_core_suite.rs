@@ -2494,6 +2494,140 @@ fn compact_tier1_scope_inert_leaf_preserves_scope_depth_refusal_bd_bridge_5_3() 
 }
 
 #[test]
+fn on_demand_scope_inert_calls_preserve_terminal_state_and_typeof_labels() {
+    let construct = constructor_entry_module(Ir3Instruction::Construct {
+        callee: 0,
+        args: RegRange { start: 2, count: 0 },
+        dst: 1,
+    });
+    for (mut module, constructor, call_tick) in [
+        (scope_inert_leaf_call_module(), false, 4),
+        (scope_inert_leaf_method_module(), false, 4),
+        (construct, true, 2),
+    ] {
+        if !constructor {
+            // Read the inner return directly without a top-level Halt.
+            module.instructions[4] = Ir3Instruction::Return { value: 0 };
+            module.instructions[5] = Ir3Instruction::TypeOf { dst: 2, src: 0 };
+        }
+        let plan = CompactTier1Program::compile(&module).expect("register-only window");
+        assert!(plan.scope_inert_leaf_function(1));
+        for budget in call_tick..=call_tick + 3 {
+            let run = |mode: DispatchMode<'_>| {
+                let mut config = test_quickjs_config();
+                config.instruction_budget = budget;
+                let mut core = InterpreterCore::new(config, "retained-leaf");
+                seed_scope_inert_method(&mut core, Value::Int(31));
+                if constructor {
+                    core.set_reg(0, Value::Function(1));
+                }
+                let id = core.prepare_execution(&module).unwrap();
+                let owner = core.module_state.modules[&id]
+                    .compiled_module
+                    .clone()
+                    .unwrap();
+                core.active_inline_callback_context_label = Some(Label::Internal);
+                let result = core.run_loop_labeled_with_trampoline(&owner, mode, &[]);
+                if budget == call_tick {
+                    let frame = core.call_stack.last().expect("callee entered");
+                    assert_eq!(
+                        frame.scope_inert_virtual_scope_bytes != 0,
+                        matches!(mode, DispatchMode::OnDemand)
+                    );
+                }
+                core.materialize_scope_inert_terminal_frame().unwrap();
+                (core, result)
+            };
+            let (mut reference, expected) = run(DispatchMode::Tables(None));
+            let (mut fast, actual) = run(DispatchMode::OnDemand);
+            assert_eq!(actual, expected);
+            if budget == call_tick + 3 {
+                let result = actual.unwrap();
+                if constructor {
+                    assert!(matches!(result.value, Value::Object(_)));
+                } else {
+                    assert_eq!(result.value, Value::str("number"));
+                    if matches!(module.instructions[3], Ir3Instruction::CallMethod { .. }) {
+                        assert_eq!(result.label, Label::Secret);
+                    }
+                }
+            } else {
+                assert!(matches!(
+                    actual,
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+            }
+            assert_eq!(fast.instructions_executed, reference.instructions_executed);
+            assert_eq!(fast.ip, reference.ip);
+            assert_eq!(fast.registers.value, reference.registers.value);
+            assert_eq!(fast.register_labels, reference.register_labels);
+            assert_eq!(fast.pc_label_stack, reference.pc_label_stack);
+            assert_eq!(fast.events, reference.events);
+            assert_eq!(fast.witness_events, reference.witness_events);
+            assert_scope_inert_terminal_state_equal(&mut fast, &mut reference, &module);
+        }
+    }
+}
+
+#[test]
+fn on_demand_scope_inert_window_rechecks_collisions_and_replaced_owners() {
+    use Ir3Instruction as I;
+    let mut module = scope_inert_leaf_call_module();
+    module.instructions[5] = I::TypeOf { dst: 2, src: 0 };
+    // Two functions with the same cache slot. The last can enter a guest
+    // closure and must never inherit the first one's register-only proof.
+    for index in 2..=17 {
+        let mut function = module.function_table[1].clone();
+        function.entry = module.instructions.len() as u32;
+        module.function_table.push(function);
+        if index == 17 {
+            module.instructions.push(I::Call {
+                callee: 0,
+                args: RegRange { start: 1, count: 0 },
+                dst: 2,
+            });
+        }
+        module.instructions.push(I::ReturnUndefined);
+    }
+    let mut core = quickjs_test_core();
+    let id = core.prepare_execution(&module).unwrap();
+    let owner = core.module_state.modules[&id]
+        .compiled_module
+        .clone()
+        .unwrap();
+    let mode = DispatchMode::OnDemand;
+    assert!(!core.scope_inert_activation(mode, &module, 1));
+    assert!(!core.scope_inert_activation(DispatchMode::Tables(None), &owner, 1));
+    assert!(!core.scope_inert_activation(mode, &owner, 0));
+    for _ in 0..2 {
+        assert!(core.scope_inert_activation(mode, &owner, 1));
+        assert!(core.scope_inert_activation(mode, &owner, 1));
+        assert!(!core.scope_inert_activation(mode, &owner, 17));
+    }
+    assert!(!core.scope_inert_activation(mode, &owner, u32::MAX));
+    assert_eq!(core.module_state.frame_checks.len(), 1);
+    // A changed noncanonical ABI can share the content digest. An escaping
+    // edge in a different window must also invalidate the whole owner.
+    for abi in [true, false] {
+        let mut replaced = module.clone();
+        if abi {
+            replaced.function_table[1].rest_param_index = Some(2);
+            assert_eq!(owner.content_hash(), replaced.content_hash());
+        } else {
+            replaced.instructions[0] = I::Jump { target: 5 };
+        }
+        let replaced = Arc::new(replaced);
+        core.module_state
+            .modules
+            .get_mut(&id)
+            .unwrap()
+            .compiled_module = Some(replaced.clone());
+        assert!(!core.scope_inert_activation(mode, &replaced, 1));
+    }
+    assert_eq!(core.module_state.frame_checks.len(), 3);
+}
+
+#[test]
 fn compact_tier1_scope_inert_leaf_rejects_reentrant_or_scope_ops_bd_bridge_5_3() {
     let mut module = scope_inert_leaf_call_module();
     module.instructions[5] = Ir3Instruction::CreateClosure {

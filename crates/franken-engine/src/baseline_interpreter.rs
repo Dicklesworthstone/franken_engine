@@ -13937,8 +13937,8 @@ struct RetainedCallbackPlan {
     ir3_hash: ContentHash,
     cold_entries: Cell<u8>,
     program: std::cell::OnceCell<Option<Arc<CompactTier1Program>>>,
-    /// Oversized imports retain a verification result only. Decode one
-    /// instruction at its current IP, never a table proportional to the file.
+    /// Oversized imports decode at their current IP, including a guarded
+    /// branch pair. Never retain a table proportional to the file.
     on_demand: Option<std::cell::OnceCell<bool>>,
 }
 
@@ -14027,6 +14027,16 @@ impl RetainedCallbackPlan {
     }
 }
 
+/// The weak reference pins the allocation identity for both decisions.
+/// A small direct-mapped cache bounds the space even for a generated file
+/// with many functions. A collision simply requires another window check.
+#[derive(Debug, Clone)]
+struct RetainedFrameCheck {
+    owner: std::sync::Weak<Ir3Module>,
+    verified: bool,
+    leaves: [Option<(u32, bool)>; 16],
+}
+
 #[derive(Debug, Clone, Default)]
 struct ModuleState {
     modules: BTreeMap<String, ModuleRuntimeRecord>,
@@ -14038,7 +14048,7 @@ struct ModuleState {
     imported_loops: Vec<RetainedCallbackPlan>,
     /// Full register-window verification for an exact retained program.
     /// Host metadata only. No dispatch plan or borrowed entry widths.
-    frame_checks: Vec<(std::sync::Weak<Ir3Module>, bool)>,
+    frame_checks: Vec<RetainedFrameCheck>,
     /// Owned Wasm state is shared across module/callback snapshots, never
     /// copied or rolled back after a trapped invocation.
     wasm_modules: BTreeMap<String, Rc<wasm_modules::JsWasmModule>>,
@@ -14089,7 +14099,7 @@ impl ModuleState {
 
     fn register_imported_loops(&mut self, module: &Arc<Ir3Module>, ir3_hash: ContentHash) {
         // A single call can execute a long loop. Only small programs get
-        // tables. Large libraries can use individual compact instructions
+        // tables. Large libraries can use on-demand compact instructions
         // without competing for the table budget. Both count as live owners.
         const MAX_ROWS: usize = 8_192;
         if module
@@ -18469,26 +18479,28 @@ impl LoopGraph {
 
 impl CompactTier1Program {
     fn verified_scope_inert_leaf_functions(module: &Ir3Module) -> Vec<bool> {
-        let instruction_count = module.instructions.len();
-        module
-            .function_table
-            .iter()
-            .enumerate()
-            .map(|(function_index, function)| {
-                if function_index == 0 || function.is_generator {
-                    return false;
-                }
-                let start = function.entry as usize;
-                let end = module
-                    .function_table
-                    .get(function_index + 1)
-                    .map_or(instruction_count, |next| next.entry as usize);
-                module
-                    .instructions
-                    .get(start..end)
-                    .is_some_and(|window| window.iter().all(Self::instruction_is_scope_inert_leaf))
-            })
+        (0..module.function_table.len())
+            .map(|index| Self::function_is_scope_inert_leaf(module, index))
             .collect()
+    }
+
+    // Both callers first verify every frame, including all control targets,
+    // register ranges, rest parameters and fallthrough into the next body.
+    fn function_is_scope_inert_leaf(module: &Ir3Module, index: usize) -> bool {
+        let Some(function) = module.function_table.get(index) else {
+            return false;
+        };
+        if index == 0 || function.is_generator {
+            return false;
+        }
+        let end = module
+            .function_table
+            .get(index + 1)
+            .map_or(module.instructions.len(), |next| next.entry as usize);
+        module
+            .instructions
+            .get(function.entry as usize..end)
+            .is_some_and(|window| window.iter().all(Self::instruction_is_scope_inert_leaf))
     }
 
     fn instruction_is_scope_inert_leaf(instruction: &Ir3Instruction) -> bool {
@@ -18512,6 +18524,9 @@ impl CompactTier1Program {
                 | Ir3Instruction::Dec { .. }
                 | Ir3Instruction::LogicalNot { .. }
                 | Ir3Instruction::BitNot { .. }
+                // TypeOf inspects the runtime tag. Name resolution (including
+                // unbound identifiers) is a separate, ineligible instruction.
+                | Ir3Instruction::TypeOf { .. }
                 | Ir3Instruction::Lt { .. }
                 | Ir3Instruction::Lte { .. }
                 | Ir3Instruction::Gt { .. }

@@ -3007,7 +3007,6 @@ impl InterpreterCore {
     }
 
     fn retained_frame_prefix(&mut self, module: &Ir3Module, function_index: u32) -> Option<usize> {
-        const MAX_OWNERS: usize = 16;
         let width = module
             .function_table
             .get(function_index as usize)?
@@ -3015,21 +3014,63 @@ impl InterpreterCore {
         if width == 0 || width >= self.config.max_registers {
             return None;
         }
+        self.retained_frame_check(module)?
+            .verified
+            .then_some(width as usize)
+    }
+
+    fn retained_frame_check(&mut self, module: &Ir3Module) -> Option<&mut RetainedFrameCheck> {
+        const MAX_OWNERS: usize = 16;
         // Check the whole program once, on actual use. A Weak pins allocation
         // identity even if the record is replaced or Arc::make_mut detaches.
         // Never key this by source label, function index or digest alone.
-        for (owner, verified) in &self.module_state.frame_checks {
-            if std::ptr::eq(owner.as_ptr(), module) {
-                return verified.then_some(width as usize);
-            }
+        if let Some(pos) = self
+            .module_state
+            .frame_checks
+            .iter()
+            .position(|check| std::ptr::eq(check.owner.as_ptr(), module))
+        {
+            return self.module_state.frame_checks.get_mut(pos);
         }
         if self.module_state.frame_checks.len() >= MAX_OWNERS {
             return None;
         }
         let owner = Arc::downgrade(self.retained_cfg_owner(module)?);
-        let valid = CompactTier1Program::verified_function_frame_clear_width(module).is_some();
-        self.module_state.frame_checks.push((owner, valid));
-        valid.then_some(width as usize)
+        let verified = CompactTier1Program::verified_function_frame_clear_width(module).is_some();
+        self.module_state.frame_checks.push(RetainedFrameCheck {
+            owner,
+            verified,
+            leaves: Default::default(),
+        });
+        self.module_state.frame_checks.last_mut()
+    }
+
+    #[inline]
+    pub(super) fn scope_inert_activation(
+        &mut self,
+        mode: DispatchMode<'_>,
+        module: &Ir3Module,
+        index: u32,
+    ) -> bool {
+        if let DispatchMode::Tables(plan) = mode {
+            return plan.is_some_and(|program| program.scope_inert_leaf_function(index));
+        }
+        let Some(check) = self.retained_frame_check(module) else {
+            return false;
+        };
+        if !check.verified || index == 0 {
+            return false;
+        }
+        let slot_index = index as usize % check.leaves.len();
+        let slot = &mut check.leaves[slot_index];
+        if let Some((cached, inert)) = *slot
+            && cached == index
+        {
+            return inert;
+        }
+        let inert = CompactTier1Program::function_is_scope_inert_leaf(module, index as usize);
+        *slot = Some((index, inert));
+        inert
     }
 
     /// `function_index`'s verified frame width when `module` is the module the

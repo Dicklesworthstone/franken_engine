@@ -14786,8 +14786,8 @@ impl InterpreterCore {
                                     });
                                 }
                             };
-                            let scope_inert_activation = compact_tier1
-                                .is_some_and(|plan| plan.scope_inert_leaf_function(func_idx));
+                            let scope_inert_activation =
+                                self.scope_inert_activation(mode, module, func_idx);
                             let has_captured_env = captured_env.is_some();
 
                             let effective_depth = self.effective_call_depth();
@@ -15525,7 +15525,7 @@ impl InterpreterCore {
                     // while its virtual scope retains the exact budget charge
                     // and is materialized at a terminal error boundary.
                     let scope_inert_activation =
-                        compact_tier1.is_some_and(|plan| plan.scope_inert_leaf_function(func_idx));
+                        self.scope_inert_activation(mode, module, func_idx);
                     let has_captured_env = captured_env.is_some();
                     let captured_env_bytes = captured_env
                         .as_ref()
@@ -18403,12 +18403,10 @@ impl InterpreterCore {
                                 default_prototype,
                             )?;
 
-                            // Push constructor frame with `construct_this`, using
-                            // verified scope-inert activation when eligible so
-                            // leaf constructors (`class C { constructor(x){this.x=x;} }`)
-                            // skip O(N) scope-chain / closure memory walks.
-                            let scope_inert_activation = compact_tier1
-                                .is_some_and(|plan| plan.scope_inert_leaf_function(func_idx));
+                            // The constructor still owns construct_this. A body
+                            // that accesses it cannot pass the register-only proof.
+                            let scope_inert_activation =
+                                self.scope_inert_activation(mode, module, func_idx);
                             let has_captured_env = captured_env.is_some();
                             let scope_depth = self.scope_chain.depth();
                             let virtual_scope_depth = captured_env

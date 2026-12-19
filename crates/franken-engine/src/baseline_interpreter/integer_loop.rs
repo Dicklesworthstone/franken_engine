@@ -13,7 +13,9 @@ use super::compact_fast_paths::{FastOp, FastOpcode as Op, bitwise_float};
 use super::{InterpreterCore, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, Value, js_number_to_value};
 
 pub(super) const WINDOW: usize = 32;
-const MAX_BODY: usize = 12;
+// A projected four-field literal can have fifteen operations after
+// forwarding the fresh object's identity and its property reads.
+const MAX_BODY: usize = 16;
 const MIN_BATCH: u64 = 8;
 
 /// Instructions are stored from the first arithmetic operation through

@@ -104,6 +104,8 @@ pub(super) struct Batch {
     pub iterations: u64,
     pub allocations: u64,
     pub heap_delta: i64,
+    /// Retained register bytes also contribute to the cached frame size.
+    pub register_delta: i64,
     pub calls: Option<Calls>,
     #[cfg(test)]
     pub reduced: u64,
@@ -1911,6 +1913,7 @@ fn attempt_globals(
         iterations,
         allocations: if literal { iterations } else { 0 },
         heap_delta,
+        register_delta: 0,
         calls: if constructing {
             Some(Calls::Receiver(2 * iterations))
         } else {
@@ -2894,6 +2897,7 @@ pub(super) fn attempt(
         iterations,
         allocations: 0,
         heap_delta: 0,
+        register_delta: 0,
         calls: None,
         #[cfg(test)]
         reduced,

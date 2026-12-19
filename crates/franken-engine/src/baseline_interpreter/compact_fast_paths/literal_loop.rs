@@ -561,6 +561,7 @@ pub(super) fn attempt_registers(
         iterations,
         allocations: iterations,
         heap_delta,
+        register_delta: 0,
         calls: (callee_end != 0).then_some(Calls::Receiver(2 * iterations)),
         #[cfg(test)]
         reduced: batch.reduced,

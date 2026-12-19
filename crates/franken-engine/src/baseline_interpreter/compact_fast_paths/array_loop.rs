@@ -91,9 +91,8 @@ impl Cell {
 
     fn value(self) -> Value {
         match self {
-            Self::Unknown | Self::Inline(_) => {
-                unreachable!("only observed static writes are published")
-            }
+            Self::Unknown => unreachable!("only observed writes are published"),
+            Self::Inline(tag) => tag.try_to_scalar_value().expect("verified inline ASCII"),
             Self::Array(id) | Self::Fresh(id) => Value::Object(id),
             Self::Closure(id) => Value::Closure(id),
             Self::Integer(n) => Value::Int(n),
@@ -402,7 +401,9 @@ impl Plan {
                 Op::SetProperty | Op::SetPropertySloppy | Op::JumpIf | Op::JumpIfNot | Op::PutName
             ) {
                 let prior = &registers[usize::from(op.dst)];
+                let row_text = rows && matches!(frame[usize::from(op.dst)], Cell::Inline(_));
                 if !InterpreterCore::static_register_value(prior)
+                    && !row_text
                     && (scan
                         || !matches!(prior, Value::BuiltinFunction(b) if b.module_specifier.is_empty()))
                 {
@@ -894,6 +895,7 @@ impl Plan {
             iterations,
             allocations: 0,
             heap_delta: 0,
+            register_delta: 0,
             calls: None,
             #[cfg(test)]
             reduced: 0,
@@ -1162,6 +1164,7 @@ pub(super) fn attempt(
         iterations,
         allocations: 0,
         heap_delta,
+        register_delta: 0,
         calls,
         #[cfg(test)]
         reduced: 0,

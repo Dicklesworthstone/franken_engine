@@ -5307,7 +5307,16 @@ impl InterpreterCore {
                             exec_ticks += batch.ticks;
                             extra_exec_ticks += batch.extra_ticks;
                             total_writes += batch.writes;
-                            est_mem = est_mem.saturating_add_signed(batch.heap_delta);
+                            est_mem = est_mem.saturating_add_signed(
+                                batch.heap_delta.saturating_add(batch.register_delta),
+                            );
+                            if batch.register_delta < 0 {
+                                reg_bytes_released = reg_bytes_released
+                                    .saturating_add(batch.register_delta.unsigned_abs());
+                            } else {
+                                reg_bytes_added =
+                                    reg_bytes_added.saturating_add(batch.register_delta as u64);
+                            }
                             if allocation_hooks_enabled && batch.allocations != 0 {
                                 if unsampled_allocs_remaining != u64::MAX {
                                     unsampled_allocs_remaining -= batch.allocations;
@@ -19889,6 +19898,10 @@ mod tests {
             "var a=[],i=-210;while(i<210){a.push({num:i,key:'id'+i});i=i+1;}a.length+a[0].key.length+a[110].key.length+a[111].key.length+a[210].key.length+a[419].key.length;",
             445,
         ),
+        (
+            "var a=[],i=-210;while(i<210){a.push({num:i,next:i+1,key:i+'id'});i=i+1;}a.length+a[0].key.length+a[110].key.length+a[111].key.length+a[210].key.length+a[419].key.length;",
+            445,
+        ),
     ];
 
     #[test]
@@ -20015,6 +20028,10 @@ mod tests {
                 assert_eq!(fast.register_labels, ordinary.register_labels);
                 assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
                 assert!(fast.heap.value == ordinary.heap.value, "{mode:?} {src}");
+                assert_eq!(
+                    fast.registers_memory_bytes(),
+                    ordinary.registers_memory_bytes()
+                );
                 assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
                 assert_eq!(
                     fast.heap.value.estimated_bytes(),
@@ -20044,8 +20061,12 @@ mod tests {
 
     #[test]
     fn fast_tarjan_fresh_literal_requires_all_bytes_ids_and_a_live_checkpoint() {
-        let row = super::MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + 3 * 8;
-        assert_commit_headroom(FRESH_RECORD_CASES[0].0, row * 8, 8);
+        // Each additional field here reads the global counter once and
+        // retains one tagged slot. Check both sides of each exact limit.
+        for (case, fields, reads) in [(0, 4, 9), (1, 3, 8)] {
+            let row = super::MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + fields * 8;
+            assert_projection_headroom(FRESH_RECORD_CASES[case].0, row * 8, 8, row * 8, reads);
+        }
     }
 
     fn assert_commit_headroom(source: &str, required: u64, slots: u64) {

@@ -9,7 +9,7 @@ use super::{
     TaggedVal, fast_js_int_add, fast_js_int_sub, integer,
 };
 use crate::baseline_interpreter::{
-    MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, compact_fast_paths::LITERAL_INLINE_LIMIT,
+    MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, Value, compact_fast_paths::LITERAL_INLINE_LIMIT,
 };
 use std::sync::Arc;
 
@@ -142,8 +142,8 @@ impl Plan {
         let first = u32::try_from(core.heap.value.len()).ok()?;
 
         // Reserve the peak of all transient strings and method registers,
-        // even those overwritten before the next header. Only static values
-        // or the original set of charged builtin slots may survive the trip.
+        // even those overwritten before the next header. A string still
+        // live at the last header is charged once when published below.
         let scratch =
             (InterpreterCore::estimate_string_bytes("") + 6) * u64::from(written.count_ones());
         let bytes =
@@ -188,14 +188,28 @@ impl Plan {
             return None;
         }
         let mut changed = written;
+        let mut register_delta = 0i64;
         while changed != 0 {
             let reg = changed.trailing_zeros() as usize;
             changed &= changed - 1;
             let value = self.frame[reg];
-            if matches!(value, Cell::Inline(_) | Cell::Unknown)
+            if value == Cell::Unknown
                 || (value == Cell::Push) != (self.builtin_registers & (1u64 << reg) != 0)
             {
                 return None;
+            }
+            // The call result can overwrite a different temporary from
+            // the last field. Preserve the final string across a checkpoint
+            // even when the counter changed sign or decimal width.
+            if let Cell::Inline(tag) = value {
+                if reg >= self.regs {
+                    return None;
+                }
+                let (_, len) = tag.as_inline_str_bytes()?;
+                register_delta += (InterpreterCore::estimate_string_bytes("") + len as u64) as i64;
+            }
+            if let Some(Value::Str(prior)) = registers.get(reg) {
+                register_delta -= InterpreterCore::estimate_js_string_bytes(prior) as i64;
             }
         }
         if limits
@@ -233,6 +247,7 @@ impl Plan {
             iterations,
             allocations: iterations,
             heap_delta: (iterations * bytes) as i64,
+            register_delta,
             calls: None,
             #[cfg(test)]
             reduced: 0,

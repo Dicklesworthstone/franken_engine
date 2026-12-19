@@ -592,6 +592,7 @@ fn run(
         None => None,
     };
     let mut heap_delta = 0i64;
+    let mut register_delta = 0i64;
     let mut written_oids = [ObjectId(0); MAX_PROP_SLOTS];
     if let Some(b) = named {
         written_oids[0] = b.owner;
@@ -648,7 +649,7 @@ fn run(
         written &= written - 1;
         if reg < width {
             let dst = &mut core.registers.value[base + reg];
-            heap_delta += InterpreterCore::estimate_value_bytes(&p.frame[reg]) as i64
+            register_delta += InterpreterCore::estimate_value_bytes(&p.frame[reg]) as i64
                 - InterpreterCore::estimate_value_bytes(dst) as i64;
             *dst = p.frame[reg].clone();
             dirty_end = base + reg + 1;
@@ -673,6 +674,7 @@ fn run(
         iterations: count,
         allocations: 0,
         heap_delta,
+        register_delta,
         calls: None,
         #[cfg(test)]
         reduced: count,

@@ -365,18 +365,21 @@ impl HostIoProvider for CellAuthorizedHostIoProvider {
                 reason: format!("cell execution authority refused provider dispatch: {error}"),
             })?;
         let mut handed_off = false;
-        let outcome = (|| {
+        let outcome = 'dispatch: {
             let _guard = if let Some(dispatch) = &self.dispatch {
                 if !granted.contains(&request.required_capability()) {
-                    return Err(HostIoError::CapabilityMissing {
+                    break 'dispatch Err(HostIoError::CapabilityMissing {
                         capability: request.required_capability(),
                     });
                 }
-                let guard = dispatch
-                    .admit(&self.permit, request.kind(), receipt.sequence)
-                    .map_err(CellHostDispatch::io_denial)?;
+                let guard = match dispatch.admit(&self.permit, request.kind(), receipt.sequence) {
+                    Ok(guard) => guard,
+                    Err(error) => break 'dispatch Err(CellHostDispatch::io_denial(error)),
+                };
                 control.dispatch_epoch = guard.as_ref().map(|g| g.watch.clone());
-                control.checkpoint()?;
+                if let Err(error) = control.checkpoint() {
+                    break 'dispatch Err(error);
+                }
                 guard
             } else {
                 None
@@ -384,7 +387,7 @@ impl HostIoProvider for CellAuthorizedHostIoProvider {
             handed_off = true;
             self.provider
                 .perform_controlled(request, granted, Arc::new(control))
-        })();
+        };
         let classification = if !handed_off {
             "admission_refused"
         } else if outcome.is_ok() {
@@ -702,18 +705,21 @@ impl ProcessSpawnProvider for CellAuthorizedProcessSpawnProvider {
             )
             .map_err(Self::denied)?;
         let mut handed_off = false;
-        let outcome = (|| {
+        let outcome = 'dispatch: {
             let _guard = if let Some(dispatch) = &self.dispatch {
                 if !granted.contains(&request.required_capability()) {
-                    return Err(ProcessSpawnError::CapabilityMissing {
+                    break 'dispatch Err(ProcessSpawnError::CapabilityMissing {
                         capability: request.required_capability(),
                     });
                 }
-                let guard = dispatch
-                    .admit(&self.permit, request.kind(), receipt.sequence)
-                    .map_err(CellHostDispatch::process_denial)?;
+                let guard = match dispatch.admit(&self.permit, request.kind(), receipt.sequence) {
+                    Ok(guard) => guard,
+                    Err(error) => break 'dispatch Err(CellHostDispatch::process_denial(error)),
+                };
                 control.dispatch_epoch = guard.as_ref().map(|g| g.watch.clone());
-                control.checkpoint()?;
+                if let Err(error) = control.checkpoint() {
+                    break 'dispatch Err(error);
+                }
                 guard
             } else {
                 None
@@ -721,7 +727,7 @@ impl ProcessSpawnProvider for CellAuthorizedProcessSpawnProvider {
             handed_off = true;
             self.provider
                 .perform_controlled(request, granted, Arc::new(control))
-        })();
+        };
         let classification = if !handed_off {
             "admission_refused"
         } else if outcome.is_ok() {

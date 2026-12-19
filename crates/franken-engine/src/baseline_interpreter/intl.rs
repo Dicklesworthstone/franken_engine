@@ -3658,16 +3658,26 @@ mod numeric_format_budget_tests {
         use number_locale::NumberLocaleValue::Number;
         let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "range-labels");
         let options = number_locale::NumberLocaleOptions::default();
-        let Value::Object(parts) = core
-            .intl_number_range(
+        let render = |core: &mut InterpreterCore| {
+            core.intl_number_range(
                 [Number(1.0), Number(2.0)],
                 "en",
                 &options,
                 "formatRangeToParts",
                 &Label::Secret,
             )
-            .unwrap()
-        else {
+        };
+        let before = core.estimated_memory_bytes();
+        assert!(matches!(
+            render(&mut core),
+            Err(InterpreterError::CapabilityDenied { capability }) if capability == "HeapAllocate"
+        ));
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::HeapAllocate);
+        let Value::Object(parts) = render(&mut core).unwrap() else {
             panic!("expected a range parts array")
         };
         assert_eq!(

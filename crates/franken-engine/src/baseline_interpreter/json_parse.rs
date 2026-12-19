@@ -35,7 +35,23 @@ pub struct JsonParseProbe {
     pub config_misses: u64,
     pub owner_misses: u64,
     pub invalidated: u64,
+    /// Matched a live parse. Each hit must end in one decline, interruption
+    /// or completed copy. Keep zero-valued additions out of signed traces.
     pub watch_hits: u64,
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub profile_misses: u64,
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub state_misses: u64,
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub instruction_misses: u64,
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub allocation_misses: u64,
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub slot_misses: u64,
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub shape_misses: u64,
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub field_misses: u64,
     pub scratch_misses: u64,
     pub interrupted_copies: u64,
     pub interrupted_work: u64,
@@ -44,6 +60,26 @@ pub struct JsonParseProbe {
     pub copied_heap_bytes: u64,
     pub copied_work: u64,
     pub polled_work: u64,
+}
+
+fn zero_count(count: &u64) -> bool {
+    *count == 0
+}
+
+enum JsonCopyMiss {
+    Profile,
+    State,
+    Instruction,
+    Allocation,
+    Slot,
+    Shape,
+    Scratch,
+}
+
+struct JsonCopyPlan {
+    source: std::ops::Range<u32>,
+    first: u32,
+    bytes: u64,
 }
 
 thread_local! {
@@ -66,6 +102,13 @@ impl JsonParseProbe {
             owner_misses: 0,
             invalidated: 0,
             watch_hits: 0,
+            profile_misses: 0,
+            state_misses: 0,
+            instruction_misses: 0,
+            allocation_misses: 0,
+            slot_misses: 0,
+            shape_misses: 0,
+            field_misses: 0,
             scratch_misses: 0,
             interrupted_copies: 0,
             interrupted_work: 0,
@@ -341,45 +384,62 @@ impl InterpreterCore {
         outcome
     }
 
-    /// A successful parse of the same live text allocated one contiguous
-    /// tree after the two prototypes. Its watched slots can supply the next
-    /// tree's data, but no object or mutable property storage can be reused.
-    fn copy_watched_json_parse(
-        &mut self,
+    /// Check the full copy before publishing anything. A decline leaves
+    /// all work and the exact first trap to the ordinary reader.
+    fn plan_watched_json_copy(
+        &self,
         text: &JsString,
         prototypes: (ObjectId, ObjectId),
-    ) -> Option<Result<Value, InterpreterError>> {
-        let (slots, work) =
-            self.heap
-                .watched_json_parse(text, prototypes, self.config.max_string_size)?;
-        JsonParseProbe::record(|probe| probe.watch_hits += 1);
-        if self.profiling_data.is_some()
-            || !self.pending_lazy_seeds.is_empty()
+        slots: std::ops::RangeInclusive<usize>,
+        work: u64,
+    ) -> Result<JsonCopyPlan, JsonCopyMiss> {
+        use JsonCopyMiss::*;
+        if self.profiling_data.is_some() {
+            return Err(Profile);
+        }
+        if !self.pending_lazy_seeds.is_empty()
             || !self.object_mutation_labels.is_empty()
             || !self.mapped_argument_bindings.is_empty()
             || !self.all_host_property_tables_empty()
             || !self.crypto_objects.is_empty()
-            || self.instructions_executed.checked_add(work)? > self.config.instruction_budget
         {
-            return None;
+            return Err(State);
         }
-        self.ensure_heap_allocation_allowed().ok()?;
-        let start = u32::try_from(*slots.start()).ok()?;
-        let end = u32::try_from(*slots.end()).ok()?.checked_add(1)?;
-        let count = end.checked_sub(start)?;
-        let first = u32::try_from(self.heap.len()).ok()?;
-        if end > first
-            || self.heap_object_count_u32().checked_add(count)? > self.config.max_heap_objects
+        if self
+            .instructions_executed
+            .checked_add(work)
+            .ok_or(Instruction)?
+            > self.config.instruction_budget
         {
-            return None;
+            return Err(Instruction);
         }
-        first.checked_add(count)?;
+        self.ensure_heap_allocation_allowed()
+            .map_err(|_| Allocation)?;
+        let start = u32::try_from(*slots.start()).map_err(|_| Slot)?;
+        let end = u32::try_from(*slots.end())
+            .map_err(|_| Slot)?
+            .checked_add(1)
+            .ok_or(Slot)?;
+        let count = end.checked_sub(start).ok_or(Slot)?;
+        let first = u32::try_from(self.heap.len()).map_err(|_| Allocation)?;
+        if end > first {
+            return Err(Slot);
+        }
+        if self
+            .heap_object_count_u32()
+            .checked_add(count)
+            .ok_or(Allocation)?
+            > self.config.max_heap_objects
+        {
+            return Err(Allocation);
+        }
+        first.checked_add(count).ok_or(Allocation)?;
 
         // Check the whole interval before publication. In particular a
         // shape-table reset can reuse a numeric ID with a new descriptor.
         let mut bytes = self.estimated_memory_bytes;
-        for index in slots.clone() {
-            let slot = self.heap.slot(index)?;
+        for index in slots {
+            let slot = self.heap.slot(index).ok_or(Slot)?;
             let obj = &slot.object;
             let prototype = if obj.is_array {
                 prototypes.1
@@ -393,27 +453,74 @@ impl InterpreterCore {
                 || obj.properties.is_dense_sparse()
                 || (!obj.is_array && obj.properties.has_index_keys())
             {
-                return None;
+                return Err(Slot);
             }
             if !obj.properties.is_plain_empty() {
-                let expected = self.shape_table.descriptor(slot.shape_id.get())?;
-                if !Arc::ptr_eq(expected, obj.properties.shape_descriptor()?) {
-                    return None;
+                let expected = self
+                    .shape_table
+                    .descriptor(slot.shape_id.get())
+                    .ok_or(Shape)?;
+                if !Arc::ptr_eq(expected, obj.properties.shape_descriptor().ok_or(Shape)?) {
+                    return Err(Shape);
                 }
             }
-            bytes = bytes.checked_add(slot.measured_bytes.get())?;
+            bytes = bytes
+                .checked_add(slot.measured_bytes.get())
+                .ok_or(Allocation)?;
         }
         // Leave the ordinary reader in charge of every tight limit. Its
         // doubling frame stack needs at most two frames per opening byte,
         // key/atom scratch is bounded by the input, and the inline row slab
         // is fixed. Include the whole final tree even at the first token.
-        let scratch = (text.len() as u64).checked_mul(128)?.checked_add(4096)?;
-        if bytes.checked_add(scratch)?
-            > self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)?
+        let scratch = (text.len() as u64)
+            .checked_mul(128)
+            .and_then(|n| n.checked_add(4096))
+            .ok_or(Scratch)?;
+        if bytes.checked_add(scratch).ok_or(Scratch)?
+            > self
+                .fast_quantum_max_base_mem(self.config.max_total_memory_bytes)
+                .ok_or(Scratch)?
         {
-            JsonParseProbe::record(|probe| probe.scratch_misses += 1);
-            return None;
+            return Err(Scratch);
         }
+        Ok(JsonCopyPlan {
+            source: start..end,
+            first,
+            bytes,
+        })
+    }
+
+    /// Only data may be copied. Objects and mutable property storage must
+    /// be fresh even when the previous parse still has a live watch.
+    fn copy_watched_json_parse(
+        &mut self,
+        text: &JsString,
+        prototypes: (ObjectId, ObjectId),
+    ) -> Option<Result<Value, InterpreterError>> {
+        let (slots, work) =
+            self.heap
+                .watched_json_parse(text, prototypes, self.config.max_string_size)?;
+        let plan = self.plan_watched_json_copy(text, prototypes, slots.clone(), work);
+        JsonParseProbe::record(|probe| {
+            probe.watch_hits += 1;
+            if let Err(miss) = &plan {
+                match miss {
+                    JsonCopyMiss::Profile => probe.profile_misses += 1,
+                    JsonCopyMiss::State => probe.state_misses += 1,
+                    JsonCopyMiss::Instruction => probe.instruction_misses += 1,
+                    JsonCopyMiss::Allocation => probe.allocation_misses += 1,
+                    JsonCopyMiss::Slot => probe.slot_misses += 1,
+                    JsonCopyMiss::Shape => probe.shape_misses += 1,
+                    JsonCopyMiss::Scratch => probe.scratch_misses += 1,
+                }
+            }
+        });
+        let JsonCopyPlan {
+            source,
+            first,
+            bytes,
+        } = plan.ok()?;
+        let count = source.end - source.start;
         let copied_bytes = bytes - self.estimated_memory_bytes;
         for index in slots {
             if self
@@ -427,7 +534,7 @@ impl InterpreterCore {
             }
             let Some(copy) = self.heap.slot(index).and_then(|slot| {
                 let obj = &slot.object;
-                let fields = obj.properties.copy_json_fields(start..end, first)?;
+                let fields = obj.properties.copy_json_fields(source.clone(), first)?;
                 let mut copy = HeapObject::new_plain(fields, obj.prototype, None, obj.is_array);
                 copy.cached_dense_length = obj.cached_dense_length;
                 Some(HeapSlot::plain(
@@ -439,6 +546,7 @@ impl InterpreterCore {
                 // Defensive refusal of an unexpected carrier or external ID.
                 // No work has been charged and no guest can see this suffix.
                 self.rollback_heap_to_len(first as usize);
+                JsonParseProbe::record(|probe| probe.field_misses += 1);
                 return None;
             };
             self.mutate_heap(|heap| heap.push_slot_with(|| copy));

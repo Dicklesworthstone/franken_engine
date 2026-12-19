@@ -46,6 +46,24 @@ class ParsePathTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_path(dict(miss, owner_misses=0, invalidated=1), "watched", fresh)
 
+    def test_watch_hits_require_one_terminal_outcome_each(self):
+        loop = Case("guard", "", (), copies=None, containers=1, calls=3)
+        unexplained = dict(self.watched, calls=3, container_attempts=3, watch_hits=2)
+        with self.assertRaises(ValueError):
+            check_path(unexplained, "watched", loop)
+        for field in ("profile_misses", "state_misses", "instruction_misses",
+                      "allocation_misses", "slot_misses", "shape_misses", "field_misses"):
+            with self.subTest(field=field):
+                accounted = dict(unexplained, **{field: 1})
+                check_path(accounted, "watched", loop)
+                for bad in (True, -1, 0, 2, 1.0, 2**64):
+                    with self.assertRaises(ValueError):
+                        check_path(dict(unexplained, **{field: bad}), "watched", loop)
+                with self.assertRaises(ValueError):
+                    check_path(dict(accounted, scratch_misses=1), "watched", loop)
+                with self.assertRaises(ValueError):
+                    check_path(dict(self.eager, **{field: 1}), "eager", self.pair)
+
     def test_sweeps_can_reduce_hits_but_each_tree_must_be_complete(self):
         loop = Case("loop", "", (), copies=None, containers=101, calls=4)
         probe = dict(self.watched, calls=4, container_attempts=4, registrations=4,

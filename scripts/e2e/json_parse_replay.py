@@ -2,12 +2,15 @@
 
 By default compare both copy modes against unmodified dispatch, Node and Bun.
 --baseline-only exercises ordinary installed behavior without qualifying a path.
+--cold-pairs adds matched cold processes for the two manifest loops after all
+controls pass. Run on one Linux CPU with taskset and GNU time installed.
 These programs are correctness controls outside the throughput manifest.
 """
 
 import argparse
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -16,7 +19,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.benchmarks.compare_external_runtimes import load_cases, runtime
+from scripts.benchmarks.compare_external_runtimes import (
+    command_for, decode_observable, execute, load_cases, output_digest, runtime,
+)
 from scripts.e2e.agent_sandbox_observations import (
     console_frames, decode, exact, require, require_public_streams, sha256,
 )
@@ -29,6 +34,7 @@ PADDED = "const t=JSON.stringify({v:1,pad:'q'.repeat(1024)});const a=JSON.parse(
 PAIR = PADDED + "const b=JSON.parse(t);a.v=2;console.log(a!==b,a.v,b.v);"
 # The global compare_external_runtimes.py limit, shared by both full loops.
 COMPARISON_BUDGET = 2_000_000_000
+COLD_ARMS = ("ordinary", "eager", "watched", "node", "bun")
 
 
 @dataclass(frozen=True)
@@ -183,20 +189,28 @@ def check_path(probe, mode, case):
         require(probe is None, "ordinary dispatch unexpectedly changed")
         return
     outcomes = ("no_render", "no_parse", "config_misses", "owner_misses", "invalidated", "watch_hits")
+    # Rust omits zero-valued declines. A watch can match even when a
+    # subsequent guard requires the ordinary reader.
+    declines = ("profile_misses", "state_misses", "instruction_misses",
+                "allocation_misses", "slot_misses", "shape_misses", "field_misses")
     counters = (*outcomes, "calls", "container_attempts", "registrations", "scratch_misses",
                 "interrupted_copies", "interrupted_work", "copied_trees", "copied_containers",
                 "copied_work", "polled_work", "copied_heap_bytes")
     require(mode in ("eager", "watched") and isinstance(probe, dict) and probe.get("mode") == mode
-            and all(type(probe.get(key)) is int and 0 <= probe[key] < 2**64 for key in counters),
+            and all(type(probe.get(key)) is int and 0 <= probe[key] < 2**64 for key in counters)
+            and all(type(probe.get(key, 0)) is int and 0 <= probe.get(key, 0) < 2**64
+                    for key in declines),
             f"{case.name}: malformed JSON.parse path counters")
     require(probe["calls"] == case.calls > 0
             and probe["registrations"] <= probe["container_attempts"] <= probe["calls"]
             and probe["interrupted_copies"] == probe["interrupted_work"] == 0
-            and probe["polled_work"] <= probe["copied_work"]
-            and probe["copied_trees"] + probe["scratch_misses"] <= probe["watch_hits"],
+            and probe["polled_work"] <= probe["copied_work"],
             f"{case.name}: inconsistent JSON.parse counters {probe}")
     lookups = probe["container_attempts"] if mode == "watched" else 0
     require(sum(probe[key] for key in outcomes) == lookups, f"{case.name}: unaccounted lookups")
+    finished = probe["copied_trees"] + probe["interrupted_copies"] + probe["scratch_misses"]
+    require(finished + sum(probe.get(key, 0) for key in declines) == probe["watch_hits"],
+            f"{case.name}: unaccounted or double-counted watch hits {probe}")
     if case.copies != 0 or case.miss:
         require(probe["registrations"] > 0 and probe["container_attempts"] == case.calls,
                 f"{case.name}: missing eligible parse or registration")
@@ -221,6 +235,36 @@ def check_path(probe, mode, case):
                 "copy reported without a measured tree")
     else:
         require(probe["copied_heap_bytes"] == probe["copied_work"] == 0, "work without a copy")
+
+
+def cold_rounds():
+    """Keep process order independent of the previous round's results."""
+    rng = random.Random(42)
+    for phase, count in (("preflight", 1), ("warmup", 2), ("measured", 30)):
+        for index in range(count):
+            yield phase, index, rng.sample(COLD_ARMS, len(COLD_ARMS))
+
+
+def check_cold_engine(case, arm, report, row):
+    """Require the ordinary workload, full witness and a conserved probe."""
+    signed = report["replay_input"]
+    mode = None if arm == "ordinary" else arm
+    require(signed["source"] == case.source and exact(signed["instruction_budget"], case.budget)
+            and signed.get("profile_execution", False) is False
+            and signed.get("safe_mode", False) is False
+            and ("json_parse_probe" in signed) == (mode is not None)
+            and row["witness_mode"] == "canonical"
+            and type(row["instructions_executed"]) is int
+            and 0 < row["instructions_executed"] <= case.budget
+            and row["lane"], f"{case.name}/{arm}: unexpected execution")
+    probe = signed.get("json_parse_probe")
+    check_path(probe, mode, case)
+    frames = console_frames(signed["unsigned_execution_content"])
+    require(frames == [("Log", line) for line in case.lines]
+            and exact(report["console_output"], signed["unsigned_execution_content"]["console_output"]),
+            f"{case.name}/{arm}: wrong console events")
+    return {key: row[key] for key in ("instructions_executed", "deterministic_witness",
+                                      "lane", "containment_action")}
 
 
 class Run:
@@ -426,12 +470,56 @@ class Run:
                         error={"UncaughtException": {"value": "after parse"}}) for mode in self.modes]
             require(all(exact(row, failures[0]) for row in failures[1:]), "copy changed thrown prefix")
 
+    def cold_pairs(self, case):
+        # Use the same signed-control source file in every process. Keep
+        # report decoding, path checks and logging outside the timed interval.
+        path = self.out / (case.name + ".js")
+        require(path.read_bytes() == case.source.encode(), f"{case.name}: changed source")
+        source_hash = sha256(path)
+        expected = output_digest("".join(line + "\n" for line in case.lines).encode(), b"")
+        rss = self.out / (case.name + ".rss")
+        reference = None
+        for phase, index, arms in cold_rounds():
+            for position, arm in enumerate(arms):
+                tool = arm if arm in ("node", "bun") else "engine"
+                name = "frankenengine" if tool == "engine" else tool
+                cmd = command_for(name, {"binary": str(self.tools[tool])}, str(path),
+                                  {"instruction_budget": case.budget})
+                if arm in ("eager", "watched"):
+                    cmd.extend(["--json-parse-mode", arm])
+                with rss.open("a+b") as stream:
+                    offset = stream.tell()
+                    raw = execute(["/usr/bin/time", "-q", "-a", "-o", str(rss), "-f", "%M", *cmd],
+                                  60, cwd=self.out)
+                    stream.seek(offset)
+                    peak = stream.read().strip()
+                row = decode_observable(name, raw)
+                require_public_streams(self.seeds, raw.get("stdout", b""), raw.get("stderr", b""))
+                report = decode(raw["stdout"]) if tool == "engine" and row["status"] == "ok" else {}
+                self.log(case=case.name, phase=phase, index=index, position=position, arm=arm,
+                         cpu=next(iter(os.sched_getaffinity(0))), peak_kib=int(peak) if peak.isdigit() else None,
+                         checkout=self.checkout, binary_sha256=self.hashes[tool], source_sha256=source_hash,
+                         manifest_sha256=self.manifest_hash, trace_id=report.get("trace_id"),
+                         path=report.get("replay_input", {}).get("json_parse_probe"), **row)
+                require(peak.isdigit() and int(peak) > 0 and row["status"] == "ok"
+                        and row["observable_sha256"] == expected and sha256(path) == source_hash,
+                        f"{case.name}/{arm}/{phase}/{index}: failed cold observation")
+                if tool == "engine":
+                    observed = check_cold_engine(case, arm, report, row)
+                    if reference is None:
+                        reference = observed
+                    require(exact(observed, reference), f"{case.name}/{arm}: execution diverged")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory for retained runs")
     parser.add_argument("--baseline-only", action="store_true", help="no copy attribution")
+    parser.add_argument("--cold-pairs", action="store_true", help="add diagnostic 5-way cold rounds")
     args = parser.parse_args()
+    if args.cold_pairs and (args.baseline_only or not sys.platform.startswith("linux")
+                            or len(os.sched_getaffinity(0)) != 1):
+        parser.error("--cold-pairs needs all three engine modes and one pinned Linux CPU")
     try:
         run = Run(args.out, args.baseline_only)
         selected = list(cases())
@@ -446,6 +534,11 @@ def main():
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
             failures.append(case.name)
             print(f"{case.name}: {error}", file=sys.stderr)
+    if args.cold_pairs and not failures:
+        loops = [case for case in selected if case.name.endswith("-roundtrip-loop")]
+        require(len(loops) == 2, "expected both original JSON loops")
+        for case in loops:
+            run.cold_pairs(case)
     require(all(run.hashes[k] == sha256(v) for k, v in run.tools.items()), "runtime changed")
     require(run.manifest_hash == sha256(MANIFEST), "benchmark manifest changed")
     scope = "ordinary dispatch only" if args.baseline_only else "ordinary, eager and watched"

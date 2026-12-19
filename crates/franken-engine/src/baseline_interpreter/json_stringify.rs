@@ -4252,6 +4252,83 @@ mod tests {
         assert_accounted(&core);
     }
 
+    fn assert_copy_outcomes(probe: &JsonParseProbe) {
+        assert_eq!(
+            probe.watch_hits,
+            probe.copied_trees
+                + probe.interrupted_copies
+                + probe.scratch_misses
+                + probe.profile_misses
+                + probe.state_misses
+                + probe.instruction_misses
+                + probe.allocation_misses
+                + probe.slot_misses
+                + probe.shape_misses
+                + probe.field_misses,
+            "{probe:?}"
+        );
+    }
+
+    #[test]
+    fn json_probe_records_only_the_first_decline_and_preserves_the_eager_trap() {
+        let run = |mode, limit_work| {
+            let mut vm = core();
+            let (_, text, _, _) = plain_copy_fixture(&mut vm, 31);
+            vm.seed_register(0, Value::Str(text)).unwrap();
+            let before = (vm.heap.len(), vm.estimated_memory_bytes());
+            // The 63-container copy cannot fit. With only enough work for
+            // ToString, the instruction guard precedes that allocation guard.
+            vm.config.max_heap_objects = vm.heap_object_count_u32() + 62;
+            if limit_work {
+                vm.config.instruction_budget = vm.instructions_executed + 1;
+            }
+            let (result, stats) = JsonParseProbe::measure(Some(mode), || {
+                vm.json_parse_builtin(None, RegRange { start: 0, count: 1 })
+            });
+            let probe = stats.expect("enabled");
+            assert_copy_outcomes(&probe);
+            assert_eq!(probe.watch_hits, u64::from(mode == JsonParseMode::Watched));
+            assert_eq!(
+                probe.instruction_misses,
+                if limit_work { probe.watch_hits } else { 0 }
+            );
+            assert_eq!(
+                probe.allocation_misses,
+                if limit_work { 0 } else { probe.watch_hits }
+            );
+            let encoded = serde_json::to_value(probe).unwrap();
+            assert_eq!(
+                encoded.get("instruction_misses").is_some(),
+                probe.instruction_misses != 0
+            );
+            assert_eq!(
+                serde_json::from_value::<JsonParseProbe>(encoded).unwrap(),
+                probe
+            );
+            assert_eq!((vm.heap.len(), vm.estimated_memory_bytes()), before);
+            assert_accounted(&vm);
+            (
+                result.expect_err("the reader must enforce the same limit"),
+                vm.instructions_executed,
+            )
+        };
+        for limit_work in [true, false] {
+            let watched = run(JsonParseMode::Watched, limit_work);
+            assert_eq!(watched, run(JsonParseMode::Eager, limit_work));
+            if limit_work {
+                assert!(matches!(
+                    watched.0,
+                    InterpreterError::BudgetExhausted { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    watched.0,
+                    InterpreterError::MemoryBudgetExceeded { .. }
+                ));
+            }
+        }
+    }
+
     #[test]
     fn json_probe_distinguishes_copy_from_lookup_and_restores_nested_scopes() {
         use crate::baseline_interpreter::json_parse::COPIED_JSON_TREES;
@@ -4266,6 +4343,7 @@ mod tests {
             let (id, probe) = JsonParseProbe::measure(Some(mode), || parse_copy(&mut vm, &text));
             let actual_copies = COPIED_JSON_TREES.get() as u64;
             let probe = probe.expect("enabled");
+            assert_copy_outcomes(&probe);
             let delta = (
                 vm.heap.len() - first,
                 vm.estimated_memory_bytes() - base,
@@ -4352,6 +4430,7 @@ mod tests {
             )
         };
         let (actual, miss) = limited(JsonParseMode::Watched);
+        assert_copy_outcomes(&miss);
         assert_eq!(
             (miss.watch_hits, miss.scratch_misses, miss.copied_trees),
             (1, 1, 0)
@@ -4475,6 +4554,7 @@ mod tests {
             let probe = stats.expect("probe");
             assert_eq!(probe.calls, 1);
             assert_eq!(probe.copied_trees, 0);
+            assert_copy_outcomes(&probe);
             assert_eq!(
                 probe.container_attempts,
                 probe.no_render
@@ -4489,7 +4569,9 @@ mod tests {
                 "mutation" => assert_eq!(probe.invalidated, 1),
                 "limits" => assert_eq!(probe.config_misses, 1),
                 "label" => assert_eq!(probe.container_attempts, 0),
-                "profile" | "shape" => assert_eq!(probe.watch_hits, 1),
+                "profile" => assert_eq!((probe.watch_hits, probe.profile_misses), (1, 1)),
+                "shape" => assert_eq!((probe.watch_hits, probe.shape_misses), (1, 1)),
+                "alias" => assert_eq!((probe.watch_hits, probe.state_misses), (1, 1)),
                 _ => {}
             }
             assert_ne!(parsed, later);
@@ -4536,6 +4618,7 @@ mod tests {
             CANCEL_BEFORE_JSON_WORK.set(None);
             let hits = COPIED_JSON_TREES.get();
             let probe = probe.expect("copy diagnostics");
+            assert_copy_outcomes(&probe);
             assert_eq!(probe.copied_trees, hits as u64);
             assert_eq!(probe.copied_work, probe.polled_work);
             if probe.interrupted_copies != 0 {

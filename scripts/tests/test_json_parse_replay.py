@@ -5,7 +5,7 @@ import json
 import unittest
 
 from scripts.e2e.agent_sandbox_observations import console_frames, require_public_streams
-from scripts.e2e.json_parse_replay import Case, PAIR, check_path
+from scripts.e2e.json_parse_replay import Case, PAIR, check_cold_engine, check_path, cold_rounds
 
 
 class ParsePathTests(unittest.TestCase):
@@ -73,6 +73,45 @@ class ParsePathTests(unittest.TestCase):
                      dict(no_parse=0, watch_hits=4, copied_trees=4, copied_containers=404)):
             with self.subTest(edit=edit), self.assertRaises(ValueError):
                 check_path(dict(probe, **edit), "watched", loop)
+
+    def test_cold_schedule_contains_all_arms_once_per_round(self):
+        rounds = list(cold_rounds())
+        self.assertEqual(rounds, list(cold_rounds()))
+        self.assertEqual([(phase, index) for phase, index, _ in rounds],
+                         [("preflight", 0), ("warmup", 0), ("warmup", 1)]
+                         + [("measured", i) for i in range(30)])
+        self.assertGreater(len({tuple(order) for _, _, order in rounds}), 1)
+        for _, _, arms in rounds:
+            self.assertCountEqual(arms, ["ordinary", "watched", "eager", "node", "bun"])
+
+    def test_cold_work_requires_unchanged_source_budget_and_console_events(self):
+        case = Case("loop", PAIR, ("true 2 1",), copies=1, containers=1, budget=100)
+        entries = [dict(level="Log", message="true 2 1", instruction_index=49)]
+        content = dict(instructions_executed=50, console_output=entries, ir4_witness={"outcome": "Completed"})
+        signed = dict(source=PAIR, instruction_budget=100, unsigned_execution_content=content,
+                      extension_id="runtime-comparison", parse_goal="script", randomness_transcript={"events": []})
+        row = dict(lane="baseline", containment_action="allow", instructions_executed=50,
+                   deterministic_witness=dict(digest=42, event_count=2), witness_mode="canonical")
+
+        def verify(arm, **changes):
+            report = dict(replay_input=dict(signed, **changes), console_output=entries)
+            return check_cold_engine(case, arm, report, row)
+
+        ordinary = verify("ordinary")
+        self.assertEqual(ordinary, verify("watched", json_parse_probe=self.watched))
+        self.assertEqual(ordinary, verify("eager", json_parse_probe=self.eager))
+        for edit in (dict(source=PAIR + " "), dict(instruction_budget=True),
+                     dict(json_parse_probe=self.watched), dict(safe_mode=True),
+                     dict(profile_execution=True), dict(parse_goal="module"), dict(extension_id="other"),
+                     dict(randomness_transcript={"events": [1]}), dict(host_effect_transcript=[1]),
+                     dict(unsigned_execution_content=dict(content, dropped_console_entries=1)),
+                     dict(unsigned_execution_content=dict(content, ir4_witness={"outcome": "Failed"})),
+                     dict(unsigned_execution_content=dict(content, instructions_executed=51)),
+                     dict(unsigned_execution_content=dict(content, console_output=[]))):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                verify("ordinary", **edit)
+        with self.assertRaises(ValueError):
+            verify("watched")
 
     def test_public_streams_and_console_order(self):
         seed = bytes(range(32))

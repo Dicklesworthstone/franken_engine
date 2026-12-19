@@ -248,20 +248,28 @@ def cold_rounds():
 def check_cold_engine(case, arm, report, row):
     """Require the ordinary workload, full witness and a conserved probe."""
     signed = report["replay_input"]
+    content = signed["unsigned_execution_content"]
     mode = None if arm == "ordinary" else arm
-    require(signed["source"] == case.source and exact(signed["instruction_budget"], case.budget)
+    require(arm in ("ordinary", "eager", "watched")
+            and signed["source"] == case.source and exact(signed["instruction_budget"], case.budget)
+            and signed["extension_id"] == "runtime-comparison" and signed["parse_goal"] == "script"
             and signed.get("profile_execution", False) is False
             and signed.get("safe_mode", False) is False
             and ("json_parse_probe" in signed) == (mode is not None)
+            and content["ir4_witness"]["outcome"] == "Completed"
+            and exact(content.get("dropped_console_entries", 0), 0)
+            and exact(signed.get("host_effect_transcript", []), [])
+            and exact(signed["randomness_transcript"]["events"], [])
             and row["witness_mode"] == "canonical"
             and type(row["instructions_executed"]) is int
             and 0 < row["instructions_executed"] <= case.budget
-            and row["lane"], f"{case.name}/{arm}: unexpected execution")
+            and row["lane"] and exact(row["instructions_executed"], content["instructions_executed"]),
+            f"{case.name}/{arm}: unexpected execution")
     probe = signed.get("json_parse_probe")
     check_path(probe, mode, case)
-    frames = console_frames(signed["unsigned_execution_content"])
+    frames = console_frames(content)
     require(frames == [("Log", line) for line in case.lines]
-            and exact(report["console_output"], signed["unsigned_execution_content"]["console_output"]),
+            and exact(report["console_output"], content["console_output"]),
             f"{case.name}/{arm}: wrong console events")
     return {key: row[key] for key in ("instructions_executed", "deterministic_witness",
                                       "lane", "containment_action")}
@@ -479,6 +487,7 @@ class Run:
         expected = output_digest("".join(line + "\n" for line in case.lines).encode(), b"")
         rss = self.out / (case.name + ".rss")
         reference = None
+        probes = {}
         for phase, index, arms in cold_rounds():
             for position, arm in enumerate(arms):
                 tool = arm if arm in ("node", "bun") else "engine"
@@ -493,14 +502,21 @@ class Run:
                                   60, cwd=self.out)
                     stream.seek(offset)
                     peak = stream.read().strip()
+                if raw["status"] == "ok":
+                    require_public_streams(self.seeds, raw["stdout"], raw["stderr"])
+                else:
+                    # The common process runner returns text excerpts on failure.
+                    require_public_streams(self.seeds, raw.get("stdout", "").encode(),
+                                           raw.get("stderr", "").encode())
                 row = decode_observable(name, raw)
-                require_public_streams(self.seeds, raw.get("stdout", b""), raw.get("stderr", b""))
                 report = decode(raw["stdout"]) if tool == "engine" and row["status"] == "ok" else {}
+                request = report.get("replay_input", {})
+                probe = request.get("json_parse_probe")
                 self.log(case=case.name, phase=phase, index=index, position=position, arm=arm,
                          cpu=next(iter(os.sched_getaffinity(0))), peak_kib=int(peak) if peak.isdigit() else None,
                          checkout=self.checkout, binary_sha256=self.hashes[tool], source_sha256=source_hash,
                          manifest_sha256=self.manifest_hash, trace_id=report.get("trace_id"),
-                         path=report.get("replay_input", {}).get("json_parse_probe"), **row)
+                         policy=request.get("policy_id"), path=probe, expected_sha256=expected, **row)
                 require(peak.isdigit() and int(peak) > 0 and row["status"] == "ok"
                         and row["observable_sha256"] == expected and sha256(path) == source_hash,
                         f"{case.name}/{arm}/{phase}/{index}: failed cold observation")
@@ -509,6 +525,8 @@ class Run:
                     if reference is None:
                         reference = observed
                     require(exact(observed, reference), f"{case.name}/{arm}: execution diverged")
+                    require(exact(probes.setdefault(arm, probe), probe),
+                            f"{case.name}/{arm}: JSON.parse counters changed between rounds")
 
 
 def main():
@@ -534,16 +552,27 @@ def main():
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
             failures.append(case.name)
             print(f"{case.name}: {error}", file=sys.stderr)
+    cold_failures = []
     if args.cold_pairs and not failures:
         loops = [case for case in selected if case.name.endswith("-roundtrip-loop")]
-        require(len(loops) == 2, "expected both original JSON loops")
+        require([case.name for case in loops] == ["micro-json-roundtrip-loop", "macro-json-roundtrip-loop"],
+                "expected both original JSON loops")
         for case in loops:
-            run.cold_pairs(case)
+            try:
+                run.cold_pairs(case)
+            except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+                cold_failures.append(case.name)
+                print(f"{case.name} cold comparison: {error}", file=sys.stderr)
     require(all(run.hashes[k] == sha256(v) for k, v in run.tools.items()), "runtime changed")
     require(run.manifest_hash == sha256(MANIFEST), "benchmark manifest changed")
     scope = "ordinary dispatch only" if args.baseline_only else "ordinary, eager and watched"
     print(f"{scope}: {len(selected)-len(failures)}/{len(selected)} cases passed, {run.out}")
-    return int(bool(failures))
+    if args.cold_pairs:
+        if failures:
+            print("Cold comparisons skipped because controls failed", file=sys.stderr)
+        else:
+            print(f"{len(loops)-len(cold_failures)}/{len(loops)} cold comparisons completed")
+    return int(bool(failures or cold_failures))
 
 
 if __name__ == "__main__":

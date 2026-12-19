@@ -632,22 +632,58 @@ impl InterpreterCore {
             // A late object/Symbol/rope must veto the entire probe: even an
             // early comparison can invoke observable conversion on fallback.
             let mut primitive_only = matches!(comparator, Value::Undefined);
+            // On a 64-bit target the permutation word can carry both a
+            // signed Smi and its original index. Read each key once while
+            // initializing the already charged buffer. Keep the index even
+            // for ties, since applying the permutation has its own meter.
+            let mut keyed = usize::BITS == 64
+                && u32::try_from(items.len()).is_ok()
+                && matches!(comparator, Value::Function(_) | Value::Closure(_));
             for (index, value) in items.iter().enumerate() {
                 self.charge_native_hole_read()?;
                 primitive_only = primitive_only && immutable_sort_primitive(value);
-                order.push(index);
+                let mut entry = index;
+                if keyed {
+                    if let Value::Int(n) = value
+                        && i32::try_from(*n).is_ok()
+                    {
+                        entry |= ((*n as u64) << 32) as usize;
+                    } else {
+                        // No comparison has run. Restore the identity prefix
+                        // before a mixed or wide value enters the general path.
+                        keyed = false;
+                        for (i, slot) in order.iter_mut().enumerate() {
+                            *slot = i;
+                        }
+                    }
+                }
+                order.push(entry);
                 if index < scratch_len {
                     scratch.push(0);
                 }
             }
             {
                 let mut compare_values = self.sort_comparisons(module, comparator);
-                let mut compare =
-                    |left: usize, right: usize| compare_values(&items[left], &items[right]);
-                if primitive_only {
-                    adaptive::sort(&mut order, &mut scratch, &mut compare)?;
+                if keyed {
+                    // The callback still owns comparison, cancellation and
+                    // all effects. Only the two operand loads change.
+                    stable_order(&mut order, &mut scratch, &mut |left, right| {
+                        compare_values(
+                            &Value::Int((left as i64) >> 32),
+                            &Value::Int((right as i64) >> 32),
+                        )
+                    })?;
+                    for entry in &mut order {
+                        *entry &= u32::MAX as usize;
+                    }
                 } else {
-                    stable_order(&mut order, &mut scratch, &mut compare)?;
+                    let mut compare =
+                        |left: usize, right: usize| compare_values(&items[left], &items[right]);
+                    if primitive_only {
+                        adaptive::sort(&mut order, &mut scratch, &mut compare)?;
+                    } else {
+                        stable_order(&mut order, &mut scratch, &mut compare)?;
+                    }
                 }
             }
             apply_order(items, &mut order, &mut || self.charge_native_hole_read())?;
@@ -1647,8 +1683,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dense_leaf_sort_meters_writes_after_comparator_work() {
+    fn subtraction_module() -> crate::ir_contract::Ir3Module {
         use crate::hash_tiers::ContentHash;
         use crate::ir_contract::{Ir3FunctionDesc, Ir3Instruction, Ir3Module};
 
@@ -1681,6 +1716,65 @@ mod tests {
             },
         ];
 
+        module
+    }
+
+    #[test]
+    fn signed_sort_keys_preserve_callback_frames_ties_and_wide_fallback() {
+        let module = subtraction_module();
+        let cmp = Value::Function(1);
+        for last in [
+            Value::Int(-1),
+            Value::Int(i64::from(i32::MIN) - 1),
+            Value::Int(i64::from(i32::MAX) + 1),
+            Value::Float(0.5.into()),
+        ] {
+            let original = [
+                Value::Int(i64::from(i32::MAX)),
+                Value::Int(-1),
+                Value::Int(0),
+                Value::Int(i64::from(i32::MIN)),
+                Value::Int(0),
+                last,
+            ];
+            let make = || {
+                let mut core = InterpreterCore::new(
+                    sort_config(InterpreterConfig::quickjs_defaults()),
+                    "signed-sort",
+                );
+                core.json_observe_label(Label::Public).unwrap();
+                core
+            };
+            let mut reference = make();
+            let mut core = make();
+            let order = {
+                let mut compare = reference.sort_comparisons(Some(&module), &cmp);
+                allocating_reference((0..original.len()).collect(), &mut |a, b| {
+                    compare(&original[a], &original[b])
+                })
+                .unwrap()
+            };
+            let expected: Vec<_> = order.iter().map(|&i| original[i].clone()).collect();
+            let mut actual = original;
+            core.sort_captured_values(Some(&module), &mut actual, &cmp)
+                .unwrap();
+            assert_eq!(actual.as_slice(), expected);
+            assert_eq!(core.instructions_executed, reference.instructions_executed);
+            assert_eq!(
+                core.native_hole_reads.get(),
+                reference.native_hole_reads.get()
+                    + (actual.len() + reference_permutation_steps(&order)) as u64
+            );
+            assert_eq!(core.registers.value, reference.registers.value);
+            assert_eq!(core.seed_epoch, reference.seed_epoch);
+            assert_eq!(core.nondeterminism_trace, reference.nondeterminism_trace);
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn dense_leaf_sort_meters_writes_after_comparator_work() {
+        let module = subtraction_module();
         for profile in [
             InterpreterConfig::quickjs_defaults(),
             InterpreterConfig::v8_defaults(),

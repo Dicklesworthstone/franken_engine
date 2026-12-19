@@ -130,6 +130,33 @@ class ComparisonTests(unittest.TestCase):
         timeout = bench.execute([sys.executable, "-c", "import time;time.sleep(10)"], 0.05)
         self.assertEqual(timeout["status"], "timeout")
         self.assertEqual(timeout["timeout_seconds"], 0.05)
+        for result in (success, failure, timeout):
+            self.assertIn("peak_rss_kib", result)
+
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(subprocess.Popen, "_try_wait"),
+                         "requires Linux CPython wait4 support")
+    def test_peak_rss_is_per_child_and_excludes_the_launcher_floor(self):
+        # A fresh driver avoids inheriting optional libraries from test discovery.
+        driver = """
+import json, sys
+from compare_external_runtimes import execute
+large = execute([sys.executable, "-c", "data=bytearray(64*1024*1024)"], 10)
+assert large["status"] == "ok"
+data = bytearray(32*1024*1024)
+del data
+small = execute([sys.executable, "-c", "raise SystemExit(3)"], 10)
+assert small["exit_code"] == 3
+print(json.dumps([large["peak_rss_kib"], small["wait4_peak_kib"],
+                  small["launcher_peak_kib"], small["peak_rss_kib"]]))
+"""
+        output = subprocess.check_output([sys.executable, "-c", driver],
+                                         cwd=Path(__file__).parent, timeout=30)
+        large, small, launcher, reported = json.loads(output)
+        self.assertGreaterEqual(large, 64 * 1024)
+        self.assertGreater(small, 0)
+        self.assertLess(small, large)
+        self.assertLessEqual(small, launcher)
+        self.assertIsNone(reported)
 
     def test_checksum_and_availability_precede_any_execution(self):
         with patch.object(bench, "execute", side_effect=AssertionError("must not execute")):
@@ -207,6 +234,16 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(stats["node"]["count"], 2)
         self.assertEqual(stats["node"]["median_ms"], 2)
         self.assertNotIn("quickjs", stats)
+        for row, peak in zip(rows, (900, 900, 30, 20, 800)):
+            row["peak_rss_kib"] = peak
+        stats = bench.summarize(rows)["node"]
+        self.assertEqual(stats["peak_rss_count"], 2)
+        self.assertEqual(stats["peak_rss_kib"], 30)
+        rows[2]["peak_rss_kib"] = None
+        stats = bench.summarize(rows)["node"]
+        self.assertEqual(stats["peak_rss_count"], 1)
+        self.assertIsNone(stats["peak_rss_kib"])
+        self.assertEqual(stats["median_ms"], 2)
 
     def test_measurement_failure_stays_visible_and_all_peers_are_attempted(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -27,6 +27,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+if sys.platform == "linux":
+    import resource
+
 NAMES = ("frankenengine", "node", "quickjs")
 OPTIONAL_NAMES = ("bun",)
 ALL_NAMES = NAMES + OPTIONAL_NAMES
@@ -58,11 +61,41 @@ def failure_streams(stdout: bytes, stderr: bytes) -> dict[str, Any]:
             "output_truncated": truncated, "output_sha256": output_digest(stdout, stderr)}
 
 
+class _MeasuredProcess(subprocess.Popen):
+    """Keep communicate's pipe, timeout and process-group handling intact."""
+
+    wait4_peak_kib: int | None = None
+
+    # CPython's POSIX wait loop calls this under its waitpid lock. Substitute
+    # wait4 at the single reap point. Other implementations may bypass this
+    # hook, in which case report missing data rather than a cumulative peak.
+    def _try_wait(self, wait_flags):
+        if sys.platform != "linux" or not hasattr(os, "wait4"):
+            return super()._try_wait(wait_flags)
+        try:
+            pid, status, usage = os.wait4(self.pid, wait_flags)
+        except ChildProcessError:
+            return super()._try_wait(wait_flags)
+        if pid == self.pid:
+            self.wait4_peak_kib = usage.ru_maxrss
+        return pid, status
+
+    def memory(self) -> dict[str, int | None]:
+        # Linux can include the pre-exec copy of the launcher in ru_maxrss.
+        # Its own high-water mark is a conservative upper bound on that copy.
+        peak = self.wait4_peak_kib
+        if peak is None:
+            return {"peak_rss_kib": None}
+        launcher = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return {"wait4_peak_kib": peak, "launcher_peak_kib": launcher,
+                "peak_rss_kib": peak if peak > launcher else None}
+
+
 def execute(command: list[str], timeout: float, accepted_exit_codes: tuple[int, ...] = (0,), *,
             env: dict[str, str] | None = None, cwd: Path | None = None) -> dict[str, Any]:
     start = time.perf_counter_ns()
     try:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        process = _MeasuredProcess(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    start_new_session=(os.name == "posix"), env=env, cwd=cwd)
     except OSError as error:
         return {"status": "launch_error", "detail": str(error), "command": command}
@@ -80,12 +113,12 @@ def execute(command: list[str], timeout: float, accepted_exit_codes: tuple[int, 
         return {"status": "timeout", "pid": process.pid, "exit_code": process.returncode,
                 "elapsed_ns": time.perf_counter_ns() - start,
                 "timeout_seconds": timeout, "command": command,
-                **failure_streams(stdout, stderr)}
+                **process.memory(), **failure_streams(stdout, stderr)}
     elapsed = time.perf_counter_ns() - start
     result: dict[str, Any] = {"status": "ok" if process.returncode in accepted_exit_codes else "exit_error",
                              "elapsed_ns": elapsed, "exit_code": process.returncode, "pid": process.pid,
                              "command": command, "stdout_bytes": len(stdout),
-                             "stderr_bytes": len(stderr)}
+                             "stderr_bytes": len(stderr), **process.memory()}
     if len(stdout) + len(stderr) > MAX_OUTPUT:
         result.update(status="output_limit", detail="captured output exceeds diagnostic limit")
     if result["status"] != "ok":
@@ -302,12 +335,16 @@ def command_for(name: str, spec: dict[str, Any], source: str, limits: dict[str, 
 def summarize(samples: list[dict[str, Any]], names: tuple[str, ...] = NAMES) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for name in names:
-        values = [row["elapsed_ns"] / 1e6 for row in samples
-                  if row["runtime"] == name and row["phase"] == "measured" and row["status"] == "ok"]
+        measured = [row for row in samples
+                    if row["runtime"] == name and row["phase"] == "measured" and row["status"] == "ok"]
+        values = [row["elapsed_ns"] / 1e6 for row in measured]
         if not values:
             continue
+        peaks = [row["peak_rss_kib"] for row in measured if row.get("peak_rss_kib") is not None]
         mean = statistics.mean(values)
         result[name] = {"count": len(values), "median_ms": statistics.median(values),
+                        "peak_rss_count": len(peaks),
+                        "peak_rss_kib": max(peaks) if len(peaks) == len(values) else None,
                         "min_ms": min(values), "max_ms": max(values), "mean_ms": mean,
                         "cv": statistics.stdev(values) / mean if len(values) > 1 and mean else None}
     return result
@@ -477,7 +514,8 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("output directory already exists; choose a new path to preserve prior runs")
     cases = load_cases(args.manifest.resolve(), args.case, args.category)
     if args.paired_cold:
-        bca_ci = load_bootstrap()
+        if any(importlib.util.find_spec(name) is None for name in ("numpy", "scipy")):
+            raise ValueError("--paired-cold requires NumPy and SciPy")
         document = json.loads(args.manifest.read_bytes())
         pins = document["runtime_pins"]
         order = random.Random(args.order_seed)
@@ -505,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
                         "Host scheduling, virtualization and CPU frequency may affect timings.",
                         "Only behavior-equivalent completed samples qualify; failures stay visible."],
         "protocol": {"warmups": args.warmups, "samples": args.samples, "timeout_seconds": args.timeout,
+                     "peak_rss_kib": "Linux wait4 ru_maxrss above launcher peak, null if unavailable or incomplete",
                      "frankenengine_witness_mode": args.witness_mode,
                      "instruction_budget": args.instruction_budget,
                      "frankenengine_max_heap_objects": args.max_heap_objects,
@@ -522,7 +561,15 @@ def main(argv: list[str] | None = None) -> int:
     result_path = args.out / "report.json"
 
     def save() -> None:
-        result_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        # Avoid a growing temporary string that inflates the launcher peak.
+        with result_path.open("w") as stream:
+            json.dump(report, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+
+    def print_case(row: dict[str, Any]) -> None:
+        print(json.dumps({"case": row["benchmark_id"], "status": row["status"],
+                          "stats": row["stats"], "ratios": row.get("frankenengine_elapsed_ratio"),
+                          "paired": row.get("paired_estimates")}), flush=True)
 
     save()
     with (args.out / "samples.jsonl").open("w") as events:
@@ -585,9 +632,7 @@ def main(argv: list[str] | None = None) -> int:
                 if row["status"] == "not_comparable":
                     break
             row["stats"] = summarize(row["samples"], names)
-            if args.paired_cold and row["status"] == "running":
-                cold_case(row, args, bca_ci)
-            elif row["status"] == "running":
+            if not args.paired_cold and row["status"] == "running":
                 row["status"] = "comparable"
                 elapsed = row["stats"]["frankenengine"]["median_ms"]
                 row["frankenengine_elapsed_ratio"] = {
@@ -596,9 +641,17 @@ def main(argv: list[str] | None = None) -> int:
                     if name != "frankenengine" and row["stats"][name]["median_ms"] > 0.0
                 }
             save()
-            print(json.dumps({"case": case["benchmark_id"], "status": row["status"],
-                              "stats": row["stats"], "ratios": row.get("frankenengine_elapsed_ratio"),
-                              "paired": row.get("paired_estimates")}), flush=True)
+            if not args.paired_cold:
+                print_case(row)
+    if args.paired_cold:
+        # Importing NumPy and SciPy before any remaining launch raises the
+        # inherited RSS floor for that launch, even for an empty program.
+        bca_ci = load_bootstrap()
+        for row in report["cases"]:
+            if row["status"] == "running":
+                cold_case(row, args, bca_ci)
+            if "stats" in row:
+                print_case(row)
     for spec in specs.values():
         if spec["status"] == "ready":
             try:

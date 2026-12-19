@@ -722,6 +722,7 @@ struct WitnessRun {
     trips: u64,
     digests: Vec<u64>,
     cursor: usize,
+    eviction_skips: u8,
     #[cfg(test)]
     hits: usize,
 }
@@ -816,6 +817,13 @@ impl WitnessFolds {
                 continue;
             };
             run.cursor = next;
+            // A branch change can bracket a long run of identical batches
+            // with a short prefix and suffix. Once we have traversed more
+            // than two batches, let this run survive one cache turnover of
+            // fragments. Only actual use refreshes that protection.
+            if next > 2 {
+                run.eviction_skips = Self::RUNS as u8;
+            }
             let grew = run.digests.capacity() != old_capacity;
             runs[..=i].rotate_right(1);
             if grew {
@@ -825,7 +833,15 @@ impl WitnessFolds {
         }
         fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
         if runs.len() == Self::RUNS {
-            runs.pop();
+            let mut victim = runs.len() - 1;
+            for (i, run) in runs.iter_mut().enumerate().rev() {
+                if run.eviction_skips == 0 {
+                    victim = i;
+                    break;
+                }
+                run.eviction_skips -= 1;
+            }
+            runs.remove(victim);
         }
         runs.insert(
             0,
@@ -834,6 +850,7 @@ impl WitnessFolds {
                 trips,
                 digests: vec![seed, witness.digest],
                 cursor: 1,
+                eviction_skips: 0,
                 #[cfg(test)]
                 hits: 0,
             },
@@ -1767,6 +1784,97 @@ mod tests {
         let mut expected = seed;
         expected.repeat_composable(&words, 150);
         assert_eq!(other, expected);
+    }
+
+    #[test]
+    fn repeated_witness_retains_long_runs_across_short_branch_fragments() {
+        let folds = WitnessFolds::default();
+        let mode = WitnessMode::CanonicalPropertyResolution;
+        // Four runs interleaved with eight fragments exceed the key limit.
+        // Each run starts from the actual output of the preceding fragment.
+        let evaluate = |warm: bool| {
+            let mut witness = DeterministicEventWitness::default();
+            let mut reference = witness;
+            for path in 0..4 {
+                let words = [path, 37, 59, 71, 2, 0, u64::MAX, 17];
+                for trips in [141, 512, 512, 512, 512, 159] {
+                    let hit = folds.fold(mode, &mut witness, &words, 1, trips);
+                    if trips == 512 {
+                        assert_eq!(hit, warm, "branch {path}");
+                    }
+                    for _ in 0..trips {
+                        for word in words {
+                            reference.digest = witness_mix(reference.digest, word);
+                        }
+                        reference.event_count += 1;
+                    }
+                    assert_eq!(witness, reference);
+                }
+            }
+            assert_eq!(folds.0.lock().unwrap().len(), WitnessFolds::RUNS);
+        };
+        evaluate(false);
+        evaluate(true);
+        evaluate(true);
+        // A changed workload must still displace all formerly hot runs.
+        for key in 0..2 * WitnessFolds::RUNS {
+            let mut witness = DeterministicEventWitness::default();
+            assert!(!folds.fold(mode, &mut witness, &[key as u64], 1, 1024));
+        }
+        assert!(folds.0.lock().unwrap().iter().all(|r| r.words.len() == 1));
+    }
+
+    #[test]
+    fn repeated_witness_prepared_branch_changes_preserve_scalar_execution() {
+        use crate::{HybridRouter, PreparedTierDispatchPolicy};
+        let prepared = HybridRouter::prepare_eval(
+            "var i = 0, total = 0;
+             while (i < 96017) {
+                if (i < 49001) total = total + 1;
+                if (i >= 22001 && i <= 72001) total = total + 1;
+                i = i + 1;
+             }
+             total;",
+        )
+        .unwrap();
+        let folds = &prepared.compact_tier1.as_ref().unwrap().witness_folds;
+        let evaluate = |policy| {
+            HybridRouter::default()
+                .eval_prepared_with_budgets_and_dispatch_policy(&prepared, 4_000_000, None, policy)
+                .unwrap()
+        };
+        let reference = evaluate(PreparedTierDispatchPolicy::ForceTierR);
+        assert_eq!(reference.outcome.value, "99002");
+        let check = || {
+            let actual = evaluate(PreparedTierDispatchPolicy::Production);
+            assert_eq!(
+                actual.deterministic_witness,
+                reference.deterministic_witness
+            );
+            assert_eq!(
+                actual.tier_neutral_execution_artifact_sha256,
+                reference.tier_neutral_execution_artifact_sha256
+            );
+            assert_eq!(
+                actual.outcome.instructions_executed,
+                reference.outcome.instructions_executed
+            );
+            assert_eq!(actual.outcome.value, reference.outcome.value);
+        };
+        check();
+        let before = folds.hits();
+        check();
+        assert!(folds.hits() >= before + 12);
+        let budget = reference.outcome.instructions_executed;
+        let short = HybridRouter::default()
+            .eval_prepared_with_instruction_budget(&prepared, budget - 1)
+            .unwrap_err();
+        assert!(short.to_string().contains("instruction budget exhausted"));
+        let exact = HybridRouter::default()
+            .eval_prepared_with_witness(&prepared, Some(budget), None)
+            .unwrap();
+        assert_eq!(exact.deterministic_witness, reference.deterministic_witness);
+        assert_eq!(exact.outcome.instructions_executed, budget);
     }
 
     #[test]

@@ -632,53 +632,22 @@ impl InterpreterCore {
             // A late object/Symbol/rope must veto the entire probe: even an
             // early comparison can invoke observable conversion on fallback.
             let mut primitive_only = matches!(comparator, Value::Undefined);
-            // On a 64-bit target the permutation word can carry both a
-            // signed Smi and its original index. Read each key once while
-            // initializing the already charged buffer. Keep the index even
-            // for ties, since applying the permutation has its own meter.
-            let index_mask = sort_index_mask(items.len());
-            let mut keyed = index_mask != usize::MAX
-                && matches!(comparator, Value::Function(_) | Value::Closure(_));
             for (index, value) in items.iter().enumerate() {
                 self.charge_native_hole_read()?;
                 primitive_only = primitive_only && immutable_sort_primitive(value);
-                let mut entry = index;
-                if keyed {
-                    if let Value::Int(n) = value
-                        && i32::try_from(*n).is_ok()
-                    {
-                        entry |= ((*n as u64) << 32) as usize;
-                    } else {
-                        // Mixed inputs use only the index bits, including
-                        // entries already carrying a key in the upper half.
-                        keyed = false;
-                    }
-                }
-                order.push(entry);
+                order.push(index);
                 if index < scratch_len {
                     scratch.push(0);
                 }
             }
             {
                 let mut compare_values = self.sort_comparisons(module, comparator);
-                if keyed {
-                    // The callback still owns comparison, cancellation and
-                    // all effects. Only the two operand loads change.
-                    stable_order(&mut order, &mut scratch, &mut |left, right| {
-                        compare_values(
-                            &Value::Int((left as i64) >> 32),
-                            &Value::Int((right as i64) >> 32),
-                        )
-                    })?;
+                let mut compare =
+                    |left: usize, right: usize| compare_values(&items[left], &items[right]);
+                if primitive_only {
+                    adaptive::sort(&mut order, &mut scratch, &mut compare)?;
                 } else {
-                    let mut compare = |left: usize, right: usize| {
-                        compare_values(&items[left & index_mask], &items[right & index_mask])
-                    };
-                    if primitive_only {
-                        adaptive::sort(&mut order, &mut scratch, &mut compare)?;
-                    } else {
-                        stable_order(&mut order, &mut scratch, &mut compare)?;
-                    }
+                    stable_order(&mut order, &mut scratch, &mut compare)?;
                 }
             }
             apply_order(items, &mut order, &mut || self.charge_native_hole_read())?;
@@ -740,16 +709,6 @@ fn monotone_order<E>(
     Ok(true)
 }
 
-/// Only use the upper half for keys when the low word holds every index.
-/// A full-width mask also disables packing on 32-bit targets.
-fn sort_index_mask(len: usize) -> usize {
-    if u32::try_from(len).is_ok() {
-        u32::MAX as usize
-    } else {
-        usize::MAX
-    }
-}
-
 /// Consume destination->source order by following each cycle, without an
 /// inverse allocation or payload clones. Every finished cycle becomes the
 /// identity permutation. Charge once per destination and once per swap, as
@@ -761,12 +720,11 @@ fn apply_order<T, E>(
     tick: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
     debug_assert_eq!(items.len(), order.len());
-    let index_mask = sort_index_mask(order.len());
     for start in 0..items.len() {
         tick()?;
         let mut current = start;
         loop {
-            let source = order[current] & index_mask;
+            let source = order[current];
             if source == start {
                 order[current] = current;
                 break;

@@ -458,14 +458,20 @@ install_binary() {
 }
 
 extract_and_install() {
-  local archive="$1" extract_dir candidates candidate bin="" count=0
+  local archive="$1" extract_dir diagnostics candidates candidate bin="" count=0
   require_command tar
   require_command find
   require_command mktemp
   extract_dir="$(mktemp -d "${WORK_DIR}/extract.XXXXXXXX")" \
     || die "cannot create archive extraction directory"
-  # Never use a partially extracted executable after tar returns an error.
-  tar -xf "$archive" -C "$extract_dir" || die "archive extraction failed: $archive"
+  # bsdtar can skip a damaged header, warn and still exit zero. A release
+  # must extract cleanly before we inspect or run any of its executables.
+  diagnostics="$(mktemp "${WORK_DIR}/tar-stderr.XXXXXXXX")" \
+    || die "cannot create archive diagnostics file"
+  if ! tar -xf "$archive" -C "$extract_dir" 2>"$diagnostics" || [ -s "$diagnostics" ]; then
+    cat "$diagnostics" >&2
+    die "archive extraction failed: $archive"
+  fi
   candidates="${WORK_DIR}/binary-candidates"
   find "$extract_dir" -type f -name "$BINARY_NAME" -perm -u+x -print0 > "$candidates" \
     || die "cannot inspect extracted archive: $archive"

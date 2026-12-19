@@ -15,6 +15,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -116,6 +117,8 @@ HAS_GUM=0
         self.make_archive({"pkg/frankenctl": NEW}, corrupt=True)
         result = self.shell('if extract_and_install "$FIXTURE_ARCHIVE"; then :; else echo "unexpected fallback"; fi')
         self.assert_refused(result)
+        self.assertIn("archive extraction failed", result.stderr)
+        self.assertEqual([path.read_bytes() for path in self.work.glob("extract.*/pkg/frankenctl")], [NEW])
 
     def test_multiple_binary_candidates_are_rejected(self) -> None:
         self.make_archive({"one/frankenctl": NEW, "two/frankenctl": NEW})
@@ -285,6 +288,8 @@ command_exists() { [ "$1" != cosign ] && command -v "$1" >/dev/null 2>&1; }
         self.make_archive({"pkg/frankenctl": NEW}, corrupt=True)
         result = self.shell(self.release_fixture() + 'if install_from_release v0.2.0; then :; fi')
         self.assert_refused(result)
+        self.assertIn("Checksum verified", result.stdout)
+        self.assertIn("archive extraction failed", result.stderr)
         self.assertNotIn("fallback", (self.root / "downloads").read_text())
 
     def test_sigstore_failure_cannot_fall_back(self) -> None:
@@ -628,9 +633,18 @@ VERIFY=1
         unusual = self.root / "archive\\name\nline.tar"
         unusual.write_bytes(self.archive.read_bytes())
         self.archive = unusual
-        # Exercise the actual sha256sum escaped-record format, not a model.
-        sidecar = subprocess.check_output(["sha256sum", str(self.archive)], text=True)
+        # macOS sha256sum can emit an unescaped filename. Use a real
+        # escaped record from GNU coreutils or the system's Perl shasum.
+        commands = (["sha256sum"], ["gsha256sum"], ["shasum", "-a", "256"])
+        for command in commands:
+            if shutil.which(command[0]):
+                sidecar = subprocess.check_output([*command, str(self.archive)], text=True)
+                if sidecar.startswith("\\"):
+                    break
+        else:
+            self.fail("no installed SHA-256 tool produced an escaped filename record")
         self.assertTrue(sidecar.startswith("\\"))
+        self.assertIn(r"archive\\name\nline.tar", sidecar)
         self.write_offline_checksum(sidecar)
         result = self.offline_install()
         self.assertEqual(result.returncode, 0, result.stderr)

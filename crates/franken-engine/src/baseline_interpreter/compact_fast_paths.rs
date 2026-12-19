@@ -18997,6 +18997,11 @@ mod tests {
                 "var p=/^prefix0x/,i=0,n=4;while(i<479){var t='prefix'+i+'x';if(p.test(t)){n=n+6;}i=i+1;}n+RegExp.lastMatch.length+RegExp.input.length+t.length;",
                 36,
             ),
+            // The skipped arm first needs its binding after many misses.
+            (
+                "var p=/^prefix255x/,i=0,n=4;while(i<479){var t='prefix'+i+'x';if(p.test(t)){n=n+6;}i=i+1;}n+RegExp.lastMatch.length+RegExp.input.length+t.length;",
+                40,
+            ),
             (
                 "var p=/[0-9]+tail/i,i=509,n=0;while(i>0){var t='start'+i+'TAil';if(p.test(t)){n=n+i;}i=i-1;}n+RegExp.leftContext.length+RegExp.rightContext.length+t.length;",
                 129810,

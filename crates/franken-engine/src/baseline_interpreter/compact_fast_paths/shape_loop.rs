@@ -1392,6 +1392,15 @@ fn attempt_globals(
                             .get(lo + i)
                             .filter(|c| matches!(c, IpIcSlot::GlobalName { .. }))
                     }) else {
+                        // Keep the unresolved operation intact. The RegExp
+                        // projection rejects name operations in its prefix
+                        // and executed suffix. Only an arm skipped on every
+                        // staged trip may contain one. A change in the match
+                        // stops the batch before that trip.
+                        if testing && ip < body.len() {
+                            code[ip] = op;
+                            continue;
+                        }
                         return AttemptOutcome::Defer;
                     };
                     warm

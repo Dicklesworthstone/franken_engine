@@ -11515,12 +11515,12 @@ mod tests {
         map.retain(|k, v| {
             *v += 1;
             let num: u64 = k[2..].parse().expect("digit suffix");
-            num % 2 == 0
+            num.is_multiple_of(2)
         });
         assert_eq!(map.len(), 18);
         expected_order.retain(|k| {
             let num: u64 = k[2..].parse().expect("digit suffix");
-            num % 2 == 0
+            num.is_multiple_of(2)
         });
         assert_eq!(map.keys().cloned().collect::<Vec<_>>(), expected_order);
         for k in &expected_order {

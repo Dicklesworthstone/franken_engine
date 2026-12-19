@@ -94,6 +94,18 @@ class ParsePathTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_path(dict(self.eager, **{field: 1}), "eager", self.pair)
 
+    def test_instruction_decline_reports_a_hit_without_charging_a_copy(self):
+        limited = Case("limited", PAIR, (), miss="instruction_misses", registrations=1, no_parse=1)
+        eager = dict(self.eager, registrations=1)
+        decline = dict(eager, mode="watched", no_parse=1, watch_hits=1, instruction_misses=1)
+        check_path(eager, "eager", limited)
+        check_path(decline, "watched", limited)
+        for edit in (dict(instruction_misses=0, allocation_misses=1),
+                     dict(instruction_misses=0, watch_hits=0, no_parse=2),
+                     dict(copied_work=1), dict(registrations=2)):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                check_path(dict(decline, **edit), "watched", limited)
+
     def test_sweeps_can_reduce_hits_but_each_tree_must_be_complete(self):
         loop = Case("loop", "", (), copies=None, containers=101, calls=4)
         probe = dict(self.watched, calls=4, container_attempts=4, registrations=4,

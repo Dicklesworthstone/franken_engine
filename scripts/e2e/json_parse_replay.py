@@ -249,7 +249,8 @@ def check_path(probe, mode, case):
                     f"{case.name}: missing repeated copies or incomplete trees")
         else:
             expected = [case.copies, case.containers]
-            require(probe["watch_hits"] == case.copies, f"{case.name}: unexpected live watch count {probe}")
+            hits = case.copies + int(case.miss in (*declines, "scratch_misses"))
+            require(probe["watch_hits"] == hits, f"{case.name}: unexpected live watch count {probe}")
         for field in ("no_render", "no_parse"):
             count = getattr(case, field)
             if count is not None:
@@ -258,7 +259,7 @@ def check_path(probe, mode, case):
         require([probe["copied_trees"], probe["copied_containers"]] == expected,
                 f"{case.name}: expected copies and containers {expected}, got {probe}")
     if mode == "watched" and case.miss:
-        require(exact(probe[case.miss], 1), f"{case.name}: missing {case.miss}")
+        require(exact(probe.get(case.miss), 1), f"{case.name}: missing {case.miss}")
     if probe["copied_trees"]:
         require(probe["registrations"] >= 1 and probe["watch_hits"] >= expected[0]
                 and probe["copied_work"] > 0 and probe["copied_heap_bytes"] > 0,
@@ -453,6 +454,10 @@ class Run:
                  lane=doc.get("lane"), action=doc.get("containment_action"))
         require(frames == expected, f"{name}: {frames!r} != {expected!r}")
         check_path(probe, mode, case)
+        if mode == "watched" and case.miss == "instruction_misses":
+            self.reject_edits(name, original, {
+                "decline": lambda s: s["json_parse_probe"].pop("instruction_misses"),
+            })
         if budget is None and case.name == "same-owner":
             if mode is None:
                 self.reject_edits(name, original, {
@@ -501,6 +506,16 @@ class Run:
                 require(all(exact(item, attempts[0]) for item in attempts[1:]),
                         f"{case.name}: copy changed budget behavior at {cut}")
                 require(attempts[0][0] == min(cut, total), "lost logical work")
+            # PAIR reaches its second lookup at 55 charged instructions and
+            # needs nine more to finish the read. Check zero remaining work,
+            # one short and an exact fit, all before the first console event.
+            limited = Case(case.name, case.source, (), miss="instruction_misses", registrations=1, no_parse=1)
+            copied = Case(case.name, case.source, (), 1, 1, registrations=2, no_parse=1)
+            for cut, prefix in ((55, limited), (63, limited), (64, copied)):
+                error = {"BudgetExhausted": {"executed": cut, "budget": cut}}
+                attempts = [self.engine(prefix, path, mode, cut, error) for mode in self.modes]
+                require(attempts[0][0] == cut and all(exact(row, attempts[0]) for row in attempts[1:]),
+                        f"instruction guard changed the failed parse prefix at {cut}")
             terminal = Case("throw-after-parse", PAIR + "throw 'after parse';", case.lines, 1, 1)
             thrown = self.out / (terminal.name + ".js")
             thrown.write_text(terminal.source)

@@ -31,6 +31,10 @@ use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserS
 const BUDGET: u64 = 100_000;
 
 fn run(source: &str) -> Result<ExecutionResult, InterpreterError> {
+    run_with_budget(source, BUDGET)
+}
+
+fn run_with_budget(source: &str, budget: u64) -> Result<ExecutionResult, InterpreterError> {
     let tree = CanonicalEs2020Parser
         .parse_with_options(
             ParserSource {
@@ -48,7 +52,7 @@ fn run(source: &str) -> Result<ExecutionResult, InterpreterError> {
     .expect("lowers")
     .ir3;
     let mut config = InterpreterConfig::quickjs_defaults();
-    config.instruction_budget = BUDGET;
+    config.instruction_budget = budget;
     config.granted_capabilities = [
         RuntimeCapability::VmDispatch,
         RuntimeCapability::HeapAllocate,
@@ -78,7 +82,7 @@ fn loops_over_a_guest_chosen_length_end_at_the_budget() {
     let huge = "{ length: 2 ** 40 }";
     let huge_proxy = "new Proxy({ length: 2 ** 40 }, { has() { return false; } })";
     let budget_exhausted_cases = [
-        format!("Array.prototype.includes.call({huge}, 1);"),
+        format!("Array.prototype.includes.call({huge_proxy}, 1);"),
         format!("Array.prototype.join.call({huge});"),
         format!("Array.prototype.find.call({huge}, function () {{ return false; }});"),
         format!("Array.prototype.fill.call({huge}, 0);"),
@@ -108,6 +112,14 @@ fn loops_over_a_guest_chosen_length_end_at_the_budget() {
         );
     }
 
+    // Since 0b76f28cd, an ordinary missing property cannot match 1. Keep
+    // the original length and budget, and require the actual search result.
+    let search = run(&format!(
+        "console.log(Array.prototype.includes.call({huge}, 1));"
+    ))
+    .expect("an ordinary sparse search skips proven holes");
+    assert_eq!(console(&search), "false");
+
     // Ordinary sparse array-likes and arrays with proven-absent holes are
     // bounded by actual indexed keys (bd-9vouw.112 second acceptance clause).
     let sparse_bounded_cases = [
@@ -128,6 +140,48 @@ fn loops_over_a_guest_chosen_length_end_at_the_budget() {
             started.elapsed() < Duration::from_secs(5),
             "{source} took {:?}",
             started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn direct_array_like_methods_meter_observable_indices_without_call_bd_bpdv5() {
+    // An empty handler forces observable property operations without using
+    // guest trap instructions to exhaust the budget. The ordinary controls
+    // use exactly the same methods and length, with one live indexed key.
+    const LIMIT: u64 = 1_000;
+    for (method, args, observation, expected) in [
+        ("includes", "1", "result", "false"),
+        (
+            "reverse",
+            "",
+            "result === o, o[999998], 1 in o",
+            "true 7 false",
+        ),
+        ("shift", "", "o.length, o[0], 1 in o", "999999 7 false"),
+        ("unshift", "1", "result, o[0], o[2]", "1000001 1 7"),
+        (
+            "slice",
+            "",
+            "result.length, result[1], 0 in result",
+            "1000000 7 false",
+        ),
+    ] {
+        let object = format!("{{ length: 1000000, 1: 7, op: Array.prototype.{method} }}");
+        let source = |receiver: &str| {
+            format!("var o = {receiver}; var result = o.op({args}); console.log({observation});")
+        };
+        let ordinary = run_with_budget(&source(&object), LIMIT)
+            .unwrap_or_else(|err| panic!("{method}: {err:?}"));
+        assert_eq!(console(&ordinary), expected, "{method}");
+        let proxy = source(&format!("new Proxy({object}, {{}})"));
+        let outcome = run_with_budget(&proxy, LIMIT);
+        assert!(
+            matches!(
+                outcome,
+                Err(InterpreterError::BudgetExhausted { budget: LIMIT, .. })
+            ),
+            "{method}: {outcome:?}"
         );
     }
 }

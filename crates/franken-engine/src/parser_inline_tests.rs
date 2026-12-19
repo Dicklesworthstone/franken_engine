@@ -8241,6 +8241,95 @@ fn parse_script_with_regex_brace_before_block_keeps_two_statements() {
 }
 
 #[test]
+fn nested_heritage_walks_each_body_without_recursion_bd_bpdv5() {
+    for base in [
+        "class{}",
+        "class B extends class C extends mix({ x: '{' }) { m() { return /}/; } } {}",
+        "class extends function* f(a = {}) { yield 1; } {}",
+        "class A extends async function f() {}.bind(null, {}) {}",
+        "class\textends (class {}) {}",
+        "classical({ tag: 'class extends ' })",
+    ] {
+        let text = format!("{base} {{ outer() {{}} }}");
+        assert_eq!(
+            class_heritage_body_brace(&text),
+            Some(base.len() + 1),
+            "{base}"
+        );
+    }
+    for bad in ["class extends class {} {}", "class B {", "function () {}"] {
+        assert_eq!(class_heritage_body_brace(bad), None, "{bad}");
+    }
+    // Exercise the boundary finder itself beyond parser recursion depth.
+    // Real nested declarations still go through the ordinary depth guard.
+    let depth = 8_000;
+    let base = format!(
+        "{}Base{}",
+        "class extends ".repeat(depth),
+        " {}".repeat(depth)
+    );
+    assert_eq!(
+        class_heritage_body_brace(&format!("{base} {{}}")),
+        Some(base.len() + 1)
+    );
+    let script =
+        "class A extends class {} {} class B extends class C extends class {} {} {} next();";
+    let segments = split_statement_segments(script);
+    assert_eq!(
+        segments.iter().map(|s| s.2).collect::<Vec<_>>(),
+        [
+            "class A extends class {} {}",
+            "class B extends class C extends class {} {} {}",
+            "next()"
+        ]
+    );
+}
+
+#[test]
+fn expression_continuations_keep_boundaries_and_reset_on_new_clauses_bd_bpdv5() {
+    let source = format!(
+        "const café = get('https://x/*'){};\r\nnext();",
+        "\r\n  /* gap */\n    (1, 2)\n  [0]".repeat(4_000)
+    );
+    let lines = merge_logical_lines(&strip_comments_to_whitespace(&source));
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[0].text,
+        format!(
+            "const café = get('https://x/*'){};",
+            " (1, 2) [0]".repeat(4_000)
+        )
+    );
+    assert_eq!(
+        lines[0].source_offset_at(lines[0].text.len()),
+        source.find(';').unwrap()
+    );
+    assert_eq!(lines[1].byte_offset, source.find("next").unwrap() as u64);
+
+    for (source, expected) in [
+        (
+            "let x = f\n()\n[0], y\n(1)",
+            vec!["let x = f () [0], y", "(1)"],
+        ),
+        ("f\n(); var y\n[0]", vec!["f (); var y", "[0]"]),
+        ("f\n()\n/ 4\n/ 2\n[0]", vec!["f () / 4 / 2 [0]"]),
+        ("tag\n`/*`\n`//`\n(3)", vec!["tag `/*` `//` (3)"]),
+        ("if (x)\n(f)\n()\nelse g()", vec!["if (x) (f) () else g()"]),
+        ("f\n()\n[1]++\n(2)", vec!["f () [1]++", "(2)"]),
+    ] {
+        let lines = merge_logical_lines(source);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn class_heritage_with_braces_keeps_the_class_body() {
     for (source, methods) in [
         (

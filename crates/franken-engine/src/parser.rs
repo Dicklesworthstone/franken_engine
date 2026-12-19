@@ -2757,15 +2757,9 @@ fn restricted_keyword_ends_before(text: &str, unary_operator: bool, star: bool) 
 }
 
 /// Can a call, member access, template or division extend this logical line?
-fn previous_line_ends_expression(text: &str, tail: StatementTail<'_>) -> bool {
-    let stripped;
-    let (code, tail) = if text.contains("//") || text.contains("/*") {
-        stripped = strip_comments_to_whitespace(text);
-        let code = stripped.trim_end();
-        (code, statement_tail(code))
-    } else {
-        (text, tail)
-    };
+/// The caller supplies comment-blanked source, including for nested bodies.
+/// A comment marker inside a string, template or regexp is data.
+fn previous_line_ends_expression(code: &str, tail: StatementTail<'_>) -> bool {
     let Some(last) = code.chars().next_back() else {
         return false;
     };
@@ -4180,6 +4174,11 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
     let mut last_significant: Option<char> = None;
     let mut trailing_identifier = String::new();
     let mut trailing_identifier_follows_dot = false;
+    // After a call, subscript, tag or division continued a known expression,
+    // its declaration and statement head remain the same until a top-level
+    // boundary. Reuse that decision for consecutive suffixes instead of
+    // splitting the growing statement and its declarators on every line.
+    let mut continued_expression = false;
     for (line_idx, physical_line) in physical_lines.iter().copied().enumerate() {
         let line_no = (line_idx as u64).saturating_add(1);
         let segment = physical_line.segment;
@@ -4204,10 +4203,21 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
             // dot cannot continue the expression) and the dot is followed by
             // an identifier start (so `.5` numeric literals never merge).
             let trimmed_line = line.trim_start();
-            let previous_tail = result
-                .last()
-                .map(|prev: &LogicalLine| statement_tail(&prev.text))
-                .unwrap_or_default();
+            if trimmed_line.is_empty() {
+                byte_offset = byte_offset.saturating_add(segment.len());
+                continue;
+            }
+            let starts_call = line_starts_call_or_index(trimmed_line);
+            let starts_division = line_starts_division(trimmed_line);
+            let extends_chain = continued_expression && (starts_call || starts_division);
+            let previous_tail = if extends_chain {
+                StatementTail::default()
+            } else {
+                result
+                    .last()
+                    .map(|prev: &LogicalLine| statement_tail(&prev.text))
+                    .unwrap_or_default()
+            };
             // A lone `.` continues too: babel's istanbul output puts the dot
             // of `_line.lineDiff` on a line of its own between comment lines
             // (jsdiff's json.js), which became a statement `.`
@@ -4316,15 +4326,21 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 previous_line_ends_expression(&prev.text, tail)
             };
             let paren_continues_previous =
-                line_starts_call_or_index(trimmed_line) && previous_ends_expression();
+                starts_call && (extends_chain || previous_ends_expression());
             // So does a line starting with `/` (not a comment): after an
             // expression the goal symbol is InputElementDiv, so it is a
             // division, not a regex starting a new statement. `x = 18\n/\n2`
             // is 18 / 2 and `a\n/g/i` is a / g / i, as Node reads them;
             // both were split into a second statement (bd-9vouw.362).
             let division_continues_previous =
-                line_starts_division(trimmed_line) && previous_ends_expression();
-            if paren_continues_previous || division_continues_previous {
+                starts_division && (extends_chain || previous_ends_expression());
+            let continues_operand = paren_continues_previous || division_continues_previous;
+            // An exported function header also joins its parameter list,
+            // but what follows it has to be checked as a declaration.
+            continued_expression = continues_operand
+                && !previous_last
+                    .is_some_and(|s| starts_export_declaration(strip_leading_labels(s)));
+            if continues_operand && !extends_chain {
                 while result.last().is_some_and(is_comment_only_line) {
                     result.pop();
                 }
@@ -4336,8 +4352,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 || body_continues_header
                 || clause_continues_statement
                 || module_continues_previous
-                || paren_continues_previous
-                || division_continues_previous
+                || continues_operand
             {
                 let prev = result.pop().expect("checked non-empty above");
                 current_text = prev.text;
@@ -4458,6 +4473,11 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                     _ => {}
                 }
                 continue;
+            }
+            // A new declarator, a new statement or a block can change the
+            // answer. Nested commas and semicolons in arguments cannot.
+            if continued_expression && open_brackets.is_empty() && matches!(ch, ',' | ';' | '{') {
+                continued_expression = false;
             }
             match ch {
                 '/' => match chars.peek().map(|&(_, c)| c) {
@@ -4609,6 +4629,11 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 current_start_line,
                 line_no,
             ) {
+                // Other endings (notably restricted keywords, updates and
+                // closing braces) require the full ASI decision next time.
+                continued_expression &= logical_line.text.ends_with(|ch: char| {
+                    matches!(ch, ')' | ']' | '\'' | '"' | '`') || ch.is_ascii_digit()
+                });
                 result.push(logical_line);
             }
             brace_depth = 0;
@@ -5467,6 +5492,9 @@ fn visit_statement_segments<'a>(
     let mut brace_depth = 0usize;
     // Where the current outermost `{` group opened.
     let mut outer_brace_open = 0usize;
+    // A class declaration can have many top-level heritage bodies. Once
+    // located, its own body stays fixed until this statement is split.
+    let mut class_body = None;
 
     for (index, ch) in line.char_indices() {
         if quotes.active() {
@@ -5536,9 +5564,11 @@ fn visit_statement_segments<'a>(
                     // `extends function () {}` body cannot end the export.
                     let class_statement = strip_export_keywords(seg_body).unwrap_or(seg_body);
                     let closes_class_body = !starts_with_keyword(class_statement, "class")
-                        || class_body_brace(class_statement).is_none_or(|body| {
-                            line.len() - class_statement.len() + body == outer_brace_open
-                        });
+                        || class_body
+                            .get_or_insert_with(|| class_body_brace(class_statement))
+                            .is_none_or(|body| {
+                                line.len() - class_statement.len() + body == outer_brace_open
+                            });
                     let starts_with_block = seg_body.starts_with('{')
                         // A bare or labelled BLOCK statement (`{..}` / `outer:
                         // {..}`) is block-terminated too; without this the closing
@@ -5592,6 +5622,7 @@ fn visit_statement_segments<'a>(
                         if !rest.is_empty() && !continues {
                             push_segment(&mut visit, line, segment_start, after);
                             segment_start = after;
+                            class_body = None;
                         }
                     }
                 }
@@ -5621,6 +5652,7 @@ fn visit_statement_segments<'a>(
                 };
                 push_segment(&mut visit, line, segment_start, end);
                 segment_start = index.saturating_add(ch.len_utf8());
+                class_body = None;
             }
             _ => {}
         }
@@ -13251,46 +13283,41 @@ fn first_top_level_brace(text: &str) -> Option<usize> {
 /// class or function expression heritage (`extends class Base {...} {...}`,
 /// `extends function () {...} {...}`) has its own body first.
 fn class_heritage_body_brace(after_extends: &str) -> Option<usize> {
-    let heritage = after_extends.trim_start();
-    let lead = after_extends.len() - heritage.len();
-    // bd-9vouw.176: a function expression heritage's body comes before the
-    // class body (its parameters sit in parentheses).
-    let function_header = heritage
+    // Every leading `class … extends` shares the same first top-level
+    // brace. Find it once, count the bodies before ours, then walk forward
+    // over each body and any intervening call or member suffix (bd-bpdv5).
+    let mut brace = first_top_level_brace(after_extends)?;
+    let mut header = after_extends[..brace].trim_start();
+    let mut bodies = 0;
+    while let Some(inner) = header
+        .strip_prefix("class")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        bodies += 1;
+        if let Some((_, base)) = inner.split_once(" extends ") {
+            header = base.trim_start();
+        } else if let Some(base) = inner.trim_start().strip_prefix("extends ") {
+            header = base.trim_start();
+        } else {
+            break;
+        }
+    }
+    if header
         .strip_prefix("async")
         .filter(|rest| rest.starts_with(char::is_whitespace))
-        .map_or(heritage, str::trim_start)
+        .map_or(header, str::trim_start)
         .strip_prefix("function")
-        .filter(|rest| rest.starts_with(|ch: char| ch.is_whitespace() || ch == '(' || ch == '*'));
-    if let Some(function_header) = function_header {
-        let function_start = lead + (heritage.len() - function_header.len());
-        let body = first_top_level_brace(function_header)?;
-        let (_, tail) = extract_balanced(&function_header[body..], '{', '}')?;
-        let tail_start = function_start + (function_header.len() - tail.len());
-        return Some(tail_start + first_top_level_brace(tail)?);
+        .is_some_and(|rest| {
+            rest.starts_with(|ch: char| ch.is_whitespace() || ch == '(' || ch == '*')
+        })
+    {
+        bodies += 1;
     }
-    let inner_header = heritage
-        .strip_prefix("class")
-        .filter(|rest| rest.starts_with(|ch: char| ch.is_whitespace() || ch == '{'));
-    let Some(inner_header) = inner_header else {
-        return first_top_level_brace(after_extends);
-    };
-    let inner_start = lead + (heritage.len() - inner_header.len());
-    let header_brace = first_top_level_brace(inner_header)?;
-    let inner_body = match inner_header[..header_brace].find(" extends ") {
-        Some(extends) => {
-            let after = extends + " extends ".len();
-            after + class_heritage_body_brace(&inner_header[after..])?
-        }
-        None if inner_header.trim_start().starts_with("extends ") => {
-            let after = inner_header.len() - inner_header.trim_start().len() + "extends ".len();
-            after + class_heritage_body_brace(&inner_header[after..])?
-        }
-        None => header_brace,
-    };
-    let body_and_tail = &inner_header[inner_body..];
-    let (_, tail) = extract_balanced(body_and_tail, '{', '}')?;
-    let tail_start = inner_start + inner_body + (body_and_tail.len() - tail.len());
-    Some(tail_start + first_top_level_brace(tail)?)
+    for _ in 0..bodies {
+        let (_, tail) = extract_balanced(&after_extends[brace..], '{', '}')?;
+        brace = after_extends.len() - tail.len() + first_top_level_brace(tail)?;
+    }
+    Some(brace)
 }
 
 /// Whether `before` ends with the `)` of an `if`/`while`/`for`/`with` head,

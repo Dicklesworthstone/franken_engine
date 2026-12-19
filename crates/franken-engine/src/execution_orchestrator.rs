@@ -9895,14 +9895,22 @@ mod tests {
                 force_lane: Some(lane),
                 ..OrchestratorConfig::default()
             });
+            let mut next_tick = package_with_source("process.nextTick(() => console.log(7));");
+            let denied = orchestrator.execute(&next_tick).expect_err("missing timer");
+            assert!(matches!(
+                denied.primary_error(),
+                OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                    if capability == "builtin:ProcessNextTick"
+            ));
+            next_tick.capabilities.push("timer".into());
             let mut previous_hash = None;
-            for source in [
-                "console.log(42);",
-                "process.nextTick(() => console.log(7));",
+            for (package, expected) in [
+                (package_with_source("console.log(42);"), "42"),
+                (next_tick, "7"),
             ] {
-                let result = orchestrator
-                    .execute(&package_with_source(source))
-                    .expect("execute");
+                let result = orchestrator.execute(&package).expect("execute");
+                assert_eq!(result.console_output.len(), 1);
+                assert_eq!(result.console_output[0].message, expected);
                 assert!(!result.ir4_witness.events.is_empty());
                 let wire =
                     crate::deterministic_serde::encode_value(&result.ir4_witness.canonical_value());
@@ -11509,11 +11517,28 @@ mod tests {
 
         let mut tighter = ExecutionOrchestrator::new(config);
         tighter.config.parser_options.budget.max_source_bytes = 1;
+        // Delivered source and typed annotations are bounded together before
+        // hashing the record, restoring a prepared candidate or parsing it.
+        assert!(matches!(
+            tighter.execute_resolved_entry_with_resolver(&package, &resolved, resolver()),
+            Err(OrchestratorError::ResolvedEntryRejected { detail })
+                if detail == "resolved module source and typed provenance exceed the configured parser source-byte budget"
+        ));
+        assert_eq!(tighter.attempt_counter, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), frame);
+        // At the exact byte ceiling the parser still has to enforce its own
+        // token limit, even with a warm candidate from a looser policy.
+        tighter.config.parser_options.budget.max_source_bytes =
+            resolved.module.record.source.len() as u64;
+        tighter.config.parser_options.budget.max_token_count = 1;
         assert!(matches!(
             tighter.execute_resolved_entry_with_resolver(&package, &resolved, resolver()),
             Err(OrchestratorError::Parse(error))
                 if error.code == crate::parser::ParseErrorCode::BudgetExceeded
+                    && error.witness.as_ref().and_then(|w| w.budget_kind)
+                        == Some(crate::parser::ParseBudgetKind::TokenCount)
         ));
+        assert_eq!(tighter.execution_count(), 0);
         resolved.module.record.source.push_str(" const = ;");
         assert!(matches!(
             host.execute_resolved_entry_with_resolver(&package, &resolved, resolver()),

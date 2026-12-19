@@ -590,7 +590,9 @@ sequenceDiagram
 
 A few things to notice:
 
-- **Fail-closed membranes (live vs. target).** On live hostcalls, unknown tags, missing `granted_capabilities` set membership, static + runtime `ifc.check_flow` / HostIo IFC violations (`bd-9vouw.8`), and attached `aara_resource_consumer` `ResourceCertificate` budgets fail closed; standalone `CapabilityProfile::subsumes` remains on the remote-computation/authority-migration surfaces.
+- **Authority and flow.** Unknown tags, missing grants, and static or runtime IFC violations (`bd-9vouw.8`) stop dispatch. Standalone `CapabilityProfile::subsumes` remains on the remote-computation and authority-migration paths.
+- **Per-execution limits.** When an installed AARA certificate specifies `HostcallCount` or `IoOperationCount`, the [orchestrator](crates/franken-engine/src/execution_orchestrator.rs) limits live host I/O and process attempts to the smaller applicable count, rounded down to whole calls. Both providers share the same sequence even when the configured time cost is zero.
+- **Shared tenant limits.** Supervisors can pass the same `Arc<Mutex<LaneScheduler>>` to `set_host_dispatch_scheduler` across orchestrators and restarts. Install a shared enforcer with both count bounds and fail-closed missing-certificate policy. Advance scheduler time and drain events between batches. An admitted crossing spends one unit of each count (1,000,000 millionths), including on provider error or cancellation after admission. Pending cleanup, due deadlines and older ready work take precedence. Replay and compensating process cleanup spend no new credits.
 - **Evidence emission.** Live host-effect decisions emit signed `EvidenceEntry` records sealed into an `EvidenceChainReceipt` batch and feed the guardplane hook (`guardplane_hook_scope=host_effects`).
 - **Replay-safe.** Decision inputs on the replayable path (policy snapshot, capability grants, security epoch, and witness hashes) are content-hashed and recorded so strict replay checks the same decision surface.
 - **Composes with the guardplane.** Step 10 is what makes a *pattern* of hostcalls (not just one) actionable for containment.

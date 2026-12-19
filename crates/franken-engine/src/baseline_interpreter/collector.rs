@@ -1388,7 +1388,16 @@ impl InterpreterCore {
                 return;
             }
         }
+        // Time only admitted collections. Keep the clock out of replay and
+        // include teardown of the mark/sweep scratch state in the pause.
+        let start = self
+            .profiling_data
+            .as_ref()
+            .and_then(|p| p.start_gc_cycle());
         self.collect_garbage();
+        if let (Some(start), Some(profiler)) = (start, &mut self.profiling_data) {
+            profiler.record_gc_cycle(start.elapsed());
+        }
     }
 
     /// One stop-the-world mark-sweep over the heap.
@@ -3013,6 +3022,53 @@ mod tests {
         .into_iter()
         .collect();
         InterpreterCore::new(config, "gc-carriers")
+    }
+
+    #[test]
+    fn gc_profile_counts_completed_collections_without_changing_execution() {
+        use crate::profiling::{Profiler, ProfilingConfig};
+
+        let module = carrier_module(
+            "var i = 0, sum = 0; while (i < 80) { var row = { n: i }; sum += row.n; i++; } sum;",
+        );
+        let run = |memory: Option<bool>| {
+            let mut core = carrier_core();
+            core.set_gc_stress_interval(Some(32));
+            core.profiling_data = memory.map(|enable_memory_profiling| {
+                Profiler::new(ProfilingConfig {
+                    enable_memory_profiling,
+                    enable_instruction_profiling: false,
+                    enable_hotspot_profiling: false,
+                    ..Default::default()
+                })
+            });
+            let result = core.execute(&module).expect("execute allocation loop");
+            assert_eq!(result.value, Value::Int(3160));
+            let collections = core.gc_stats().collections;
+            assert!(collections > 1);
+            if let Some(profiler) = &core.profiling_data {
+                let stats = profiler.generate_report("gc-loop".into()).memory_stats;
+                if memory == Some(true) {
+                    assert_eq!(stats.gc_cycles, collections);
+                    let longest = stats.max_gc_pause_ns.expect("observed a pause");
+                    assert!(longest <= stats.gc_time_ns);
+                    assert!(stats.gc_time_ns <= longest.saturating_mul(collections));
+                } else {
+                    assert!(profiler.start_gc_cycle().is_none());
+                    assert_eq!(stats.gc_cycles, 0);
+                    assert_eq!(stats.gc_time_ns, 0);
+                    assert_eq!(stats.max_gc_pause_ns, None);
+                }
+            }
+            (
+                result.instructions_executed,
+                result.nondeterminism_trace.deterministic_witness,
+                collections,
+            )
+        };
+        let plain = run(None);
+        assert_eq!(run(Some(true)), plain);
+        assert_eq!(run(Some(false)), plain);
     }
 
     fn web_crypto_key_fixture(

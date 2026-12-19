@@ -67,6 +67,10 @@ pub struct MemoryStats {
     pub gc_cycles: u64,
     /// Time spent in garbage collection (in nanoseconds).
     pub gc_time_ns: u64,
+    /// Longest completed stop-the-world collection. Older profiles and
+    /// executions with no observed collections have no pause sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gc_pause_ns: Option<u64>,
 }
 
 /// Hotspot information for optimization targeting.
@@ -183,6 +187,7 @@ impl Profiler {
                 total_bytes_allocated: 0,
                 gc_cycles: 0,
                 gc_time_ns: 0,
+                max_gc_pause_ns: None,
             },
             start_time: now,
             last_sample_time: now,
@@ -230,6 +235,7 @@ impl Profiler {
             .saturating_add(run.total_bytes_allocated);
         total.gc_cycles = total.gc_cycles.saturating_add(run.gc_cycles);
         total.gc_time_ns = total.gc_time_ns.saturating_add(run.gc_time_ns);
+        total.max_gc_pause_ns = total.max_gc_pause_ns.max(run.max_gc_pause_ns);
         self.sample_count = self.sample_count.saturating_add(execution.sample_count);
         if execution.sample_count != 0 {
             self.last_sample_time = self.last_sample_time.max(execution.last_sample_time);
@@ -351,7 +357,11 @@ impl Profiler {
         self.memory_stats.total_bytes_allocated += size_bytes;
     }
 
-    /// Record garbage collection.
+    pub(crate) fn start_gc_cycle(&self) -> Option<Instant> {
+        self.config.enable_memory_profiling.then(Instant::now)
+    }
+
+    /// Record one completed collection, including its whole pause.
     pub fn record_gc_cycle(&mut self, duration: Duration) {
         if !self.config.enable_memory_profiling {
             return;
@@ -365,8 +375,11 @@ impl Profiler {
             return;
         }
 
-        self.memory_stats.gc_cycles += 1;
-        self.memory_stats.gc_time_ns += duration.as_nanos() as u64;
+        let ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let stats = &mut self.memory_stats;
+        stats.gc_cycles = stats.gc_cycles.saturating_add(1);
+        stats.gc_time_ns = stats.gc_time_ns.saturating_add(ns);
+        stats.max_gc_pause_ns = stats.max_gc_pause_ns.max(Some(ns));
     }
 
     /// Generate a profiling report.
@@ -522,6 +535,35 @@ mod tests {
         assert_eq!(report.memory_stats.arrays_allocated, 1);
         assert_eq!(report.memory_stats.total_bytes_allocated, 300);
         assert_eq!(report.memory_stats.gc_cycles, 1);
+        assert_eq!(report.memory_stats.gc_time_ns, 5_000_000);
+        assert_eq!(report.memory_stats.max_gc_pause_ns, Some(5_000_000));
+    }
+
+    #[test]
+    fn router_profile_keeps_the_longest_individual_gc_pause() {
+        let (session, collector) = Profiler::router_session(ProfilingConfig::default());
+        for pauses in [&[2, 11][..], &[7, 8], &[]] {
+            let mut profiler = collector.start_execution();
+            for &ns in pauses {
+                profiler.record_gc_cycle(Duration::from_nanos(ns));
+            }
+            collector.finish_execution(profiler);
+        }
+        let stats = session.generate_report("gc".into()).memory_stats;
+        assert_eq!(stats.gc_cycles, 4);
+        assert_eq!(stats.gc_time_ns, 28);
+        assert_eq!(stats.max_gc_pause_ns, Some(11));
+    }
+
+    #[test]
+    fn gc_pause_totals_saturate_without_wrapping() {
+        let mut profiler = Profiler::new(ProfilingConfig::default());
+        profiler.record_gc_cycle(Duration::MAX);
+        profiler.record_gc_cycle(Duration::from_nanos(1));
+        let stats = profiler.generate_report("gc".into()).memory_stats;
+        assert_eq!(stats.gc_cycles, 2);
+        assert_eq!(stats.gc_time_ns, u64::MAX);
+        assert_eq!(stats.max_gc_pause_ns, Some(u64::MAX));
     }
 
     #[test]

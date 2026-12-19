@@ -493,7 +493,7 @@ struct RunArgs {
     /// here (`bd-9vouw.7` / `FE-CLAIM-012`), keeping wall-clock telemetry
     /// outside the deterministic run report.
     emit_guardplane_latency: Option<PathBuf>,
-    /// Collect canonical Tier-R opcode/allocation telemetry in a separate
+    /// Collect canonical Tier-R opcode, allocation and GC pause data in a separate
     /// unsigned file. The selected dispatch mode is retained for replay.
     emit_profile: Option<PathBuf>,
     json_parse_mode: Option<JsonParseMode>,
@@ -8904,6 +8904,28 @@ mod run_profile_tests {
             assert_eq!(fs::read(&fixture.profile).unwrap(), telemetry);
             assert_mode_is_authenticated(&fixture, report);
         }
+    }
+
+    #[test]
+    fn run_profile_reports_gc_pauses_outside_the_signed_replay() {
+        let mut fixture = fixture(
+            "let sum = 0; for (let i = 0; i < 1500; i++) { const row = { n: i }; sum += row.n; } console.log(sum);",
+            "script",
+        );
+        fixture.args.overrides.max_heap_objects = Some(512);
+        assert_eq!(execute_run(fixture.args.clone()).unwrap(), 0);
+        let report: serde_json::Value = load_json_file(&fixture.report).unwrap();
+        let profile: serde_json::Value = load_json_file(&fixture.profile).unwrap();
+        assert_eq!(report["console_output"][0]["message"], "1124250");
+        let memory = &profile["profile"]["memory_stats"];
+        assert!(memory["objects_allocated"].as_u64().unwrap() >= 1500);
+        let cycles = memory["gc_cycles"].as_u64().unwrap();
+        let total = memory["gc_time_ns"].as_u64().unwrap();
+        let longest = memory["max_gc_pause_ns"].as_u64().unwrap();
+        assert!(cycles >= 2 && longest > 0);
+        assert!((longest..=longest.saturating_mul(cycles)).contains(&total));
+        assert!(!report.to_string().contains("max_gc_pause_ns"));
+        assert_eq!(execute_replay(replay_args(&fixture)).unwrap(), 0);
     }
 
     #[test]

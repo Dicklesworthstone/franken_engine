@@ -37,7 +37,7 @@ pub(super) const EVENT_TARGET_FAMILY: [&str; 6] = [
 /// (specifier, owner, name) of each method: the specifier names the
 /// `EventTargetMethod` builtin, the owner and name give its `name` and
 /// `length` (`builtin_function_lengths`).
-pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 50] = [
+pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 52] = [
     (
         "EventTarget.addEventListener",
         "EventTarget.prototype",
@@ -107,16 +107,6 @@ pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 50] = [
         "Intl.NumberFormat.boundFormat",
         "Intl.NumberFormat.boundFormat",
         "",
-    ),
-    (
-        "Intl.NumberFormat.formatRange",
-        "Intl.NumberFormat.prototype",
-        "formatRange",
-    ),
-    (
-        "Intl.NumberFormat.formatRangeToParts",
-        "Intl.NumberFormat.prototype",
-        "formatRangeToParts",
     ),
     (
         "Intl.NumberFormat.formatToParts",
@@ -212,6 +202,16 @@ pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 50] = [
         "Intl.Segmenter.resolvedOptions",
         "Intl.Segmenter.prototype",
         "resolvedOptions",
+    ),
+    (
+        "Intl.NumberFormat.formatRange",
+        "Intl.NumberFormat.prototype",
+        "formatRange",
+    ),
+    (
+        "Intl.NumberFormat.formatRangeToParts",
+        "Intl.NumberFormat.prototype",
+        "formatRangeToParts",
     ),
 ];
 

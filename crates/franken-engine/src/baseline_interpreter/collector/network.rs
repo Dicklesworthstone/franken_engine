@@ -656,24 +656,22 @@ mod tests {
         let mut core = process_core();
         let target = core.alloc_object_with_prototype(None).expect("target");
         let listener = core.alloc_object_with_prototype(None).expect("listener");
+        assert!(!core.gc_has_network_object_edges());
         let (escaped, wrapper, _) = core
             .create_event_once_wrapper(target, "tick", Value::Object(listener), None)
             .expect("wrapper");
         core.set_object_property(wrapper, "listener".to_string(), Value::Undefined)
             .expect("replace public listener");
-        core.write_reg(0, escaped).expect("pin wrapper");
-        core.collect_garbage();
-        assert!(core.heap.get(target.0 as usize).is_some());
-        assert!(core.heap.get(listener.0 as usize).is_some());
-        assert_accounted(&core);
-
-        core.write_reg(0, Value::Undefined)
-            .expect("release wrapper");
-        core.collect_garbage();
-        for id in [target, listener, wrapper] {
-            assert!(core.heap.is_reclaimed(id.0 as usize));
-        }
-        assert!(!core.gc_has_network_object_edges());
+        // The global root walk pins ordinary emitter state independently.
+        // Start with just the escaped function to isolate its private edges.
+        let mut marker = core.gc_new_marker();
+        marker.value(&escaped);
+        assert!(marker.is_marked(wrapper.0));
+        assert!(!marker.is_marked(target.0));
+        assert!(!marker.is_marked(listener.0));
+        core.gc_drain(&mut marker);
+        assert!(marker.is_marked(target.0));
+        assert!(marker.is_marked(listener.0));
         assert_accounted(&core);
     }
 

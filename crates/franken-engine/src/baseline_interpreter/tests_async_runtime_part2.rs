@@ -9550,6 +9550,15 @@ fn symbol_event_waiters_preserve_labels_and_release_links_bd_9vouw_307() {
 
 #[test]
 fn event_once_wrapper_allocation_is_atomic_accounted_and_seed_safe_bd_asw4m_2() {
+    check_event_once_wrapper_budget(true);
+}
+
+#[test]
+fn event_once_wrapper_allocation_is_atomic_with_dictionary_storage() {
+    check_event_once_wrapper_budget(false);
+}
+
+fn check_event_once_wrapper_budget(shaped: bool) {
     let mut core = test_interpreter();
     let target = core
         .alloc_branded_object("EventEmitter", &[])
@@ -9559,6 +9568,24 @@ fn event_once_wrapper_allocation_is_atomic_accounted_and_seed_safe_bd_asw4m_2() 
         .expect("test execution-seed capture must fit");
     core.materialize_pending_lazy_seeds_with_current_state();
     assert!(!seed.is_lazy());
+    if !shaped {
+        // Fill the bounded shape table with distinct one-property shapes
+        // before installing the first "listener" property.
+        let root = core.shape_table.empty_plain_shape_id();
+        for i in 0..4096 {
+            if core
+                .shape_table
+                .transition_add_property(
+                    root,
+                    &format!("key{i}"),
+                    dense_elems::SHAPE_FLAG_DEFAULT_DATA,
+                )
+                .is_none()
+            {
+                break;
+            }
+        }
+    }
     let baseline_heap_len = core.heap.len();
     let baseline_bytes = core.estimated_memory_bytes();
     let original_listener =
@@ -9571,11 +9598,20 @@ fn event_once_wrapper_allocation_is_atomic_accounted_and_seed_safe_bd_asw4m_2() 
         static_once_waiter: None,
     };
     let state_bytes = InterpreterCore::estimate_event_once_wrapper_state_bytes(&projected_state);
-    let mut projected_object = HeapObject::new();
-    projected_object
-        .properties
-        .insert("listener".to_string(), original_listener.clone());
-    let object_bytes = InterpreterCore::estimate_heap_object_bytes(&projected_object);
+    let object_bytes = if shaped {
+        // The builtin listener needs one tag and one overflow cell. The
+        // shared descriptor owns its key outside the per-object charge.
+        MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+            + 8
+            + 32
+            + InterpreterCore::estimate_value_bytes(&original_listener)
+    } else {
+        let mut projected_object = HeapObject::new();
+        projected_object
+            .properties
+            .insert("listener".to_string(), original_listener.clone());
+        InterpreterCore::estimate_heap_object_bytes(&projected_object)
+    };
     let exact_bytes = baseline_bytes
         .saturating_add(state_bytes)
         .saturating_add(object_bytes);
@@ -9586,7 +9622,8 @@ fn event_once_wrapper_allocation_is_atomic_accounted_and_seed_safe_bd_asw4m_2() 
         .expect_err("one-byte-short wrapper allocation must fail atomically");
     assert!(matches!(
         error,
-        InterpreterError::MemoryBudgetExceeded { .. }
+        InterpreterError::MemoryBudgetExceeded { requested_bytes, max_bytes, .. }
+            if requested_bytes == exact_bytes && max_bytes == exact_bytes - 1
     ));
     assert_eq!(core.heap.len(), baseline_heap_len);
     assert!(core.event_once_wrappers.is_empty());
@@ -9601,6 +9638,9 @@ fn event_once_wrapper_allocation_is_atomic_accounted_and_seed_safe_bd_asw4m_2() 
         .create_event_once_wrapper(target, "tick", original_listener.clone(), None)
         .expect("exact wrapper allocation ceiling must succeed");
     assert_eq!(previous_heap_len, baseline_heap_len);
+    let properties = &core.heap[property_object.0 as usize].properties;
+    assert_eq!(properties.is_shaped(), shaped);
+    assert_eq!(properties.is_ordinary_fallback(), !shaped);
     assert_eq!(
         InterpreterCore::event_once_wrapper_property_object(&wrapper),
         Some(property_object)

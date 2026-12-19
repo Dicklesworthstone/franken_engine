@@ -19,7 +19,8 @@
 //! Canonical data and iterator cursors are private heap objects reached
 //! through builtin bound-object edges, which the collector traces. Neither
 //! hidden string properties nor yielded records expose that storage. Every
-//! delivery creates a fresh mutable record sharing immutable string backing.
+//! delivery creates a fresh mutable record. Short ASCII segments fit in a
+//! value tag and other segments share their immutable string backing.
 
 use super::*;
 
@@ -849,11 +850,26 @@ mod tests {
                 let left = delivered(&mut core, a).expect("first value");
                 let right = delivered(&mut core, b).expect("second value");
                 assert_ne!(left, right);
-                assert_eq!(string_property(&core, left, "segment"), &canonical.0);
-                assert!(std::ptr::eq(
-                    string_property(&core, left, "segment").as_str().unwrap(),
-                    canonical.0.as_str().unwrap(),
-                ));
+                let expected = canonical.0.as_str().unwrap();
+                for record in [left, right] {
+                    let text = string_property(&core, record, "segment");
+                    assert_eq!(text, &canonical.0);
+                    if expected.is_ascii() && expected.len() <= 6 {
+                        // Decoding an inline tag materializes a new string. Check
+                        // the bytes in the original slot, before projection.
+                        let props = &core.heap[record.0 as usize].properties;
+                        let slot = props.ordinary_slot_of("segment").unwrap();
+                        let tag = props.get_ordinary_slot_tagged(slot).unwrap();
+                        let (bytes, len) = tag.as_inline_str_bytes().unwrap();
+                        assert_eq!(&bytes[..len], expected.as_bytes());
+                    } else {
+                        assert!(std::ptr::eq(text.as_str().unwrap(), expected));
+                    }
+                    assert!(std::ptr::eq(
+                        string_property(&core, record, "input").as_str().unwrap(),
+                        input.as_str().unwrap(),
+                    ));
+                }
                 core.set_object_property(left, "segment".to_string(), Value::str("changed"))
                     .unwrap();
                 core.set_object_property(left, "index".to_string(), Value::Int(-1))

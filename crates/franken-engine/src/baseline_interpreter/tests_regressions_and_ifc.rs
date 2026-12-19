@@ -37,6 +37,11 @@ mod host_effect_authority_tests {
 
     #[test]
     fn direct_host_effect_helpers_recheck_current_grants_before_provider_entry() {
+        check_host_effect_grants(0);
+        check_host_effect_grants("input.txt".len() as u64);
+    }
+
+    fn check_host_effect_grants(path_budget: u64) {
         let provider = Arc::new(CountingProvider::default());
         let recorder = Arc::new(InMemoryHostIoTranscript::recording());
         let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "effect-grants");
@@ -106,6 +111,9 @@ mod host_effect_authority_tests {
             RuntimeCapability::RandomRead,
             RuntimeCapability::NetworkEgress,
         ]);
+        if path_budget > 0 {
+            core.config.sandbox_policy.max_memory_bytes = core.sandbox_memory_usage() + path_budget;
+        }
         for action in [HookAction::Sandbox, HookAction::Allow] {
             core.enforce_hook_action(action).unwrap();
             assert!(core.active_sandbox.get().is_some());
@@ -130,12 +138,29 @@ mod host_effect_authority_tests {
                 .unwrap(),
                 fetch::NetworkRequestOutcome::Denied
             ));
-            // The sandbox's filesystem allowlist cannot grant a capability
-            // absent from the execution context.
-            assert!(matches!(
-                core.dispatch_host_io_hostcall("fs:read", RegRange { start: 0, count: 1 }),
-                Err(InterpreterError::CapabilityDenied { .. })
-            ));
+            let result = core.dispatch_host_io_hostcall("fs:read", RegRange { start: 0, count: 1 });
+            if path_budget == 0 {
+                // The default sandbox rejects even the temporary path copy.
+                assert!(
+                    matches!(
+                        result,
+                        Err(InterpreterError::ContainmentActionRequested { ref action, reason: None })
+                            if action == "sandbox"
+                    ),
+                    "{result:?}"
+                );
+            } else {
+                // Once the path fits, the sandbox's filesystem allowlist
+                // still cannot grant authority absent from the execution.
+                assert!(
+                    matches!(
+                        result,
+                        Err(InterpreterError::CapabilityDenied { ref capability })
+                            if *capability == RuntimeCapability::FsRead.to_string()
+                    ),
+                    "{result:?}"
+                );
+            }
             assert_eq!(provider.calls.load(AtomicOrdering::SeqCst), 2);
             assert_eq!(recorder.entries().len(), 2);
         }

@@ -8300,9 +8300,14 @@ fn expression_continuations_keep_boundaries_and_reset_on_new_clauses_bd_bpdv5() 
             " (1, 2) [0]".repeat(4_000)
         )
     );
+    let semicolon = source.find(';').unwrap();
+    assert_eq!(
+        lines[0].source_offset_at(lines[0].text.len() - 1),
+        semicolon
+    );
     assert_eq!(
         lines[0].source_offset_at(lines[0].text.len()),
-        source.find(';').unwrap()
+        semicolon + 1
     );
     assert_eq!(lines[1].byte_offset, source.find("next").unwrap() as u64);
 

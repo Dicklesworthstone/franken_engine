@@ -13045,6 +13045,13 @@ fn ordered_heap_property_estimator_charges_only_its_second_key() {
 
 #[test]
 fn set_and_remove_object_property_update_memory_incrementally() {
+    // The ordinary name transitions to a shape. The reserved name always
+    // takes the ordered dictionary path in store_named_property.
+    check_property_memory_delta("payload", true);
+    check_property_memory_delta("__proto__", false);
+}
+
+fn check_property_memory_delta(name: &str, shaped: bool) {
     let config = test_quickjs_config();
     let mut core = InterpreterCore::new(config, "property-memory-delta");
     let oid = core
@@ -13052,11 +13059,19 @@ fn set_and_remove_object_property_update_memory_incrementally() {
         .expect("operation should succeed for valid inputs");
     let before_insert = core.estimated_memory_bytes();
 
-    let key = "payload".to_string();
+    let key = name.to_string();
     let value = Value::str("hello world");
-    let value_bytes = InterpreterCore::estimate_property_entry_bytes(&key, &value);
+    let value_bytes = if shaped {
+        // One 8-byte tag and one 32-byte overflow cell plus its payload.
+        8 + 32 + InterpreterCore::estimate_value_bytes(&value)
+    } else {
+        InterpreterCore::estimate_property_entry_bytes(&key, &value)
+    };
     core.set_object_property(oid, key.clone(), value)
         .expect("property insert should fit budget");
+    let props = &core.heap[oid.0 as usize].properties;
+    assert_eq!(props.is_shaped(), shaped);
+    assert_eq!(props.is_ordinary_fallback(), !shaped);
     assert_eq!(core.estimated_memory_bytes(), before_insert + value_bytes);
     assert_eq!(
         core.recompute_estimated_memory_bytes(),
@@ -13065,7 +13080,12 @@ fn set_and_remove_object_property_update_memory_incrementally() {
     );
 
     let replacement = Value::str("x");
-    let replacement_bytes = InterpreterCore::estimate_property_entry_bytes(&key, &replacement);
+    let replacement_bytes = if shaped {
+        // The last overflow cell must be released when the value fits inline.
+        8
+    } else {
+        InterpreterCore::estimate_property_entry_bytes(&key, &replacement)
+    };
     core.set_object_property(oid, key.clone(), replacement)
         .expect("property replacement should fit budget");
     assert_eq!(
@@ -13092,25 +13112,44 @@ fn set_and_remove_object_property_update_memory_incrementally() {
 
 #[test]
 fn set_object_property_budget_failure_preserves_state() {
+    check_property_budget_boundary("payload", true);
+    check_property_budget_boundary("__proto__", false);
+}
+
+fn check_property_budget_boundary(name: &str, shaped: bool) {
     let config = test_quickjs_config();
     let mut core = InterpreterCore::new(config, "property-memory-budget");
     let oid = core
         .alloc_object_with_prototype(None)
         .expect("operation should succeed for valid inputs");
     let before = core.estimated_memory_bytes();
-    let key = "payload".to_string();
+    let key = name.to_string();
     let value = Value::str("x".repeat(128));
-    let entry_bytes = InterpreterCore::estimate_property_entry_bytes(&key, &value);
-    core.config.max_total_memory_bytes = before.saturating_add(entry_bytes).saturating_sub(1);
+    let entry_bytes = if shaped {
+        8 + 32 + InterpreterCore::estimate_value_bytes(&value)
+    } else {
+        InterpreterCore::estimate_property_entry_bytes(&key, &value)
+    };
+    core.config.max_total_memory_bytes = before + entry_bytes - 1;
 
     let err = core
-        .set_object_property(oid, key.clone(), value)
+        .set_object_property(oid, key.clone(), value.clone())
         .expect_err("property write should exceed the memory budget");
     assert!(matches!(err, InterpreterError::MemoryBudgetExceeded { .. }));
     assert_eq!(core.estimated_memory_bytes(), before);
     assert!(
         !core.heap[oid.0 as usize].properties.contains_key(&key),
         "rejected property write must not mutate the object"
+    );
+    assert_eq!(core.recompute_estimated_memory_bytes(), before);
+    core.config.max_total_memory_bytes += 1;
+    core.set_object_property(oid, key.clone(), value.clone())
+        .expect("the same write must fit at the exact boundary");
+    assert_eq!(core.heap[oid.0 as usize].properties.get(&key), Some(&value));
+    assert_eq!(core.estimated_memory_bytes(), before + entry_bytes);
+    assert_eq!(
+        core.recompute_estimated_memory_bytes(),
+        before + entry_bytes
     );
 }
 

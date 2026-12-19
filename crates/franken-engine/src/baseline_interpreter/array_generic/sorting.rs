@@ -636,8 +636,8 @@ impl InterpreterCore {
             // signed Smi and its original index. Read each key once while
             // initializing the already charged buffer. Keep the index even
             // for ties, since applying the permutation has its own meter.
-            let mut keyed = usize::BITS == 64
-                && u32::try_from(items.len()).is_ok()
+            let index_mask = sort_index_mask(items.len());
+            let mut keyed = index_mask != usize::MAX
                 && matches!(comparator, Value::Function(_) | Value::Closure(_));
             for (index, value) in items.iter().enumerate() {
                 self.charge_native_hole_read()?;
@@ -649,12 +649,9 @@ impl InterpreterCore {
                     {
                         entry |= ((*n as u64) << 32) as usize;
                     } else {
-                        // No comparison has run. Restore the identity prefix
-                        // before a mixed or wide value enters the general path.
+                        // Mixed inputs use only the index bits, including
+                        // entries already carrying a key in the upper half.
                         keyed = false;
-                        for (i, slot) in order.iter_mut().enumerate() {
-                            *slot = i;
-                        }
                     }
                 }
                 order.push(entry);
@@ -673,12 +670,10 @@ impl InterpreterCore {
                             &Value::Int((right as i64) >> 32),
                         )
                     })?;
-                    for entry in &mut order {
-                        *entry &= u32::MAX as usize;
-                    }
                 } else {
-                    let mut compare =
-                        |left: usize, right: usize| compare_values(&items[left], &items[right]);
+                    let mut compare = |left: usize, right: usize| {
+                        compare_values(&items[left & index_mask], &items[right & index_mask])
+                    };
                     if primitive_only {
                         adaptive::sort(&mut order, &mut scratch, &mut compare)?;
                     } else {
@@ -745,6 +740,16 @@ fn monotone_order<E>(
     Ok(true)
 }
 
+/// Only use the upper half for keys when the low word holds every index.
+/// A full-width mask also disables packing on 32-bit targets.
+fn sort_index_mask(len: usize) -> usize {
+    if u32::try_from(len).is_ok() {
+        u32::MAX as usize
+    } else {
+        usize::MAX
+    }
+}
+
 /// Consume destination->source order by following each cycle, without an
 /// inverse allocation or payload clones. Every finished cycle becomes the
 /// identity permutation. Charge once per destination and once per swap, as
@@ -756,11 +761,12 @@ fn apply_order<T, E>(
     tick: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
     debug_assert_eq!(items.len(), order.len());
+    let index_mask = sort_index_mask(order.len());
     for start in 0..items.len() {
         tick()?;
         let mut current = start;
         loop {
-            let source = order[current];
+            let source = order[current] & index_mask;
             if source == start {
                 order[current] = current;
                 break;

@@ -184,6 +184,21 @@ impl InterpreterCore {
         }
     }
 
+    /// Keep in sync with `gc_trace_network_object`. Listener and promise
+    /// edges here require a child process owner. Other emitters are roots.
+    pub(super) fn gc_has_network_object_edges(&self) -> bool {
+        !self.completed_child_processes.is_empty()
+            || !self.child_process_streams.is_empty()
+            || !self.child_process_handles.is_empty()
+            || !self.event_once_wrappers.is_empty()
+            || !self.loopback_servers.is_empty()
+            || !self.loopback_sockets.is_empty()
+            || !self.http_servers.is_empty()
+            || !self.http_client_requests.is_empty()
+            || !self.http_incoming_messages.is_empty()
+            || !self.http_server_responses.is_empty()
+    }
+
     /// A reachable facade keeps its hidden state edges alive. The tables
     /// themselves are weak: an unused Agent or completed request must not
     /// keep every object it ever captured alive for the rest of execution.
@@ -634,6 +649,32 @@ mod tests {
         }
         assert!(core.gc_stats().reclaimed_objects >= 16 * 32 * 5);
         assert_eq!(core.gc_stats().skipped_collections, 0);
+    }
+
+    #[test]
+    fn escaped_once_wrapper_is_an_owner_even_without_process_or_socket_state() {
+        let mut core = process_core();
+        let target = core.alloc_object_with_prototype(None).expect("target");
+        let listener = core.alloc_object_with_prototype(None).expect("listener");
+        let (escaped, wrapper, _) = core
+            .create_event_once_wrapper(target, "tick", Value::Object(listener), None)
+            .expect("wrapper");
+        core.set_object_property(wrapper, "listener".to_string(), Value::Undefined)
+            .expect("replace public listener");
+        core.write_reg(0, escaped).expect("pin wrapper");
+        core.collect_garbage();
+        assert!(core.heap.get(target.0 as usize).is_some());
+        assert!(core.heap.get(listener.0 as usize).is_some());
+        assert_accounted(&core);
+
+        core.write_reg(0, Value::Undefined)
+            .expect("release wrapper");
+        core.collect_garbage();
+        for id in [target, listener, wrapper] {
+            assert!(core.heap.is_reclaimed(id.0 as usize));
+        }
+        assert!(!core.gc_has_network_object_edges());
+        assert_accounted(&core);
     }
 
     #[test]

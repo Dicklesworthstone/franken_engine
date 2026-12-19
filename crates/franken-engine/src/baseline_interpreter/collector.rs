@@ -6,7 +6,7 @@
 //!
 //! Design:
 //! - Precise, stop-the-world mark from an enumerated root set, then a sweep
-//!   that empties the slot of every unmarked object (`Heap::sweep`).
+//!   that empties the slot of every unmarked object (`Heap::sweep_chunks`).
 //! - Slot ids are never reused. A missed root therefore surfaces as a missing
 //!   object, never as another object's identity. Memory is released by chunk:
 //!   a full chunk of slots whose objects are all reclaimed is dropped, and
@@ -209,6 +209,15 @@ impl ChunkedMarks {
             .get(index / HEAP_CHUNK_SLOTS)
             .and_then(Option::as_ref)
             .is_some_and(|bits| bits[offset / 64] & (1 << (offset % 64)) != 0)
+    }
+
+    /// A mark can name a pre-existing hole. Only an all-ones bitmap
+    /// proves every live row survives, irrespective of the slot layout.
+    fn fully_marked(&self, chunk: usize) -> bool {
+        self.chunks
+            .get(chunk)
+            .and_then(Option::as_ref)
+            .is_some_and(|bits| bits.iter().all(|&word| word == u64::MAX))
     }
 
     /// Mark `index`; true when it was not marked before. Ids at or past the
@@ -1500,7 +1509,8 @@ impl InterpreterCore {
         let released_arguments = before_arguments.saturating_sub(self.estimated_memory_bytes);
         let mut swept_heap_bytes = 0u64;
         self.mutate_heap(|heap| {
-            heap.sweep(
+            heap.sweep_chunks(
+                |chunk| marker.objects.fully_marked(chunk),
                 |index| marker.objects.is_marked(index),
                 |_object, exact_bytes| {
                     reclaimed_objects += 1;
@@ -1850,6 +1860,9 @@ impl InterpreterCore {
         marker: &mut GcMarker,
         mut visit_object: impl FnMut(&mut GcMarker, u32),
     ) {
+        // The side tables cannot change during this shared borrow. Pure
+        // JavaScript heaps need no network ownership probes on each object.
+        let trace_network = self.gc_has_network_object_edges();
         loop {
             if let Some(closure) = marker.closure_stack.pop() {
                 self.gc_trace_closure(marker, closure);
@@ -1931,7 +1944,9 @@ impl InterpreterCore {
             let Some(object) = self.heap.get(index as usize) else {
                 continue;
             };
-            self.gc_trace_network_object(marker, ObjectId(index));
+            if trace_network {
+                self.gc_trace_network_object(marker, ObjectId(index));
+            }
             if let Some(metadata) = self
                 .crypto_objects
                 .get(&ObjectId(index))
@@ -2117,7 +2132,8 @@ impl InterpreterCore {
             }
             // Map keys live in the storage object's property names (see
             // `collection_key_repr`); an object key is reachable through them.
-            if let Some(storage_id) = self.collection_storage_id(ObjectId(index), "Map")
+            if object.brand() == Some("Map")
+                && let Some(storage_id) = object.collection_storage()
                 && let Some(storage) = self.heap.get(storage_id.0 as usize)
             {
                 for repr in storage.properties.keys() {
@@ -5151,6 +5167,76 @@ mod tests {
         let retained = core.promise_store.len();
         assert!(retained < 16, "{retained} promise records retained");
         assert!(core.async_resumption_contexts.is_empty());
+    }
+
+    #[test]
+    fn full_mark_chunks_skip_live_rows_but_reclaim_dirty_neighbors_and_tails() {
+        let n = HEAP_CHUNK_SLOTS;
+        let mut heap = Heap::new();
+        for _ in 0..3 * n + 4 {
+            heap.push_plain_empty(None, None, false, 1);
+        }
+        // A stale edge to a hole can make a mark count equal to the live
+        // count even when the last live row is unreachable.
+        heap.sweep(|id| id != n + 63, |_, _| {});
+        for id in [63, 2 * n - 1, 3 * n + 3] {
+            heap.get_mut(id)
+                .unwrap()
+                .properties
+                .insert("s".to_string(), Value::str("x".repeat(id)));
+        }
+        let mut marks = ChunkedMarks::new(heap.len());
+        for id in 0..2 * n - 1 {
+            marks.mark(id);
+        }
+        marks.mark(3 * n);
+        let mut reference = heap.clone();
+        let mut expected = Vec::new();
+        reference.sweep(|id| marks.is_marked(id), |_, bytes| expected.push(bytes));
+
+        let mut released = Vec::new();
+        let mut visited = 0;
+        heap.sweep_chunks(
+            |chunk| marks.fully_marked(chunk),
+            |id| {
+                assert!(id >= n, "fully live first chunk was scanned");
+                visited += 1;
+                marks.is_marked(id)
+            },
+            |_, bytes| released.push(bytes),
+        );
+        assert_eq!(visited, 2 * n + 3);
+        assert_eq!(released.len(), n + 4);
+        assert_eq!(released, expected);
+        assert_eq!(heap, reference);
+        assert_eq!(heap.live_len(), reference.live_len());
+        assert_eq!(heap.estimated_bytes(), reference.estimated_bytes());
+        assert!(heap.chunks[2].is_none());
+    }
+
+    #[test]
+    fn map_keys_remain_strong_edges_when_only_the_map_is_rooted() {
+        let mut core = carrier_core();
+        let module = carrier_module("var m = new Map(); m.set({x: 1}, 42); m;");
+        let Value::Object(map) = core.execute(&module).expect("execute Map").value else {
+            panic!("expected a Map");
+        };
+        let storage = core.collection_storage_id(map, "Map").unwrap();
+        let key = core.heap[storage.0 as usize]
+            .properties
+            .keys()
+            .find_map(
+                |repr| match InterpreterCore::collection_key_from_repr(repr) {
+                    Value::Object(id) => Some(id),
+                    _ => None,
+                },
+            )
+            .expect("object key");
+        let mut marker = core.gc_new_marker();
+        marker.object(map);
+        core.gc_drain(&mut marker);
+        assert!(marker.is_marked(storage.0));
+        assert!(marker.is_marked(key.0));
     }
 
     /// Reclaimed slots must fit within the original pointer-sized bound.

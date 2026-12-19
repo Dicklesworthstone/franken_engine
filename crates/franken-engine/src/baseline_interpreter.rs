@@ -11082,13 +11082,20 @@ impl Heap {
         index < self.len && self.get(index).is_none()
     }
 
+    /// Reference sweep with an arbitrary per-object predicate.
+    #[cfg(test)]
+    fn sweep(&mut self, keep: impl FnMut(usize) -> bool, reclaimed: impl FnMut(&HeapObject, u64)) {
+        self.sweep_chunks(|_| false, keep, reclaimed);
+    }
+
     /// Empty the slot of every live object `keep` rejects, handing each object
     /// and its exact byte estimate to `reclaimed`. Non-dirty slots already carry
     /// exact incremental `measured_bytes`, avoiding redundant property-map
     /// traversal during GC sweep. Only resident chunks are visited, and a full
     /// chunk left with no live object is released.
-    fn sweep(
+    fn sweep_chunks(
         &mut self,
+        fully_marked: impl Fn(usize) -> bool,
         mut keep: impl FnMut(usize) -> bool,
         mut reclaimed: impl FnMut(&HeapObject, u64),
     ) {
@@ -11099,6 +11106,11 @@ impl Heap {
             let Some(chunk) = entry else {
                 continue;
             };
+            // Every ID in a fully marked chunk survives. Retaining those
+            // rows would only rewrite the same positions and live count.
+            if fully_marked(chunk_index) {
+                continue;
+            }
             let base = chunk_index * HEAP_CHUNK_SLOTS;
             // retain visits exactly the old live rows, in ID order. Match
             // those to their logical offsets while rewriting the same index

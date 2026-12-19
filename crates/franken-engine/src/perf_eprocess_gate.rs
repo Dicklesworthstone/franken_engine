@@ -42,7 +42,7 @@ pub struct PairedTimingSample {
     pub engine_ns: u64,
 }
 
-/// Decision produced by the M3 GRO e-process + BCa gate.
+/// Decision produced by the paired e-process and BCa gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerfEprocessDecision {
@@ -58,7 +58,7 @@ pub enum PerfEprocessDecision {
     InvalidInput,
 }
 
-/// Complete M3 GRO e-process + paired BCa CI evaluation report.
+/// Complete paired e-process and BCa evaluation report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PerfEprocessReport {
     pub schema_version: String,
@@ -440,7 +440,11 @@ mod tests {
                 target,
                 0.01,
             );
-            assert_eq!(report.decision, PerfEprocessDecision::InconclusiveContinue, "{report:?}");
+            assert_eq!(
+                report.decision,
+                PerfEprocessDecision::InconclusiveContinue,
+                "{report:?}"
+            );
             assert!(report.win_e_value < 100.0 && report.regression_e_value < 100.0);
             assert_eq!(report.rejection_threshold_e, 200.0);
             // Independent 60-digit Decimal reference. Multiply (1+b*z)
@@ -499,20 +503,33 @@ mod tests {
         let parity = evaluate(&swapped, 1.0);
         assert!((original.regression_log_e_value - parity.win_log_e_value).abs() < 1e-14);
         let reciprocal = evaluate(&swapped, 1.0 / 3.0);
-        assert!((reciprocal.geometric_mean_speedup * original.geometric_mean_speedup - 1.0).abs() < 1e-14);
+        assert!(
+            (reciprocal.geometric_mean_speedup * original.geometric_mean_speedup - 1.0).abs()
+                < 1e-14
+        );
         let mut reordered = samples;
         reordered.reverse();
         let replay = evaluate(&reordered, 3.0);
         assert_ne!(original.win_log_e_value, replay.win_log_e_value);
         // The small bets here are below the cap and depend on past
         // increments. A constant-fraction implementation would disagree.
-        let near = [1.000_001_f64.ln(), 1.000_001_f64.ln(), 1.000_001_f64.ln(), 0.999_999_f64.ln()];
-        assert!((compute_predictable_gro_log_e_value(&near) - 2.254_209_867_932_4e-9).abs() < 1e-17);
+        let near = [
+            1.000_001_f64.ln(),
+            1.000_001_f64.ln(),
+            1.000_001_f64.ln(),
+            0.999_999_f64.ln(),
+        ];
+        assert!(
+            (compute_predictable_gro_log_e_value(&near) - 2.254_209_867_932_4e-9).abs() < 1e-17
+        );
     }
 
     #[test]
     fn incomplete_censored_or_degenerate_inputs_cannot_qualify() {
-        let pair = PairedTimingSample { incumbent_ns: 10, engine_ns: 1 };
+        let pair = PairedTimingSample {
+            incumbent_ns: 10,
+            engine_ns: 1,
+        };
         let evaluate = |samples: &[PairedTimingSample], planned, target, alpha| {
             evaluate_perf_eprocess_gate(
                 "input-controls",
@@ -524,20 +541,41 @@ mod tests {
             )
         };
         for missing in [
-            PairedTimingSample { incumbent_ns: 0, ..pair },
-            PairedTimingSample { engine_ns: 0, ..pair },
+            PairedTimingSample {
+                incumbent_ns: 0,
+                ..pair
+            },
+            PairedTimingSample {
+                engine_ns: 0,
+                ..pair
+            },
         ] {
-            assert_eq!(evaluate(&[pair, missing], 2, 1.0, 0.01).decision, PerfEprocessDecision::InvalidInput);
+            assert_eq!(
+                evaluate(&[pair, missing], 2, 1.0, 0.01).decision,
+                PerfEprocessDecision::InvalidInput
+            );
         }
         for planned in [1, 3] {
-            assert_eq!(evaluate(&[pair, pair], planned, 1.0, 0.01).decision, PerfEprocessDecision::InvalidInput);
+            assert_eq!(
+                evaluate(&[pair, pair], planned, 1.0, 0.01).decision,
+                PerfEprocessDecision::InvalidInput
+            );
         }
         for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(evaluate(&[pair], 1, invalid, 0.01).decision, PerfEprocessDecision::InvalidInput);
-            assert_eq!(evaluate(&[pair], 1, 1.0, invalid).decision, PerfEprocessDecision::InvalidInput);
+            assert_eq!(
+                evaluate(&[pair], 1, invalid, 0.01).decision,
+                PerfEprocessDecision::InvalidInput
+            );
+            assert_eq!(
+                evaluate(&[pair], 1, 1.0, invalid).decision,
+                PerfEprocessDecision::InvalidInput
+            );
         }
         for invalid in [45.0, -45.0, f64::INFINITY, f64::NAN] {
-            assert_eq!(compute_predictable_gro_log_e_value(&[invalid, 1.0]), f64::NEG_INFINITY);
+            assert_eq!(
+                compute_predictable_gro_log_e_value(&[invalid, 1.0]),
+                f64::NEG_INFINITY
+            );
         }
         let flat = evaluate(&[pair; 300], 300, 1.0, 0.01);
         assert!(flat.win_e_value > flat.rejection_threshold_e);
@@ -548,12 +586,23 @@ mod tests {
     #[test]
     fn subnormal_alpha_compares_log_wealth_even_when_both_displays_saturate() {
         let samples: Vec<_> = (0..1_500)
-            .map(|i| PairedTimingSample { incumbent_ns: u64::MAX, engine_ns: 1 + i % 2 })
+            .map(|i| PairedTimingSample {
+                incumbent_ns: u64::MAX,
+                engine_ns: 1 + i % 2,
+            })
             .collect();
         let alpha = f64::from_bits(1);
-        for (n, expected) in [(1_300, PerfEprocessDecision::InconclusiveContinue), (1_500, PerfEprocessDecision::WinPendingVerification)] {
+        for (n, expected) in [
+            (1_300, PerfEprocessDecision::InconclusiveContinue),
+            (1_500, PerfEprocessDecision::WinPendingVerification),
+        ] {
             let report = evaluate_perf_eprocess_gate(
-                "tiny-alpha", PerfComparisonClass::LiveIncumbent, &samples[..n], n, 1.0, alpha,
+                "tiny-alpha",
+                PerfComparisonClass::LiveIncumbent,
+                &samples[..n],
+                n,
+                1.0,
+                alpha,
             );
             assert_eq!(report.win_e_value, f64::MAX);
             assert_eq!(report.rejection_threshold_e, f64::MAX);
@@ -594,30 +643,164 @@ mod tests {
     }
 
     #[test]
-    fn gro_eprocess_verifies_3_5x_live_win_and_blocks_regression() {
-        // 3.5x speedup over live Node -> DisruptiveWinVerified at target=3.0x.
-        let win_samples: Vec<PairedTimingSample> = (0..40)
-            .map(|i| PairedTimingSample {
-                incumbent_ns: 3_500_000 + (i % 5) * 10_000,
-                engine_ns: 1_000_000 + (i % 3) * 5_000,
-            })
-            .collect();
+    fn repeated_looks_and_endpoint_power_against_parity() {
+        // Simulate the e-process alone at every prefix. The additional
+        // fixed-horizon BCa check is exercised on the paired controls below.
+        use std::f64::consts::{LN_2, TAU};
+        const TRIALS: usize = 500;
+        const BLOCKS: usize = 2_400;
+        let threshold = 40.0_f64.ln(); // joint alpha 0.05
+        for (name, direction) in [
+            ("gaussian", 0),
+            ("skew", 0),
+            ("reverse-skew", 0),
+            ("dependent", 0),
+            ("gain", 1),
+            ("loss", -1),
+        ] {
+            let mut first = Vec::new();
+            let mut endpoint = 0;
+            let mut wrong_way = 0;
+            for trial in 0..TRIALS {
+                let mut rng = SplitMix64::from_seed_material(name, trial);
+                let mut forward = PredictableBet::default();
+                let mut reverse = PredictableBet::default();
+                let mut previous = 0.0;
+                let mut crossed = false;
+                let mut opposite = false;
+                for block in 1..=BLOCKS {
+                    let sign = if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 };
+                    let x = match name {
+                        "gaussian" => {
+                            // Box-Muller at sigma=3. With 53-bit uniforms
+                            // even the largest radius stays in u64 support.
+                            let mut uniform =
+                                || ((rng.next_u64() >> 11) + 1) as f64 / (1_u64 << 53) as f64;
+                            3.0 * (-2.0 * uniform().ln()).sqrt() * (TAU * uniform()).cos()
+                        }
+                        "skew" | "reverse-skew" => {
+                            let x = if rng.next_usize(20) == 0 {
+                                -19.0 * LN_2
+                            } else {
+                                LN_2
+                            };
+                            if name == "skew" { x } else { -x }
+                        }
+                        // Predictable volatility with fresh independent signs.
+                        "dependent" => sign * if previous > 0.0 { 32.0 } else { 4.0 },
+                        _ => f64::from(direction) * LN_2 + sign * 0.25,
+                    };
+                    previous = x;
+                    forward.observe(x / LOG_RATIO_BOUND);
+                    reverse.observe(-x / LOG_RATIO_BOUND);
+                    let up = forward.log_wealth >= threshold;
+                    let down = reverse.log_wealth >= threshold;
+                    let hit = match direction {
+                        1 => up,
+                        -1 => down,
+                        _ => up || down,
+                    };
+                    opposite |= (direction == 1 && down) || (direction == -1 && up);
+                    if hit && !crossed {
+                        first.push(block);
+                        crossed = true;
+                    }
+                    if block == BLOCKS && hit {
+                        endpoint += 1;
+                    }
+                }
+                wrong_way += usize::from(opposite);
+            }
+            first.sort_unstable();
+            eprintln!(
+                "{name}: any={}/{TRIALS}, endpoint={endpoint}, opposite={wrong_way}, median first={:?}",
+                first.len(),
+                first.get(first.len() / 2)
+            );
+            if direction == 0 {
+                assert!(first.len() <= 25, "{name}");
+            } else {
+                assert_eq!(wrong_way, 0, "{name}");
+                assert_eq!(endpoint, TRIALS, "{name}");
+                assert!(first[TRIALS / 2] < 400, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn gro_eprocess_checks_3_5x_signal_and_blocks_regression() {
+        let win_sample = |i: u64| PairedTimingSample {
+            incumbent_ns: 3_500_000 + (i % 5) * 10_000,
+            engine_ns: 1_000_000 + (i % 3) * 5_000,
+        };
+        let reg_sample = |i: u64| PairedTimingSample {
+            incumbent_ns: 750_000 + (i % 4) * 5_000,
+            engine_ns: 1_000_000 + (i % 3) * 5_000,
+        };
+        let short_win: Vec<_> = (0..40).map(win_sample).collect();
+        let short_reg: Vec<_> = (0..40).map(reg_sample).collect();
+
+        // v1 gro_eprocess_verifies_3_5x_live_win_and_blocks_regression expected
+        // assert_eq!(report.decision, PerfEprocessDecision::DisruptiveWinVerified);
+        // assert!(report.win_e_value >= 20.0);
+        // It actually gave E=14.849536733. Each exact short path occurs
+        // with probability > alpha under a strict null: independently use
+        // the ordinary pair 94% of the time and a rare loss otherwise.
+        // Swap the rare pair too when testing the reverse direction.
+        assert!(0.94_f64.powi(40) > 0.05);
+        let rare = (1_000.0_f64 / 131_072_000.0).ln();
+        for (win, reg) in short_win.iter().zip(&short_reg) {
+            let forward = (win.incumbent_ns as f64 / win.engine_ns as f64).ln();
+            let reverse = (reg.engine_ns as f64 / reg.incumbent_ns as f64).ln();
+            assert!(0.94 * forward + 0.06 * rare < 3.0_f64.ln());
+            assert!(0.94 * reverse + 0.06 * rare < 0.0);
+        }
+        for class in [
+            PerfComparisonClass::LiveIncumbent,
+            PerfComparisonClass::MaintenanceSelfSpeedup,
+        ] {
+            let short =
+                evaluate_perf_eprocess_gate("micro-arithmetic", class, &short_win, 40, 3.0, 0.05);
+            assert_eq!(short.decision, PerfEprocessDecision::InconclusiveContinue);
+            assert!((short.win_log_e_value - 0.097_439_516_108_638_25).abs() < 1e-14);
+            assert!(short.bca_ci95_lower >= 3.0);
+        }
+        let short = evaluate_perf_eprocess_gate(
+            "regressed-case",
+            PerfComparisonClass::LiveIncumbent,
+            &short_reg,
+            40,
+            1.0,
+            0.05,
+        );
+        assert_eq!(short.decision, PerfEprocessDecision::InconclusiveContinue);
+        assert!((short.regression_log_e_value - 0.181_636_328_750_784_12).abs() < 1e-14);
+        assert!(short.bca_ci95_upper < 1.0);
+
+        // Separate synthetic power controls, predeclared in kbhh6.54.
+        let win_samples: Vec<_> = (0..2_400).map(win_sample).collect();
         let report = evaluate_perf_eprocess_gate(
             "micro-arithmetic",
             PerfComparisonClass::LiveIncumbent,
             &win_samples,
+            2_400,
             3.0,
             0.05,
         );
-        assert_eq!(report.decision, PerfEprocessDecision::DisruptiveWinVerified, "{report:?}");
-        assert!(report.win_e_value >= 20.0);
+        assert_eq!(
+            report.decision,
+            PerfEprocessDecision::WinPendingVerification
+        );
+        assert_eq!(report.rejection_threshold_e, 40.0);
+        assert!(report.win_e_value >= 40.0);
+        assert!((report.win_log_e_value - 6.119_230_534_981_209_5).abs() < 1e-12);
         assert!(report.bca_ci95_lower >= 3.0);
 
-        // Same timings under MaintenanceSelfSpeedup NEVER claim DisruptiveWinVerified.
         let self_report = evaluate_perf_eprocess_gate(
             "tier1-vs-tierr",
             PerfComparisonClass::MaintenanceSelfSpeedup,
             &win_samples,
+            2_400,
             3.0,
             0.05,
         );
@@ -626,22 +809,18 @@ mod tests {
             PerfEprocessDecision::MaintenanceUpliftVerified
         );
 
-        // 0.75x regression -> RegressionBlocked.
-        let reg_samples: Vec<PairedTimingSample> = (0..40)
-            .map(|i| PairedTimingSample {
-                incumbent_ns: 750_000 + (i % 4) * 5_000,
-                engine_ns: 1_000_000 + (i % 3) * 5_000,
-            })
-            .collect();
+        let reg_samples: Vec<_> = (0..2_400).map(reg_sample).collect();
         let reg_report = evaluate_perf_eprocess_gate(
             "regressed-case",
             PerfComparisonClass::LiveIncumbent,
             &reg_samples,
+            2_400,
             1.0,
             0.05,
         );
         assert_eq!(reg_report.decision, PerfEprocessDecision::RegressionBlocked);
-        assert!(reg_report.regression_e_value >= 20.0);
+        assert!(reg_report.regression_e_value >= 40.0);
+        assert!((reg_report.regression_log_e_value - 11.435_944_533_684_538).abs() < 1e-12);
         assert!(reg_report.bca_ci95_upper < 1.0);
     }
 

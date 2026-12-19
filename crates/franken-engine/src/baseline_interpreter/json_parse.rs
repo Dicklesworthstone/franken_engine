@@ -1268,10 +1268,11 @@ mod tests {
                 .unwrap();
             let before = JsonParseProbe::snapshot().unwrap();
             assert_eq!(before.calls, 1);
-            let (failed, inner) = JsonParseProbe::measure(Some(JsonParseMode::Eager), || {
-                crate::V8InspiredNativeEngine.eval_with_goal("JSON.parse('[');", Script)
+            let ((), inner) = JsonParseProbe::measure(Some(JsonParseMode::Eager), || {
+                crate::V8InspiredNativeEngine
+                    .eval_with_goal("JSON.parse('[');", Script)
+                    .expect_err("the incomplete array must fail JSON parsing");
             });
-            assert!(failed.is_err());
             let inner = inner.unwrap();
             assert_eq!(inner.mode, JsonParseMode::Eager);
             assert_eq!(inner.calls, 1);

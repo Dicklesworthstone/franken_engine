@@ -4,8 +4,8 @@
 //!   `50_000_000` instructions).
 //! - Executes `memory_allocation_pressure.js` end-to-end through `HybridRouter`
 //!   using its manifest `resource_envelope`, asserting exact console output `400000`.
-//! - Exercises M3 predictable Fan-Grama-Liu GRO e-process + deterministic BCa 95% CI
-//!   and honest-credit `PerfComparisonClass` classification (`perf_eprocess_gate`).
+//! - Exercises the M3 paired e-process and deterministic BCa 95% CI on
+//!   synthetic data. No timing fixture authenticates a live incumbent.
 
 #![forbid(unsafe_code)]
 
@@ -64,33 +64,72 @@ fn runtime_comparison_manifest_declares_35_cases_and_memory_pressure_runs_to_exa
 }
 
 #[test]
-fn m3_gro_eprocess_detects_real_speedup_flags_regression_and_classifies_credit_honestly() {
-    // 1. Real 2x speedup vs live incumbent (incumbent 1000us, engine 500us).
-    let win_samples: Vec<PairedTimingSample> = (0..24)
-        .map(|i| PairedTimingSample {
-            incumbent_ns: 1_000_000 + (i % 5) * 10_000,
-            engine_ns: 500_000 + (i % 3) * 5_000,
-        })
-        .collect();
+fn m3_eprocess_distinguishes_synthetic_signals_from_live_credit() {
+    let win_sample = |i: u64| PairedTimingSample {
+        incumbent_ns: 1_000_000 + (i % 5) * 10_000,
+        engine_ns: 500_000 + (i % 3) * 5_000,
+    };
+    let reg_sample = |i: u64| PairedTimingSample {
+        incumbent_ns: 1_000_000 + (i % 4) * 5_000,
+        engine_ns: 2_000_000 + (i % 3) * 10_000,
+    };
+    let short_win: Vec<_> = (0..24).map(win_sample).collect();
+    let short_reg: Vec<_> = (0..24).map(reg_sample).collect();
+    // v1 admitted DisruptiveWinVerified, MaintenanceUpliftVerified and
+    // RegressionBlocked here. Either exact 24-block path has probability
+    // 0.94^24 under a null with a 6% adverse tail in the tested direction.
+    assert!(0.94_f64.powi(24) > 0.05);
+    let rare = (1_000.0_f64 / 131_072_000.0).ln();
+    for (win, reg) in short_win.iter().zip(&short_reg) {
+        let forward = (win.incumbent_ns as f64 / win.engine_ns as f64).ln();
+        let reverse = (reg.engine_ns as f64 / reg.incumbent_ns as f64).ln();
+        assert!(0.94 * forward + 0.06 * rare < 1.10_f64.ln());
+        assert!(0.94 * reverse + 0.06 * rare < 0.0);
+    }
+    for class in [
+        PerfComparisonClass::LiveIncumbent,
+        PerfComparisonClass::MaintenanceSelfSpeedup,
+    ] {
+        let short =
+            evaluate_perf_eprocess_gate("micro-incumbent-win", class, &short_win, 24, 1.10, 0.05);
+        assert_eq!(short.decision, PerfEprocessDecision::InconclusiveContinue);
+        assert!((short.win_log_e_value - 0.225_715_303_335_054_52).abs() < 1e-14);
+        assert!(short.bca_ci95_lower > 1.10);
+    }
+    let short = evaluate_perf_eprocess_gate(
+        "macro-regression-detected",
+        PerfComparisonClass::LiveIncumbent,
+        &short_reg,
+        24,
+        1.10,
+        0.05,
+    );
+    assert_eq!(short.decision, PerfEprocessDecision::InconclusiveContinue);
+    assert!((short.regression_log_e_value - 0.256_881_736_374_131_7).abs() < 1e-14);
+    assert!(short.bca_ci95_upper < 1.0);
+
+    // Independently planned synthetic power controls (kbhh6.54).
+    let win_samples: Vec<_> = (0..2_400).map(win_sample).collect();
     let win_report = evaluate_perf_eprocess_gate(
         "micro-incumbent-win",
         PerfComparisonClass::LiveIncumbent,
         &win_samples,
+        2_400,
         1.10,
         0.05,
     );
     assert_eq!(
         win_report.decision,
-        PerfEprocessDecision::DisruptiveWinVerified
+        PerfEprocessDecision::WinPendingVerification
     );
     assert!(win_report.bca_ci95_lower > 1.10);
-    assert!(win_report.win_e_value >= 20.0);
+    assert!(win_report.win_e_value >= 40.0);
 
-    // 2. Self-speedup (Tier-I vs Tier-R) is MAINTENANCE, NEVER a DisruptiveWinVerified.
     let maint_report = evaluate_perf_eprocess_gate(
         "tier-i-vs-tier-r-maintenance",
         PerfComparisonClass::MaintenanceSelfSpeedup,
         &win_samples,
+        2_400,
         1.10,
         0.05,
     );
@@ -99,21 +138,43 @@ fn m3_gro_eprocess_detects_real_speedup_flags_regression_and_classifies_credit_h
         PerfEprocessDecision::MaintenanceUpliftVerified
     );
 
-    // 3. Real 2x regression (engine 2000us vs incumbent 1000us) blocks fail-closed.
-    let reg_samples: Vec<PairedTimingSample> = (0..24)
-        .map(|i| PairedTimingSample {
-            incumbent_ns: 1_000_000 + (i % 4) * 5_000,
-            engine_ns: 2_000_000 + (i % 3) * 10_000,
-        })
-        .collect();
+    let reg_samples: Vec<_> = (0..2_400).map(reg_sample).collect();
     let reg_report = evaluate_perf_eprocess_gate(
         "macro-regression-detected",
         PerfComparisonClass::LiveIncumbent,
         &reg_samples,
+        2_400,
         1.10,
         0.05,
     );
     assert_eq!(reg_report.decision, PerfEprocessDecision::RegressionBlocked);
     assert!(reg_report.bca_ci95_upper < 1.0);
-    assert!(reg_report.regression_e_value >= 20.0);
+    assert!(reg_report.regression_e_value >= 40.0);
+
+    let mut dropped = win_samples;
+    dropped.remove(2);
+    let incomplete = evaluate_perf_eprocess_gate(
+        "micro-incumbent-win",
+        PerfComparisonClass::LiveIncumbent,
+        &dropped,
+        2_400,
+        1.10,
+        0.05,
+    );
+    assert_eq!(incomplete.decision, PerfEprocessDecision::InvalidInput);
+    for pair in &mut dropped {
+        pair.incumbent_ns = pair.engine_ns;
+    }
+    let identical = evaluate_perf_eprocess_gate(
+        "identical",
+        PerfComparisonClass::LiveIncumbent,
+        &dropped,
+        2_399,
+        1.10,
+        0.05,
+    );
+    assert_eq!(
+        identical.decision,
+        PerfEprocessDecision::InconclusiveContinue
+    );
 }

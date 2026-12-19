@@ -693,28 +693,10 @@ struct Phase {
     first: i64,
     last: i64,
     period: i64,
-    cycles: u64,
     increment_bound: i128,
 }
 
 impl Phase {
-    // The projected counter moves by one per trip. In a single residue
-    // class it moves by one period. A monotone comparison can change only
-    // once, so keep exactly the visits before that change. Testing the
-    // bound itself handles either operand order and either direction.
-    fn limit_comparison(
-        &mut self,
-        bound: i64,
-        predicate: impl Fn(i64) -> Option<bool>,
-    ) -> Option<()> {
-        let initial = predicate(self.first)?;
-        if predicate(self.last)? != initial {
-            let distance = self.first.abs_diff(bound) + u64::from(predicate(bound)? == initial);
-            self.cycles = self.cycles.min(distance.div_ceil(self.period as u64));
-        }
-        Some(())
-    }
-
     /// Certify just the path actually reached. A counter comparison must
     /// agree at both endpoints of this residue class. Equality on a changing
     /// counter could flip twice, so only compare equality on fixed values.
@@ -768,12 +750,14 @@ impl Phase {
                     compare(cmp, x, y)?;
                     Unknown
                 }
-                (cmp @ (Op::Lt | Op::Lte | Op::Gt | Op::Gte), Counter, Fixed(k)) => {
-                    self.limit_comparison(k, |i| compare(cmp, i, k))?;
+                (cmp @ (Op::Lt | Op::Lte | Op::Gt | Op::Gte), Counter, Fixed(k))
+                    if compare(cmp, self.first, k)? == compare(cmp, self.last, k)? =>
+                {
                     Unknown
                 }
-                (cmp @ (Op::Lt | Op::Lte | Op::Gt | Op::Gte), Fixed(k), Counter) => {
-                    self.limit_comparison(k, |i| compare(cmp, k, i))?;
+                (cmp @ (Op::Lt | Op::Lte | Op::Gt | Op::Gte), Fixed(k), Counter)
+                    if compare(cmp, k, self.first)? == compare(cmp, k, self.last)? =>
+                {
                     Unknown
                 }
                 _ => return None,
@@ -859,8 +843,10 @@ pub(super) fn project_globals(
     if period > MAX_PERIOD || count < MIN_TRIPS.max(2 * period as u64) {
         return None;
     }
-    let mut cycles = count / period as u64;
+    let cycles = count / period as u64;
+    let trips = period as u64 * cycles;
     let step = stride * period as i64;
+    let skipped = (cycles - 1) as i64;
     let mut visited = [0; MAX_PERIOD];
     let update_bit = 1u32 << prefix.len();
     let mut slope = 0i64;
@@ -871,19 +857,11 @@ pub(super) fn project_globals(
         }
         let mut phase = Phase {
             first,
-            last: first + step * (cycles - 1) as i64,
+            last: first + step * skipped,
             period: period as i64,
-            cycles,
             increment_bound: 0,
         };
         slope += phase.prove(inputs, prefix, *path ^ update_bit, acc)?;
-        // Earlier phases have already proved a superset of this prefix.
-        // Leave the entire first changing cycle for the next dispatch.
-        cycles = phase.cycles;
-        let trips = period as u64 * cycles;
-        if trips < MIN_TRIPS.max(2 * period as u64) {
-            return None;
-        }
         if i128::from(seed).abs() + phase.increment_bound * i128::from(trips)
             > i128::from(MAX_SAFE_INTEGER)
         {
@@ -899,7 +877,6 @@ pub(super) fn project_globals(
         writes: plan.writes * cycles,
     };
     let delta = i128::from(plan.values[acc] - seed);
-    let skipped = (cycles - 1) as i64;
     let pairs = skipped * (skipped - 1) / 2;
     plan.values[acc] = i64::try_from(
         i128::from(seed) + delta * i128::from(skipped) + i128::from(slope * step * pairs),
@@ -1065,52 +1042,6 @@ mod tests {
                         *sites,
                         0b111 | (0b1111 << if even { 4 } else { 9 }) | (1 << 13)
                     );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn projected_thresholds_stop_before_the_first_changing_cycle() {
-        // Preserve the mask to exercise both residues. The branch now tests
-        // the counter itself, including crossings inside a two-trip cycle.
-        for descending in [false, true] {
-            let (start, end, stride) = if descending {
-                (70, -50, -1)
-            } else {
-                (-50, 70, 1)
-            };
-            for cmp in [Op::Lt, Op::Lte, Op::Gt, Op::Gte] {
-                for (left, right) in [(0, 5), (5, 0)] {
-                    let mut ops = GLOBAL;
-                    ops[2] = FastOp::new(cmp, 0, 3, left, right, 0);
-                    if descending {
-                        ops[13] = FastOp::new(Op::Sub, 0, 5, 5, 1, 0);
-                        ops[14] = FastOp::new(Op::Gt, 0, 3, 5, 2, 0);
-                    }
-                    for threshold in [-1, 0, 1, 2] {
-                        let test = |i| {
-                            if left == 0 {
-                                compare(cmp, threshold, i).unwrap()
-                            } else {
-                                compare(cmp, i, threshold).unwrap()
-                            }
-                        };
-                        let stable = (0..120_i64)
-                            .take_while(|n| test(start + n * stride) == test(start))
-                            .count() as u64;
-                        let mut values = [threshold, 1, end, 0, 0, start, 13].map(Value::Int);
-                        let mut scalar = values.clone();
-                        let batch = project_globals(&mut values, &ops, 20, 5, 120).unwrap();
-                        assert_eq!(batch.period, 2);
-                        assert_eq!(batch.cycles, stable / 2);
-                        let trips = batch.cycles * 2;
-                        let reference =
-                            attempt(&mut scalar, &ops, 20, trips, 13, 19, || false).unwrap();
-                        assert_eq!(values, scalar);
-                        assert_eq!(batch.ticks, reference.ticks);
-                        assert_eq!(batch.writes, reference.writes);
-                    }
                 }
             }
         }

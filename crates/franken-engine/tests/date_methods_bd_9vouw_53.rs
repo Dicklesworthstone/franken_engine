@@ -196,21 +196,19 @@ fn locale_strings() {
     );
 }
 
-/// Another time zone or an unknown locale are a TypeError naming what is
-/// not formatted: the engine's typed refusal, where Node would print a
-/// string. Component options (`{ month: 'long' }`) format as an
-/// Intl.DateTimeFormat does (Node's value); they were refused before Intl.
+/// An unavailable locale falls back to the bundled default. A malformed
+/// tag and an unsupported time zone retain their distinct errors.
 #[test]
-fn locale_strings_refuse_what_they_do_not_format() {
+fn locale_strings_distinguish_missing_data_and_invalid_requests() {
     assert_eq!(
         eval_to_string(
             "var d = new Date(0); function attempt(f) { try { f(); return 'ok'; } \
              catch (e) { return e.constructor.name; } } \
              [d.toLocaleDateString('en-US', { month: 'long' }), \
              attempt(() => d.toLocaleString('en-US', { timeZone: 'America/New_York' })), \
-             attempt(() => d.toLocaleString('es-ES'))].join();"
+             d.toLocaleString('es-ES'), attempt(() => d.toLocaleString('es_ES'))].join('|');"
         ),
-        "January,TypeError,TypeError"
+        "January|TypeError|1/1/1970, 12:00:00 AM|RangeError"
     );
 }
 

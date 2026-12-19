@@ -9,8 +9,8 @@
 //! `__timestamp` properties; Dates now live in internal slots that guest
 //! properties cannot forge, so those objects were never Dates and every test
 //! failed. Their expectations were not Node's either (hyphenated ja-JP dates
-//! with day abbreviations). Component options other than en-US, and unknown
-//! locales, are refused with a TypeError (see unsupported_locale_fallback).
+//! with day abbreviations). Well-formed unsupported locales use the same
+//! fallback as Intl.DateTimeFormat (see unsupported_locale_fallback).
 
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
@@ -153,15 +153,16 @@ fn memory_safety_stress_test() {
     );
 }
 
-/// Node falls back to the default locale for a well-formed but unknown tag;
-/// the engine refuses it with a typed TypeError naming the locale instead of
-/// guessing (a known gap of the Intl formatter surface, bd-9vouw.171).
+/// Only an exhausted list of well-formed requests falls back to en-US.
 #[test]
 fn unsupported_locale_fallback() {
-    let error =
-        run("new Date(Date.UTC(2024, 2, 15)).toLocaleDateString('zz-ZZ', { timeZone: 'UTC' });")
-            .expect_err("an unknown locale is refused");
-    assert!(error.contains("zz-ZZ"), "{error}");
+    assert_output(
+        "const d = new Date(Date.UTC(2024, 2, 15)); const utc = { timeZone: 'UTC' };
+         console.log(d.toLocaleDateString('zz-ZZ', utc));
+         console.log(d.toLocaleDateString(['zz-ZZ', 'ja-JP'], utc));
+         try { d.toLocaleDateString('zz_ZZ', utc); } catch (e) { console.log(e.name); }",
+        &["3/15/2024", "2024/3/15", "RangeError"],
+    );
 }
 
 /// Direct `builtin:DatePrototypeToLocale{,Date,Time}String` hostcalls route

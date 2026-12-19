@@ -21,8 +21,9 @@
 //! the applied options remain typed refusals, as do unsupported options
 //! and formatter combinations.
 //!
-//! No-claim: no ICU, CLDR aliases or locale-specific best-fit matcher;
-//! best fit uses lookup. NumberFormat and DateTimeFormat have formatToParts
+//! Best fit uses lookup. Alias data covers a subset of CLDR. Direct
+//! Number, BigInt and Date formatting uses the corresponding constructor's
+//! provider lookup. NumberFormat and DateTimeFormat have formatToParts
 //! over their shared exact Number/BigInt formatters; no formatRange,
 //! DisplayNames or Locale. Constructors and `supportedLocalesOf` share one
 //! provider inventory. Segmenter exposes the en/en-US root provider over
@@ -30,9 +31,7 @@
 //! constructors materialize lazily on `Intl` and expose canonical prototypes
 //! with bound `format`/`compare` getters and brand-checked prototype methods
 //! (`bd-9vouw.142`). The optional legacy constructor mode that initializes
-//! an existing receiver is not implemented. Direct locale methods still
-//! treat a five-to-eight-letter language such as `generic` as an en-US
-//! request.
+//! an existing receiver is not implemented.
 
 use super::*;
 
@@ -1813,26 +1812,8 @@ impl InterpreterCore {
         }))
     }
 
-    /// The service locale a `locales` argument requests: its first tag. A
-    /// well-formed tag whose language subtag has five to eight letters
-    /// (`toLocaleString('fullwide')`) falls back to en-US (`None`). This
-    /// legacy selection is retained for direct locale convenience methods;
-    /// Intl constructors use the service-specific provider lookup above.
-    pub(super) fn intl_requested_locale(
-        &mut self,
-        module: &Ir3Module,
-        locales: &Value,
-    ) -> Result<Option<String>, InterpreterError> {
-        Ok(self
-            .intl_locale_list(module, locales)?
-            .into_iter()
-            .next()
-            .filter(|tag| !(5..=8).contains(&tag.split('-').next().unwrap_or_default().len())))
-    }
-
     /// Number/BigInt.prototype.toLocaleString(locales, options): reuse
-    /// NumberFormat option reading and formatting without a service object.
-    /// Direct locale selection retains its existing typed refusals.
+    /// NumberFormat negotiation and formatting without a service object.
     pub(super) fn intl_format_number(
         &mut self,
         module: &Ir3Module,
@@ -1840,7 +1821,8 @@ impl InterpreterCore {
         locales: &Value,
         options: &Value,
     ) -> Result<Value, InterpreterError> {
-        let requested = self.intl_requested_locale(module, locales)?;
+        let selected = self.intl_resolved_locale(module, "NumberFormat", locales)?;
+        let requested = selected.as_ref().map(|selection| selection.locale.clone());
         if matches!(options, Value::Null) {
             return Err(InterpreterError::TypeError {
                 expected: "an options object for toLocaleString".to_string(),
@@ -1865,6 +1847,9 @@ impl InterpreterCore {
         let resolved = self.intl_number_format_options(module, requested, options)?;
         if let Some(pending) = self.take_pending_hostcall_result_label() {
             observed = observed.join(&pending);
+        }
+        if let Some(selected) = &selected {
+            intl_check_locale_extensions("NumberFormat", selected, &resolved)?;
         }
         let (locale, options) = intl_number_options_from_lookup(|key| {
             resolved
@@ -2187,24 +2172,7 @@ impl InterpreterCore {
         locales: &Value,
         options: &Value,
     ) -> Result<Value, InterpreterError> {
-        let requested = self.intl_locale_list(module, locales)?.into_iter().next();
-        let selected = if let Some(locale) = requested {
-            // Direct Date methods retain the bounded provider's existing
-            // regional layout checks. Remove extensions and private use
-            // before asking that layout to format the civil fields.
-            let base_end = locale
-                .as_bytes()
-                .windows(3)
-                .position(|part| part[0] == b'-' && part[2] == b'-')
-                .unwrap_or(locale.len());
-            let provider = &locale[..base_end];
-            Some(IntlLocaleSelection {
-                locale: provider.to_string(),
-                keywords: intl_locale_extension_requests("DateTimeFormat", &locale),
-            })
-        } else {
-            None
-        };
+        let selected = self.intl_resolved_locale(module, "DateTimeFormat", locales)?;
         if matches!(options, Value::Null) {
             return Err(InterpreterError::TypeError {
                 expected: "an options object for Date.prototype.toLocaleString".to_string(),
@@ -3465,7 +3433,38 @@ fn canonicalize_locale_tag(tag: &str) -> Option<String> {
     if !language_ok {
         return None;
     }
-    let mut out = language.to_ascii_lowercase();
+    // Apply language aliases before deduplication and lookup, leaving
+    // extension and private-use subtags untouched. This covers two-letter
+    // aliases and three-letter names for our service languages (CLDR 46,
+    // checked against Node 22.13.1). An explicit script wins over sh's
+    // implied Latin script.
+    let language = language.to_ascii_lowercase();
+    let mut out = match language.as_str() {
+        "chi" | "cmn" | "zho" => "zh".to_owned(),
+        "deu" | "ger" => "de".to_owned(),
+        "dut" | "nld" => "nl".to_owned(),
+        "eng" => "en".to_owned(),
+        "fra" | "fre" => "fr".to_owned(),
+        "in" => "id".to_owned(),
+        "ita" => "it".to_owned(),
+        "iw" => "he".to_owned(),
+        "ji" => "yi".to_owned(),
+        "jpn" => "ja".to_owned(),
+        "jw" => "jv".to_owned(),
+        "kor" => "ko".to_owned(),
+        "mo" => "ro".to_owned(),
+        "por" => "pt".to_owned(),
+        "sh" if subtags
+            .clone()
+            .next()
+            .is_some_and(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphabetic())) =>
+        {
+            "sr".to_owned()
+        }
+        "sh" => "sr-Latn".to_owned(),
+        "tl" => "fil".to_owned(),
+        _ => language,
+    };
     let mut in_extension = false;
     for subtag in subtags {
         if subtag.is_empty()
@@ -3489,7 +3488,12 @@ fn canonicalize_locale_tag(tag: &str) -> Option<String> {
         } else if (subtag.len() == 2 && subtag.bytes().all(|byte| byte.is_ascii_alphabetic()))
             || (subtag.len() == 3 && subtag.bytes().all(|byte| byte.is_ascii_digit()))
         {
-            out.push_str(&subtag.to_ascii_uppercase());
+            let region = subtag.to_ascii_uppercase();
+            out.push_str(match region.as_str() {
+                "DD" => "DE",
+                "UK" => "GB",
+                _ => &region,
+            });
         } else {
             out.push_str(&subtag.to_ascii_lowercase());
         }

@@ -112,6 +112,73 @@ fn intl_constructors_and_locale_methods_share_observable_locale_lists() {
 }
 
 #[test]
+fn direct_formatters_follow_the_first_available_provider_bd_xj3sh() {
+    // Node v22.13.1 (ICU 76.1), LANG=en_US.UTF-8 TZ=UTC.
+    let source = r#"
+        const locales = ['generic', 'de-DE', 'en-US'];
+        const date = new Date(Date.UTC(2024, 2, 15, 13, 5, 9));
+        const utc = { timeZone: 'UTC' };
+        const number = new Intl.NumberFormat(locales);
+        const dates = new Intl.DateTimeFormat(locales, utc);
+        console.log(Intl.NumberFormat.supportedLocalesOf(locales).join('|'),
+            number.resolvedOptions().locale, (1234.5).toLocaleString(locales),
+            number.format(1234.5), (1234567n).toLocaleString(locales));
+        console.log(Intl.DateTimeFormat.supportedLocalesOf(locales).join('|'),
+            dates.resolvedOptions().locale, date.toLocaleDateString(locales, utc),
+            dates.format(date), date.toLocaleTimeString(locales, utc),
+            date.toLocaleString(locales, utc));
+        console.log((1234.5).toLocaleString('zz-ZZ'), date.toLocaleDateString('zz-ZZ', utc));
+        console.log((1234.5).toLocaleString(['zz-ZZ', 'de-DE-u-nu-latn']));
+        console.log(date.toLocaleTimeString(['zz-ZZ', 'en-US-u-hc-h12'], {hour12: false, timeZone:'UTC'}));
+    "#;
+    assert_eq!(
+        output(source),
+        "de-DE|en-US de-DE 1.234,5 1.234,5 1.234.567\n\
+         de-DE|en-US de-DE 15.3.2024 15.3.2024 13:05:09 15.3.2024, 13:05:09\n\
+         1,234.5 3/15/2024\n1.234,5\n13:05:09"
+    );
+}
+
+#[test]
+fn direct_and_constructor_locale_checks_run_before_option_getters_bd_xj3sh() {
+    let source = r#"
+        const bad = ['de', 'not_a_tag'];
+        const log = [];
+        const opts = { get localeMatcher() { log.push('read'); return 'lookup'; } };
+        for (const call of [() => (1).toLocaleString(bad, opts), () => (1n).toLocaleString(bad, opts),
+            () => new Date(0).toLocaleString(bad, opts), () => new Intl.NumberFormat(bad, opts),
+            () => Intl.DateTimeFormat.supportedLocalesOf(bad, opts)]) {
+            try { call(); log.push('missed'); } catch (e) { log.push(e.name); }
+        }
+        console.log(log.join('|'));
+    "#;
+    assert_eq!(
+        output(source),
+        "RangeError|RangeError|RangeError|RangeError|RangeError"
+    );
+}
+
+#[test]
+fn locale_aliases_deduplicate_before_lookup_and_preserve_explicit_scripts_bd_xj3sh() {
+    let source = r#"
+        const requests = ['generic', 'GER-dd', 'de-DE', 'deu-DE', 'eng-UK'];
+        console.log(Intl.getCanonicalLocales(requests).join('|'));
+        console.log(Intl.NumberFormat.supportedLocalesOf(requests).join('|'),
+            new Intl.NumberFormat(requests).resolvedOptions().locale,
+            (1234.5).toLocaleString(requests));
+        console.log(Intl.getCanonicalLocales([
+            'iw', 'in', 'ji', 'jw', 'mo', 'tl', 'sh-RS', 'sh-Cyrl-RS',
+            'cmn-Hans-CN', 'fra-x-uk', 'jpn', 'kor', 'ita', 'nld', 'por'
+        ]).join('|'));
+    "#;
+    assert_eq!(
+        output(source),
+        "generic|de-DE|en-GB\nde-DE|en-GB de-DE 1.234,5\n\
+         he|id|yi|jv|ro|fil|sr-Latn-RS|sr-Cyrl-RS|zh-Hans-CN|fr-x-uk|ja|ko|it|nl|pt"
+    );
+}
+
+#[test]
 fn locale_conversion_precedes_option_validation_and_keeps_length_fixed() {
     let source = r#"
         const marker = {};

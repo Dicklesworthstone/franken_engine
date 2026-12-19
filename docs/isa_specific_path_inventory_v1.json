@@ -15,14 +15,14 @@
     "is_x86_feature_detected": 2,
     "is_aarch64_feature_detected": 1,
     "is_arm_feature_detected": 0,
-    "target_arch_cfg_sites": 67,
+    "target_arch_cfg_sites": 71,
     "target_feature_sites": 10,
-    "_measured_on": "2026-11-11, by scripts/check_isa_path_registration.py",
-    "_note": "target_arch_cfg_sites was 57 when this inventory was first written on 2026-07-24 and is 62 today. The gate caught that drift on its first run, which is the behaviour it exists for: a new architecture-specific site is a deliberate engineering act and the inventory must acknowledge it. The 2026-07-24 pass also split core::arch counts by target architecture; the gate measures core::arch:: as one metric because splitting it needs a parse rather than a scan, and an unmeasurable declared total is worse than an honest combined one. 2026-07-26: no counts changed, but the swar-lexer entry's compliance verdict was corrected -- its cited equivalence mechanism tested only the 8-lane aggregate and was near-vacuous, and a real per-lane SWAR/scalar disagreement was found and fixed underneath it."
+    "_measured_on": "2026-12-19, by scripts/check_isa_path_registration.py on 7acaf6910",
+    "_note": "The check counts target_arch occurrences in crate source, including inline tests. The four additions since 347dd1fb3 are the two targets in baseline_interpreter.rs MAX_NATIVE_RUN_LOOP_DEPTH (00e8b7951) and two Linux x86_64 guards in tests_regressions_and_ifc.rs provisioned_execution_thread_lends_one_stack_and_recovers_after_unwind (7ac5e78f0). Neither file needs permission to use architecture intrinsics."
   },
   "key_structural_finding": {
-    "statement": "There are currently ZERO real ISA-specific EXECUTION paths in the runtime. The module named simd_lexer.rs does not use SIMD intrinsics at all: its own header states it uses SWAR (SIMD Within A Register) via ordinary 64-bit arithmetic with no unsafe code and no platform intrinsics. The handful of is_*_feature_detected calls are confined to building an architecture FINGERPRINT for telemetry and reproducibility reporting, not to dispatching divergent code.",
-    "consequence": "Current cross-ISA divergence risk is LOW, and the same machine code runs everywhere. The risk becomes real and large the moment BRIDGE-10.2 (AArch64/NEON code shapes) and BRIDGE-11.2 (Zen4/Zen5 AVX-512 kernels) land, and again for BRIDGE-07.20 guarded vectorization.",
+    "statement": "simd_lexer.rs uses portable 64-bit SWAR arithmetic. The interpreter selects a native run-loop re-entry cap at compile time. Unix and Windows builds on x86_64 or AArch64 outside Miri allow up to 2048 levels. Other builds use the 256-level single-stack limit.",
+    "consequence": "Deep callback, accessor and cross-module re-entry can reach the limit at different depths across targets. Cross-target replay of these workloads requires checking both the configured depth and the native cap. The static inventory alone cannot establish equal outcomes.",
     "revises": "This tempers the original framing of this bead. The gate should be understood as a PRECONDITION to be installed before ISA paths are introduced, not as remediation of existing divergence. Installing it now is cheap; installing it after twenty vectorized kernels exist is not."
   },
   "registered_paths": [

@@ -3848,6 +3848,9 @@ mod tests {
             HostIoBudgetError::RequestSizeOverflow,
             HostIoBudgetError::HierarchyDepthExceeded,
             HostIoBudgetError::ConcurrencyLimitBroadened,
+            HostIoBudgetError::DispatchBudgetExceeded,
+            HostIoBudgetError::DispatchUnavailable,
+            HostIoBudgetError::DispatchStaleEpoch,
         ] {
             let error = replay_host_io_denial(budget_error.code());
             assert!(

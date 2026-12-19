@@ -56,6 +56,18 @@ fn host_io_budget_codes_decode_only_exact_public_diagnostics() {
             HostIoBudgetError::ConcurrencyLimitBroadened,
             "HOST_IO_CONCURRENCY_LIMIT_BROADENED",
         ),
+        (
+            HostIoBudgetError::DispatchBudgetExceeded,
+            "HOST_IO_DISPATCH_BUDGET_EXCEEDED",
+        ),
+        (
+            HostIoBudgetError::DispatchUnavailable,
+            "HOST_IO_DISPATCH_UNAVAILABLE",
+        ),
+        (
+            HostIoBudgetError::DispatchStaleEpoch,
+            "HOST_IO_DISPATCH_STALE_EPOCH",
+        ),
     ] {
         assert_eq!(error.code(), code);
         assert_eq!(HostIoBudgetError::from_code(code), Some(error));

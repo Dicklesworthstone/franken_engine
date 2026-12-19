@@ -54,6 +54,9 @@ pub enum HostIoBudgetError {
     RequestSizeOverflow,
     HierarchyDepthExceeded,
     ConcurrencyLimitBroadened,
+    DispatchBudgetExceeded,
+    DispatchUnavailable,
+    DispatchStaleEpoch,
 }
 
 impl HostIoBudgetError {
@@ -68,6 +71,9 @@ impl HostIoBudgetError {
             Self::RequestSizeOverflow => "HOST_IO_REQUEST_SIZE_OVERFLOW",
             Self::HierarchyDepthExceeded => "HOST_IO_BUDGET_DEPTH_EXCEEDED",
             Self::ConcurrencyLimitBroadened => "HOST_IO_CONCURRENCY_LIMIT_BROADENED",
+            Self::DispatchBudgetExceeded => "HOST_IO_DISPATCH_BUDGET_EXCEEDED",
+            Self::DispatchUnavailable => "HOST_IO_DISPATCH_UNAVAILABLE",
+            Self::DispatchStaleEpoch => "HOST_IO_DISPATCH_STALE_EPOCH",
         }
     }
 
@@ -85,6 +91,9 @@ impl HostIoBudgetError {
             Self::RequestSizeOverflow,
             Self::HierarchyDepthExceeded,
             Self::ConcurrencyLimitBroadened,
+            Self::DispatchBudgetExceeded,
+            Self::DispatchUnavailable,
+            Self::DispatchStaleEpoch,
         ]
         .into_iter()
         .find(|error| error.code() == code)

@@ -17,13 +17,18 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
+use frankenengine_extension_host::host_io::budget::HostIoBudgetError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::resource_certificate_consumer::{
-    BudgetEnforcer, EnforcedDimension, EnforcementDecision, EnforcementScope, SharedBudgetEnforcer,
+    BudgetEnforcer, EnforcedDimension, EnforcementDecision, EnforcementScope, MILLIONTHS,
+    SharedBudgetEnforcer,
 };
+use crate::security_epoch::SecurityEpoch;
 
 // ---------------------------------------------------------------------------
 // SchedulerLane — the three priority lanes
@@ -552,6 +557,56 @@ struct CancelLaneLatencyBucketStats {
     max_latency_ticks: u64,
 }
 
+/// A pending provider may outlive the caller's initial epoch check. Check the
+/// same live enforcer at cooperative checkpoints without taking the lane lock.
+#[derive(Debug, Clone)]
+pub(crate) struct DispatchEpoch {
+    enforcer: SharedBudgetEnforcer,
+    epoch: SecurityEpoch,
+    binding: Weak<()>,
+}
+
+impl DispatchEpoch {
+    pub(crate) fn checkpoint(&self) -> Result<(), HostIoBudgetError> {
+        let current = self
+            .enforcer
+            .try_read()
+            .ok_or(HostIoBudgetError::DispatchUnavailable)?;
+        if current.current_epoch != self.epoch || self.binding.strong_count() == 0 {
+            return Err(HostIoBudgetError::DispatchStaleEpoch);
+        }
+        Ok(())
+    }
+}
+
+/// One completion per admitted call, including provider errors and unwinding.
+/// A reentrant provider can be holding the scheduler when the guard drops.
+/// In that case the next admission, batch or event drain reaps the completion.
+#[derive(Debug)]
+pub(crate) struct HostDispatchGuard {
+    scheduler: Arc<Mutex<LaneScheduler>>,
+    task_id: TaskId,
+    finished: Arc<AtomicBool>,
+    pub(crate) watch: DispatchEpoch,
+}
+
+impl Drop for HostDispatchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut scheduler) = self.scheduler.try_lock() {
+            if scheduler
+                .host_dispatches
+                .get(&self.task_id)
+                .is_some_and(|(_, flag)| Arc::ptr_eq(flag, &self.finished))
+            {
+                scheduler.host_dispatches.remove(&self.task_id);
+                scheduler.complete_task(self.task_id, SchedulerLane::Ready);
+            }
+        } else {
+            self.finished.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Prioritized multi-lane task scheduler.
 ///
 /// Dequeue order: all cancel-lane tasks first, then timed-lane tasks
@@ -584,6 +639,16 @@ pub struct LaneScheduler {
     event_counts: BTreeMap<String, u64>,
     /// Resource budget enforcer for task scheduling.
     budget_enforcer: Option<SharedBudgetEnforcer>,
+    /// Dropping the binding invalidates pending checks even if the supervisor
+    /// replaces the entire handle instead of rotating the shared enforcer.
+    budget_binding: Arc<()>,
+    /// Latest logical time supplied by the supervisor. Never consult wall time
+    /// to decide whether pending deadline work takes priority over an effect.
+    current_tick: u64,
+    /// Only a scheduled task can complete, exactly once on its original lane.
+    in_flight: BTreeMap<TaskId, SchedulerLane>,
+    /// At most ready_max_depth live calls. Provider code runs outside the lock.
+    host_dispatches: BTreeMap<TaskId, (String, Arc<AtomicBool>)>,
     /// Extension owner for queued tasks submitted through `submit_for_extension`.
     task_extensions: BTreeMap<TaskId, String>,
     /// Per-extension fairness counters for operator ledgers.
@@ -617,6 +682,10 @@ impl LaneScheduler {
             events: Vec::new(),
             event_counts: BTreeMap::new(),
             budget_enforcer: None,
+            budget_binding: Arc::new(()),
+            current_tick: 0,
+            in_flight: BTreeMap::new(),
+            host_dispatches: BTreeMap::new(),
             task_extensions: BTreeMap::new(),
             extension_fairness: BTreeMap::new(),
             cancel_lane_latency: CancelLaneLatencyStats::default(),
@@ -629,8 +698,165 @@ impl LaneScheduler {
     }
 
     /// Set a shared budget enforcer for task scheduling.
-    pub(crate) fn set_shared_budget_enforcer(&mut self, enforcer: SharedBudgetEnforcer) {
+    pub fn set_shared_budget_enforcer(&mut self, enforcer: SharedBudgetEnforcer) {
         self.budget_enforcer = Some(enforcer);
+        self.budget_binding = Arc::new(());
+    }
+
+    fn reap_host_dispatches(&mut self) {
+        if self.host_dispatches.is_empty() {
+            return;
+        }
+        let finished: Vec<_> = self
+            .host_dispatches
+            .extract_if(.., |_, (_, done)| done.load(Ordering::Acquire))
+            .map(|(id, _)| id)
+            .collect();
+        for id in finished {
+            self.complete_task_at(id, SchedulerLane::Ready, self.current_tick);
+        }
+    }
+
+    /// A synchronous crossing cannot wait for the queue owner or run someone
+    /// else's tasks. Reserve only the next ready slot, or leave all work in
+    /// place and report backpressure before spending the extension's quota.
+    pub(crate) fn admit_host_dispatch(
+        scheduler: &Arc<Mutex<Self>>,
+        extension_id: &str,
+        epoch: SecurityEpoch,
+        trace_id: &str,
+        kind: &'static str,
+    ) -> Result<HostDispatchGuard, HostIoBudgetError> {
+        let mut lanes = scheduler
+            .try_lock()
+            .map_err(|_| HostIoBudgetError::DispatchUnavailable)?;
+        lanes.reap_host_dispatches();
+        let result = lanes.start_host_dispatch(extension_id, epoch, trace_id, kind);
+        if result.is_err() {
+            lanes.record_extension_shed(extension_id, SchedulerLane::Ready);
+        }
+        let (task_id, finished, watch) = result?;
+        Ok(HostDispatchGuard {
+            scheduler: Arc::clone(scheduler),
+            task_id,
+            finished,
+            watch,
+        })
+    }
+
+    fn start_host_dispatch(
+        &mut self,
+        extension_id: &str,
+        epoch: SecurityEpoch,
+        trace_id: &str,
+        kind: &'static str,
+    ) -> Result<(TaskId, Arc<AtomicBool>, DispatchEpoch), HostIoBudgetError> {
+        let now = self.current_tick;
+        if !self.cancel_queue.is_empty()
+            || self
+                .timed_queue
+                .first_key_value()
+                .is_some_and(|(&due, _)| due <= now)
+            || !self.ready_queue.is_empty()
+            || self.host_dispatches.len() >= self.config.ready_max_depth
+        {
+            return Err(HostIoBudgetError::DispatchUnavailable);
+        }
+        let label = TaskLabel {
+            lane: SchedulerLane::Ready,
+            task_type: TaskType::ExtensionDispatch,
+            trace_id: trace_id.to_owned(),
+            priority_sub_band: 0,
+        };
+        self.validate_submission(&label)
+            .map_err(|_| HostIoBudgetError::DispatchUnavailable)?;
+        let enforcer = self
+            .budget_enforcer
+            .clone()
+            .ok_or(HostIoBudgetError::DispatchUnavailable)?;
+        let mut budget = enforcer
+            .try_write()
+            .ok_or(HostIoBudgetError::DispatchUnavailable)?;
+        if budget.current_epoch != epoch {
+            return Err(HostIoBudgetError::DispatchStaleEpoch);
+        }
+        // A live provider requires a recorded decision. Reserve space for
+        // submit, throttle, schedule and completion until the supervisor drains.
+        if !budget.policy.fail_closed_on_missing
+            || !budget
+                .policy
+                .should_enforce(EnforcedDimension::HostcallCount)
+            || !budget
+                .policy
+                .should_enforce(EnforcedDimension::IoOperationCount)
+            || budget.policy.max_receipts == 0
+            || self
+                .events
+                .len()
+                .saturating_add(self.host_dispatches.len())
+                .saturating_add(4)
+                > budget.policy.max_receipts.saturating_mul(4)
+        {
+            return Err(HostIoBudgetError::DispatchUnavailable);
+        }
+        // Certificate counts are fixed-point. Cx separately charges its
+        // configured time cost. A poll of the same call never spends another unit.
+        let charges = [
+            (EnforcedDimension::HostcallCount, MILLIONTHS as i64),
+            (EnforcedDimension::IoOperationCount, MILLIONTHS as i64),
+        ];
+        if self
+            .host_dispatches
+            .values()
+            .any(|(owner, _)| owner == extension_id)
+            && matches!(
+                budget.compute_decision(extension_id, &charges),
+                EnforcementDecision::Throttle { .. }
+            )
+        {
+            return Err(HostIoBudgetError::TooManyInFlight);
+        }
+        let receipt = budget.enforce(
+            extension_id,
+            EnforcementScope::HostcallInvocation {
+                hostcall_id: format!("{trace_id}:{}:{kind}", self.next_task_id),
+            },
+            &charges,
+        );
+        drop(budget);
+        let throttled = match receipt.decision {
+            EnforcementDecision::Reject { .. } => {
+                return Err(HostIoBudgetError::DispatchBudgetExceeded);
+            }
+            EnforcementDecision::Throttle { .. } => true,
+            EnforcementDecision::Allow => false,
+        };
+        let id = self
+            .submit_admitted(
+                extension_id,
+                label,
+                now,
+                &receipt.receipt_id,
+                now,
+                throttled,
+            )
+            .map_err(|_| HostIoBudgetError::DispatchUnavailable)?;
+        let batch = self.schedule_batch(1, now);
+        if batch.len() != 1 || batch[0].task_id != id {
+            return Err(HostIoBudgetError::DispatchUnavailable);
+        }
+        let finished = Arc::new(AtomicBool::new(false));
+        self.host_dispatches
+            .insert(id, (extension_id.to_owned(), Arc::clone(&finished)));
+        Ok((
+            id,
+            finished,
+            DispatchEpoch {
+                enforcer,
+                epoch,
+                binding: Arc::downgrade(&self.budget_binding),
+            },
+        ))
     }
 
     fn validate_submission(&self, label: &TaskLabel) -> Result<(), LaneError> {
@@ -680,6 +906,7 @@ impl LaneScheduler {
         self.validate_submission(&label)?;
 
         let task_id = self.allocate_task_id()?;
+        self.current_tick = self.current_tick.max(current_ticks);
 
         let task = ScheduledTask {
             task_id,
@@ -768,6 +995,28 @@ impl LaneScheduler {
                 }
             };
 
+        self.submit_admitted(
+            extension_id,
+            label,
+            deadline_tick,
+            payload_id,
+            current_ticks,
+            throttled,
+        )
+    }
+
+    // Both scheduler-time and live effect charges are settled before this
+    // point. Never debit the same task again when inserting it into the lane.
+    fn submit_admitted(
+        &mut self,
+        extension_id: &str,
+        label: TaskLabel,
+        deadline_tick: u64,
+        payload_id: &str,
+        current_ticks: u64,
+        throttled: bool,
+    ) -> Result<TaskId, LaneError> {
+        let lane = label.lane;
         let task_id = match self.submit(label.clone(), deadline_tick, payload_id, current_ticks) {
             Ok(task_id) => task_id,
             Err(err) => {
@@ -853,6 +1102,8 @@ impl LaneScheduler {
     /// anti-starvation may schedule additional ready tasks to ensure minimum
     /// throughput. A zero batch size schedules no tasks.
     pub fn schedule_batch(&mut self, batch_size: usize, current_ticks: u64) -> Vec<ScheduledTask> {
+        self.current_tick = self.current_tick.max(current_ticks);
+        self.reap_host_dispatches();
         let mut batch = Vec::with_capacity(batch_size);
 
         // 1. Cancel lane: take all available (up to batch size).
@@ -945,7 +1196,8 @@ impl LaneScheduler {
         batch
     }
 
-    /// Mark a task as completed.
+    /// Mark a scheduled task as completed. Duplicate, unknown, wrong-lane
+    /// and still provider-owned completions have no effect.
     pub fn complete_task(&mut self, task_id: TaskId, lane: SchedulerLane) {
         self.record_completion(task_id, lane, None);
     }
@@ -961,6 +1213,15 @@ impl LaneScheduler {
         lane: SchedulerLane,
         current_ticks: Option<u64>,
     ) {
+        if self.in_flight.get(&task_id) != Some(&lane)
+            || self.host_dispatches.contains_key(&task_id)
+        {
+            return;
+        }
+        self.in_flight.remove(&task_id);
+        if let Some(tick) = current_ticks {
+            self.current_tick = self.current_tick.max(tick);
+        }
         let scheduled_cancel = if lane == SchedulerLane::Cancel {
             self.cancel_lane_latency.scheduled_tasks.remove(&task_id)
         } else {
@@ -1009,6 +1270,7 @@ impl LaneScheduler {
 
     /// Drain accumulated events.
     pub fn drain_events(&mut self) -> Vec<SchedulerEvent> {
+        self.reap_host_dispatches();
         std::mem::take(&mut self.events)
     }
 
@@ -1225,6 +1487,7 @@ impl LaneScheduler {
     }
 
     fn record_schedule(&mut self, task: &ScheduledTask, current_ticks: u64) {
+        self.in_flight.insert(task.task_id, task.label.lane);
         if let Some(m) = self.metrics.get_mut(&task.label.lane.to_string()) {
             m.tasks_scheduled += 1;
         }
@@ -4316,6 +4579,198 @@ mod tests {
 
     fn admission_enforcer(extension_id: &str, time_bound: i64) -> BudgetEnforcer {
         admission_enforcer_for(&[(extension_id, time_bound)])
+    }
+
+    fn host_lanes() -> (Arc<Mutex<LaneScheduler>>, SharedBudgetEnforcer) {
+        let mut budget = admission_enforcer_for(&[("a", 100), ("b", 100)]);
+        for tenant in ["a", "b"] {
+            let mut cert = budget.extensions[tenant]
+                .active_certificate
+                .clone()
+                .unwrap();
+            cert.bounds[1].upper_bound_millionths = 2_000_000;
+            cert.bounds.push(ExtractedBound {
+                dimension: EnforcedDimension::IoOperationCount,
+                upper_bound_millionths: 2_000_000,
+                is_tight: true,
+                confidence_millionths: 1_000_000,
+            });
+            budget.install_certificate(tenant, cert).unwrap();
+        }
+        let shared = SharedBudgetEnforcer::new(budget);
+        let mut lanes = LaneScheduler::new(LaneConfig::default());
+        lanes.set_shared_budget_enforcer(shared.clone());
+        (Arc::new(Mutex::new(lanes)), shared)
+    }
+
+    fn dispatch(
+        scheduler: &Arc<Mutex<LaneScheduler>>,
+        tenant: &str,
+    ) -> Result<HostDispatchGuard, HostIoBudgetError> {
+        LaneScheduler::admit_host_dispatch(
+            scheduler,
+            tenant,
+            SecurityEpoch::from_raw(1),
+            "trace",
+            "fs_read",
+        )
+    }
+
+    #[test]
+    fn host_dispatch_preserves_cancel_deadline_and_ready_priority_before_charging() {
+        let (scheduler, shared) = host_lanes();
+        let (cancel, timed, ready) = {
+            let mut lanes = scheduler.lock().unwrap();
+            let ready = lanes.submit(ready_label("prior"), 0, "work", 10).unwrap();
+            let timed = lanes.submit(timed_label("due"), 11, "due", 10).unwrap();
+            let cancel = lanes
+                .submit(cancel_label("cancel"), 0, "cleanup", 11)
+                .unwrap();
+            (cancel, timed, ready)
+        };
+        assert_eq!(
+            dispatch(&scheduler, "a").unwrap_err(),
+            HostIoBudgetError::DispatchUnavailable
+        );
+        let mut lanes = scheduler.lock().unwrap();
+        let batch = lanes.schedule_batch(3, 11);
+        assert_eq!(
+            batch.iter().map(|t| t.task_id).collect::<Vec<_>>(),
+            [cancel, timed, ready]
+        );
+        for task in batch {
+            lanes.complete_task_at(task.task_id, task.label.lane, 12);
+            lanes.complete_task_at(task.task_id, task.label.lane, 99);
+        }
+        assert_eq!(lanes.event_counts()["complete"], 3);
+        assert_eq!(lanes.current_tick, 12);
+        let later = lanes.submit(timed_label("later"), 20, "later", 12).unwrap();
+        drop(lanes);
+        assert_eq!(shared.read().decision_sequence(), 0);
+        drop(dispatch(&scheduler, "a").unwrap());
+        assert!(scheduler.lock().unwrap().schedule_batch(1, 19).is_empty());
+        scheduler.lock().unwrap().schedule_batch(0, 20);
+        assert_eq!(
+            dispatch(&scheduler, "a").unwrap_err(),
+            HostIoBudgetError::DispatchUnavailable
+        );
+        assert_eq!(shared.read().decision_sequence(), 1);
+        let mut lanes = scheduler.lock().unwrap();
+        assert_eq!(lanes.schedule_batch(1, 20)[0].task_id, later);
+        lanes.complete_task(later, SchedulerLane::Ready);
+        assert_eq!(lanes.lane_metrics()["timed"].tasks_completed, 1);
+        lanes.complete_task(later, SchedulerLane::Timed);
+        assert_eq!(lanes.lane_metrics()["timed"].tasks_completed, 2);
+    }
+
+    #[test]
+    fn host_dispatch_throttle_reentry_and_deferred_completion_are_tenant_local() {
+        let (scheduler, shared) = host_lanes();
+        let first = dispatch(&scheduler, "a").unwrap();
+        assert_eq!(
+            dispatch(&scheduler, "a").unwrap_err(),
+            HostIoBudgetError::TooManyInFlight
+        );
+        let other = dispatch(&scheduler, "b").unwrap();
+        assert_eq!(shared.read().decision_sequence(), 2);
+        let mut lanes = scheduler.lock().unwrap();
+        lanes.complete_task(TaskId(1), SchedulerLane::Ready);
+        assert_eq!(lanes.lane_metrics()["ready"].tasks_completed, 0);
+        assert_eq!(
+            dispatch(&scheduler, "b").unwrap_err(),
+            HostIoBudgetError::DispatchUnavailable
+        );
+        drop(first);
+        let events = lanes.drain_events();
+        assert_eq!(events.iter().filter(|e| e.event == "complete").count(), 1);
+        lanes.complete_task(TaskId(1), SchedulerLane::Ready);
+        assert!(lanes.drain_events().is_empty());
+        drop(lanes);
+        drop(dispatch(&scheduler, "a").unwrap());
+        drop(other);
+        assert_eq!(
+            dispatch(&scheduler, "a").unwrap_err(),
+            HostIoBudgetError::DispatchBudgetExceeded
+        );
+        let lanes = scheduler.lock().unwrap();
+        assert!(lanes.in_flight.is_empty());
+        assert!(lanes.host_dispatches.is_empty());
+        assert_eq!(lanes.event_counts()["submit_throttled"], 1);
+        assert_eq!(lanes.lane_metrics()["ready"].tasks_completed, 3);
+        assert_eq!(shared.read().decision_sequence(), 4);
+    }
+
+    #[test]
+    fn host_dispatch_refuses_open_policy_and_invalidates_replaced_bindings() {
+        let (scheduler, shared) = host_lanes();
+        shared.write().policy.fail_closed_on_missing = false;
+        assert_eq!(
+            dispatch(&scheduler, "missing").unwrap_err(),
+            HostIoBudgetError::DispatchUnavailable
+        );
+        shared.write().policy.fail_closed_on_missing = true;
+        shared
+            .write()
+            .policy
+            .enforced_dimensions
+            .insert(EnforcedDimension::Time);
+        assert_eq!(
+            dispatch(&scheduler, "a").unwrap_err(),
+            HostIoBudgetError::DispatchUnavailable
+        );
+        shared.write().policy.enforced_dimensions.clear();
+        let live = dispatch(&scheduler, "a").unwrap();
+        scheduler
+            .lock()
+            .unwrap()
+            .set_budget_enforcer(admission_enforcer("a", 100));
+        assert_eq!(
+            live.watch.checkpoint(),
+            Err(HostIoBudgetError::DispatchStaleEpoch)
+        );
+        drop(live);
+        assert_eq!(shared.read().decision_sequence(), 1);
+        assert_eq!(
+            scheduler.lock().unwrap().lane_metrics()["ready"].tasks_completed,
+            1
+        );
+    }
+
+    #[test]
+    fn host_dispatch_rejects_unavailable_evidence_stale_and_poisoned_authority() {
+        let (scheduler, shared) = host_lanes();
+        let unavailable = HostIoBudgetError::DispatchUnavailable;
+        let mut budget = shared.write();
+        assert_eq!(dispatch(&scheduler, "a").unwrap_err(), unavailable);
+        budget.policy.max_receipts = 0;
+        drop(budget);
+        assert_eq!(dispatch(&scheduler, "a").unwrap_err(), unavailable);
+        shared.write().policy.max_receipts = 32;
+        assert_eq!(shared.read().decision_sequence(), 0);
+        let live = dispatch(&scheduler, "a").unwrap();
+        live.watch.checkpoint().unwrap();
+        shared.write().current_epoch = SecurityEpoch::from_raw(2);
+        assert_eq!(
+            live.watch.checkpoint(),
+            Err(HostIoBudgetError::DispatchStaleEpoch)
+        );
+        assert_eq!(
+            dispatch(&scheduler, "b").unwrap_err(),
+            HostIoBudgetError::DispatchStaleEpoch
+        );
+        drop(live);
+        assert_eq!(shared.read().decision_sequence(), 1);
+        let poisoned = shared.clone();
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = poisoned.write();
+                panic!("simulated supervisor failure");
+            })
+            .join()
+            .is_err()
+        );
+        assert_eq!(dispatch(&scheduler, "b").unwrap_err(), unavailable);
+        assert_eq!(shared.read().decision_sequence(), 1);
     }
 
     #[test]

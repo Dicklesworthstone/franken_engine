@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
@@ -112,6 +112,7 @@ use crate::saga_orchestrator::{
     SagaError, SagaOrchestrator, SagaType, eviction_saga_steps, quarantine_saga_steps,
     revocation_saga_steps,
 };
+use crate::scheduler_lane::{DispatchEpoch, HostDispatchGuard, LaneScheduler};
 use crate::security_epoch::SecurityEpoch;
 use crate::self_replacement::{ReplacementReceipt, SelfReplacementError};
 use crate::signature_preimage::VerificationKey;
@@ -138,6 +139,7 @@ use crate::typed_persistence_models::{
 use frankenengine_extension_host::host_effect_journal::{
     HostEffectJournalAttemptRecord, HostEffectJournalEntry, InMemoryHostEffectJournal,
 };
+use frankenengine_extension_host::host_io::budget::HostIoBudgetError;
 use frankenengine_extension_host::host_io::{
     HostIoCapability, HostIoControl, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
     HostIoProvider, HostIoRecorder, HostIoRequest, UnrestrictedHostIoControl,
@@ -207,12 +209,60 @@ fn runtime_capability_for_host_io(capability: HostIoCapability) -> RuntimeCapabi
     }
 }
 
+/// Bound once per attempt from the validated package. Only live provider
+/// crossings reach this gate, after journal reservation and cell authorization.
+#[derive(Debug, Clone)]
+struct CellHostDispatch {
+    scheduler: Option<Arc<Mutex<LaneScheduler>>>,
+    certified_limit: Option<u64>,
+    extension_id: Arc<str>,
+}
+
+impl CellHostDispatch {
+    fn admit(
+        &self,
+        permit: &CellExecutionPermit,
+        kind: &'static str,
+        sequence: u64,
+    ) -> Result<Option<HostDispatchGuard>, HostIoBudgetError> {
+        // The per-execution Cx already numbers I/O and process attempts
+        // together from one. Reuse its order, including for zero-cost calls.
+        if self.certified_limit.is_some_and(|limit| sequence > limit) {
+            return Err(HostIoBudgetError::DispatchBudgetExceeded);
+        }
+        let Some(scheduler) = &self.scheduler else {
+            return Ok(None);
+        };
+        LaneScheduler::admit_host_dispatch(
+            scheduler,
+            &self.extension_id,
+            permit.policy_epoch(),
+            permit.cell_id(),
+            kind,
+        )
+        .map(Some)
+    }
+
+    fn io_denial(error: HostIoBudgetError) -> HostIoError {
+        HostIoError::Denied {
+            reason: error.code().to_owned(),
+        }
+    }
+
+    fn process_denial(error: HostIoBudgetError) -> ProcessSpawnError {
+        ProcessSpawnError::Denied {
+            reason: error.code().to_owned(),
+        }
+    }
+}
+
 /// Tier-I adapter that makes the sealed cell permit a mandatory predecessor
 /// of every real filesystem/network provider call.
 #[derive(Debug)]
 struct CellAuthorizedHostIoProvider {
     provider: Arc<dyn HostIoProvider>,
     permit: CellExecutionPermit,
+    dispatch: Option<CellHostDispatch>,
     cx_gate: Arc<CxEffectGate>,
     effect_cost_ms: u64,
 }
@@ -221,12 +271,14 @@ impl CellAuthorizedHostIoProvider {
     fn new(
         provider: Arc<dyn HostIoProvider>,
         permit: CellExecutionPermit,
+        dispatch: Option<CellHostDispatch>,
         cx_gate: Arc<CxEffectGate>,
         effect_cost_ms: u64,
     ) -> Self {
         Self {
             provider,
             permit,
+            dispatch,
             cx_gate,
             effect_cost_ms,
         }
@@ -241,6 +293,7 @@ struct CellHostIoControl {
     cancellation_token: CancellationToken,
     cx_gate: Arc<CxEffectGate>,
     upstream: Arc<dyn HostIoControl>,
+    dispatch_epoch: Option<DispatchEpoch>,
 }
 
 impl HostIoControl for CellHostIoControl {
@@ -252,6 +305,9 @@ impl HostIoControl for CellHostIoControl {
             });
         }
         HostIoControl::checkpoint(self.cx_gate.as_ref())?;
+        if let Some(watch) = &self.dispatch_epoch {
+            watch.checkpoint().map_err(CellHostDispatch::io_denial)?;
+        }
         self.upstream.checkpoint()
     }
 }
@@ -281,16 +337,18 @@ impl HostIoProvider for CellAuthorizedHostIoProvider {
         granted: &[HostIoCapability],
         control: Arc<dyn HostIoControl>,
     ) -> HostIoOutcome {
-        let control = Arc::new(CellHostIoControl {
+        let mut control = CellHostIoControl {
             cancellation_token: self.permit.cancellation_token().clone(),
             cx_gate: Arc::clone(&self.cx_gate),
             upstream: control,
-        });
+            dispatch_epoch: None,
+        };
         if self.permit.cancellation_token().is_cancelled() {
             self.cx_gate.cancel();
         }
         control.upstream.checkpoint()?;
-        self.cx_gate
+        let receipt = self
+            .cx_gate
             .admit_host_io(request.kind(), self.effect_cost_ms)
             .map_err(|error| error.into_host_io_error())?;
         control.checkpoint()?;
@@ -306,8 +364,30 @@ impl HostIoProvider for CellAuthorizedHostIoProvider {
             .map_err(|error| HostIoError::Denied {
                 reason: format!("cell execution authority refused provider dispatch: {error}"),
             })?;
-        let outcome = self.provider.perform_controlled(request, granted, control);
-        let classification = if outcome.is_ok() {
+        let mut handed_off = false;
+        let outcome = (|| {
+            let _guard = if let Some(dispatch) = &self.dispatch {
+                if !granted.contains(&request.required_capability()) {
+                    return Err(HostIoError::CapabilityMissing {
+                        capability: request.required_capability(),
+                    });
+                }
+                let guard = dispatch
+                    .admit(&self.permit, request.kind(), receipt.sequence)
+                    .map_err(CellHostDispatch::io_denial)?;
+                control.dispatch_epoch = guard.as_ref().map(|g| g.watch.clone());
+                control.checkpoint()?;
+                guard
+            } else {
+                None
+            };
+            handed_off = true;
+            self.provider
+                .perform_controlled(request, granted, Arc::new(control))
+        })();
+        let classification = if !handed_off {
+            "admission_refused"
+        } else if outcome.is_ok() {
             "provider_succeeded"
         } else {
             "provider_failed"
@@ -497,6 +577,7 @@ struct CellAuthorizedProcessSpawnProvider {
     provider: Arc<dyn ProcessSpawnProvider>,
     permit: CellExecutionPermit,
     authority: ProcessSpawnAttemptAuthority,
+    dispatch: Option<CellHostDispatch>,
     cx_gate: Arc<CxEffectGate>,
     effect_cost_ms: u64,
 }
@@ -506,6 +587,7 @@ impl CellAuthorizedProcessSpawnProvider {
         provider: Arc<dyn ProcessSpawnProvider>,
         permit: CellExecutionPermit,
         authority: ProcessSpawnAttemptAuthority,
+        dispatch: Option<CellHostDispatch>,
         cx_gate: Arc<CxEffectGate>,
         effect_cost_ms: u64,
     ) -> Self {
@@ -513,6 +595,7 @@ impl CellAuthorizedProcessSpawnProvider {
             provider,
             permit,
             authority,
+            dispatch,
             cx_gate,
             effect_cost_ms,
         }
@@ -531,6 +614,7 @@ struct CellProcessSpawnControl {
     authority: ProcessSpawnAttemptAuthority,
     cx_gate: Arc<CxEffectGate>,
     upstream: Arc<dyn ProcessSpawnControl>,
+    dispatch_epoch: Option<DispatchEpoch>,
 }
 
 impl ProcessSpawnControl for CellProcessSpawnControl {
@@ -545,6 +629,11 @@ impl ProcessSpawnControl for CellProcessSpawnControl {
             });
         }
         ProcessSpawnControl::checkpoint(self.cx_gate.as_ref())?;
+        if let Some(watch) = &self.dispatch_epoch {
+            watch
+                .checkpoint()
+                .map_err(CellHostDispatch::process_denial)?;
+        }
         self.upstream.checkpoint()
     }
 }
@@ -584,12 +673,13 @@ impl ProcessSpawnProvider for CellAuthorizedProcessSpawnProvider {
         control: Arc<dyn ProcessSpawnControl>,
     ) -> ProcessSpawnOutcome {
         self.provider.preflight_request(request)?;
-        let control = Arc::new(CellProcessSpawnControl {
+        let mut control = CellProcessSpawnControl {
             permit: self.permit.clone(),
             authority: self.authority.clone(),
             cx_gate: Arc::clone(&self.cx_gate),
             upstream: control,
-        });
+            dispatch_epoch: None,
+        };
         self.authority
             .ensure_current()
             .map_err(ProcessSpawnAttemptError::provider_error)?;
@@ -597,7 +687,8 @@ impl ProcessSpawnProvider for CellAuthorizedProcessSpawnProvider {
             self.cx_gate.cancel();
         }
         control.upstream.checkpoint()?;
-        self.cx_gate
+        let receipt = self
+            .cx_gate
             .admit_process_spawn(request.kind(), self.effect_cost_ms)
             .map_err(|error| error.into_process_spawn_error())?;
         control.checkpoint()?;
@@ -610,8 +701,30 @@ impl ProcessSpawnProvider for CellAuthorizedProcessSpawnProvider {
                 RuntimeCapability::ProcessSpawn,
             )
             .map_err(Self::denied)?;
-        let outcome = self.provider.perform_controlled(request, granted, control);
-        let classification = if outcome.is_ok() {
+        let mut handed_off = false;
+        let outcome = (|| {
+            let _guard = if let Some(dispatch) = &self.dispatch {
+                if !granted.contains(&request.required_capability()) {
+                    return Err(ProcessSpawnError::CapabilityMissing {
+                        capability: request.required_capability(),
+                    });
+                }
+                let guard = dispatch
+                    .admit(&self.permit, request.kind(), receipt.sequence)
+                    .map_err(CellHostDispatch::process_denial)?;
+                control.dispatch_epoch = guard.as_ref().map(|g| g.watch.clone());
+                control.checkpoint()?;
+                guard
+            } else {
+                None
+            };
+            handed_off = true;
+            self.provider
+                .perform_controlled(request, granted, Arc::new(control))
+        })();
+        let classification = if !handed_off {
+            "admission_refused"
+        } else if outcome.is_ok() {
             "provider_succeeded"
         } else {
             "provider_failed"
@@ -2640,6 +2753,7 @@ pub struct ExecutionOrchestrator {
     /// Per-effect control-plane budget cost (ms) charged to the threaded `Cx`
     /// gate at each admitted `HostIo` / `ProcessSpawn` boundary.
     host_effect_cx_cost_ms: u64,
+    host_dispatch_scheduler: Option<Arc<Mutex<LaneScheduler>>>,
     /// Structured `Cx` effect receipts emitted during the most recent attempt
     /// (retained on both `Ok` and `Err` outcomes for failure diagnostics).
     last_cx_effect_receipts: Vec<EffectControlReceipt>,
@@ -3014,6 +3128,7 @@ impl ExecutionOrchestrator {
             cancellation_token: None,
             host_effect_cx_budget_ms: None,
             host_effect_cx_cost_ms: 1,
+            host_dispatch_scheduler: None,
             last_cx_effect_receipts: Vec::new(),
             data_contract_ingress: None,
             data_contract_flow_events: Vec::new(),
@@ -3157,7 +3272,7 @@ impl ExecutionOrchestrator {
     /// When installed, `execute` verifies certificate integrity, consumes it
     /// through [`ResourceConsumer::with_defaults`], fails closed if uncertified
     /// or denied by mandatory subsystems (`Scheduler`/`GarbageCollector`),
-    /// monotonically narrows the cell's instruction/memory budgets, gates
+    /// narrows the cell's instruction, memory and live host effect budgets, gates
     /// Compact Tier-1 specialization, and records certificate + manifest
     /// metadata into the signed evidence chain.
     pub fn set_aara_resource_certificate(&mut self, certificate: ResourceCertificate) {
@@ -4458,6 +4573,21 @@ impl ExecutionOrchestrator {
         self.cancellation_token = Some(cancellation_token);
     }
 
+    /// Require synchronous ready-lane admission for every live host I/O or
+    /// process call. Share the scheduler across tenants and restarts. Install
+    /// its enforcer first and rotate epochs through the shared enforcer handle.
+    /// One dispatch spends one HostcallCount and one IoOperationCount (each
+    /// 1,000,000 fixed-point units). Cx costs and provider limits still apply.
+    /// The supervisor advances logical time via the scheduler and drains its
+    /// events. Admission requires fail-closed missing-certificate policy, both
+    /// count dimensions and nonzero receipt retention. Missing capacity fails
+    /// closed without waiting. An admitted attempt stays spent on failure or
+    /// cancellation, even if a nested provider's own limit refuses it.
+    /// Replay and compensating process cleanup do not consume guest quota.
+    pub fn set_host_dispatch_scheduler(&mut self, scheduler: Arc<Mutex<LaneScheduler>>) {
+        self.host_dispatch_scheduler = Some(scheduler);
+    }
+
     /// Configure an explicit control-plane `Cx` budget (in milliseconds) and
     /// per-effect cost threaded from `ExecutionOrchestrator` across every
     /// `HostIo` and `ProcessSpawn` boundary (`Plan §8.4.3` Invariant #1).
@@ -5198,10 +5328,21 @@ impl ExecutionOrchestrator {
                 })?;
             }
             let execution = match cell.run_interpreter(|permit| {
+                let certified_limit = aara_enforced_budgets
+                    .as_ref()
+                    .and_then(|b| b.host_dispatch_limit);
+                let dispatch = (self.host_dispatch_scheduler.is_some()
+                    || certified_limit.is_some())
+                .then(|| CellHostDispatch {
+                    scheduler: self.host_dispatch_scheduler.clone(),
+                    certified_limit,
+                    extension_id: Arc::from(package.extension_id.as_str()),
+                });
                 let host_io = self.host_io.clone().map(|provider| {
                     Arc::new(CellAuthorizedHostIoProvider::new(
                         provider,
                         permit.clone(),
+                        dispatch.clone(),
                         Arc::clone(&cx_effect_gate),
                         host_effect_cx_cost_ms,
                     )) as Arc<dyn HostIoProvider>
@@ -5214,6 +5355,7 @@ impl ExecutionOrchestrator {
                             provider,
                             permit.clone(),
                             authority,
+                            dispatch,
                             Arc::clone(&cx_effect_gate),
                             host_effect_cx_cost_ms,
                         )) as Arc<dyn ProcessSpawnProvider>
@@ -7801,6 +7943,9 @@ impl ExecutionOrchestrator {
                 "aara_enforced_memory_budget_bytes".to_string(),
                 aara.memory_budget_bytes.to_string(),
             );
+            if let Some(limit) = aara.host_dispatch_limit {
+                builder = builder.meta("aara_host_dispatch_limit".to_string(), limit.to_string());
+            }
             builder = builder.meta(
                 "aara_specializer_admitted".to_string(),
                 aara.specializer_admitted.to_string(),
@@ -9356,6 +9501,7 @@ mod tests {
             let wrapped = CellAuthorizedHostIoProvider::new(
                 Arc::new(snapshot),
                 permit.clone(),
+                None,
                 Arc::clone(&gate),
                 1,
             );
@@ -9369,6 +9515,7 @@ mod tests {
             let without_network = CellAuthorizedHostIoProvider::new(
                 Arc::new(DenyAllHostIo),
                 permit.clone(),
+                None,
                 Arc::clone(&gate),
                 1,
             );
@@ -10040,6 +10187,478 @@ mod tests {
             assert!(orch.last_failed_host_effect_journal_records().is_empty());
             assert!(orch.last_failed_trace_id().is_none());
         }
+    }
+
+    fn dispatch_scheduler() -> (
+        Arc<Mutex<LaneScheduler>>,
+        crate::resource_certificate_consumer::SharedBudgetEnforcer,
+    ) {
+        use crate::resource_certificate_consumer::{
+            BudgetEnforcementPolicy, BudgetEnforcer, CertificateDigest, CertificateVerdict,
+            EnforcedDimension, ExtractedBound, SharedBudgetEnforcer,
+        };
+        let epoch = SecurityEpoch::from_raw(1);
+        let mut budget = BudgetEnforcer::new(BudgetEnforcementPolicy::default(), epoch);
+        for (tenant, calls, io) in [("tenant-a", 2, 1), ("tenant-b", 1, 2)] {
+            budget
+                .install_certificate(
+                    tenant,
+                    CertificateDigest {
+                        certificate_id: format!("cert-{tenant}"),
+                        region_id: "r1".into(),
+                        epoch,
+                        verdict: CertificateVerdict::Certified,
+                        bounds: [
+                            (EnforcedDimension::HostcallCount, calls),
+                            (EnforcedDimension::IoOperationCount, io),
+                        ]
+                        .into_iter()
+                        .map(|(dimension, count)| ExtractedBound {
+                            dimension,
+                            upper_bound_millionths: count * 1_000_000,
+                            is_tight: true,
+                            confidence_millionths: 1_000_000,
+                        })
+                        .collect(),
+                        abstention_count: 0,
+                        min_confidence_millionths: 1_000_000,
+                    },
+                )
+                .unwrap();
+        }
+        let shared = SharedBudgetEnforcer::new(budget);
+        let mut scheduler = LaneScheduler::new(crate::scheduler_lane::LaneConfig::default());
+        scheduler.set_shared_budget_enforcer(shared.clone());
+        (Arc::new(Mutex::new(scheduler)), shared)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_dispatch_enforces_verified_counts_without_a_supervisor_or_clock_cost() {
+        use crate::aara_resource_certificate::{
+            CertificateInput, EffectSummary, ResourceBound, ResourceDimension,
+        };
+        use frankenengine_extension_host::host_io::SandboxedHostIo;
+
+        for (calls, io, expected) in [
+            (0, 3_000_000, 0),
+            (3_000_000, 999_999, 0),
+            (1_999_999, 2_000_000, 1),
+            (3_000_000, 1_000_000, 1),
+            (2_000_000, 2_000_000, 2),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut package = package_with_source(
+                "const fs = require('fs'); fs.writeFileSync('one', 'a'); fs.writeFileSync('two', 'b');",
+            );
+            package.capabilities.push("fs_write".into());
+            let region_id = format!("ext:{}", package.extension_id);
+            let certificate = ResourceCertificate::new(CertificateInput {
+                certificate_id: "cert-host".into(),
+                effect_summary: EffectSummary::build(&region_id, vec![], vec![]),
+                region_id,
+                epoch: SecurityEpoch::from_raw(1),
+                bounds: [
+                    (ResourceDimension::HostcallCount, calls),
+                    (ResourceDimension::IoOperationCount, io),
+                ]
+                .into_iter()
+                .map(|(dimension, upper_bound_millionths)| ResourceBound {
+                    dimension,
+                    upper_bound_millionths,
+                    is_tight: true,
+                    confidence_millionths: 1_000_000,
+                })
+                .collect(),
+                assumptions: vec![],
+                abstention_points: vec![],
+                potentials: vec![],
+            });
+            let mut orch = ExecutionOrchestrator::with_defaults();
+            orch.set_aara_resource_certificate(certificate);
+            orch.set_host_effect_cx_budget(100, 0);
+            orch.set_host_io_with_journal(
+                Arc::new(SandboxedHostIo::with_root(root.path()).unwrap()),
+                Arc::new(InMemoryHostEffectJournal::recording()),
+            );
+            let result = orch.execute(&package);
+            if expected == 2 {
+                assert_eq!(result.unwrap().host_effect_journal.len(), 2);
+            } else {
+                assert_successful_post_cell_cleanup(&result.unwrap_err());
+                let journal = orch.last_failed_host_effect_journal();
+                assert_eq!(journal.len(), expected + 1);
+                assert!(
+                    matches!(&journal[expected], HostEffectJournalEntry::HostIo {
+                    outcome: Err(HostIoError::Denied { reason }), ..
+                } if reason == "HOST_IO_DISPATCH_BUDGET_EXCEEDED")
+                );
+            }
+            assert_eq!(root.path().join("one").exists(), expected >= 1);
+            assert_eq!(root.path().join("two").exists(), expected == 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_dispatch_cancel_during_pending_io_leaves_other_tenant_runnable() {
+        use frankenengine_extension_host::host_io::{InMemoryHostIoTranscript, SandboxedHostIo};
+        use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+        // Hold one live write immediately before service. Never hold a lane
+        // or certificate lock across a callback, even for the final credit.
+        #[derive(Debug)]
+        struct PendingWrite {
+            provider: SandboxedHostIo,
+            admitted: SyncSender<()>,
+            resume: Mutex<Receiver<()>>,
+        }
+        impl HostIoProvider for PendingWrite {
+            fn name(&self) -> &str {
+                self.provider.name()
+            }
+            fn filesystem_exception_provenance(&self) -> HostIoExceptionProvenance {
+                self.provider.filesystem_exception_provenance()
+            }
+            fn perform(&self, _: &HostIoRequest, _: &[HostIoCapability]) -> HostIoOutcome {
+                panic!("missing live control")
+            }
+            fn perform_controlled(
+                &self,
+                request: &HostIoRequest,
+                granted: &[HostIoCapability],
+                control: Arc<dyn HostIoControl>,
+            ) -> HostIoOutcome {
+                self.admitted.try_send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+                control.checkpoint()?;
+                self.provider.perform_controlled(request, granted, control)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (scheduler, shared) = dispatch_scheduler();
+        let (admitted, ready) = sync_channel(1);
+        let (resume, waiting) = sync_channel(1);
+        let provider = PendingWrite {
+            provider: SandboxedHostIo::with_root(root.path()).unwrap(),
+            admitted,
+            resume: Mutex::new(waiting),
+        };
+        let token = CancellationToken::new();
+        let supervisor = token.clone();
+        let pending_scheduler = scheduler.clone();
+        let worker = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let mut orch = ExecutionOrchestrator::with_defaults();
+                orch.set_host_dispatch_scheduler(pending_scheduler);
+                orch.set_cancellation_token(token);
+                orch.set_host_io(
+                    Arc::new(provider),
+                    Some(Arc::new(InMemoryHostIoTranscript::recording())),
+                );
+                let mut a = package_with_source("require('fs').writeFileSync('pending', 'a');");
+                a.capabilities.push("fs_write".into());
+                a.extension_id = "tenant-a".into();
+                let error = orch
+                    .execute(&a)
+                    .expect_err("supervisor cancelled pending write");
+                assert_successful_post_cell_cleanup(&error);
+            })
+            .unwrap();
+        ready.recv_timeout(Duration::from_secs(30)).unwrap();
+        let mut other = ExecutionOrchestrator::with_defaults();
+        other.set_host_dispatch_scheduler(scheduler.clone());
+        other.set_host_io(
+            Arc::new(SandboxedHostIo::with_root(root.path()).unwrap()),
+            None,
+        );
+        let mut b = package_with_source("require('fs').writeFileSync('healthy', 'b');");
+        b.capabilities.push("fs_write".into());
+        b.extension_id = "tenant-b".into();
+        other
+            .execute(&b)
+            .expect("progress before the pending write returns");
+        supervisor.cancel();
+        resume.try_send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(std::fs::read(root.path().join("healthy")).unwrap(), b"b");
+        assert!(!root.path().join("pending").exists());
+        let budget = shared.read();
+        assert_eq!(budget.decision_sequence(), 2);
+        for tenant in ["tenant-a", "tenant-b"] {
+            assert!(
+                budget.extensions[tenant]
+                    .budgets
+                    .values()
+                    .all(|b| b.current_usage_millionths == 1_000_000)
+            );
+        }
+        assert_eq!(
+            scheduler.lock().unwrap().lane_metrics()["ready"].tasks_completed,
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_dispatch_isolates_tenants_and_replays_without_spending_again() {
+        use crate::resource_certificate_consumer::{
+            BudgetViolationReason, EnforcedDimension, EnforcementDecision,
+        };
+        use frankenengine_extension_host::host_io::{InMemoryHostIoTranscript, SandboxedHostIo};
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join("result.txt");
+            let (scheduler, shared) = dispatch_scheduler();
+            let run = || {
+                let mut orch = ExecutionOrchestrator::new(OrchestratorConfig {
+                    force_lane: Some(lane),
+                    ..OrchestratorConfig::default()
+                });
+                orch.set_host_dispatch_scheduler(Arc::clone(&scheduler));
+                orch.set_host_io(
+                    Arc::new(SandboxedHostIo::with_root(root.path()).unwrap()),
+                    Some(Arc::new(InMemoryHostIoTranscript::recording())),
+                );
+                orch
+            };
+            let mut a = package_with_source(
+                "const fs = require('fs'); fs.writeFileSync('result.txt', 'a'); \
+                 try { fs.writeFileSync('result.txt', 'overdraft'); } \
+                 catch (e) { console.log('caught'); }",
+            );
+            a.extension_id = "tenant-a".into();
+            a.capabilities.push("fs_write".into());
+            let mut original = run();
+            let error = original
+                .execute(&a)
+                .expect_err("second write must be fatal");
+            assert_successful_post_cell_cleanup(&error);
+            let context = original.last_failed_execution_replay_context().unwrap();
+            assert!(context.console_output.is_empty());
+            let transcript = &context.host_effect_transcript;
+            assert_eq!(transcript.len(), 2);
+            assert!(transcript[0].1.is_ok());
+            assert!(
+                matches!(&transcript[1].1, Err(HostIoError::Denied { reason })
+                if reason == "HOST_IO_DISPATCH_BUDGET_EXCEEDED")
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"a");
+
+            let mut b = a.clone();
+            b.extension_id = "tenant-b".into();
+            b.source = "require('fs').writeFileSync('result.txt', 'b');".into();
+            let token = CancellationToken::new();
+            token.cancel();
+            let mut healthy = run();
+            healthy.set_cancellation_token(token.clone());
+            healthy.execute(&b).expect_err("cancel precedes service");
+            assert_eq!(shared.read().decision_sequence(), 2);
+            token.reset();
+            healthy
+                .execute(&b)
+                .expect("other tenant still has capacity");
+            assert_eq!(std::fs::read(&file).unwrap(), b"b");
+
+            // Restart with the same authority. Each tenant has exhausted a
+            // different dimension and neither denial may debit the other one.
+            run().execute(&a).expect_err("restart cannot replenish I/O");
+            run()
+                .execute(&b)
+                .expect_err("restart cannot replenish calls");
+            let receipts = shared.read().receipts.clone();
+            assert_eq!(receipts.len(), 5);
+            for (index, dim) in [
+                (1, EnforcedDimension::IoOperationCount),
+                (3, EnforcedDimension::IoOperationCount),
+                (4, EnforcedDimension::HostcallCount),
+            ] {
+                assert!(
+                    matches!(receipts[index].decision, EnforcementDecision::Reject {
+                    reason: BudgetViolationReason::BudgetExceeded { dimension, .. }
+                } if dimension == dim)
+                );
+            }
+            for receipt in &receipts {
+                assert_eq!(receipt.budget_snapshot.len(), 2);
+                assert!(
+                    receipt
+                        .budget_snapshot
+                        .iter()
+                        .all(|b| b.current_usage_millionths == 1_000_000)
+                );
+            }
+
+            let mut replay = run();
+            replay.set_expected_imported_module_hashes(context.imported_module_hashes.clone());
+            let counter = Arc::new(CountingHostIoProvider::default());
+            replay.set_host_io(
+                counter.clone(),
+                Some(Arc::new(InMemoryHostIoTranscript::replaying(
+                    transcript.clone(),
+                ))),
+            );
+            replay.execute(&a).expect_err("same terminal quota refusal");
+            let recorded = replay.last_failed_execution_replay_context().unwrap();
+            assert_eq!(recorded.error, context.error);
+            assert_eq!(&recorded.host_effect_transcript, transcript);
+            assert_eq!(counter.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(std::fs::read(&file).unwrap(), b"b");
+            assert_eq!(shared.read().receipts, receipts);
+            let lanes = scheduler.lock().unwrap();
+            assert_eq!(lanes.total_queue_depth(), 0);
+            assert_eq!(lanes.lane_metrics()["ready"].tasks_completed, 2);
+        }
+    }
+
+    #[test]
+    fn host_dispatch_missing_certificate_stops_before_provider() {
+        use crate::resource_certificate_consumer::{BudgetViolationReason, EnforcementDecision};
+        use frankenengine_extension_host::host_io::InMemoryHostIoTranscript;
+        let (scheduler, shared) = dispatch_scheduler();
+        let provider = Arc::new(CountingHostIoProvider::default());
+        let mut package = package_with_source("require('fs').writeFileSync('unused', 'data');");
+        package.capabilities.push("fs_write".into());
+        let mut orch = ExecutionOrchestrator::with_defaults();
+        orch.set_host_dispatch_scheduler(scheduler.clone());
+        orch.set_host_io(
+            provider.clone(),
+            Some(Arc::new(InMemoryHostIoTranscript::recording())),
+        );
+        let error = orch
+            .execute(&package)
+            .expect_err("no certificate for this package");
+        let failure = assert_successful_post_cell_cleanup(&error);
+        let transcript = failure.cleanup.cell_execution_transcript.as_ref().unwrap();
+        assert!(transcript.events.iter().any(|e| matches!(
+            &e.kind, CellExecutionEventKind::EffectCompleted { outcome, .. }
+                if outcome == "admission_refused"
+        )));
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            scheduler.lock().unwrap().lane_metrics()["ready"].tasks_scheduled,
+            0
+        );
+        let budget = shared.read();
+        assert_eq!(budget.receipts.len(), 1);
+        assert!(
+            matches!(&budget.receipts[0].decision, EnforcementDecision::Reject {
+            reason: BudgetViolationReason::NoCertificate { extension_id }
+        } if extension_id == &package.extension_id)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_dispatch_dynamic_flow_refusal_precedes_process_service() {
+        use frankenengine_extension_host::host_io::SandboxedHostIo;
+        use frankenengine_extension_host::process_spawn::DenyAllProcessSpawn;
+        let root = tempfile::tempdir().unwrap();
+        let (scheduler, shared) = dispatch_scheduler();
+        let mut package = package_with_source(
+            "const cp = require('child_process'); const crypto = require('crypto'); \
+             const secret = crypto.randomUUID(); const run = cp.execFileSync; run(secret, []);",
+        );
+        package.extension_id = "tenant-a".into();
+        package.capabilities.extend([
+            "builtin".into(),
+            "module_load".into(),
+            "process_spawn".into(),
+            "random_read".into(),
+        ]);
+        let mut orch = ExecutionOrchestrator::new(OrchestratorConfig {
+            commonjs_entry: true,
+            ..OrchestratorConfig::default()
+        });
+        orch.set_host_dispatch_scheduler(scheduler);
+        orch.set_host_io(
+            Arc::new(SandboxedHostIo::with_root(root.path()).unwrap()),
+            None,
+        );
+        orch.set_process_spawn(
+            Arc::new(DenyAllProcessSpawn),
+            Arc::new(InMemoryHostEffectJournal::recording()),
+            authority_for_attempt_test(),
+        );
+        let error = orch
+            .execute(&package)
+            .expect_err("classified executable name");
+        assert!(error.to_string().contains("FLOW_POLICY_BLOCKED"));
+        assert!(matches!(
+            orch.last_failed_host_effect_journal(),
+            [
+                HostEffectJournalEntry::HostIo {
+                    request: HostIoRequest::RandomRead { byte_len: 16 },
+                    outcome: Ok(_),
+                },
+                HostEffectJournalEntry::ProcessSpawn {
+                    outcome: Err(ProcessSpawnError::FlowPolicyBlocked),
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(
+            shared.read().decision_sequence(),
+            1,
+            "only the random read reached service"
+        );
+    }
+
+    #[test]
+    fn host_dispatch_process_refusal_is_journaled_and_spends_only_once() {
+        use frankenengine_extension_host::process_spawn::DenyAllProcessSpawn;
+
+        let (scheduler, shared) = dispatch_scheduler();
+        let mut package = package_with_source(
+            "require('child_process').execFileSync('refused-program'); throw 'after process';",
+        );
+        package.extension_id = "tenant-b".into();
+        package.capabilities.extend([
+            "builtin".into(),
+            "module_load".into(),
+            "process_spawn".into(),
+        ]);
+        for attempt in 0..2 {
+            let mut orch = ExecutionOrchestrator::new(OrchestratorConfig {
+                commonjs_entry: true,
+                ..OrchestratorConfig::default()
+            });
+            orch.set_host_dispatch_scheduler(scheduler.clone());
+            orch.set_process_spawn(
+                Arc::new(DenyAllProcessSpawn),
+                Arc::new(InMemoryHostEffectJournal::recording()),
+                authority_for_attempt_test(),
+            );
+            orch.execute(&package).expect_err("denied");
+            let [
+                HostEffectJournalEntry::ProcessSpawn {
+                    outcome: Err(ProcessSpawnError::Denied { reason }),
+                    ..
+                },
+            ] = orch.last_failed_host_effect_journal()
+            else {
+                panic!("expected exactly one journaled refusal");
+            };
+            if attempt == 0 {
+                assert_eq!(
+                    reason,
+                    "no native process provider installed; fail-closed deny"
+                );
+            } else {
+                assert_eq!(reason, "HOST_IO_DISPATCH_BUDGET_EXCEEDED");
+            }
+        }
+        assert_eq!(shared.read().decision_sequence(), 2);
+        assert_eq!(
+            scheduler.lock().unwrap().lane_metrics()["ready"].tasks_completed,
+            1
+        );
     }
 
     #[cfg(unix)]

@@ -192,22 +192,25 @@ pub struct DimensionBudget {
 impl DimensionBudget {
     /// Usage as a fraction of the upper bound (millionths).
     pub fn usage_ratio_millionths(&self) -> u64 {
+        self.usage_ratio_at(self.current_usage_millionths)
+    }
+
+    fn usage_ratio_at(&self, projected: i64) -> u64 {
         if self.upper_bound_millionths <= 0 {
             return MILLIONTHS;
         }
-        let usage = self.current_usage_millionths.max(0) as u64;
-        let bound = self.upper_bound_millionths as u64;
-        usage
-            .saturating_mul(MILLIONTHS)
-            .checked_div(bound)
-            .unwrap_or(MILLIONTHS)
+        // Saturating before division would make a fully spent large budget
+        // appear almost unused. The product needs at most 83 bits.
+        let scaled = projected.max(0) as u128 * u128::from(MILLIONTHS);
+        u64::try_from(scaled / self.upper_bound_millionths as u128).unwrap_or(u64::MAX)
     }
 
     /// Record additional usage.
     pub fn record_usage(&mut self, amount_millionths: i64) {
         self.current_usage_millionths = self
             .current_usage_millionths
-            .saturating_add(amount_millionths);
+            .saturating_add(amount_millionths)
+            .max(0);
     }
 
     /// Remaining budget in millionths.
@@ -907,7 +910,7 @@ impl BudgetEnforcer {
     }
 
     /// Compute the enforcement decision.
-    fn compute_decision(
+    pub(crate) fn compute_decision(
         &self,
         extension_id: &str,
         usage_deltas: &[(EnforcedDimension, i64)],
@@ -932,7 +935,21 @@ impl BudgetEnforcer {
             };
         }
 
-        // Check each dimension.
+        if let Some(cert) = &state.active_certificate
+            && cert.epoch != self.current_epoch
+        {
+            return EnforcementDecision::Reject {
+                reason: BudgetViolationReason::EpochMismatch {
+                    certificate_epoch: cert.epoch.as_u64(),
+                    current_epoch: self.current_epoch.as_u64(),
+                },
+            };
+        }
+
+        // Check the same ordered sequence that record_usage applies. Two
+        // debits in a batch must not both see the original balance. Keep a
+        // rejected prefix rejected even when a refund follows it.
+        let mut running = BTreeMap::new();
         let mut worst_ratio: u64 = 0;
         let mut worst_dim = None;
         let mut missing_budget_dims = BTreeSet::new();
@@ -947,19 +964,26 @@ impl BudgetEnforcer {
                 continue;
             };
 
-            let projected = budget.current_usage_millionths.saturating_add(*delta);
+            if exceeded_dims.iter().any(|(exceeded, _, _)| exceeded == dim) {
+                continue;
+            }
+            let previous = running
+                .get(dim)
+                .copied()
+                .unwrap_or(budget.current_usage_millionths);
+            let projected = previous.saturating_add(*delta).max(0);
+            if usage_deltas.len() > 1 {
+                running.insert(*dim, projected);
+            }
             let bound = budget.upper_bound_millionths;
 
-            if bound <= 0 {
-                // Zero or negative bound — always reject.
+            if bound <= 0 || previous.checked_add(*delta).is_none() {
+                // Saturation at i64::MAX is not an exact-limit admission.
                 exceeded_dims.push((*dim, projected, bound));
                 continue;
             }
 
-            let ratio = (projected.max(0) as u64)
-                .saturating_mul(MILLIONTHS)
-                .checked_div(bound as u64)
-                .unwrap_or(MILLIONTHS);
+            let ratio = budget.usage_ratio_at(projected);
 
             let exceeds_bound = projected > bound;
             let reaches_configured_reject_threshold = self.policy.reject_threshold_millionths
@@ -1081,6 +1105,16 @@ pub struct SharedBudgetEnforcer {
 }
 
 impl SharedBudgetEnforcer {
+    // Synchronous dispatch may be called reentrantly by the embedder. A
+    // borrowed or poisoned enforcer cannot authorize a live provider call.
+    pub(crate) fn try_read(&self) -> Option<RwLockReadGuard<'_, BudgetEnforcer>> {
+        self.inner.try_read().ok()
+    }
+
+    pub(crate) fn try_write(&self) -> Option<RwLockWriteGuard<'_, BudgetEnforcer>> {
+        self.inner.try_write().ok()
+    }
+
     /// Wrap an enforcer in a shareable synchronization handle.
     pub fn new(enforcer: BudgetEnforcer) -> Self {
         Self {
@@ -1601,6 +1635,150 @@ mod tests {
     }
 
     // --- Enforcement tests ---
+
+    #[test]
+    fn dispatch_budget_debits_and_refunds_match_wide_balance() {
+        for bound in [1, 23, 1_000_000, 20_000_000_000_000, i64::MAX] {
+            let mut enforcer = make_enforcer();
+            let mut cert = make_digest("cert-1", CertificateVerdict::Certified);
+            cert.bounds[0].upper_bound_millionths = bound;
+            enforcer.install_certificate("ext-1", cert).unwrap();
+            let mut used = 0_i128;
+            for charges in [
+                [-10, bound / 2],
+                [bound / 2, 0],
+                [1, 1],
+                [-bound, -1],
+                [bound, 1],
+                [bound, 0],
+                [1, -1],
+                [i64::MIN, 1],
+            ] {
+                let expected = charges.iter().try_fold(used, |prior, delta| {
+                    let next = (prior + i128::from(*delta)).max(0);
+                    (next <= i128::from(bound)).then_some(next)
+                });
+                let receipt = enforcer.enforce(
+                    "ext-1",
+                    EnforcementScope::SchedulerAdmission {
+                        task_type: "dispatch".into(),
+                    },
+                    &charges.map(|delta| (EnforcedDimension::Time, delta)),
+                );
+                assert_eq!(
+                    matches!(receipt.decision, EnforcementDecision::Reject { .. }),
+                    expected.is_none(),
+                    "bound {bound}, used {used}, charges {charges:?}"
+                );
+                used = expected.unwrap_or(used);
+                let snapshot = &receipt.budget_snapshot[0];
+                assert_eq!(i128::from(snapshot.current_usage_millionths), used);
+                assert_eq!(
+                    i128::from(snapshot.usage_ratio_millionths),
+                    used * 1_000_000 / i128::from(bound)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_budget_exact_limit_and_large_ratios() {
+        let mut enforcer = make_enforcer();
+        let mut digest = make_digest("cert-1", CertificateVerdict::Certified);
+        digest.bounds[0].upper_bound_millionths = i64::MAX;
+        enforcer.install_certificate("ext-1", digest).unwrap();
+        let scope = EnforcementScope::SchedulerAdmission {
+            task_type: "dispatch".into(),
+        };
+        let full = enforcer.enforce(
+            "ext-1",
+            scope.clone(),
+            &[(EnforcedDimension::Time, i64::MAX)],
+        );
+        assert_eq!(
+            full.decision,
+            EnforcementDecision::Throttle {
+                usage_ratio_millionths: MILLIONTHS,
+                dimension: EnforcedDimension::Time,
+            }
+        );
+        assert_eq!(full.budget_snapshot[0].usage_ratio_millionths, MILLIONTHS);
+        let extra = enforcer.enforce("ext-1", scope, &[(EnforcedDimension::Time, 1)]);
+        assert!(matches!(extra.decision, EnforcementDecision::Reject { .. }));
+        assert_eq!(extra.budget_snapshot, full.budget_snapshot);
+    }
+
+    #[test]
+    fn dispatch_budget_repeated_charges_are_atomic() {
+        let mut enforcer = make_enforcer();
+        enforcer
+            .install_certificate(
+                "ext-1",
+                make_digest("cert-1", CertificateVerdict::Certified),
+            )
+            .unwrap();
+        let receipt = enforcer.enforce(
+            "ext-1",
+            EnforcementScope::HostcallInvocation {
+                hostcall_id: "read".into(),
+            },
+            &[
+                (EnforcedDimension::Time, 6_000_000),
+                (EnforcedDimension::HostcallCount, 1),
+                (EnforcedDimension::Time, 5_000_000),
+            ],
+        );
+        assert!(matches!(
+            receipt.decision,
+            EnforcementDecision::Reject {
+                reason: BudgetViolationReason::BudgetExceeded {
+                    dimension: EnforcedDimension::Time,
+                    usage_millionths: 11_000_000,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            receipt
+                .budget_snapshot
+                .iter()
+                .all(|b| b.current_usage_millionths == 0)
+        );
+    }
+
+    #[test]
+    fn dispatch_budget_rechecks_certificate_epoch_at_admission() {
+        let mut enforcer = make_enforcer();
+        enforcer
+            .install_certificate(
+                "ext-1",
+                make_digest("cert-1", CertificateVerdict::Certified),
+            )
+            .unwrap();
+        enforcer.current_epoch = SecurityEpoch::from_raw(11);
+        let receipt = enforcer.enforce(
+            "ext-1",
+            EnforcementScope::HostcallInvocation {
+                hostcall_id: "write".into(),
+            },
+            &[(EnforcedDimension::HostcallCount, 1)],
+        );
+        assert!(matches!(
+            receipt.decision,
+            EnforcementDecision::Reject {
+                reason: BudgetViolationReason::EpochMismatch {
+                    certificate_epoch: 10,
+                    current_epoch: 11,
+                }
+            }
+        ));
+        assert!(
+            receipt
+                .budget_snapshot
+                .iter()
+                .all(|b| b.current_usage_millionths == 0)
+        );
+    }
 
     #[test]
     fn test_enforce_allow() {

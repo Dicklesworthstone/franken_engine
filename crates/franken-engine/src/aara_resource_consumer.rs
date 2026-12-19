@@ -663,7 +663,7 @@ pub struct ConsumptionManifest {
 /// [`ResourceCertificate`] against baseline lane limits.
 ///
 /// Enforcement is strictly monotonic: a certificate can only narrow
-/// `instruction_budget` and `memory_budget_bytes` (or disable specialization),
+/// instruction, memory and host effect budgets (or disable specialization),
 /// never expand authority beyond the orchestrator's baseline lane limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AaraEnforcedBudgets {
@@ -675,6 +675,10 @@ pub struct AaraEnforcedBudgets {
     pub instruction_budget: u64,
     /// Monotonically narrowed total memory ceiling (bytes) bound into the cell.
     pub memory_budget_bytes: u64,
+    /// Whole provider crossings allowed in this execution. A certificate
+    /// without either count leaves the existing host controls unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_dispatch_limit: Option<u64>,
     /// Whether `Subsystem::Specializer` admitted Tier-1 specialization.
     pub specializer_admitted: bool,
     /// Auditable per-subsystem consumption receipts.
@@ -688,6 +692,11 @@ pub struct AaraEnforcedBudgets {
 pub enum AaraEnforcementError {
     /// Certificate failed integrity recomputation (tampered verdict or hash).
     IntegrityFailure { certificate_id: String },
+    /// A valid certificate from another epoch cannot authorize this execution.
+    EpochMismatch {
+        certificate_epoch: u64,
+        current_epoch: u64,
+    },
     /// Certificate verdict is not `CertificateVerdict::Certified`.
     CertificateNotCertified {
         certificate_id: String,
@@ -705,6 +714,13 @@ pub enum AaraEnforcementError {
 impl fmt::Display for AaraEnforcementError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EpochMismatch {
+                certificate_epoch,
+                current_epoch,
+            } => write!(
+                f,
+                "AARA resource certificate epoch {certificate_epoch} differs from execution epoch {current_epoch}"
+            ),
             Self::IntegrityFailure { certificate_id } => {
                 write!(
                     f,
@@ -755,6 +771,7 @@ impl ResourceConsumer {
     ///
     /// Fails closed if:
     /// - `cert.verify_integrity()` returns `false`
+    /// - The certificate epoch differs from the execution epoch
     /// - `cert.verdict != CertificateVerdict::Certified`
     /// - `Subsystem::Scheduler` or `Subsystem::GarbageCollector` returns `Denied`
     pub fn enforce_certificate_bounds(
@@ -766,6 +783,12 @@ impl ResourceConsumer {
         if !cert.verify_integrity() {
             return Err(AaraEnforcementError::IntegrityFailure {
                 certificate_id: cert.certificate_id.clone(),
+            });
+        }
+        if cert.epoch != self.epoch {
+            return Err(AaraEnforcementError::EpochMismatch {
+                certificate_epoch: cert.epoch.as_u64(),
+                current_epoch: self.epoch.as_u64(),
             });
         }
         if cert.verdict != CertificateVerdict::Certified {
@@ -817,6 +840,21 @@ impl ResourceConsumer {
             memory_budget_bytes = memory_budget_bytes.min(certified_memory_bytes);
         }
 
+        // Every live provider crossing consumes both counts. Only whole
+        // operations fit a proven ceiling, including when a bound is zero.
+        // Take the minimum across repeated bounds as well as dimensions.
+        let host_dispatch_limit = cert
+            .bounds
+            .iter()
+            .filter(|bound| {
+                matches!(
+                    bound.dimension,
+                    ResourceDimension::HostcallCount | ResourceDimension::IoOperationCount
+                )
+            })
+            .map(|bound| bound.upper_bound_millionths.max(0) as u64 / MILLIONTHS as u64)
+            .min();
+
         let specializer_admitted = new_receipts
             .iter()
             .find(|receipt| receipt.subsystem == Subsystem::Specializer)
@@ -828,6 +866,7 @@ impl ResourceConsumer {
             certificate_hash: cert.content_hash,
             instruction_budget,
             memory_budget_bytes,
+            host_dispatch_limit,
             specializer_admitted,
             receipts: new_receipts,
             manifest_hash: manifest.manifest_hash,
@@ -913,6 +952,19 @@ mod tests {
             potentials: vec![],
         };
         ResourceCertificate::new(input)
+    }
+
+    #[test]
+    fn host_dispatch_rejects_stale_certificates_before_consumption() {
+        let mut consumer = ResourceConsumer::with_defaults(SecurityEpoch::from_raw(43));
+        assert_eq!(
+            consumer.enforce_certificate_bounds(&good_certificate(), 100, 100),
+            Err(AaraEnforcementError::EpochMismatch {
+                certificate_epoch: 42,
+                current_epoch: 43,
+            })
+        );
+        assert!(consumer.receipts().is_empty());
     }
 
     fn low_bound_certificate() -> ResourceCertificate {

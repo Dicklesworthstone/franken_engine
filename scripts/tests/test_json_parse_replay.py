@@ -5,7 +5,7 @@ import json
 import unittest
 
 from scripts.e2e.agent_sandbox_observations import console_frames, require_public_streams
-from scripts.e2e.json_parse_replay import Case, PAIR, check_cold_engine, check_path, cold_rounds
+from scripts.e2e.json_parse_replay import Case, PAIR, cases, check_cold_engine, check_path, cold_rounds
 
 
 class ParsePathTests(unittest.TestCase):
@@ -45,6 +45,36 @@ class ParsePathTests(unittest.TestCase):
         check_path(miss, "watched", fresh)
         with self.assertRaises(ValueError):
             check_path(dict(miss, owner_misses=0, invalidated=1), "watched", fresh)
+
+    def test_owner_and_prototype_controls_discriminate_both_paths(self):
+        controls = {c.name: c for c in cases()}
+        for positive, negative, reason in (("slice-owner", "fresh-owner", "owner_misses"),
+                                            ("prototype", "prototype-invalidated", "invalidated")):
+            miss = dict(self.eager, mode="watched", registrations=1, no_parse=1, **{reason: 1})
+            check_path(self.watched, "watched", controls[positive])
+            check_path(miss, "watched", controls[negative])
+            with self.assertRaises(ValueError):
+                check_path(miss, "watched", controls[positive])
+            with self.assertRaises(ValueError):
+                check_path(self.watched, "watched", controls[negative])
+
+    def test_registration_before_sweep_cannot_substitute_for_a_live_copy(self):
+        controls = {c.name: c for c in cases()}
+        for count in (16383, 16384, 16385):
+            eligible = int(count <= 16384)
+            swept = controls[f"containers-sweep-{count}"]
+            live = controls[f"containers-{count}"]
+            miss = dict(self.eager, mode="watched", calls=3, container_attempts=3,
+                        registrations=eligible, no_render=2, no_parse=1)
+            check_path(miss, "watched", swept)
+            for edit in (dict(registrations=1-eligible), dict(no_render=1, no_parse=2)):
+                with self.assertRaises(ValueError):
+                    check_path(dict(miss, **edit), "watched", swept)
+            copy = dict(self.watched, copied_containers=count)
+            unregistered = dict(self.eager, mode="watched", registrations=0, no_parse=2)
+            check_path(copy if eligible else unregistered, "watched", live)
+            with self.assertRaises(ValueError):
+                check_path(unregistered if eligible else copy, "watched", live)
 
     def test_watch_hits_require_one_terminal_outcome_each(self):
         loop = Case("guard", "", (), copies=None, containers=1, calls=3)

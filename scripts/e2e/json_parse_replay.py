@@ -47,6 +47,9 @@ class Case:
     miss: str | None = None
     calls: int = 2
     budget: int | None = None
+    registrations: int | None = None
+    no_render: int | None = None
+    no_parse: int | None = None
 
 
 def cases():
@@ -93,16 +96,27 @@ def cases():
         console.log(a.b,called,JSON.stringify(a));
         """, ('8 1 {"a":1,"b":8}',), calls=1)
     yield Case("same-owner", PAIR, ("true 2 1",), 1, 1)
-    yield Case("fresh-owner", PADDED + """
+    # A slice covering a whole rope child can recover the tracked header.
+    # Build equal bytes independently and require an actual owner miss.
+    yield Case("slice-owner", PADDED + """
         const fresh=('!'+t).slice(1);const b=JSON.parse(fresh);
         console.log(t===fresh,a!==b,b.v);
-        """, ("true true 1",), miss="owner_misses")
+        """, ("true true 1",), 1, 1, registrations=2)
+    yield Case("fresh-owner", PADDED + """
+        const fresh=['{"v":1,"pad":"','q'.repeat(1024),'"}'].join('');const b=JSON.parse(fresh);
+        console.log(t===fresh,a!==b,b.v);
+        """, ("true true 1",), miss="owner_misses", registrations=1)
     yield Case("dirty", PADDED + """
         a.v=7;const b=JSON.parse(t);console.log(a!==b,a.v,b.v);
         """, ("true 7 1",), miss="invalidated")
-    yield Case("prototype", PADDED + """
+    # Materializing the prototype inside the watched interval makes even
+    # an inherited-property write invalidate the proof. Exercise both orders.
+    yield Case("prototype-invalidated", PADDED + """
         Object.prototype.hidden=17;const b=JSON.parse(t);console.log(b.hidden,b!==a,b.v);
-        """, ("17 true 1",), 1, 1)
+        """, ("17 true 1",), miss="invalidated", registrations=1)
+    yield Case("prototype", "const proto=Object.prototype;" + PADDED + """
+        proto.hidden=17;const b=JSON.parse(t);console.log(b.hidden,b!==a,b.v);
+        """, ("17 true 1",), 1, 1, registrations=2)
     yield Case("prototype-hook", PADDED + """
         const b=JSON.parse(t);let hits=0;
         Object.prototype.toJSON=function(){hits++;return this.v+1;};
@@ -135,17 +149,25 @@ def cases():
         const a=JSON.parse(t),b=JSON.parse(t);console.log(a===b,a.length);
         """, ("true 1024",), calls=2)
     for count in (16383, 16384, 16385):
-        # One root array plus count-1 empty objects. Count the initial
-        # literal parse separately from the two stringify-owned parses.
+        # With two full graphs plus builtins the 32768-object GC trigger
+        # clears the first parse watch. Keep that case and also stringify
+        # the same bytes from shared leaves so the second lookup sees a live
+        # graph. Every occurrence must still parse to its own fresh object.
         hit = int(count <= 16384)
-        yield Case(f"containers-{count}", f"const n={count - 1};" + """
-            const input=JSON.parse('['+'{},'.repeat(n-1)+'{}]');
+        prefix = f"const n={count - 1};"
+        body = """
             const t=JSON.stringify(input),a=JSON.parse(t),b=JSON.parse(t);
             a[n-1].v=1;
             console.log(t.length,a.length,a!==b,a[0]!==b[0],a[n-1]!==b[n-1],
                         a[n-1].v,typeof b[n-1].v,typeof input[n-1].v);
-            """, (f"{3 * count - 2} {count - 1} true true true 1 undefined undefined",),
-                   hit, count * hit, calls=3, budget=COMPARISON_BUDGET)
+            """
+        lines = (f"{3 * count - 2} {count - 1} true true true 1 undefined undefined",)
+        yield Case(f"containers-sweep-{count}", prefix + """
+            const input=JSON.parse('['+'{},'.repeat(n-1)+'{}]');""" + body,
+                   lines, calls=3, budget=COMPARISON_BUDGET, registrations=hit, no_render=2, no_parse=1)
+        yield Case(f"containers-{count}", prefix + """
+            const input=Array(n).fill({});""" + body, lines, hit, count * hit,
+                   budget=COMPARISON_BUDGET, registrations=2*hit, no_render=0, no_parse=2-hit)
     for size in (1023, 1024, 1025, 262143, 262144, 262145):
         hit = int(1024 <= size <= 262144)
         yield Case(f"text-{size}", f"const input={{v:1,pad:'q'.repeat({size}-16)}};" + """
@@ -211,7 +233,10 @@ def check_path(probe, mode, case):
     finished = probe["copied_trees"] + probe["interrupted_copies"] + probe["scratch_misses"]
     require(finished + sum(probe.get(key, 0) for key in declines) == probe["watch_hits"],
             f"{case.name}: unaccounted or double-counted watch hits {probe}")
-    if case.copies != 0 or case.miss:
+    if case.registrations is not None:
+        require(probe["registrations"] == case.registrations and probe["container_attempts"] == case.calls,
+                f"{case.name}: wrong registration count or eligibility {probe}")
+    elif case.copies != 0 or case.miss:
         require(probe["registrations"] > 0 and probe["container_attempts"] == case.calls,
                 f"{case.name}: missing eligible parse or registration")
     else:
@@ -224,6 +249,11 @@ def check_path(probe, mode, case):
                     f"{case.name}: missing repeated copies or incomplete trees")
         else:
             expected = [case.copies, case.containers]
+            require(probe["watch_hits"] == case.copies, f"{case.name}: unexpected live watch count {probe}")
+        for field in ("no_render", "no_parse"):
+            count = getattr(case, field)
+            if count is not None:
+                require(probe[field] == count, f"{case.name}: expected {count} {field} outcomes {probe}")
     if mode == "eager" or case.copies is not None:
         require([probe["copied_trees"], probe["copied_containers"]] == expected,
                 f"{case.name}: expected copies and containers {expected}, got {probe}")

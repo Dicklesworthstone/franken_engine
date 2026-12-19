@@ -703,8 +703,16 @@ impl ExtensionBudgetState {
 
     /// Install a certificate digest and derive budgets.
     pub fn install_certificate(&mut self, digest: CertificateDigest) {
-        let mut next_budgets = BTreeMap::new();
+        let mut next_budgets = BTreeMap::<EnforcedDimension, DimensionBudget>::new();
         for bound in &digest.bounds {
+            // Every upper bound applies. A later, looser entry must not
+            // replace the binding limit or its proof metadata.
+            if next_budgets
+                .get(&bound.dimension)
+                .is_some_and(|prior| prior.upper_bound_millionths <= bound.upper_bound_millionths)
+            {
+                continue;
+            }
             let preserved_usage_millionths = self
                 .budgets
                 .get(&bound.dimension)
@@ -949,6 +957,9 @@ impl BudgetEnforcer {
         // Check the same ordered sequence that record_usage applies. Two
         // debits in a batch must not both see the original balance. Keep a
         // rejected prefix rejected even when a refund follows it.
+        // Single charges and the ordered hostcall + I/O pair never revisit
+        // a dimension. Avoid a map allocation on those dispatches.
+        let may_repeat = !usage_deltas.is_sorted_by(|left, right| left.0 < right.0);
         let mut running = BTreeMap::new();
         let mut worst_ratio: u64 = 0;
         let mut worst_dim = None;
@@ -972,7 +983,7 @@ impl BudgetEnforcer {
                 .copied()
                 .unwrap_or(budget.current_usage_millionths);
             let projected = previous.saturating_add(*delta).max(0);
-            if usage_deltas.len() > 1 {
+            if may_repeat {
                 running.insert(*dim, projected);
             }
             let bound = budget.upper_bound_millionths;
@@ -1635,6 +1646,43 @@ mod tests {
     }
 
     // --- Enforcement tests ---
+
+    #[test]
+    fn dispatch_budget_strictest_bound_survives_reordering_and_reinstall() {
+        let dim = EnforcedDimension::HostcallCount;
+        let mut digest = make_digest("cert", CertificateVerdict::Certified);
+        digest.bounds.push(ExtractedBound {
+            dimension: dim,
+            upper_bound_millionths: 1_000_000,
+            is_tight: false,
+            confidence_millionths: 930_000,
+        });
+        for _ in 0..2 {
+            let mut enforcer = make_enforcer();
+            enforcer.install_certificate("ext", digest.clone()).unwrap();
+            let scope = EnforcementScope::HostcallInvocation {
+                hostcall_id: "write".into(),
+            };
+            let first = enforcer.enforce("ext", scope.clone(), &[(dim, 1_000_000)]);
+            assert!(matches!(
+                first.decision,
+                EnforcementDecision::Throttle { .. }
+            ));
+            digest.bounds.reverse();
+            enforcer.install_certificate("ext", digest.clone()).unwrap();
+            let budget = &enforcer.extension_state("ext").unwrap().budgets[&dim];
+            assert_eq!(budget.upper_bound_millionths, 1_000_000);
+            assert_eq!(budget.remaining_millionths(), 0);
+            assert!(!budget.is_tight);
+            assert_eq!(budget.confidence_millionths, 930_000);
+            let second = enforcer.enforce("ext", scope, &[(dim, 1_000_000)]);
+            assert!(matches!(
+                second.decision,
+                EnforcementDecision::Reject { .. }
+            ));
+            assert_eq!(second.budget_snapshot, first.budget_snapshot);
+        }
+    }
 
     #[test]
     fn dispatch_budget_debits_and_refunds_match_wide_balance() {

@@ -1709,8 +1709,8 @@ struct CallbackWindow {
 // neither the next invocation nor the merge can read the previous callback's
 // physical frames. A merge repeatedly compares the head that stayed put.
 // Reuse its last public field value, folding both witnesses at every pair.
-// Flush the last frames before any observable operation and on all exits,
-// including a refusal by the native comparison meter.
+// Flush the last frames and both meters before any observable operation
+// and on all exits, including a refusal by the native comparison meter.
 struct SortCallbacks<'a> {
     core: &'a mut InterpreterCore,
     comparator: &'a Value,
@@ -1723,7 +1723,7 @@ struct BinaryComparisons {
     fields: Option<ComparisonFields>,
     difference_operands: Option<std::cmp::Ordering>,
     ticks: u64,
-    remaining: u64,
+    limit: u64,
     completed: u64,
     counted: bool,
     last: ComparisonResult,
@@ -1818,7 +1818,17 @@ impl BinaryComparisons {
         } else {
             Self::STEPS
         };
-        let mut remaining = ticks / ticks_per_call;
+        // The first native read has already succeeded. Each subsequent
+        // admission sees one more read and the previous callback's ticks.
+        // The native meter checks *before* a callback, so the final call
+        // need only fit the separate guest budget and checkpoint bound.
+        let headroom = core
+            .config
+            .instruction_budget
+            .saturating_sub(start)
+            .saturating_sub(core.native_hole_reads.get());
+        let native_limit = 1 + headroom / (ticks_per_call + 1);
+        let mut limit = (ticks / ticks_per_call).min(native_limit);
         let mut counted = false;
         if let Some(hook) = &core.hook {
             if hook.instruction_hooks_enabled() {
@@ -1826,18 +1836,18 @@ impl BinaryComparisons {
             }
             if hook.call_hooks_enabled() {
                 counted = true;
-                remaining = remaining.min(hook.neutral_calls_before_sample());
+                limit = limit.min(hook.neutral_calls_before_sample());
             }
         }
         let difference_operands =
             (fields.is_none() && op.opcode == FastOpcode::Sub).then(|| op.lhs.cmp(&op.rhs));
-        (remaining > 0).then_some(Self {
+        (limit > 0).then_some(Self {
             window,
             op: *op,
             fields,
             difference_operands,
             ticks: ticks_per_call,
-            remaining,
+            limit,
             completed: 0,
             counted,
             last: ComparisonResult::Scalar([FastScalar::Undefined; 2], FastScalar::Undefined),
@@ -1854,7 +1864,7 @@ impl SortCallbacks<'_> {
         b: &Value,
     ) -> Option<std::cmp::Ordering> {
         let pending = self.pending.as_mut()?;
-        if pending.remaining == 0
+        if pending.completed == pending.limit
             || self
                 .core
                 .config
@@ -1878,9 +1888,7 @@ impl SortCallbacks<'_> {
                 std::cmp::Ordering::Equal => std::cmp::Ordering::Equal,
             };
             pending.last = ComparisonResult::IntegerDifference(*x, *y);
-            pending.remaining -= 1;
             pending.completed += 1;
-            self.core.instructions_executed += pending.ticks;
             return Some(order);
         }
         self.compare_scalars(module, a, b)
@@ -1948,10 +1956,7 @@ impl SortCallbacks<'_> {
             self.core.nondeterminism_trace.deterministic_witness = witness;
         }
         pending.last = ComparisonResult::Scalar(args, value);
-        pending.remaining -= 1;
         pending.completed += 1;
-        // The hole meter observes the exact guest count at the next pair.
-        self.core.instructions_executed += pending.ticks;
         Some(order)
     }
 
@@ -1962,6 +1967,11 @@ impl SortCallbacks<'_> {
         if run.completed == 0 {
             return;
         }
+        // Only successful callbacks consume the preflighted headroom.
+        // The miss path charged the first read before admitting this run.
+        self.core.instructions_executed += run.completed * run.ticks;
+        let reads = &self.core.native_hole_reads;
+        reads.set(reads.get() + (run.completed - 1));
         if run.counted
             && let Some(hook) = &self.core.hook
         {
@@ -11113,8 +11123,8 @@ impl InterpreterCore {
     /// indices between calls and cannot change the VM. A successful scalar
     /// leaf leaves the same receiver, caller, zero-payload windows, scope,
     /// heap, GC thresholds and snapshot size. Reuse that admission until the
-    /// first miss. Hooks, cancellation, numeric operations and every budget
-    /// tick are still evaluated for each pair in the original order.
+    /// first miss. Bound the run by both meters and the next checkpoint or
+    /// hook sample. Cancellation and numeric operations stay per pair.
     #[inline]
     pub(super) fn sort_comparisons<'a>(
         &'a mut self,
@@ -11128,7 +11138,6 @@ impl InterpreterCore {
         };
         let mut admitted = None;
         move |a, b| {
-            callbacks.core.charge_native_hole_read()?;
             if let Some(order) = callbacks.compare_binary(module, a, b) {
                 return Ok(order);
             }
@@ -11148,6 +11157,7 @@ impl InterpreterCore {
     ) -> Result<std::cmp::Ordering, InterpreterError> {
         let comparator = callbacks.comparator;
         callbacks.flush();
+        callbacks.core.charge_native_hole_read()?;
         let scalar = |v: &Value| {
             matches!(
                 v,
@@ -17367,7 +17377,7 @@ mod tests {
                     )
                     .expect("warm comparison window");
                 let plan = super::BinaryComparisons::admit(&fast, window).unwrap();
-                assert!(plan.remaining >= 11 && plan.remaining < 30);
+                assert!(plan.limit >= 11 && plan.limit < 30);
                 let mut cancelled = false;
                 {
                     let mut compare = fast.sort_comparisons(Some(&module), &callee);
@@ -17429,6 +17439,57 @@ mod tests {
                     assert_eq!(observed.tripwire_stats().unwrap().calls, 1051);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn public_callback_comparison_charges_only_the_completed_prefix_and_refused_read() {
+        use crate::ifc_artifacts::Label;
+
+        let module = lower_script("function cmp(a,b) { return a-b; } cmp;");
+        let comparator = Value::Function(1);
+        for attempts in 1..=4 {
+            let mut core = callback_with_capture(&module, Default::default());
+            core.active_inline_callback_context_label = Some(Label::Public);
+            core.invoke_inline_method_call_with_argument_label(
+                Some(&module),
+                comparator.clone(),
+                Value::Undefined,
+                [Value::Int(7), Value::Int(9)],
+                None,
+            )
+            .unwrap();
+            let start = core.instructions_executed;
+            let specialized = core.tier_i_specialized_instructions_executed;
+            // Simulate prior array capture. The third read fits exactly,
+            // and its four guest instructions still fit the guest meter.
+            core.native_hole_reads.set(23);
+            let budget = start + 23 + 3 + 2 * 4;
+            core.config.instruction_budget = budget;
+            {
+                let mut compare = core.sort_comparisons(Some(&module), &comparator);
+                for i in 0..attempts {
+                    let result = compare(&Value::Int(i), &Value::Int(1));
+                    if i < 3 {
+                        assert_eq!(result, Ok(i.cmp(&1)));
+                    } else {
+                        assert_eq!(
+                            result,
+                            Err(super::InterpreterError::BudgetExhausted {
+                                executed: start + 12,
+                                budget,
+                            })
+                        );
+                    }
+                }
+            }
+            let completed = attempts.min(3) as u64;
+            assert_eq!(core.instructions_executed, start + completed * 4);
+            assert_eq!(core.native_hole_reads.get(), 23 + attempts as u64);
+            assert_eq!(
+                core.tier_i_specialized_instructions_executed,
+                specialized + completed * 4
+            );
         }
     }
 

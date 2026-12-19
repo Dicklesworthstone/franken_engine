@@ -1,34 +1,31 @@
-//! M3 Anytime-Valid GRO E-Process & Paired Deterministic BCa Bootstrap Performance Gate
-//! (`bd-rc-2026-12-14-bridge-kbhh6.13` & `bd-rc-2026-12-14-bridge-kbhh6.14`).
+//! Sequential evidence for paired benchmark timings (kbhh6.54).
 //!
-//! Replaces fixed-sample p-hacking with:
-//! 1. **Predictable GRO E-Process (Grünwald-de Heide-Koolen 2024):**
-//!    Given paired timing observations $(t_{\text{incumbent}, i}, t_{\text{engine}, i})$ and a
-//!    target speedup threshold $\theta_0 > 0$, defines shifted log-speedup increments
-//!    $D_i = \ln(t_{\text{incumbent}, i} / t_{\text{engine}, i}) - \ln(\theta_0)$.
-//!    At each step $i$, computes a predictable betting fraction $\lambda_i$ using ONLY
-//!    past observations $D_1, \dots, D_{i-1}$ and updates the anytime-valid e-process
-//!    $E_i = \prod_{k=1}^i \exp\big(\lambda_k D_k - \frac{1}{2}\lambda_k^2 \hat{\sigma}_k^2\big)$
-//!    (clamped to the bounded-increment Ville/Hoeffding-subgaussian supermartingale region).
-//!    Under $H_0: \mathbb{E}[D_i] \le 0$, $\mathbb{E}[E_\tau] \le 1$ for any stopping time $\tau$,
-//!    so rejecting $H_0$ when $E_n \ge 1/\alpha$ strictly controls type-I error $\le \alpha$
-//!    even under continuous monitoring and optional stopping.
-//! 2. **Paired Deterministic BCa 95% Bootstrap CI:**
-//!    Computes bias-corrected and accelerated (BCa) confidence intervals over the geometric-mean
-//!    speedup using a deterministic SplitMix64 PRNG seeded from `SHA-256(seed_label || n)`.
-//! 3. **Honest-Credit Guard:**
-//!    Same-invocation incumbent measurements (Node/Bun) are required to claim a disruptive win;
-//!    Tier-I vs Tier-R self-speedups are classified strictly as `MaintenanceSelfSpeedup`.
+//! A block is one complete, matched timing pair for a fixed workload, peer and
+//! lifecycle. In collection order let R = ln(incumbent_ns / engine_ns).
+//! Test E[R - ln(target) | past] <= 0 for improvement and E[-R | past] <= 0
+//! for regression. The past includes both arms of *all* earlier blocks. A
+//! marginal mean over dependent runs alone does not satisfy this contract.
+//!
+//! Allocate alpha across comparisons before sampling. Here each direction
+//! gets half the supplied budget. Ville's bound and a union bound then cover
+//! either false crossing at any look, without independence between directions.
+//! Only the prespecified final look also checks the paired 95% BCa interval.
+//! Its usual interpretation needs independent, exchangeable blocks. It gives
+//! no optional-stopping guarantee. Incomplete or censored series are invalid.
+//!
+//! This calculator cannot establish provenance, independence or completeness
+//! from timings. Even a strong signal requires separate verification of the
+//! original ordered observations and live peer before release credit.
 
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Schema version for M3 GRO e-process & BCa performance verdicts.
-pub const PERF_EPROCESS_GATE_SCHEMA_VERSION: &str = "franken-engine.perf-eprocess-gate.v1";
+/// V1 used clipped increments and could give unauthenticated release credit.
+pub const PERF_EPROCESS_GATE_SCHEMA_VERSION: &str = "franken-engine.perf-eprocess-gate.v2";
 
-/// Comparison class enforcing the honest-credit rule: self-speedups are never incumbent wins.
+/// Caller-declared comparison class. This is not a provenance check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerfComparisonClass {
@@ -49,8 +46,8 @@ pub struct PairedTimingSample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerfEprocessDecision {
-    /// Anytime-valid e-process exceeded `1 / alpha` AND BCa lower bound >= threshold.
-    DisruptiveWinVerified,
+    /// Statistical criteria met. No proof of a live comparison or release credit.
+    WinPendingVerification,
     /// Internal Tier-I vs Tier-R uplift confirmed (maintenance; does NOT count as incumbent win).
     MaintenanceUpliftVerified,
     /// Reverse e-process detected a statistically significant regression below `1.0x`.
@@ -68,9 +65,13 @@ pub struct PerfEprocessReport {
     pub case_id: String,
     pub comparison_class: PerfComparisonClass,
     pub sample_count: usize,
+    pub planned_pairs: usize,
     pub target_speedup: f64,
     pub alpha: f64,
+    /// Display values for the threshold and both e-values saturate at f64::MAX.
+    /// The log values are authoritative even for subnormal alpha.
     pub rejection_threshold_e: f64,
+    pub log_rejection_threshold_e: f64,
     pub geometric_mean_speedup: f64,
     pub bca_ci95_lower: f64,
     pub bca_ci95_upper: f64,
@@ -120,64 +121,53 @@ impl SplitMix64 {
     }
 }
 
-/// Evaluate a one-sided predictable sub-Gaussian / bounded-increment GRO e-process
-/// testing $H_0: \mathbb{E}[x_i] \le 0$ vs $H_1: \mathbb{E}[x_i] > 0$.
-///
-/// Uses the Howard-Ramdas / Waudby-Smith-Ramdas predictable empirical-Bernstein /
-/// Catoni-truncated increment bound: for each $i$, clips $x_i$ symmetrically to $[-B, B]$
-/// (preserving $H_0$ for symmetric noise and guarding outliers), chooses predictable
-/// betting fraction $\lambda_i \in [0, 0.5 / B]$ strictly from $x_1 \dots x_{i-1}$,
-/// and accumulates $\ln(1 + \lambda_i x_i - \lambda_i^2 x_i^2 / 2)$ (Wait: we use the
-/// exact Fan-Grama-Liu exponential supermartingale inequality:
-/// for all $y \ge -1$, $\ln(1 + y) \le y$, and for $z \in [-1, \infty)$:
-/// $\exp(\lambda z - \psi_E(\lambda) z^2) \le 1 + \lambda z$ where
-/// $\psi_E(\lambda) = -\ln(1 - \lambda) - \lambda$ for $\lambda \in [0, 0.5]$,
-/// guaranteeing $\mathbb{E}_{H_0}[\exp(\sum_i (\lambda_i z_i - \psi_E(\lambda_i) z_i^2))] \le 1$
-/// WITHOUT knowing the true variance in advance!).
-#[must_use]
-pub fn compute_predictable_gro_log_e_value(increments: &[f64]) -> f64 {
-    if increments.is_empty() {
-        return 0.0;
-    }
-    // Scale constant mapping realistic log-ratios (0.1x..4.5x) into bounded [-1, 1] bets
-    // while preserving the exact Fan-Grama-Liu supermartingale inequality for all z >= -1.
-    const SCALE: f64 = 1.5;
-    const LAMBDA_MAX: f64 = 0.75;
+// Positive u64 durations imply |R| <= 64 ln(2), even after u64::MAX
+// rounds to 2^64. Fix this support before the first observation. Clipping a
+// rare loss instead would change the null, even for independent pairs.
+const LOG_RATIO_BOUND: f64 = 64.0 * std::f64::consts::LN_2;
 
-    let mut log_e = 0.0_f64;
-    let mut sum_z = 0.0_f64;
-    let mut sum_z2 = 0.0_f64;
+#[derive(Default)]
+struct PredictableBet {
+    count: usize,
+    sum: f64,
+    sum_sq: f64,
+    log_wealth: f64,
+}
 
-    for (idx, &raw_x) in increments.iter().enumerate() {
-        let z = (raw_x / SCALE).clamp(-1.0, 1.0);
-        // Predictable betting fraction computed ONLY from prior observations 0..idx.
-        let lambda = if idx < 2 {
+impl PredictableBet {
+    // For z = (R - shift) / (64 ln(2) + |shift|), |z| <= 1. The bet b is
+    // measurable before z arrives. Therefore 1 + b*z >= 1/4, and under
+    // the conditional null E[1 + b*z | past] <= 1. Multiplying these
+    // factors from wealth 1 gives a nonnegative supermartingale.
+    fn observe(&mut self, z: f64) {
+        if !(-1.0..=1.0).contains(&z) {
+            // Ruin is absorbing, including for nonfinite input.
+            self.log_wealth = f64::NEG_INFINITY;
+            return;
+        }
+        let fraction = if self.count < 2 {
             0.05
         } else {
-            let n = idx as f64;
-            let prev_mean = sum_z / n;
-            let prev_second = (sum_z2 / n).max(1e-4);
-            if prev_mean <= 0.0 {
-                0.0
-            } else {
-                (prev_mean / prev_second).clamp(0.0, LAMBDA_MAX)
-            }
+            let denominator = self.sum_sq.max(1e-4 * self.count as f64);
+            (self.sum / denominator).clamp(0.0, 0.75)
         };
-
-        if lambda > 0.0 {
-            // Exact Fan-Grama-Liu self-normalized supermartingale exponent:
-            // psi_E(lambda) = -ln(1 - lambda) - lambda  (for 0 < lambda < 1).
-            // For every z >= -1: exp(lambda*z - psi_E(lambda)*z^2) <= 1 + lambda*z.
-            // Thus E[factor | F_{i-1}] <= 1 + lambda * E[z | F_{i-1}] <= 1 under H0!
-            let psi_e = -(1.0 - lambda).ln() - lambda;
-            log_e += lambda * z - psi_e * z * z;
-        }
-
-        sum_z += z;
-        sum_z2 += z * z;
+        self.log_wealth += (fraction * z).ln_1p();
+        self.sum += z;
+        self.sum_sq += z * z;
+        self.count += 1;
     }
+}
 
-    log_e
+/// Log wealth for raw log ratios against parity. Values outside the
+/// positive u64 timing support, including nonfinite inputs, forfeit the bet.
+/// For a shifted target use [`evaluate_perf_eprocess_gate`] instead.
+#[must_use]
+pub fn compute_predictable_gro_log_e_value(increments: &[f64]) -> f64 {
+    let mut bet = PredictableBet::default();
+    for &increment in increments {
+        bet.observe(increment / LOG_RATIO_BOUND);
+    }
+    bet.log_wealth
 }
 
 /// Rational approximation to the standard normal inverse CDF $\Phi^{-1}(p)$
@@ -257,6 +247,10 @@ pub fn compute_paired_bca_ci95(
     if n == 0 {
         return (0.0, 0.0, 0.0);
     }
+    if log_ratios.iter().all(|&x| x == log_ratios[0]) {
+        let point = log_ratios[0].exp();
+        return (point, point, point);
+    }
     let observed_mean = log_ratios.iter().sum::<f64>() / (n as f64);
     let observed_geomean = observed_mean.exp();
     if n == 1 || bootstrap_replicates == 0 {
@@ -318,16 +312,22 @@ pub fn compute_paired_bca_ci95(
     (observed_geomean, lo.min(hi), lo.max(hi))
 }
 
-/// Evaluate paired benchmark timings under the M3 GRO e-process + paired BCa CI gate.
+/// Evaluate the fixed endpoint. Declare `planned_pairs`, target and joint
+/// alpha before collecting data. Count every scheduled block, including
+/// timeouts. A zero timing denotes a missing or censored observation.
 #[must_use]
 pub fn evaluate_perf_eprocess_gate(
     case_id: &str,
     comparison_class: PerfComparisonClass,
     samples: &[PairedTimingSample],
+    planned_pairs: usize,
     target_speedup: f64,
     alpha: f64,
 ) -> PerfEprocessReport {
+    let log_threshold = std::f64::consts::LN_2 - alpha.ln();
+    let threshold = (2.0 / alpha).min(f64::MAX);
     if samples.is_empty()
+        || samples.len() != planned_pairs
         || !target_speedup.is_finite()
         || target_speedup <= 0.0
         || !alpha.is_finite()
@@ -342,13 +342,11 @@ pub fn evaluate_perf_eprocess_gate(
             case_id: case_id.to_string(),
             comparison_class,
             sample_count: samples.len(),
+            planned_pairs,
             target_speedup,
             alpha,
-            rejection_threshold_e: if alpha > 0.0 {
-                1.0 / alpha
-            } else {
-                f64::INFINITY
-            },
+            rejection_threshold_e: threshold,
+            log_rejection_threshold_e: log_threshold,
             geometric_mean_speedup: 0.0,
             bca_ci95_lower: 0.0,
             bca_ci95_upper: 0.0,
@@ -360,28 +358,29 @@ pub fn evaluate_perf_eprocess_gate(
         };
     }
 
-    let log_ratios: Vec<f64> = samples
-        .iter()
-        .map(|s| (s.incumbent_ns as f64 / s.engine_ns as f64).ln())
-        .collect();
     let log_target = target_speedup.ln();
-    let win_increments: Vec<f64> = log_ratios.iter().map(|&r| r - log_target).collect();
-    // Reverse e-process detects regressions strictly below 1.0x (i.e. -log_ratio > 0).
-    let reg_increments: Vec<f64> = log_ratios.iter().map(|&r| -r).collect();
-
-    let win_log_e = compute_predictable_gro_log_e_value(&win_increments);
-    let reg_log_e = compute_predictable_gro_log_e_value(&reg_increments);
-    let win_e = win_log_e.min(700.0).exp();
-    let reg_e = reg_log_e.min(700.0).exp();
-    let threshold = 1.0 / alpha;
+    let win_bound = LOG_RATIO_BOUND + log_target.abs();
+    let mut win = PredictableBet::default();
+    let mut regression = PredictableBet::default();
+    let mut log_ratios = Vec::with_capacity(samples.len());
+    for pair in samples {
+        let ratio = (pair.incumbent_ns as f64 / pair.engine_ns as f64).ln();
+        log_ratios.push(ratio);
+        win.observe((ratio - log_target) / win_bound);
+        // A missed target alone is not a regression. Bet against parity.
+        regression.observe(-ratio / LOG_RATIO_BOUND);
+    }
 
     let (geomean, bca_lo, bca_hi) = compute_paired_bca_ci95(&log_ratios, case_id, 2_000);
 
-    let decision = if reg_e >= threshold && bca_hi < 1.0 {
+    // A point mass has no jackknife variation to estimate acceleration.
+    let decision = if bca_lo == bca_hi {
+        PerfEprocessDecision::InconclusiveContinue
+    } else if regression.log_wealth >= log_threshold && bca_hi < 1.0 {
         PerfEprocessDecision::RegressionBlocked
-    } else if win_e >= threshold && bca_lo >= target_speedup {
+    } else if win.log_wealth >= log_threshold && bca_lo >= target_speedup {
         match comparison_class {
-            PerfComparisonClass::LiveIncumbent => PerfEprocessDecision::DisruptiveWinVerified,
+            PerfComparisonClass::LiveIncumbent => PerfEprocessDecision::WinPendingVerification,
             PerfComparisonClass::MaintenanceSelfSpeedup => {
                 PerfEprocessDecision::MaintenanceUpliftVerified
             }
@@ -395,16 +394,18 @@ pub fn evaluate_perf_eprocess_gate(
         case_id: case_id.to_string(),
         comparison_class,
         sample_count: samples.len(),
+        planned_pairs,
         target_speedup,
         alpha,
         rejection_threshold_e: threshold,
+        log_rejection_threshold_e: log_threshold,
         geometric_mean_speedup: geomean,
         bca_ci95_lower: bca_lo,
         bca_ci95_upper: bca_hi,
-        win_e_value: win_e,
-        win_log_e_value: win_log_e,
-        regression_e_value: reg_e,
-        regression_log_e_value: reg_log_e,
+        win_e_value: win.log_wealth.exp().min(f64::MAX),
+        win_log_e_value: win.log_wealth,
+        regression_e_value: regression.log_wealth.exp().min(f64::MAX),
+        regression_log_e_value: regression.log_wealth,
         decision,
     }
 }
@@ -412,6 +413,154 @@ pub fn evaluate_perf_eprocess_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skewed_null_common_prefix_cannot_certify_either_direction() {
+        // With probabilities 19/20 and 1/20 the tested increments are
+        // ln(2) and -19 ln(2). The all-common prefix alone has mass 0.2146.
+        assert!(0.95_f64.powi(30) > 0.21);
+        for (common, rare, target, reverse) in [
+            ((6_000_000, 1_000_000), (3_000, 524_288_000), 3.0_f64, false),
+            ((1_000_000, 2_000_000), (524_288_000, 1_000), 1.0, true),
+        ] {
+            let shift = |(a, b): (u64, u64)| {
+                let r = (a as f64 / b as f64).ln();
+                if reverse { -r } else { r - target.ln() }
+            };
+            assert!((19.0 * shift(common) + shift(rare)).abs() < 1e-13);
+            let sample = PairedTimingSample {
+                incumbent_ns: common.0,
+                engine_ns: common.1,
+            };
+            let report = evaluate_perf_eprocess_gate(
+                "skewed-null",
+                PerfComparisonClass::LiveIncumbent,
+                &[sample; 30],
+                30,
+                target,
+                0.01,
+            );
+            assert_eq!(report.decision, PerfEprocessDecision::InconclusiveContinue, "{report:?}");
+            assert!(report.win_e_value < 100.0 && report.regression_e_value < 100.0);
+            assert_eq!(report.rejection_threshold_e, 200.0);
+            // Independent 60-digit Decimal reference. Multiply (1+b*z)
+            // in ordinary space, then take one logarithm at the end.
+            let (observed, expected) = if reverse {
+                (report.regression_log_e_value, 0.327_779_172_125_450_5)
+            } else {
+                (report.win_log_e_value, 0.319_902_542_704_173_6)
+            };
+            assert!((observed - expected).abs() < 1e-14);
+            let mut with_tail = [sample; 20];
+            with_tail[19] = PairedTimingSample {
+                incumbent_ns: rare.0,
+                engine_ns: rare.1,
+            };
+            let complete = evaluate_perf_eprocess_gate(
+                "skewed-null",
+                PerfComparisonClass::LiveIncumbent,
+                &with_tail,
+                20,
+                target,
+                0.01,
+            );
+            assert!((complete.geometric_mean_speedup - target).abs() < 1e-13);
+            if reverse {
+                assert!(complete.regression_e_value < 1.0);
+            } else {
+                assert!((complete.win_log_e_value + 0.050_149_068_757_085_406).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_pairs_reversal_and_predictability() {
+        let pairs = [(u64::MAX, 1), (1, u64::MAX), (4, 1), (9, 2), (5, 1)];
+        let samples = pairs.map(|(incumbent_ns, engine_ns)| PairedTimingSample {
+            incumbent_ns,
+            engine_ns,
+        });
+        let evaluate = |samples: &[PairedTimingSample], target| {
+            evaluate_perf_eprocess_gate(
+                "extremes",
+                PerfComparisonClass::LiveIncumbent,
+                samples,
+                pairs.len(),
+                target,
+                0.05,
+            )
+        };
+        let original = evaluate(&samples, 3.0);
+        assert!((original.win_log_e_value + 0.004_807_359_433_887_431).abs() < 1e-14);
+        let swapped = samples.map(|s| PairedTimingSample {
+            incumbent_ns: s.engine_ns,
+            engine_ns: s.incumbent_ns,
+        });
+        let parity = evaluate(&swapped, 1.0);
+        assert!((original.regression_log_e_value - parity.win_log_e_value).abs() < 1e-14);
+        let reciprocal = evaluate(&swapped, 1.0 / 3.0);
+        assert!((reciprocal.geometric_mean_speedup * original.geometric_mean_speedup - 1.0).abs() < 1e-14);
+        let mut reordered = samples;
+        reordered.reverse();
+        let replay = evaluate(&reordered, 3.0);
+        assert_ne!(original.win_log_e_value, replay.win_log_e_value);
+        // The small bets here are below the cap and depend on past
+        // increments. A constant-fraction implementation would disagree.
+        let near = [1.000_001_f64.ln(), 1.000_001_f64.ln(), 1.000_001_f64.ln(), 0.999_999_f64.ln()];
+        assert!((compute_predictable_gro_log_e_value(&near) - 2.254_209_867_932_4e-9).abs() < 1e-17);
+    }
+
+    #[test]
+    fn incomplete_censored_or_degenerate_inputs_cannot_qualify() {
+        let pair = PairedTimingSample { incumbent_ns: 10, engine_ns: 1 };
+        let evaluate = |samples: &[PairedTimingSample], planned, target, alpha| {
+            evaluate_perf_eprocess_gate(
+                "input-controls",
+                PerfComparisonClass::LiveIncumbent,
+                samples,
+                planned,
+                target,
+                alpha,
+            )
+        };
+        for missing in [
+            PairedTimingSample { incumbent_ns: 0, ..pair },
+            PairedTimingSample { engine_ns: 0, ..pair },
+        ] {
+            assert_eq!(evaluate(&[pair, missing], 2, 1.0, 0.01).decision, PerfEprocessDecision::InvalidInput);
+        }
+        for planned in [1, 3] {
+            assert_eq!(evaluate(&[pair, pair], planned, 1.0, 0.01).decision, PerfEprocessDecision::InvalidInput);
+        }
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(evaluate(&[pair], 1, invalid, 0.01).decision, PerfEprocessDecision::InvalidInput);
+            assert_eq!(evaluate(&[pair], 1, 1.0, invalid).decision, PerfEprocessDecision::InvalidInput);
+        }
+        for invalid in [45.0, -45.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(compute_predictable_gro_log_e_value(&[invalid, 1.0]), f64::NEG_INFINITY);
+        }
+        let flat = evaluate(&[pair; 300], 300, 1.0, 0.01);
+        assert!(flat.win_e_value > flat.rejection_threshold_e);
+        assert_eq!(flat.bca_ci95_lower, flat.bca_ci95_upper);
+        assert_eq!(flat.decision, PerfEprocessDecision::InconclusiveContinue);
+    }
+
+    #[test]
+    fn subnormal_alpha_compares_log_wealth_even_when_both_displays_saturate() {
+        let samples: Vec<_> = (0..1_500)
+            .map(|i| PairedTimingSample { incumbent_ns: u64::MAX, engine_ns: 1 + i % 2 })
+            .collect();
+        let alpha = f64::from_bits(1);
+        for (n, expected) in [(1_300, PerfEprocessDecision::InconclusiveContinue), (1_500, PerfEprocessDecision::WinPendingVerification)] {
+            let report = evaluate_perf_eprocess_gate(
+                "tiny-alpha", PerfComparisonClass::LiveIncumbent, &samples[..n], n, 1.0, alpha,
+            );
+            assert_eq!(report.win_e_value, f64::MAX);
+            assert_eq!(report.rejection_threshold_e, f64::MAX);
+            assert!(report.log_rejection_threshold_e > 745.0);
+            assert_eq!(report.decision, expected);
+        }
+    }
 
     #[test]
     fn gro_eprocess_controls_false_positives_under_null_optional_stopping() {
@@ -460,7 +609,7 @@ mod tests {
             3.0,
             0.05,
         );
-        assert_eq!(report.decision, PerfEprocessDecision::DisruptiveWinVerified);
+        assert_eq!(report.decision, PerfEprocessDecision::DisruptiveWinVerified, "{report:?}");
         assert!(report.win_e_value >= 20.0);
         assert!(report.bca_ci95_lower >= 3.0);
 
@@ -508,6 +657,7 @@ mod tests {
             "det-case",
             PerfComparisonClass::LiveIncumbent,
             &samples,
+            25,
             1.5,
             0.05,
         );
@@ -515,6 +665,7 @@ mod tests {
             "det-case",
             PerfComparisonClass::LiveIncumbent,
             &samples,
+            25,
             1.5,
             0.05,
         );
@@ -524,6 +675,7 @@ mod tests {
             "empty",
             PerfComparisonClass::LiveIncumbent,
             &[],
+            0,
             3.0,
             0.05,
         );

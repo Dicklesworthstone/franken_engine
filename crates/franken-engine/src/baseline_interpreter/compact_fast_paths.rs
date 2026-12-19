@@ -19885,6 +19885,10 @@ mod tests {
             "var q=[],i=0;while(i<623){q.push({seq:i,x:i%7,v:i+2});i=i+1;}q[0].seq=70;q[0].seq+q[622].v+q[513].x+q.length;",
             1319,
         ),
+        (
+            "var a=[],i=-210;while(i<210){a.push({num:i,key:'id'+i});i=i+1;}a.length+a[0].key.length+a[110].key.length+a[111].key.length+a[210].key.length+a[419].key.length;",
+            445,
+        ),
     ];
 
     #[test]

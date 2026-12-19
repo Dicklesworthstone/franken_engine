@@ -60,6 +60,7 @@ const SUBTAG_PREFIX: u64 = 0xFFF8_0000_0000_0000;
 /// Prefix for 0..=6 byte inline ASCII strings (`0xFFF9..=0xFFFF`).
 const INLINE_STR_PREFIX_BASE: u64 = 0xFFF9;
 const INLINE_STR_SPACE_START: u64 = INLINE_STR_PREFIX_BASE << 48;
+const INLINE_STR_PAYLOAD: u64 = (1 << 48) - 1;
 
 const SUBTAG_SMI: u64 = 0x0000;
 const SUBTAG_PRIMITIVE: u64 = 0x0001;
@@ -259,8 +260,62 @@ impl TaggedVal {
         for (i, &b) in bytes.iter().enumerate() {
             payload |= u64::from(b) << (i * 8);
         }
-        let prefix = (INLINE_STR_PREFIX_BASE + bytes.len() as u64) << 48;
-        Some(Self(prefix | payload))
+        Some(Self::inline_ascii(payload, bytes.len()))
+    }
+
+    #[inline]
+    fn inline_ascii(payload: u64, len: usize) -> Self {
+        debug_assert!(len <= 6 && payload >> (len * 8) == 0);
+        Self(((INLINE_STR_PREFIX_BASE + len as u64) << 48) | payload)
+    }
+
+    /// Join an inline ASCII string and a signed integer in either operand
+    /// order. Both inputs produce ASCII, so byte and UTF-16 limits coincide.
+    /// Decline before the caller stages a field that needs a wider value.
+    #[inline]
+    pub(super) fn join_inline_i32(
+        self,
+        value: i32,
+        text_first: bool,
+        ceiling: usize,
+    ) -> Option<Self> {
+        if !self.is_inline_str() || !(-99_999..=999_999).contains(&value) {
+            return None;
+        }
+        let text_len = ((self.0 >> 48) - INLINE_STR_PREFIX_BASE) as usize;
+        let text = self.0 & INLINE_STR_PAYLOAD;
+        // The first character occupies the low byte, even on big-endian
+        // hosts. Prepend each earlier pair without a temporary string.
+        let pair = |n| u64::from(u16::from_le_bytes(super::decimal_pair(n)));
+        let mut magnitude = value.unsigned_abs();
+        let mut digits = 0u64;
+        let mut len = 0usize;
+        while magnitude >= 100 {
+            digits = (digits << 16) | pair(magnitude % 100);
+            len += 2;
+            magnitude /= 100;
+        }
+        if magnitude < 10 {
+            digits = (digits << 8) | u64::from(b'0' + magnitude as u8);
+            len += 1;
+        } else {
+            digits = (digits << 16) | pair(magnitude);
+            len += 2;
+        }
+        if value < 0 {
+            digits = (digits << 8) | u64::from(b'-');
+            len += 1;
+        }
+        let total = text_len + len;
+        if total > ceiling.min(6) {
+            return None;
+        }
+        let payload = if text_first {
+            text | (digits << (8 * text_len))
+        } else {
+            digits | (text << (8 * len))
+        };
+        Some(Self::inline_ascii(payload, total))
     }
 
     #[inline(always)]
@@ -275,7 +330,7 @@ impl TaggedVal {
             return None;
         }
         let len = ((self.0 >> 48) - INLINE_STR_PREFIX_BASE) as usize;
-        let payload = self.0 & 0x0000_FFFF_FFFF_FFFF;
+        let payload = self.0 & INLINE_STR_PAYLOAD;
         let bytes = [
             (payload & 0xFF) as u8,
             ((payload >> 8) & 0xFF) as u8,
@@ -1424,6 +1479,61 @@ mod tests {
             sum.to_value(&arena),
             Some(Value::Int(i64::from(i32::MAX) + 1))
         );
+    }
+
+    #[test]
+    fn tagged_val_inline_decimal_join_matches_scalar_bytes_and_limits() {
+        for value in [
+            i32::MIN,
+            -100_000,
+            -99_999,
+            -10_001,
+            -10_000,
+            -999,
+            -100,
+            -99,
+            -10,
+            -9,
+            -1,
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            101,
+            999,
+            1_000,
+            1_009,
+            9_999,
+            10_000,
+            10_101,
+            99_999,
+            100_000,
+            100_007,
+            999_999,
+            1_000_000,
+            i32::MAX,
+        ] {
+            for text in ["", "a", "\0!", "xyz", "0123", "x\0y!z", "abcdef"] {
+                let tag = TaggedVal::from_inline_str(text).unwrap();
+                for (first, expected) in [
+                    (true, format!("{text}{value}")),
+                    (false, format!("{value}{text}")),
+                ] {
+                    for ceiling in 0..=7 {
+                        let scalar = TaggedVal::from_inline_str(&expected)
+                            .filter(|_| expected.len() <= ceiling);
+                        assert_eq!(
+                            tag.join_inline_i32(value, first, ceiling),
+                            scalar,
+                            "text={text:?} value={value} first={first} ceiling={ceiling}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(TaggedVal::from_smi(4).join_inline_i32(2, true, 6), None);
     }
 
     #[test]

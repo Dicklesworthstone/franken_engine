@@ -10,7 +10,6 @@ use super::{
 };
 use crate::baseline_interpreter::{
     MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, compact_fast_paths::LITERAL_INLINE_LIMIT,
-    format_i64_bytes,
 };
 use std::sync::Arc;
 
@@ -30,25 +29,8 @@ impl Cell {
             (Self::Integer(n), Self::Inline(s)) => (s, n, false),
             _ => return None,
         };
-        let (text, len) = tag.as_inline_str_bytes()?;
-        let mut decimal = [0; 24];
-        let digits = format_i64_bytes(i64::from(i32::try_from(number).ok()?), &mut decimal);
-        let text = &text[..len];
-        let (left, right) = if first {
-            (text, digits)
-        } else {
-            (digits, text)
-        };
-        let mut buf = [0; 6];
-        let total = left.len() + right.len();
-        if total > ceiling || total > buf.len() {
-            return None;
-        }
-        buf[..left.len()].copy_from_slice(left);
-        buf[left.len()..total].copy_from_slice(right);
-        Some(Self::Inline(TaggedVal::from_inline_str(
-            std::str::from_utf8(&buf[..total]).ok()?,
-        )?))
+        tag.join_inline_i32(i32::try_from(number).ok()?, first, ceiling)
+            .map(Self::Inline)
     }
 }
 

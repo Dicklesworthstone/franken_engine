@@ -360,6 +360,36 @@ impl DeclassificationObligation {
 // IR2 Label Assignment — rules for assigning labels to IR2 nodes
 // ---------------------------------------------------------------------------
 
+/// Optional classification of file contents under a sandbox root. Both
+/// classes raise the normal filesystem floor. Neither grants read access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectedFileClass {
+    Credential,
+    KeyMaterial,
+}
+
+impl ProtectedFileClass {
+    /// Parse the same signed package metadata for live and replayed reads.
+    pub(crate) fn from_metadata(
+        metadata: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Option<Self>, String> {
+        match metadata.get("ifc.file_read_class").map(String::as_str) {
+            None => Ok(None),
+            Some("credential") => Ok(Some(Self::Credential)),
+            Some("key_material") => Ok(Some(Self::KeyMaterial)),
+            Some(_) => Err("ifc.file_read_class must be credential or key_material".to_string()),
+        }
+    }
+
+    pub(crate) fn label(self) -> Label {
+        Ir2LabelSource::CredentialPath {
+            is_key_material: self == Self::KeyMaterial,
+        }
+        .assign_label()
+    }
+}
+
 /// Source classification for IR2 label assignment.
 ///
 /// Each IR2 node's data label is determined by its source:

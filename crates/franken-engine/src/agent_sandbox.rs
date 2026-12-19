@@ -51,6 +51,7 @@ use serde::{Deserialize, Serialize};
 use crate::capability::RuntimeCapability;
 use crate::evidence_ledger::{EvidenceEntry, EvidenceVerificationIdentity};
 use crate::execution_orchestrator::{ExtensionPackage, OrchestratorResult};
+use crate::ifc_artifacts::ProtectedFileClass;
 
 pub const AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-manifest.v1";
 pub const AGENT_SANDBOX_REPORT_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-report.v2";
@@ -282,6 +283,8 @@ impl AgentSandboxManifest {
             return Err(AgentSandboxError::EmptyField { field: "agent_id" });
         }
         self.network_egress_policy()?;
+        ProtectedFileClass::from_metadata(&self.metadata)
+            .map_err(|detail| AgentSandboxError::InvalidHostIoConfiguration { detail })?;
         if let Some(budget) = self.host_io_budget {
             budget.limits()?;
         }
@@ -686,6 +689,41 @@ mod tests {
     #[test]
     fn valid_manifest_passes_validation() {
         manifest().validate().expect("manifest validates");
+    }
+
+    #[test]
+    fn file_read_class_can_only_raise_the_floor_and_never_grants_reads() {
+        use crate::ifc_artifacts::Label;
+
+        let mut policy = manifest();
+        policy.tool_grants.clear();
+        for (class, expected) in [
+            ("credential", Label::Secret),
+            ("key_material", Label::TopSecret),
+        ] {
+            policy
+                .metadata
+                .insert("ifc.file_read_class".into(), class.into());
+            let package = policy
+                .to_extension_package("42;".into(), None, "test", false)
+                .unwrap();
+            assert!(package.capabilities.is_empty());
+            assert_eq!(
+                ProtectedFileClass::from_metadata(&package.metadata)
+                    .unwrap()
+                    .map(ProtectedFileClass::label),
+                Some(expected)
+            );
+        }
+        for invalid in ["", "public", "Internal", "credential ", "unknown"] {
+            policy
+                .metadata
+                .insert("ifc.file_read_class".into(), invalid.into());
+            assert!(matches!(
+                policy.validate(),
+                Err(AgentSandboxError::InvalidHostIoConfiguration { .. })
+            ));
+        }
     }
 
     #[test]

@@ -6644,6 +6644,10 @@ impl ExecutionOrchestrator {
         // capabilities (bd-11ua).
         let granted_capabilities = self.granted_execution_capabilities(package);
 
+        let file_read_class =
+            crate::ifc_artifacts::ProtectedFileClass::from_metadata(&package.metadata)
+                .map_err(|detail| OrchestratorError::IfcRuntimeGuardBlocked { detail })?;
+
         let module_root = if self.module_resolver.is_some() {
             // A delivered entry's source label is an opaque identity. Do not
             // canonicalize even its parent as a diagnostic filesystem root.
@@ -6660,6 +6664,7 @@ impl ExecutionOrchestrator {
             .max_total_memory_bytes
             .min(memory_budget_bytes);
         quickjs_config.granted_capabilities = granted_capabilities.clone();
+        quickjs_config.file_read_class = file_read_class;
         quickjs_config.sandbox_policy = self.config.sandbox_policy.clone();
         quickjs_config.extension_id = Some(package.extension_id.clone());
         quickjs_config.cancellation_token = cancellation_token.cloned();
@@ -6694,6 +6699,7 @@ impl ExecutionOrchestrator {
         v8_config.max_total_memory_bytes =
             v8_config.max_total_memory_bytes.min(memory_budget_bytes);
         v8_config.granted_capabilities = granted_capabilities;
+        v8_config.file_read_class = file_read_class;
         v8_config.sandbox_policy = self.config.sandbox_policy.clone();
         v8_config.extension_id = Some(package.extension_id.clone());
         v8_config.cancellation_token = cancellation_token.cloned();

@@ -17,6 +17,27 @@
 pub(super) enum NumberLocaleValue<'a> {
     Number(f64),
     BigInt(&'a str),
+    /// Validated decimal text, without an exponent or a leading plus.
+    Decimal(&'a str),
+}
+
+impl NumberLocaleValue<'_> {
+    pub(super) fn digit_bytes(self) -> usize {
+        match self {
+            Self::Number(_) => 0,
+            Self::BigInt(text) | Self::Decimal(text) => text.len(),
+        }
+    }
+
+    fn sign_and_zero(self) -> (bool, bool) {
+        match self {
+            Self::Number(n) => (n.is_sign_negative(), n == 0.0),
+            Self::BigInt(text) | Self::Decimal(text) => (
+                text.starts_with('-'),
+                !text.bytes().any(|b| matches!(b, b'1'..=b'9')),
+            ),
+        }
+    }
 }
 
 impl From<f64> for NumberLocaleValue<'_> {
@@ -537,7 +558,10 @@ pub(super) fn format_number_locale_parts<'a>(
     locale: Option<&str>,
     options: &NumberLocaleOptions,
 ) -> Result<Vec<(&'static str, String)>, NumberLocaleError> {
-    let formatted = format_number(value.into(), locale, options)?;
+    Ok(number_parts(format_number(value.into(), locale, options)?))
+}
+
+fn number_parts(formatted: FormattedNumber) -> Vec<(&'static str, String)> {
     let mut parts = Vec::new();
     if !formatted.sign.is_empty() {
         let kind = if formatted.sign == "-" {
@@ -573,7 +597,84 @@ pub(super) fn format_number_locale_parts<'a>(
     if !formatted.suffix.is_empty() {
         parts.push(("percentSign", formatted.suffix.to_string()));
     }
-    Ok(parts)
+    parts
+}
+
+type RangePart = (&'static str, String, &'static str);
+
+/// ECMA-402 PartitionNumberRangePattern for the same provider layouts
+/// used by format(). Preserve endpoint order even for decreasing ranges.
+pub(super) fn format_range_parts(
+    start: NumberLocaleValue<'_>,
+    end: NumberLocaleValue<'_>,
+    locale: &str,
+    options: &NumberLocaleOptions,
+) -> Result<Vec<RangePart>, NumberLocaleError> {
+    let first = format_number(start, Some(locale), options)?;
+    let last = format_number(end, Some(locale), options)?;
+    // CLDR 46 range and approximation symbols (Node 22.13.1, ICU 76.1).
+    let (separator, approximate) = match locale.split('-').next() {
+        Some("de") => ("–", "≈"),
+        Some("ja") => ("～", "約"),
+        Some("ko") => ("~", "~"),
+        Some("zh") => ("-", "~"),
+        _ => ("–", "~"),
+    };
+    let mut result = Vec::new();
+    // Hidden signs must not collapse opposite nonzero endpoints. Two
+    // exact zeroes collapse only if their displayed signs agree.
+    let (start_negative, start_zero) = start.sign_and_zero();
+    let (end_negative, end_zero) = end.sign_and_zero();
+    if first.sign == last.sign
+        && first.body == last.body
+        && (start_negative == end_negative || (start_zero && end_zero))
+    {
+        result.push(("approximatelySign", approximate.to_owned(), "shared"));
+        result.extend(
+            number_parts(first)
+                .into_iter()
+                .map(|(k, v)| (k, v, "shared")),
+        );
+        return Ok(result);
+    }
+
+    // A multi-character unit modifier (e.g. US$ or -$) is shared if
+    // both endpoints have it. A single currency or percent sign repeats.
+    let unit = !first.prefix.is_empty() || !first.suffix.is_empty();
+    let collapse = unit
+        && first.sign == last.sign
+        && (!first.sign.is_empty() || first.prefix.chars().count() > 1);
+    let spaced = !collapse && (unit || !first.sign.is_empty());
+    let mut left = number_parts(first);
+    let mut right = number_parts(last);
+    let mut suffix = None;
+    if collapse {
+        let prefix = left
+            .iter()
+            .take_while(|(kind, _)| matches!(*kind, "plusSign" | "minusSign" | "currency"))
+            .count();
+        result.extend(left.drain(..prefix).map(|(k, v)| (k, v, "shared")));
+        right.drain(..prefix);
+        if left.last().is_some_and(|(kind, _)| *kind == "percentSign") {
+            suffix = left.pop();
+            right.pop();
+        }
+    }
+    result.extend(left.into_iter().map(|(k, v)| (k, v, "startRange")));
+    result.push((
+        "literal",
+        if spaced {
+            format!(" {separator} ")
+        } else {
+            separator.to_owned()
+        },
+        "shared",
+    ));
+    result.extend(right.into_iter().map(|(k, v)| (k, v, "endRange")));
+    if let Some((kind, text)) = suffix {
+        result.push((kind, text, "shared"));
+    }
+    Ok(result)
 }
 
 /// Preserve a direct string assembly path for `format` while sharing every
@@ -611,6 +712,11 @@ fn format_number(
             } else {
                 None
             },
+        ),
+        NumberLocaleValue::Decimal(text) => (
+            text.starts_with('-'),
+            std::borrow::Cow::Borrowed(text.strip_prefix('-').unwrap_or(text)),
+            None,
         ),
         NumberLocaleValue::BigInt(digits) => {
             let magnitude = digits.strip_prefix('-').unwrap_or(digits);
@@ -769,8 +875,8 @@ fn round_fixed(
     mode: RoundingMode,
     negative: bool,
 ) -> (String, String) {
-    // The caller supplies either a Number's shortest round-trip decimal
-    // form or a BigInt's exact digits, never exponent notation.
+    // The caller supplies unsigned decimal digits with an optional point,
+    // never exponent notation.
     let (integer, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
     let mut digits: Vec<u8> = integer
         .bytes()

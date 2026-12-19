@@ -228,6 +228,8 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("Intl.NumberFormat", "supportedLocalesOf", 1),
     ("Intl.NumberFormat.boundFormat", "", 1),
     ("Intl.NumberFormat.prototype", "format", 1),
+    ("Intl.NumberFormat.prototype", "formatRange", 2),
+    ("Intl.NumberFormat.prototype", "formatRangeToParts", 2),
     ("Intl.NumberFormat.prototype", "formatToParts", 1),
     ("Intl.NumberFormat.prototype", "get format", 0),
     ("Intl.NumberFormat.prototype", "resolvedOptions", 0),

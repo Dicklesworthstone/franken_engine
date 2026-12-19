@@ -23,9 +23,10 @@
 //!
 //! Best fit uses lookup. Alias data covers a subset of CLDR. Direct
 //! Number, BigInt and Date formatting uses the corresponding constructor's
-//! provider lookup. NumberFormat and DateTimeFormat have formatToParts
-//! over their shared exact Number/BigInt formatters; no formatRange,
-//! DisplayNames or Locale. Constructors and `supportedLocalesOf` share one
+//! provider lookup. NumberFormat supports ranges and range parts over
+//! the same decimal, currency and percent layouts as formatToParts.
+//! DateTimeFormat lacks ranges. DisplayNames and Locale are unavailable.
+//! Constructors and `supportedLocalesOf` share one
 //! provider inventory. Segmenter exposes the en/en-US root provider over
 //! UAX #29, without new locale tailoring (see `intl_segmenter`). Service
 //! constructors materialize lazily on `Intl` and expose canonical prototypes
@@ -37,8 +38,7 @@ use super::*;
 
 use date_locale::{DateComponents, Digits, FormatStyle, HourCycle, MonthStyle, TextWidth};
 
-/// The parts of a formatted relative time or list: each part's `type`, its
-/// text and, for a relative time's number, its `unit`.
+/// Part type, text and optional metadata (relative time unit or range source).
 type FormattedParts = Vec<(&'static str, String, Option<&'static str>)>;
 
 /// Which caller's ToDateTimeOptions `required` / `defaults` apply (ECMA-402
@@ -267,7 +267,12 @@ impl InterpreterCore {
                 self.install_intl_prototype_methods(
                     proto,
                     service,
-                    &["formatToParts", "resolvedOptions"],
+                    &[
+                        "formatToParts",
+                        "formatRange",
+                        "formatRangeToParts",
+                        "resolvedOptions",
+                    ],
                 )?;
             }
             "DateTimeFormat" => {
@@ -586,7 +591,14 @@ impl InterpreterCore {
         }
         self.install_prototype_constructor(prototype, service_constructor(service))?;
         let methods: &[&str] = match service {
-            "NumberFormat" | "DateTimeFormat" => &["format", "formatToParts", "resolvedOptions"],
+            "NumberFormat" => &[
+                "format",
+                "formatToParts",
+                "formatRange",
+                "formatRangeToParts",
+                "resolvedOptions",
+            ],
+            "DateTimeFormat" => &["format", "formatToParts", "resolvedOptions"],
             "Collator" => &["compare", "resolvedOptions"],
             "RelativeTimeFormat" | "ListFormat" => &["format", "formatToParts", "resolvedOptions"],
             "Segmenter" => &["segment", "resolvedOptions"],
@@ -889,30 +901,35 @@ impl InterpreterCore {
                 }
                 self.intl_segment(resolved, input)
             }
-            "format" | "formatToParts" if service == "NumberFormat" => {
-                let value = arg(self, 0)?;
-                // ToNumeric starts with ToPrimitive(number), including for
-                // wrappers and custom @@toPrimitive/valueOf hooks. Preserve a
-                // resulting BigInt instead of passing it through ToNumber.
-                let primitive = if value.is_object_like() {
-                    self.coerce_runtime_primitive(Some(module), value, false)?
-                } else {
-                    value
-                };
-                if let Some(pending) = self.take_pending_hostcall_result_label() {
-                    observed = observed.join(&pending);
+            "formatRange" | "formatRangeToParts" if service == "NumberFormat" => {
+                let (start, end) = (arg(self, 0)?, arg(self, 1)?);
+                // Both arguments must be present before invoking either
+                // conversion hook. Check NaN only after both conversions.
+                if matches!(start, Value::Undefined) || matches!(end, Value::Undefined) {
+                    return Err(InterpreterError::TypeError {
+                        expected: "two defined number range endpoints".to_string(),
+                        got: "undefined".to_string(),
+                    });
                 }
-                let number = match &primitive {
-                    Value::BigInt(digits) => number_locale::NumberLocaleValue::BigInt(digits),
-                    other => number_locale::NumberLocaleValue::Number(
-                        Self::coerce_to_float(other).ok_or_else(|| {
-                            InterpreterError::TypeError {
-                                expected: "a value convertible to a number".to_string(),
-                                got: other.type_name().to_string(),
-                            }
-                        })?,
-                    ),
-                };
+                let start = self.intl_numeric_primitive(module, start, &mut observed)?;
+                let start = Self::intl_numeric_value(&start)?;
+                let end = self.intl_numeric_primitive(module, end, &mut observed)?;
+                let end = Self::intl_numeric_value(&end)?;
+                if [start, end]
+                    .iter()
+                    .any(|n| matches!(n, number_locale::NumberLocaleValue::Number(v) if v.is_nan()))
+                {
+                    return Err(InterpreterError::RangeError {
+                        message: "Invalid number range endpoint: NaN".to_string(),
+                    });
+                }
+                let (locale, options) = self.intl_number_options_from(resolved)?;
+                self.intl_number_range([start, end], &locale, &options, method, &observed)
+            }
+            "format" | "formatToParts" if service == "NumberFormat" => {
+                let primitive =
+                    self.intl_numeric_primitive(module, arg(self, 0)?, &mut observed)?;
+                let number = Self::intl_numeric_value(&primitive)?;
                 let (locale, options) = self.intl_number_options_from(resolved)?;
                 let formatted =
                     self.intl_format_numeric_result(number, &locale, &options, method)?;
@@ -1864,13 +1881,129 @@ impl InterpreterCore {
         Ok(formatted)
     }
 
-    /// Both public numeric entry points use the same decimal formatter and
+    fn intl_numeric_primitive(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+        observed: &mut Label,
+    ) -> Result<Value, InterpreterError> {
+        let primitive = if value.is_object_like() {
+            self.coerce_runtime_primitive(Some(module), value, false)?
+        } else {
+            value
+        };
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            *observed = observed.join(&pending);
+        }
+        Ok(primitive)
+    }
+
+    fn intl_numeric_value(
+        value: &Value,
+    ) -> Result<number_locale::NumberLocaleValue<'_>, InterpreterError> {
+        use number_locale::NumberLocaleValue;
+        if let Value::BigInt(digits) = value {
+            return Ok(NumberLocaleValue::BigInt(digits));
+        }
+        let number = Self::coerce_to_float(value).ok_or_else(|| InterpreterError::TypeError {
+            expected: "a value convertible to a number".to_string(),
+            got: value.type_name().to_string(),
+        })?;
+        // Keep the original decimal digits for ordinary numeric strings.
+        // Exponent and radix spellings still use StringToNumber.
+        if number.is_finite()
+            && let Value::Str(text) = value
+        {
+            let text = text.trim_matches(primitive_conversion::is_js_whitespace);
+            let text = text.strip_prefix('+').unwrap_or(text);
+            let unsigned = text.strip_prefix('-').unwrap_or(text);
+            if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                return Ok(NumberLocaleValue::Decimal(text));
+            }
+        }
+        Ok(NumberLocaleValue::Number(number))
+    }
+
+    fn intl_number_range(
+        &mut self,
+        endpoints: [number_locale::NumberLocaleValue<'_>; 2],
+        locale: &str,
+        options: &number_locale::NumberLocaleOptions,
+        method: &str,
+        observed: &Label,
+    ) -> Result<Value, InterpreterError> {
+        // Both result forms share the same partition. Account for both
+        // endpoints while the guest array or concatenated string is built.
+        let bytes = endpoints.iter().fold(0u64, |total, n| {
+            total.saturating_add(Self::intl_numeric_scratch(n.digit_bytes(), true))
+        });
+        self.json_reserve_temporary(bytes)?;
+        let outcome = (|| {
+            for n in endpoints {
+                self.intl_charge_digits(n.digit_bytes())?;
+            }
+            let parts =
+                number_locale::format_range_parts(endpoints[0], endpoints[1], locale, options)
+                    .map_err(Self::intl_number_error)?;
+            if method == "formatRange" {
+                let size = parts
+                    .iter()
+                    .fold(0usize, |size, (_, text, _)| size.saturating_add(text.len()));
+                self.check_string_limit(size)?;
+            } else {
+                for (_, text, _) in &parts {
+                    self.check_string_limit(text.len())?;
+                }
+            }
+            self.intl_parts_result_with_label(
+                method,
+                parts
+                    .into_iter()
+                    .map(|(kind, text, source)| (kind, text, Some(source)))
+                    .collect(),
+                observed,
+            )
+        })();
+        self.json_release_temporary(bytes);
+        outcome
+    }
+
+    /// Public numeric entry points use the same decimal formatter and
     /// resource admission. A BigInt can be much wider than a finite Number;
     /// admit its linear formatting scratch before materializing any digits or
     /// parts. The shared string/JSON scratch ledger keeps the allowance live
     /// while parts become guest objects; normal heap admission then counts the
     /// actual objects alongside that scratch instead of losing the temporary
     /// ownership during an allocation or memory reconciliation.
+    fn intl_numeric_scratch(digits: usize, parts: bool) -> u64 {
+        if digits == 0 {
+            return 0;
+        }
+        // Sixteen bytes per digit cover rounding, grouping, final string
+        // copies and their geometric capacity. Up to 100 fraction digits,
+        // a percent shift, carry, sign and currency fit the fixed margin.
+        let mut bytes_per_digit = 16u64;
+        if parts {
+            // Indian grouping yields at most one part per integer digit.
+            // Both Rust parts vectors and the guest-value vector may be
+            // live together, plus short type/value string allocations.
+            bytes_per_digit = bytes_per_digit
+                .saturating_add(2 * std::mem::size_of::<(&str, String, Option<&str>)>() as u64)
+                .saturating_add(std::mem::size_of::<Value>() as u64)
+                .saturating_add(2 * MEMORY_ESTIMATE_STRING_BASE_BYTES);
+        }
+        (digits as u64)
+            .saturating_add(128)
+            .saturating_mul(bytes_per_digit)
+    }
+
+    fn intl_charge_digits(&mut self, digits: usize) -> Result<(), InterpreterError> {
+        for _ in 0..digits.div_ceil(256) {
+            self.json_charge_work()?;
+        }
+        Ok(())
+    }
+
     fn intl_format_numeric_result(
         &mut self,
         number: number_locale::NumberLocaleValue<'_>,
@@ -1878,34 +2011,10 @@ impl InterpreterCore {
         options: &number_locale::NumberLocaleOptions,
         method: &str,
     ) -> Result<Value, InterpreterError> {
-        let temporary_bytes = if let number_locale::NumberLocaleValue::BigInt(digits) = number {
-            // Sixteen bytes per digit cover rounding, grouping, final string
-            // copies and their geometric capacity. Up to 100 fraction digits,
-            // a percent shift, carry, sign and currency fit the fixed margin.
-            let mut bytes_per_digit = 16u64;
-            if method != "format" {
-                // Indian grouping yields at most one part per integer digit.
-                // Both Rust parts vectors and the guest-value vector may be
-                // live together, plus short type/value string allocations.
-                bytes_per_digit = bytes_per_digit
-                    .saturating_add(2 * std::mem::size_of::<(&str, String, Option<&str>)>() as u64)
-                    .saturating_add(std::mem::size_of::<Value>() as u64)
-                    .saturating_add(2 * MEMORY_ESTIMATE_STRING_BASE_BYTES);
-            }
-            (digits.len() as u64)
-                .saturating_add(128)
-                .saturating_mul(bytes_per_digit)
-        } else {
-            0
-        };
+        let temporary_bytes = Self::intl_numeric_scratch(number.digit_bytes(), method != "format");
         self.json_reserve_temporary(temporary_bytes)?;
         let outcome = (|| {
-            if let number_locale::NumberLocaleValue::BigInt(digits) = number {
-                // Match the shared string builders' bounded native-work unit.
-                for _ in 0..digits.len().div_ceil(256) {
-                    self.json_charge_work()?;
-                }
-            }
+            self.intl_charge_digits(number.digit_bytes())?;
             if method == "format" {
                 let text = number_locale::format_number_locale(number, Some(locale), options)
                     .map_err(Self::intl_number_error)?;
@@ -2927,15 +3036,15 @@ impl InterpreterCore {
         outcome
     }
 
-    /// `format` joins the parts; `formatToParts` returns them as
-    /// `{ type, value }` objects (with `unit` for a relative time's number).
+    /// String methods join the parts. Each part object has type and value,
+    /// plus source for ranges or unit for the numbers in relative time.
     fn intl_parts_result_with_label(
         &mut self,
         method: &str,
         parts: FormattedParts,
         label: &Label,
     ) -> Result<Value, InterpreterError> {
-        if method == "format" {
+        if matches!(method, "format" | "formatRange") {
             if *label != Label::Public {
                 self.replace_pending_hostcall_result_label(Some(label.clone()))?;
             }
@@ -2947,10 +3056,15 @@ impl InterpreterCore {
             ));
         }
         let mut list = Vec::with_capacity(parts.len());
-        for (kind, text, unit) in parts {
+        for (kind, text, metadata) in parts {
             let mut properties = vec![("type", Value::str(kind)), ("value", Value::str(text))];
-            if let Some(unit) = unit {
-                properties.push(("unit", Value::str(unit)));
+            if let Some(extra) = metadata {
+                let key = if method == "formatRangeToParts" {
+                    "source"
+                } else {
+                    "unit"
+                };
+                properties.push((key, Value::str(extra)));
             }
             let part = self.alloc_object_with_properties(&properties)?;
             if *label != Label::Public {
@@ -3504,6 +3618,86 @@ fn canonicalize_locale_tag(tag: &str) -> Option<String> {
 #[cfg(test)]
 mod numeric_format_budget_tests {
     use super::*;
+
+    #[test]
+    fn number_range_admits_and_charges_both_endpoints_bd_xj3sh() {
+        let digits = "7".repeat(256);
+        let endpoints = [number_locale::NumberLocaleValue::BigInt(&digits); 2];
+        let options = number_locale::NumberLocaleOptions::default();
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.instruction_budget = 1;
+        let mut core = InterpreterCore::new(config, "range-work");
+        let before = core.estimated_memory_bytes();
+        let limit = core.config.max_total_memory_bytes;
+        core.config.max_total_memory_bytes =
+            before + InterpreterCore::intl_numeric_scratch(digits.len(), true);
+        assert!(matches!(
+            core.intl_number_range(endpoints, "en", &options, "formatRange", &Label::Public),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.instructions_executed, 0);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        core.config.max_total_memory_bytes = limit;
+        assert!(matches!(
+            core.intl_number_range(
+                endpoints,
+                "en",
+                &options,
+                "formatRangeToParts",
+                &Label::Public
+            ),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(core.instructions_executed, 1);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(core.estimated_memory_bytes(), before);
+    }
+
+    #[test]
+    fn number_range_labels_include_the_source_and_shared_separator_bd_xj3sh() {
+        use number_locale::NumberLocaleValue::Number;
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "range-labels");
+        let options = number_locale::NumberLocaleOptions::default();
+        let Value::Object(parts) = core
+            .intl_number_range(
+                [Number(1.0), Number(2.0)],
+                "en",
+                &options,
+                "formatRangeToParts",
+                &Label::Secret,
+            )
+            .unwrap()
+        else {
+            panic!("expected a range parts array")
+        };
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        assert_eq!(core.own_property_label(parts, "length"), Label::Secret);
+        let elements = core.array_like_values(parts).unwrap();
+        assert_eq!(elements.len(), 3);
+        for (element, source) in elements
+            .into_iter()
+            .zip(["startRange", "shared", "endRange"])
+        {
+            let Value::Object(part) = element else {
+                panic!("expected a range part")
+            };
+            assert_eq!(
+                core.heap[part.0 as usize].properties.get("source"),
+                Some(&Value::str(source))
+            );
+            for key in ["type", "value", "source"] {
+                assert_eq!(core.own_property_label(part, key), Label::Secret);
+            }
+        }
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
 
     #[test]
     fn bigint_formatting_admits_scratch_before_allocation() {

@@ -109,6 +109,16 @@ pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 50] = [
         "",
     ),
     (
+        "Intl.NumberFormat.formatRange",
+        "Intl.NumberFormat.prototype",
+        "formatRange",
+    ),
+    (
+        "Intl.NumberFormat.formatRangeToParts",
+        "Intl.NumberFormat.prototype",
+        "formatRangeToParts",
+    ),
+    (
         "Intl.NumberFormat.formatToParts",
         "Intl.NumberFormat.prototype",
         "formatToParts",

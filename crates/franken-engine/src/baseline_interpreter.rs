@@ -6578,6 +6578,8 @@ impl BuiltinFunction {
             }
             BuiltinFunctionKind::IntlMethod => [
                 "format",
+                "formatRange",
+                "formatRangeToParts",
                 "formatToParts",
                 "compare",
                 "select",

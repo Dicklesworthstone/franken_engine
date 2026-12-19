@@ -179,6 +179,79 @@ fn locale_aliases_deduplicate_before_lookup_and_preserve_explicit_scripts_bd_xj3
 }
 
 #[test]
+fn number_ranges_apply_provider_patterns_after_rounding_bd_xj3sh() {
+    // Node v22.13.1, ICU 76.1. Decreasing ranges preserve argument order.
+    let source = r#"
+        const out = [];
+        for (const locale of ['en-US', 'de-DE', 'ja-JP', 'zh-Hant', 'ko-KR']) {
+            const nf = new Intl.NumberFormat(['generic', locale]);
+            out.push([nf.formatRange(1234.5, 6), nf.formatRange(1, 1.0001),
+                      nf.formatRange(-1, 2), nf.formatRange(3, 3)].join('|'));
+        }
+        const exact = new Intl.NumberFormat('en', {useGrouping:false});
+        out.push(exact.formatRange(9007199254740993n, '9007199254740994.25'));
+        out.push(exact.formatRange(-0, 0), exact.formatRange(1, Infinity));
+        console.log(out.join('/'));
+    "#;
+    assert_eq!(
+        output(source),
+        "1,234.5–6|~1|-1 – 2|~3/1.234,5–6|≈1|-1 – 2|≈3/1,234.5～6|約1|-1 ～ 2|約3/\
+         1,234.5-6|~1|-1 - 2|~3/1,234.5~6|~1|-1 ~ 2|~3/9007199254740993–9007199254740994.25/-0 – 0/1–∞"
+    );
+}
+
+#[test]
+fn number_range_parts_preserve_sources_and_recompose_bd_xj3sh() {
+    let source = r#"
+        const out = [];
+        function show(locale, options, start, end) {
+            const nf = new Intl.NumberFormat(locale, options);
+            const parts = nf.formatRangeToParts(start, end);
+            const value = parts.map(p => p.value).join('');
+            out.push(value === nf.formatRange(start, end) ?
+                parts.map(p => [p.source, p.type, p.value].join(':')).join('|') : 'mismatch');
+        }
+        show('de', {}, 3.25, 3.25);
+        show('en', {}, 2000, 1.5);
+        show('en-GB', {style:'currency', currency:'USD'}, 1, 2);
+        show('en', {style:'percent'}, 0.1, 0.8);
+        console.log(out.join('/'));
+    "#;
+    assert_eq!(
+        output(source),
+        "shared:approximatelySign:≈|shared:integer:3|shared:decimal:,|shared:fraction:25/\
+         startRange:integer:2|startRange:group:,|startRange:integer:000|shared:literal:–|endRange:integer:1|endRange:decimal:.|endRange:fraction:5/\
+         shared:currency:US$|startRange:integer:1|startRange:decimal:.|startRange:fraction:00|shared:literal:–|endRange:integer:2|endRange:decimal:.|endRange:fraction:00/\
+         startRange:integer:10|startRange:percentSign:%|shared:literal: – |endRange:integer:80|endRange:percentSign:%"
+    );
+}
+
+#[test]
+fn number_range_receivers_and_argument_conversion_order_bd_xj3sh() {
+    let source = r#"
+        const nf = new Intl.NumberFormat('en');
+        const log = [];
+        const a = {valueOf(){ log.push('a'); return NaN; }};
+        const b = {valueOf(){ log.push('b'); return 3n; }};
+        for (const name of ['formatRange', 'formatRangeToParts']) {
+            const fn = nf[name];
+            log.push(fn.name, fn.length);
+            for (const f of [() => fn.call({}, a, b), () => nf[name](a),
+                    () => nf[name](a, b), () => nf[name](Symbol(), b),
+                    () => nf[name](1, 'bogus')]) {
+                try { f(); log.push('accepted'); } catch(e) { log.push(e.name); }
+            }
+        }
+        console.log(log.join('|'));
+    "#;
+    assert_eq!(
+        output(source),
+        "formatRange|2|TypeError|TypeError|a|b|RangeError|TypeError|RangeError|\
+         formatRangeToParts|2|TypeError|TypeError|a|b|RangeError|TypeError|RangeError"
+    );
+}
+
+#[test]
 fn locale_conversion_precedes_option_validation_and_keeps_length_fixed() {
     let source = r#"
         const marker = {};

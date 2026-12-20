@@ -714,8 +714,8 @@ impl PropertyWitnessWords {
     }
 }
 
-/// A loop's next input is the previous output. Calls can have intervening
-/// events and different subtree sizes, so retain their exact inputs too.
+/// Consecutive loop batches can share a boundary. Calls and staged edits
+/// can have intervening events, so retain their exact inputs too.
 enum WitnessBoundaries {
     Consecutive { trips: u64, digests: Vec<u64> },
     Interrupted(Vec<WitnessSegment>),
@@ -723,7 +723,7 @@ enum WitnessBoundaries {
 
 struct WitnessSegment {
     seed: u64,
-    reads: u64,
+    repetitions: u64,
     digest: u64,
 }
 
@@ -911,16 +911,38 @@ impl WitnessFolds {
         Self::trim(runs);
     }
 
-    /// Only the canonical result of the repeated property read is shared.
+    /// Scalar dispatch between staged batches can change the next seed.
+    /// Cache only the digest. The current path determines the event charge.
+    pub(super) fn fold_interrupted(
+        &self,
+        mode: WitnessMode,
+        witness: &mut DeterministicEventWitness,
+        words: &[u64],
+        events_per_trip: u64,
+        trips: u64,
+    ) {
+        let seed = witness.digest;
+        if let Some(digest) = self.segment(mode, words, trips, seed) {
+            witness.digest = digest;
+            witness.event_count = witness
+                .event_count
+                .saturating_add(trips.saturating_mul(events_per_trip));
+        } else {
+            fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
+            self.remember_segment(mode, words, trips, seed, witness.digest);
+        }
+    }
+
+    /// Only the canonical result of the repeated words is shared.
     /// Neither the guest's return value nor its admission decision is cached.
     pub(super) fn segment(
         &self,
         mode: WitnessMode,
         words: &[u64],
-        reads: u64,
+        repetitions: u64,
         seed: u64,
     ) -> Option<u64> {
-        if !Self::cacheable(mode, words, reads) {
+        if !Self::cacheable(mode, words, repetitions) {
             return None;
         }
         let mut runs = self.0.try_lock().ok()?;
@@ -932,7 +954,8 @@ impl WitnessFolds {
             if run.words.as_ref() != words {
                 continue;
             }
-            let Ok(index) = entries.binary_search_by_key(&(seed, reads), |e| (e.seed, e.reads))
+            let Ok(index) =
+                entries.binary_search_by_key(&(seed, repetitions), |e| (e.seed, e.repetitions))
             else {
                 continue;
             };
@@ -947,17 +970,17 @@ impl WitnessFolds {
         None
     }
 
-    /// Publish only after the final cancellation poll. Never hold a cache
-    /// lock while evaluating a subtree or checking for cancellation.
+    /// Publish only a complete fold. Never hold a cache lock while
+    /// evaluating a subtree or checking for cancellation.
     pub(super) fn remember_segment(
         &self,
         mode: WitnessMode,
         words: &[u64],
-        reads: u64,
+        repetitions: u64,
         seed: u64,
         digest: u64,
     ) {
-        if !Self::cacheable(mode, words, reads) {
+        if !Self::cacheable(mode, words, repetitions) {
             return;
         }
         let Ok(mut runs) = self.0.try_lock() else {
@@ -965,7 +988,7 @@ impl WitnessFolds {
         };
         let segment = WitnessSegment {
             seed,
-            reads,
+            repetitions,
             digest,
         };
         let mut available = None;
@@ -977,7 +1000,8 @@ impl WitnessFolds {
                 continue;
             }
             // Another evaluator may have filled the same entry in the meantime.
-            let Err(index) = entries.binary_search_by_key(&(seed, reads), |e| (e.seed, e.reads))
+            let Err(index) =
+                entries.binary_search_by_key(&(seed, repetitions), |e| (e.seed, e.repetitions))
             else {
                 return;
             };
@@ -2020,6 +2044,29 @@ mod tests {
     }
 
     #[test]
+    fn repeated_witness_interrupted_charges_the_current_path_on_hits() {
+        let folds = WitnessFolds::default();
+        let mode = WitnessMode::CanonicalPropertyResolution;
+        let words = [7, 11, 0, u64::MAX];
+        for (start, events) in [(0, 1), (12, 3), (u64::MAX - 300, 2)] {
+            let mut witness = DeterministicEventWitness {
+                event_count: start,
+                ..Default::default()
+            };
+            let mut expected = witness;
+            for _ in 0..256 {
+                for word in words {
+                    expected.digest = witness_mix(expected.digest, word);
+                }
+                expected.event_count = expected.event_count.saturating_add(events);
+            }
+            folds.fold_interrupted(mode, &mut witness, &words, events, 256);
+            assert_eq!(witness, expected);
+        }
+        assert_eq!(folds.hits(), 2);
+    }
+
+    #[test]
     fn repeated_witness_interrupted_runs_share_the_loop_storage_budget() {
         let folds = WitnessFolds::default();
         let mode = WitnessMode::CanonicalPropertyResolution;
@@ -2063,8 +2110,7 @@ mod tests {
 
     #[test]
     fn repeated_witness_prepared_recursive_calls_preserve_scalar_execution() {
-        use crate::{HybridRouter, PreparedTierDispatchPolicy};
-        let prepared = HybridRouter::prepare_eval(
+        check_prepared_segments(
             "function tree(n) {
                 if (n < 1) return 1;
                 return tree(n-1) + tree(n-1);
@@ -2075,8 +2121,32 @@ mod tests {
                i=i+1;
              }
              total;",
-        )
-        .unwrap();
+            "18432",
+            1,
+        );
+    }
+
+    #[test]
+    fn repeated_witness_staged_array_edits_survive_scalar_trips() {
+        // More batches than the entire consecutive run cache. Both the
+        // element and length must come from the newly executed edits.
+        check_prepared_segments(
+            "var a = [], i = 0;
+             while (i < 12357) {
+               a.push(i);
+               a.push(i+3);
+               a.pop();
+               i = i+1;
+             }
+             a[12356] + a.length;",
+            "24713",
+            WitnessFolds::RUNS + 1,
+        );
+    }
+
+    fn check_prepared_segments(source: &str, expected: &str, min_hits: usize) {
+        use crate::{HybridRouter, PreparedTierDispatchPolicy};
+        let prepared = HybridRouter::prepare_eval(source).unwrap();
         let folds = &prepared.compact_tier1.as_ref().unwrap().witness_folds;
         let run = |policy, budget| {
             HybridRouter::default()
@@ -2084,7 +2154,7 @@ mod tests {
                 .unwrap()
         };
         let scalar = run(PreparedTierDispatchPolicy::ForceTierR, 1_000_000);
-        assert_eq!(scalar.outcome.value, "18432");
+        assert_eq!(scalar.outcome.value, expected);
         let budget = scalar.outcome.instructions_executed;
         let check = |limit| {
             let actual = run(PreparedTierDispatchPolicy::Production, limit);
@@ -2109,7 +2179,7 @@ mod tests {
         };
         let before = segment_hits();
         check(1_000_000);
-        assert!(segment_hits() > before);
+        assert!(segment_hits() >= before + min_hits);
         let locked = folds.0.lock().unwrap();
         check(1_000_000);
         drop(locked);

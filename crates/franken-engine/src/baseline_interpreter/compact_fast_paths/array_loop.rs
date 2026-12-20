@@ -965,7 +965,9 @@ impl Plan {
         // The call occupies one span, with one event for each binding
         // read inside it. All paths containing a producer are straight.
         let extra = self.producer.as_ref().map_or(0, |p| p.observations() - 1);
-        program.witness_folds.fold(
+        // The staging limit can end a batch mid-quantum. Ordinary trips
+        // before the next batch interrupt an otherwise identical run.
+        program.witness_folds.fold_interrupted(
             mode,
             witness,
             &self.words[..len],

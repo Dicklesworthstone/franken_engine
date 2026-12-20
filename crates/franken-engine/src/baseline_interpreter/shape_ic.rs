@@ -714,17 +714,48 @@ impl PropertyWitnessWords {
     }
 }
 
-/// Successive boundaries of the same pure digest transform. Retain the
-/// exact words once, then just one u64 per additional boundary. The cursor
-/// is a hint, never a proof that this is the same execution.
+/// A loop's next input is the previous output. Calls can have intervening
+/// events and different subtree sizes, so retain their exact inputs too.
+enum WitnessBoundaries {
+    Consecutive { trips: u64, digests: Vec<u64> },
+    Interrupted(Vec<WitnessSegment>),
+}
+
+struct WitnessSegment {
+    seed: u64,
+    reads: u64,
+    digest: u64,
+}
+
+/// Retain the exact words once. A cursor is only a hint, never proof that
+/// this is the same execution.
 struct WitnessRun {
     words: Box<[u64]>,
-    trips: u64,
-    digests: Vec<u64>,
+    boundaries: WitnessBoundaries,
     cursor: usize,
     eviction_skips: u8,
     #[cfg(test)]
     hits: usize,
+}
+
+impl WitnessRun {
+    fn held_words(&self) -> usize {
+        self.words.len()
+            + match &self.boundaries {
+                WitnessBoundaries::Consecutive { digests, .. } => digests.capacity(),
+                WitnessBoundaries::Interrupted(entries) => {
+                    entries.capacity() * size_of::<WitnessSegment>() / size_of::<u64>()
+                }
+            }
+    }
+
+    #[cfg(test)]
+    fn chain(&self) -> &Vec<u64> {
+        let WitnessBoundaries::Consecutive { digests, .. } = &self.boundaries else {
+            panic!("expected consecutive replay boundaries");
+        };
+        digests
+    }
 }
 
 /// Repeated evaluations of a compact program can share canonical digest
@@ -747,12 +778,13 @@ impl WitnessFolds {
     const RUNS: usize = 8;
     const WORDS: usize = 512;
     const BOUNDARIES: usize = 4096;
+    const SEGMENTS: usize = 1024;
     const RETAINED_WORDS: usize = 144 * 1024 / size_of::<u64>();
 
     fn trim(runs: &mut Vec<WitnessRun>) {
         let mut left = Self::RETAINED_WORDS;
         for (i, run) in runs.iter().enumerate() {
-            let Some(remaining) = left.checked_sub(run.words.len() + run.digests.capacity()) else {
+            let Some(remaining) = left.checked_sub(run.held_words()) else {
                 runs.truncate(i);
                 break;
             };
@@ -765,6 +797,12 @@ impl WitnessFolds {
         self.0.lock().unwrap().iter().map(|run| run.hits).sum()
     }
 
+    fn cacheable(mode: WitnessMode, words: &[u64], trips: u64) -> bool {
+        mode == WitnessMode::CanonicalPropertyResolution
+            && words.len() <= Self::WORDS
+            && trips.saturating_mul(words.len() as u64) >= 1024
+    }
+
     pub(super) fn fold(
         &self,
         mode: WitnessMode,
@@ -773,10 +811,7 @@ impl WitnessFolds {
         events_per_trip: u64,
         trips: u64,
     ) -> bool {
-        if mode != WitnessMode::CanonicalPropertyResolution
-            || words.len() > Self::WORDS
-            || trips.saturating_mul(words.len() as u64) < 1024
-        {
+        if !Self::cacheable(mode, words, trips) {
             fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
             return false;
         }
@@ -787,18 +822,25 @@ impl WitnessFolds {
         let seed = witness.digest;
         for i in 0..runs.len() {
             let run = &mut runs[i];
-            if run.trips != trips || run.words.as_ref() != words {
+            let WitnessBoundaries::Consecutive {
+                trips: count,
+                digests,
+            } = &mut run.boundaries
+            else {
+                continue;
+            };
+            if *count != trips || run.words.as_ref() != words {
                 continue;
             }
-            let next = if run.digests[run.cursor] == seed {
+            let next = if digests[run.cursor] == seed {
                 run.cursor + 1
-            } else if run.digests[0] == seed {
+            } else if digests[0] == seed {
                 1
             } else {
                 continue;
             };
-            let old_capacity = run.digests.capacity();
-            let hit = if let Some(&digest) = run.digests.get(next) {
+            let old_capacity = digests.capacity();
+            let hit = if let Some(&digest) = digests.get(next) {
                 #[cfg(test)]
                 {
                     run.hits += 1;
@@ -811,7 +853,7 @@ impl WitnessFolds {
                 true
             } else if next < Self::BOUNDARIES {
                 fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
-                run.digests.push(witness.digest);
+                digests.push(witness.digest);
                 false
             } else {
                 continue;
@@ -824,7 +866,7 @@ impl WitnessFolds {
             if next > 2 {
                 run.eviction_skips = Self::RUNS as u8;
             }
-            let grew = run.digests.capacity() != old_capacity;
+            let grew = digests.capacity() != old_capacity;
             runs[..=i].rotate_right(1);
             if grew {
                 Self::trim(&mut runs);
@@ -832,6 +874,18 @@ impl WitnessFolds {
             return hit;
         }
         fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
+        Self::insert(
+            &mut runs,
+            words,
+            WitnessBoundaries::Consecutive {
+                trips,
+                digests: vec![seed, witness.digest],
+            },
+        );
+        false
+    }
+
+    fn insert(runs: &mut Vec<WitnessRun>, words: &[u64], boundaries: WitnessBoundaries) {
         if runs.len() == Self::RUNS {
             let mut victim = runs.len() - 1;
             for (i, run) in runs.iter_mut().enumerate().rev() {
@@ -847,16 +901,105 @@ impl WitnessFolds {
             0,
             WitnessRun {
                 words: words.into(),
-                trips,
-                digests: vec![seed, witness.digest],
+                boundaries,
                 cursor: 1,
                 eviction_skips: 0,
                 #[cfg(test)]
                 hits: 0,
             },
         );
-        Self::trim(&mut runs);
-        false
+        Self::trim(runs);
+    }
+
+    /// Only the canonical result of the repeated property read is shared.
+    /// Neither the guest's return value nor its admission decision is cached.
+    pub(super) fn segment(
+        &self,
+        mode: WitnessMode,
+        words: &[u64],
+        reads: u64,
+        seed: u64,
+    ) -> Option<u64> {
+        if !Self::cacheable(mode, words, reads) {
+            return None;
+        }
+        let mut runs = self.0.try_lock().ok()?;
+        for i in 0..runs.len() {
+            let run = &mut runs[i];
+            let WitnessBoundaries::Interrupted(entries) = &run.boundaries else {
+                continue;
+            };
+            if run.words.as_ref() != words {
+                continue;
+            }
+            let Ok(index) = entries.binary_search_by_key(&(seed, reads), |e| (e.seed, e.reads))
+            else {
+                continue;
+            };
+            let digest = entries[index].digest;
+            #[cfg(test)]
+            {
+                run.hits += 1;
+            }
+            runs[..=i].rotate_right(1);
+            return Some(digest);
+        }
+        None
+    }
+
+    /// Publish only after the final cancellation poll. Never hold a cache
+    /// lock while evaluating a subtree or checking for cancellation.
+    pub(super) fn remember_segment(
+        &self,
+        mode: WitnessMode,
+        words: &[u64],
+        reads: u64,
+        seed: u64,
+        digest: u64,
+    ) {
+        if !Self::cacheable(mode, words, reads) {
+            return;
+        }
+        let Ok(mut runs) = self.0.try_lock() else {
+            return;
+        };
+        let segment = WitnessSegment {
+            seed,
+            reads,
+            digest,
+        };
+        let mut available = None;
+        for (i, run) in runs.iter().enumerate() {
+            let WitnessBoundaries::Interrupted(entries) = &run.boundaries else {
+                continue;
+            };
+            if run.words.as_ref() != words {
+                continue;
+            }
+            // Another evaluator may have filled the same entry in the meantime.
+            let Err(index) = entries.binary_search_by_key(&(seed, reads), |e| (e.seed, e.reads))
+            else {
+                return;
+            };
+            if entries.len() < Self::SEGMENTS {
+                available = Some((i, index));
+            }
+        }
+        if let Some((i, index)) = available
+            && let WitnessBoundaries::Interrupted(entries) = &mut runs[i].boundaries
+        {
+            entries.insert(index, segment);
+            runs[..=i].rotate_right(1);
+            Self::trim(&mut runs);
+            return;
+        }
+        // A full block remains useful on the next evaluation. Charge another
+        // block to the same eviction budget instead of discarding the prefix.
+        Self::insert(
+            &mut runs,
+            words,
+            WitnessBoundaries::Interrupted(vec![segment]),
+        );
     }
 }
 
@@ -1825,6 +1968,159 @@ mod tests {
     }
 
     #[test]
+    fn repeated_witness_interrupted_keys_include_words_seed_count_and_mode() {
+        let folds = WitnessFolds::default();
+        let mode = WitnessMode::CanonicalPropertyResolution;
+        let words = [7, 11, 0, u64::MAX];
+        let mut reference = DeterministicEventWitness::default();
+        let mut recorded = Vec::new();
+        for index in 0..28 {
+            // Deliberately break the chain with a different event each time.
+            reference.fold(NondeterminismSource::PropertyResolution, &[index]);
+            let seed = reference.digest;
+            for reads in [257, 256] {
+                let mut digest = seed;
+                for _ in 0..reads {
+                    for word in words {
+                        digest = witness_mix(digest, word);
+                    }
+                }
+                assert_eq!(folds.segment(mode, &words, reads, seed), None);
+                // Two evaluators can finish computing the same segment.
+                for _ in 0..2 {
+                    folds.remember_segment(mode, &words, reads, seed, digest);
+                }
+                recorded.push((seed, reads, digest));
+                reference.digest = digest;
+            }
+        }
+        for (seed, reads, digest) in recorded.into_iter().rev() {
+            assert_eq!(folds.segment(mode, &words, reads, seed), Some(digest));
+            assert_eq!(folds.segment(mode, &words, reads + 2, seed), None);
+            assert_eq!(folds.segment(mode, &words, reads, seed ^ 1), None);
+            for index in 0..words.len() {
+                let mut different = words;
+                different[index] ^= 1;
+                assert_eq!(folds.segment(mode, &different, reads, seed), None);
+            }
+            for other in [
+                WitnessMode::BoundaryOnly,
+                WitnessMode::CompactDiagnosticTuple,
+                WitnessMode::ComposableV1,
+            ] {
+                assert_eq!(folds.segment(other, &words, reads, seed), None);
+            }
+        }
+        let runs = folds.0.lock().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(matches!(
+            &runs[0].boundaries,
+            WitnessBoundaries::Interrupted(entries) if entries.len() == 56
+        ));
+    }
+
+    #[test]
+    fn repeated_witness_interrupted_runs_share_the_loop_storage_budget() {
+        let folds = WitnessFolds::default();
+        let mode = WitnessMode::CanonicalPropertyResolution;
+        let mut witness = DeterministicEventWitness::default();
+        for key in 0..WitnessFolds::RUNS {
+            let words = [key as u64; 8];
+            assert!(!folds.fold(mode, &mut witness, &words, 1, 128));
+            let first = witness;
+            for _ in 0..=WitnessFolds::SEGMENTS {
+                let seed = witness.digest;
+                fold_witness_words_repeated(mode, &mut witness, &words, 1, 128);
+                folds.remember_segment(mode, &words, 128, seed, witness.digest);
+                assert_eq!(folds.segment(mode, &words, 128, seed), Some(witness.digest));
+            }
+            let mut reference = first;
+            fold_witness_words_repeated(mode, &mut reference, &words, 1, 128);
+            assert_eq!(
+                folds.segment(mode, &words, 128, first.digest),
+                Some(reference.digest)
+            );
+            let runs = folds.0.lock().unwrap();
+            assert!(runs.len() <= 8);
+            let held: usize = runs
+                .iter()
+                .map(|run| {
+                    run.words.len() * size_of::<u64>()
+                        + match &run.boundaries {
+                            WitnessBoundaries::Interrupted(entries) => {
+                                assert!(entries.len() <= WitnessFolds::SEGMENTS);
+                                entries.capacity() * size_of::<WitnessSegment>()
+                            }
+                            WitnessBoundaries::Consecutive { digests, .. } => {
+                                digests.capacity() * size_of::<u64>()
+                            }
+                        }
+                })
+                .sum();
+            assert!(held <= 144 * 1024);
+        }
+    }
+
+    #[test]
+    fn repeated_witness_prepared_recursive_calls_preserve_scalar_execution() {
+        use crate::{HybridRouter, PreparedTierDispatchPolicy};
+        let prepared = HybridRouter::prepare_eval(
+            "function tree(n) {
+                if (n < 1) return 1;
+                return tree(n-1) + tree(n-1);
+             }
+             var i=0, total=0;
+             while (i<12) {
+               total=total+tree(10+(i & 1));
+               i=i+1;
+             }
+             total;",
+        )
+        .unwrap();
+        let folds = &prepared.compact_tier1.as_ref().unwrap().witness_folds;
+        let run = |policy, budget| {
+            HybridRouter::default()
+                .eval_prepared_with_budgets_and_dispatch_policy(&prepared, budget, None, policy)
+                .unwrap()
+        };
+        let scalar = run(PreparedTierDispatchPolicy::ForceTierR, 1_000_000);
+        assert_eq!(scalar.outcome.value, "18432");
+        let budget = scalar.outcome.instructions_executed;
+        let check = |limit| {
+            let actual = run(PreparedTierDispatchPolicy::Production, limit);
+            assert_eq!(actual.outcome.value, scalar.outcome.value);
+            assert_eq!(actual.outcome.instructions_executed, budget);
+            assert_eq!(actual.deterministic_witness, scalar.deterministic_witness);
+            assert_eq!(
+                actual.tier_neutral_execution_artifact_sha256,
+                scalar.tier_neutral_execution_artifact_sha256
+            );
+        };
+        check(1_000_000);
+        let segment_hits = || {
+            folds
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|run| matches!(run.boundaries, WitnessBoundaries::Interrupted(_)))
+                .map(|run| run.hits)
+                .sum::<usize>()
+        };
+        let before = segment_hits();
+        check(1_000_000);
+        assert!(segment_hits() > before);
+        let locked = folds.0.lock().unwrap();
+        check(1_000_000);
+        drop(locked);
+        let error = HybridRouter::default()
+            .eval_prepared_with_instruction_budget(&prepared, budget - 1)
+            .unwrap_err();
+        assert!(error.to_string().contains("instruction budget exhausted"));
+        check(budget);
+    }
+
+    #[test]
     fn repeated_witness_prepared_branch_changes_preserve_scalar_execution() {
         use crate::{HybridRouter, PreparedTierDispatchPolicy};
         let prepared = HybridRouter::prepare_eval(
@@ -1932,11 +2228,11 @@ mod tests {
                 assert!(!folds.fold(mode, &mut witness, &[key as u64], 1, 1024));
             }
             let runs = folds.0.lock().unwrap();
-            assert_eq!(runs[0].digests.len(), WitnessFolds::BOUNDARIES);
-            assert_eq!(runs[0].digests.last(), Some(&witness.digest));
+            assert_eq!(runs[0].chain().len(), WitnessFolds::BOUNDARIES);
+            assert_eq!(runs[0].chain().last(), Some(&witness.digest));
             let held: usize = runs
                 .iter()
-                .map(|r| r.words.len() + r.digests.capacity())
+                .map(|r| r.words.len() + r.chain().capacity())
                 .sum();
             assert!(held * size_of::<u64>() <= 144 * 1024);
         }
@@ -1963,8 +2259,8 @@ mod tests {
         }
         let runs = folds.0.lock().unwrap();
         assert_eq!(runs.len(), 2);
-        assert_eq!(runs[1].digests.len(), WitnessFolds::BOUNDARIES);
-        assert_eq!(runs[0].digests.len(), 5);
+        assert_eq!(runs[1].chain().len(), WitnessFolds::BOUNDARIES);
+        assert_eq!(runs[0].chain().len(), 5);
     }
 
     #[test]

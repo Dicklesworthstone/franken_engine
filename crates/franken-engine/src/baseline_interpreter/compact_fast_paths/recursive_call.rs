@@ -412,8 +412,12 @@ pub(super) fn attempt(
     }
 
     let mut witness = call.witness;
+    let words = &words[..len];
+    let cached = program
+        .witness_folds
+        .segment(mode, words, row.reads, witness.digest);
     // Keep cancellation latency bounded during the serial canonical fold.
-    // All work remains private until the final poll.
+    // Even on a hit, poll at every original boundary before publishing.
     let density = core.config.checkpoint_density.max(1);
     let interval = if call.checkpoint.is_some() {
         density.min(4096)
@@ -424,15 +428,29 @@ pub(super) fn attempt(
     let mut reads = 0;
     while ticks < row.ticks {
         ticks = row.ticks.min(ticks + interval);
-        let next = row.reads * ticks / row.ticks;
-        fold_witness_words_repeated(mode, &mut witness, &words[..len], 1, next - reads);
-        reads = next;
+        if cached.is_none() {
+            let next = row.reads * ticks / row.ticks;
+            fold_witness_words_repeated(mode, &mut witness, words, 1, next - reads);
+            reads = next;
+        }
         if call
             .checkpoint
             .is_some_and(CheckpointGuard::is_cancel_pending)
         {
             return None;
         }
+    }
+    if let Some(digest) = cached {
+        witness.digest = digest;
+        witness.event_count = witness.event_count.saturating_add(row.reads);
+    } else {
+        program.witness_folds.remember_segment(
+            mode,
+            words,
+            row.reads,
+            call.witness.digest,
+            witness.digest,
+        );
     }
 
     let mut base = call.base;

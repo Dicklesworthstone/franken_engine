@@ -332,6 +332,82 @@ def command_for(name: str, spec: dict[str, Any], source: str, limits: dict[str, 
     return command
 
 
+def gc_metrics(run: dict[str, Any], profile: dict[str, Any], row: dict[str, Any]) -> dict[str, int | None]:
+    """Only a completed, memory-enabled Tier R run can supply a pause sample."""
+    data = profile["profile"]
+    replay = run["replay_input"]
+    if (profile["schema_version"] != "franken-engine.runtime-profile.v1"
+            or profile["execution_status"] != "completed"
+            or profile["execution_tier"] != "canonical_tier_r"
+            or data["config"]["enable_memory_profiling"] is not True
+            or replay["profile_execution"] is not True
+            or not isinstance(run["lane"], str) or not run["lane"]
+            or replay["source_label"] != row["source"] or data["benchmark_name"] != row["source"]
+            or run["extension_id"] != "runtime-comparison" or profile["extension_id"] != run["extension_id"]
+            or not isinstance(run["trace_id"], str) or not run["trace_id"]
+            or profile["trace_id"] != run["trace_id"]):
+        raise ValueError("profile does not describe this completed Tier R execution")
+    if (not isinstance(replay["source"], str)
+            or hashlib.sha256(replay["source"].encode()).hexdigest() != row["source_sha256"]
+            or any(type(replay[k]) is not int or replay[k] != limit
+                   for k, limit in row["frankenengine_limits"].items())):
+        raise ValueError("profiled replay used different source or limits")
+    memory = data["memory_stats"]
+    cycles, total = memory["gc_cycles"], memory["gc_time_ns"]
+    longest = memory.get("max_gc_pause_ns")
+    if any(type(n) is not int or not 0 <= n < 2**64 for n in (cycles, total)):
+        raise ValueError("invalid collection count or elapsed time")
+    if cycles == 0:
+        if total or longest is not None:
+            raise ValueError("pause reported without a completed collection")
+    elif type(longest) is not int or not 0 <= longest <= total <= cycles * longest:
+        raise ValueError("missing or inconsistent maximum collection pause")
+    return {"gc_cycles": cycles, "gc_time_ns": total, "max_gc_pause_ns": longest}
+
+
+def collect_gc_probes(row: dict[str, Any], directory: Path, count: int, timeout: float) -> dict[str, Any]:
+    # Reuse the exact input path, witness mode and effective limits. Profiling
+    # forces Tier R, so never insert these processes into the paired rounds.
+    engine = [s for s in row["samples"] if s["runtime"] == "frankenengine"]
+    source = Path(row["source"])
+    probes: list[dict[str, Any]] = []
+    result = {"status": "failed", "runs": probes}
+    fields = ("observable_sha256", "instructions_executed", "witness_mode",
+              "deterministic_witness", "lane", "containment_action")
+    for index in range(count):
+        path = directory / f"{index}.json"
+        try:
+            if digest_file(source) != row["source_sha256"]:
+                probes.append({"status": "source_changed"})
+                return result
+        except OSError as error:
+            probes.append({"status": "source_changed", "detail": str(error)})
+            return result
+        command = [*engine[0]["command"], "--emit-profile", str(path)]
+        raw = execute(command, timeout)
+        probe = decode_observable("frankenengine", raw)
+        probes.append(probe)
+        if probe["status"] != "ok":
+            return result
+        differing = [key for key in fields if any(s[key] != probe[key] for s in engine)]
+        if differing:
+            probe.update(status="profile_mismatch", differing_fields=differing)
+            return result
+        try:
+            profile = path.read_bytes()
+            probe.update(gc_metrics(json.loads(raw["stdout"]), json.loads(profile), row))
+            probe["profile_sha256"] = hashlib.sha256(profile).hexdigest()
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            probe.update(status="invalid_profile", detail=str(error))
+            return result
+    pauses = [p["max_gc_pause_ns"] for p in probes if p["gc_cycles"]]
+    result.update(status="complete", runs_with_gc=len(pauses),
+                  gc_cycles=sum(p["gc_cycles"] for p in probes),
+                  gc_time_ns=sum(p["gc_time_ns"] for p in probes),
+                  max_gc_pause_ns=max(pauses, default=None))
+    return result
+
+
 def summarize(samples: list[dict[str, Any]], names: tuple[str, ...] = NAMES) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for name in names:
@@ -373,6 +449,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--paired-cold", action="store_true",
                         help="matched fresh processes for FrankenEngine, Node and Bun (requires NumPy and SciPy)")
+    parser.add_argument("--gc-probes", type=int, default=0, metavar="N",
+                        help="after paired cold timing, run N separate Tier R collection profiles per case")
     parser.add_argument("--order-seed", type=int, default=42)
     parser.add_argument("--witness-mode", choices=FULL_WITNESS_MODES, default="canonical",
                         help="full FrankenEngine replay witness required on every launch")
@@ -398,6 +476,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(f"--{name} and --{name}-sha256 are required")
     if args.paired_cold and (args.quickjs or args.quickjs_sha256):
         parser.error("--paired-cold uses exactly FrankenEngine, Node and Bun")
+    if args.gc_probes < 0 or (args.gc_probes and not args.paired_cold):
+        parser.error("--gc-probes requires --paired-cold and a nonnegative count")
     for name in ALL_NAMES:
         if bool(getattr(args, name)) != bool(getattr(args, name + "_sha256")):
             parser.error(f"--{name} and --{name}-sha256 must be provided together")
@@ -558,6 +638,11 @@ def main(argv: list[str] | None = None) -> int:
                                   intervals="paired log throughput ratio, BCa 95%, 10000 replicates, seed 42",
                                   manifest_policy=document["fairness_policy"])
         report["publication_allowed"] = False
+        if args.gc_probes:
+            report["protocol"]["gc_probes"] = {
+                "per_case": args.gc_probes, "runtime": "frankenengine", "execution_tier": "canonical_tier_r",
+                "phase": "after_all_timed_rounds", "included_in_timing": False}
+            report["limitations"].append("GC pauses describe separate profiled Tier R executions only.")
     result_path = args.out / "report.json"
 
     def save() -> None:
@@ -567,9 +652,12 @@ def main(argv: list[str] | None = None) -> int:
             stream.write("\n")
 
     def print_case(row: dict[str, Any]) -> None:
-        print(json.dumps({"case": row["benchmark_id"], "status": row["status"],
-                          "stats": row["stats"], "ratios": row.get("frankenengine_elapsed_ratio"),
-                          "paired": row.get("paired_estimates")}), flush=True)
+        summary = {"case": row["benchmark_id"], "status": row["status"],
+                   "stats": row["stats"], "ratios": row.get("frankenengine_elapsed_ratio"),
+                   "paired": row.get("paired_estimates")}
+        if "gc_probes" in row:
+            summary["gc_probes"] = {k: v for k, v in row["gc_probes"].items() if k != "runs"}
+        print(json.dumps(summary), flush=True)
 
     save()
     with (args.out / "samples.jsonl").open("w") as events:
@@ -643,6 +731,18 @@ def main(argv: list[str] | None = None) -> int:
             save()
             if not args.paired_cold:
                 print_case(row)
+    if args.gc_probes:
+        for index, row in enumerate(report["cases"]):
+            if row["status"] != "running":
+                row["gc_probes"] = {"status": "skipped", "runs": []}
+                continue
+            directory = args.out / "gc-profiles" / str(index)
+            directory.mkdir(parents=True)
+            probes = collect_gc_probes(row, directory, args.gc_probes, args.timeout)
+            row["gc_probes"] = probes
+            if probes["status"] != "complete":
+                row.update(status="not_comparable", reason="GC probe failed")
+        save()
     if args.paired_cold:
         # Importing NumPy and SciPy before any remaining launch raises the
         # inherited RSS floor for that launch, even for an empty program.

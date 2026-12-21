@@ -518,6 +518,64 @@ for (const depth of [0, 1, 2, 3, 4, 8, 15]) {
 
 
 class PairedColdTests(unittest.TestCase):
+    def test_collection_metrics_require_a_complete_matching_profile(self):
+        row = {"source": "case.js", "source_sha256": hashlib.sha256(b"1").hexdigest(),
+               "frankenengine_limits": {"instruction_budget": 40, "max_heap_objects": 512}}
+        run = {"extension_id": "runtime-comparison", "trace_id": "t", "lane": "baseline",
+               "replay_input": {"source_label": "case.js", "profile_execution": True,
+                                "source": "1", "instruction_budget": 40, "max_heap_objects": 512}}
+        data = {"benchmark_name": "case.js", "config": {"enable_memory_profiling": True},
+                "memory_stats": {"gc_cycles": 2, "gc_time_ns": 10, "max_gc_pause_ns": 7}}
+        profile = {"schema_version": "franken-engine.runtime-profile.v1", "execution_status": "completed",
+                   "execution_tier": "canonical_tier_r", "extension_id": "runtime-comparison",
+                   "trace_id": "t", "profile": data}
+        self.assertEqual(bench.gc_metrics(run, profile, row), data["memory_stats"])
+        for change in (dict(schema_version="other"), dict(execution_status="failed"),
+                       dict(execution_tier="tier_i"), dict(trace_id="different"), dict(extension_id="other"),
+                       dict(profile=dict(data, benchmark_name="other.js")),
+                       dict(profile=dict(data, config={"enable_memory_profiling": False}))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bench.gc_metrics(run, dict(profile, **change), row)
+        for change in (dict(profile_execution=False), dict(source_label="other.js"), dict(source="2"),
+                       dict(instruction_budget=41), dict(max_heap_objects=1024)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bench.gc_metrics(dict(run, replay_input=dict(run["replay_input"], **change)), profile, row)
+        for cycles, total, longest in [(0, 0, 0), (0, 1, None), (1, 1, None), (2, 10, 4), (2, 10, 11),
+                                        (True, 1, 1), (2, False, 0), (2, 1, True), (2, -1, 0),
+                                        (1, 2**64, 2**64)]:
+            with self.subTest(cycles=cycles, total=total, longest=longest), self.assertRaises(ValueError):
+                data["memory_stats"] = dict(gc_cycles=cycles, gc_time_ns=total, max_gc_pause_ns=longest)
+                bench.gc_metrics(run, profile, row)
+
+    def test_profile_replay_drift_or_missing_file_refuses_the_whole_probe_set(self):
+        source = Path(__file__).resolve()
+        run = {"schema_version": "franken-engine.frankenctl.run.v2", "instructions_executed": 57,
+               "lane": "baseline", "containment_action": "allow", "console_output": [],
+               "replay_input": {"randomness_transcript": {
+                   "deterministic_witness": {"event_count": 1, "digest": 22}}}}
+
+        def raw(doc):
+            return dict(status="ok", stdout=json.dumps(doc).encode(), stderr=b"")
+
+        sample = bench.decode_observable("frankenengine", raw(run))
+        sample.update(runtime="frankenengine", command=["engine", "run", "--input", str(source)])
+        row = dict(samples=[sample], source=str(source), source_sha256=bench.digest_file(source))
+        for field, value in (("instructions_executed", 56), ("lane", "other"),
+                             ("containment_action", "challenge"), ("console_output", [{"level": "Log", "message": "1"}]),
+                             ("replay_input", dict(run["replay_input"], witness_mode="composable-v1")),
+                             ("replay_input", {"randomness_transcript": {
+                                 "deterministic_witness": {"event_count": 1, "digest": 23}}}), (None, None)):
+            doc = dict(run)
+            if field:
+                doc[field] = value
+            with self.subTest(field=field), patch.object(bench, "execute", return_value=raw(doc)) as execute:
+                result = bench.collect_gc_probes(row, source / "absent", 2, 10)
+                self.assertEqual(result["status"], "failed")
+                self.assertNotIn("max_gc_pause_ns", result)
+                failed, = result["runs"]
+                self.assertEqual(failed["status"], "profile_mismatch" if field else "invalid_profile")
+                execute.assert_called_once()
+
     def observations(self):
         samples = []
         for phase, times in (("preflight", [1000]), ("warmup", [1, 2000]), ("measured", [85, 100, 115])):
@@ -612,6 +670,7 @@ class PairedColdTests(unittest.TestCase):
             return row
 
         row = run("state")
+        self.assertNotIn("gc_probes", row)
         self.assertIn(row["status"], {"comparable", "noisy"})
         self.assertEqual(row["frankenengine_limits"], envelope)
         for sample in row["samples"]:
@@ -649,9 +708,40 @@ class PairedColdTests(unittest.TestCase):
         self.assertEqual(proofs[0][1], 3)
         self.assertEqual(proofs[0][:2], proofs[1][:2])
         self.assertNotEqual(proofs[0][2], proofs[1][2])
+        idle = run("idle", "--gc-probes", "1", mode="composable-v1")
+        self.assertEqual(idle["gc_probes"]["status"], "complete")
+        self.assertEqual(idle["gc_probes"]["gc_cycles"], 0)
+        self.assertIsNone(idle["gc_probes"]["max_gc_pause_ns"])
+        pressure = root / "pressure.js"
+        pressure.write_text("let sum=0; for(let i=0;i<1500;i++){const o={n:i}; sum+=o.n;} console.log(sum);")
+        corpus = root / "pressure.json"
+        corpus.write_text(json.dumps({"runtime_pins": pins, "fairness_policy": {},
+                                      "cases": [{"benchmark_id": "pressure", "program_path": pressure.name}]}))
+        measured = run("collections", "--gc-probes", "2", "--max-heap-objects", "512", corpus=corpus)
+        self.assertIn(measured["status"], {"comparable", "noisy"})
+        self.assertEqual(len(measured["samples"]), 15)
+        self.assertTrue(all("--emit-profile" not in s["command"] for s in measured["samples"]))
+        self.assertEqual(measured["stats"]["frankenengine"]["count"], 3)
+        probes = measured["gc_probes"]
+        self.assertEqual(probes["runs_with_gc"], 2)
+        self.assertGreaterEqual(probes["gc_cycles"], 2)
+        self.assertGreater(probes["max_gc_pause_ns"], 0)
+        engine = next(s for s in measured["samples"] if s["runtime"] == "frankenengine")
+        raw = []
+        for probe in probes["runs"]:
+            self.assertEqual(probe["command"][:-2], engine["command"])
+            self.assertEqual(probe["command"][-2], "--emit-profile")
+            self.assertEqual(probe["deterministic_witness"], engine["deterministic_witness"])
+            path = Path(probe["command"][-1])
+            self.assertEqual(probe["profile_sha256"], bench.digest_file(path))
+            raw.append(json.loads(path.read_bytes())["profile"]["memory_stats"])
+        self.assertEqual(probes["gc_cycles"], sum(m["gc_cycles"] for m in raw))
+        self.assertEqual(probes["gc_time_ns"], sum(m["gc_time_ns"] for m in raw))
+        self.assertEqual(probes["max_gc_pause_ns"], max(m["max_gc_pause_ns"] for m in raw))
         for label, args, expected in (("budget", ["--instruction-budget", "1"], "exit_error"),
                                       ("missing", ["--bun", str(root / "absent")], "unavailable")):
-            failed = run(label, *args)
+            failed = run(label, "--gc-probes", "1", *args)
+            self.assertEqual(failed["gc_probes"], {"status": "skipped", "runs": []})
             if label == "budget":
                 self.assertEqual(failed["frankenengine_limits"]["instruction_budget"], 1)
             self.assertEqual(failed["status"], "not_comparable")

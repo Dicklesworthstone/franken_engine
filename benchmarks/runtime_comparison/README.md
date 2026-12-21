@@ -143,3 +143,20 @@ the complete selection and per-case decisions. Exit 2 flags missing peers,
 failed executions, output differences or a sample coefficient of variation
 above 15% for any runtime. Noisy estimates are diagnostic only. This mode
 never computes a suite speedup or qualifies a Section 14 claim.
+
+To inspect collection pauses, add `--gc-probes 3` to the paired command.
+Use `--case memory-allocation-pressure` to focus on allocation. After all
+timed rounds finish, the runner starts three additional FrankenEngine
+processes per successful case with the same input, limits and witness mode.
+Each uses `--emit-profile`, which forces Tier R. These runs contribute
+neither timing nor RSS samples to the comparison. They cannot establish
+pause times for the compact interpreter, Node or Bun.
+
+Read `cases[].gc_probes` in `report.json` for the total cycles, cumulative
+collection time and longest individual pause across the requested profiles.
+Times are nanoseconds. A null maximum means no collection completed.
+Raw profiles are in `gc-profiles/<case-index>/<probe-index>.json` with
+zero-based indices. A missing or invalid profile, failed probe, or difference
+in console output, execution lane, containment, instruction count or replay
+witness makes the case non-comparable and returns exit 2. A failed timed
+case skips profiling. Omit the option for the original launch count.

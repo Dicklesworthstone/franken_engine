@@ -1854,8 +1854,8 @@ fn attempt_globals(
             core,
             &mut frame[..end],
             iterations,
-            limits.witness_mode,
-            &mut witness,
+            &program.witness_folds,
+            (limits.witness_mode, &mut witness),
             (&words[..word_len], reads),
         );
     }

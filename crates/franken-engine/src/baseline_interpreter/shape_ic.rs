@@ -718,12 +718,59 @@ impl PropertyWitnessWords {
 /// can have intervening events, so retain their exact inputs too.
 enum WitnessBoundaries {
     Consecutive { trips: u64, digests: Vec<u64> },
-    Interrupted(Vec<WitnessSegment>),
+    Interrupted(SegmentKind, Vec<WitnessSegment>),
+}
+
+// Keep the discriminator once per run so both kinds retain the same
+// number of 24-byte entries under the shared capacity limit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentKind {
+    Repeated,
+    FreshRecords,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SegmentKey<'a> {
+    kind: SegmentKind,
+    words: &'a [u64],
+    seed: u64,
+    extent: u64,
+}
+
+impl<'a> SegmentKey<'a> {
+    fn repeated(mode: WitnessMode, words: &'a [u64], trips: u64, seed: u64) -> Option<Self> {
+        WitnessFolds::cacheable(mode, words, trips).then_some(Self {
+            kind: SegmentKind::Repeated,
+            words,
+            seed,
+            extent: trips,
+        })
+    }
+
+    pub(super) fn records(
+        mode: WitnessMode,
+        words: &'a [u64],
+        first: u32,
+        trips: u64,
+        seed: u64,
+    ) -> Option<Self> {
+        if !WitnessFolds::cacheable(mode, words, trips) {
+            return None;
+        }
+        let count = u32::try_from(trips).ok()?;
+        first.checked_add(count.checked_sub(1)?)?;
+        Some(Self {
+            kind: SegmentKind::FreshRecords,
+            words,
+            seed,
+            extent: (u64::from(first) << 32) | trips,
+        })
+    }
 }
 
 struct WitnessSegment {
     seed: u64,
-    repetitions: u64,
+    extent: u64,
     digest: u64,
 }
 
@@ -743,7 +790,7 @@ impl WitnessRun {
         self.words.len()
             + match &self.boundaries {
                 WitnessBoundaries::Consecutive { digests, .. } => digests.capacity(),
-                WitnessBoundaries::Interrupted(entries) => {
+                WitnessBoundaries::Interrupted(_, entries) => {
                     entries.capacity() * size_of::<WitnessSegment>() / size_of::<u64>()
                 }
             }
@@ -942,20 +989,21 @@ impl WitnessFolds {
         repetitions: u64,
         seed: u64,
     ) -> Option<u64> {
-        if !Self::cacheable(mode, words, repetitions) {
-            return None;
-        }
+        self.lookup(SegmentKey::repeated(mode, words, repetitions, seed)?)
+    }
+
+    pub(super) fn lookup(&self, key: SegmentKey<'_>) -> Option<u64> {
         let mut runs = self.0.try_lock().ok()?;
         for i in 0..runs.len() {
             let run = &mut runs[i];
-            let WitnessBoundaries::Interrupted(entries) = &run.boundaries else {
+            let WitnessBoundaries::Interrupted(kind, entries) = &run.boundaries else {
                 continue;
             };
-            if run.words.as_ref() != words {
+            if *kind != key.kind || run.words.as_ref() != key.words {
                 continue;
             }
             let Ok(index) =
-                entries.binary_search_by_key(&(seed, repetitions), |e| (e.seed, e.repetitions))
+                entries.binary_search_by_key(&(key.seed, key.extent), |e| (e.seed, e.extent))
             else {
                 continue;
             };
@@ -980,28 +1028,31 @@ impl WitnessFolds {
         seed: u64,
         digest: u64,
     ) {
-        if !Self::cacheable(mode, words, repetitions) {
-            return;
+        if let Some(key) = SegmentKey::repeated(mode, words, repetitions, seed) {
+            self.remember(key, digest);
         }
+    }
+
+    pub(super) fn remember(&self, key: SegmentKey<'_>, digest: u64) {
         let Ok(mut runs) = self.0.try_lock() else {
             return;
         };
         let segment = WitnessSegment {
-            seed,
-            repetitions,
+            seed: key.seed,
+            extent: key.extent,
             digest,
         };
         let mut available = None;
         for (i, run) in runs.iter().enumerate() {
-            let WitnessBoundaries::Interrupted(entries) = &run.boundaries else {
+            let WitnessBoundaries::Interrupted(kind, entries) = &run.boundaries else {
                 continue;
             };
-            if run.words.as_ref() != words {
+            if *kind != key.kind || run.words.as_ref() != key.words {
                 continue;
             }
             // Another evaluator may have filled the same entry in the meantime.
             let Err(index) =
-                entries.binary_search_by_key(&(seed, repetitions), |e| (e.seed, e.repetitions))
+                entries.binary_search_by_key(&(key.seed, key.extent), |e| (e.seed, e.extent))
             else {
                 return;
             };
@@ -1010,7 +1061,7 @@ impl WitnessFolds {
             }
         }
         if let Some((i, index)) = available
-            && let WitnessBoundaries::Interrupted(entries) = &mut runs[i].boundaries
+            && let WitnessBoundaries::Interrupted(_, entries) = &mut runs[i].boundaries
         {
             entries.insert(index, segment);
             runs[..=i].rotate_right(1);
@@ -1021,8 +1072,8 @@ impl WitnessFolds {
         // block to the same eviction budget instead of discarding the prefix.
         Self::insert(
             &mut runs,
-            words,
-            WitnessBoundaries::Interrupted(vec![segment]),
+            key.words,
+            WitnessBoundaries::Interrupted(key.kind, vec![segment]),
         );
     }
 }
@@ -2039,7 +2090,7 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert!(matches!(
             &runs[0].boundaries,
-            WitnessBoundaries::Interrupted(entries) if entries.len() == 56
+            WitnessBoundaries::Interrupted(SegmentKind::Repeated, entries) if entries.len() == 56
         ));
     }
 
@@ -2094,7 +2145,7 @@ mod tests {
                 .map(|run| {
                     run.words.len() * size_of::<u64>()
                         + match &run.boundaries {
-                            WitnessBoundaries::Interrupted(entries) => {
+                            WitnessBoundaries::Interrupted(_, entries) => {
                                 assert!(entries.len() <= WitnessFolds::SEGMENTS);
                                 entries.capacity() * size_of::<WitnessSegment>()
                             }
@@ -2123,6 +2174,74 @@ mod tests {
              total;",
             "18432",
             1,
+            SegmentKind::Repeated,
+        );
+    }
+
+    #[test]
+    fn repeated_witness_record_ranges_require_exact_ids_and_the_record_encoding() {
+        let folds = WitnessFolds::default();
+        let mode = WitnessMode::CanonicalPropertyResolution;
+        // Even an identical word slice, count and seed cannot substitute
+        // a repeated name lookup for a read from each successive object.
+        let words = [0, 0, 1, 0x78];
+        let mut witness = DeterministicEventWitness::default();
+        let seed = witness.digest;
+        let key = SegmentKey::records(mode, &words, 0, 256, seed).unwrap();
+        folds.fold_interrupted(mode, &mut witness, &words, 1, 256);
+        assert_eq!(folds.lookup(key), None);
+        let mut expected = DeterministicEventWitness::default();
+        for id in 0..256 {
+            fold_own_string_property_found(&mut expected, "x", ObjectId(id));
+        }
+        folds.remember(key, expected.digest);
+        assert_eq!(folds.lookup(key), Some(expected.digest));
+        assert_eq!(folds.segment(mode, &words, 256, seed), Some(witness.digest));
+        for (first, count, input) in [(1, 256, seed), (0, 257, seed), (0, 256, seed ^ 1)] {
+            let other = SegmentKey::records(mode, &words, first, count, input).unwrap();
+            assert_eq!(folds.lookup(other), None);
+        }
+        for i in 0..words.len() {
+            let mut changed = words;
+            changed[i] ^= 1;
+            let other = SegmentKey::records(mode, &changed, 0, 256, seed).unwrap();
+            assert_eq!(folds.lookup(other), None);
+        }
+        assert!(SegmentKey::records(mode, &words, u32::MAX, 256, seed).is_none());
+        assert!(SegmentKey::records(mode, &words, 0, 1 << 32, seed).is_none());
+        for other in [
+            WitnessMode::BoundaryOnly,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::ComposableV1,
+        ] {
+            assert!(SegmentKey::records(other, &words, 0, 256, seed).is_none());
+        }
+    }
+
+    #[test]
+    fn repeated_witness_fresh_records_keep_fields_and_prototype_reads_on_hits() {
+        check_prepared_segments(
+            "var i=0,s=0;
+             while(i<4096){var o={a:i,b:i+2};s=s+o.b+o.a;i=i+1;}
+             s+o.b;",
+            "16785409",
+            1,
+            SegmentKind::FreshRecords,
+        );
+        check_prepared_segments(
+            "class T{constructor(x){this.n=x;} bump(){this.n=this.n+1;return this.n;}}
+             var i=0,s=0;
+             while(i<4096){var c=new T(i);s=s+c.bump();i=i+1;}
+             s+c.n;",
+            "8394752",
+            1,
+            SegmentKind::FreshRecords,
+        );
+        check_prepared_segments(
+            "var i=0;while(i<4096){var o={x:i-2,y:i+2};i=i+1;}o.x+o.y;",
+            "8190",
+            1,
+            SegmentKind::Repeated,
         );
     }
 
@@ -2141,10 +2260,11 @@ mod tests {
              a[12356] + a.length;",
             "24713",
             WitnessFolds::RUNS + 1,
+            SegmentKind::Repeated,
         );
     }
 
-    fn check_prepared_segments(source: &str, expected: &str, min_hits: usize) {
+    fn check_prepared_segments(source: &str, expected: &str, min_hits: usize, kind: SegmentKind) {
         use crate::{HybridRouter, PreparedTierDispatchPolicy};
         let prepared = HybridRouter::prepare_eval(source).unwrap();
         let folds = &prepared.compact_tier1.as_ref().unwrap().witness_folds;
@@ -2173,7 +2293,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|run| matches!(run.boundaries, WitnessBoundaries::Interrupted(_)))
+                .filter(|run| {
+                    matches!(run.boundaries, WitnessBoundaries::Interrupted(k, _) if k == kind)
+                })
                 .map(|run| run.hits)
                 .sum::<usize>()
         };

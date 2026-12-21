@@ -11,7 +11,7 @@ use super::{
 };
 use crate::baseline_interpreter::{
     MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, ShapeDescriptor, TaggedVal,
-    shape_ic::fold_own_string_property_found_mode,
+    shape_ic::{SegmentKey, WitnessFolds, fold_own_string_property_found_mode},
 };
 
 #[path = "instance_loop.rs"]
@@ -356,21 +356,70 @@ impl Plan {
         Some(count)
     }
 
+    /// Encode the invariant part of a batch without relying on shape IDs,
+    /// which are local to an interpreter. The variable part is a consecutive
+    /// range of object IDs. Oversize keys just use the ordinary fold.
+    fn record_words<'a>(&self, names: &[u64], out: &'a mut [u64]) -> Option<&'a [u64]> {
+        *out.first_mut()? = names.len() as u64;
+        let mut end = 1 + names.len();
+        out.get_mut(1..end)?.copy_from_slice(names);
+        for read in &self.reads[..self.read_count] {
+            *out.get_mut(end)? = read.words as u64;
+            end += 1;
+            if let Some(slot) = read.slot {
+                let key = self.shape.key_at(slot)?.as_bytes();
+                *out.get_mut(end)? = key.len() as u64;
+                end += 1;
+                for chunk in key.chunks(8) {
+                    let mut bytes = [0; 8];
+                    bytes[..chunk.len()].copy_from_slice(chunk);
+                    *out.get_mut(end)? = u64::from_le_bytes(bytes);
+                    end += 1;
+                }
+            } else {
+                // A prototype read has a fixed owner, not the fresh ID.
+                *out.get_mut(end)? = u64::MAX;
+                let length = end + 1;
+                end += 2;
+                if !self.instance.as_ref()?.witness.append_mix_words_into(
+                    WitnessMode::CanonicalPropertyResolution,
+                    out,
+                    &mut end,
+                ) {
+                    return None;
+                }
+                *out.get_mut(length)? = (end - length - 1) as u64;
+            }
+        }
+        out.get(..end)
+    }
+
     pub(super) fn publish(
         self,
         core: &mut InterpreterCore,
         output: &mut [Value],
         iterations: u64,
-        mode: WitnessMode,
-        witness: &mut DeterministicEventWitness,
+        folds: &WitnessFolds,
+        replay: (WitnessMode, &mut DeterministicEventWitness),
         names: (&[u64], u64),
     ) {
+        let (mode, witness) = replay;
         let mut tags = [TaggedVal::UNDEFINED; LITERAL_INLINE_LIMIT];
         let fields = &self.fields[..self.shape.len()];
         let first = core.heap.value.len() as u32;
         let reads = &self.reads[..self.read_count];
         let proto = self.instance.as_ref().map(|call| call.prototype);
         let constructor = self.instance.as_ref().map(|call| call.constructor);
+        let mut words = [0; 256];
+        let key = if !reads.is_empty() && mode == WitnessMode::CanonicalPropertyResolution {
+            self.record_words(names.0, &mut words).and_then(|words| {
+                SegmentKey::records(mode, words, first, iterations, witness.digest)
+            })
+        } else {
+            None
+        };
+        let cached = key.and_then(|key| folds.lookup(key));
+        let fold_reads = cached.is_none() && !reads.is_empty() && mode != WitnessMode::BoundaryOnly;
         for i in 0..iterations {
             let id = ObjectId(first + i as u32);
             for (tag, field) in tags.iter_mut().zip(fields) {
@@ -383,7 +432,7 @@ impl Plan {
                 &tags[..fields.len()],
             );
             core.gc_remembered_set.insert(id);
-            if !reads.is_empty() && mode != WitnessMode::BoundaryOnly {
+            if fold_reads {
                 let (mut cursor, mut count) = (0, 0);
                 for read in reads {
                     fold_witness_words_repeated(
@@ -412,8 +461,16 @@ impl Plan {
                 fold_witness_words_repeated(mode, witness, &names.0[cursor..], names.1 - count, 1);
             }
         }
-        if reads.is_empty() {
-            fold_witness_words_repeated(mode, witness, names.0, names.1, iterations);
+        if let Some(digest) = cached {
+            witness.digest = digest;
+            let events = names.1 + reads.len() as u64;
+            witness.event_count = witness
+                .event_count
+                .saturating_add(iterations.saturating_mul(events));
+        } else if let Some(key) = key {
+            folds.remember(key, witness.digest);
+        } else if reads.is_empty() {
+            folds.fold_interrupted(mode, witness, names.0, names.1, iterations);
         }
         let mut objects = self.objects;
         while objects != 0 {
@@ -546,8 +603,8 @@ pub(super) fn attempt_registers(
         core,
         &mut frame[..end],
         iterations,
-        limits.witness_mode,
-        &mut witness,
+        &program.witness_folds,
+        (limits.witness_mode, &mut witness),
         (&[], 0),
     );
     let mut dirty_end = base;
@@ -577,6 +634,50 @@ pub(super) fn attempt_registers(
 
 fn copy(dst: u16, src: u16) -> FastOp {
     FastOp::new(Op::Move, 0, dst, src, src, 0)
+}
+
+#[test]
+fn repeated_witness_record_words_preserve_key_length_order_and_name_offsets() {
+    use crate::baseline_interpreter::dense_elems::{SHAPE_FLAG_DEFAULT_DATA, ShapeDescriptorFlags};
+
+    let mut plan = Plan {
+        instance: None,
+        shape: ShapeDescriptor::new(
+            1,
+            None,
+            ShapeDescriptorFlags {
+                is_array: false,
+                is_frozen: false,
+                is_builtin_prototype: false,
+                all_indices_writable: true,
+            },
+            vec![Arc::new("x".into()), Arc::new("x\0".into())],
+            vec![SHAPE_FLAG_DEFAULT_DATA; 2],
+        ),
+        fields: [Series::default(); LITERAL_INLINE_LIMIT],
+        reads: [Read::default(); LITERAL_INLINE_LIMIT],
+        read_count: 2,
+        objects: 0,
+    };
+    plan.reads[0].slot = Some(0);
+    plan.reads[1].slot = Some(1);
+    let names = [3, 5];
+    let mut words = [0; 16];
+    let key = plan.record_words(&names, &mut words).unwrap().to_vec();
+    assert!(
+        plan.record_words(&names, &mut words[..key.len() - 1])
+            .is_none()
+    );
+    assert_eq!(
+        plan.record_words(&names, &mut words[..key.len()]),
+        Some(key.as_slice())
+    );
+    assert_ne!(plan.record_words(&[5, 3], &mut words).unwrap(), key);
+    plan.reads.swap(0, 1);
+    assert_ne!(plan.record_words(&names, &mut words).unwrap(), key);
+    plan.reads.swap(0, 1);
+    plan.reads[1].words = 2;
+    assert_ne!(plan.record_words(&names, &mut words).unwrap(), key);
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ import statistics
 import subprocess
 import sys
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -408,6 +409,22 @@ def collect_gc_probes(row: dict[str, Any], directory: Path, count: int, timeout:
             "max_gc_pause_ns": max(pauses, default=None)}
 
 
+class _PackedSamples:
+    """Keep earlier cases from raising the inherited RSS floor for later launches."""
+
+    def __init__(self, samples: list[dict[str, Any]]):
+        self.data = zlib.compress(json.dumps(samples, separators=(",", ":")).encode("ascii"), level=1)
+
+    def unpack(self) -> list[dict[str, Any]]:
+        return json.loads(zlib.decompress(self.data))
+
+
+def _checkpoint_value(value: object) -> list[dict[str, Any]]:
+    if isinstance(value, _PackedSamples):
+        return value.unpack()
+    raise TypeError(f"Cannot serialize {type(value).__name__}")
+
+
 def summarize(samples: list[dict[str, Any]], names: tuple[str, ...] = NAMES) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for name in names:
@@ -646,9 +663,9 @@ def main(argv: list[str] | None = None) -> int:
     result_path = args.out / "report.json"
 
     def save() -> None:
-        # Avoid a growing temporary string that inflates the launcher peak.
+        # Stream the checkpoint, expanding at most one completed case at a time.
         with result_path.open("w") as stream:
-            json.dump(report, stream, indent=2, sort_keys=True)
+            json.dump(report, stream, indent=2, sort_keys=True, default=_checkpoint_value)
             stream.write("\n")
 
     def print_case(row: dict[str, Any]) -> None:
@@ -728,9 +745,15 @@ def main(argv: list[str] | None = None) -> int:
                     for name in names
                     if name != "frankenengine" and row["stats"][name]["median_ms"] > 0.0
                 }
+            row["samples"] = _PackedSamples(row["samples"])
             save()
             if not args.paired_cold:
                 print_case(row)
+    # All timed children have been reaped. Probes and paired statistics need
+    # the original per-launch records, including failed rounds.
+    for row in report["cases"]:
+        if isinstance(row["samples"], _PackedSamples):
+            row["samples"] = row["samples"].unpack()
     if args.gc_probes:
         for index, row in enumerate(report["cases"]):
             if row["status"] != "running":

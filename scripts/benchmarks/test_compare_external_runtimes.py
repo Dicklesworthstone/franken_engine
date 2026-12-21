@@ -245,6 +245,23 @@ print(json.dumps([large["peak_rss_kib"], small["wait4_peak_kib"],
         self.assertIsNone(stats["peak_rss_kib"])
         self.assertEqual(stats["median_ms"], 2)
 
+    def test_checkpoint_expands_completed_cases_without_retaining_the_decoded_lists(self):
+        samples = [{"status": "ok", "iteration": i, "elapsed_ns": 10**9 + i,
+                    "observable_stdout": "λ\n🍎", "peak_rss_kib": None,
+                    "deterministic_witness": {"digest": 2**64 - 1}} for i in range(99)]
+        packed = bench._PackedSamples(samples)
+        self.assertLess(len(packed.data), len(json.dumps(samples)))
+        failed = [{"status": "exit_error", "stderr": "bad\ninput"}]
+        cases = [{"samples": packed}, {"samples": bench._PackedSamples(failed)}, {"samples": []}]
+        for _ in range(2):
+            stream = io.StringIO()
+            json.dump(cases, stream, indent=2, sort_keys=True, default=bench._checkpoint_value)
+            self.assertEqual([row["samples"] for row in json.loads(stream.getvalue())],
+                             [samples, failed, []])
+            self.assertIs(cases[0]["samples"], packed)
+        with self.assertRaises(TypeError):
+            json.dumps(b"unexpected raw output", default=bench._checkpoint_value)
+
     def test_measurement_failure_stays_visible_and_all_peers_are_attempted(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -787,6 +804,26 @@ class PairedColdTests(unittest.TestCase):
         self.assertEqual({s["status"] for s in refused["samples"]}, {"ok", "behavior_mismatch"})
         self.assertEqual({s["runtime"]: s["observable_stdout"] for s in refused["samples"]},
                          {"frankenengine": "standard\n", "node": "standard\n", "bun": "alternate\n"})
+
+        mixed = root / "mixed.json"
+        mixed.write_text(json.dumps({"runtime_pins": pins, "fairness_policy": {}, "cases": [
+            {"benchmark_id": "first", "program_path": "state.js"},
+            {"benchmark_id": "mismatch", "program_path": source.name},
+            {"benchmark_id": "last", "program_path": "state.js"}]}))
+        out = root / "mixed"
+        proc = subprocess.run([*flags, "--manifest", str(mixed), "--out", str(out), "--gc-probes", "1"],
+                              cwd=root, text=True, capture_output=True, timeout=90)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["status"], "degraded")
+        rows = report["cases"]
+        self.assertEqual([r["benchmark_id"] for r in rows], ["first", "mismatch", "last"])
+        self.assertEqual([len(r["samples"]) for r in rows], [15, 3, 15])
+        self.assertEqual([r["gc_probes"]["status"] for r in rows], ["complete", "skipped", "complete"])
+        self.assertEqual(rows[1]["status"], "not_comparable")
+        self.assertEqual({s["status"] for s in rows[1]["samples"]}, {"ok", "behavior_mismatch"})
+        self.assertEqual([s for r in rows for s in r["samples"]],
+                         [json.loads(line) for line in (out / "samples.jsonl").read_text().splitlines()])
 
 
 if __name__ == "__main__":

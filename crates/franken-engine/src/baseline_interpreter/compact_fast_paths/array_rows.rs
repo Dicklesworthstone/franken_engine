@@ -34,7 +34,141 @@ impl Cell {
     }
 }
 
+/// A field is either invariant or depends only on the current counter.
+/// Record and Length can be copied into temporaries but cannot feed a field
+/// or the induction. The ordinary final trip supplies their actual values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Fixed(Cell),
+    Counter(i64),
+    Decimal(TaggedVal, i64, bool),
+    Record,
+    Length,
+}
+
+impl Source {
+    #[inline]
+    fn tag(self, counter: i64, ceiling: usize) -> Option<TaggedVal> {
+        match self {
+            Self::Fixed(cell) => cell.field(),
+            Self::Counter(delta) => Some(TaggedVal::from_smi(i32::try_from(counter + delta).ok()?)),
+            Self::Decimal(text, delta, first) => {
+                text.join_inline_i32(i32::try_from(counter + delta).ok()?, first, ceiling)
+            }
+            Self::Record | Self::Length => None,
+        }
+    }
+}
+
+struct RowProjection {
+    counter: usize,
+    stride: i64,
+    fields: [Source; LITERAL_INLINE_LIMIT],
+}
+
 impl Plan {
+    /// Symbolically execute the straight-line body once. Reject every
+    /// read of a carried temporary except the counter, even if its current
+    /// value happens to be the same as a constant in the loop.
+    fn project_rows(&self, written: u64, cap: u64, ceiling: usize) -> Option<RowProjection> {
+        use Source::{Counter, Decimal, Fixed, Length, Record};
+        let test = self.code[self.len - 2];
+        let counter = usize::from(self.code[self.header].lhs);
+        let bound = if self.header + 4 == self.len {
+            self.code[self.header + 1].lhs
+        } else {
+            test.rhs
+        };
+        if written & (1u64 << bound) != 0 {
+            return None;
+        }
+        let start = self.frame[counter].number()?;
+        // The stride is checked below. Prove every intermediate addition
+        // and decimal join, including overwritten temporaries, throughout
+        // the window. Signed decimal width is maximal at one of the ends.
+        let ends = [
+            start.checked_sub(cap as i64)?,
+            start.checked_add(cap as i64)?,
+        ];
+        let unknown = Fixed(Cell::Unknown);
+        let mut frame = self.frame.map(Fixed);
+        let mut mask = written;
+        while mask != 0 {
+            frame[mask.trailing_zeros() as usize] = unknown;
+            mask &= mask - 1;
+        }
+        frame[counter] = Counter(0);
+        for op in &self.code[self.header..self.len - 2] {
+            frame[usize::from(op.dst)] = frame[usize::from(op.lhs)];
+        }
+        frame[usize::from(test.dst)] =
+            Fixed(Cell::Boolean(self.code[self.len - 1].opcode == Op::JumpIf));
+        if frame[counter] != Counter(0) || ends.iter().any(|&n| i32::try_from(n).is_err()) {
+            return None;
+        }
+        let mut fields = [unknown; LITERAL_INLINE_LIMIT];
+        let mut slot = 0;
+        let array = Fixed(Cell::Array(self.edit?.array));
+        for (ip, op) in self.code[..self.header].iter().enumerate() {
+            let lhs = frame[usize::from(op.lhs)];
+            let rhs = frame[usize::from(op.rhs)];
+            let dst = usize::from(op.dst);
+            let result = match op.opcode {
+                Op::LoadInt => Fixed(Cell::Integer(op.payload as i64)),
+                Op::Move | Op::LoadName if lhs != unknown => lhs,
+                Op::PutName if matches!(lhs, Counter(_)) => lhs,
+                Op::GetPropertyStatic if lhs == array && self.properties[ip] == Cell::Push => {
+                    Fixed(Cell::Push)
+                }
+                Op::NewObject => Record,
+                Op::CreateDataProperty if frame[dst] == Record => {
+                    *fields.get_mut(slot)? = rhs;
+                    slot += 1;
+                    continue;
+                }
+                Op::CallMethod
+                    if lhs == array
+                        && rhs == Fixed(Cell::Push)
+                        && op.payload >> 32 == 1
+                        && frame[op.payload as u32 as usize] == Record =>
+                {
+                    Length
+                }
+                Op::Inc | Op::Dec => {
+                    let Counter(d) = lhs else { return None };
+                    Counter(d + if op.opcode == Op::Inc { 1 } else { -1 })
+                }
+                Op::Add | Op::Sub => match (lhs, rhs) {
+                    (Counter(d), Fixed(Cell::Integer(n))) if i32::try_from(n).is_ok() => {
+                        Counter(if op.opcode == Op::Add { d + n } else { d - n })
+                    }
+                    (Fixed(Cell::Inline(s)), Counter(d)) if op.opcode == Op::Add => {
+                        Decimal(s, d, true)
+                    }
+                    (Counter(d), Fixed(Cell::Inline(s))) if op.opcode == Op::Add => {
+                        Decimal(s, d, false)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            if matches!(result, Counter(_) | Decimal(..)) {
+                for n in ends {
+                    result.tag(n, ceiling)?;
+                }
+            }
+            frame[dst] = result;
+        }
+        let Counter(stride @ (-1 | 1)) = frame[counter] else {
+            return None;
+        };
+        Some(RowProjection {
+            counter,
+            stride,
+            fields,
+        })
+    }
+
     /// The property keys were proven invariant against the warm shape chain.
     /// No operation can follow a fresh object into the heap before the push.
     fn stage_row(
@@ -159,6 +293,8 @@ impl Plan {
             return Some(limits.defer());
         }
         let mut tags = [TaggedVal::UNDEFINED; STAGED];
+        let ceiling = core.config.max_string_size;
+        let projection = self.project_rows(written, cap, ceiling);
         let mut iterations = 0;
         let mut poll = window.first_interval;
         while iterations < cap {
@@ -175,17 +311,41 @@ impl Plan {
                 break;
             }
             let start = iterations as usize * width;
-            self.stage_row(
-                edit,
-                ObjectId(first + iterations as u32),
-                before + iterations as u32 + 1,
-                &mut tags[start..start + width],
-                core.config.max_string_size,
-            )?;
+            let row = &mut tags[start..start + width];
+            if let Some(plan) = &projection {
+                let n = self.frame[plan.counter].number()?;
+                for (field, source) in row.iter_mut().zip(plan.fields.iter()) {
+                    *field = source.tag(n, ceiling)?;
+                }
+                self.frame[plan.counter] = Cell::Integer(n + plan.stride);
+            } else {
+                self.stage_row(
+                    edit,
+                    ObjectId(first + iterations as u32),
+                    before + iterations as u32 + 1,
+                    row,
+                    ceiling,
+                )?;
+            }
             iterations += 1;
         }
         if iterations < MIN_TRIPS {
             return None;
+        }
+        if let Some(plan) = &projection {
+            // begin_trip leaves the last taken header intact on exit. Replay
+            // just that body to publish every temporary and the final push
+            // result exactly as the row-by-row path would.
+            let last = iterations as usize - 1;
+            let n = self.frame[plan.counter].number()?;
+            self.frame[plan.counter] = Cell::Integer(n - plan.stride);
+            self.stage_row(
+                edit,
+                ObjectId(first + last as u32),
+                before + iterations as u32,
+                &mut tags[last * width..][..width],
+                ceiling,
+            )?;
         }
         let mut changed = written;
         let mut register_delta = 0i64;
@@ -243,6 +403,11 @@ impl Plan {
         let extra = 2 * u64::from(self.names.count_ones());
         #[cfg(test)]
         super::ARRAY_ROW_TRIPS.with(|total| total.set(total.get() + iterations));
+        #[cfg(test)]
+        if projection.is_some() {
+            super::super::super::PROJECTED_ROW_TRIPS
+                .with(|total| total.set(total.get() + iterations));
+        }
         Some(AttemptOutcome::Ran(Batch {
             iterations,
             allocations: iterations,

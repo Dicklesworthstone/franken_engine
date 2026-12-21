@@ -22,6 +22,11 @@ mod leaf_loop;
 mod recursive_call;
 mod shape_loop;
 
+#[cfg(test)]
+thread_local! {
+    static PROJECTED_ROW_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19937,7 +19942,7 @@ mod tests {
         }
     }
 
-    const APPENDED_ROW_CASES: &[(&str, i64)] = &[
+    const PROJECTED_ROW_CASES: &[(&str, i64)] = &[
         (
             "var a=[],i=0;while(i<653){a.push({num:i,key:'r'+i});i=i+1;}a[0].num=33;a[0].num+a[1].num+a[652].num+a[10].key.length+a[652].key.length+a.length;",
             1346,
@@ -19945,10 +19950,6 @@ mod tests {
         (
             "var a=[],b=a,i=551;while(i>0){b.push({x:i-1,y:i+2,k:i+'px'});i=i-1;}a[0].x+a[550].y+a[2].k.length+a.length;",
             1109,
-        ),
-        (
-            "var q=[],i=0;while(i<623){q.push({seq:i,x:i%7,v:i+2});i=i+1;}q[0].seq=70;q[0].seq+q[622].v+q[513].x+q.length;",
-            1319,
         ),
         (
             "var a=[],i=-210;while(i<210){a.push({num:i,key:'id'+i});i=i+1;}a.length+a[0].key.length+a[110].key.length+a[111].key.length+a[210].key.length+a[419].key.length;",
@@ -19960,15 +19961,21 @@ mod tests {
         ),
     ];
 
+    const RESIDUE_ROW_CASE: (&str, i64) = (
+        "var q=[],i=0;while(i<623){q.push({seq:i,x:i%7,v:i+2});i=i+1;}q[0].seq=70;q[0].seq+q[622].v+q[513].x+q.length;",
+        1319,
+    );
+
     #[test]
     fn fast_tarjan_array_rows_keep_real_identities_aliases_and_tagged_fields() {
         for goal in [ParseGoal::Script, ParseGoal::Module] {
+            assert_batched_state_with_goal(PROJECTED_ROW_CASES, &super::PROJECTED_ROW_TRIPS, goal);
             assert_batched_state_with_goal(
-                APPENDED_ROW_CASES,
+                &[RESIDUE_ROW_CASE],
                 &super::shape_loop::ARRAY_ROW_TRIPS,
                 goal,
             );
-            for &(src, answer) in APPENDED_ROW_CASES {
+            for &(src, answer) in PROJECTED_ROW_CASES.iter().chain([&RESIDUE_ROW_CASE]) {
                 assert_budgets_with_goal(src, answer, goal);
             }
             // This run crosses the inline string boundary mid-loop.
@@ -19977,6 +19984,21 @@ mod tests {
                 1050,
                 goal,
             );
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_array_rows_cannot_project_non_linear_or_carried_fields() {
+        // A residue and a second carried register need the per-row body.
+        // Neither can be interpolated from the first and last values.
+        for (src, answer) in [
+            RESIDUE_ROW_CASE,
+            (
+                "var a=[],i=0,n=2;while(i<420){a.push({i:i,n:n});n=n+3;i=i+1;}a.length+a[410].n+n;",
+                2914,
+            ),
+        ] {
+            assert_declines_in_both_goals(src, answer, &super::PROJECTED_ROW_TRIPS);
         }
     }
 
@@ -20136,7 +20158,7 @@ mod tests {
         let retained = (super::MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + 3 * 8) * 8;
         let temporary = 7 * (InterpreterCore::estimate_string_bytes("") + 6);
         assert_projection_headroom(
-            APPENDED_ROW_CASES[0].0,
+            PROJECTED_ROW_CASES[0].0,
             retained + temporary,
             8,
             retained,

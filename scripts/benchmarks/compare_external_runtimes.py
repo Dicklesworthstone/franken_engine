@@ -371,7 +371,6 @@ def collect_gc_probes(row: dict[str, Any], directory: Path, count: int, timeout:
     engine = [s for s in row["samples"] if s["runtime"] == "frankenengine"]
     source = Path(row["source"])
     probes: list[dict[str, Any]] = []
-    result = {"status": "failed", "runs": probes}
     fields = ("observable_sha256", "instructions_executed", "witness_mode",
               "deterministic_witness", "lane", "containment_action")
     for index in range(count):
@@ -379,33 +378,34 @@ def collect_gc_probes(row: dict[str, Any], directory: Path, count: int, timeout:
         try:
             if digest_file(source) != row["source_sha256"]:
                 probes.append({"status": "source_changed"})
-                return result
+                break
         except OSError as error:
             probes.append({"status": "source_changed", "detail": str(error)})
-            return result
+            break
         command = [*engine[0]["command"], "--emit-profile", str(path)]
         raw = execute(command, timeout)
         probe = decode_observable("frankenengine", raw)
         probes.append(probe)
         if probe["status"] != "ok":
-            return result
+            break
         differing = [key for key in fields if any(s[key] != probe[key] for s in engine)]
         if differing:
             probe.update(status="profile_mismatch", differing_fields=differing)
-            return result
+            break
         try:
             profile = path.read_bytes()
             probe.update(gc_metrics(json.loads(raw["stdout"]), json.loads(profile), row))
             probe["profile_sha256"] = hashlib.sha256(profile).hexdigest()
         except (OSError, ValueError, TypeError, KeyError) as error:
             probe.update(status="invalid_profile", detail=str(error))
-            return result
+            break
+    if not probes or probes[-1]["status"] != "ok":
+        return {"status": "failed", "runs": probes}
     pauses = [p["max_gc_pause_ns"] for p in probes if p["gc_cycles"]]
-    result.update(status="complete", runs_with_gc=len(pauses),
-                  gc_cycles=sum(p["gc_cycles"] for p in probes),
-                  gc_time_ns=sum(p["gc_time_ns"] for p in probes),
-                  max_gc_pause_ns=max(pauses, default=None))
-    return result
+    return {"status": "complete", "runs": probes, "runs_with_gc": len(pauses),
+            "gc_cycles": sum(p["gc_cycles"] for p in probes),
+            "gc_time_ns": sum(p["gc_time_ns"] for p in probes),
+            "max_gc_pause_ns": max(pauses, default=None)}
 
 
 def summarize(samples: list[dict[str, Any]], names: tuple[str, ...] = NAMES) -> dict[str, Any]:

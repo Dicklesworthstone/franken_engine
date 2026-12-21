@@ -576,6 +576,32 @@ class PairedColdTests(unittest.TestCase):
                 self.assertEqual(failed["status"], "profile_mismatch" if field else "invalid_profile")
                 execute.assert_called_once()
 
+    def test_late_gc_failure_preserves_earlier_observations_without_a_partial_maximum(self):
+        source = Path(__file__).resolve()
+        row = dict(source=str(source), source_sha256=bench.digest_file(source), frankenengine_limits={})
+        run = {"schema_version": "franken-engine.frankenctl.run.v2", "instructions_executed": 57,
+               "extension_id": "runtime-comparison", "trace_id": "t", "lane": "baseline",
+               "containment_action": "allow", "console_output": [],
+               "replay_input": {"profile_execution": True, "source_label": str(source),
+                                "source": source.read_text(), "randomness_transcript": {
+                                    "deterministic_witness": {"event_count": 1, "digest": 22}}}}
+        raw = dict(status="ok", stdout=json.dumps(run).encode(), stderr=b"")
+        sample = bench.decode_observable("frankenengine", raw)
+        row["samples"] = [dict(sample, runtime="frankenengine", command=["engine", "run"])]
+        profile = {"schema_version": "franken-engine.runtime-profile.v1", "execution_status": "completed",
+                   "execution_tier": "canonical_tier_r", "extension_id": "runtime-comparison", "trace_id": "t",
+                   "profile": {"benchmark_name": str(source), "config": {"enable_memory_profiling": True},
+                               "memory_stats": {"gc_cycles": 1, "gc_time_ns": 10, "max_gc_pause_ns": 10}}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "0.json").write_text(json.dumps(profile))
+            with patch.object(bench, "execute", side_effect=[raw, {"status": "timeout"}]):
+                result = bench.collect_gc_probes(row, path, 3, 10)
+        self.assertEqual(result["status"], "failed")
+        self.assertNotIn("max_gc_pause_ns", result)
+        self.assertEqual([p["status"] for p in result["runs"]], ["ok", "timeout"])
+        self.assertEqual(result["runs"][0]["max_gc_pause_ns"], 10)
+
     def observations(self):
         samples = []
         for phase, times in (("preflight", [1000]), ("warmup", [1, 2000]), ("measured", [85, 100, 115])):

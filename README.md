@@ -27,7 +27,7 @@ Each rule pays for itself by closing a class of failure that binding-led runtime
 | **Signed evidence for containment** (`Charter §3` + `§6`) | Containment actions taken without auditable evidence become indistinguishable from misconfiguration; rolling them back leaves no record that they happened. | Runtime evidence entries are Ed25519-signed with the invocation's runtime authority key and batch-sealed via chained `EvidenceChainReceipt` envelopes (individual `EvidenceEntry` records carry no `prev_hash`); artifact bundles ship with a `run_manifest.json` carrying schema id, host facts, content hashes, and operator-verification commands. |
 | **Claim-language constraints** (`Charter §7`) | Documentation drifts ahead of evidence faster than evidence is rebuilt. README claims become marketing. | The `docs/CLAIM_TO_PROOF_MATRIX_V1.md` gate refuses prose whose actual wording state is stronger than `allowed_state` and emits exact `downgrade_text` for any violation. Forbidden absolute-superiority terms (`guarantees`, `unbreakable`, `always`, `proves`, `category-defining`, `>=Nx faster`) require backing artifacts. |
 
-Operators can compare a recorded containment decision with the action another policy would have chosen. The original decision has signed evidence. The counterfactual comparison is currently unsigned.
+Library code can compare a recorded containment decision with the action another policy would have chosen. No `frankenctl` command does this yet. The original decision has signed evidence. The counterfactual comparison is currently unsigned.
 
 ---
 
@@ -247,9 +247,9 @@ The orchestrated extension path composes capability, security-epoch, evidence, a
 
 | Surface | Count / size (tracked HEAD, verified 2026-12-18) |
 |---|---|
-| Source modules in `crates/franken-engine/src/` | 648 top-level `.rs` files / 634 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 21,407 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
+| Source modules in `crates/franken-engine/src/` | 648 top-level `.rs` files / 634 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 21,409 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
 | Internal operator binaries in `crates/franken-engine/src/bin/` | 74 `.rs` files in total (the 6 binary targets listed above and 68 other operator tools) |
-| Integration tests in `crates/franken-engine/tests/` | 2,311 top-level `.rs` files (41 are RGC gate tests) |
+| Integration tests in `crates/franken-engine/tests/` | 2,312 top-level `.rs` files (41 are RGC gate tests) |
 | Operator gate scripts in `scripts/run_*.sh` | 300 (RGC, parser, and FRX families plus claim/evidence/build plumbing) |
 | Replay wrappers in `scripts/e2e/*_replay.sh` | 187 (some are exact `<gate>_replay.sh` partners to a `run_<gate>.sh`; the rest cover composite or sub-gate replay shapes) |
 | Architecture / contract docs in `docs/` | 739 top-level files (`*.md` + `*.json` contracts) plus `docs/architecture/`, `docs/adr/`, `docs/plans/`, `docs/planning/` (janitor-relocated root reports: `HASHER_AUDIT_FIXED_LAYOUT_MIGRATION.md`, `REVIEW_SUMMARY.md`), `docs/templates/`, `docs/operator-gates/` |
@@ -733,7 +733,7 @@ All four configured-signing flags are required together. Before reading or execu
 
 ### Counterfactual replay
 
-To investigate a containment decision without deploying another policy, use the comparison engine in [`counterfactual_replay_engine.rs`](crates/franken-engine/src/counterfactual_replay_engine.rs). It verifies the input traces and evaluates alternate policies against recorded decision snapshots. The resulting `ReplayComparisonResult` includes per-policy reports, ranked recommendations, assumptions and an artifact hash. [`counterfactual_evaluator.rs`](crates/franken-engine/src/counterfactual_evaluator.rs) estimates the difference between candidate and baseline policies and reports uncertainty.
+The comparison engine in [`counterfactual_replay_engine.rs`](crates/franken-engine/src/counterfactual_replay_engine.rs) investigates a containment decision without deploying another policy. It is a library, built with the opt-in `governance-surfaces` feature, and no command calls it. It verifies the input traces and evaluates alternate policies against recorded decision snapshots. The resulting `ReplayComparisonResult` includes per-policy reports, ranked recommendations, assumptions and an artifact hash. [`counterfactual_evaluator.rs`](crates/franken-engine/src/counterfactual_evaluator.rs) estimates the difference between candidate and baseline policies and reports uncertainty.
 
 The comparison result carries no producer signature. Signed counterfactual decisions that an independent party can verify remain a goal tracked by `bd-rc-1212-ls9oh.11`.
 

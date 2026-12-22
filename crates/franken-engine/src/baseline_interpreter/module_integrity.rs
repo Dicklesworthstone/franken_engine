@@ -28,6 +28,8 @@ pub struct ModuleSourceIntegrity {
     expected: Option<Arc<BTreeMap<String, String>>>,
     /// `expected` lists what a signed package may load, not what a run loaded.
     signed_package: bool,
+    /// The run may stop before it has loaded all of `expected`.
+    may_stop_early: bool,
     observed: Arc<Mutex<ObservedInputs>>,
 }
 
@@ -37,8 +39,16 @@ impl ModuleSourceIntegrity {
     pub fn replaying(expected: BTreeMap<String, String>) -> Self {
         Self {
             expected: Some(Arc::new(expected)),
-            signed_package: false,
-            observed: Arc::default(),
+            ..Self::default()
+        }
+    }
+
+    /// Like [`Self::replaying`], for a run that need not load all of the
+    /// recorded inputs. A file that was not recorded is still refused.
+    pub fn replaying_up_to(expected: BTreeMap<String, String>) -> Self {
+        Self {
+            may_stop_early: true,
+            ..Self::replaying(expected)
         }
     }
 
@@ -48,7 +58,7 @@ impl ModuleSourceIntegrity {
         Self {
             expected: Some(Arc::new(files)),
             signed_package: true,
-            observed: Arc::default(),
+            ..Self::default()
         }
     }
 
@@ -56,6 +66,7 @@ impl ModuleSourceIntegrity {
         Self {
             expected: self.expected.clone(),
             signed_package: self.signed_package,
+            may_stop_early: self.may_stop_early,
             observed: Arc::default(),
         }
     }
@@ -129,6 +140,14 @@ impl ModuleSourceIntegrity {
         Ok(())
     }
 
+    /// Why this run was refused a module input, if it was.
+    pub(crate) fn failure(&self) -> Option<String> {
+        match self.observed.lock() {
+            Ok(observed) => observed.failure.clone(),
+            Err(_) => Some("module integrity state is poisoned".to_string()),
+        }
+    }
+
     /// Finish only an exact replay: missing inputs and an earlier integrity
     /// rejection remain failures even when guest code caught a loader error.
     pub(crate) fn finish(&self) -> Result<BTreeMap<String, String>, String> {
@@ -140,6 +159,7 @@ impl ModuleSourceIntegrity {
             return Err(error.clone());
         }
         if !self.signed_package
+            && !self.may_stop_early
             && let Some(expected) = &self.expected
             && let Some(missing) = expected
                 .keys()

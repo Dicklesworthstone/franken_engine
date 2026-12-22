@@ -35,7 +35,9 @@ use crate::baseline_interpreter::{
     LaneChoice, LaneExecutionCapture, LaneReason, LaneRouter, ModuleSourceIntegrity, RoutedResult,
     generated_code_fault_code,
 };
-use crate::bayesian_posterior::{Evidence, Posterior, RiskState, UpdateResult, UpdaterStore};
+use crate::bayesian_posterior::{
+    Evidence, LikelihoodModel, Posterior, RiskState, UpdateResult, UpdaterStore,
+};
 use crate::capability::RuntimeCapability;
 use crate::capability_witness::{
     CapabilityWitness, CapabilityWitnessTrustRoot, WitnessSchemaVersion, WitnessValidator,
@@ -67,7 +69,9 @@ use crate::execution_cell::{
 };
 use crate::expected_loss_selector::{
     ActionDecision, ContainmentAction, ExpectedLossSelector, LossMatrix,
+    RuntimeDecisionScoringError,
 };
+use crate::fleet_convergence::ContainmentThresholds;
 use crate::flow_lattice::{Clearance, DeclassificationObligation, Ir2FlowLattice, LabelClass};
 use crate::guardplane_adapter::{
     GuardplaneAdapter, GuardplaneDecisionRecord, GuardplaneExecutionSummary,
@@ -2963,6 +2967,8 @@ pub struct ExecutionOrchestrator {
     /// Lane-owned observation before the core is dropped. It is not a
     /// replay artifact until all surrounding execution boundaries finalize.
     execution_capture: Arc<LaneExecutionCapture>,
+    /// The guard of the latest attempt, whether or not the attempt succeeded.
+    last_guardplane: Mutex<Option<Arc<GuardplaneAdapter>>>,
     egress_gate: Option<Arc<crate::egress_approval::EgressGate>>,
     /// Calls the next execution serves after loading its program.
     call_session: Option<Arc<crate::extension_calls::CallSession>>,
@@ -3357,6 +3363,7 @@ impl ExecutionOrchestrator {
             admission_refusal_record: None,
             last_failed_console_output: Arc::default(),
             execution_capture: Arc::default(),
+            last_guardplane: Mutex::new(None),
             egress_gate: None,
             call_session: None,
             package_admission: None,
@@ -5103,6 +5110,65 @@ impl ExecutionOrchestrator {
         self.module_source_integrity = ModuleSourceIntegrity::replaying(hashes);
     }
 
+    /// Like [`Self::set_expected_imported_module_hashes`], for a run that may
+    /// stop before it has loaded every recorded module.
+    pub fn set_recorded_module_hashes(&mut self, hashes: BTreeMap<String, String>) {
+        self.module_source_integrity = ModuleSourceIntegrity::replaying_up_to(hashes);
+    }
+
+    /// Why the latest attempt was refused a module input, if it was.
+    #[must_use]
+    pub fn last_module_input_failure(&self) -> Option<String> {
+        self.module_source_integrity.failure()
+    }
+
+    /// Judge later runs by `matrix` instead of the configured preset, both at
+    /// each operation the guard sees and when the run ends.
+    pub fn set_loss_matrix(
+        &mut self,
+        matrix: LossMatrix,
+    ) -> Result<(), RuntimeDecisionScoringError> {
+        if !matrix.has_valid_id() {
+            return Err(RuntimeDecisionScoringError::InvalidLossMatrixId);
+        }
+        if !matrix.is_complete() {
+            return Err(RuntimeDecisionScoringError::IncompleteLossMatrix);
+        }
+        self.loss_selector.set_loss_matrix(matrix);
+        Ok(())
+    }
+
+    /// The loss table that judges this orchestrator's runs.
+    #[must_use]
+    pub fn loss_matrix(&self) -> &LossMatrix {
+        self.loss_selector.loss_matrix()
+    }
+
+    /// Commits to what turns observations into risk: the priors, the likelihood
+    /// model and the fixed containment thresholds. A loss table is not part of
+    /// it.
+    pub fn risk_model_hash(&self) -> Result<ContentHash, serde_json::Error> {
+        serde_json::to_vec(&(
+            "franken-engine.risk-model.v1",
+            &self.runtime_config.guardplane.priors,
+            Posterior::default_prior(),
+            LikelihoodModel::default(),
+            ContainmentThresholds::default(),
+        ))
+        .map(|bytes| ContentHash::compute(&bytes))
+    }
+
+    /// Every decision the guard made in the latest attempt, in order. A failed
+    /// run signs only how it ended, so this is the only record of them.
+    #[must_use]
+    pub fn last_guardplane_decisions(&self) -> Vec<GuardplaneDecisionRecord> {
+        self.last_guardplane
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|guard| guard.decision_records()))
+            .unwrap_or_default()
+    }
+
     /// Install a per-run cooperative cancellation signal for both interpreter
     /// lanes. Reused orchestrators must receive a fresh token for each newly
     /// supervised execution.
@@ -5636,6 +5702,9 @@ impl ExecutionOrchestrator {
             ..LaneExecutionCapture::default()
         });
         self.last_failed_execution_replay_context = None;
+        if let Ok(mut guard) = self.last_guardplane.lock() {
+            *guard = None;
+        }
         if let Ok(mut captured) = self.last_failed_console_output.lock() {
             captured.clear();
         }
@@ -5944,7 +6013,9 @@ impl ExecutionOrchestrator {
                             })
                         })?;
                     permit
-                        .settle_interpreter_budget(routed.result.instructions_executed)
+                        .settle_interpreter_budget(
+                            self.instructions_outside_calls(routed.result.instructions_executed),
+                        )
                         .map_err(|error| {
                             OrchestratorError::Cell(CellError::ExecutionBoundary {
                                 cell_id: permit.cell_id().to_string(),
@@ -6744,6 +6815,17 @@ impl ExecutionOrchestrator {
 
     // -- Private helpers -----------------------------------------------------
 
+    /// What the run's own budget paid for: loading the program and finishing
+    /// its timers. The call chain records what each call used of its own.
+    fn instructions_outside_calls(&self, executed: u64) -> u64 {
+        let in_calls = self
+            .execution_capture
+            .calls
+            .as_ref()
+            .map_or(0, |calls| calls.instructions());
+        executed.saturating_sub(in_calls)
+    }
+
     /// Sign how many calls the attempt answered and the head of their chain.
     fn with_call_chain(&self, builder: EvidenceEntryBuilder) -> EvidenceEntryBuilder {
         match &self.execution_capture.calls {
@@ -7527,6 +7609,9 @@ impl ExecutionOrchestrator {
             module_resolver,
         } = dispatch;
         let guardplane_adapter = self.guardplane_adapter_for_package(package);
+        if let Ok(mut guard) = self.last_guardplane.lock() {
+            *guard = Some(guardplane_adapter.clone());
+        }
         let hook: Arc<dyn InterpreterHook> = guardplane_adapter.clone();
         // Package capabilities remain user-scoped; the orchestrator adds only
         // the minimal VM capabilities needed to run the already-lowered module.
@@ -7693,7 +7778,7 @@ impl ExecutionOrchestrator {
         };
         Arc::new(constructor(
             context,
-            self.config.loss_matrix_preset.to_loss_matrix(),
+            self.loss_selector.loss_matrix().clone(),
             &self.runtime_config,
             self.config.epoch,
         ))
@@ -8368,8 +8453,11 @@ impl ExecutionOrchestrator {
         );
         builder = builder.meta(
             "instruction_budget_used_millionths".to_string(),
-            instruction_budget_used_millionths(exec.instructions_executed, instruction_budget)
-                .to_string(),
+            instruction_budget_used_millionths(
+                self.instructions_outside_calls(exec.instructions_executed),
+                instruction_budget,
+            )
+            .to_string(),
         );
         if let Some(cost) = ir3_schedule_cost {
             builder = builder.meta("ir3_schedule_cost".to_string(), cost.0.to_string());
@@ -9860,7 +9948,9 @@ impl LabFixtureExecutionOrchestratorExt for ExecutionOrchestrator {
     }
 }
 
-fn guardplane_operation_label(operation: &GuardplaneOperation) -> &'static str {
+/// The kind of operation, without any of the program's own text.
+#[must_use]
+pub fn guardplane_operation_label(operation: &GuardplaneOperation) -> &'static str {
     match operation {
         GuardplaneOperation::PropertyAccess { .. }
         | GuardplaneOperation::SymbolPropertyAccess { .. } => "property_access",
@@ -9930,7 +10020,9 @@ fn containment_action_for_execution(
     action
 }
 
-fn containment_action_for_hook(action: &HookAction) -> ContainmentAction {
+/// The containment action that a guard's request amounts to.
+#[must_use]
+pub fn containment_action_for_hook(action: &HookAction) -> ContainmentAction {
     match action {
         HookAction::Allow => ContainmentAction::Allow,
         HookAction::Challenge(_) => ContainmentAction::Challenge,

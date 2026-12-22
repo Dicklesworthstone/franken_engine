@@ -82,7 +82,8 @@ use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, FailedExecutionReplayContext, OrchestratorConfig,
     OrchestratorError, OrchestratorResult, REPLAY_UNAVAILABLE, UncommittedEvidenceChainEvidence,
 };
-use frankenengine_engine::extension_calls::{CallChain, CallLog, CallSession};
+use frankenengine_engine::expected_loss_selector::LossMatrix;
+use frankenengine_engine::extension_calls::{CallChain, CallLog, CallSession, ReplayVerdict};
 use frankenengine_engine::fleet_trace_total_order::{
     FleetNodeProvenance, FleetTraceNode, assemble_fleet_trace, node_id_from_session,
 };
@@ -95,6 +96,7 @@ use frankenengine_engine::lowering_pipeline::{
     SparseFlowStats, lower_ir0_to_ir3, lower_ir0_to_ir3_profiled,
 };
 use frankenengine_engine::module_compatibility_matrix::CompatibilityScenarioReport;
+use frankenengine_engine::module_resolver::{ExecutionModuleResolver, ResolutionOutcome};
 use frankenengine_engine::non_use_certificate::{
     CertificateStatus, CertifierInputs, E8_CERTIFIER_PRODUCER_ID,
     emit_certificate_bundle_with_runtime_authority,
@@ -186,8 +188,11 @@ use sha2::{Digest, Sha256};
 
 #[path = "frankenctl/calls.rs"]
 mod calls;
+#[path = "frankenctl/counterfactual.rs"]
+mod counterfactual;
 #[path = "frankenctl/package.rs"]
 mod package;
+use counterfactual::{CounterfactualArgs, JudgedRun, VerifyCounterfactualArgs};
 use package::{PackageArgs, PackageCommand, PackageDecision, PackageStatus, QuarantineArgs};
 
 const FRANKENCTL_SCHEMA_VERSION: &str = "franken-engine.frankenctl.v1";
@@ -263,6 +268,8 @@ enum CommandSpec {
     Benchmark(BenchmarkArgs),
     Replay(ReplayArgs),
     ReplayDebug(ReplayDebugArgs),
+    Counterfactual(Box<CounterfactualArgs>),
+    VerifyCounterfactual(Box<VerifyCounterfactualArgs>),
     DifferentialOracle(DifferentialOracleArgs),
     Oracle(OracleArgs),
     React(ReactArgs),
@@ -302,6 +309,7 @@ enum HelpTopic {
     Replay,
     ReplayRun,
     ReplayDebug,
+    ReplayCounterfactual,
     DifferentialOracle,
     DifferentialOracleRun,
     DifferentialOraclePerf,
@@ -350,6 +358,7 @@ impl HelpTopic {
             Self::Replay => replay_usage(),
             Self::ReplayRun => replay_run_usage(),
             Self::ReplayDebug => replay_debug_usage(),
+            Self::ReplayCounterfactual => counterfactual::usage(),
             Self::DifferentialOracle => differential_oracle_usage(),
             Self::DifferentialOracleRun => differential_oracle_run_usage(),
             Self::DifferentialOraclePerf => differential_oracle_perf_usage(),
@@ -2552,6 +2561,8 @@ fn run(raw_args: Vec<String>) -> Result<i32, String> {
         CommandSpec::Benchmark(args) => execute_benchmark(args),
         CommandSpec::Replay(args) => execute_replay(args),
         CommandSpec::ReplayDebug(args) => execute_replay_debug(args),
+        CommandSpec::Counterfactual(args) => counterfactual::execute(&args),
+        CommandSpec::VerifyCounterfactual(args) => counterfactual::execute_verify(&args),
         CommandSpec::DifferentialOracle(args) => execute_differential_oracle(args),
         CommandSpec::Oracle(args) => execute_oracle(args),
         CommandSpec::React(args) => execute_react(args),
@@ -2776,8 +2787,13 @@ fn parse_replay_help_command(args: &[String]) -> Result<CommandSpec, String> {
     match args[0].as_str() {
         "run" => parse_leaf_help_topic("replay run", HelpTopic::ReplayRun, &args[1..]),
         "debug" => parse_leaf_help_topic("replay debug", HelpTopic::ReplayDebug, &args[1..]),
+        "counterfactual" => parse_leaf_help_topic(
+            "replay counterfactual",
+            HelpTopic::ReplayCounterfactual,
+            &args[1..],
+        ),
         other => Err(format!(
-            "unknown replay help topic `{other}` (expected run|debug)"
+            "unknown replay help topic `{other}` (expected run|debug|counterfactual)"
         )),
     }
 }
@@ -4341,14 +4357,17 @@ fn parse_doctor_command(args: &[String]) -> Result<CommandSpec, String> {
 
 fn parse_verify_command(args: &[String]) -> Result<CommandSpec, String> {
     if args.is_empty() {
-        return Err("verify requires a subcommand: compile-artifact | receipt".to_string());
+        return Err(
+            "verify requires a subcommand: compile-artifact | receipt | counterfactual".to_string(),
+        );
     }
     match args[0].as_str() {
         "help" | "--help" | "-h" => Ok(CommandSpec::HelpTopic(HelpTopic::Verify)),
         "compile-artifact" => parse_verify_compile_artifact_command(&args[1..]),
         "receipt" => parse_verify_receipt_command(&args[1..]),
+        "counterfactual" => counterfactual::parse_verify_command(&args[1..]),
         other => Err(format!(
-            "unknown verify subcommand `{other}` (expected compile-artifact | receipt)"
+            "unknown verify subcommand `{other}` (expected compile-artifact | receipt | counterfactual)"
         )),
     }
 }
@@ -4582,15 +4601,16 @@ fn parse_benchmark_verify_command(args: &[String]) -> Result<CommandSpec, String
 
 fn parse_replay_command(args: &[String]) -> Result<CommandSpec, String> {
     if args.is_empty() {
-        return Err("replay requires subcommand `run` or `debug`".to_string());
+        return Err("replay requires subcommand `run`, `debug` or `counterfactual`".to_string());
     }
 
     match args[0].as_str() {
         "help" | "--help" | "-h" => Ok(CommandSpec::HelpTopic(HelpTopic::Replay)),
         "run" => parse_replay_run_command(&args[1..]),
         "debug" => parse_replay_debug_command(&args[1..]),
+        "counterfactual" => counterfactual::parse_command(&args[1..]),
         other => Err(format!(
-            "unknown replay subcommand `{other}` (expected run|debug)"
+            "unknown replay subcommand `{other}` (expected run|debug|counterfactual)"
         )),
     }
 }
@@ -7716,7 +7736,15 @@ fn describe_pending_egress(pending: &PendingEgress) -> String {
         None => text.push_str("Body:        none\n"),
         Some(body) => {
             text.push_str(&format!("Body:        {} bytes\n", body.len()));
-            let shown = &body[..body.len().min(SHOWN_BODY_BYTES)];
+            let mut shown = &body[..body.len().min(SHOWN_BODY_BYTES)];
+            // The limit may fall inside a character. That does not make the
+            // body binary; the character is not shown.
+            if shown.len() < body.len()
+                && let Err(error) = std::str::from_utf8(shown)
+                && error.error_len().is_none()
+            {
+                shown = &shown[..error.valid_up_to()];
+            }
             match std::str::from_utf8(shown) {
                 Ok(shown) => {
                     for line in shown.split('\n') {
@@ -7797,7 +7825,7 @@ mod configured_evidence_tests {
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
-    fn directory() -> PathBuf {
+    pub(super) fn directory() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "frankenctl-configured-evidence-{}-{}-{}",
             std::process::id(),
@@ -7814,7 +7842,7 @@ mod configured_evidence_tests {
         dir
     }
 
-    fn initialize(dir: &Path) -> (EvidenceInitArgs, RunEvidenceAuthorityArgs) {
+    pub(super) fn initialize(dir: &Path) -> (EvidenceInitArgs, RunEvidenceAuthorityArgs) {
         let init = EvidenceInitArgs {
             producer_id: "operator-runtime".to_string(),
             key_out: dir.join("private.seed"),
@@ -7997,7 +8025,10 @@ mod configured_evidence_tests {
         }
     }
 
-    fn sandbox_fixture(dir: &Path, authority: RunEvidenceAuthorityArgs) -> AgentSandboxArgs {
+    pub(super) fn sandbox_fixture(
+        dir: &Path,
+        authority: RunEvidenceAuthorityArgs,
+    ) -> AgentSandboxArgs {
         let guest = dir.join("guest");
         let root = dir.join("root");
         fs::create_dir(&guest).expect("module root");
@@ -8161,7 +8192,8 @@ mod configured_evidence_tests {
         // Refused, and saved for the operator.
         let pending = dir.join("pending.json");
         args.egress.request_out = Some(pending.clone());
-        args.out = Some(dir.join("refused-first.json"));
+        let unapproved = dir.join("refused-first.json");
+        args.out = Some(unapproved.clone());
         assert_eq!(execute_agent_sandbox(args.clone()).unwrap(), 2);
         assert!(
             execute_agent_sandbox(args.clone())
@@ -8232,7 +8264,7 @@ mod configured_evidence_tests {
         let report: serde_json::Value = load_json_file(&again).unwrap();
         assert_eq!(report["egress"]["refused"]["reason"], "already_used");
 
-        for trace in [sent, again] {
+        for trace in [unapproved, sent, again] {
             let replay = ReplayArgs {
                 out: Some(trace.with_extension("replay.json")),
                 trace,
@@ -8245,6 +8277,32 @@ mod configured_evidence_tests {
             };
             assert_eq!(execute_replay(replay).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn a_long_text_body_is_shown_as_text_wherever_the_limit_cuts_it() {
+        let shown = |body: Vec<u8>| {
+            describe_pending_egress(&PendingEgress {
+                schema_version: String::new(),
+                extension_id: "demo".to_string(),
+                request: frankenengine_engine::egress_approval::EgressRequest {
+                    method: "POST".to_string(),
+                    url: "http://127.0.0.1:9/sink".to_string(),
+                    headers: Vec::new(),
+                    body: Some(body),
+                },
+                value_label: Label::Confidential,
+                steered_by: Label::Public,
+            })
+        };
+        // Each character has two bytes, and the leading one shifts the cut.
+        let text = shown(format!("x{}", "\u{e9}".repeat(40_000)).into_bytes());
+        assert!(text.contains("| x\u{e9}\u{e9}"));
+        assert!(!text.contains("  hex "));
+        assert!(text.contains("NOT SHOWN: the remaining 14466 bytes"));
+        // Real binary data is still shown as such.
+        assert!(shown(vec![0xff; 70_000]).contains("  hex ffff"));
+        assert!(shown(vec![b'a', 0xc3]).contains("  hex 61c3"));
     }
 
     /// An agent framework reads `report` and the error text, so neither may
@@ -10894,7 +10952,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         data_contract_ingress,
         agent_sandbox_manifest: Some(manifest),
         calls: None,
-        egress: egress_gate.replay_record(),
+        egress: Some(egress_gate.replay_record()),
         instruction_budget: args.instruction_budget,
         clock_epoch_ms: None,
         parser_max_token_count: None,
@@ -13572,7 +13630,7 @@ fn emit_orchestration_failure(
                     agent_sandbox_manifest: ctx.agent_sandbox_manifest.cloned(),
                     host_io_exception_provenance: Some(HostIoExceptionProvenance::ProviderInternal),
                     execution: Some(execution.clone()),
-                    egress: ctx.egress.and_then(|(_, gate)| gate.replay_record()),
+                    egress: ctx.egress.map(|(_, gate)| gate.replay_record()),
                     calls: ctx.calls.map(CallSession::log),
                 };
                 let sig = ctx
@@ -16494,7 +16552,28 @@ fn validate_authenticated_sandbox_shape(raw: &serde_json::Value) -> Result<(), S
     Ok(())
 }
 
+/// A report whose program can be run again.
+enum ReplayableReport {
+    Run(Box<ReplayableRunReport>, Option<AgentSandboxReport>),
+    Failed(Box<ReplayableFailedRunReport>),
+}
+
 fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
+    let (mut output, _) = match load_replayable_report(&args)? {
+        ReplayableReport::Run(report, summary) => {
+            replay_run_report(&args, &report, summary.as_ref())?
+        }
+        ReplayableReport::Failed(report) => replay_failed_run_report(&args, &report)?,
+    };
+    attach_replay_tui_snapshot(&mut output, args.tui_snapshot)?;
+    if let Some(path) = args.out {
+        write_json_file(&path, &output)?;
+    }
+    print_json(&output)?;
+    Ok(0)
+}
+
+fn load_replayable_report(args: &ReplayArgs) -> Result<ReplayableReport, String> {
     let raw_value = if args.evidence_trust.is_some() {
         load_json_file::<AuthenticatedReplayJson>(&args.trace).map(|doc| doc.0)
     } else {
@@ -16526,7 +16605,7 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
             serde_json::from_value(raw_value).map_err(|error| {
                 format!("failed to parse replayable orchestration failure report: {error}")
             })?;
-        return execute_failed_run_report_replay(args, failed_report);
+        return Ok(ReplayableReport::Failed(Box::new(failed_report)));
     }
     let (report, sandbox_summary) = if raw_value
         .get("schema_version")
@@ -16571,57 +16650,84 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
             report.schema_version
         ));
     }
+    Ok(ReplayableReport::Run(Box::new(report), sandbox_summary))
+}
 
-    // This preflight precedes source preparation and every execution effect.
-    // No identity or digest embedded in the claimant report is a trust input.
-    let evidence_trust_snapshot_digest = args
-        .evidence_trust
-        .as_ref()
-        .map(|trust| authenticate_run_report_evidence(&report, trust))
-        .transpose()?;
+/// Everything a recorded run needs to be executed again.
+struct PreparedReplay {
+    orchestrator: ExecutionOrchestrator,
+    package: ExtensionPackage,
+    parse_goal: ParseGoal,
+    egress_gate: Option<Arc<EgressGate>>,
+    calls: Option<ReplayVerdict>,
+    /// Set when another policy judges the run, which may then need inputs that
+    /// were not recorded.
+    recorded_io: Option<Arc<counterfactual::RecordedIo>>,
+    /// Modules that the embedding host delivered instead of the filesystem.
+    delivered: Option<(ResolutionOutcome, Option<ExecutionModuleResolver>)>,
+    json_parse_mode: Option<JsonParseMode>,
+}
 
-    let input = &report.replay_input;
-    let witness_trust = load_pinned_capability_witness_trust(
-        input.capability_witness.as_ref(),
-        args.witness_trust.as_ref(),
-        input.policy_epoch,
-    )?;
-    let expected_unsigned = UnsignedExecutionContent {
-        ir4_witness_hash: report.ir4_witness_hash.clone(),
-        ir4_witness: report.ir4_witness.clone(),
-        execution_value: report.execution_value.clone(),
-        instructions_executed: report.instructions_executed,
-        console_output: report.console_output.clone(),
-        dropped_console_entries: report.dropped_console_entries,
+/// How a run ended, and which path its `JSON.parse` calls took if it was
+/// measured.
+type Execution = (
+    Result<OrchestratorResult, OrchestratorError>,
+    Option<JsonParseProbe>,
+);
+
+impl PreparedReplay {
+    /// Run the program once. An error here means that it did not start.
+    fn execute(&mut self) -> Result<Execution, String> {
+        let delivered = match self.delivered.take() {
+            None => None,
+            Some((entry, Some(resolver))) => Some((entry, resolver)),
+            Some((_, None)) => {
+                return Err("delivered-module replay requires a sealed resolver".to_string());
+            }
+        };
+        let (orchestrator, package) = (&mut self.orchestrator, &self.package);
+        Ok(JsonParseProbe::measure(
+            self.json_parse_mode,
+            || match delivered {
+                Some((entry, resolver)) => {
+                    orchestrator.execute_resolved_entry_with_resolver(package, &entry, resolver)
+                }
+                None => orchestrator.execute(package),
+            },
+        ))
+    }
+}
+
+/// Answer host effects from the recording alone. An exact replay must consume
+/// all of it; a run judged by `alternative` may stop early or ask for more.
+fn install_recorded_io(
+    orchestrator: &mut ExecutionOrchestrator,
+    effects: Vec<(HostIoRequest, HostIoOutcome)>,
+    provenance: HostIoExceptionProvenance,
+    alternative: Option<&LossMatrix>,
+) -> Result<Option<Arc<counterfactual::RecordedIo>>, String> {
+    let Some(policy) = alternative else {
+        let io = Arc::new(ReportHostIo::replaying(effects, provenance));
+        orchestrator.set_host_io(io.clone(), Some(io));
+        return Ok(None);
     };
-    let mut divergences = Vec::new();
-    if report.extension_id != input.extension_id {
-        divergences.push("extension_id differs between report and replay input".to_string());
-    }
-    if report.parse_goal != input.parse_goal {
-        divergences.push("parse_goal differs between report and replay input".to_string());
-    }
-    if report.policy_id != input.policy_id {
-        divergences.push("policy_id differs between report and replay input".to_string());
-    }
-    if input.ir3_hash != report.ir4_witness.executed_ir3_hash.to_hex() {
-        divergences.push("recorded IR3 hash does not link to the report IR4 witness".to_string());
-    }
-    if input.unsigned_execution_content != expected_unsigned {
-        divergences
-            .push("unsigned execution content differs between report and replay input".to_string());
-    }
-    input
-        .randomness_transcript
-        .validate_for_replay()
-        .map_err(|error| format!("run report randomness transcript is invalid: {error}"))?;
+    orchestrator
+        .set_loss_matrix(policy.clone())
+        .map_err(|error| format!("the alternative policy is unusable: {error}"))?;
+    let io = Arc::new(counterfactual::RecordedIo::new(effects, provenance));
+    orchestrator.set_host_io(io.clone(), Some(io.clone()));
+    Ok(Some(io))
+}
 
-    if args.mode == ReplayMode::Strict
-        && let Some(divergence) = divergences.first()
-    {
-        return Err(format!("strict re-execution divergence: {divergence}"));
-    }
-
+/// Rebuild the recorded run up to the point where its program starts. With an
+/// `alternative`, only the loss table differs from the recording.
+fn prepare_run_replay(
+    input: &RunReplayInput,
+    mode: ReplayMode,
+    witness_trust: Option<CapabilityWitnessTrustRoot>,
+    alternative: Option<&LossMatrix>,
+    divergences: &mut Vec<String>,
+) -> Result<PreparedReplay, String> {
     let parse_goal = parse_goal(&input.parse_goal)?;
     let package = if let Some(manifest) = input.agent_sandbox_manifest.as_ref() {
         if input.commonjs_entry || input.module_root.is_some() || input.capability_witness.is_some()
@@ -16714,22 +16820,31 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
         orchestrator.set_data_contract_ingress(ingress.clone());
     }
     if input.module_hashes_exact {
-        orchestrator.set_expected_imported_module_hashes(input.imported_module_hashes.clone());
+        let hashes = input.imported_module_hashes.clone();
+        match alternative {
+            None => orchestrator.set_expected_imported_module_hashes(hashes),
+            Some(_) => orchestrator.set_recorded_module_hashes(hashes),
+        }
     } else if !input.imported_module_hashes.is_empty() {
+        if alternative.is_some() {
+            return Err(
+                "this older report does not record which module files the program read".to_string(),
+            );
+        }
         if let Some(root) = input.module_root.as_deref() {
             let current_hashes = snapshot_module_root_hashes(Path::new(root))?;
             if current_hashes != input.imported_module_hashes {
                 let detail =
                     "imported module files under module_root drifted from recorded content hashes"
                         .to_string();
-                if args.mode == ReplayMode::Strict {
+                if mode == ReplayMode::Strict {
                     return Err(format!("strict re-execution divergence: {detail}"));
                 }
                 divergences.push(detail);
             }
         } else {
             let detail = "recorded imported_module_hashes present without module_root".to_string();
-            if args.mode == ReplayMode::Strict {
+            if mode == ReplayMode::Strict {
                 return Err(format!("strict re-execution divergence: {detail}"));
             }
             divergences.push(detail);
@@ -16757,24 +16872,92 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
             }
         }
     };
-    let replay_io = Arc::new(ReportHostIo::replaying(
+    let recorded_io = install_recorded_io(
+        &mut orchestrator,
         input.host_effect_transcript.clone(),
         provenance,
-    ));
-    orchestrator.set_host_io(replay_io.clone(), Some(replay_io));
+        alternative,
+    )?;
     let egress_gate = install_replay_egress(
         &mut orchestrator,
         &input.extension_id,
         input.egress.as_ref(),
     )?;
-    let replayed_calls = calls::install_replay_calls(&mut orchestrator, input.calls.as_ref());
-    let (execution, probe) =
-        JsonParseProbe::measure(input.json_parse_probe.map(|p| p.mode), || {
-            orchestrator.execute(&package)
-        });
+    let calls = calls::install_replay_calls(&mut orchestrator, input.calls.as_ref());
+    Ok(PreparedReplay {
+        orchestrator,
+        package,
+        parse_goal,
+        egress_gate,
+        calls,
+        recorded_io,
+        delivered: None,
+        json_parse_mode: input.json_parse_probe.map(|probe| probe.mode),
+    })
+}
+
+/// Run a completed report's program again and compare it with the report.
+fn replay_run_report(
+    args: &ReplayArgs,
+    report: &ReplayableRunReport,
+    sandbox_summary: Option<&AgentSandboxReport>,
+) -> Result<(ReplayCommandOutput, JudgedRun), String> {
+    // This preflight precedes source preparation and every execution effect.
+    // No identity or digest embedded in the claimant report is a trust input.
+    let evidence_trust_snapshot_digest = args
+        .evidence_trust
+        .as_ref()
+        .map(|trust| authenticate_run_report_evidence(report, trust))
+        .transpose()?;
+
+    let input = &report.replay_input;
+    let witness_trust = load_pinned_capability_witness_trust(
+        input.capability_witness.as_ref(),
+        args.witness_trust.as_ref(),
+        input.policy_epoch,
+    )?;
+    let expected_unsigned = UnsignedExecutionContent {
+        ir4_witness_hash: report.ir4_witness_hash.clone(),
+        ir4_witness: report.ir4_witness.clone(),
+        execution_value: report.execution_value.clone(),
+        instructions_executed: report.instructions_executed,
+        console_output: report.console_output.clone(),
+        dropped_console_entries: report.dropped_console_entries,
+    };
+    let mut divergences = Vec::new();
+    if report.extension_id != input.extension_id {
+        divergences.push("extension_id differs between report and replay input".to_string());
+    }
+    if report.parse_goal != input.parse_goal {
+        divergences.push("parse_goal differs between report and replay input".to_string());
+    }
+    if report.policy_id != input.policy_id {
+        divergences.push("policy_id differs between report and replay input".to_string());
+    }
+    if input.ir3_hash != report.ir4_witness.executed_ir3_hash.to_hex() {
+        divergences.push("recorded IR3 hash does not link to the report IR4 witness".to_string());
+    }
+    if input.unsigned_execution_content != expected_unsigned {
+        divergences
+            .push("unsigned execution content differs between report and replay input".to_string());
+    }
+    input
+        .randomness_transcript
+        .validate_for_replay()
+        .map_err(|error| format!("run report randomness transcript is invalid: {error}"))?;
+
+    if args.mode == ReplayMode::Strict
+        && let Some(divergence) = divergences.first()
+    {
+        return Err(format!("strict re-execution divergence: {divergence}"));
+    }
+
+    let mut prepared = prepare_run_replay(input, args.mode, witness_trust, None, &mut divergences)?;
+    let (execution, probe) = prepared.execute()?;
     let replayed = execution.map_err(|error| format!("re-execution failed: {error}"))?;
-    divergences.extend(calls::replayed_calls_divergence(replayed_calls.as_ref()));
-    if egress_diverged(egress_gate.as_ref(), input.egress.as_ref()) {
+    let orchestrator = &prepared.orchestrator;
+    divergences.extend(calls::replayed_calls_divergence(prepared.calls.as_ref()));
+    if egress_diverged(prepared.egress_gate.as_ref(), input.egress.as_ref()) {
         divergences.push("spent egress approvals differ from the recording".to_string());
     }
     if probe != input.json_parse_probe {
@@ -16807,16 +16990,15 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
     if !randomness_transcript_match {
         divergences.push("re-executed randomness transcript differs".to_string());
     }
-    let decision_divergences = run_report_decision_divergences(&report, &replayed);
+    let decision_divergences = run_report_decision_divergences(report, &replayed);
     let mut decisions_match = decision_divergences.is_empty();
     divergences.extend(decision_divergences);
-    if let (Some(summary), Some(manifest)) = (
-        sandbox_summary.as_ref(),
-        input.agent_sandbox_manifest.as_ref(),
-    ) {
-        let mut actual =
-            AgentSandboxReport::from_run(manifest, &replayed, parse_goal == ParseGoal::Module)
-                .map_err(|error| format!("failed to reconstruct sandbox report: {error}"))?;
+    if let (Some(summary), Some(manifest)) =
+        (sandbox_summary, input.agent_sandbox_manifest.as_ref())
+    {
+        let module = prepared.parse_goal == ParseGoal::Module;
+        let mut actual = AgentSandboxReport::from_run(manifest, &replayed, module)
+            .map_err(|error| format!("failed to reconstruct sandbox report: {error}"))?;
         // The replay has its own runtime signer. Authenticate the original
         // signer through the pinned trust snapshot, never through this summary.
         actual.evidence_verification_identity = summary.evidence_verification_identity.clone();
@@ -16834,7 +17016,8 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
 
     let session_id = input.randomness_transcript.session_id.clone();
     let (trace_id, decision_id, policy_id) = cli_replay_ids(&session_id, args.mode);
-    let mut output = ReplayCommandOutput {
+    let judged = JudgedRun::completed(orchestrator, &replayed);
+    let output = ReplayCommandOutput {
         schema_version: FRANKENCTL_SCHEMA_VERSION.to_string(),
         trace_id,
         decision_id,
@@ -16859,18 +17042,13 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
         failed_execution_content_match: None,
         randomness_transcript_match: Some(randomness_transcript_match),
         decisions_match: Some(decisions_match),
-        earlier_loss_table: earlier_loss_table_differences(&report, &replayed),
+        earlier_loss_table: earlier_loss_table_differences(report, &replayed),
         fleet_nodes: None,
         tui_frame_hash: None,
         tui_snapshot: None,
         observability_mode: default_capture_observability_mode(),
     };
-    attach_replay_tui_snapshot(&mut output, args.tui_snapshot)?;
-    if let Some(path) = args.out {
-        write_json_file(&path, &output)?;
-    }
-    print_json(&output)?;
-    Ok(0)
+    Ok((output, judged))
 }
 
 /// Canonical typed input bytes bound to the exact signed run/ledger/head.
@@ -17052,68 +17230,12 @@ fn failure_prefix_detail(
     )
 }
 
-fn execute_failed_run_report_replay(
-    args: ReplayArgs,
-    report: ReplayableFailedRunReport,
-) -> Result<i32, String> {
-    let artifact = report.committed_evidence_chain.as_ref().ok_or_else(|| {
-        "failed-run replay requires a committed_evidence_chain artifact".to_string()
-    })?;
-    let Some(input) = report.replay_input.as_ref() else {
-        return Err(why_not_replayable(
-            args.evidence_trust.as_ref(),
-            artifact,
-            &report.evidence_ledger_id,
-            &report.trace_id,
-        ));
-    };
-    let witness_trust = load_pinned_capability_witness_trust(
-        input.capability_witness.as_ref(),
-        args.witness_trust.as_ref(),
-        input.policy_epoch,
-    )?;
-    if report.command != input.command() {
-        return Err("failed-run command differs from the signed replay authority".to_string());
-    }
-    let expected_outcome = input.outcome()?;
-    if report
-        .outcome
-        .as_deref()
-        .or(report.classification.as_deref())
-        != Some(expected_outcome)
-        || report
-            .classification
-            .as_deref()
-            .is_some_and(|classification| classification != expected_outcome)
-    {
-        return Err("failed-run outcome differs from the recorded terminal error".to_string());
-    }
-    if report.evidence_chain_head.as_deref() != Some(artifact.receipt.head_chain_hash.as_str()) {
-        return Err(
-            "reported evidence_chain_head differs from committed_evidence_chain receipt head"
-                .to_string(),
-        );
-    }
-
-    let evidence_trust_snapshot_digest = args
-        .evidence_trust
-        .as_ref()
-        .map(|trust| authenticate_failed_run_report_evidence(&report, artifact, input, trust))
-        .transpose()?;
-
-    let mut divergences = failed_run_evidence_divergences(artifact, input)?;
-    if let Some(execution) = input.execution.as_ref() {
-        execution
-            .randomness_transcript
-            .validate_for_replay()
-            .map_err(|error| format!("failed-run randomness transcript is invalid: {error}"))?;
-    }
-    if args.mode == ReplayMode::Strict
-        && let Some(divergence) = divergences.first()
-    {
-        return Err(format!("strict re-execution divergence: {divergence}"));
-    }
-
+/// [`prepare_run_replay`] for a run that ended in an error.
+fn prepare_failed_run_replay(
+    input: &FailedRunReplayInput,
+    witness_trust: Option<CapabilityWitnessTrustRoot>,
+    alternative: Option<&LossMatrix>,
+) -> Result<PreparedReplay, String> {
     let parse_goal = parse_goal(&input.parse_goal)?;
     let package = if let Some(manifest) = input.agent_sandbox_manifest.as_ref() {
         if input.commonjs_entry || input.module_root.is_some() || input.capability_witness.is_some()
@@ -17203,12 +17325,16 @@ fn execute_failed_run_report_replay(
         orchestrator.set_data_contract_ingress(ingress.clone());
     }
     if let Some(execution) = input.execution.as_ref() {
-        orchestrator.set_expected_imported_module_hashes(execution.imported_module_hashes.clone());
+        let hashes = execution.imported_module_hashes.clone();
+        match alternative {
+            None => orchestrator.set_expected_imported_module_hashes(hashes),
+            Some(_) => orchestrator.set_recorded_module_hashes(hashes),
+        }
         if input.host_io_exception_provenance != Some(HostIoExceptionProvenance::ProviderInternal) {
             return Err("failed-run filesystem exception provenance is not replayable".to_string());
         }
     }
-    let delivered_replay = input
+    let delivered = input
         .execution
         .as_ref()
         .and_then(|execution| {
@@ -17237,46 +17363,112 @@ fn execute_failed_run_report_replay(
         .transpose()?;
     // Every failed replay uses an exact recording, even when it is empty.
     // Neither the manifest's root nor its budgeted live provider is reopened.
-    let replay_io = Arc::new(ReportHostIo::replaying(
+    let recorded_io = install_recorded_io(
+        &mut orchestrator,
         input
             .execution
             .as_ref()
             .map(|execution| execution.host_effect_transcript.clone())
             .unwrap_or_default(),
         HostIoExceptionProvenance::ProviderInternal,
-    ));
-    orchestrator.set_host_io(replay_io.clone(), Some(replay_io));
+        alternative,
+    )?;
     let egress_gate = install_replay_egress(
         &mut orchestrator,
         &input.extension_id,
         input.egress.as_ref(),
     )?;
 
-    let replayed_calls = calls::install_replay_calls(&mut orchestrator, input.calls.as_ref());
+    let calls = calls::install_replay_calls(&mut orchestrator, input.calls.as_ref());
+    Ok(PreparedReplay {
+        orchestrator,
+        package,
+        parse_goal,
+        egress_gate,
+        calls,
+        recorded_io,
+        delivered,
+        json_parse_mode: input.json_parse_probe.map(|probe| probe.mode),
+    })
+}
+
+/// Run a failed report's program again and compare it with the report.
+fn replay_failed_run_report(
+    args: &ReplayArgs,
+    report: &ReplayableFailedRunReport,
+) -> Result<(ReplayCommandOutput, JudgedRun), String> {
+    let artifact = report.committed_evidence_chain.as_ref().ok_or_else(|| {
+        "failed-run replay requires a committed_evidence_chain artifact".to_string()
+    })?;
+    let Some(input) = report.replay_input.as_ref() else {
+        return Err(why_not_replayable(
+            args.evidence_trust.as_ref(),
+            artifact,
+            &report.evidence_ledger_id,
+            &report.trace_id,
+        ));
+    };
+    let witness_trust = load_pinned_capability_witness_trust(
+        input.capability_witness.as_ref(),
+        args.witness_trust.as_ref(),
+        input.policy_epoch,
+    )?;
+    if report.command != input.command() {
+        return Err("failed-run command differs from the signed replay authority".to_string());
+    }
+    let expected_outcome = input.outcome()?;
+    if report
+        .outcome
+        .as_deref()
+        .or(report.classification.as_deref())
+        != Some(expected_outcome)
+        || report
+            .classification
+            .as_deref()
+            .is_some_and(|classification| classification != expected_outcome)
+    {
+        return Err("failed-run outcome differs from the recorded terminal error".to_string());
+    }
+    if report.evidence_chain_head.as_deref() != Some(artifact.receipt.head_chain_hash.as_str()) {
+        return Err(
+            "reported evidence_chain_head differs from committed_evidence_chain receipt head"
+                .to_string(),
+        );
+    }
+
+    let evidence_trust_snapshot_digest = args
+        .evidence_trust
+        .as_ref()
+        .map(|trust| authenticate_failed_run_report_evidence(report, artifact, input, trust))
+        .transpose()?;
+
+    let mut divergences = failed_run_evidence_divergences(artifact, input)?;
+    if let Some(execution) = input.execution.as_ref() {
+        execution
+            .randomness_transcript
+            .validate_for_replay()
+            .map_err(|error| format!("failed-run randomness transcript is invalid: {error}"))?;
+    }
+    if args.mode == ReplayMode::Strict
+        && let Some(divergence) = divergences.first()
+    {
+        return Err(format!("strict re-execution divergence: {divergence}"));
+    }
+
+    let mut prepared = prepare_failed_run_replay(input, witness_trust, None)?;
 
     let mut ir3_hash_match = input.execution.as_ref().map(|_| false);
     let mut execution_content_match = input.execution.as_ref().map(|_| false);
     let mut randomness_transcript_match = input.execution.as_ref().map(|_| false);
     let mut replayed_events = 0;
 
-    let (execution, probe) = JsonParseProbe::measure(
-        input.json_parse_probe.map(|p| p.mode),
-        || match delivered_replay {
-            Some((entry, Some(resolver))) => {
-                Ok(orchestrator.execute_resolved_entry_with_resolver(&package, &entry, resolver))
-            }
-            Some((_, None)) => {
-                Err("delivered-module replay requires a sealed resolver".to_string())
-            }
-            None => Ok(orchestrator.execute(&package)),
-        },
-    );
-    let execution = execution?;
-    divergences.extend(calls::replayed_calls_divergence(replayed_calls.as_ref()));
+    let (execution, probe) = prepared.execute()?;
+    let orchestrator = &prepared.orchestrator;
+    divergences.extend(calls::replayed_calls_divergence(prepared.calls.as_ref()));
     if probe != input.json_parse_probe {
         divergences.push("JSON parse path counts differ from the recorded failure".to_string());
     }
-    if egress_diverged(egress_gate.as_ref(), input.egress.as_ref()) {
+    if egress_diverged(prepared.egress_gate.as_ref(), input.egress.as_ref()) {
         divergences.push("spent egress approvals differ from the recorded failure".to_string());
     }
     if let Some(expected) = &input.ifc_flow_audit
@@ -17285,11 +17477,12 @@ fn execute_failed_run_report_replay(
     {
         divergences.push("IFC sink checks differ from the recorded failure".to_string());
     }
-    match execution {
-        Ok(_) => {
+    let judged = match execution {
+        Ok(replayed) => {
             divergences.push(format!(
                 "expected {expected_outcome}, but re-execution completed without failure"
             ));
+            JudgedRun::completed(orchestrator, &replayed)
         }
         Err(replayed_error) => {
             if let Some(expected) = input.execution.as_ref() {
@@ -17371,8 +17564,9 @@ fn execute_failed_run_report_replay(
                 divergences
                     .push("re-executed failure did not commit its evidence chain".to_string());
             }
+            JudgedRun::failed(orchestrator, &replayed_error)
         }
-    }
+    };
 
     if args.mode == ReplayMode::Strict
         && let Some(divergence) = divergences.first()
@@ -17386,7 +17580,7 @@ fn execute_failed_run_report_replay(
         |execution| execution.randomness_transcript.session_id.clone(),
     );
     let (trace_id, decision_id, policy_id) = cli_replay_ids(&session_id, args.mode);
-    let mut output = ReplayCommandOutput {
+    let output = ReplayCommandOutput {
         schema_version: FRANKENCTL_SCHEMA_VERSION.to_string(),
         trace_id,
         decision_id,
@@ -17422,12 +17616,7 @@ fn execute_failed_run_report_replay(
         tui_snapshot: None,
         observability_mode: default_capture_observability_mode(),
     };
-    attach_replay_tui_snapshot(&mut output, args.tui_snapshot)?;
-    if let Some(path) = args.out {
-        write_json_file(&path, &output)?;
-    }
-    print_json(&output)?;
-    Ok(0)
+    Ok((output, judged))
 }
 
 /// The one entry that says how a run ended. Records before schema 2.1 carry no
@@ -22679,6 +22868,8 @@ fn command_label(command: &CommandSpec) -> &'static str {
         CommandSpec::Benchmark(_) => "benchmark",
         CommandSpec::Replay(_) => "replay",
         CommandSpec::ReplayDebug(_) => "replay-debug",
+        CommandSpec::Counterfactual(_) => "replay-counterfactual",
+        CommandSpec::VerifyCounterfactual(_) => "verify-counterfactual",
         CommandSpec::DifferentialOracle(_) => "differential-oracle",
         CommandSpec::Oracle(OracleArgs {
             mode: OracleMode::Run(_),
@@ -23240,6 +23431,7 @@ fn verify_usage() -> String {
         "verify usage:",
         "  frankenctl verify compile-artifact --input <artifact.json> [--output <report.json>]",
         "  frankenctl verify receipt --input <verifier_input.json> --receipt-id <id> [--summary] [--output <report.json>]",
+        "  frankenctl verify counterfactual --input <counterfactual.json> --trace <report.json> ...",
     ]
     .join("\n")
 }
@@ -23319,6 +23511,7 @@ fn replay_usage() -> String {
         "replay usage:",
         "  frankenctl replay run --trace <trace.json> [--mode strict|best-effort|validate] [--out <report.json>]",
         "  frankenctl replay debug --trace <trace.json> [--script <commands.jsonl>] [--out <transcript.jsonl>]",
+        "  frankenctl replay counterfactual --trace <report.json> --policy <name|policy.json> ...",
     ]
     .join("\n")
 }

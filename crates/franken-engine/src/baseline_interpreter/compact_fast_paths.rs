@@ -19524,8 +19524,9 @@ mod tests {
         for (source, expected) in [
             (
                 "const m = new Map(); m.set(0, 1); let sum = 0;
+              const proto = Map.prototype, replacement = function() { return 7; };
               for (let i=0; i<20; ++i) {
-                  if (i===10) Map.prototype.get = function() { return 7; };
+                  if (i===10) proto.get = replacement;
                   sum += m.get(0);
               } sum;",
                 80,

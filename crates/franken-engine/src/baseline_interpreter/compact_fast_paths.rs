@@ -3820,6 +3820,101 @@ impl InterpreterCore {
         Some(original)
     }
 
+    /// Only called inside a public quantum, with no pending seed, mutation
+    /// labels or callback probes. The method load already emitted its witness.
+    /// Recheck the callee and the receiver after argument evaluation.
+    fn quantum_collection_call(
+        &mut self,
+        callee: usize,
+        receiver: usize,
+        args: std::ops::Range<usize>,
+        linear: bool,
+        memory: &mut u64,
+    ) -> Option<(Value, u64)> {
+        use BuiltinFunctionKind as Kind;
+        let Value::BuiltinFunction(builtin) = &self.registers.value[callee] else {
+            return None;
+        };
+        let kind = builtin.kind;
+        let (brand, name) = match (kind, args.len()) {
+            (Kind::MapGet, 1) => ("Map", "get"),
+            (Kind::MapHas, 1) => ("Map", "has"),
+            (Kind::SetHas, 1) => ("Set", "has"),
+            (Kind::MapSet, 2) => ("Map", "set"),
+            (Kind::SetAdd, 1) => ("Set", "add"),
+            (Kind::MapDelete, 1) => ("Map", "delete"),
+            (Kind::SetDelete, 1) => ("Set", "delete"),
+            _ => return None,
+        };
+        let Value::Object(id) = self.registers.value[receiver] else {
+            return None;
+        };
+        let object = self.heap.value.get(id.0 as usize)?;
+        let proto = *self.builtin_prototypes.get(brand)?;
+        if builtin.bound_object.is_some()
+            || builtin.iterator_handle.is_some()
+            || !builtin.module_specifier.is_empty()
+            || Self::native_value_host_effect_tag(builtin).is_some()
+            || object.brand() != Some(brand)
+            || object.is_null_prototype
+            || object.prototype != Some(proto)
+            || object.properties.contains_key(name)
+            || self
+                .heap
+                .value
+                .get(proto.0 as usize)?
+                .properties
+                .contains_key(name)
+            || self.canonical_virtual_name_deleted(brand, name)
+        {
+            return None;
+        }
+        let storage = object.collection_storage()?;
+        let key = &self.registers.value[args.start];
+        match kind {
+            Kind::MapGet => {
+                let result = self.collection_get(id, brand, key);
+                return copy_public_prop_value(&result, &self.closure_method_metadata)
+                    .map(|value| (value, 0));
+            }
+            Kind::MapHas | Kind::SetHas => {
+                return Some((Value::Bool(self.collection_has(id, brand, key)), 0));
+            }
+            _ => {}
+        }
+
+        // A straight-line quantum lacks a GC backedge. Leave mutation to
+        // dispatch there, and in an execution context with extra label work.
+        if linear || self.call_stack.super_label_winner().is_some() {
+            return None;
+        }
+        let backing = self.heap.value.get(storage.0 as usize)?;
+        if backing.is_array || backing.properties.exact_len() != backing.properties.len() {
+            return None;
+        }
+        let key = copy_fast_value(key)?;
+        // Use the ordinary private-store operations for memory admission,
+        // seed writes, barriers, SameValueZero and live iterator adjustment.
+        // They check the delta before mutating this ordinary backing store.
+        self.estimated_memory_bytes = *memory;
+        let result = match kind {
+            Kind::MapSet => {
+                let value = copy_fast_value(&self.registers.value[args.start + 1])?;
+                self.map_collection_set(id, key, value).ok()?
+            }
+            Kind::SetAdd => self.set_collection_add(id, key).ok()?,
+            Kind::MapDelete | Kind::SetDelete => {
+                Value::Bool(self.collection_delete(id, brand, &key).ok()?)
+            }
+            _ => return None,
+        };
+        *memory = self.estimated_memory_bytes;
+        // Public provenance joins on the receiver before and after the
+        // mutation each advance the seed epoch. The store accounted for
+        // its own write. Only infallible register writes follow a mutation.
+        Some((result, 2))
+    }
+
     /// The property load already witnessed the method. Check the actual
     /// callee left in the register, including when evaluating the index
     /// changed the prototype. Objects can reenter JS during ToNumber and
@@ -7818,6 +7913,36 @@ impl InterpreterCore {
                         break;
                     }
                     match builtin_kind {
+                        BuiltinFunctionKind::MapGet
+                        | BuiltinFunctionKind::MapHas
+                        | BuiltinFunctionKind::SetHas
+                        | BuiltinFunctionKind::MapSet
+                        | BuiltinFunctionKind::SetAdd
+                        | BuiltinFunctionKind::MapDelete
+                        | BuiltinFunctionKind::SetDelete => {
+                            let start = base + args_start;
+                            let Some((result, joins)) = self.quantum_collection_call(
+                                base + callee_reg,
+                                base + recv_reg,
+                                start..start + args_count,
+                                linear,
+                                &mut est_mem,
+                            ) else {
+                                break;
+                            };
+                            match result {
+                                Value::Object(id) => write_object_reg!(dst, id),
+                                Value::Bool(value) => write_bool_reg!(dst, value),
+                                value => {
+                                    if !write_any_reg!(dst, value) {
+                                        break;
+                                    }
+                                }
+                            }
+                            total_writes += joins;
+                            exec_ticks += 1;
+                            ip += 1;
+                        }
                         BuiltinFunctionKind::ArrayPush if args_count == 1 => {
                             let Value::Object(arr_id) = self.registers.value[base + recv_reg]
                             else {
@@ -19370,6 +19495,67 @@ mod tests {
             assert_eq!(fast.events, ordinary.events);
             assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
             assert_eq!(observed.decision_records(), reference.decision_records());
+        }
+    }
+
+    #[test]
+    fn quantum_collection_calls_preserve_witness_heap_and_budget_prefixes() {
+        assert_quantum_budgets(
+            "const m = new Map(); let sum = 0;
+             for (let i=0; i<128; ++i) {
+                 m.set(i%4, (m.get(i%4) || 0) + 1);
+                 if (m.has(i%4)) sum += m.get(i%4);
+             }
+             sum + m.size;",
+            4 * (32 * 33 / 2) + 4,
+        );
+        assert_quantum_budgets(
+            "const s = new Set(); let sum = 0;
+             for (let i=0; i<128; ++i) {
+                 s.add(i); if (s.has(i)) sum++; if (s.delete(i-1)) sum++;
+             }
+             sum + s.size;",
+            256,
+        );
+    }
+
+    #[test]
+    fn quantum_collection_calls_follow_overrides_and_live_iteration() {
+        for (source, expected) in [
+            (
+                "const m = new Map(); m.set(0, 1); let sum = 0;
+              for (let i=0; i<20; ++i) {
+                  if (i===10) Map.prototype.get = function() { return 7; };
+                  sum += m.get(0);
+              } sum;",
+                80,
+            ),
+            (
+                "class Child extends Map { get(k) { return k + 1; } }
+              const m = new Child(); let sum = 0;
+              for (let i=0; i<10; ++i) sum += m.get(i); sum;",
+                55,
+            ),
+            (
+                "const m = new Map(); let n = 0;
+              Object.defineProperty(m, 'get', {get() { n++; return () => 1; }});
+              for (let i=0; i<10; ++i) m.get(i); n;",
+                10,
+            ),
+            (
+                "const m = new Proxy(new Map(), {get() { return () => 3; }});
+              let sum = 0; for (let i=0; i<10; ++i) sum += m.get(i); sum;",
+                30,
+            ),
+            (
+                "const m = new Map(); m.set(0, 1); m.set(1, 2); m.set(2, 3);
+              const it = m.keys(); it.next();
+              for (let i=0; i<10; ++i) m.delete(i%2);
+              it.next().value;",
+                2,
+            ),
+        ] {
+            assert_fast_matches_tier_r(source, Value::Int(expected), 100_000);
         }
     }
 

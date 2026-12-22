@@ -4,6 +4,114 @@
 - **Defect Class Justifying This Crosswalk:** Five concurrent reality-check / bridge epics (`tu32j`, `g2vrp`, `9vouw`, `ls9oh`, `kbhh6`) overlapped on CI migration, CLI portability, claim recertification, and Tier-I/B performance, while `259` `BRIDGE` child tasks were deferred without explicit re-entry gates.
 - **Deletion Condition:** Delete once `bd-rc-2026-12-14-bridge-kbhh6` closes and the superseded epics (`g2vrp`, `ls9oh`, `9vouw`) are consolidated or closed in `.beads/issues.jsonl`.
 
+## Where the project stands on 2026-12-21
+
+**The vision is not delivered yet. Two of 39 success criteria work, one of them
+only because it has nothing to test.** Sixteen are partial, ten are
+library or simulation only, and eleven are unproven. The engine itself is real. It runs ordinary JavaScript,
+refuses undeclared host access and replays its decisions.
+
+Three facts matter most.
+
+1. **The sandbox leaks protected data.** It refuses to send a file's contents
+   directly. It lets the same contents out when they steer what the program does,
+   or when the engine drops their label, as it does for the key in a `for-in`
+   loop. Any sandbox with both file-read and network grants is affected (`.63`).
+2. **Ordinary code runs about 50 times slower than Node.** The 35 programs used
+   for tuning run about 5 times slower. The target is 3 times faster than Node and Bun.
+3. **Most conformance work cannot start.** 70 of 80 open tasks wait behind
+   deferred ones. Splitting one dependency, and moving one test clause to the
+   native-code task that can satisfy it, removed the owner's signature from the
+   path of 36 (`.67`).
+
+Short names such as `.63` mean `bd-rc-2026-12-14-bridge-kbhh6.63`.
+
+The checks used an existing 0.3.0 build. Low disk space prevented a fresh build,
+a full test run and a Test262 run. A reviewer repeated the leak and signed-record
+probes on the same build and corrected several statements here. Nobody has
+repeated the speed measurements.
+
+| Question | Answer |
+| --- | --- |
+| What works? | Native parsing and execution, capability refusals, direct-flow refusals, signed decisions and strict replay of the paths tested. 55 of 72 repository programs matched Node. |
+| What does not? | Indirect data flows, approval of a release, quarantine across runs on installed builds, native compilation, and everything that needs a fleet or hardware attestation. |
+| What blocks it? | The leak needs engineering only. Speed needs a native tier, which needs the owner's ADR-0010 signature. Conformance needs deferred work restarted. Criteria 19 and 23 need people outside the project. |
+| Would finishing every open task be enough? | No. 272 deferred tasks are outside that set and block 171 of the live ones. The 3x target may be out of reach even then. `.57` measures that first. |
+| Which goals had no owner? | Indirect flows, operator approval, correct records for every ending, and equal features in every installer. `.63` to `.66` now own them. |
+
+### The first milestone
+
+One real job, run from an installed build on a machine without the source tree:
+
+> An agent script reads a private file. An operator approves sending one value to
+> one service. The value is sent once and every other attempt is refused. A quarantined package
+> stays refused after a restart and under another name. Every ending has
+> the right signed record and replays offline.
+
+It needs `.58`, `.63`, `.64`, `.65` and `.66`. It needs no native code, fleet or owner
+signature. It is now an acceptance item of `.19`.
+
+### Order of work
+
+| Order | Work | Reason | Change course when |
+| --- | --- | --- | --- |
+| 1 | `.63` stop indirect leaks | The sandbox's main promise fails today | Too many honest programs are refused: add precision before release |
+| 1 | `.67` protect source text separately | Frees conformance work from the signature | Nothing needs to be stored on disk: the task shrinks to limits, cleanup and logs |
+| 1 | `.57` step 1, the best possible speed ratio | Decides whether a native tier can reach 3x | The limit is below 3x: ask the owner to change FE-CLAIM-010 first |
+| 2 | `.66`, then `.58` | Quarantine must survive a restart | |
+| 2 | `.64`, `.60` | Fix what counts as containment before measuring it | |
+| 3 | `.65`, then the milestone | An approval is worthless next to a leak | A step needs the source tree or a mock |
+| 4 | `.59` then `bd-0lim8`; `.55` with `.56` | Measure a corrected product | |
+
+The four gates in section 3 still decide when deferred work restarts. After them,
+finishing `tu32j.2.1`, `.2.2`, `.2.3`, `.3.1–3.6` and `.22.1` frees 114 of
+the 171 blocked tasks, including all 70 in conformance. None of the ten needs a signature.
+
+### Numbers that limit what may be claimed
+
+- **After `.63`, some leakage remains.** Going quiet is visible. A run that makes n sends
+  can still reveal log2(n+1) bits, about 6.4 of the 84 bits tested. That limit holds
+  only if the fix covers every way a value can steer a program. Today all 84 get out,
+  and a program can ignore a refused request and carry on.
+- **Ten attack scenarios cannot support "10x safer".** With no compromise they support
+  2.9x at 95% confidence on each rate. 10x needs at least 32 scenarios.
+- **A false-denial rate of 0.5%** needs at least 598 harmless operations with none denied.
+- **The speed on ordinary programs is 0.0206x Node**, with a 95% range of
+  0.0119x to 0.0351x over programs. Judge changes on the same programs before and after.
+
+### Milestone gates and phase exits
+
+Gates are from plan §18.12 and exits from §9.
+
+| Gate | Status | Evidence | Owner |
+| --- | --- | --- | --- |
+| G0 truth | Partial | Tools measure cold, warm and tiers separately. Both speed runs were marked degraded. | `ls9oh.9–10`, `.7`, `.54` |
+| G1 one semantic core | Partial | On 12-18 the extracted core failed four array probes that the engine passed. | `g2vrp.25`, `tu32j.2`, `tu32j.3` |
+| G2 fast interpreter | Partial | Tier I is 3.13x Tier R on 16 ordinary programs, not 10x. It gains nothing on Map, closure and allocation code. | `.55` |
+| G3 baseline compiler | Not started | No native code runs. The gap to Node is 5x on tuned programs and 49x on ordinary ones. | `bd-9vouw.11`, `.15` |
+| G4 optimizing compiler, G5 hardware | Not started | | deferred `tu32j.8`, later tracks |
+| G6 conformance | Partial | 82.5% reported, 100% required. | `.7`, `tu32j.13–18` |
+| G7 speed claim, G8 outside reruns | Not started | The §14 suite has no runnable programs. | `ls9oh.33`, `tu32j.26` |
+| Phase A native core | Not met | Conformance is incomplete. | as G6 |
+| Phase B secure runtime | Not met | The leak, no valid attack campaign, no latency measurement, no lab run. | `.63`, `bd-0lim8`, `tu32j.10.10` |
+| Phase C performance | Not met | See G2 to G4. | |
+| Phase D Node and Bun surface | Partial | The product runs on this engine. Its compatibility threshold is unmet. | `franken_node` |
+| Phase E hardening | Not met | No canary or fleet fault drill has run. | `tu32j.24` |
+
+### README promises
+
+| Promise | Status | Owner of the gap |
+| --- | --- | --- |
+| Native execution with no engine bindings | Working | |
+| Undeclared host access is refused | Working in every probe tried | |
+| Replay of decisions | Partial | `.64` |
+| Signed evidence for every containment decision | Partial | `.64` |
+| Data does not leave without approval | Fails for indirect flows and dropped labels | `.63`, `.65` |
+| Quarantine that lasts | Only with `--state-db` in a full build | `.58`, `.66` |
+| Budget overruns go through the guardplane | Not connected. An overrun ends the run. | `.24`, `.68` |
+| Calibration watch, native add-on gates, shadow advice | Library code no command reaches | `.68`, `.11` |
+| Acceptance ledger in diagnostics | Compiled for tests only | `ls9oh.13`, `.68` |
+
 ## Release decision on 2026-12-18
 
 **Hold the candidate.** An operator can run a real Rust interpreter and
@@ -13,8 +121,9 @@ strongest immediate reason to hold is reproducible even without a build.
 The release matrix rejects every currently observed claim.
 
 Of the 39 success criteria in §13, **one worked in the tested scope,
-22 were partial and 16 remained unproven**. This is a count of goals
-with different scopes and importance. It is not a completion percentage.
+22 were partial and 16 remained unproven** at that date. The counts for
+December 21 are in the section above. Both count goals with different
+scopes and importance. Neither is a completion percentage.
 The installed interpreter is useful now. The most urgent new finding
 is that the IFC corpus can stay green when a source becomes an
 unconditional throw.
@@ -52,8 +161,12 @@ unless qualified. Section 1 expands the short issue names. The first
 assessment used `8e8cff072`. The expanded review used
 `9faa296b296eee1747c461d26a77d49fa92c492e`, with identical runtime sources.
 
+Rows marked *12-21* were checked again on 2026-12-21 at `127ea8a3b`. Short names
+such as `.63` there mean `bd-rc-2026-12-14-bridge-kbhh6.63`.
+
 **Working** requires execution in the stated scope. **Partial** means only
-part of the required behavior is present. **Unproven** means the required
+part of the required behavior is present. **Stub** means the code exists as a
+library, simulation or template that no shipped command reaches. **Unproven** means the required
 measurement or deployment has no qualifying result here. **Wrong approach**
 identifies a specific check unable to establish the property it reports.
 A failing diagnostic on unidentified build inputs cannot establish regression.
@@ -75,44 +188,44 @@ partly covered 17 and had only deferred ownership for one.
 | §13 | Goal and current evidence | Queue | Impact / size | Owner, prerequisites and decisive test |
 | --- | --- | --- | --- | --- |
 | 1 | **Working** for native baseline execution. Both named lane configurations route through Rust `LaneRouter` and `InterpreterCore`. Published compile through strict replay returned 42. | Yes | C / S | `ls9oh.36`, `9vouw.15` check AST → IR → witness hashes. Rerun both configurations without donor binaries and reject a broken link. This says nothing about a native compiler. |
-| 2 | **Partial** product composition. Sibling `503b61991` enables engine by default but disables dependency defaults. The separate core disagreed on three scripts below. | Part | C / L | `g2vrp.25`, `ls9oh.20–21` run one actual pack under the installed product feature graph and CLI. Compare effects, exceptions, denial, revoke and restart. Identify the loaded implementation before attributing a core result to the product. |
-| 3 | **Partial** containment. `execution_orchestrator` mediates selected host effects. Example 06 denied a read. The decision demo selected quarantine. | Yes | C / L | `kbhh6.3–4/.24–27`, `ls9oh.24–25` compare predicted effects, signed actions and attempted post-quarantine effects under a real workload. Assert the barrier survives restart. |
+| 2 | **Partial** product composition. Sibling `503b61991` enables engine by default but disables dependency defaults. The separate core disagreed on three scripts below. *12-21:* The product runs a small CommonJS program on this engine by default. Its README reports 78.93% compatibility for its `balanced` profile. | Part | C / L | `g2vrp.25`, `ls9oh.20–21` run one actual pack under the installed product feature graph and CLI. Compare effects, exceptions, denial, revoke and restart. Identify the loaded implementation before attributing a core result to the product. |
+| 3 | **Partial** containment. `execution_orchestrator` mediates selected host effects. Example 06 denied a read. The decision demo selected quarantine. *12-21:* Quarantine follows an id the caller types (`.58`). Using over 70% of the budget is reported as `sandbox` (`.60`). | Yes | C / L | `.58`, `.60`, `.63` added. `kbhh6.3–4/.24–27`, `ls9oh.24–25` compare predicted effects, signed actions and attempted post-quarantine effects under a real workload. Assert the barrier survives restart. |
 | 4 | **Partial** reproducibility. `claim_evidence_ledger` and drift checks exist. Release rejected 13/13 observed rows. | Yes | C / L | `ls9oh.3–4/.18–19/.22–23` → `kbhh6.5–6` bind selection, locks, environment and recorded decision to identical bytes. Change one covered source and require rejection by every consumer. |
-| 5 | **Partial** release reliability. Helpers are absent from the archive and registered /dsr checks differ from source. | Yes | C / L | `ls9oh.5–6/.17`, `kbhh6.1–2/.19` exercise relocated installation, skew, full pinned workspace gates and the exact `bd-15w28` regression. Require clean failures on incomplete installs. |
-| 6 | **Partial** ES2020. `test262_harness` refuses realm creation. The profile reproduces but includes disputed tags. Two semantic checks fail before testing behavior. | Part | C / XL | `kbhh6.7–8`, `tu32j.13–19` compare exact variants to two references, require 100% applicable coverage, zero unwaived semantic failures, aggregate and weakest view. Separately repair donor mapping and both MUST metrics below. |
-| 7 | **Unproven** throughput. `differential_oracle_perf` admitted four joint cases. `aot_entrygraph_compiler` hashes compilation inputs. ADR-0010 still withholds implementation authority. | Part | C / XL | `ls9oh.9–10/.32–33`, `kbhh6.13–16`, `g2vrp.16–17` separate interpreter, authorized native execution and §14 publication. Require both live scores ≥3 with all 15 cells equivalent. |
-| 8 | **Unproven** compromise reduction. The red-team gate lacks a qualifying live comparison here. | Yes | C / XL | `bd-0lim8` requires all ten v2 scenarios, stable repeats and linked Rust verdict. On distinct compromised scenarios require `min(B_node, B_bun) / max(F, 1) ≥ 10`. Report attempts, misses and controls by platform. |
-| 9 | **Unproven** enforcement latency. `containment_latency_metric_gate` requires measured input. A recommendation timestamp is insufficient. | Part | C / L | `tu32j.10.10` needs deferred `.3.4` and `.20.2`. Measure threshold crossing to effective enforcement under defined load. Require median ≤250 ms, retain missed actions, tails and clock uncertainty. `kbhh6.25` tests contention separately. |
-| 10 | **Partial** incident replay. Three declared decisions replayed. A wrong pin admitted only two. | Yes | C / L | `ls9oh.1–2/.11–12/.17` independently enumerate high-severity decisions and incidents. Re-execute 100% with fixed code, policy, model, effects and randomness. Change only policy and verify both outcomes. |
-| 11 | **Partial** canonical context. `control_plane` and the shared epoch types exist. Full identity and budget propagation remain unverified. | Yes | C / L | `g2vrp.12/.23` check nominal type identity and one inherited capability and budget through cancellation, nested calls and remote retry. Reject substituted context. |
-| 12 | **Partial** decision evidence. `safety_decision_router` and `evidence_ledger` supply contracts and signatures for selected paths. | Yes | C / L | `ls9oh.13–14/.24–25` enumerate actions independently and join each to a verified decision, epoch and ledger entry. Include unsigned overrides, unavailable ledger and replay after crash. |
-| 13 | **Partial** lifecycle. `extension_host_lifecycle` models transitions. No complete deployed trace here. | Yes | C / L | `g2vrp.23`, `ls9oh.24–25/.28–29` drive start, reload, suspend, terminate, quarantine and revoke through request → drain → finalize. Cancel at each cut and check leases, duplicate effects and recovery. |
-| 14 | **Partial** deterministic lab. `frankenlab_release_gate` exists and `sibling-lab` is opt-in. | Yes | C / M | `g2vrp.23`, `kbhh6.5–6` require real lab runs for security-critical scenarios. Reproduce the failing schedule from its seed. A disabled or missing lab cannot satisfy release. |
-| 15 | **Partial** terminal integration. `frankentui_adapter` describes views, FTUI is optional. | Yes | M / M | `g2vrp.21/.23` exercise the linked renderer through a terminal on real replay and triage data. Verify resize, keyboard cancellation, noninteractive output and terminal restoration. |
-| 16 | **Partial** persistence. `storage_adapter` lists four raw and six typed stores. `checkpoint_frontier` shows an in-memory backend. | Yes | C / L | `g2vrp.13/.23`, `ls9oh.24–25` prove actual provider use for all ten, conflict and restart behavior, typed rejection and a durable authoritative frontier across process loss. |
-| 17 | **Partial** service integration. FastAPI Core is wired. Wiring cannot establish that all providers serve durable data. | Yes | M / L | `ls9oh.26–27` run the five ADR-0002 families against real providers. Test denied requests, authorized writes, read-back after restart and benchmark provenance. |
+| 5 | **Partial** release reliability. Helpers are absent from the archive and registered /dsr checks differ from source. *12-21:* `install.sh` builds without persistence, so `--state-db` is refused. | Yes | C / L | `.66` added. `ls9oh.5–6/.17`, `kbhh6.1–2/.19` exercise relocated installation, skew, full pinned workspace gates and the exact `bd-15w28` regression. Require clean failures on incomplete installs. |
+| 6 | **Partial** ES2020. `test262_harness` refuses realm creation. The profile reproduces but includes disputed tags. Two semantic checks fail before testing behavior. *12-21:* Another agent reports 82.5% of the pinned Test262 set. Of 80 open conformance tasks, 70 wait behind deferred ones. | Part | C / XL | `.67` added. `kbhh6.7–8`, `tu32j.13–19` compare exact variants to two references, require 100% applicable coverage, zero unwaived semantic failures, aggregate and weakest view. Separately repair donor mapping and both MUST metrics below. |
+| 7 | **Unproven** throughput. `differential_oracle_perf` admitted four joint cases. `aot_entrygraph_compiler` hashes compilation inputs. ADR-0010 still withholds implementation authority. *12-21:* Measured below target: 0.2035x Node and 0.1251x Bun on 35 tuned programs, 0.0206x and 0.0118x on 16 ordinary ones. | Part | C / XL | `.55–57` added. `ls9oh.9–10/.32–33`, `kbhh6.13–16`, `g2vrp.16–17` separate interpreter, authorized native execution and §14 publication. Require both live scores ≥3 with all 15 cells equivalent. |
+| 8 | **Unproven** compromise reduction. The red-team gate lacks a qualifying live comparison here. *12-21:* All 21 scenario scripts are refused before they run, six only for how they print. | Yes | C / XL | `.59` added. `bd-0lim8` requires all ten v2 scenarios, stable repeats and linked Rust verdict. On distinct compromised scenarios require `min(B_node, B_bun) / max(F, 1) ≥ 10`. Report attempts, misses and controls by platform. |
+| 9 | **Unproven** enforcement latency. `containment_latency_metric_gate` requires measured input. A recommendation timestamp is insufficient. *12-21:* Guest errors are signed as security actions, so counts from the ledger are wrong. | Part | C / L | `.64` added. `tu32j.10.10` needs deferred `.3.4` and `.20.2`. Measure threshold crossing to effective enforcement under defined load. Require median ≤250 ms, retain missed actions, tails and clock uncertainty. `kbhh6.25` tests contention separately. |
+| 10 | **Partial** incident replay. Three declared decisions replayed. A wrong pin admitted only two. *12-21:* Module graphs, sandbox files and fetches, denials and budget stops also replayed. A refusal before execution leaves no replayable record. | Yes | C / L | `.64` added. `ls9oh.1–2/.11–12/.17` independently enumerate high-severity decisions and incidents. Re-execute 100% with fixed code, policy, model, effects and randomness. Change only policy and verify both outcomes. |
+| 11 | **Partial** canonical context. `control_plane` and the shared epoch types exist. Full identity and budget propagation remain unverified. *12-21:* Builds without the sibling features compile local copies of the shared types. | Yes | C / L | `.66` added. `g2vrp.12/.23` check nominal type identity and one inherited capability and budget through cancellation, nested calls and remote retry. Reject substituted context. |
+| 12 | **Partial** decision evidence. `safety_decision_router` and `evidence_ledger` supply contracts and signatures for selected paths. *12-21:* Cancellation, a refused quarantined extension, a failure after a process spawn and every refusal before the interpreter starts sign nothing. | Yes | C / L | `.64` added. `ls9oh.13–14/.24–25` enumerate actions independently and join each to a verified decision, epoch and ledger entry. Include unsigned overrides, unavailable ledger and replay after crash. |
+| 13 | **Partial** lifecycle. `extension_host_lifecycle` models transitions. No complete deployed trace here. *12-21:* No live reload path exists, and nothing registers work to drain. | Yes | C / L | `.57` added. `g2vrp.23`, `ls9oh.24–25/.28–29` drive start, reload, suspend, terminate, quarantine and revoke through request → drain → finalize. Cancel at each cut and check leases, duplicate effects and recovery. |
+| 14 | **Stub** deterministic lab. `frankenlab_release_gate` exists and `sibling-lab` is opt-in. *12-21:* No release step runs a lab scenario. `frankenlab_*` modules imitate the lab locally. | Yes | C / M | `g2vrp.23`, `kbhh6.5–6` require real lab runs for security-critical scenarios. Reproduce the failing schedule from its seed. A disabled or missing lab cannot satisfy release. |
+| 15 | **Partial** terminal integration. `frankentui_adapter` describes views, FTUI is optional. *12-21:* No release build enables the terminal feature. | Yes | M / M | `g2vrp.21/.23` exercise the linked renderer through a terminal on real replay and triage data. Verify resize, keyboard cancellation, noninteractive output and terminal restoration. |
+| 16 | **Partial** persistence. `storage_adapter` lists four raw and six typed stores. `checkpoint_frontier` shows an in-memory backend. *12-21:* The default store is in memory. Installer builds have no durable one. | Yes | C / L | `.66` added. `g2vrp.13/.23`, `ls9oh.24–25` prove actual provider use for all ten, conflict and restart behavior, typed rejection and a durable authoritative frontier across process loss. |
+| 17 | **Stub** service integration. FastAPI Core is wired. Wiring cannot establish that all providers serve durable data. *12-21:* The service template has no caller and the engine has no endpoint. | Yes | M / L | `ls9oh.26–27` run the five ADR-0002 families against real providers. Test denied requests, authorized writes, read-back after restart and benchmark provenance. |
 | 18 | **Unproven** production differentiators. FE-CLAIM-014 names IFC, replay and compromise reduction. The third remains targeted. | Part | M / XL | `bd-three-feature-floor-owner-2fjbh` needs three independently verified production features, operator instructions and results on the same supported product. Changing a claim's scope cannot satisfy this floor. |
 | 19 | **Unproven** independent benchmark reproduction. The local harness supplies no outside reruns. | Part | M / XL | `bd-2501.2`, `tu32j.26` require neutral tooling, datasets and two independent third parties reproducing the core benchmark. Verify identities, raw measurements, disagreements and recomputed scores. |
-| 20 | **Partial** fleet convergence. `anti_entropy` supports reconciliation. The three-instance simulation reports 640 ms revocation spread. | Part | C / XL | `tu32j.24.1–7` run authenticated partition, loss, rejoin and recovery on real nodes. Check every published percentile and stale-node behavior. Keep the simulation separate from observed SLOs. |
-| 21 | **Unproven** default proof optimization. Translation validation exists. Track G withheld promotion. | Part | C / XL | `bd-bbs2p`, `kbhh6.9–12`, `tu32j.10` prove default activation on a high-impact family in an ordinary install. Reject a bad proof, revoke authority mid-run and demonstrate deterministic fallback. |
-| 22 | **Unproven** reputation benefit. `reputation` provides scoring. A first-compromise comparator needs deployed transport. | Part | M / XL | `bd-twz2` after `tu32j.24.2` measures first-compromise windows on matched exposures with and without sharing. Retain false positives, latency and censored cases. No incidents means insufficient evidence. |
+| 20 | **Stub** fleet convergence. `anti_entropy` supports reconciliation. The three-instance simulation reports 640 ms revocation spread. *12-21:* Only a simulation in one process has run. | Part | C / XL | `tu32j.24.1–7` run authenticated partition, loss, rejoin and recovery on real nodes. Check every published percentile and stale-node behavior. Keep the simulation separate from observed SLOs. |
+| 21 | **Stub** default proof optimization. Translation validation exists. Track G withheld promotion. *12-21:* No live run activates a specialization. The code needs a non-default feature. | Part | C / XL | `.61` added. `bd-bbs2p`, `kbhh6.9–12`, `tu32j.10` prove default activation on a high-impact family in an ordinary install. Reject a bad proof, revoke authority mid-run and demonstrate deterministic fallback. |
+| 22 | **Stub** reputation benefit. `reputation` provides scoring. A first-compromise comparator needs deployed transport. *12-21:* No binary uses the scoring library. | Part | M / XL | `bd-twz2` after `tu32j.24.2` measures first-compromise windows on matched exposures with and without sharing. Retain false positives, latency and censored cases. No incidents means insufficient evidence. |
 | 23 | **Unproven** standard adoption. An in-tree verifier or local replication does not establish outside use. | Part | M / XL | `bd-2501.3` after `tu32j.20.4` needs a versioned open tool and independently evidenced use in an external participant's evaluation. Separate adoption from two solicited reruns. |
-| 24 | **Unproven** attestation coverage. `tee_live_quote` distinguishes simulation. The hardware track is deferred. | No | C / XL | `tu32j.25`, including `.25.14`, needs real supported hardware, independent trust roots and fresh bindings on ≥95% of all high-impact receipts. Count expired, missing and unverifiable receipts against coverage. |
-| 25 | **Unproven** private learning. `fleet_privacy_budget` and `dp` supply components. Continuous operation needs real transport. | Part | C / XL | `bd-1rju` after `tu32j.24.2` compares with local-only learning on held-out calibration and drift. Require zero budget overruns across restart, retry and dropout. |
-| 26 | **Partial** governance. `portfolio_governor` allows construction without its audit ledger. | Yes | C / L | `ls9oh.13–14` reconcile 100% of automatic, human and override promote, hold and kill decisions with signed history. Force ledger failure and verify recovery before promotion. |
+| 24 | **Stub** attestation coverage. `tee_live_quote` distinguishes simulation. The hardware track is deferred. *12-21:* Quotes are simulated and a run report has no attestation field. | No | C / XL | `tu32j.25`, including `.25.14`, needs real supported hardware, independent trust roots and fresh bindings on ≥95% of all high-impact receipts. Count expired, missing and unverifiable receipts against coverage. |
+| 25 | **Stub** private learning. `fleet_privacy_budget` and `dp` supply components. Continuous operation needs real transport. *12-21:* No binary uses the learning library. | Part | C / XL | `bd-1rju` after `tu32j.24.2` compares with local-only learning on held-out calibration and drift. Require zero budget overruns across restart, retry and dropout. |
+| 26 | **Stub** governance. `portfolio_governor` allows construction without its audit ledger. *12-21:* Other modules use only its ledger types. No command makes a governor decision. | Yes | C / L | `ls9oh.13–14` reconcile 100% of automatic, human and override promote, hold and kill decisions with signed history. Force ledger failure and verify recovery before promotion. |
 | 27 | **Partial** conformance lab. The version selector skipped three shared input classes. The sample specification cannot prove loaded versions. | Yes | C / L | `kbhh6.20–23` require the entire candidate diff, actual supported pairs, fault tests and deterministic reproductions for every failure. A known incompatibility must block /dsr admission. |
-| 28 | **Partial** signed witnesses. `capability_witness` indexes receipts. A clean published install lacks the witness topic. | Yes | C / L | `bd-11ua`, `ls9oh.20–21` freeze targeted cohorts before onboarding. Require valid enforced signatures for ≥90% in production. Count unsupported, expired and absent witnesses. |
-| 29 | **Unproven** over-privilege. `plas_benchmark_bundle` needs independently measured required sets. | Yes | C / L | `bd-11ua` compare synthesized grants to empirical requirements on the same cohorts. Require ratio ≤1.10. Report empty sets explicitly and separately fail unauthorized grants. |
+| 28 | **Partial** signed witnesses. `capability_witness` indexes receipts. A clean published install lacks the witness topic. *12-21:* The operator commands end at Promoted, while `run --witness` accepts only Active. | Yes | C / L | `bd-11ua`, `ls9oh.20–21` freeze targeted cohorts before onboarding. Require valid enforced signatures for ≥90% in production. Count unsupported, expired and absent witnesses. |
+| 29 | **Unproven** over-privilege. `plas_benchmark_bundle` needs independently measured required sets. *12-21:* The ratio is computed from numbers the caller supplies. | Yes | C / L | `bd-11ua` compare synthesized grants to empirical requirements on the same cohorts. Require ratio ≤1.10. Report empty sets explicitly and separately fail unauthorized grants. |
 | 30 | **Unproven** policy authoring benefit. `onboard` produces proposals. No paired time study here. | Yes | M / L | `bd-11ua`, `ls9oh.21` measure complete authoring and correction time on matched packs against manual setup. Require ≥70% reduction with unchanged security gates. |
 | 31 | **Unproven** false denials. `plas_burn_in_gate` needs an eligible benign cohort. | Yes | C / L | `bd-11ua` freeze burn-in and benign labels independently. Require ≤0.5% false denials on the full post-burn-in set. Report dropped work and false allows. |
-| 32 | **Partial** escrow. The extension host exposes a grant path. Its live linkage needs verification. | Yes | C / L | `ls9oh.24–25`, `bd-11ua` require 100% of emergency decisions including denials to carry expiry, rationale, signed receipt and replay. Expiry during a retry must prevent a new effect. |
-| 33 | **Partial** confinement. Labels and rejection paths exist. **Wrong approach** for live proof in `conformance_harness`, which reads the fixture's answer. | Part | C / L | `ls9oh.7–8`, `g2vrp.11` and the IFC work below exercise real sources, callbacks, host sinks and enforcement. No unauthorized sink effect is acceptable even when a receipt exists. |
-| 34 | **Partial** declassification. `declassification_pipeline` supports decisions. Stored expected answers cannot verify signatures. | Part | C / L | `ls9oh.7–8` reconcile ≥99% valid signed, replay-linked source and sink provenance over independently counted decisions. Refuse unapproved flows independently of the percentage. |
-| 35 | **Unproven** machine verification. E8 certificates can remain uncertified. | Part | C / L | `ls9oh.7–8` run a clean independent verifier on published incident and benchmark inputs. Reject omitted sinks, changed source spans and invalid signers. Retain unsupported scope. |
+| 32 | **Stub** escrow. The extension host exposes a grant path. Its live linkage needs verification. *12-21:* The grant gateway and emergency grants are library code with no live caller. | Yes | C / L | `ls9oh.24–25`, `bd-11ua` require 100% of emergency decisions including denials to carry expiry, rationale, signed receipt and replay. Expiry during a retry must prevent a new effect. |
+| 33 | **Partial** confinement. Labels and rejection paths exist. **Wrong approach** for live proof in `conformance_harness`, which reads the fixture's answer. *12-21:* **Fails for indirect flows.** Protected file contents reached a permitted network service by steering the program, and as plain text where the engine drops the label. | Part | C / L | `.63` added. `ls9oh.7–8`, `g2vrp.11` and the IFC work below exercise real sources, callbacks, host sinks and enforcement. No unauthorized sink effect is acceptable even when a receipt exists. |
+| 34 | **Partial** declassification. `declassification_pipeline` supports decisions. Stored expected answers cannot verify signatures. *12-21:* The CLI cannot approve a release. The runtime receipt check is never configured, and it would not compare the value or destination. | Part | C / L | `.65` added. `ls9oh.7–8` reconcile ≥99% valid signed, replay-linked source and sink provenance over independently counted decisions. Refuse unapproved flows independently of the percentage. |
+| 35 | **Partial** machine verification. E8 certificates can remain uncertified. *12-21:* A computation with no output can be certified. No command lets an outsider check a certificate's claims. | Part | C / L | `ls9oh.7–8` run a clean independent verifier on published incident and benchmark inputs. Reject omitted sinks, changed source spans and invalid signers. Retain unsupported scope. |
 | 36 | **Unproven** specialization performance. `specialization_perf_release_gate` needs equivalent live ambient runs. | Part | M / XL | `tu32j.10`, `kbhh6.13–14` pair ambient and specialized runs at equal authority and semantics. Require measured throughput or tail improvement and report memory, the other performance metric and fallback cost. |
-| 37 | **Partial** specialization receipts. `proof_specialization_linkage` models proof, transformation and rollback. | Part | C / L | `tu32j.10.6`, `kbhh6.9–10` independently count activations and verify all signed links. Missing proof, changed transform or lost rollback token must prevent use. |
-| 38 | **Partial** replacement lineage. `self_replacement` can verify lineage. Default resolution needs separate evidence. | Yes | C / L | `ls9oh.15–16` independently enumerate promoted slots and verify signed differential, security, performance and rollback artifacts for every replacement. Challenge stale receipts. |
-| 39 | **Unproven** GA default. Slot declarations cannot establish zero mandatory delegates. | Part | C / XL | `ls9oh.15–16`, `tu32j.26` resolve every required slot from an extracted candidate with optional delegates unavailable. Require zero mandatory delegates and fail a deliberately incomplete install. |
+| 37 | **Stub** specialization receipts. `proof_specialization_linkage` models proof, transformation and rollback. *12-21:* No specialization is ever activated. | Part | C / L | `tu32j.10.6`, `kbhh6.9–10` independently count activations and verify all signed links. Missing proof, changed transform or lost rollback token must prevent use. |
+| 38 | **Unproven** replacement lineage. `self_replacement` can verify lineage. Default resolution needs separate evidence. *12-21:* Nothing has been replaced, so there is nothing to sign. | Yes | C / L | `ls9oh.15–16` independently enumerate promoted slots and verify signed differential, security, performance and rollback artifacts for every replacement. Challenge stale receipts. |
+| 39 | **Working** GA default. Slot declarations cannot establish zero mandatory delegates. *12-21:* True because no delegate exists. It proves nothing about replacement. | Part | C / XL | `ls9oh.15–16`, `tu32j.26` resolve every required slot from an extracted candidate with optional delegates unavailable. Require zero mandatory delegates and fail a deliberately incomplete install. |
 
 ### Missing checks found by tracing the consumers
 

@@ -16827,9 +16827,18 @@ fn global_lookup_defers_only_genuine_misses_to_the_object() {
     assert_eq!(core.global_object_data_property(key), Some(Value::Int(9)));
 }
 
+/// These tests build the global object themselves, which needs the authority
+/// to allocate.
+#[cfg(test)]
+fn global_object_core(name: &str) -> InterpreterCore {
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = [RuntimeCapability::HeapAllocate].into_iter().collect();
+    InterpreterCore::new(config, name)
+}
+
 #[test]
 fn global_reads_preserve_live_values_without_materializing_the_record() {
-    let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "global-slots");
+    let mut core = global_object_core("global-slots");
     let global = core
         .alloc_object_with_properties(&[
             ("counter", Value::Int(0)),
@@ -16880,7 +16889,7 @@ fn global_reads_preserve_live_values_without_materializing_the_record() {
 #[test]
 fn global_reads_and_stores_match_generic_observations_and_payload_costs() {
     let run = |generic, scoped, strict| {
-        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "global-loop");
+        let mut core = global_object_core("global-loop");
         let global = core
             .alloc_object_with_properties(&[("sum", Value::Int(0))])
             .unwrap();

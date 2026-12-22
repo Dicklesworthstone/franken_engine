@@ -3496,6 +3496,10 @@ fn external_source_callbacks_and_backings_keep_contract_floors_bd_z1peg() {
     }
 
     let mut callback_registration_core = test_interpreter();
+    callback_registration_core
+        .config
+        .granted_capabilities
+        .insert(RuntimeCapability::ProcessSpawn);
     let provider_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     callback_registration_core.set_process_spawn(
         Arc::new(DenyingLifecycleProcess {
@@ -4474,6 +4478,10 @@ fn dynamic_import_checkpoint_throws_escape_the_module_and_stop_later_callbacks()
         )
         .expect("dependency source");
         let mut core = async_module_graph_core_bd_yn3lv(root.path());
+        // Both jobs need the timer authority (9d2f39d48).
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::Timer);
         core.set_gc_stress_interval(Some(1));
         assert!(matches!(
             core.execute(&module),

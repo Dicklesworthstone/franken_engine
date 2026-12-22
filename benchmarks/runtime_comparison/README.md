@@ -116,6 +116,31 @@ and `generated_at_epoch_seconds` must be inside the accepted freshness window:
 - Runtime ratios are valid for this subprocess methodology only. They must not be
   presented as broad VM throughput claims without the emitted artifact bundle.
 
+### Did a change make ordinary programs faster?
+
+The programs in `manifest.json` are also what the interpreter was optimized on,
+so a gain on them alone says little about other code. To judge a change, run
+
+```bash
+python3 scripts/benchmarks/compare_change.py \
+  --before "$OLD_FRANKENCTL" --after "$NEW_FRANKENCTL" --out "$OUT"
+```
+
+It compares both builds with live Node and Bun on three sets and never averages
+them together: these programs, a seeded variant of each, and `held_out/`, whose
+author had not seen the interpreter. Exit 0 means the held-out programs and the
+variants became faster and the tuned ones did not become slower. The other
+decisions, and why a set needs at least 10 programs, are described at the top of
+the script.
+
+It times whole processes, startup included. That is fair between two builds of
+FrankenEngine, but Node spends most of a short run starting up, so the ratios to
+Node and Bun look better than they would in a process that is already warm.
+
+If you profile a held-out program to optimize it, it stops being held out. Move
+it to the tuned programs and write a new one. `held_out/manifest.json` names the
+author.
+
 ### Matched cold CLI diagnostic
 
 Use the manifest's exact Node and Bun versions, Python with NumPy and SciPy,

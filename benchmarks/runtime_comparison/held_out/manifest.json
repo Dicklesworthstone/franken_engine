@@ -1,0 +1,35 @@
+{
+  "schema_version": "franken-engine.benchmark-comparison-manifest.v1",
+  "set": "held_out",
+  "author": {
+    "who": "A fresh AI agent (Claude Opus 5.6, run through Claude Code), dispatched on 2026-12-22 by another agent that has worked on the interpreter; it has no commits of its own in this repository",
+    "written": "2026-12-22",
+    "interpreter_commits": "none",
+    "had_seen": "neither the engine source nor the tuned programs; its session did show it a list of changed engine file names and five commit titles, two of which name tuned areas (a prototype change in a collection loop, and Map and Set method calls)"
+  },
+  "runtime_pins": {"franken_engine": "franken-engine-local", "node_lts": "26.15.1", "bun_stable": "1.5.0"},
+  "runtime_commands": {"frankenctl": "frankenctl", "node": "node", "bun": "bun"},
+  "fairness_policy": {"warmup_runs": 2, "sample_count": 30, "case_timeout_ms": 30000},
+  "cases": [
+    {"benchmark_id": "held-out-event-bus", "category": "held_out", "program_path": "programs/event_bus.js", "args": [], "covers": ["Map", "Set", "closures", "events", "sorting", "classes", "destructuring", "spread", "optional chaining", "error handling"]},
+    {"benchmark_id": "held-out-markdown-renderer", "category": "held_out", "program_path": "programs/markdown_renderer.js", "args": [], "covers": ["regular expressions", "strings", "Map", "Set", "closures", "spread"]},
+    {"benchmark_id": "held-out-dependency-graph", "category": "held_out", "program_path": "programs/dependency_graph.js", "args": [], "covers": ["Map", "Set", "sorting", "classes", "inheritance", "closures", "object allocation", "destructuring", "spread", "error handling"]},
+    {"benchmark_id": "held-out-line-diff", "category": "held_out", "program_path": "programs/line_diff.js", "args": [], "covers": ["typed arrays", "numeric branches", "object allocation", "Map", "strings", "closures"]},
+    {"benchmark_id": "held-out-ignore-rule-matcher", "category": "held_out", "program_path": "programs/ignore_rule_matcher.js", "args": [], "covers": ["regular expressions", "generators", "tokenizing", "strings", "sorting", "Map", "inheritance", "destructuring", "optional chaining", "error handling"]},
+    {"benchmark_id": "held-out-lru-cache", "category": "held_out", "program_path": "programs/lru_cache.js", "args": [], "covers": ["Map", "classes", "inheritance", "object allocation", "generators", "iterators", "closures", "destructuring", "optional chaining"]},
+    {"benchmark_id": "held-out-formula-language", "category": "held_out", "program_path": "programs/formula_language.js", "args": [], "covers": ["tokenizing", "generators", "iterators", "regular expressions", "classes", "inheritance", "object allocation", "Map", "closures", "spread", "JSON", "error handling"]},
+    {"benchmark_id": "held-out-log-summarizer", "category": "held_out", "program_path": "programs/log_summarizer.js", "args": [], "covers": ["regular expressions", "strings", "Map", "Set", "sorting", "generators", "closures", "destructuring", "optional chaining", "JSON"]},
+    {"benchmark_id": "held-out-job-scheduler", "category": "held_out", "program_path": "programs/job_scheduler.js", "args": [], "covers": ["classes", "inheritance", "numeric branches", "object allocation", "sorting", "closures", "destructuring", "spread", "optional chaining", "error handling"]},
+    {"benchmark_id": "held-out-config-merger", "category": "held_out", "program_path": "programs/config_merger.js", "args": [], "covers": ["JSON", "spread", "destructuring", "optional chaining", "Map", "Set", "regular expressions", "strings", "sorting", "closures", "error handling"]},
+    {"benchmark_id": "held-out-text-wrapper", "category": "held_out", "program_path": "programs/text_wrapper.js", "args": [], "covers": ["strings", "typed arrays", "numeric branches", "regular expressions", "destructuring", "spread", "optional chaining"]},
+    {"benchmark_id": "held-out-bot-command-router", "category": "held_out", "program_path": "programs/bot_command_router.js", "args": [], "covers": ["async functions", "promises", "closures", "Map", "classes", "inheritance", "generators", "regular expressions", "sorting", "destructuring", "spread", "optional chaining", "JSON", "error handling"]},
+    {"benchmark_id": "held-out-async-build-pipeline", "category": "held_out", "program_path": "programs/async_build_pipeline.js", "args": [], "covers": ["async functions", "promises", "generators", "iterators", "Map", "Set", "classes", "inheritance", "regular expressions", "strings", "destructuring", "spread", "optional chaining", "JSON", "error handling"]},
+    {"benchmark_id": "held-out-fuzzy-finder", "category": "held_out", "program_path": "programs/fuzzy_finder.js", "args": [], "covers": ["typed arrays", "numeric branches", "strings", "sorting", "closures"]},
+    {"benchmark_id": "held-out-bundle-treemap", "category": "held_out", "program_path": "programs/bundle_treemap.js", "args": [], "covers": ["numeric branches", "object allocation", "classes", "Map", "sorting", "generators", "closures", "destructuring", "spread"]},
+    {"benchmark_id": "held-out-message-codec", "category": "held_out", "program_path": "programs/message_codec.js", "args": [], "covers": ["typed arrays", "numeric branches", "classes", "inheritance", "generators", "strings", "destructuring", "spread", "JSON", "error handling"]},
+    {"benchmark_id": "held-out-undo-buffer", "category": "held_out", "program_path": "programs/undo_buffer.js", "args": [], "covers": ["object allocation", "classes", "closures", "strings", "destructuring", "spread", "JSON", "error handling"]},
+    {"benchmark_id": "held-out-schema-validator", "category": "held_out", "program_path": "programs/schema_validator.js", "args": [], "covers": ["JSON", "closures", "Map", "Set", "regular expressions", "sorting", "destructuring", "spread", "optional chaining", "error handling"]},
+    {"benchmark_id": "held-out-reactive-store", "category": "held_out", "program_path": "programs/reactive_store.js", "args": [], "covers": ["closures", "events", "Set", "Map", "async functions", "promises", "sorting", "destructuring", "spread", "optional chaining", "JSON"]},
+    {"benchmark_id": "held-out-csv-report", "category": "held_out", "program_path": "programs/csv_report.js", "args": [], "covers": ["generators", "iterators", "tokenizing", "strings", "classes", "Map", "sorting", "regular expressions", "destructuring", "spread", "optional chaining", "error handling"]}
+  ]
+}

@@ -231,7 +231,7 @@ def a_quarantine_stops_the_next_call(bench):
 
 
 def a_revocation_stops_the_next_call(bench):
-    case = bench.case("calls-revoked", main=(
+    case = bench.case("calls-revoked", capabilities=["timer"], main=(
         "exports.one = () => 1;\n"
         "exports.timer = () => { setTimeout(() => console.log('timer ran'), 5); return 'set'; };\n"
     ))

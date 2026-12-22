@@ -216,6 +216,16 @@ impl CallSession {
     pub fn log(&self) -> CallLog {
         self.state().log.clone()
     }
+
+    /// Instructions of all answered calls. Each call had its own budget, so
+    /// they do not count against the one of the run.
+    pub fn instructions(&self) -> u64 {
+        self.state()
+            .log
+            .records
+            .iter()
+            .fold(0, |sum, record| sum.saturating_add(record.instructions))
+    }
 }
 
 impl CallRecord {
@@ -290,6 +300,8 @@ struct ReplayProgress {
     asked: usize,
     answered: usize,
     diverged: Option<u64>,
+    /// The program was ready for a call after the last recorded one.
+    asked_for_more: bool,
 }
 
 /// How far a replay got, readable after the run has consumed the host.
@@ -318,6 +330,15 @@ impl ReplayVerdict {
             .diverged
             .or_else(|| (progress.answered < self.expected).then_some(progress.answered as u64))
     }
+
+    /// Whether the run got past the last recorded call. If the recorded run
+    /// did not, nobody knows what would have been called next.
+    pub fn asked_for_more(&self) -> bool {
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .asked_for_more
+    }
 }
 
 impl CallHost for ReplayedCalls {
@@ -328,10 +349,13 @@ impl CallHost for ReplayedCalls {
                 progress.asked += 1;
                 HostRequest::Call(record.call.clone())
             }
-            None => match &self.log.stopped {
-                Some(reason) => HostRequest::Stop(reason.clone()),
-                None => HostRequest::Close,
-            },
+            None => {
+                progress.asked_for_more = true;
+                match &self.log.stopped {
+                    Some(reason) => HostRequest::Stop(reason.clone()),
+                    None => HostRequest::Close,
+                }
+            }
         }
     }
 

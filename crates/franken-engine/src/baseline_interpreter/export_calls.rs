@@ -26,7 +26,10 @@ impl InterpreterCore {
         if let Some(record) = self.module_state.modules.get_mut(entry) {
             record.status = ModuleRuntimeStatus::Evaluated;
         }
-        let load_budget = self.config.instruction_budget;
+        let left_by_load = self
+            .config
+            .instruction_budget
+            .saturating_sub(self.instructions_executed);
         loop {
             let call = match calls.next_request() {
                 HostRequest::Call(call) => call,
@@ -53,7 +56,7 @@ impl InterpreterCore {
             });
             outcome?;
         }
-        self.config.instruction_budget = self.instructions_executed.saturating_add(load_budget);
+        self.config.instruction_budget = self.instructions_executed.saturating_add(left_by_load);
         self.run_event_loop_until_idle_with_module(Some(module))
     }
 
@@ -120,6 +123,9 @@ impl InterpreterCore {
                 }
                 Err(thrown) => return Ok(Err(thrown)),
             };
+        // The arguments carry the label from here on. Left pending, it would
+        // say that they decided to call the export.
+        self.replace_pending_hostcall_result_label(None)?;
         let invoked = self.invoke_callback(
             Some(module),
             callee,

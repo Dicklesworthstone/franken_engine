@@ -260,6 +260,9 @@ export function spin(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return 
         .collect();
     assert!(costs.iter().sum::<u64>() > 5 * BUDGET, "{costs:?}");
     assert!(costs.iter().all(|cost| *cost <= BUDGET), "{costs:?}");
+    let result = session.result.expect("the calls are within their budgets");
+    assert_eq!(session.calls.instructions(), costs.iter().sum::<u64>());
+    assert!(result.instructions_executed > session.calls.instructions());
 
     calls.truncate(1);
     calls.push(call("spin", "[1000000]"));
@@ -414,6 +417,36 @@ export function say() { console.log('hi'); return 1; }
     );
     assert_eq!(session.outcomes(), [r#"{"inner":"value"}"#, "1"]);
     assert_eq!(*session.answers[1].1.outcome.label(), Label::Public);
+
+    let bodies = [
+        "return 1;",
+        "return x + 1;",
+        "return JSON.stringify([x]);",
+        "return Promise.resolve(x);",
+        "return Promise.resolve(JSON.stringify([x])).then((text) => text + '.');",
+        "return (async () => { const text = JSON.stringify([x]); await null; return text; })();",
+        "return new Promise((done) => setTimeout(() => done(x), 1));",
+    ];
+    for body in bodies {
+        let protected = ExportCall {
+            label: Label::Secret,
+            ..call("use", "[4711]")
+        };
+        let session = serve(
+            &format!(
+                "export function use(x) {{ {body} }}
+                 export function say() {{ console.log('hi'); return 1; }}"
+            ),
+            vec![protected, call("say", "[]")],
+        );
+        let labels: Vec<&Label> = session
+            .answers
+            .iter()
+            .map(|(_, reply)| reply.outcome.label())
+            .collect();
+        assert_eq!(labels, [&Label::Secret, &Label::Public], "{body}");
+        assert_eq!(session.outcomes()[1], "1", "{body}");
+    }
 }
 
 #[test]

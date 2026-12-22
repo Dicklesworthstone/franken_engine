@@ -239,9 +239,9 @@ exports, one JSON line per call. Library users install a
 | What | From one call to the next |
 |---|---|
 | Heap, module state, timers, unsettled promises | Stay. Timers run while a call or the end of the session waits for them. |
-| Instruction budget | Fresh for each call. A spent budget ends the instance. |
+| Instruction budget | Fresh for each call. Loading the program and finishing its timers share the budget of the run. A spent budget ends the instance. |
 | Capabilities | Those of the run. A denied one ends the instance. |
-| Labels | A call's arguments carry the label the host gives them. If labelled data decides what runs, the program keeps that label in every later call. |
+| Labels | A call's arguments carry the label the host gives them. Which export is called and with how many arguments is not protected. If labelled data decides what runs, the program keeps that label in every later call. |
 | Thrown error or rejected promise | Belongs to its call. The next call is served. |
 | Quarantine or revocation | Checked again before a call when the state database, trust file or revocation list changed, and at least once a second. The refused call and pending timers do not run. |
 

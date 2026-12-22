@@ -5422,6 +5422,86 @@ mod tests {
     }
 
     #[test]
+    fn remembered_ranges_match_individual_writes_across_words_and_reuse() {
+        let mut batch = RememberedSet::default();
+        let mut scalar = RememberedSet::default();
+        for ids in [
+            319..320,
+            3..3,
+            63..64,
+            64..65,
+            127..193,
+            13..148,
+            0..256,
+            8..9,
+        ] {
+            batch.insert_range(ids.clone());
+            for id in ids {
+                scalar.insert(ObjectId(id));
+            }
+            assert_eq!(batch, scalar);
+            assert_eq!(batch.remove(&ObjectId(64)), scalar.remove(&ObjectId(64)));
+        }
+        batch.clear();
+        batch.insert_range(64..128);
+        assert_eq!(batch.len(), 64);
+        assert_eq!(
+            batch.iter().collect::<Vec<_>>(),
+            (64..128).map(ObjectId).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn heap_compaction_batched_literals_match_single_rows_across_holes_and_rollback() {
+        let n = HEAP_CHUNK_SLOTS;
+        for width in [2, 4, 9] {
+            let shape = ShapeDescriptor::new(
+                17,
+                None,
+                dense_elems::ShapeDescriptorFlags {
+                    is_array: false,
+                    is_frozen: false,
+                    is_builtin_prototype: false,
+                    all_indices_writable: true,
+                },
+                (0..width).map(|i| Arc::new(format!("f{i}"))).collect(),
+                vec![dense_elems::SHAPE_FLAG_DEFAULT_DATA; width],
+            );
+            let tags = (0..width * (2 * n + 3))
+                .map(|i| TaggedVal::from_smi(i as i32))
+                .collect::<Vec<_>>();
+            let mut batch = Heap::new();
+            let mut scalar = Heap::new();
+            for count in [n - 3, 2 * n + 3, 1, n] {
+                let first = batch.len();
+                let fields = &tags[..width * count];
+                batch.push_plain_literal_rows(&shape, fields);
+                for row in fields.chunks_exact(width) {
+                    scalar.push_plain_literal(None, Arc::clone(&shape), row);
+                }
+                assert!(batch == scalar);
+                assert_eq!(batch.live_len(), scalar.live_len());
+                assert_eq!(batch.estimated_bytes(), scalar.estimated_bytes());
+                for id in first..first + count {
+                    assert_eq!(batch.slot_shape_id(id), Some(shape.id));
+                }
+                for heap in [&mut batch, &mut scalar] {
+                    heap.sweep(|i| i.is_multiple_of(5), |_, _| {});
+                    if count > n {
+                        heap.truncate(2 * n - 1);
+                    }
+                }
+            }
+            while !batch.is_empty() {
+                assert_eq!(batch.pop(), scalar.pop());
+                assert_eq!(batch.estimated_bytes(), scalar.estimated_bytes());
+                assert_eq!(batch.live_len(), scalar.live_len());
+            }
+            assert_eq!(batch.resident_chunks(), 0);
+        }
+    }
+
+    #[test]
     fn heap_compaction_plain_rows_match_owned_objects_across_a_partial_tail() {
         let mut fast = Heap::new();
         let mut owned = Heap::new();

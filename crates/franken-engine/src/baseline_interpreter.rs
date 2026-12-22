@@ -8473,6 +8473,28 @@ impl RememberedSet {
         fresh
     }
 
+    /// Record every object in a newly published run. Rollback may have
+    /// left some IDs remembered, so count only bits that actually change.
+    fn insert_range(&mut self, ids: std::ops::Range<u32>) {
+        if ids.is_empty() {
+            return;
+        }
+        let (first, start) = Self::slot(&ObjectId(ids.start));
+        let (last, end) = Self::slot(&ObjectId(ids.end - 1));
+        if last >= self.words.len() {
+            self.words.resize(last + 1, 0);
+        }
+        let mut mask = !(start - 1);
+        for (i, word) in self.words[first..=last].iter_mut().enumerate() {
+            if first + i == last {
+                mask &= end | (end - 1);
+            }
+            self.len += (mask & !*word).count_ones() as usize;
+            *word |= mask;
+            mask = u64::MAX;
+        }
+    }
+
     pub fn contains(&self, object_id: &ObjectId) -> bool {
         let (word, mask) = Self::slot(object_id);
         self.words.get(word).is_some_and(|bits| bits & mask != 0)
@@ -9546,6 +9568,23 @@ impl Clone for HeapSlot {
 }
 
 impl HeapSlot {
+    #[inline]
+    fn plain_record(
+        prototype: Option<ObjectId>,
+        constructor: Option<u32>,
+        shape: Arc<ShapeDescriptor>,
+        tags: &[TaggedVal],
+    ) -> Self {
+        let bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + std::mem::size_of_val(tags) as u64;
+        let id = shape.id;
+        let properties = ObjectProperties::from_inline_tags(shape, tags);
+        Self::plain(
+            HeapObject::new_plain(properties, prototype, constructor, false),
+            id,
+            bytes,
+        )
+    }
+
     #[inline(always)]
     fn plain(object: HeapObject, shape_id: u32, bytes: u64) -> Self {
         debug_assert_eq!(InterpreterCore::estimate_heap_object_bytes(&object), bytes);
@@ -10233,10 +10272,36 @@ impl Heap {
         self.grow_packed_array(index, before, dense_shape, count, |props| {
             props.append_packed_objects(before, ids.clone())
         })?;
-        for fields in rows.chunks_exact(shape.len()) {
-            self.push_plain_literal(None, Arc::clone(shape), fields);
-        }
+        self.push_plain_literal_rows(shape, rows);
         Some(ids)
+    }
+
+    /// Commit complete, equal-width rows after admission. The logical
+    /// tail determines the available IDs even when a sweep removed slots.
+    fn push_plain_literal_rows(&mut self, shape: &Arc<ShapeDescriptor>, rows: &[TaggedVal]) {
+        let width = shape.len();
+        let mut rows = rows.chunks_exact(width);
+        debug_assert!(rows.remainder().is_empty());
+        let stride =
+            MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + (width * size_of::<TaggedVal>()) as u64;
+        while rows.len() > 0 {
+            let offset = self.len % HEAP_CHUNK_SLOTS;
+            let count = (HEAP_CHUNK_SLOTS - offset).min(rows.len());
+            let chunk = self.allocation_tail();
+            if !chunk.positions.is_empty() {
+                let first = chunk.slots.len();
+                chunk.positions.extend(first as u16..(first + count) as u16);
+            }
+            chunk.slots.extend(
+                rows.by_ref()
+                    .take(count)
+                    .map(|tags| HeapSlot::plain_record(None, None, Arc::clone(shape), tags)),
+            );
+            let total = self.measured_bytes.get_mut();
+            *total = total.saturating_add(stride * count as u64);
+            self.len += count;
+            self.live += count;
+        }
     }
 
     #[inline]
@@ -10947,17 +11012,20 @@ impl Heap {
     // can then initialize its fields without passing an entire HeapSlot
     // by value across a call boundary.
     #[inline(always)]
-    fn push_slot_with(&mut self, make: impl FnOnce() -> HeapSlot) {
+    fn allocation_tail(&mut self) -> &mut HeapChunk {
         if self.len.is_multiple_of(HEAP_CHUNK_SLOTS) {
             self.add_chunk();
         }
         // Only a full chunk is ever released, so the tail chunk is resident.
-        let chunk = self
-            .chunks
+        self.chunks
             .last_mut()
             .and_then(Option::as_mut)
-            .expect("the allocation tail chunk is resident");
-        let bytes = chunk.push_with(make);
+            .expect("the allocation tail chunk is resident")
+    }
+
+    #[inline(always)]
+    fn push_slot_with(&mut self, make: impl FnOnce() -> HeapSlot) {
+        let bytes = self.allocation_tail().push_with(make);
         let total = self.measured_bytes.get_mut();
         *total = total.saturating_add(bytes);
         self.len += 1;
@@ -11005,16 +11073,7 @@ impl Heap {
         shape: Arc<ShapeDescriptor>,
         tags: &[TaggedVal],
     ) {
-        let bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + std::mem::size_of_val(tags) as u64;
-        self.push_slot_with(|| {
-            let id = shape.id;
-            let properties = ObjectProperties::from_inline_tags(shape, tags);
-            HeapSlot::plain(
-                HeapObject::new_plain(properties, prototype, constructor, false),
-                id,
-                bytes,
-            )
-        });
+        self.push_slot_with(|| HeapSlot::plain_record(prototype, constructor, shape, tags));
     }
 
     /// Remove the last slot, returning its object if it was live.

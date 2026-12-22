@@ -392,9 +392,7 @@ impl Plan {
             &shape,
             &tags[..iterations as usize * width],
         )?;
-        for id in ids {
-            core.gc_remembered_set.insert(ObjectId(id));
-        }
+        core.gc_remembered_set.insert_range(ids);
         let dirty_end = self.publish(core, written);
         let mut written_oids = [edit.array; MAX_PROP_SLOTS];
         if let Some((id, _)) = self.global {

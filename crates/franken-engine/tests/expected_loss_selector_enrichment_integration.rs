@@ -334,7 +334,7 @@ fn loss_matrix_balanced_matrix_id() {
 #[test]
 fn loss_matrix_conservative_matrix_id() {
     let m = LossMatrix::conservative();
-    assert_eq!(m.matrix_id, "conservative-v2");
+    assert_eq!(m.matrix_id, "conservative-v3");
 }
 
 #[test]

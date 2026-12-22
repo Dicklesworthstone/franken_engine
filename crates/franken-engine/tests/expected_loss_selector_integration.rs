@@ -2128,7 +2128,7 @@ fn enrichment_selector_serde_preserves_loss_matrix() {
     let sel = ExpectedLossSelector::new(LossMatrix::conservative());
     let json = serde_json::to_string(&sel).unwrap();
     let back: ExpectedLossSelector = serde_json::from_str(&json).unwrap();
-    assert_eq!(back.loss_matrix().matrix_id, "conservative-v2");
+    assert_eq!(back.loss_matrix().matrix_id, "conservative-v3");
 }
 
 #[test]

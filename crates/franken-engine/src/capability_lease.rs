@@ -940,7 +940,7 @@ mod tests {
         assert_ne!(base_hash, changed.compute_hash(), "schema must be bound");
 
         changed = base.clone();
-        changed.loss_matrix_id = "balanced-v2".to_string();
+        changed.loss_matrix_id = "balanced-v1".to_string();
         assert_ne!(
             base_hash,
             changed.compute_hash(),

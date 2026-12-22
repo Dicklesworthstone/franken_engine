@@ -1771,7 +1771,7 @@ mod tests {
         let mut trace = build_trace(vec![benign_evidence()]);
         trace.metadata.trace_id = " \t ".to_string();
         trace.metadata.extension_id = "\n".to_string();
-        trace.metadata.loss_matrix_id = "conservative-v2".to_string();
+        trace.metadata.loss_matrix_id = "conservative-v3".to_string();
         trace.metadata.start_timestamp_ns = 20;
         trace.metadata.end_timestamp_ns = 10;
 
@@ -1780,7 +1780,7 @@ mod tests {
         assert!(errors.contains(&TraceValidationError::InvalidExtensionId));
         assert!(
             errors.contains(&TraceValidationError::LossMatrixIdMismatch {
-                declared: "conservative-v2".to_string(),
+                declared: "conservative-v3".to_string(),
                 actual: "balanced-v2".to_string(),
             })
         );

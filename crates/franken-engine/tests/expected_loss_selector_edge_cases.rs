@@ -272,7 +272,7 @@ fn uniform_loss_matrix_complete() {
 #[test]
 fn matrix_id_preserved() {
     assert_eq!(LossMatrix::balanced().matrix_id, "balanced-v2");
-    assert_eq!(LossMatrix::conservative().matrix_id, "conservative-v2");
+    assert_eq!(LossMatrix::conservative().matrix_id, "conservative-v3");
     assert_eq!(LossMatrix::permissive().matrix_id, "permissive-v1");
 }
 

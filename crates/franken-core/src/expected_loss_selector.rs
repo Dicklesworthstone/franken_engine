@@ -275,17 +275,20 @@ impl LossMatrix {
 
     /// Conservative matrix: high cost for false negatives (letting bad code run),
     /// calibrated against `Posterior::default_prior()` (`0.85, 0.04, 0.01, 0.10`)
-    /// so genuinely benign executions select `Allow` directly (`2.58M < 2.90M`)
+    /// so genuinely benign executions select `Allow` directly (`2.60M < 2.92M`)
     /// without any post-hoc `benign_completion_downgrade` override while shifting
     /// rapidly to `Challenge`/`Sandbox`/`Suspend`/`Terminate` on observed risk.
+    ///
+    /// It never selects a weaker action than [`Self::balanced`]: in every risk
+    /// state, each step up in severity gains at least as much here as there.
     pub fn conservative() -> Self {
         Self::new(
-            "conservative-v2",
+            "conservative-v3",
             vec![
                 // Allow: costly under anomalous/malicious states, Allow-optimal at prior
                 le(ContainmentAction::Allow, RiskState::Benign, 0),
                 le(ContainmentAction::Allow, RiskState::Anomalous, 22_000_000),
-                le(ContainmentAction::Allow, RiskState::Malicious, 120_000_000),
+                le(ContainmentAction::Allow, RiskState::Malicious, 122_000_000),
                 le(ContainmentAction::Allow, RiskState::Unknown, 5_000_000),
                 // Challenge
                 le(ContainmentAction::Challenge, RiskState::Benign, 2_000_000),
@@ -297,19 +300,19 @@ impl LossMatrix {
                 le(
                     ContainmentAction::Challenge,
                     RiskState::Malicious,
-                    50_000_000,
+                    52_000_000,
                 ),
                 le(ContainmentAction::Challenge, RiskState::Unknown, 5_000_000),
                 // Sandbox
                 le(ContainmentAction::Sandbox, RiskState::Benign, 4_500_000),
                 le(ContainmentAction::Sandbox, RiskState::Anomalous, 2_000_000),
-                le(ContainmentAction::Sandbox, RiskState::Malicious, 18_000_000),
-                le(ContainmentAction::Sandbox, RiskState::Unknown, 4_000_000),
+                le(ContainmentAction::Sandbox, RiskState::Malicious, 20_000_000),
+                le(ContainmentAction::Sandbox, RiskState::Unknown, 3_000_000),
                 // Suspend
                 le(ContainmentAction::Suspend, RiskState::Benign, 7_000_000),
                 le(ContainmentAction::Suspend, RiskState::Anomalous, 1_000_000),
-                le(ContainmentAction::Suspend, RiskState::Malicious, 4_000_000),
-                le(ContainmentAction::Suspend, RiskState::Unknown, 4_000_000),
+                le(ContainmentAction::Suspend, RiskState::Malicious, 5_000_000),
+                le(ContainmentAction::Suspend, RiskState::Unknown, 3_000_000),
                 // Terminate
                 le(ContainmentAction::Terminate, RiskState::Benign, 8_500_000),
                 le(
@@ -317,17 +320,17 @@ impl LossMatrix {
                     RiskState::Anomalous,
                     2_500_000,
                 ),
-                le(ContainmentAction::Terminate, RiskState::Malicious, 300_000),
-                le(ContainmentAction::Terminate, RiskState::Unknown, 5_500_000),
+                le(ContainmentAction::Terminate, RiskState::Malicious, 500_000),
+                le(ContainmentAction::Terminate, RiskState::Unknown, 4_500_000),
                 // Quarantine
                 le(ContainmentAction::Quarantine, RiskState::Benign, 9_800_000),
                 le(
                     ContainmentAction::Quarantine,
                     RiskState::Anomalous,
-                    2_300_000,
+                    2_200_000,
                 ),
-                le(ContainmentAction::Quarantine, RiskState::Malicious, 100_000),
-                le(ContainmentAction::Quarantine, RiskState::Unknown, 6_500_000),
+                le(ContainmentAction::Quarantine, RiskState::Malicious, 200_000),
+                le(ContainmentAction::Quarantine, RiskState::Unknown, 5_500_000),
             ],
         )
     }
@@ -3086,6 +3089,45 @@ mod tests {
         );
     }
 
+    /// Swapping in the conservative table can only tighten a decision.
+    #[test]
+    fn conservative_never_selects_a_weaker_action_than_balanced() {
+        let (balanced, conservative) = (LossMatrix::balanced(), LossMatrix::conservative());
+        for pair in ContainmentAction::ALL.windows(2) {
+            for state in RiskState::ALL {
+                let gain =
+                    |table: &LossMatrix| table.loss(pair[0], state) - table.loss(pair[1], state);
+                assert!(
+                    gain(&conservative) >= gain(&balanced),
+                    "{pair:?} in {state}"
+                );
+            }
+        }
+        let mut balanced = ExpectedLossSelector::new(balanced);
+        let mut conservative = ExpectedLossSelector::new(conservative);
+        let mut permissive = ExpectedLossSelector::new(LossMatrix::permissive());
+        let steps = 20i64;
+        for benign in 0..=steps {
+            for anomalous in 0..=steps - benign {
+                for malicious in 0..=steps - benign - anomalous {
+                    let unknown = steps - benign - anomalous - malicious;
+                    let posterior = Posterior::from_millionths(
+                        benign * MILLION / steps,
+                        anomalous * MILLION / steps,
+                        malicious * MILLION / steps,
+                        unknown * MILLION / steps,
+                    );
+                    let mut severity = |table: &mut ExpectedLossSelector| {
+                        table.select(&posterior).action.severity()
+                    };
+                    let middle = severity(&mut balanced);
+                    assert!(severity(&mut conservative) >= middle, "{posterior:?}");
+                    assert!(severity(&mut permissive) <= middle, "{posterior:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn permissive_matrix_selects_less_aggressive() {
         let mut balanced_sel = ExpectedLossSelector::new(LossMatrix::balanced());
@@ -3278,7 +3320,7 @@ mod tests {
         let mut selector = ExpectedLossSelector::new(LossMatrix::balanced());
         assert_eq!(selector.loss_matrix().matrix_id, "balanced-v2");
         selector.set_loss_matrix(LossMatrix::conservative());
-        assert_eq!(selector.loss_matrix().matrix_id, "conservative-v2");
+        assert_eq!(selector.loss_matrix().matrix_id, "conservative-v3");
         selector.set_loss_matrix(LossMatrix::permissive());
         assert_eq!(selector.loss_matrix().matrix_id, "permissive-v1");
     }
@@ -3558,12 +3600,12 @@ mod tests {
         let prior = Posterior::default_prior();
         let prior_decision = conservative.select(&prior);
         assert_eq!(prior_decision.action, ContainmentAction::Allow);
-        assert_eq!(prior_decision.expected_loss_millionths, 2_580_000);
+        assert_eq!(prior_decision.expected_loss_millionths, 2_600_000);
         assert_eq!(
             prior_decision.runner_up_action,
             ContainmentAction::Challenge
         );
-        assert_eq!(prior_decision.runner_up_loss_millionths, 2_900_000);
+        assert_eq!(prior_decision.runner_up_loss_millionths, 2_920_000);
 
         let map_benign_anomaly = Posterior::from_millionths(656_371, 115_830, 34_749, 193_050);
         assert_eq!(map_benign_anomaly.map_estimate(), RiskState::Benign);

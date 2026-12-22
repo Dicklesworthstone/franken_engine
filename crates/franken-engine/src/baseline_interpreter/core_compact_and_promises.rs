@@ -3032,7 +3032,6 @@ impl InterpreterCore {
                 make_get_iterator_event(record_id, step_index, symbol_kind, iterable_ref)
             });
         }
-        let storage = init.collection.as_ref().map(|iterator| iterator.storage);
         let handle =
             self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(RuntimeForOfState {
                 values: init.values,
@@ -3049,12 +3048,6 @@ impl InterpreterCore {
                 return_called: false,
                 trace_index,
             })))?;
-        if let Some(storage) = storage {
-            self.collection_iterators
-                .entry(storage)
-                .or_default()
-                .insert(handle);
-        }
         Ok(Value::Iterator(handle))
     }
 
@@ -3324,6 +3317,15 @@ impl InterpreterCore {
                 };
                 if let RuntimeIteratorState::ForOf(state) = self.iterator_state_mut(handle)? {
                     state.next_index = index.saturating_add(1);
+                    // Both explicit iterators and for-of reach this step.
+                    // A delete or clear may have rewound us to zero since
+                    // the last step. Register before allocating an entry pair.
+                    if index == 0 {
+                        self.collection_iterators
+                            .entry(iterator.storage)
+                            .or_default()
+                            .insert(handle);
+                    }
                 }
                 let value = if iterator.is_map {
                     let key = Self::collection_key_from_repr(&repr);

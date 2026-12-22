@@ -593,6 +593,66 @@ fn private_collection_conditional_hit_does_not_publish_a_write() {
 }
 
 #[test]
+fn private_collection_cursors_rejoin_after_delete_and_clear() {
+    let mut core = quickjs_test_core();
+    let (map, storage) = core.alloc_empty_map().unwrap();
+    let set = core.alloc_empty_set().unwrap();
+    for i in 1..=4 {
+        core.map_collection_set(map, Value::Int(i), Value::Int(i + 10))
+            .unwrap();
+        core.set_collection_add(set, Value::Int(i)).unwrap();
+    }
+    let keys = |core: &mut InterpreterCore| {
+        core.collection_iterator(BuiltinFunctionKind::MapKeys, Value::Object(map))
+            .unwrap()
+    };
+    let first = keys(&mut core);
+    let second = keys(&mut core);
+    let members = core.init_for_of_iterator(None, Value::Object(set)).unwrap();
+    let next = |core: &mut InterpreterCore, it: &Value| {
+        core.advance_for_of_iterator(None, it.clone()).unwrap()
+    };
+    assert!(core.collection_iterators.is_empty());
+    for it in [&first, &second, &members] {
+        assert_eq!(next(&mut core, it), Some(Value::Int(1)));
+    }
+    assert_eq!(next(&mut core, &second), Some(Value::Int(2)));
+    assert_eq!(core.collection_iterators[&storage].len(), 2);
+    core.collection_delete(map, "Map", &Value::Int(1)).unwrap();
+    assert_eq!(core.collection_iterators[&storage].len(), 1);
+    assert_eq!(next(&mut core, &first), Some(Value::Int(2)));
+    core.collection_delete(map, "Map", &Value::Int(2)).unwrap();
+    assert!(!core.collection_iterators.contains_key(&storage));
+    for it in [&first, &second] {
+        assert_eq!(next(&mut core, it), Some(Value::Int(3)));
+    }
+    assert_eq!(next(&mut core, &members), Some(Value::Int(2)));
+    core.collection_clear(map, "Map").unwrap();
+    assert!(!core.collection_iterators.contains_key(&storage));
+    assert_eq!(next(&mut core, &first), None);
+    for i in 5..=6 {
+        core.map_collection_set(map, Value::Int(i), Value::Int(i + 10))
+            .unwrap();
+    }
+    assert_eq!(next(&mut core, &first), None);
+    assert_eq!(next(&mut core, &second), Some(Value::Int(5)));
+    core.collection_delete(map, "Map", &Value::Int(5)).unwrap();
+    assert_eq!(next(&mut core, &second), Some(Value::Int(6)));
+    core.collection_delete(set, "Set", &Value::Int(1)).unwrap();
+    assert_eq!(next(&mut core, &members), Some(Value::Int(3)));
+    core.collection_clear(set, "Set").unwrap();
+    for i in 7..=8 {
+        core.set_collection_add(set, Value::Int(i)).unwrap();
+        assert_eq!(next(&mut core, &members), Some(Value::Int(i)));
+        core.collection_delete(set, "Set", &Value::Int(i)).unwrap();
+    }
+    assert_eq!(next(&mut core, &members), None);
+    assert_eq!(next(&mut core, &second), None);
+    core.collection_clear(map, "Map").unwrap();
+    assert!(core.collection_iterators.is_empty());
+}
+
+#[test]
 fn private_collection_keys_use_ordered_storage_across_growth_clear_and_reuse() {
     let mut core = quickjs_test_core();
     let (map, entries) = core.alloc_empty_map().unwrap();

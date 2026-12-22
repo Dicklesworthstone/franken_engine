@@ -20613,10 +20613,9 @@ pub struct InterpreterCore {
     temporarily_suspended_execution_bytes: u64,
     /// Dedicated iterator runtime state used by iterator-specific IR3 ops.
     iterators: ReclaimableTable<RuntimeIteratorState>,
-    /// The live Map/Set iterators (handles into `iterators`) of each
-    /// collection storage object, which `collection_delete` and
-    /// `collection_clear` move back (bd-9vouw.131). An exhausted iterator
-    /// leaves; a reclaimed or finished handle is pruned on the next visit.
+    /// Map/Set iterators with a positive cursor, by storage object. Register
+    /// on the first step from zero. Delete and clear rewind these cursors
+    /// and prune reclaimed or finished handles on the same pass (bd-9vouw.131).
     collection_iterators: BTreeMap<ObjectId, BTreeSet<u32>>,
     /// The `for..in` iterators in `iterators`, by the object they enumerate:
     /// a key deleted from the object has to reach them. Searching the whole

@@ -11688,10 +11688,6 @@ impl InterpreterCore {
                 return_called: false,
                 trace_index,
             })))?;
-        self.collection_iterators
-            .entry(storage_id)
-            .or_default()
-            .insert(handle);
         if let Some(collection_label) = self.object_mutation_labels.get(&collection_id).cloned() {
             self.replace_pending_hostcall_result_label(Some(collection_label))?;
         }
@@ -11715,73 +11711,57 @@ impl InterpreterCore {
         Some((repr.clone(), stored))
     }
 
-    /// The live Map/Set iterators of the collection storage `storage`, after
-    /// pruning handles that were reclaimed, finished, or are not its
-    /// iterators (bd-9vouw.131).
-    pub(super) fn live_collection_iterators(&mut self, storage: ObjectId) -> Vec<u32> {
-        let Some(handles) = self.collection_iterators.get(&storage) else {
-            return Vec::new();
-        };
-        let live: BTreeSet<u32> = handles
-            .iter()
-            .copied()
-            .filter(|handle| {
-                matches!(
-                    self.iterators.get(*handle as usize),
-                    Some(RuntimeIteratorState::ForOf(state))
-                        if !state.done
-                            && !state.closed
-                            && state
-                                .collection
-                                .as_ref()
-                                .is_some_and(|iterator| iterator.storage == storage)
-                )
-            })
-            .collect();
-        if live.is_empty() {
-            self.collection_iterators.remove(&storage);
-            return Vec::new();
+    /// Apply a deletion or clear to each cursor in place. A cursor at
+    /// zero cannot move back any further. Its next successful step will
+    /// register it again, even if the collection has since been refilled.
+    fn adjust_collection_cursors(&mut self, storage: ObjectId, adjust: impl Fn(&mut usize)) {
+        for (cursor_storage, next) in &mut self.collection_for_each_cursors {
+            if *cursor_storage == storage {
+                adjust(next);
+            }
         }
-        let handles = live.iter().copied().collect();
-        self.collection_iterators.insert(storage, live);
-        handles
+        let Some(handles) = self.collection_iterators.get_mut(&storage) else {
+            return;
+        };
+        handles.retain(|handle| {
+            // Reclaimed handles can be reused by an unrelated iterator.
+            let Some(RuntimeIteratorState::ForOf(state)) = self.iterators.get_mut(*handle as usize)
+            else {
+                return false;
+            };
+            if state.done
+                || state.closed
+                || state
+                    .collection
+                    .as_ref()
+                    .is_none_or(|iterator| iterator.storage != storage)
+            {
+                return false;
+            }
+            adjust(&mut state.next_index);
+            state.next_index != 0
+        });
+        if handles.is_empty() {
+            self.collection_iterators.remove(&storage);
+        }
     }
 
     /// The entry at `position` of the collection storage was removed: every
     /// live iterator past it moves back one, so it neither skips the next
     /// entry nor revisits one (bd-9vouw.131).
     pub(super) fn collection_entry_removed(&mut self, storage: ObjectId, position: usize) {
-        for (cursor_storage, next) in &mut self.collection_for_each_cursors {
-            if *cursor_storage == storage && *next > position {
+        self.adjust_collection_cursors(storage, |next| {
+            if *next > position {
                 *next -= 1;
             }
-        }
-        for handle in self.live_collection_iterators(storage) {
-            if let Some(RuntimeIteratorState::ForOf(state)) =
-                self.iterators.get_mut(handle as usize)
-                && state.next_index > position
-            {
-                state.next_index -= 1;
-            }
-        }
+        });
     }
 
     /// The collection storage was emptied: its live iterators continue with
     /// the entries added from now on (ES2020 23.1.3.1 keeps the list and
     /// its iterators' positions; entries added later follow them).
     pub(super) fn collection_storage_cleared(&mut self, storage: ObjectId) {
-        for (cursor_storage, next) in &mut self.collection_for_each_cursors {
-            if *cursor_storage == storage {
-                *next = 0;
-            }
-        }
-        for handle in self.live_collection_iterators(storage) {
-            if let Some(RuntimeIteratorState::ForOf(state)) =
-                self.iterators.get_mut(handle as usize)
-            {
-                state.next_index = 0;
-            }
-        }
+        self.adjust_collection_cursors(storage, |next| *next = 0);
     }
 
     /// ES2020 20.1.3 thisNumberValue: a Number or a Number wrapper object.

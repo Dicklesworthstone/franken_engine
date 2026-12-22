@@ -534,6 +534,14 @@ pub(super) fn compile_fast_program(
         ops[i].payload = count as u64;
     }
     let scc_ids = compute_fast_tarjan_loop_quanta(module, &ops, loops);
+    // A recursive call can revisit a literal without a single backedge.
+    let first_function = module
+        .function_table
+        .get(1)
+        .map_or(ops.len(), |f| f.entry as usize);
+    if !scc_ids.is_empty() || first_function < ops.len() {
+        plan_linear_runs(&ops, loops, first_function);
+    }
     let fast_call_fns =
         compute_fast_call_fn_meta(module, &ops, frame_widths_verified, scope_inert_leaves);
     CompiledFastProgram {
@@ -797,18 +805,16 @@ fn compute_fast_tarjan_loop_quanta(
     }
 
     let roots = (0..n).filter(|&v| reachable[v]).collect();
-    let scc_ids = graph.analyze(roots, Some(ops), loops);
-    plan_global_runs(ops, loops);
-    scc_ids
+    graph.analyze(roots, Some(ops), loops)
 }
 
-/// A call, getter, or other side exit can leave a long sequence of arithmetic
-/// and global accesses before the next loop header. Give the dispatcher a
-/// second entry into the existing IC runner. The range is strictly linear:
+/// A call, getter, or other side exit can leave a literal or a run of global
+/// accesses before the next loop header. Give the dispatcher a second
+/// entry into the existing IC runner. The range is strictly linear:
 /// every admitted op either advances one IP or hands that same IP to Tier R.
 /// A backedge is only a profitability hint. No reachability or dominance
 /// assumption about the surrounding loop is required.
-fn plan_global_runs(ops: &[FastOp], loops: &mut LoopTable) {
+fn plan_linear_runs(ops: &[FastOp], loops: &mut LoopTable, first_function: usize) {
     use FastOpcode as Op;
     let mut floor = ops.len();
     let mut end = ops.len();
@@ -821,6 +827,27 @@ fn plan_global_runs(ops: &[FastOp], loops: &mut LoopTable) {
             && target < end - 1
         {
             floor = floor.min(target);
+        }
+        // The literal hint includes only consecutive definitions on this
+        // fresh receiver. Enter at NewObject, never halfway through a
+        // definition chain. Keep any existing loop header in the range.
+        if last.opcode == Op::NewObject && last.payload != 0 && end > floor.min(first_function) {
+            let start = end - 1;
+            let len = 1 + last.payload as usize;
+            if let Ok(lo) = u32::try_from(start)
+                && (start..start + len).all(|ip| {
+                    loops
+                        .get(ip)
+                        .is_none_or(|entry| entry.fast.max_iter_cost == 0)
+                })
+            {
+                loops.entry(start, ops.len()).fast = CompactLoopQuantum {
+                    max_iter_cost: len as u16,
+                    header_scc_id: 0,
+                    scc_lo: lo,
+                    scc_contiguous_len: len as u32,
+                };
+            }
         }
         let mut start = end;
         let mut cost = 0u32;
@@ -4618,7 +4645,7 @@ impl InterpreterCore {
         ops: &[FastOp],
         caches: &[IpIcSlot],
     ) -> Option<&Arc<super::ShapeDescriptor>> {
-        if !(2..=LITERAL_INLINE_LIMIT).contains(&ops.len())
+        if !(1..=LITERAL_INLINE_LIMIT).contains(&ops.len())
             || caches.len() != ops.len()
             || from == SHAPE_ID_UNVERIFIED
         {
@@ -4751,9 +4778,8 @@ impl InterpreterCore {
         else {
             return false;
         };
-        // A straight-line run has no heap allocation op and no backedge at
-        // which to check GC pressure. Leave a growing string or binding that
-        // reaches the byte threshold to ordinary dispatch.
+        // Straight-line runs have no backedge at which to check GC pressure.
+        // Leave growth that reaches either trigger to ordinary dispatch.
         let max_base_mem = if linear && gc_safe_at_depth {
             max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
         } else {
@@ -7616,9 +7642,10 @@ impl InterpreterCore {
                     if dst >= frame_limit || !heap_alloc_allowed {
                         break;
                     }
-                    if self.heap.value.live_len() >= max_heap_objects
+                    let live = self.heap.value.live_len();
+                    if live >= max_heap_objects
                         || (gc_safe_at_depth
-                            && (self.heap.value.live_len() >= gc_trigger_objects
+                            && (live + usize::from(linear) >= gc_trigger_objects
                                 || est_mem >= gc_trigger_bytes))
                     {
                         break;
@@ -7641,8 +7668,7 @@ impl InterpreterCore {
                     let bytes = op
                         .payload
                         .saturating_mul(std::mem::size_of::<TaggedVal>() as u64);
-                    if count >= 2
-                        && !linear
+                    if count != 0
                         && fast_frames.is_empty()
                         && exec_ticks.saturating_add(1 + op.payload)
                             <= budget_limit.min(next_checkpoint_tick)
@@ -7651,9 +7677,13 @@ impl InterpreterCore {
                             || (self.heap.value.live_len() + 1 < gc_trigger_objects
                                 && next_mem.saturating_add(bytes) < gc_trigger_bytes))
                         && !(start..end).contains(&header_ip)
-                        && fast_sccs
-                            .get(start..end)
-                            .is_some_and(|ids| ids.iter().all(|&id| id == header_scc_id))
+                        && (if linear {
+                            end <= scc_lo + scc_contiguous_len
+                        } else {
+                            fast_sccs
+                                .get(start..end)
+                                .is_some_and(|ids| ids.iter().all(|&id| id == header_scc_id))
+                        })
                         && let Some(ops) = fast_ops.get(start..end)
                         && let Some(caches) = ic_table.slots.get(start..end)
                         && let Some(added) = self.push_cached_literal(
@@ -19493,6 +19523,97 @@ mod tests {
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn linear_literal_enters_after_a_call_and_stops_before_the_return() {
+        for fields in ["x:n", "x:n,y:n+1"] {
+            let source = format!("function make(n){{return {{{fields}}};}} make(7).x;");
+            let module = lower_script(&source);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let start = module
+                .instructions
+                .iter()
+                .position(|op| matches!(op, Ir3Instruction::NewObject { .. }))
+                .unwrap();
+            let quantum = program.fast_dispatch_quantum_at(start).unwrap();
+            let len = 1 + fields.split(',').count();
+            assert_eq!(quantum.header_scc_id, 0);
+            assert_eq!(quantum.scc_lo as usize, start);
+            assert_eq!(quantum.scc_contiguous_len as usize, len);
+            assert_eq!(usize::from(quantum.max_iter_cost), len);
+            assert!(program.fast_dispatch_quantum_at(start + 1).is_none());
+            let at_literal = || {
+                for budget in 1..96 {
+                    let mut cfg = InterpreterConfig::quickjs_defaults();
+                    cfg.instruction_budget = budget;
+                    cfg.granted_capabilities = test_capabilities();
+                    let mut core = InterpreterCore::new(cfg, "linear-literal");
+                    core.prepare_execution(&module).unwrap();
+                    if matches!(
+                        core.run_loop_labeled_with_compact_tier1(&module, None),
+                        Err(super::InterpreterError::BudgetExhausted { .. })
+                    ) && core.ip == start
+                    {
+                        return core;
+                    }
+                }
+                panic!("did not reach the allocation in {source}");
+            };
+            let mut fast = at_literal();
+            let mut reference = at_literal();
+            let finish = fast.instructions_executed + len as u64;
+            let live = fast.heap.value.live_len();
+            fast.config.instruction_budget = finish - 1;
+            assert!(
+                !fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
+            );
+            fast.config.instruction_budget = finish;
+            fast.set_gc_stress_interval(Some(1));
+            assert!(
+                !fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
+            );
+            fast.set_gc_stress_interval(None);
+            assert_call_state(&fast, &reference);
+            assert_eq!(fast.heap.value.live_len(), live);
+            assert!(
+                fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
+            );
+            assert_eq!(fast.ip, start + len);
+            assert_eq!(fast.tier_i_specialized_instructions_executed, len as u64);
+            assert_eq!(fast.heap.value.live_len(), live + 1);
+            reference.config.instruction_budget = finish;
+            assert!(matches!(
+                reference.run_loop_labeled_with_compact_tier1(&module, None),
+                Err(super::InterpreterError::BudgetExhausted { .. })
+            ));
+            assert_call_state(&fast, &reference);
+            assert!(fast.heap.value == reference.heap.value);
+            assert_eq!(
+                fast.gc_get_remembered_set(),
+                reference.gc_get_remembered_set()
+            );
+        }
+    }
+
+    #[test]
+    fn linear_literal_keeps_recursive_and_changing_field_budget_prefixes() {
+        assert_quantum_budgets(
+            "function tree(d) {
+                if (d === 0) return {l:null, r:null};
+                return {l:tree(d-1), r:tree(d-1)};
+            }
+            const root = tree(7);
+            root.l === root.r ? 1 : 2;",
+            2,
+        );
+        assert_quantum_budgets(
+            "function make(n) { return {[n % 3 ? 'x' : 'y']:n, z:n === 72 ? 'overflow' : 'ok'}; }
+             let total=0; for(let i=0;i<128;i++) {
+                 const o=make(i); total+=(o.x ?? o.y)+o.z.length;
+             } total;",
+            128 * 127 / 2 + 128 * 2 + 6,
+        );
     }
 
     #[test]

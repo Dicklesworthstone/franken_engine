@@ -153,6 +153,7 @@ fn standalone_namespaces_snapshot_named_exports_without_a_module_loader() -> Res
         ("path/posix", "join"),
         ("path/win32", "join"),
         ("perf_hooks", "performance"),
+        ("punycode", "toASCII"),
         ("querystring", "parse"),
         ("readline", "createInterface"),
         ("readline/promises", "createInterface"),
@@ -163,6 +164,7 @@ fn standalone_namespaces_snapshot_named_exports_without_a_module_loader() -> Res
         ("string_decoder", "StringDecoder"),
         ("timers", "setInterval"),
         ("timers/promises", "setTimeout"),
+        ("tty", "isatty"),
         ("url", "URL"),
         ("util", "format"),
         ("util/types", "isSet"),
@@ -348,6 +350,63 @@ fn os_url_querystring_crypto_imports() {
     );
 }
 
+/// A default import of crypto, os, perf_hooks or url is the module object
+/// (bd-9vouw.540): it was refused unless every use was a call that lowering
+/// recognizes. The second program has only such calls. The expected lines are
+/// Node v26.15.1's.
+#[test]
+fn default_imports_work_as_objects_bd_9vouw_540() -> Result<(), String> {
+    let objects = r#"import url, { pathToFileURL } from 'url';
+import os from 'node:os';
+import { default as crypto } from 'crypto';
+import perf from 'perf_hooks';
+const { fileURLToPath } = url;
+function hash(module) { return module.createHash('sha256').update('a').digest('hex').slice(0, 8); }
+function shadow(url) { return url.host; }
+console.log(typeof url, fileURLToPath('file:///x/y'), new url.URL('http://a.b/c').host, pathToFileURL('/q').href);
+console.log(typeof os.platform, os['EOL'] === os.EOL, hash(crypto), typeof perf.performance.now(), shadow({ host: 1 }));
+"#;
+    let calls = r#"import os from 'os';
+import url from 'url';
+function shadow(os) { return os; }
+console.log(os.EOL === '\n', typeof os.platform(), url.fileURLToPath('file:///x'), shadow(4));
+"#;
+    for (source, expected) in [
+        (
+            objects,
+            &[
+                "object /x/y a.b file:///q",
+                "function true ca978112 number 1",
+            ][..],
+        ),
+        (calls, &["true string /x 4"][..]),
+    ] {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            assert_eq!(standalone(source, lane)?, expected, "{lane:?}");
+        }
+        assert_output(&[("app.mjs", source)], expected);
+    }
+    assert_output(
+        &[
+            (
+                "lib.mjs",
+                r#"import url from 'url';
+export { url };
+export { default as os } from 'os';
+"#,
+            ),
+            (
+                "app.mjs",
+                r#"import { url, os } from './lib.mjs';
+console.log(new url.URL('http://a.b/c').host, os.EOL === '\n', typeof os.platform());
+"#,
+            ),
+        ],
+        &["a.b true string"],
+    );
+    Ok(())
+}
+
 /// A side-effect-only import of a core module runs the program.
 #[test]
 fn side_effect_import_of_a_core_module() {
@@ -427,6 +486,9 @@ fn native_source_modules_share_identity_across_commonjs_load_forms() {
         "stream/promises",
         "timers",
         "timers/promises",
+        "tty",
+        "punycode",
+        "sys",
     ] {
         let entry = format!(
             "const literal = require('{specifier}'); const load = require; \
@@ -613,6 +675,9 @@ fn ordinary_native_imports_share_runtime_require_identity() {
         ("timers/promises", "setTimeout"),
         ("stream", "Readable"),
         ("stream/promises", "pipeline"),
+        ("tty", "isatty"),
+        ("punycode", "toASCII"),
+        ("sys", "format"),
     ] {
         let commonjs = format!(
             r#"

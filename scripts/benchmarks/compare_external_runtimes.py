@@ -325,7 +325,9 @@ def command_for(name: str, spec: dict[str, Any], source: str, limits: dict[str, 
                 witness_mode: str = "canonical") -> list[str]:
     if name != "frankenengine":
         return [spec["binary"], source]
-    command = [spec["binary"], "run", "--input", source, "--extension-id", "runtime-comparison"]
+    # Node and Bun run a .js program as CommonJS. Builds before bd-9vouw.541 ran it as a script.
+    command = [spec["binary"], "run", "--input", source, "--extension-id", "runtime-comparison",
+               "--goal", "commonjs"]
     if witness_mode != "canonical":
         command.extend(["--witness-mode", witness_mode])
     for key, value in limits.items():

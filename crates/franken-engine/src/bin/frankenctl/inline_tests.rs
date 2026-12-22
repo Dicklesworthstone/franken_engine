@@ -1,4 +1,5 @@
 use super::*;
+use frankenengine_engine::authority_footprint::analyze_authority_footprint;
 use frankenengine_engine::differential_oracle::{
     DifferentialComparisonMode, DifferentialDivergenceClass, DifferentialDivergenceFinding,
 };
@@ -79,9 +80,11 @@ fn runtime_evidence_producer_ids_bind_each_fresh_run() {
 
 #[test]
 fn parse_version_command() {
-    let args = vec!["version".to_string()];
-    let parsed = parse_command(&args).expect("version command should parse");
-    assert_eq!(parsed, CommandSpec::Version);
+    for (args, json) in [(vec!["version"], false), (vec!["version", "--json"], true)] {
+        let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+        let parsed = parse_command(&args).expect("version command should parse");
+        assert_eq!(parsed, CommandSpec::Version { json });
+    }
 }
 
 #[test]
@@ -114,8 +117,9 @@ fn parse_run_help_command() {
 }
 
 /// bd-9vouw.415: without --goal, `.mjs` / `.mts` run as ES modules and
-/// `.cjs` / `.cts` as CommonJS modules, as Node runs them; other files
-/// stay scripts, and an explicit --goal wins.
+/// `.cjs` / `.cts` as CommonJS modules, as Node runs them. So does a `.js` or
+/// `.ts` file with nothing that makes it an ES module (bd-9vouw.541). A file
+/// with another name is a script, and an explicit --goal wins.
 #[test]
 fn run_goal_defaults_from_the_input_extension_bd_9vouw_415() {
     let parse = |input: &str, goal: Option<&str>| {
@@ -139,15 +143,19 @@ fn run_goal_defaults_from_the_input_extension_bd_9vouw_415() {
     assert_eq!(parse("app.mts", None), (ParseGoal::Module, false));
     assert_eq!(parse("app.cjs", None), (ParseGoal::Script, true));
     assert_eq!(parse("app.cts", None), (ParseGoal::Script, true));
-    assert_eq!(parse("app.js", None), (ParseGoal::Script, false));
-    assert_eq!(parse("app.ts", None), (ParseGoal::Script, false));
+    assert_eq!(parse("app.js", None), (ParseGoal::Script, true));
+    assert_eq!(parse("app.ts", None), (ParseGoal::Script, true));
+    assert_eq!(parse("app", None), (ParseGoal::Script, false));
+    assert_eq!(parse("app.js", Some("script")), (ParseGoal::Script, false));
     assert_eq!(parse("app.mjs", Some("script")), (ParseGoal::Script, false));
     assert_eq!(parse("app.js", Some("commonjs")), (ParseGoal::Script, true));
 }
 
 /// bd-9vouw.419: a `.js` or `.ts` file whose nearest package.json says
-/// `"type": "module"` runs as an ES module without --goal; the nearest
-/// package.json decides even without a type; an explicit --goal wins.
+/// `"type": "module"` runs as an ES module without --goal. `"commonjs"`
+/// makes it CommonJS even if it has an export, which Node refuses too. The
+/// nearest package.json decides: without a type there, the file's own syntax
+/// does (bd-9vouw.541). An explicit --goal wins.
 #[test]
 fn run_goal_follows_the_package_type_bd_9vouw_419() {
     let root = tempfile::tempdir().expect("temp dir");
@@ -189,13 +197,66 @@ fn run_goal_follows_the_package_type_bd_9vouw_419() {
     assert_eq!(parse(&esm.join("app.ts"), None), (ParseGoal::Module, false));
     assert_eq!(
         parse(&nested.join("app.js"), None),
-        (ParseGoal::Script, false)
+        (ParseGoal::Module, false)
     );
-    assert_eq!(parse(&cjs.join("app.js"), None), (ParseGoal::Script, false));
+    std::fs::write(nested.join("app.js"), "exports.a = 1;").expect("write entry");
+    assert_eq!(
+        parse(&nested.join("app.js"), None),
+        (ParseGoal::Script, true)
+    );
+    assert_eq!(parse(&cjs.join("app.js"), None), (ParseGoal::Script, true));
     assert_eq!(
         parse(&esm.join("app.js"), Some("script")),
         (ParseGoal::Script, false)
     );
+}
+
+/// Which untyped `.js` files are ES modules (bd-9vouw.541). Node v26.15.1
+/// decides each case the same way; the last two are not valid programs, and
+/// the goal decides which error the user sees.
+#[test]
+fn syntax_makes_an_untyped_file_a_module_bd_9vouw_541() {
+    let root = tempfile::tempdir().expect("temp dir");
+    std::fs::write(root.path().join("package.json"), "{}").expect("write");
+    for (source, module) in [
+        ("import path from 'path';\nconsole.log(path.sep);", true),
+        ("export const a = 1;", true),
+        ("console.log(typeof import.meta);", true),
+        ("await 0;", true),
+        ("const a = await Promise.resolve(1);\nconsole.log(a);", true),
+        ("for await (const a of [1]) console.log(a);", true),
+        (
+            "import('path').then((path) => console.log(path.sep));",
+            false,
+        ),
+        ("async function f() { await 0; }\nf();", false),
+        ("var await = 3;\nconsole.log(await);", false),
+        ("console.log('import a from b; export default 1');", false),
+        ("console.log(1);\nreturn; // no import", false),
+        ("with ({ a: 1 }) console.log(a); // export", false),
+        ("console.log(010); // await", false),
+        ("import path from 'path';\nconst = 1;", true),
+        ("const = 1; // import", false),
+    ] {
+        for name in ["app.js", "app.ts"] {
+            // TypeScript has no `with` statement and no old octal numbers.
+            if name == "app.ts" && (source.starts_with("with") || source.contains("010")) {
+                continue;
+            }
+            let input = root.path().join(name);
+            std::fs::write(&input, source).expect("write entry");
+            let expected = if module {
+                (ParseGoal::Module, false)
+            } else {
+                (ParseGoal::Script, true)
+            };
+            assert_eq!(
+                goal_of_file(&input, &ParserOptions::default()),
+                expected,
+                "{name}: {source}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3331,7 +3392,7 @@ fn witness_approval_fixture_with_theorem_authority(
     let report = analyze_authority_footprint("1 + 2;", "approval-fixture.js", ParseGoal::Script);
     let draft = synthesize_check_capability_witness(
         &report,
-        ParseGoal::Script,
+        run_cli_capability_set(ParseGoal::Script, false),
         signer.clone(),
         SecurityEpoch::from_raw(3),
     )
@@ -3415,6 +3476,7 @@ fn native_witness_observation_fixture() -> (WitnessApprovalFixture, WitnessArgs)
         execute_check(CheckArgs {
             input: input.clone(),
             parse_goal: ParseGoal::Script,
+            commonjs_entry: false,
             format: CheckOutputFormat::Json,
             policy: CheckPolicySelection::Default,
             out: None,
@@ -4091,7 +4153,7 @@ fn witness_synthesis_uses_private_key_and_reports_no_unperformed_trials() {
     let build = |key| {
         synthesize_check_capability_witness(
             &report,
-            ParseGoal::Script,
+            run_cli_capability_set(ParseGoal::Script, false),
             key,
             SecurityEpoch::from_raw(3),
         )
@@ -4138,7 +4200,7 @@ fn witness_trust_loader_rejects_report_supplied_authority_and_wrong_pin() {
     let key = SigningKey::from_bytes([0x45; 32]).unwrap();
     let witness = synthesize_check_capability_witness(
         &report,
-        ParseGoal::Script,
+        run_cli_capability_set(ParseGoal::Script, false),
         key.clone(),
         SecurityEpoch::from_raw(3),
     )
@@ -4260,12 +4322,18 @@ fn check_emit_witness_and_run_witness_enforce_plas_envelope_rc_d2() {
     let CommandSpec::Run(run_args) = run_spec else {
         panic!("expected Run command");
     };
-    let draft_error = execute_run(*run_args.clone()).expect_err("draft is not authorization");
-    assert!(
-        draft_error.contains("capability_witness_rejected"),
-        "{draft_error}"
-    );
-    assert!(!report_out.exists());
+    // A rejected witness ends the run before the program is parsed. The report
+    // is a signed refusal with nothing to replay.
+    let assert_refused = |args: RunArgs| {
+        let report = args.out.clone().expect("this test sets --out");
+        assert_eq!(execute_run(args).expect("a refusal is reported"), 2);
+        let report: serde_json::Value = load_json_file(&report).expect("refusal report");
+        assert_eq!(report["outcome"], "capability_witness_rejected");
+        let entries = &report["committed_evidence_chain"]["entries"];
+        assert_eq!(entries.as_array().map(Vec::len), Some(1), "{report}");
+        assert!(report["replay_input"].is_null(), "{report}");
+    };
+    assert_refused((*run_args).clone());
 
     // Keep the emitted zero-trial Draft honest. Positive runtime/replay
     // coverage uses a separately synthesized and signed test artifact:
@@ -4436,12 +4504,7 @@ fn check_emit_witness_and_run_witness_enforce_plas_envelope_rc_d2() {
     fs::write(&src_path, "const answer = 1 + 2; answer;").unwrap();
     changed_source_args.out = Some(temp_dir.join("changed-source.json"));
     changed_source_args.state_db = None;
-    let changed_source =
-        execute_run(changed_source_args).expect_err("source binding is authenticated");
-    assert!(
-        changed_source.contains("capability_witness_rejected"),
-        "{changed_source}"
-    );
+    assert_refused(changed_source_args);
     fs::write(&src_path, original_source).unwrap();
 
     // Tampered witness must fail closed with capability_witness_rejected.
@@ -4471,16 +4534,7 @@ fn check_emit_witness_and_run_witness_enforce_plas_envelope_rc_d2() {
     let CommandSpec::Run(tampered_args) = tampered_spec else {
         panic!("expected Run command");
     };
-    let tampered_err =
-        execute_run(*tampered_args).expect_err("tampered witness emits structured refusal");
-    assert!(
-        tampered_err.contains("classification: capability_witness_rejected"),
-        "unexpected error: {tampered_err}"
-    );
-    assert!(
-        !tampered_report.exists(),
-        "rejected witness must fail closed before writing an output report"
-    );
+    assert_refused(*tampered_args);
 }
 
 #[test]
@@ -4679,6 +4733,7 @@ fn validate_compile_artifact_rejects_schema_and_context_drift() {
         input: source.clone(),
         out: artifact_path.clone(),
         parse_goal: ParseGoal::Script,
+        commonjs_entry: false,
         parser_options: ParserOptions::default(),
         profile_flow: false,
         trace_id: "trace-compile-artifact-drift".to_string(),
@@ -4734,6 +4789,7 @@ fn compile_artifact_verifier_links_stages_even_when_their_own_hashes_match() {
             input,
             out: out.clone(),
             parse_goal,
+            commonjs_entry: false,
             parser_options: ParserOptions::default(),
             profile_flow: false,
             trace_id: "trace".into(),
@@ -4929,6 +4985,7 @@ fn execute_verify_compile_artifact_writes_output_file() {
         input: input_path,
         out: artifact_path.clone(),
         parse_goal: ParseGoal::Script,
+        commonjs_entry: false,
         parser_options: ParserOptions::default(),
         profile_flow: false,
         trace_id: "trace-verify-output".to_string(),

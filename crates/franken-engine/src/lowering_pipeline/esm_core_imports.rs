@@ -32,9 +32,10 @@
 //! timers/promises). A named export that is a realm global (Buffer,
 //! URL, performance, the timers) is that global. A binding the program never
 //! names is dropped, so an unused import does not keep a facade from
-//! recognizing the others. Forms the facades do not recognize keep failing
-//! closed, as the ambient-authority refusal of `require` in place of the
-//! opaque import.
+//! recognizing the others. A default import of crypto, os, perf_hooks or url
+//! that the program uses in a form lowering does not recognize is the realm's
+//! module object (bd-9vouw.540), as for a namespace import:
+//! `const url = %CoreFacade('url')`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,7 +53,7 @@ use crate::ast::{
 /// Core modules whose `require` aliases lowering recognizes (and path's
 /// module object, `path_module.rs`). Loading one needs no authority;
 /// members with effects carry their own capabilities.
-const FACADE_MODULES: [&str; 24] = [
+const FACADE_MODULES: [&str; 27] = [
     "assert",
     "assert/strict",
     "async_hooks",
@@ -63,6 +64,7 @@ const FACADE_MODULES: [&str; 24] = [
     "path",
     "path/posix",
     "path/win32",
+    "punycode",
     "querystring",
     "readline",
     "readline/promises",
@@ -71,8 +73,10 @@ const FACADE_MODULES: [&str; 24] = [
     "stream/promises",
     "stream/web",
     "string_decoder",
+    "sys",
     "timers",
     "timers/promises",
+    "tty",
     "url",
     "util",
     "util/types",
@@ -333,13 +337,15 @@ pub(super) fn rewrite_core_module_imports_with_fs(
     }) {
         return None;
     }
-    let (aliased_modules, namespaces) = imported_modules(&tree.body, include_fs, &referenced);
+    let (aliased_modules, mut module_objects) =
+        imported_modules(&tree.body, include_fs, &referenced);
+    module_objects.extend(default_imports_used_as_objects(&tree.body, &exported));
     let direct_call_only = direct_call_only_locals(&tree.body, &referenced);
     let mut rewrite = Rewrite {
         referenced,
         exported,
         aliased_modules,
-        namespaces,
+        module_objects,
         direct_call_only,
         declarations: Vec::new(),
         renames: BTreeMap::new(),
@@ -448,111 +454,207 @@ fn imported_modules(
                 }
                 _ => {}
             }
-        } else if let Some((_, clause, module)) = reexported_module(statement, include_fs)
-            && clause.canonical_head().starts_with("* as ")
-        {
-            modules.insert(module.to_string());
-            namespaces.insert(module.to_string());
+        } else if let Some((_, clause, module)) = reexported_module(statement, include_fs) {
+            let head = clause.canonical_head();
+            if head.starts_with("* as ") {
+                modules.insert(module.to_string());
+                namespaces.insert(module.to_string());
+            } else if super::parse_named_export_clause_bindings(head)
+                .iter()
+                .any(|(name, _)| name == "default")
+            {
+                namespaces.insert(module.to_string());
+            }
         }
     }
     (modules, namespaces)
+}
+
+/// Finds the names used in a way that `handled` does not name.
+struct ImportUses<'a> {
+    scopes: Vec<BTreeSet<String>>,
+    escaped: BTreeSet<String>,
+    /// The import an expression uses in a form that needs no value of it.
+    handled: &'a dyn for<'e> Fn(&'e Expression) -> Option<&'e str>,
+}
+
+impl ImportUses<'_> {
+    fn scoped(
+        &mut self,
+        names: BTreeSet<String>,
+        walk: impl FnOnce(&mut Self) -> Outcome,
+    ) -> Outcome {
+        self.scopes.push(names);
+        let outcome = walk(self);
+        self.scopes.pop();
+        outcome
+    }
+
+    fn shadowed(&self, name: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.contains(name))
+    }
+}
+
+impl Walk for ImportUses<'_> {
+    scoped_walk!();
+
+    fn statement(&mut self, statement: &mut Statement) -> Outcome {
+        let names = |pattern: &BindingPattern| {
+            pattern
+                .binding_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+        };
+        let head = match &*statement {
+            Statement::For(statement) => match statement.init.as_deref() {
+                Some(Statement::VariableDeclaration(declaration)) => declaration
+                    .declarations
+                    .iter()
+                    .flat_map(|declarator| names(&declarator.pattern))
+                    .collect(),
+                _ => BTreeSet::new(),
+            },
+            Statement::ForIn(statement) if statement.binding_kind.is_some() => {
+                names(&statement.binding)
+            }
+            Statement::ForOf(statement) if statement.binding_kind.is_some() => {
+                names(&statement.binding)
+            }
+            _ => BTreeSet::new(),
+        };
+        if head.is_empty() {
+            return walk_statement(self, statement);
+        }
+        self.scoped(head, |walker| walk_statement(walker, statement))
+    }
+
+    fn expression(&mut self, expression: &mut Expression) -> Outcome {
+        if (self.handled)(expression).is_some_and(|name| !self.shadowed(name)) {
+            if let Expression::Call { arguments, .. } = expression {
+                for argument in arguments {
+                    self.expression(argument)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Expression::Identifier(name) = expression
+            && !self.shadowed(name)
+        {
+            self.escaped.insert(name.clone());
+        }
+        walk_expression(self, expression)
+    }
+}
+
+fn escaped_names(
+    statements: &[Statement],
+    handled: &dyn for<'e> Fn(&'e Expression) -> Option<&'e str>,
+) -> BTreeSet<String> {
+    let mut uses = ImportUses {
+        scopes: Vec::new(),
+        escaped: BTreeSet::new(),
+        handled,
+    };
+    let mut body = statements.to_vec();
+    // The walk visits every statement kind and never fails.
+    let _ = uses.statements(&mut body);
+    uses.escaped
 }
 
 fn direct_call_only_locals(
     statements: &[Statement],
     referenced: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    struct DirectCallUses {
-        scopes: Vec<BTreeSet<String>>,
-        escaped: BTreeSet<String>,
-    }
+    let escaped = escaped_names(statements, &|expression| match expression {
+        Expression::Call { callee, .. } => match callee.as_ref() {
+            Expression::Identifier(name) => Some(name),
+            _ => None,
+        },
+        _ => None,
+    });
+    referenced.difference(&escaped).cloned().collect()
+}
 
-    impl DirectCallUses {
-        fn scoped(
-            &mut self,
-            names: BTreeSet<String>,
-            walk: impl FnOnce(&mut Self) -> Outcome,
-        ) -> Outcome {
-            self.scopes.push(names);
-            let outcome = walk(self);
-            self.scopes.pop();
-            outcome
+/// Modules with a `%CoreFacade` object, whose `require` alias lowering
+/// recognizes only in single uses.
+fn has_core_facade(module: &str) -> bool {
+    matches!(module, "crypto" | "os" | "perf_hooks" | "url")
+}
+
+/// The modules whose default import is used in some form that lowering does
+/// not recognize: as a value (`sign(crypto)`), for a member that is not
+/// called (`const f = url.parse`), or for a member it does not know
+/// (`new url.URL(...)`).
+fn default_imports_used_as_objects(
+    statements: &[Statement],
+    exported: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut locals = BTreeMap::new();
+    for statement in statements {
+        let (Statement::Import(import), Some(module)) =
+            (statement, rewritten_module(statement, false, None))
+        else {
+            continue;
+        };
+        if !has_core_facade(module) {
+            continue;
         }
-
-        fn shadowed(&self, name: &str) -> bool {
-            self.scopes.iter().any(|scope| scope.contains(name))
+        match &import.clause {
+            ImportClause::Default { local: default }
+            | ImportClause::DefaultAndNamed { default, .. }
+            | ImportClause::DefaultAndNamespace { default, .. } => {
+                locals.insert(default.clone(), module.to_string());
+            }
+            _ => {}
         }
-    }
-
-    impl Walk for DirectCallUses {
-        scoped_walk!();
-
-        fn statement(&mut self, statement: &mut Statement) -> Outcome {
-            let names = |pattern: &BindingPattern| {
-                pattern
-                    .binding_names()
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect::<BTreeSet<_>>()
-            };
-            let head = match &*statement {
-                Statement::For(statement) => match statement.init.as_deref() {
-                    Some(Statement::VariableDeclaration(declaration)) => declaration
-                        .declarations
-                        .iter()
-                        .flat_map(|declarator| names(&declarator.pattern))
-                        .collect(),
-                    _ => BTreeSet::new(),
-                },
-                Statement::ForIn(statement) if statement.binding_kind.is_some() => {
-                    names(&statement.binding)
+        if let ImportClause::Named { specifiers }
+        | ImportClause::DefaultAndNamed { specifiers, .. } = &import.clause
+        {
+            for specifier in specifiers {
+                if specifier.import_name == "default" {
+                    locals.insert(specifier.local_name.clone(), module.to_string());
                 }
-                Statement::ForOf(statement) if statement.binding_kind.is_some() => {
-                    names(&statement.binding)
-                }
-                _ => BTreeSet::new(),
-            };
-            if head.is_empty() {
-                return walk_statement(self, statement);
             }
-            self.scoped(head, |walker| walk_statement(walker, statement))
-        }
-
-        fn expression(&mut self, expression: &mut Expression) -> Outcome {
-            if let Expression::Call {
-                callee, arguments, ..
-            } = expression
-                && let Expression::Identifier(name) = callee.as_ref()
-                && !self.shadowed(name)
-            {
-                for argument in arguments {
-                    self.expression(argument)?;
-                }
-                return Ok(());
-            }
-            if let Expression::Identifier(name) = expression
-                && !self.shadowed(name)
-            {
-                self.escaped.insert(name.clone());
-            }
-            walk_expression(self, expression)
         }
     }
-
-    let mut uses = DirectCallUses {
-        scopes: Vec::new(),
-        escaped: BTreeSet::new(),
-    };
-    let mut body = statements.to_vec();
-    let _ = uses.statements(&mut body);
-    referenced.difference(&uses.escaped).cloned().collect()
+    if locals.is_empty() {
+        return BTreeSet::new();
+    }
+    let escaped = escaped_names(statements, &|expression| {
+        let (member, called) = match expression {
+            Expression::Call { callee, .. } => (callee.as_ref(), true),
+            _ => (expression, false),
+        };
+        let Expression::Member { object, .. } = member else {
+            return None;
+        };
+        let Expression::Identifier(local) = object.as_ref() else {
+            return None;
+        };
+        let name = super::module_alias_member_name(member, local)?;
+        let recognized = match locals.get(local)?.as_str() {
+            "crypto" => super::is_crypto_alias_usage(expression, local),
+            "os" if called => super::os_method_capability(name).is_some(),
+            "os" => super::os_property_read_lowering(name).is_some(),
+            "url" => called && super::url_method_capability(name).is_some(),
+            _ => false,
+        };
+        recognized.then_some(local.as_str())
+    });
+    locals
+        .into_iter()
+        .filter(|(local, _)| escaped.contains(local) || exported.contains(local))
+        .map(|(_, module)| module)
+        .collect()
 }
 
 struct Rewrite {
     referenced: BTreeSet<String>,
     exported: BTreeSet<String>,
     aliased_modules: BTreeSet<String>,
-    namespaces: BTreeSet<String>,
+    /// Modules the program needs as an object.
+    module_objects: BTreeSet<String>,
     direct_call_only: BTreeSet<String>,
     declarations: Vec<Statement>,
     /// A named import of a member module: local -> (alias, export name).
@@ -654,9 +756,7 @@ impl Rewrite {
         // These facades recognize individual calls, but cannot supply an
         // escaping require() value. Use the existing realm objects whenever
         // the program needs the provider as a whole.
-        if self.namespaces.contains(module)
-            && matches!(module, "crypto" | "os" | "perf_hooks" | "url")
-        {
+        if self.module_objects.contains(module) && has_core_facade(module) {
             return Expression::Call {
                 callee: Box::new(Expression::Identifier("%CoreFacade".into())),
                 arguments: vec![Expression::StringLiteral(module.into())],
@@ -713,7 +813,7 @@ impl Rewrite {
             }
             if name == "default" {
                 self.alias(import, module, local);
-            } else if self.namespaces.contains(module)
+            } else if self.module_objects.contains(module)
                 && matches!(
                     module,
                     "crypto" | "os" | "perf_hooks" | "url" | "querystring"

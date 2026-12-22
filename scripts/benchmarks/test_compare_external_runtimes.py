@@ -205,8 +205,8 @@ print(json.dumps([large["peak_rss_kib"], small["wait4_peak_kib"],
         spec = {"binary": "runtime"}
         self.assertEqual(bench.command_for("frankenengine", spec, "work.js", limits),
                          ["runtime", "run", "--input", "work.js", "--extension-id", "runtime-comparison",
-                          "--instruction-budget", "1500", "--max-heap-objects", "200",
-                          "--max-heap-bytes", "2048"])
+                          "--goal", "commonjs", "--instruction-budget", "1500",
+                          "--max-heap-objects", "200", "--max-heap-bytes", "2048"])
         for peer in ("node", "quickjs", "bun"):
             self.assertEqual(bench.command_for(peer, spec, "work.js", limits), ["runtime", "work.js"])
         self.assertEqual(bench.engine_limits({}, opts), {"instruction_budget": 2000, "max_heap_objects": 200})

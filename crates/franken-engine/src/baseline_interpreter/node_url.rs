@@ -18,6 +18,7 @@ impl InterpreterCore {
         // A getter can reenter and reuse the caller's argument registers.
         let input = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let third = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
         let label = self
             .join_arg_range_label(args)?
             .join(&self.url_argument_state_label(&[Some(&input)]));
@@ -40,6 +41,26 @@ impl InterpreterCore {
                     .map(Value::str)
             }
             "builtin:UrlToHttpOptions" => core.node_url_to_http_options(module, input),
+            "builtin:UrlParse" => {
+                let url = core.legacy_url_text(&input, third.is_truthy())?;
+                core.legacy_url_object(url, options.is_truthy())
+            }
+            "builtin:UrlResolve" | "builtin:UrlResolveObject" => {
+                let object = method == "builtin:UrlResolveObject";
+                if object && !input.is_truthy() {
+                    return Ok(options);
+                }
+                let source = core.legacy_url_text(&input, true)?;
+                let relative = core.legacy_url_text(&options, true)?;
+                let resolved = legacy_url::resolve(&source, &relative);
+                core.check_string_limit(resolved.href.len())?;
+                if object {
+                    core.legacy_url_object(resolved, false)
+                } else {
+                    Ok(Value::str(resolved.href))
+                }
+            }
+            "builtin:UrlFormat" => core.legacy_url_format(module, input, options, args),
             _ => unreachable!("node:url conversion dispatch validates its method"),
         })
     }
@@ -643,6 +664,193 @@ impl InterpreterCore {
         })();
         self.json_release_temporary(reserved);
         outcome
+    }
+
+    /// Parse one argument of the old url functions.
+    fn legacy_url_text(
+        &mut self,
+        input: &Value,
+        slashes_denote_host: bool,
+    ) -> Result<legacy_url::LegacyUrl, InterpreterError> {
+        let Value::Str(text) = input else {
+            let received = self.node_received_description(input);
+            return Err(self.throw_legacy_url_type_error(
+                "ERR_INVALID_ARG_TYPE",
+                format!("The \"url\" argument must be of type string. Received {received}"),
+            ));
+        };
+        self.node_url_charge_text(text.len())?;
+        let scratch = Self::url_parse_working_upper_bound(Self::estimate_js_string_bytes(text), 0);
+        self.node_url_text_scratch(scratch, |core| {
+            let text = text.as_utf8_projection();
+            let to_ascii = |host: &str| {
+                idna::domain_to_ascii_cow(host.as_bytes(), idna::AsciiDenyList::EMPTY)
+                    .ok()
+                    .map(|ascii| ascii.into_owned())
+            };
+            legacy_url::parse(text, slashes_denote_host, &to_ascii).map_err(|error| match error {
+                legacy_url::LegacyUrlError::InvalidUrl => core.throw_invalid_url_error(text),
+                legacy_url::LegacyUrlError::InvalidPort => core.throw_legacy_url_type_error(
+                    "ERR_INVALID_ARG_VALUE",
+                    format!("The argument 'url' {text}. Received 'Invalid port in url'"),
+                ),
+                legacy_url::LegacyUrlError::MalformedAuth => core.throw_uri_malformed(None),
+            })
+        })
+    }
+
+    /// Node's `Url` fields in its order, on an ordinary object.
+    fn legacy_url_object(
+        &mut self,
+        url: legacy_url::LegacyUrl,
+        parse_query: bool,
+    ) -> Result<Value, InterpreterError> {
+        let query = if parse_query {
+            // Node's default of at most 1000 pairs.
+            self.qs_parse_object(
+                url.query.as_deref().unwrap_or_default(),
+                "&",
+                "=",
+                Some(1000),
+            )?
+        } else {
+            url.query.map_or(Value::Null, Value::str)
+        };
+        let slashes = if url.slashes {
+            Value::Bool(true)
+        } else {
+            Value::Null
+        };
+        let text = |field: Option<String>| field.map_or(Value::Null, Value::str);
+        let prototype = self.ensure_builtin_prototype("Object")?;
+        let output = self.alloc_object_with_prototype(Some(prototype))?;
+        for (name, value) in [
+            ("protocol", text(url.protocol)),
+            ("slashes", slashes),
+            ("auth", text(url.auth)),
+            ("host", text(url.host)),
+            ("port", text(url.port)),
+            ("hostname", text(url.hostname)),
+            ("hash", text(url.hash)),
+            ("search", text(url.search)),
+            ("query", query),
+            ("pathname", text(url.pathname)),
+            ("path", text(url.path)),
+            ("href", Value::str(url.href)),
+        ] {
+            self.set_object_property(output, name.to_string(), value)?;
+        }
+        let label = self.json_parse_context_label()?;
+        self.join_object_mutation_label(output, &label)?;
+        Ok(Value::Object(output))
+    }
+
+    fn legacy_url_format(
+        &mut self,
+        module: Option<&Ir3Module>,
+        input: Value,
+        options: Value,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        if matches!(input, Value::Str(_)) {
+            return Ok(Value::str(self.legacy_url_text(&input, false)?.href));
+        }
+        let Value::Object(object_id) = input else {
+            let received = self.node_received_description(&input);
+            return Err(self.throw_legacy_url_type_error(
+                "ERR_INVALID_ARG_TYPE",
+                format!(
+                    "The \"urlObject\" argument must be of type object or string. \
+                     Received {received}"
+                ),
+            ));
+        };
+        if let Some(href) = self.url_objects.get(&object_id).map(|url| url.href.clone()) {
+            return self.legacy_url_format_whatwg(module, &href, options);
+        }
+        let mut reserved = 0;
+        let mut url = legacy_url::LegacyUrl::default();
+        let outcome = (|| {
+            for (name, field) in [
+                ("auth", &mut url.auth),
+                ("protocol", &mut url.protocol),
+                ("pathname", &mut url.pathname),
+                ("hash", &mut url.hash),
+                ("host", &mut url.host),
+                ("hostname", &mut url.hostname),
+                ("port", &mut url.port),
+                ("search", &mut url.search),
+            ] {
+                let value =
+                    self.node_url_kept_property(module, input.clone(), name, &mut reserved)?;
+                if value.is_truthy() {
+                    let text = self.conversion_to_string(module, value)?;
+                    self.node_url_keep_value(&Value::Str(text.clone()), &mut reserved)?;
+                    self.node_url_charge_text(text.len())?;
+                    *field = Some(text.as_utf8_projection().to_owned());
+                }
+            }
+            // `query` counts only as an object, and `search` wins over it.
+            let query = self.node_url_property(module, input.clone(), "query")?;
+            if let Value::Object(query) = query {
+                let end = args.start.saturating_add(args.count);
+                let query = self.qs_stringify_object(module, query, "&", "=", args.start..end)?;
+                if url.search.is_none() && !query.as_utf8_projection().is_empty() {
+                    url.search = Some(format!("?{}", query.as_utf8_projection()));
+                }
+            }
+            url.slashes = self
+                .node_url_property(module, input.clone(), "slashes")?
+                .is_truthy();
+            let formatted = url.format();
+            self.check_string_limit(formatted.len())?;
+            Ok(Value::str(formatted))
+        })();
+        self.json_release_temporary(reserved);
+        outcome
+    }
+
+    /// `url.format(new URL(...), { auth, fragment, search, unicode })`
+    fn legacy_url_format_whatwg(
+        &mut self,
+        module: Option<&Ir3Module>,
+        href: &str,
+        options: Value,
+    ) -> Result<Value, InterpreterError> {
+        let mut choices = [true, true, true, false];
+        if !matches!(options, Value::Undefined | Value::Null) {
+            let names = ["fragment", "search", "auth", "unicode"];
+            for (choice, name) in choices.iter_mut().zip(names) {
+                let value = self.node_url_property(module, options.clone(), name)?;
+                if !matches!(value, Value::Undefined | Value::Null) {
+                    *choice = value.is_truthy();
+                }
+            }
+        }
+        let [fragment, search, auth, unicode] = choices;
+        let mut url = self.parse_whatwg_url(href, None)?;
+        if !fragment {
+            url.set_fragment(None);
+        }
+        if !search {
+            url.set_query(None);
+        }
+        if !auth && url.has_host() {
+            // Both setters fail only without a host, where there is no auth.
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+        }
+        let mut text = url.to_string();
+        if unicode && let Some(host) = url.domain() {
+            let decoded = self.node_url_domain(host, true)?;
+            text = format!(
+                "{}{decoded}{}",
+                &url[..url::Position::BeforeHost],
+                &url[url::Position::AfterHost..]
+            );
+        }
+        self.check_string_limit(text.len())?;
+        Ok(Value::str(text))
     }
 
     fn node_url_decode_auth(

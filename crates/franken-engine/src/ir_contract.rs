@@ -212,7 +212,7 @@ impl Ir0Module {
         source_label: impl Into<String>,
         source: &str,
     ) -> Self {
-        Self::from_syntax_tree(tree, source_label).with_source_strictness(source)
+        Self::from_module_file(tree, source_label).with_source_strictness(source)
     }
 
     /// Reconstruct the IR0 used by the orchestrator for an admitted file.

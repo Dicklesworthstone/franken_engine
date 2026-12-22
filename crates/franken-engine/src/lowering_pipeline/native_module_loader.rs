@@ -319,6 +319,8 @@ mod rewrite_tests {
             "timers",
             "string_decoder",
             "vm",
+            "tty",
+            "punycode",
             "buffer",
             "querystring",
             "stream",

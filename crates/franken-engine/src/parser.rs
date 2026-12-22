@@ -3045,7 +3045,22 @@ fn merge_logical_lines_requires_continuation(
     if matches!(
         last_significant,
         Some(
-            '=' | '?' | ':' | ',' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>' | '.'
+            '=' | '?'
+                | ':'
+                | ','
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '&'
+                | '|'
+                | '^'
+                | '<'
+                | '>'
+                | '.'
+                | '!'
+                | '~'
         )
     ) {
         return true;
@@ -10368,6 +10383,23 @@ fn try_parse_unary_prefix(
             };
             if let Some(error) = unparenthesized_yield_operand(rest, &arg, span, context) {
                 return Some(Err(error));
+            }
+            // `++` and `--` are one token, never two signs. The update path
+            // has taken every operand it can assign to, so `++-a`, `---a`
+            // and `++a++` are SyntaxErrors. Sloppy `++undefined` is the one
+            // valid update that is left; it writes nothing and is NaN.
+            if (expr.starts_with("++") || expr.starts_with("--"))
+                && !matches!(
+                    &arg,
+                    Expression::Unary { argument, .. }
+                        if matches!(argument.as_ref(), Expression::UndefinedLiteral)
+                )
+            {
+                return Some(Err(invalid_syntax_error(
+                    "invalid update target: this expression cannot be incremented or decremented",
+                    span,
+                    context,
+                )));
             }
             return Some(Ok(Expression::Unary {
                 operator: op,

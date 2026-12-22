@@ -325,7 +325,7 @@ fn legacy_file_url_conversion_preserves_node_error_boundaries_bd_4awsz() {
 fn legacy_url_helper_aliases_remain_usage_gated_bd_4awsz() {
     for src in [
         "const url = require('url'); console.log('unused')",
-        "const url = require('url'); console.log(url.resolve('a', 'b'))",
+        "const url = require('url'); console.log(url.notThere('a', 'b'))",
         "const url = require('url'); console.log(url['parse']('http://example.com'))",
         "const url = require('url'); url.parse = () => ({}); console.log(url.parse('x'))",
     ] {
@@ -338,4 +338,36 @@ fn legacy_url_helper_aliases_remain_usage_gated_bd_4awsz() {
             "unsupported URL facade possession must retain ambient module denial: {error}"
         );
     }
+}
+
+/// The old url functions follow Node (bd-9vouw.538): the expected lines are
+/// Node v26.15.1's. `url.parse(req.url, true)` is how a Node server reads a
+/// request; it used to throw because the text went to the WHATWG parser.
+#[test]
+fn old_url_functions_follow_node_bd_9vouw_538() {
+    let src = r#"
+        const url = require('url');
+        const request = url.parse('/items/7?tag=a&tag=b&q=x%20y', true);
+        console.log(request.pathname, request.query.q, request.query.tag.length, request.query.tag[1], request.search, request.host, request.slashes);
+        console.log(JSON.stringify(url.parse('http://u:p%40@Example.com:8080/a b?x=1#h')));
+        console.log(url.parse('//h.com/p').pathname, url.parse('//h.com/p', false, true).host, url.parse('').pathname);
+        console.log(url.resolve('/one/two/three', 'four'), url.resolve('http://e.com/a/b', '../c?d'), url.resolve('http://e.com/one', '//h.com/two'));
+        console.log(url.resolveObject('http://e.com/a', 'b').href, url.resolveObject('', 'b'));
+        console.log(url.format({ protocol: 'http', hostname: '::1', port: 80, pathname: 'a?b', query: { x: [1, 2], y: 'z' } }), url.format({ search: 'a#b', hash: 'h' }));
+        const whatwg = new URL('https://u:p@xn--maana-pta.com/x?y#z');
+        console.log(url.format(whatwg), url.format(whatwg, { auth: false, fragment: false, search: false, unicode: true }));
+        const code = (f) => { try { return f(); } catch (e) { return e.name + ' ' + e.code; } };
+        console.log(code(() => url.parse(1)), code(() => url.parse('http://a:b/')), code(() => url.parse('http://%zz@h/')), code(() => url.format(5)), code(() => url.resolve(null, 'a')));
+    "#;
+    let expected = [
+        "/items/7 x y 2 b ?tag=a&tag=b&q=x%20y null null",
+        r##"{"protocol":"http:","slashes":true,"auth":"u:p@","host":"example.com:8080","port":"8080","hostname":"example.com","hash":"#h","search":"?x=1","query":"x=1","pathname":"/a%20b","path":"/a%20b?x=1","href":"http://u:p%40@example.com:8080/a%20b?x=1#h"}"##,
+        "//h.com/p h.com null",
+        "/one/two/four http://e.com/c?d http://h.com/two",
+        "http://e.com/b b",
+        "http://[::1]:80/a%3Fb?x=1&x=2&y=z ?a%23b#h",
+        "https://u:p@xn--maana-pta.com/x?y#z https://mañana.com/x",
+        "TypeError ERR_INVALID_ARG_TYPE TypeError ERR_INVALID_ARG_VALUE URIError undefined TypeError ERR_INVALID_ARG_TYPE TypeError ERR_INVALID_ARG_TYPE",
+    ];
+    assert_eq!(eval_console(src), expected.join("\n"));
 }

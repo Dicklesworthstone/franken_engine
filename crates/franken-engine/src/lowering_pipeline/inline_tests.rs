@@ -17255,7 +17255,7 @@ fn native_process_grant_reaches_nested_unit_bodies_but_never_raw_bindings() {
         "function usage() { return process.argv[1]; }",
         "const name = function () { return process.argv[2]; };",
         "function nested() { return () => process.stdin; }",
-        "class Cli { read() { return process.platform; } }",
+        "class Cli { read() { return process.pid; } }",
         "function flag(arg = process.argv[2]) { return arg; }",
     ] {
         lower_script_with_grant_bd_xewby(source, granted).expect("unit-wide process grant");

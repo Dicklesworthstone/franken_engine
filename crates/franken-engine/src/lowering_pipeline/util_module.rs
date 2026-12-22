@@ -110,6 +110,8 @@ const TIMERS_MODULE_BINDING: &str = "%timers_module";
 const STRING_DECODER_MODULE_BINDING: &str = "%string_decoder_module";
 const READLINE_MODULE_BINDING: &str = "%readline_module";
 const VM_MODULE_BINDING: &str = "%vm_module";
+const TTY_MODULE_BINDING: &str = "%tty_module";
+const PUNYCODE_MODULE_BINDING: &str = "%punycode_module";
 const STREAM_MODULE_BINDING: &str = "%stream_module";
 const STREAM_CONSUMERS_BINDING: &str = "%stream_consumers";
 const WEB_STREAMS_BINDING: &str = "%web_streams";
@@ -128,6 +130,8 @@ enum PureModule {
     StringDecoder,
     Readline,
     Vm,
+    Tty,
+    Punycode,
     Buffer,
     Querystring,
     Zlib,
@@ -149,6 +153,8 @@ impl PureModule {
             Self::StringDecoder => STRING_DECODER_MODULE_BINDING,
             Self::Readline => READLINE_MODULE_BINDING,
             Self::Vm => VM_MODULE_BINDING,
+            Self::Tty => TTY_MODULE_BINDING,
+            Self::Punycode => PUNYCODE_MODULE_BINDING,
             Self::Buffer => BUFFER_MODULE_BINDING,
             Self::Querystring => QUERYSTRING_MODULE_BINDING,
             Self::Zlib => zlib_module::BINDING,
@@ -316,6 +322,35 @@ const VM_SOURCE: &str = r#"(function () {
   };
 })()"#;
 
+/// `tty` (bd-9vouw.538): the engine captures a program's output, so no file
+/// descriptor is ever a terminal. `debug` and supports-color ask at load.
+/// Opening one as a terminal fails with Node's error for a plain file.
+const TTY_SOURCE: &str = r#"(function () {
+  'use strict';
+  function isatty(fd) { return false; }
+  function refuse(fd) {
+    var error;
+    if (fd >> 0 !== fd || fd < 0) {
+      error = new RangeError('"fd" must be a positive integer: ' + String(fd));
+      error.code = 'ERR_INVALID_FD';
+      throw error;
+    }
+    error = new Error('TTY initialization failed: uv_tty_init returned EINVAL (invalid argument)');
+    error.name = 'SystemError';
+    error.code = 'ERR_TTY_INIT_FAILED';
+    error.errno = -22;
+    error.syscall = 'uv_tty_init';
+    throw error;
+  }
+  function ReadStream(fd) { refuse(fd); }
+  function WriteStream(fd) { refuse(fd); }
+  WriteStream.prototype.isTTY = true;
+  return { isatty: isatty, ReadStream: ReadStream, WriteStream: WriteStream };
+})()"#;
+
+/// `punycode` (bd-9vouw.538), which markdown-it and tough-cookie load.
+const PUNYCODE_SOURCE: &str = include_str!("punycode_module.js");
+
 // A private dependency, not an ambient HostCall or a public util property.
 const ASSERT_PLACEHOLDERS: [(&str, &str); 1] = [("__franken_assert_util", MODULE_BINDING)];
 
@@ -370,7 +405,10 @@ fn builtin_require_member(expression: &Expression) -> Option<(PureModule, Option
     let [Expression::StringLiteral(specifier)] = arguments.as_slice() else {
         return None;
     };
-    if *specifier == "util" || *specifier == "node:util" {
+    if ["util", "node:util", "sys", "node:sys"]
+        .iter()
+        .any(|name| *specifier == *name)
+    {
         Some((PureModule::Util, None))
     } else if *specifier == "util/types" || *specifier == "node:util/types" {
         Some((PureModule::Util, Some("types")))
@@ -392,6 +430,10 @@ fn builtin_require_member(expression: &Expression) -> Option<(PureModule, Option
         Some((PureModule::Readline, Some("promises")))
     } else if *specifier == "vm" || *specifier == "node:vm" {
         Some((PureModule::Vm, None))
+    } else if *specifier == "tty" || *specifier == "node:tty" {
+        Some((PureModule::Tty, None))
+    } else if *specifier == "punycode" || *specifier == "node:punycode" {
+        Some((PureModule::Punycode, None))
     } else if *specifier == "buffer" || *specifier == "node:buffer" {
         Some((PureModule::Buffer, None))
     } else if *specifier == "querystring" || *specifier == "node:querystring" {
@@ -538,6 +580,8 @@ const DIAGNOSTICS_CHANNEL_GLOBALS: [&str; 7] = [
 ];
 
 const VM_GLOBALS: [&str; 2] = ["EvalError", "TypeError"];
+const TTY_GLOBALS: [&str; 3] = ["Error", "RangeError", "String"];
+const PUNYCODE_GLOBALS: [&str; 3] = ["Math", "RangeError", "String"];
 
 const BUFFER_GLOBALS: [&str; 5] = ["Blob", "Buffer", "File", "TextDecoder", "process"];
 
@@ -618,6 +662,8 @@ pub(super) fn is_module_binding(name: &str) -> bool {
             | TIMERS_MODULE_BINDING
             | STRING_DECODER_MODULE_BINDING
             | VM_MODULE_BINDING
+            | TTY_MODULE_BINDING
+            | PUNYCODE_MODULE_BINDING
             | READLINE_MODULE_BINDING
             | DIAGNOSTICS_CHANNEL_BINDING
             | STREAM_MODULE_BINDING
@@ -793,6 +839,14 @@ fn native_runtime_wrapper(native: NativeBuiltinModule) -> Option<(&'static str, 
             "module.exports = require('async_hooks');",
             ASYNC_HOOKS_SOURCE.len() + loader_bytes,
         )),
+        NativeBuiltinModule::Tty => Some((
+            "module.exports = require('tty');",
+            TTY_SOURCE.len() + loader_bytes,
+        )),
+        NativeBuiltinModule::Punycode => Some((
+            "module.exports = require('punycode');",
+            PUNYCODE_SOURCE.len() + loader_bytes,
+        )),
         _ => None,
     }
 }
@@ -847,6 +901,7 @@ fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
                 include_str!("native_module_loader.js"),
             ),
             ("path_module.js", include_str!("path_module.js")),
+            ("punycode_module.js", include_str!("punycode_module.js")),
             ("readline_cursor.js", include_str!("readline_cursor.js")),
             ("readline_module.js", include_str!("readline_module.js")),
             ("stream_consumers.js", include_str!("stream_consumers.js")),
@@ -1746,6 +1801,9 @@ fn module_syntax_source(module: PureModule) -> &'static NativeModuleSource {
     static DECODER: NativeModuleSource =
         NativeModuleSource::new("franken:string_decoder", STRING_DECODER_SOURCE);
     static VM: NativeModuleSource = NativeModuleSource::new("franken:vm", VM_SOURCE);
+    static TTY: NativeModuleSource = NativeModuleSource::new("franken:tty", TTY_SOURCE);
+    static PUNYCODE: NativeModuleSource =
+        NativeModuleSource::new("franken:punycode", PUNYCODE_SOURCE);
     static READLINE: NativeModuleSource =
         NativeModuleSource::new("franken:readline", READLINE_SOURCE);
     static DIAGNOSTICS_CHANNEL: NativeModuleSource =
@@ -1771,6 +1829,8 @@ fn module_syntax_source(module: PureModule) -> &'static NativeModuleSource {
         PureModule::DiagnosticsChannel => &DIAGNOSTICS_CHANNEL,
         PureModule::AsyncHooks => &ASYNC_HOOKS,
         PureModule::Vm => &VM,
+        PureModule::Tty => &TTY,
+        PureModule::Punycode => &PUNYCODE,
         PureModule::Buffer => &BUFFER,
         PureModule::Querystring => &QUERYSTRING,
         PureModule::Zlib => &ZLIB,
@@ -1846,6 +1906,8 @@ fn module_source_with_runtime_sources(
         PureModule::DiagnosticsChannel => &DIAGNOSTICS_CHANNEL_GLOBALS,
         PureModule::AsyncHooks => &ASYNC_HOOKS_GLOBALS,
         PureModule::Vm => &VM_GLOBALS,
+        PureModule::Tty => &TTY_GLOBALS,
+        PureModule::Punycode => &PUNYCODE_GLOBALS,
         PureModule::Buffer => &BUFFER_GLOBALS,
         PureModule::Querystring => &[],
         PureModule::Zlib => &zlib_module::GLOBALS,
@@ -2573,6 +2635,8 @@ mod tests {
                 DIAGNOSTICS_CHANNEL_SOURCE,
             ),
             (PureModule::Vm, "franken:vm", VM_SOURCE),
+            (PureModule::Tty, "franken:tty", TTY_SOURCE),
+            (PureModule::Punycode, "franken:punycode", PUNYCODE_SOURCE),
             (PureModule::Buffer, "franken:buffer", BUFFER_SOURCE),
             (
                 PureModule::Querystring,
@@ -2710,16 +2774,23 @@ mod tests {
         assert!(!free.contains("__franken_node_major"), "{free:?}");
     }
 
-    /// VM_SOURCE reads only VM_GLOBALS (bd-9vouw.303), and with all of them
-    /// declared by the program it reads them through `globalThis`: no other
-    /// ambient name, no intrinsic, no HostCall.
+    /// These sources read only their listed globals (bd-9vouw.303,
+    /// bd-9vouw.538), and with all of them declared by the program they read
+    /// them through `globalThis`: no other ambient name, no intrinsic, no
+    /// HostCall.
     #[test]
-    fn vm_source_reads_only_its_globals() {
-        let expected: BTreeSet<String> = VM_GLOBALS.iter().map(|name| name.to_string()).collect();
-        let free = free_names(&mut parse_module_source(PureModule::Vm).expect("parses"));
-        assert_eq!(free, expected);
-        let protected = free_names(&mut module_source(&expected, PureModule::Vm).expect("builds"));
-        assert_eq!(protected, BTreeSet::from(["globalThis".to_string()]));
+    fn plain_sources_read_only_their_globals() {
+        for (module, globals) in [
+            (PureModule::Vm, &VM_GLOBALS[..]),
+            (PureModule::Tty, &TTY_GLOBALS[..]),
+            (PureModule::Punycode, &PUNYCODE_GLOBALS[..]),
+        ] {
+            let expected: BTreeSet<String> = globals.iter().map(|name| name.to_string()).collect();
+            let free = free_names(&mut parse_module_source(module).expect("parses"));
+            assert_eq!(free, expected);
+            let protected = free_names(&mut module_source(&expected, module).expect("builds"));
+            assert_eq!(protected, BTreeSet::from(["globalThis".to_string()]));
+        }
     }
 
     /// Public Buffer loads enter one authenticated retained factory. Its

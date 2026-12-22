@@ -1556,6 +1556,105 @@ console.log(k(() => vm.runInNewContext('1 + 1', {})), k(() => new vm.Script('1')
     );
 }
 
+/// A top-level `var` named after an injected global is the file's own
+/// variable in a CommonJS file and in an ES module (bd-9vouw.539). It read
+/// `undefined`, so `var crypto = require('crypto')` failed at its first use.
+#[test]
+fn top_level_var_may_reuse_the_name_of_a_global_bd_9vouw_539() {
+    let names = [
+        "global",
+        "globalThis",
+        "performance",
+        "process",
+        "crypto",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "setImmediate",
+        "queueMicrotask",
+    ];
+    let mut source: String = names
+        .iter()
+        .map(|name| format!("var {name} = {{ own: '{name}' }};\n"))
+        .collect();
+    source.push_str("function read() { return process.own + crypto.own; }\n");
+    source.push_str(&format!(
+        "console.log([{}].map((value) => value.own).join(), read());\n",
+        names.join(", ")
+    ));
+    let expected = [format!("{} processcrypto", names.join(","))];
+    let root = temp_dir("fe_run_own_var");
+    for file in ["app.cjs", "app.mjs"] {
+        let input = root.join(file);
+        fs::write(&input, &source).expect("write the program");
+        let report = root.join("app.run.json");
+        let output = frankenctl(&[
+            "run",
+            "--input",
+            utf8(&input),
+            "--extension-id",
+            "own-var",
+            "--out",
+            utf8(&report),
+        ]);
+        assert!(output.status.success(), "{file}: {}", stderr_of(&output));
+        assert_eq!(console_messages(&report), expected, "{file}");
+    }
+
+    let lines = run_tree(
+        "fe_run_cjs_var_crypto",
+        &[(
+            "app.js",
+            r#"var crypto = require('crypto');
+var performance = require('perf_hooks').performance;
+function hash(module, text) { return module.createHash('sha256').update(text).digest('hex').slice(0, 8); }
+console.log(crypto.createHash('sha256').update('a').digest('hex').slice(0, 8), hash(crypto, 'a'), typeof performance.now());
+"#,
+        )],
+    );
+    assert_eq!(lines, ["ca978112 ca978112 number"]);
+}
+
+/// `tty` and `punycode` load from a program and from a package
+/// (bd-9vouw.538): `debug` and supports-color need the first, markdown-it the
+/// second. The expected lines are Node v26.15.1's with its output in a pipe.
+/// The package declares its own `Error`, which the module must not see.
+#[test]
+fn require_tty_and_punycode_follow_node_bd_9vouw_538() {
+    let lines = run_tree(
+        "fe_run_cjs_tty_punycode",
+        &[
+            (
+                "app.js",
+                r#"const pkg = require('pkg');
+const tty = require('tty');
+console.log(typeof tty.isatty, tty.isatty(1), tty.isatty('x'), tty.isatty.length, tty.WriteStream.prototype.isTTY, Object.keys(tty).join());
+const code = (f) => { try { f(); return 'ok'; } catch (e) { return [e.name, e.code, e.message].join(' | '); } };
+console.log(code(() => new tty.WriteStream(-1)), '/', code(() => tty.ReadStream('a')));
+console.log(pkg.ascii, pkg.unicode, pkg.tty, tty === require('node:tty'), require('sys') === require('util'));
+"#,
+            ),
+            (
+                "node_modules/pkg/index.js",
+                r#"const { toASCII, toUnicode, ucs2 } = require('punycode');
+const Error = null;
+exports.ascii = toASCII('ma\u00f1ana.com');
+exports.unicode = toUnicode('xn--maana-pta.com') + ucs2.decode('\ud83d\ude00')[0];
+exports.tty = require('node:tty').isatty(2);
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        lines,
+        [
+            "function false false 1 true isatty,ReadStream,WriteStream",
+            "RangeError | ERR_INVALID_FD | \"fd\" must be a positive integer: -1 / RangeError | ERR_INVALID_FD | \"fd\" must be a positive integer: a",
+            "xn--maana-pta.com mañana.com128512 false true true",
+        ]
+    );
+}
+
 /// `bd-dspwz` / `tc::cluster::0012`: in CommonJS wrapper mode, `require('events')`
 /// stays on the real mutable runtime module loader while `require('cluster')`
 /// lowers to the authenticated cluster facade. Honest `require('events').EventEmitter`,

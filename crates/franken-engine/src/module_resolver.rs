@@ -694,6 +694,8 @@ pub enum NativeBuiltinModule {
     ReadlinePromises,
     DiagnosticsChannel,
     AsyncHooks,
+    Tty,
+    Punycode,
     Http,
     Https,
     ChildProcess,
@@ -728,7 +730,8 @@ impl NativeBuiltinModule {
             "path" | "node:path" => Some(Self::Path),
             "path/posix" | "node:path/posix" => Some(Self::PathPosix),
             "path/win32" | "node:path/win32" => Some(Self::PathWin32),
-            "util" | "node:util" => Some(Self::Util),
+            // `sys` is the old name of `util`; Node returns the same object.
+            "util" | "node:util" | "sys" | "node:sys" => Some(Self::Util),
             "util/types" | "node:util/types" => Some(Self::UtilTypes),
             "assert" | "node:assert" => Some(Self::Assert),
             "assert/strict" | "node:assert/strict" => Some(Self::AssertStrict),
@@ -742,6 +745,8 @@ impl NativeBuiltinModule {
             "readline/promises" | "node:readline/promises" => Some(Self::ReadlinePromises),
             "diagnostics_channel" | "node:diagnostics_channel" => Some(Self::DiagnosticsChannel),
             "async_hooks" | "node:async_hooks" => Some(Self::AsyncHooks),
+            "tty" | "node:tty" => Some(Self::Tty),
+            "punycode" | "node:punycode" => Some(Self::Punycode),
             _ => None,
         }
     }
@@ -784,6 +789,8 @@ impl NativeBuiltinModule {
             Self::ReadlinePromises => "node:readline/promises",
             Self::DiagnosticsChannel => "node:diagnostics_channel",
             Self::AsyncHooks => "node:async_hooks",
+            Self::Tty => "node:tty",
+            Self::Punycode => "node:punycode",
         }
     }
 
@@ -6671,6 +6678,8 @@ mod tests {
             "readline/promises",
             "diagnostics_channel",
             "async_hooks",
+            "tty",
+            "punycode",
         ] {
             let builtin = NativeBuiltinModule::from_specifier(name).unwrap();
             assert_eq!(builtin.canonical_specifier(), format!("node:{name}"));

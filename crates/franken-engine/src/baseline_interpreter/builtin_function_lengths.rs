@@ -668,6 +668,8 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("url", "format", 2),
     ("url", "parse", 3),
     ("url", "pathToFileURL", 2),
+    ("url", "resolve", 2),
+    ("url", "resolveObject", 2),
     ("url", "urlToHttpOptions", 1),
 ];
 

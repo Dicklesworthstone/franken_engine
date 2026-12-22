@@ -177,6 +177,17 @@ pub struct StaticError {
 }
 
 impl StaticError {
+    /// The same error in the form in which the parser refuses a program.
+    pub fn into_parse_error(self, source_label: &str) -> crate::parser::ParseError {
+        crate::parser::ParseError {
+            code: crate::parser::ParseErrorCode::InvalidSyntax,
+            message: format!("{} ({})", self.message, self.kind.diagnostic_code()),
+            source_label: source_label.to_string(),
+            span: Some(self.span),
+            witness: None,
+        }
+    }
+
     pub fn new(kind: StaticErrorKind, message: impl Into<String>, span: SourceSpan) -> Self {
         Self {
             kind,
@@ -506,6 +517,25 @@ pub fn analyze(tree: &SyntaxTree) -> StaticAnalysisResult {
     let is_module = tree.goal == ParseGoal::Module;
     let script_strict = is_module || has_ast_use_strict_directive(&tree.body);
     analyze_with_strict_mode(tree, script_strict)
+}
+
+/// The first error that keeps a program from starting. Use of a binding before
+/// its declaration and assignment to a constant are not among them: they throw
+/// when that code runs. `commonjs` is the body of a CommonJS module, where a
+/// top-level `return` is valid.
+pub fn first_early_error(
+    tree: &SyntaxTree,
+    script_strict: bool,
+    commonjs: bool,
+) -> Option<StaticError> {
+    analyze_with_strict_mode(tree, script_strict)
+        .errors
+        .into_iter()
+        .find(|error| match error.kind {
+            StaticErrorKind::TemporalDeadZone | StaticErrorKind::AssignmentToConst => false,
+            StaticErrorKind::ReturnOutsideFunction => !commonjs,
+            _ => true,
+        })
 }
 
 /// Run static-semantic analysis with explicit top-level strictness (e.g. from

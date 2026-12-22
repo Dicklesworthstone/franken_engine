@@ -210,6 +210,18 @@ fn parse_non_string_input_yields_empty_object() {
     assert_eq!(eval_console(src), "0\n0");
 }
 
+/// A key such as `hasOwnProperty` is data, never an inherited method
+/// (bd-9vouw.538). The lines are Node v26.15.1's.
+#[test]
+fn parsed_query_has_no_prototype_bd_9vouw_538() {
+    let src = r#"
+        const qs = require('querystring');
+        const query = qs.parse('hasOwnProperty=1');
+        console.log(Object.getPrototypeOf(query), query.hasOwnProperty, query.toString, 'valueOf' in query);
+    "#;
+    assert_eq!(eval_console(src), "null 1 undefined false");
+}
+
 #[test]
 fn parse_falsy_sep_and_eq_use_defaults() {
     // bun: parse('a=1', '', '') is { a: '1' } — falsy sep/eq fall back to

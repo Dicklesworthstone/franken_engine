@@ -1568,6 +1568,64 @@ fn parenthesized_update_operands_must_be_references() {
     }
 }
 
+// `++` and `--` are one token. When their operand was no target they were
+// read again as two signs, and `---a` ran as `-(-(-a))` (bd-hx8gb).
+#[test]
+fn update_tokens_are_never_two_signs() {
+    let parser = CanonicalEs2020Parser;
+    for source in [
+        "++-a;",
+        "++ -a;",
+        "--+a;",
+        "+++a;",
+        "---a;",
+        "++!a;",
+        "++~a;",
+        "++typeof a;",
+        "++ ++a;",
+        "-- --a;",
+        "++ --a;",
+        "-- ++a;",
+        "++a++;",
+        "--a--;",
+        "++a--;",
+        "++a.b++;",
+        "x = ++-a;",
+        "f(---a);",
+        "-++-a;",
+    ] {
+        let err = parser
+            .parse(source, ParseGoal::Script)
+            .expect_err(&format!("`{source}` must be a SyntaxError"));
+        assert_eq!(err.code, ParseErrorCode::InvalidSyntax, "`{source}`");
+    }
+    for source in [
+        "- -a;",
+        "+ +a;",
+        "- --a;",
+        "+ ++a;",
+        "-(-a);",
+        "- + -a;",
+        "a - --b;",
+        "a+++b;",
+        "a++ + ++b;",
+        "a - -b;",
+        "2 ** -a;",
+        "++a ** 2;",
+        "!a++;",
+        "-a++;",
+        "++a.b;",
+        "++a[0];",
+        "++f().x;",
+        "++undefined;",
+        "--undefined;",
+    ] {
+        parser
+            .parse(source, ParseGoal::Script)
+            .unwrap_or_else(|err| panic!("`{source}` must parse: {}", err.message));
+    }
+}
+
 // bd-9vouw.450: a class field's initializer gets no semicolon before a
 // `*` on the next line, nor before another element on its own line.
 #[test]
@@ -8232,6 +8290,25 @@ fn merge_logical_lines_continues_dangling_assignment_and_binary_operator() {
         lines[0].text,
         "const uidProbeAvailable = typeof process.getuid === \"function\" || typeof process.geteuid === \"function\";"
     );
+}
+
+#[test]
+fn merge_logical_lines_continues_after_a_unary_operator() {
+    for (source, merged) in [
+        ("x = !\na;\nnext;", "x = ! a;"),
+        ("x = ~\na;\nnext;", "x = ~ a;"),
+        ("x = !!\na;\nnext;", "x = !! a;"),
+        ("x = a &&\n!\nb;\nnext;", "x = a && ! b;"),
+    ] {
+        let lines = merge_logical_lines(source);
+        assert_eq!(lines.len(), 2, "{source:?}");
+        assert_eq!(lines[0].text, merged, "{source:?}");
+        assert_eq!(lines[1].text, "next;", "{source:?}");
+    }
+    // The last character of a literal is no operator.
+    for source in ["x = '!'\nnext;", "x = `~`\nnext;", "x = /!/\nnext;"] {
+        assert_eq!(merge_logical_lines(source).len(), 2, "{source:?}");
+    }
 }
 
 #[test]

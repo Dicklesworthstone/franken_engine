@@ -49,7 +49,10 @@ use crate::ast::{
     ParseGoal, SourceSpan, Statement, UnaryOperator, VariableDeclarationKind,
     annex_b_function_var_copy, statement_without_labels,
 };
-use crate::capability::{APPLY_HOSTCALL_TARGET_PREFIX, hostcall_result_contract};
+use crate::capability::{
+    APPLY_HOSTCALL_TARGET_PREFIX, ENV_MODE_HAS_CAPABILITY, ENV_MODE_READ_CAPABILITY,
+    ENVIRONMENT_MODE_NAMES, hostcall_result_contract,
+};
 use crate::effect_set::{EffectKind, EffectSet};
 use crate::flow_lattice::{
     Clearance, DeclassificationObligation, FlowCheckResult as LatticeFlowCheckResult,
@@ -10259,11 +10262,12 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
     // parameter or an import is its own, not the runtime global: routing it
     // made a top-level block's `{ const performance = 'x'; }` overwrite the
     // injected global (`typeof performance` was then "string" after the
-    // block). Only a `var` or implicit binding of the name is routed. An
-    // implicit binding (a bare `process`) is recorded as a `let` too, but
-    // no declaration stores to it (`let x = v`, even in a block, lowers to a
-    // StoreBinding; an assignment to a bare name is an AssignOp). Treating
-    // it as declared read `process` from an unset register (bd-9vouw.130).
+    // block). Only a script's `var`, which is a property of the global object,
+    // or an implicit binding of the name is routed. An implicit binding (a
+    // bare `process`) is recorded as a `let` too, but no declaration stores
+    // to it (`let x = v`, even in a block, lowers to a StoreBinding; an
+    // assignment to a bare name is an AssignOp). Treating it as declared
+    // read `process` from an unset register (bd-9vouw.130).
     let declared_binding_ids: BTreeSet<BindingId> = ir2
         .ops
         .iter()
@@ -10302,7 +10306,9 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                 | BindingKind::Import,
             ) => true,
             Some(BindingKind::Let) => declared_binding_ids.contains(binding_id),
-            Some(BindingKind::Var) | None => false,
+            // `var crypto = require('crypto')` in a module (bd-9vouw.539).
+            Some(BindingKind::Var) => script_scope.is_none(),
+            None => false,
         };
         if !declared {
             scoped_runtime_binding_ids.insert(*binding_id);
@@ -17232,6 +17238,13 @@ fn lower_typeof_operand_suppressing_ambient(
         });
         return Ok(true);
     }
+    if let Some(capability) = untrusted_fixed_process_member(argument, binding_lookup) {
+        ops.push(Ir1Op::HostCall {
+            capability: capability.to_string(),
+            arg_count: 0,
+        });
+        return Ok(true);
+    }
     if let Expression::Identifier(name) = argument
         && let Some(value) = unshadowed_global_value(binding_lookup, name)
     {
@@ -17605,6 +17618,39 @@ fn is_unshadowed_dynamic_function_callee(
         }
         _ => None,
     }
+}
+
+/// `value.constructor(...)`, called without `new`, compiles its arguments if
+/// `value` is a function, as in `[].map.constructor(text)`. Literals that are
+/// no function are exempt. So is a variable: what it holds is not known here,
+/// and objects with a method of this name exist (kbhh6.3).
+fn is_constructor_call_of_possible_function(callee: &Expression) -> bool {
+    let (Expression::Member {
+        object,
+        property,
+        computed,
+        ..
+    }
+    | Expression::OptionalMember {
+        object,
+        property,
+        computed,
+        ..
+    }) = callee
+    else {
+        return false;
+    };
+    static_member_property_name(property, *computed).as_deref() == Some("constructor")
+        && !matches!(
+            object.as_ref(),
+            Expression::Identifier(_)
+                | Expression::ArrayLiteral(_)
+                | Expression::StringLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::TemplateLiteral { .. }
+                | Expression::RegExpLiteral { .. }
+        )
 }
 
 fn check_member_ambient_authority_violation(
@@ -19460,6 +19506,19 @@ fn lower_expression_to_ir1(
     Ok(())
 }
 
+/// `process.platform` and the other engine-fixed members, for a unit without
+/// the trusted process-shape grant. A trusted eval reads the realm's own
+/// process object instead.
+fn untrusted_fixed_process_member(
+    expression: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    if binding_lookup.contains_key(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL) {
+        return None;
+    }
+    fixed_process_member_capability(expression, binding_lookup)
+}
+
 /// The literal dot access on the ambient binding. Local parameters and
 /// computed lookups go through ordinary expression lowering.
 fn is_environment_object(
@@ -19514,6 +19573,11 @@ fn try_lower_environment_read_to_ir1(
     };
     let Some(name) = name else {
         return false;
+    };
+    let capability = match capability {
+        _ if !ENVIRONMENT_MODE_NAMES.contains(&name) => capability,
+        "env:has" => ENV_MODE_HAS_CAPABILITY,
+        _ => ENV_MODE_READ_CAPABILITY,
     };
     ops.push(Ir1Op::LoadLiteral {
         value: Ir1Literal::String(name.into()),
@@ -21088,7 +21152,9 @@ fn lower_expression_to_ir1_inner(
             }
             if binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
                 && let Some(accessor) =
-                    is_unshadowed_dynamic_function_callee(callee, binding_lookup)
+                    is_unshadowed_dynamic_function_callee(callee, binding_lookup).or_else(|| {
+                        is_constructor_call_of_possible_function(callee).then_some(".constructor()")
+                    })
                 && let Err(caller_profile) =
                     check_ambient_authority_allowed(EffectKind::Eval, root_scope_id, binding_lookup)
             {
@@ -22604,6 +22670,13 @@ fn lower_expression_to_ir1_inner(
             computed,
             span,
         } => {
+            if let Some(capability) = untrusted_fixed_process_member(expression, binding_lookup) {
+                ops.push(Ir1Op::HostCall {
+                    capability: capability.to_string(),
+                    arg_count: 0,
+                });
+                return Ok(());
+            }
             // Read the inert intrinsic's metadata through the same GetProperty
             // path as a saved reference to it. Do not fold these to constants:
             // the guest may have changed a descriptor on that function. Calls

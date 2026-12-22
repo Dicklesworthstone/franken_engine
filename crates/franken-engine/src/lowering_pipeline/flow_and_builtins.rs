@@ -733,6 +733,8 @@ pub(super) fn url_method_capability(method: &str) -> Option<&'static str> {
         "urlToHttpOptions" => Some("builtin:UrlToHttpOptions"),
         "format" => Some("builtin:UrlFormat"),
         "parse" => Some("builtin:UrlParse"),
+        "resolve" => Some("builtin:UrlResolve"),
+        "resolveObject" => Some("builtin:UrlResolveObject"),
         _ => None,
     }
 }
@@ -8493,6 +8495,24 @@ pub(super) fn process_builtin_call_capability(
     }
 }
 
+/// The `process` members whose value the engine fixes itself: the constants
+/// `os.platform()` and `os.arch()` already return to every program, and the
+/// Node major whose built-ins it implements (bd-9vouw.200). None describes the
+/// host, so reading one needs no more authority than those `os` calls. `argv`,
+/// `pid`, `execPath` and `title` come from the embedder and stay gated.
+pub(super) fn fixed_process_member_capability(
+    expression: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    match unshadowed_process_member(expression, binding_lookup)? {
+        "platform" => Some("builtin:OsPlatform"),
+        "arch" => Some("builtin:OsArch"),
+        "version" => Some("builtin:ProcessVersion"),
+        "versions" => Some("builtin:ProcessVersions"),
+        _ => None,
+    }
+}
+
 /// `process.nextTick` read as a value (bd-9vouw.186): the engine's next-tick
 /// scheduler as a first-class function, the same hostcall the call shape
 /// lowers to. Libraries probe and keep it (`typeof process.nextTick ===
@@ -11946,6 +11966,8 @@ pub(super) fn hostcall_exception_is_operand_derived(
         | "builtin:Url"
         | "builtin:UrlFileUrlToPath"
         | "builtin:UrlParse"
+        | "builtin:UrlResolve"
+        | "builtin:UrlResolveObject"
         | "builtin:UrlResolveObjectUrl" => inputs
             .iter()
             .all(|value| value.shape == FlowValueShape::Primitive),
@@ -15789,6 +15811,8 @@ impl ScalarFlowGraph {
                     capability.as_str(),
                     "random_read"
                         | "env:read"
+                        | crate::capability::ENV_MODE_READ_CAPABILITY
+                        | crate::capability::ENV_MODE_HAS_CAPABILITY
                         | "console:log"
                         | "console:error"
                         | "console:warn"
@@ -17044,6 +17068,14 @@ pub(crate) fn sink_clearance_from_capability(capability: &str) -> Label {
     // still check their own boundaries. A high captured callback is not itself
     // disclosed merely by creating a Proxy. No future name inherits this rule.
     if matches!(capability, "builtin:Proxy" | "builtin:ProxyRevocable") {
+        return Label::TopSecret;
+    }
+    // Answering "not set" to a fixed name asks the host nothing. With the
+    // env_read grant the runtime checks the env:read boundary instead.
+    if matches!(
+        capability,
+        crate::capability::ENV_MODE_READ_CAPABILITY | crate::capability::ENV_MODE_HAS_CAPABILITY
+    ) {
         return Label::TopSecret;
     }
     // Authenticated builtin prototype membership is internal observation, not

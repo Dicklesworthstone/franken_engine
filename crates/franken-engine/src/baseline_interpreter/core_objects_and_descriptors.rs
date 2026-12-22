@@ -2017,175 +2017,6 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn legacy_url_format_object_property(
-        &self,
-        object_id: ObjectId,
-        key: &str,
-    ) -> String {
-        match self
-            .heap
-            .get(object_id.0 as usize)
-            .and_then(|object| object.properties.get(key).cloned())
-        {
-            None | Some(Value::Undefined) | Some(Value::Null) => String::new(),
-            Some(Value::Str(value)) => value.to_string(),
-            Some(other) => self.value_to_string(&other),
-        }
-    }
-
-    pub(super) fn legacy_url_format(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
-        let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        if let Value::Str(input) = value {
-            self.check_temporary_memory_budget(Self::url_parse_working_upper_bound(
-                Self::estimate_js_string_bytes(&input),
-                0,
-            ))?;
-            let parsed = self.parse_whatwg_url(&input, None)?;
-            let href = parsed.as_str().to_string();
-            self.check_temporary_memory_budget(Self::estimate_string_bytes(&href))?;
-            return Ok(Value::str(href));
-        }
-        let Value::Object(object_id) = value else {
-            return Err(self.throw_legacy_url_type_error(
-                "ERR_INVALID_ARG_TYPE",
-                format!(
-                    "The urlObject argument must be of type object or string. Received {}",
-                    value.type_name()
-                ),
-            ));
-        };
-        if let Some(href_bytes) = self
-            .url_objects
-            .get(&object_id)
-            .map(|state| Self::estimate_string_bytes(&state.href))
-        {
-            self.check_temporary_memory_budget(href_bytes)?;
-            return Ok(Value::str(
-                self.url_objects
-                    .get(&object_id)
-                    .expect("URL object was authenticated before allocation preflight")
-                    .href
-                    .clone(),
-            ));
-        }
-        let object_working_bound = self
-            .heap
-            .get(object_id.0 as usize)
-            .map(Self::estimate_heap_object_bytes)
-            .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?
-            .saturating_mul(3)
-            .saturating_add(256);
-        self.check_temporary_memory_budget(object_working_bound)?;
-
-        let protocol = self.legacy_url_format_object_property(object_id, "protocol");
-        let mut host = self.legacy_url_format_object_property(object_id, "host");
-        if host.is_empty() {
-            host = self.legacy_url_format_object_property(object_id, "hostname");
-            let port = self.legacy_url_format_object_property(object_id, "port");
-            if !host.is_empty() && !port.is_empty() {
-                host.push(':');
-                host.push_str(&port);
-            }
-        }
-        let mut pathname = self.legacy_url_format_object_property(object_id, "pathname");
-        let mut search = self.legacy_url_format_object_property(object_id, "search");
-        let mut hash = self.legacy_url_format_object_property(object_id, "hash");
-        let working_bytes = [
-            protocol.len(),
-            host.len(),
-            pathname.len(),
-            search.len(),
-            hash.len(),
-        ]
-        .into_iter()
-        .fold(64_u64, |total, len| {
-            total.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
-        })
-        .saturating_mul(3);
-        self.check_temporary_memory_budget(working_bytes)?;
-
-        let mut formatted = String::new();
-        if !protocol.is_empty() {
-            formatted.push_str(protocol.trim_end_matches(':'));
-            formatted.push(':');
-        }
-        if !host.is_empty() {
-            formatted.push_str("//");
-            formatted.push_str(&host);
-            if !pathname.is_empty() && !pathname.starts_with('/') {
-                pathname.insert(0, '/');
-            }
-        }
-        formatted.push_str(&pathname);
-        if !search.is_empty() {
-            if !search.starts_with('?') {
-                search.insert(0, '?');
-            }
-            formatted.push_str(&search);
-        }
-        if !hash.is_empty() {
-            if !hash.starts_with('#') {
-                hash.insert(0, '#');
-            }
-            formatted.push_str(&hash);
-        }
-        Ok(Value::str(formatted))
-    }
-
-    pub(super) fn legacy_url_parse(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
-        let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let Value::Str(input) = value else {
-            return Err(self.throw_legacy_url_type_error(
-                "ERR_INVALID_ARG_TYPE",
-                format!(
-                    "The url argument must be of type string. Received {}",
-                    value.type_name()
-                ),
-            ));
-        };
-        self.check_temporary_memory_budget(Self::url_parse_working_upper_bound(
-            Self::estimate_js_string_bytes(&input),
-            0,
-        ))?;
-        let parsed = self.parse_whatwg_url(&input, None)?;
-        let protocol = format!("{}:", parsed.scheme());
-        let hostname = parsed.host_str().unwrap_or_default().to_string();
-        let port = parsed.port().map(|port| port.to_string());
-        let host = port
-            .as_ref()
-            .map(|port| format!("{hostname}:{port}"))
-            .unwrap_or_else(|| hostname.clone());
-        let pathname = parsed.path().to_string();
-        let search = parsed.query().map(|query| format!("?{query}"));
-        let hash = parsed.fragment().map(|fragment| format!("#{fragment}"));
-        let path = format!("{}{}", pathname, search.as_deref().unwrap_or_default());
-        let href = parsed.as_str().to_string();
-        let auth = if parsed.username().is_empty() {
-            Value::Null
-        } else {
-            let mut auth = parsed.username().to_string();
-            if let Some(password) = parsed.password() {
-                auth.push(':');
-                auth.push_str(password);
-            }
-            Value::str(auth)
-        };
-        let object_id = self.alloc_object_with_properties(&[
-            ("protocol", Value::str(protocol)),
-            ("slashes", Value::Bool(true)),
-            ("auth", auth),
-            ("host", Value::str(host)),
-            ("port", port.map(Value::str).unwrap_or(Value::Null)),
-            ("hostname", Value::str(hostname)),
-            ("hash", hash.map(Value::str).unwrap_or(Value::Null)),
-            ("search", search.map(Value::str).unwrap_or(Value::Null)),
-            ("pathname", Value::str(pathname)),
-            ("path", Value::str(path)),
-            ("href", Value::str(href)),
-        ])?;
-        Ok(Value::Object(object_id))
-    }
-
     pub(super) fn url_pairs(parsed: &Url) -> Vec<(String, String)> {
         parsed.query_pairs().into_owned().collect()
     }
@@ -5905,6 +5736,20 @@ impl InterpreterCore {
     /// Read a bounded, explicit snapshot value through the same provider and
     /// effect journal as every other host read. Missing provider authority is
     /// an error, never a fabricated absent variable.
+    /// The environment read that a mode switch runs as under the `env_read`
+    /// grant; `None` for any other tag and without the grant.
+    pub(super) fn granted_environment_read(&self, capability: &str) -> Option<CapabilityTag> {
+        let tag = match capability {
+            crate::capability::ENV_MODE_READ_CAPABILITY => "env:read",
+            crate::capability::ENV_MODE_HAS_CAPABILITY => "env:has",
+            _ => return None,
+        };
+        self.config
+            .granted_capabilities
+            .contains(&RuntimeCapability::EnvRead)
+            .then(|| CapabilityTag(tag.to_string()))
+    }
+
     pub(super) fn dispatch_environment_hostcall(
         &mut self,
         capability: &str,
@@ -9302,9 +9147,13 @@ impl InterpreterCore {
             Some(HostcallDispatchBinding::ClientRequest) => {
                 self.dispatch_client_request_create(delegated_args)
             }
-            Some(HostcallDispatchBinding::HostIo) => self
-                .check_host_io_confidentiality(cap, delegated_args)
-                .and_then(|()| {
+            Some(HostcallDispatchBinding::HostIo) => {
+                let checked = if self.decided_per_request(cap) {
+                    Ok(())
+                } else {
+                    self.check_host_io_confidentiality(cap, delegated_args)
+                };
+                checked.and_then(|()| {
                     if cap == crate::capability::FS_READ_PROMISE_CAPABILITY {
                         self.dispatch_fs_promise_read(delegated_args)
                     } else if matches!(cap, "net:fetch" | "net.fetch") {
@@ -9312,7 +9161,8 @@ impl InterpreterCore {
                     } else {
                         self.dispatch_host_io_hostcall(cap, delegated_args)
                     }
-                }),
+                })
+            }
             Some(HostcallDispatchBinding::Internal) => Ok(Value::Undefined),
             Some(HostcallDispatchBinding::DeterministicNoop) => {
                 if !cap.starts_with("declassify.") && !cap.starts_with("declassify:") {
@@ -9941,6 +9791,29 @@ impl InterpreterCore {
     /// disables the limit (Node's `--pairs === 0` countdown never reaches 0
     /// for those); a non-number `maxKeys` (or no/non-object options) keeps the
     /// default. Own-property read only, like the other options bags.
+    pub(super) fn qs_parse_object(
+        &mut self,
+        input: &str,
+        sep: &str,
+        eq: &str,
+        max_pairs: Option<u64>,
+    ) -> Result<Value, InterpreterError> {
+        // Node returns a null-prototype object. Single-value keys are
+        // scalars, repeated keys are real engine arrays.
+        let object_id = self.alloc_object_with_properties(&[])?;
+        self.store_prototype_link(object_id, None);
+        for (key, values) in node_qs_parse(input, sep, eq, max_pairs) {
+            let value = if values.len() == 1 {
+                Value::str(values.into_iter().next().unwrap_or_default())
+            } else {
+                let elements: Vec<Value> = values.into_iter().map(Value::str).collect();
+                Value::Object(self.alloc_array_from_values(&elements)?)
+            };
+            self.set_object_property(object_id, key, value)?;
+        }
+        Ok(Value::Object(object_id))
+    }
+
     pub(super) fn qs_max_pairs_arg(
         &self,
         args: RegRange,
@@ -11225,9 +11098,11 @@ impl InterpreterCore {
             | "builtin:UrlPathToFileUrl"
             | "builtin:UrlDomainToAscii"
             | "builtin:UrlDomainToUnicode"
-            | "builtin:UrlToHttpOptions" => self.node_url_conversion(module, cap, args),
-            "builtin:UrlFormat" => self.legacy_url_format(args),
-            "builtin:UrlParse" => self.legacy_url_parse(args),
+            | "builtin:UrlToHttpOptions"
+            | "builtin:UrlFormat"
+            | "builtin:UrlParse"
+            | "builtin:UrlResolve"
+            | "builtin:UrlResolveObject" => self.node_url_conversion(module, cap, args),
             "builtin:UrlResolveObjectUrl" => self.buffer_resolve_object_url(module, args),
             "builtin:ClusterFacade" => {
                 if args.count != 0 {
@@ -13178,21 +13053,7 @@ impl InterpreterCore {
                 let sep = self.qs_separator_arg(args, 1, "&")?;
                 let eq = self.qs_separator_arg(args, 2, "=")?;
                 let max_pairs = self.qs_max_pairs_arg(args, 3)?;
-                let entries = node_qs_parse(input.as_ref(), &sep, &eq, max_pairs);
-                // Node returns a null-prototype object; engine objects already
-                // allocate without a prototype. Single-value keys are scalars,
-                // repeated keys are real engine arrays.
-                let object_id = self.alloc_object_with_properties(&[])?;
-                for (key, values) in entries {
-                    let value = if values.len() == 1 {
-                        Value::str(values.into_iter().next().unwrap_or_default())
-                    } else {
-                        let elements: Vec<Value> = values.into_iter().map(Value::str).collect();
-                        Value::Object(self.alloc_array_from_values(&elements)?)
-                    };
-                    self.set_object_property(object_id, key, value)?;
-                }
-                Ok(Value::Object(object_id))
+                self.qs_parse_object(input.as_ref(), &sep, &eq, max_pairs)
             }
             "builtin:QuerystringStringify" => {
                 let sep = self.qs_separator_arg(args, 1, "&")?;
@@ -13243,6 +13104,18 @@ impl InterpreterCore {
             // host. getPriority/setPriority validate arguments like Node
             // (TypeError ERR_INVALID_ARG_TYPE / RangeError ERR_OUT_OF_RANGE,
             // both JS-catchable) and then return fixed/no-op results.
+            // `process.version` and `process.versions` name the Node major
+            // whose built-ins this run has, never an installed Node.
+            "builtin:ProcessVersion" => Ok(Value::str(format!(
+                "v{}.0.0",
+                self.config.node_builtins.major()
+            ))),
+            "builtin:ProcessVersions" => {
+                let node = Value::str(format!("{}.0.0", self.config.node_builtins.major()));
+                Ok(Value::Object(
+                    self.alloc_object_with_properties(&[("node", node)])?,
+                ))
+            }
             "builtin:OsPlatform" => Ok(Value::str(NODE_OS_PLATFORM)),
             "builtin:OsArch" => Ok(Value::str(NODE_OS_ARCH)),
             "builtin:OsType" => Ok(Value::str("Linux")),

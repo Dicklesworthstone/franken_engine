@@ -418,6 +418,31 @@ pub const UTIL_PROCESS_EXEC_ARGV_CAPABILITY: &str = "builtin:UtilProcessExecArgv
 /// provider. Like the argument getters, each read checks the live shape grant.
 pub const PROCESS_STDIN_CAPABILITY: &str = "builtin:ProcessStdin";
 
+/// Reads of the environment names in [`ENVIRONMENT_MODE_NAMES`]. With the
+/// `env_read` grant the interpreter runs them as `env:read` and `env:has`:
+/// same gate, same evidence, same Secret result. Without it the name reads as
+/// not set, as in a process started with an empty environment, and nothing is
+/// asked of the host.
+pub const ENV_MODE_READ_CAPABILITY: &str = "env:mode_read";
+pub const ENV_MODE_HAS_CAPABILITY: &str = "env:mode_has";
+
+/// Conventional switches that select how a program behaves or prints. Unset
+/// is a documented state of each, so a library that tests one while it loads
+/// needs no authority to learn that nobody set it. A name that can hold data
+/// (`HOME`, `API_KEY`) must not be added: reading it stays an explicit
+/// `env_read` denial instead of a silent `undefined`.
+pub const ENVIRONMENT_MODE_NAMES: [&str; 9] = [
+    "CI",
+    "COLORTERM",
+    "DEBUG",
+    "FORCE_COLOR",
+    "NODE_DEBUG",
+    "NODE_DISABLE_COLORS",
+    "NODE_ENV",
+    "NO_COLOR",
+    "TERM",
+];
+
 /// Resolve one exact HostCall tag to its authority, IFC result contract, and
 /// production dispatcher. Unknown tags return `None`, which makes both the
 /// capability gate and provenance analysis fail high.
@@ -480,6 +505,11 @@ pub fn hostcall_registry_row(tag: &str) -> Option<HostcallRegistryRow<'_>> {
             result_contract_for_authority(RuntimeCapability::EnvRead),
             HostcallDispatchBinding::HostIo,
         ),
+        ENV_MODE_READ_CAPABILITY | ENV_MODE_HAS_CAPABILITY => (
+            None,
+            HostcallResultContract::JoinInputs,
+            HostcallDispatchBinding::HostIo,
+        ),
         UTIL_PROCESS_ARGV_CAPABILITY | UTIL_PROCESS_EXEC_ARGV_CAPABILITY => (
             Some(RuntimeCapability::Builtin),
             HostcallResultContract::SourceFloor(Label::Internal),
@@ -500,14 +530,15 @@ pub fn hostcall_registry_row(tag: &str) -> Option<HostcallRegistryRow<'_>> {
             HostcallResultContract::JoinInputs,
             HostcallDispatchBinding::ClientRequest,
         ),
-        "builtin:HttpRequest" | "builtin:HttpsRequest" => (
+        // `get` ends the request at once but returns the same local handle.
+        // What the network answers is labelled where it is delivered.
+        "builtin:HttpRequest" | "builtin:HttpsRequest" | "builtin:HttpGet"
+        | "builtin:HttpsGet" => (
             Some(RuntimeCapability::NetworkEgress),
             HostcallResultContract::JoinInputs,
             HostcallDispatchBinding::Builtin,
         ),
-        "builtin:HttpCreateServer"
-        | "builtin:HttpGet"
-        | "builtin:HttpsGet" => (
+        "builtin:HttpCreateServer" => (
             Some(RuntimeCapability::NetworkEgress),
             result_contract_for_authority(RuntimeCapability::NetworkEgress),
             HostcallDispatchBinding::Builtin,
@@ -2526,6 +2557,8 @@ mod tests {
             "net:client_request",
             "builtin:HttpRequest",
             "builtin:HttpsRequest",
+            "builtin:HttpGet",
+            "builtin:HttpsGet",
         ] {
             assert_eq!(
                 RuntimeCapability::from_tag_str(tag),

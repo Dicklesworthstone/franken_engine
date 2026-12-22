@@ -14,7 +14,7 @@ use frankenengine_engine::authority_footprint::{
 use frankenengine_engine::baseline_interpreter::{
     InterpreterConfig, InterpreterCore, InterpreterError, Value,
 };
-use frankenengine_engine::capability::RuntimeCapability;
+use frankenengine_engine::capability::{ENVIRONMENT_MODE_NAMES, RuntimeCapability};
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt as _,
     OrchestratorConfig, OrchestratorError, OrchestratorResult,
@@ -382,12 +382,12 @@ fn environment_conditions_preserve_short_circuit_order_and_named_host_calls() {
 #[test]
 fn environment_reads_require_runtime_capability_and_explicit_provider_bd_omckp() {
     for source in [
-        "process.env.NODE_ENV;",
-        "process.env['NODE_ENV'];",
-        "'NODE_ENV' in process.env;",
-        "if (process.env && process.env.NODE_ENV) {}",
-        "if (process.env && 'NODE_ENV' in process.env) {}",
-        "process.env ? process.env.NODE_ENV : undefined;",
+        "process.env.PRIVATE_KEY;",
+        "process.env['PRIVATE_KEY'];",
+        "'PRIVATE_KEY' in process.env;",
+        "if (process.env && process.env.PRIVATE_KEY) {}",
+        "if (process.env && 'PRIVATE_KEY' in process.env) {}",
+        "process.env ? process.env.PRIVATE_KEY : undefined;",
     ] {
         let provider = CountedProvider::snapshot();
         let error = execute(
@@ -419,6 +419,189 @@ fn environment_reads_require_runtime_capability_and_explicit_provider_bd_omckp()
         OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
             if capability == "env_read"
     ));
+}
+
+/// Libraries test switches such as NODE_ENV while they load. Without the
+/// grant they learn only that nobody set them, whatever the host holds.
+#[test]
+fn mode_switches_read_as_not_set_without_the_env_read_grant_bd_9vouw_200() {
+    let mut cases: Vec<(String, &str)> = ENVIRONMENT_MODE_NAMES
+        .iter()
+        .flat_map(|name| {
+            [
+                (format!("process.env.{name};"), "undefined"),
+                (format!("process.env['{name}'];"), "undefined"),
+                (format!("'{name}' in process.env;"), "false"),
+            ]
+        })
+        .collect();
+    cases.extend(
+        [
+            ("typeof process.env.NODE_ENV;", "undefined"),
+            (
+                "process.env.NODE_ENV === 'production' ? 'min' : 'development';",
+                "development",
+            ),
+            (
+                "let build; if (process.env.NODE_ENV === 'production') { build = 1; }
+                 else { build = 2; } build;",
+                "2",
+            ),
+            (
+                "typeof process === 'object' && process.env && process.env.NODE_DEBUG &&
+                 /\\bsemver\\b/i.test(process.env.NODE_DEBUG) ? 1 : 0;",
+                "0",
+            ),
+        ]
+        .map(|(source, expected)| (source.to_string(), expected)),
+    );
+    for (source, expected) in cases {
+        let provider = CountedProvider::snapshot();
+        let result = execute(
+            &source,
+            false,
+            provider.clone(),
+            Arc::new(InMemoryHostIoTranscript::recording()),
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(result.execution_value, expected, "{source}");
+        assert_eq!(result.completion_label, Label::Public, "{source}");
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 0, "{source}");
+        assert!(result.host_effect_transcript.is_empty(), "{source}");
+    }
+
+    // Any other name can hold data, so its absence is never invented.
+    for name in ["HOME", "PATH", "node_env", "NODE_ENV_FILE", "DEBUG_TOKEN"] {
+        let provider = CountedProvider::snapshot();
+        let error = execute(
+            &format!("process.env.{name};"),
+            false,
+            provider.clone(),
+            Arc::new(InMemoryHostIoTranscript::recording()),
+        )
+        .expect_err("a name outside the switches needs the grant");
+        assert!(
+            matches!(
+                error.primary_error(),
+                OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                    if capability == "env_read"
+            ),
+            "{name}: {error:?}"
+        );
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+    }
+
+    let report = analyze_authority_footprint(
+        "if (process.env.NODE_ENV === 'production') { console.log('min'); }",
+        "mode-switch.js",
+        ParseGoal::Script,
+    );
+    assert_eq!(report.outcome(), CheckOutcome::Clean, "{report:?}");
+    assert!(
+        report
+            .required_capabilities
+            .iter()
+            .all(|requirement| requirement.capability != Some(RuntimeCapability::EnvRead)),
+        "{report:?}"
+    );
+}
+
+/// The compiler no longer refuses these flows, because it cannot know the
+/// grant. With it the value is Secret, so the run must stop at the sink.
+#[test]
+fn a_granted_mode_switch_cannot_reach_the_console_bd_9vouw_200() {
+    for source in [
+        "console.log(process.env.NODE_ENV);",
+        "console.log('NODE_ENV' in process.env);",
+        "if (process.env.NODE_ENV === 'production') { console.log('min'); }",
+        "const seen = {}; seen[process.env.NODE_ENV] = 1; console.log(Object.keys(seen)[0]);",
+        "function mode() { return process.env.NODE_ENV; } console.log(mode().length);",
+    ] {
+        let provider = CountedProvider::snapshot();
+        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+        orchestrator.set_host_io(
+            provider.clone(),
+            Some(Arc::new(InMemoryHostIoTranscript::recording())),
+        );
+        let error = orchestrator
+            .execute(&package(source, true))
+            .expect_err("a secret environment value must not be printed");
+        assert!(
+            matches!(
+                error.primary_error(),
+                OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                    if capability.starts_with("console:log")
+            ),
+            "{source}: {error:?}"
+        );
+        assert!(
+            orchestrator.last_failed_console_output().is_empty(),
+            "{source}"
+        );
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 1, "{source}");
+    }
+}
+
+/// `os.platform()` returns the same constants to every program, and the Node
+/// major is the one the embedder selected. The rest of `process` stays gated.
+#[test]
+fn engine_fixed_process_members_need_no_grant_bd_9vouw_200() {
+    for (source, expected) in [
+        ("process.platform;", "linux"),
+        ("process.arch;", "x64"),
+        ("process.version;", "v22.0.0"),
+        ("process.versions.node;", "22.0.0"),
+        ("Object.keys(process.versions).join();", "node"),
+        (
+            "Number(process.version.slice(1).split('.')[0]) >= 18;",
+            "true",
+        ),
+        (
+            "typeof process.versions + typeof process.platform;",
+            "objectstring",
+        ),
+        (
+            "typeof process !== 'undefined' && process.platform === 'win32' ? 'win' : 'posix';",
+            "posix",
+        ),
+        (
+            "const os = require('os');
+             os.platform() === process.platform && os.arch() === process.arch;",
+            "true",
+        ),
+    ] {
+        let provider = CountedProvider::snapshot();
+        let result = execute(
+            source,
+            false,
+            provider.clone(),
+            Arc::new(InMemoryHostIoTranscript::recording()),
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(result.execution_value, expected, "{source}");
+        assert_eq!(result.completion_label, Label::Public, "{source}");
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 0, "{source}");
+    }
+    for source in [
+        "process.argv;",
+        "process.pid;",
+        "process.execPath;",
+        "process.title;",
+        "process['platform'];",
+        "const { platform } = process;",
+        "process.platform = 'win32';",
+        "process.versions = {};",
+        "delete process.platform;",
+        "globalThis.process.platform;",
+    ] {
+        assert!(
+            matches!(
+                lower(source),
+                Err(LoweringPipelineError::AmbientAuthorityViolation { .. })
+            ),
+            "{source}"
+        );
+    }
 }
 
 #[test]

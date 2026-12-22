@@ -837,6 +837,8 @@ impl OptimizationProofCarrier {
                 ),
                 timeout_seconds: Z3_VERIFY_TIMEOUT_SECONDS,
                 theorem_count: theorem_ids.len(),
+                statements: Vec::new(),
+                policy_tables_hash: None,
                 theorem_ids: theorem_ids.clone(),
             };
             emitted.push(write_proof_bundle(&body, bundle_dir)?);

@@ -1261,6 +1261,8 @@ pub fn emit_fe_claim_017_proof_bundle(
         timeout_seconds: 0,
         theorem_count: 1,
         theorem_ids: vec![theorem_id],
+        statements: Vec::new(),
+        policy_tables_hash: None,
     };
 
     crate::policy_theorem_engine::write_proof_bundle(&body, bundle_dir).map_err(|e| {

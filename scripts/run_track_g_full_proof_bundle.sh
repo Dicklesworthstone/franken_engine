@@ -5,7 +5,7 @@
 # Runs live Lean 4.32.2 (`FE-CLAIM-016`), live translation validation
 # (`franken_translation_validation_producer` -> `FE-CLAIM-017`), and live Z3 5.5.0
 # (`emit_track_g_proof_bundles` -> `FE-CLAIM-018`, `FE-CLAIM-019`, `FE-CLAIM-020`, `FE-CLAIM-021`
-# plus standalone M5 QF_BV `.smt2` queries), independently rechecks every `.smt2` file via
+# plus the `.smt2` query of every policy and M5 QF_BV obligation), independently rechecks every `.smt2` file via
 # standalone `z3 -smt2`, and writes `repro.lock` binding prover versions and content hashes.
 set -euo pipefail
 
@@ -126,20 +126,33 @@ PY
 # 3. FE-CLAIM-018, 019, 020, 021: Live Z3 policy theorem engine + M5 QF_BV optimizer verifier.
 TRACK_G_BUNDLE_DIR="$BUNDLE_DIR" "$TG_BIN"
 
-# 4. Independent clean-room Z3 recheck of every emitted M5 QF_BV .smt2 query outside Rust.
-SMT_COUNT=0
+# 4. Independent clean-room Z3 recheck of every emitted .smt2 query outside Rust.
+POLICY_COUNT=0
+M5_COUNT=0
 for smt_file in "$BUNDLE_DIR"/smt2/*.smt2; do
   [[ -f "$smt_file" ]] || continue
-  SMT_COUNT=$((SMT_COUNT + 1))
-  verdict="$(z3 -smt2 -t:5000 "$smt_file" | head -n 1 | tr -d '\r\n')"
+  case "$(basename "$smt_file")" in
+    monotonicity_* | noninterference_* | attenuation_*) POLICY_COUNT=$((POLICY_COUNT + 1)) ;;
+    *) M5_COUNT=$((M5_COUNT + 1)) ;;
+  esac
+  # The policy queries end by asking for a counterexample. After `unsat` there is
+  # none, and z3 then exits non-zero, so the first line of its output decides.
+  # An error before the check would be that line.
+  answer="$(z3 -smt2 -t:5000 "$smt_file")" || true
+  verdict="${answer%%$'\n'*}"
   if [[ "$verdict" != "unsat" ]]; then
     echo "ERROR: standalone z3 recheck FAILED for $smt_file (verdict='$verdict')" >&2
     exit 1
   fi
   echo "[track-g-full] standalone z3 -smt2 verified unsat: $(basename "$smt_file")"
 done
-if [[ "$SMT_COUNT" -lt 4 ]]; then
-  echo "ERROR: expected at least 4 M5 QF_BV .smt2 files in $BUNDLE_DIR/smt2, found $SMT_COUNT" >&2
+if [[ "$M5_COUNT" -lt 4 ]]; then
+  echo "ERROR: expected at least 4 M5 QF_BV .smt2 files in $BUNDLE_DIR/smt2, found $M5_COUNT" >&2
+  exit 1
+fi
+# Three loss matrices, ten label pairs, two halves of the join rule, one delegation.
+if [[ "$POLICY_COUNT" -lt 16 ]]; then
+  echo "ERROR: expected at least 16 policy .smt2 files in $BUNDLE_DIR/smt2, found $POLICY_COUNT" >&2
   exit 1
 fi
 
@@ -180,7 +193,7 @@ lock = {
         "z3": z3_ver,
     },
     "claims": claims,
-    "m5_qfbv_smt2_files": smt2_files,
+    "smt2_files": smt2_files,
 }
 lock_path = bundle_dir / "repro.lock"
 lock_path.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")

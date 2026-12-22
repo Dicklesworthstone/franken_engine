@@ -1,17 +1,12 @@
 #![forbid(unsafe_code)]
 //! Track-G proof bundle emitter (bd-cixqu.7.17.1 part 4).
 //!
-//! Drives `PolicyTheoremEngine` through a representative policy-rule
-//! configuration, generates the Monotonicity / NonInterference / Attenuation
-//! theorem corpus, verifies each through the real Z3 backend (when available),
-//! and writes the per-claim `<FE-CLAIM-NNN>.proof.json` bundles into
-//! `artifacts/rgc_theorem_backed_compiler_inputs/` so the
-//! `scripts/run_fe_claim_016_021_promotion_gate.sh` gate sees fresh proofs.
-//!
-//! This binary is the part-4 "hook emit_proof_bundles into a binary or test
-//! path" deliverable from bd-cixqu.7.17.1; the engine work (valid SMT-LIB +
-//! default axioms) is the prerequisite that finally lets Z3 reach `unsat` on
-//! non-trivial NI obligations.
+//! Proves the policy theorems about the shipped loss matrices and label algebra
+//! with Z3, checks that the matrices also meet the finite condition the proof
+//! rests on, and writes the per-claim `<FE-CLAIM-NNN>.proof.json` bundles that
+//! `scripts/run_fe_claim_016_021_promotion_gate.sh` reads. Stdout has one JSON
+//! line per theorem. `scripts/run_track_g_full_proof_bundle.sh` runs this and
+//! rechecks every saved query with a separate Z3 process.
 //!
 //! Usage:
 //!   cargo run --release -p frankenengine-engine --bin emit_track_g_proof_bundles
@@ -22,19 +17,17 @@
 //!
 //! Exit codes:
 //!   0   bundles emitted; rerun the promotion gate to consume them
-//!   1   Z3 is not on PATH or returned unsat on no theorem
+//!   1   Z3 is not on PATH, or some theorem is not proven
 //!   2   structural error (file write failed, etc.)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use frankenengine_engine::optimization_proof_carriers::{
     OptimizationVerificationStatus, build_verified_m5_optimization_carrier,
 };
-use frankenengine_engine::policy_theorem_engine::{
-    PolicyProperty, PolicyRule, PolicyTheoremEngine, SmtLogic, SmtSolver,
-};
+use frankenengine_engine::policy_theorem_engine::PolicyTheoremEngine;
 use frankenengine_engine::workspace_locator::maybe_handle_build_fingerprint_flag;
 
 fn main() -> ExitCode {
@@ -53,64 +46,48 @@ fn main() -> ExitCode {
     eprintln!("[track-g] bundle dir: {}", bundle_dir.display());
 
     let mut engine = PolicyTheoremEngine::new();
-    engine.smt_context.solver_backend = SmtSolver::Z3;
-    // ALL maps to Z3's `(set-logic ALL)` — enables quantifiers + all theories
-    // so the engine-grounded axioms can instantiate against the obligation
-    // shape.
-    engine.smt_context.logic = SmtLogic::ALL;
-
-    // Seed a monotonicity rule so generate_monotonicity_theorems produces
-    // theorems for FE-CLAIM-018 (the policy-semantics row). The engine's
-    // default decision lattice + the engine-grounded `policy_eval` monotonicity
-    // axiom together prove the theorem's `ordering` obligation under Z3.
-    engine.add_policy_rule(PolicyRule {
-        rule_id: "default_monotonic_policy".to_string(),
-        rule_type: PolicyProperty::Monotonicity,
-        premise: "Policy decisions preserve ordering".to_string(),
-        conclusion: "policy_eval is monotonic on the decision lattice".to_string(),
-        security_context: BTreeMap::new(),
-        capability_constraints: Vec::new(),
-    });
-
-    // Seed an attenuation hierarchy so generate_attenuation_theorems produces
-    // theorems; the parent/child pair `Admin > Read` is the smallest non-trivial
-    // shape. (Both names become `(declare-const Admin Capability)` /
-    // `(declare-const Read Capability)` in the SMT prelude.)
-    let mut admin_children: BTreeSet<String> = BTreeSet::new();
-    admin_children.insert("Read".to_string());
-    engine.add_capability_attenuation("Admin".to_string(), admin_children);
-
-    eprintln!("[track-g] generating theorems...");
-    let m = engine
-        .generate_monotonicity_theorems()
-        .expect("monotonicity gen");
-    let n = engine
-        .generate_non_interference_theorems()
-        .expect("non-interference gen");
-    let a = engine
-        .generate_attenuation_theorems()
-        .expect("attenuation gen");
-    eprintln!("[track-g] generated {m} monotonicity + {n} non-interference + {a} attenuation");
-
-    eprintln!("[track-g] verifying with Z3 (this may take ~timeout per obligation)...");
-    let report = match engine.verify_all_theorems() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("[track-g] verify_all_theorems failed: {e}");
+    engine.add_capability_attenuation("Admin".to_string(), BTreeSet::from(["Read".to_string()]));
+    let monotonicity = match engine.generate_monotonicity_theorems() {
+        Ok(count) => count,
+        Err(error) => {
+            eprintln!("[track-g] {error}");
             return ExitCode::from(2);
         }
     };
+    let non_interference = engine.generate_non_interference_theorems();
+    let attenuation = engine.generate_attenuation_theorems();
     eprintln!(
-        "[track-g] verification report: total={} verified={} failed={} (failed_ids={:?})",
-        report.total_theorems,
-        report.verified_theorems,
-        report.failed_theorems,
-        report.failed_theorem_ids
+        "[track-g] checking {monotonicity} monotonicity, {non_interference} non-interference and \
+         {attenuation} attenuation theorems about tables {}",
+        engine.policy_tables_hash()
     );
 
-    if report.verified_theorems == 0 {
+    let report = engine.verify_all_theorems();
+    for theorem in &engine.theorems {
+        let result = &engine.verification_cache[&theorem.theorem_id];
+        println!(
+            "{}",
+            serde_json::json!({
+                "theorem": theorem.theorem_id,
+                "statement": theorem.statement,
+                "result": theorem.verification_status,
+                "counterexample": result.counterexample,
+                "solver": result.verification_metadata,
+                "milliseconds": result.proof_time_ms,
+            })
+        );
+    }
+    // The same property by exact arithmetic on the tables. The condition is
+    // sufficient, so Z3 may prove a table that fails it, but not the reverse.
+    let gaps: Vec<_> = engine
+        .loss_matrices
+        .iter()
+        .filter_map(|matrix| Some((&matrix.matrix_id, matrix.monotonicity_gap()?)))
+        .collect();
+    if report.failed_theorems > 0 || !gaps.is_empty() {
         eprintln!(
-            "[track-g] no theorems proven — refusing to emit. Inspect smt_context.axioms + the obligation shapes."
+            "[track-g] refusing to emit: not proven {:?}, tables with a monotonicity gap {gaps:?}",
+            report.failed_theorem_ids
         );
         return ExitCode::from(1);
     }
@@ -187,7 +164,7 @@ fn main() -> ExitCode {
     }
 
     eprintln!(
-        "[track-g] done. Recheck with: ./scripts/run_fe_claim_016_021_promotion_gate.sh ci {}",
+        "[track-g] done. Recheck with: FE_CLAIM_016_021_PROOF_BUNDLE_DIR={} ./scripts/run_fe_claim_016_021_promotion_gate.sh ci",
         bundle_dir.display()
     );
     ExitCode::SUCCESS

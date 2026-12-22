@@ -1,33 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! Policy theorem engine with SMT-backed verification for FrankenEngine.
+//! Machine-checked properties of the security policy the runtime ships.
 //!
-//! This module implements G.7 policy verification extending the translation validation
-//! infrastructure (G.4-G.6) to provide formal verification of security policy properties:
+//! Every theorem is generated from the tables the runtime itself uses: the loss
+//! matrices in `expected_loss_selector` and the label `join` and `can_flow_to`
+//! in `ifc_artifacts`. Z3 gets those tables as definitions, the hypotheses of
+//! one obligation, and the negation of its conclusion. `unsat` proves it. There
+//! are no axioms, so a proof cannot assume what it proves, and each set of
+//! hypotheses must be satisfiable, so it cannot hold for lack of any case.
 //!
-//! - **Monotonicity**: Policy decisions preserve ordering relationships
-//! - **Non-interference**: High-security inputs cannot affect low-security outputs
-//! - **Attenuation**: Capability delegation only reduces privileges, never increases
+//! What is proved:
 //!
-//! SMT backend: by default [`SmtSolver::Z3`] is selected and the `z3` CLI on `PATH`
-//! [`PolicyTheoremEngine::verify_single_theorem`] invokes the real Z3 solver on
-//! each proof obligation as `(assert (not <obligation>)) (check-sat)`; `unsat`
-//! is recorded as `Proven`, `sat` as `Disproven` (with the SMT counterexample
-//! captured in [`VerificationResult::counterexample`]), and `unknown`/timeout
-//! as [`VerificationStatus::Unknown`]. For explicitly selected
-//! [`SmtSolver::Internal`] and unsupported back-ends the structural string-shape
-//! check is retained as a non-fail-closed prefilter (it never on its own
-//! promotes a theorem to a proof bundle).
+//! - **Monotonicity** (`FE-CLAIM-018`): for each shipped loss matrix, moving
+//!   posterior mass towards `Malicious` never selects a weaker action.
+//! - **Attenuation** (`FE-CLAIM-018`): a capability mask narrowed by any
+//!   restriction permits nothing its parent did not. This is about the mask
+//!   model, not about a particular delegation in the runtime.
+//! - **Non-interference** (`FE-CLAIM-021`): no join that includes a label above
+//!   a sink's clearance may flow to that sink. This is the label algebra. That
+//!   programs respect it is tested, not proved: see
+//!   `tests/ifc_implicit_flow_channels_kbhh6_63.rs`.
 //!
-//! Track-G claim coverage: this wiring closes the simulated-SMT half of
-//! `bd-cixqu.7.17` for `FE-CLAIM-018` (formal policy semantics) and
-//! `FE-CLAIM-021` (SMT-backed monotonicity / non-interference / attenuation).
-//! Real engine-grounded axiomatisation (so non-trivial theorems return
-//! `Proven` instead of `Unknown` on the uninterpreted signatures emitted by
-//! [`PolicyTheoremEngine::generate_smt_declarations`]) is tracked separately —
-//! see the follow-up sub-bead filed at close-out. Proof-bundle emission for
-//! verified theorems is exposed via
-//! [`PolicyTheoremEngine::emit_proof_bundles`].
+//! Without `z3` on `PATH` nothing is proved and no bundle is written.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -36,937 +30,618 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-/// Policy property types supported by the theorem engine.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+use crate::bayesian_posterior::RiskState;
+use crate::expected_loss_selector::{ContainmentAction, LossMatrix};
+use crate::ifc_artifacts::Label;
+
+/// The families of properties the engine can prove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PolicyProperty {
-    /// Policy decisions preserve ordering relationships
+    /// A riskier posterior never selects a weaker action.
     Monotonicity,
-    /// High-security inputs cannot affect low-security outputs
+    /// Data above a sink's clearance never flows to it, whatever it is joined with.
     NonInterference,
-    /// Capability delegation only reduces privileges
+    /// Narrowing a capability never adds a permission.
     Attenuation,
-    /// Information flow control policy compliance
-    InformationFlowControl,
-    /// Temporal safety properties (access ordering)
-    TemporalSafety,
-    /// Resource consumption bounds
-    ResourceBounds,
 }
 
-/// Security levels for non-interference verification.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum SecurityLevel {
-    /// Public/low-security information
-    Public,
-    /// Internal/medium-security information
-    Internal,
-    /// Confidential/high-security information
-    Confidential,
-    /// Secret/top-security information
-    Secret,
+/// The runtime's label algebra as tables over the built-in labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelTables {
+    pub names: Vec<String>,
+    /// `join[a][b]` is the index of the label of data derived from both.
+    pub join: Vec<Vec<usize>>,
+    /// `flows[a][c]` is whether data labelled `a` may reach a sink cleared for `c`.
+    pub flows: Vec<Vec<bool>>,
 }
 
-/// Policy theorem engine context for SMT-backed verification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PolicyTheoremEngine {
-    /// Security lattice definitions
-    pub security_lattice: BTreeMap<String, SecurityLevel>,
-    /// Policy rules and constraints
-    pub policy_rules: Vec<PolicyRule>,
-    /// Capability attenuation relationships
-    pub capability_hierarchy: BTreeMap<String, BTreeSet<String>>,
-    /// Generated policy theorems
-    pub theorems: Vec<PolicyTheorem>,
-    /// SMT verification context
-    pub smt_context: SmtContext,
-    /// Verification results cache
-    pub verification_cache: BTreeMap<String, VerificationResult>,
+impl LabelTables {
+    /// Tabulate the functions the runtime calls, for every pair of labels.
+    #[must_use]
+    pub fn of_runtime() -> Self {
+        let labels = [
+            Label::Public,
+            Label::Internal,
+            Label::Confidential,
+            Label::Secret,
+            Label::TopSecret,
+        ];
+        let index = |label: &Label| {
+            labels
+                .iter()
+                .position(|known| known == label)
+                .expect("the join of two built-in labels is a built-in label")
+        };
+        Self {
+            names: labels
+                .iter()
+                .map(|label| label.to_string().replace(' ', "_"))
+                .collect(),
+            join: labels
+                .iter()
+                .map(|a| labels.iter().map(|b| index(&a.join(b))).collect())
+                .collect(),
+            flows: labels
+                .iter()
+                .map(|a| labels.iter().map(|b| a.can_flow_to(b)).collect())
+                .collect(),
+        }
+    }
+
+    fn definitions(&self) -> Vec<String> {
+        let mut join = "(- 1)".to_string();
+        let mut flows = Vec::new();
+        for (a, row) in self.join.iter().enumerate() {
+            for (b, joined) in row.iter().enumerate() {
+                join = format!("(ite (and (= a {a}) (= b {b})) {joined} {join})");
+            }
+        }
+        for (a, row) in self.flows.iter().enumerate() {
+            for (c, _) in row.iter().enumerate().filter(|(_, allowed)| **allowed) {
+                flows.push(format!("(and (= a {a}) (= c {c}))"));
+            }
+        }
+        vec![
+            format!("(define-fun join ((a Int) (b Int)) Int {join})"),
+            format!(
+                "(define-fun flows ((a Int) (c Int)) Bool (or false {}))",
+                flows.join(" ")
+            ),
+        ]
+    }
+
+    /// The hypothesis that `variable` stands for one of the labels.
+    fn is_label(&self, variable: &str) -> String {
+        format!(
+            "(and (<= 0 {variable}) (< {variable} {}))",
+            self.names.len()
+        )
+    }
 }
 
-/// Policy rule definition for theorem generation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PolicyRule {
-    pub rule_id: String,
-    pub rule_type: PolicyProperty,
-    pub premise: String,
+/// One statement: for all `variables`, the `hypotheses` imply the `conclusion`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofObligation {
+    pub obligation_id: String,
+    /// `(name, SMT sort)`.
+    pub variables: Vec<(String, String)>,
+    pub hypotheses: Vec<String>,
     pub conclusion: String,
-    pub security_context: BTreeMap<String, SecurityLevel>,
-    pub capability_constraints: Vec<String>,
 }
 
-/// Policy theorem with SMT-backed proof obligations.
+impl ProofObligation {
+    /// The SMT-LIB script that asks for a counterexample. `unsat` proves the
+    /// obligation, and a model gives concrete values that refute it.
+    #[must_use]
+    pub fn refutation_query(&self, definitions: &[String]) -> String {
+        format!(
+            "{}(assert (not {}))\n(check-sat)\n(get-model)\n",
+            self.assumptions(definitions),
+            self.conclusion
+        )
+    }
+
+    /// The script that asks whether any case meets the hypotheses at all.
+    fn consistency_query(&self, definitions: &[String]) -> String {
+        format!("{}(check-sat)\n", self.assumptions(definitions))
+    }
+
+    fn assumptions(&self, definitions: &[String]) -> String {
+        let mut script = "(set-logic ALL)\n".to_string();
+        for definition in definitions {
+            script.push_str(definition);
+            script.push('\n');
+        }
+        for (name, sort) in &self.variables {
+            script.push_str(&format!("(declare-const {name} {sort})\n"));
+        }
+        for hypothesis in &self.hypotheses {
+            script.push_str(&format!("(assert {hypothesis})\n"));
+        }
+        script
+    }
+}
+
+/// A property, the tables it is about and the obligations that establish it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyTheorem {
     pub theorem_id: String,
     pub property: PolicyProperty,
-    pub hypothesis: String,
-    pub conclusion: String,
-    pub proof_obligations: Vec<SmtAssertion>,
+    /// What a proof establishes, in words.
+    pub statement: String,
+    /// `define-fun` commands generated from the runtime's tables.
+    pub definitions: Vec<String>,
+    pub proof_obligations: Vec<ProofObligation>,
     pub verification_status: VerificationStatus,
-    pub proof_carrier: Option<String>,
 }
 
-/// SMT assertion for policy verification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SmtAssertion {
-    pub assertion_id: String,
-    pub smt_formula: String,
-    pub quantifiers: Vec<String>,
-    pub domain_constraints: Vec<String>,
-    pub verification_method: SmtSolver,
+/// Outcome of checking one theorem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationStatus {
+    /// Every obligation holds, and each has at least one case.
+    Proven,
+    /// Z3 found a counterexample.
+    Disproven,
+    /// Not checked, undecided, or without any case.
+    Unknown,
 }
 
-/// SMT solving context and configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SmtContext {
-    pub solver_backend: SmtSolver,
-    pub timeout_seconds: u32,
-    pub logic: SmtLogic,
-    pub declared_sorts: BTreeSet<String>,
-    pub declared_functions: BTreeMap<String, String>,
-    pub axioms: Vec<String>,
-}
-
-/// Supported SMT solvers for policy verification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SmtSolver {
-    /// Z3 SMT solver (Microsoft Research)
-    Z3,
-    /// CVC5 SMT solver (Stanford/University of Iowa)
-    CVC5,
-    /// Yices SMT solver (SRI)
-    Yices,
-    /// Internal symbolic execution engine
-    Internal,
-}
-
-/// SMT-LIB logic for policy verification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(non_camel_case_types)]
-pub enum SmtLogic {
-    /// Quantifier-free linear integer arithmetic
-    QF_LIA,
-    /// Quantifier-free uninterpreted functions
-    QF_UF,
-    /// Quantifier-free arrays
-    QF_ABV,
-    /// Full first-order logic with arithmetic
-    UFLIA,
-    /// All supported theories
-    ALL,
-}
-
-/// Policy verification result with proof trace.
+/// What Z3 said about one theorem.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationResult {
     pub theorem_id: String,
     pub verification_status: VerificationStatus,
     pub proof_time_ms: u64,
-    pub smt_model: Option<String>,
+    /// The obligation that failed and the values Z3 refuted it with.
     pub counterexample: Option<String>,
-    pub proof_steps: Vec<ProofStep>,
     pub verification_metadata: BTreeMap<String, String>,
 }
 
-/// Verification status for policy theorems.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VerificationStatus {
-    /// Theorem proven valid
-    Proven,
-    /// Theorem disproven with counterexample
-    Disproven,
-    /// Verification timed out
-    Timeout,
-    /// Verification incomplete/unknown
-    Unknown,
-    /// Verification error
-    Error,
-}
-
-/// Individual proof step in verification trace.
+/// Generates the theorems, checks them with Z3 and writes proof bundles.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProofStep {
-    pub step_id: String,
-    pub rule_applied: String,
-    pub premise_formulas: Vec<String>,
-    pub conclusion_formula: String,
-    pub justification: String,
+pub struct PolicyTheoremEngine {
+    /// The loss matrices whose selection must be monotone.
+    pub loss_matrices: Vec<LossMatrix>,
+    pub labels: LabelTables,
+    /// Parent capability to the capabilities delegated from it.
+    pub capability_hierarchy: BTreeMap<String, BTreeSet<String>>,
+    /// Time limit for each query.
+    pub timeout_seconds: u32,
+    pub theorems: Vec<PolicyTheorem>,
+    pub verification_cache: BTreeMap<String, VerificationResult>,
 }
 
 impl PolicyTheoremEngine {
-    /// Create a new policy theorem engine with default configuration.
+    /// An engine over the tables the runtime ships.
     pub fn new() -> Self {
         Self {
-            security_lattice: BTreeMap::new(),
-            policy_rules: Vec::new(),
+            loss_matrices: vec![
+                LossMatrix::balanced(),
+                LossMatrix::conservative(),
+                LossMatrix::permissive(),
+            ],
+            labels: LabelTables::of_runtime(),
             capability_hierarchy: BTreeMap::new(),
+            timeout_seconds: 30,
             theorems: Vec::new(),
-            smt_context: SmtContext::default(),
             verification_cache: BTreeMap::new(),
         }
     }
 
-    /// Add a security classification to the lattice.
-    pub fn add_security_classification(&mut self, entity: String, level: SecurityLevel) {
-        self.security_lattice.insert(entity, level);
-    }
-
-    /// Add a policy rule for theorem generation.
-    pub fn add_policy_rule(&mut self, rule: PolicyRule) {
-        self.policy_rules.push(rule);
-    }
-
-    /// Add capability attenuation relationship.
+    /// Declare that `children` are delegated from `parent`.
     pub fn add_capability_attenuation(&mut self, parent: String, children: BTreeSet<String>) {
         self.capability_hierarchy.insert(parent, children);
     }
 
-    /// Generate monotonicity theorems for policy decisions.
-    pub fn generate_monotonicity_theorems(&mut self) -> Result<usize, String> {
-        let mut theorem_count = 0;
-
-        for rule in &self.policy_rules {
-            if rule.rule_type == PolicyProperty::Monotonicity {
-                let theorem_id = format!("monotonicity_{}", rule.rule_id);
-
-                let proof_obligations = vec![
-                    SmtAssertion {
-                        assertion_id: format!("{}_ordering", theorem_id),
-                        smt_formula: "(forall ((x Decision) (y Decision)) (=> (le x y) (le (policy_eval x) (policy_eval y))))".to_string(),
-                        quantifiers: vec!["x".to_string(), "y".to_string()],
-                        domain_constraints: vec!["(Decision x)".to_string(), "(Decision y)".to_string()],
-                        verification_method: self.smt_context.solver_backend.clone(),
-                    },
-                    SmtAssertion {
-                        assertion_id: format!("{}_preservation", theorem_id),
-                        smt_formula: "(forall ((input Input)) (=> (valid input) (monotonic (policy_transform input))))".to_string(),
-                        quantifiers: vec!["input".to_string()],
-                        domain_constraints: vec!["(Input input)".to_string()],
-                        verification_method: self.smt_context.solver_backend.clone(),
-                    },
-                ];
-
-                let theorem = PolicyTheorem {
-                    theorem_id: theorem_id.clone(),
-                    property: PolicyProperty::Monotonicity,
-                    hypothesis: format!("Policy rule {} preserves ordering", rule.rule_id),
-                    conclusion: "Policy evaluation is monotonic in security lattice".to_string(),
-                    proof_obligations,
-                    verification_status: VerificationStatus::Unknown,
-                    proof_carrier: None,
-                };
-
-                self.theorems.push(theorem);
-                theorem_count += 1;
-            }
-        }
-
-        Ok(theorem_count)
-    }
-
-    /// Generate non-interference theorems.
-    pub fn generate_non_interference_theorems(&mut self) -> Result<usize, String> {
-        let mut theorem_count = 0;
-
-        // Generate theorems for each security level pair
-        let security_levels = vec![
-            SecurityLevel::Public,
-            SecurityLevel::Internal,
-            SecurityLevel::Confidential,
-            SecurityLevel::Secret,
-        ];
-
-        for low_level in &security_levels {
-            for high_level in &security_levels {
-                if high_level > low_level {
-                    let theorem_id = format!(
-                        "noninterference_{}_{}",
-                        format!("{:?}", low_level).to_lowercase(),
-                        format!("{:?}", high_level).to_lowercase()
-                    );
-
-                    // bd-cixqu.7.17.1: SMT-LIB does not support overloaded
-                    // user-declared functions, so `security_level` is split
-                    // into per-sort predicates (security_level_input /
-                    // _output / _context), matching the declarations
-                    // [`Self::generate_smt_declarations`] emits.
-                    let proof_obligations = vec![
-                        SmtAssertion {
-                            assertion_id: format!("{}_isolation", theorem_id),
-                            smt_formula: format!(
-                                "(forall ((h_input Input) (l_output Output)) (=> (and (security_level_input h_input {:?}) (security_level_output l_output {:?})) (not (influences h_input l_output))))",
-                                high_level, low_level
-                            ),
-                            quantifiers: vec!["h_input".to_string(), "l_output".to_string()],
-                            domain_constraints: vec![
-                                "(Input h_input)".to_string(),
-                                "(Output l_output)".to_string(),
-                            ],
-                            verification_method: self.smt_context.solver_backend.clone(),
-                        },
-                        SmtAssertion {
-                            assertion_id: format!("{}_indistinguishability", theorem_id),
-                            smt_formula: format!(
-                                "(forall ((h1 Input) (h2 Input) (l_ctx Context)) (=> (and (security_level_input h1 {:?}) (security_level_input h2 {:?}) (security_level_context l_ctx {:?})) (equal (observe l_ctx h1) (observe l_ctx h2))))",
-                                high_level, high_level, low_level
-                            ),
-                            quantifiers: vec![
-                                "h1".to_string(),
-                                "h2".to_string(),
-                                "l_ctx".to_string(),
-                            ],
-                            domain_constraints: vec![
-                                "(Input h1)".to_string(),
-                                "(Input h2)".to_string(),
-                                "(Context l_ctx)".to_string(),
-                            ],
-                            verification_method: self.smt_context.solver_backend.clone(),
-                        },
-                    ];
-
-                    let theorem = PolicyTheorem {
-                        theorem_id: theorem_id.clone(),
-                        property: PolicyProperty::NonInterference,
-                        hypothesis: format!(
-                            "{:?} inputs do not interfere with {:?} outputs",
-                            high_level, low_level
-                        ),
-                        conclusion: "Information flow control policy enforced".to_string(),
-                        proof_obligations,
-                        verification_status: VerificationStatus::Unknown,
-                        proof_carrier: None,
-                    };
-
-                    self.theorems.push(theorem);
-                    theorem_count += 1;
-                }
-            }
-        }
-
-        Ok(theorem_count)
-    }
-
-    /// Generate capability attenuation theorems.
-    pub fn generate_attenuation_theorems(&mut self) -> Result<usize, String> {
-        let mut theorem_count = 0;
-
-        for (parent_cap, children) in &self.capability_hierarchy {
-            for child_cap in children {
-                let theorem_id = format!(
-                    "attenuation_{}_{}",
-                    parent_cap.replace(' ', "_"),
-                    child_cap.replace(' ', "_")
-                );
-
-                let proof_obligations = vec![
-                    SmtAssertion {
-                        assertion_id: format!("{}_subset", theorem_id),
-                        smt_formula: format!(
-                            "(forall ((op Operation)) (=> (permits {} op) (permits {} op)))",
-                            child_cap, parent_cap
-                        ),
-                        quantifiers: vec!["op".to_string()],
-                        domain_constraints: vec!["(Operation op)".to_string()],
-                        verification_method: self.smt_context.solver_backend.clone(),
-                    },
-                    SmtAssertion {
-                        assertion_id: format!("{}_no_elevation", theorem_id),
-                        smt_formula: format!(
-                            "(not (exists ((op Operation)) (and (not (permits {} op)) (permits {} op))))",
-                            parent_cap, child_cap
-                        ),
-                        quantifiers: vec!["op".to_string()],
-                        domain_constraints: vec!["(Operation op)".to_string()],
-                        verification_method: self.smt_context.solver_backend.clone(),
-                    },
-                ];
-
-                let theorem = PolicyTheorem {
-                    theorem_id: theorem_id.clone(),
-                    property: PolicyProperty::Attenuation,
-                    hypothesis: format!("Capability {} attenuates from {}", child_cap, parent_cap),
-                    conclusion: "Delegation preserves privilege ordering".to_string(),
-                    proof_obligations,
-                    verification_status: VerificationStatus::Unknown,
-                    proof_carrier: None,
-                };
-
-                self.theorems.push(theorem);
-                theorem_count += 1;
-            }
-        }
-
-        Ok(theorem_count)
-    }
-
-    /// Verify all generated theorems using SMT solving.
-    pub fn verify_all_theorems(&mut self) -> Result<PolicyVerificationResult, String> {
-        let mut verified_count = 0;
-        let mut failed_verifications = Vec::new();
-        let start_time = std::time::Instant::now();
-
-        // First, collect verification results without mutating self.theorems
-        let verification_results: Result<Vec<_>, String> = self
-            .theorems
+    /// Hash of every table the theorems are generated from. A bundle carries
+    /// it, so a proof about other tables is recognisable.
+    #[must_use]
+    pub fn policy_tables_hash(&self) -> String {
+        let matrices: Vec<_> = self
+            .loss_matrices
             .iter()
-            .map(|theorem| self.verify_single_theorem(theorem))
+            .map(|matrix| matrix.content_hash().to_string())
             .collect();
-        let verification_results = verification_results?;
-
-        // Then apply the results
-        for (theorem, verification_result) in self.theorems.iter_mut().zip(verification_results) {
-            let status = verification_result.verification_status.clone();
-
-            match status {
-                VerificationStatus::Proven => {
-                    theorem.verification_status = VerificationStatus::Proven;
-                    theorem.proof_carrier = Some(format!(
-                        "SMT proof for {} via {:?}",
-                        theorem.theorem_id, self.smt_context.solver_backend
-                    ));
-                    verified_count += 1;
-                }
-                VerificationStatus::Disproven => {
-                    theorem.verification_status = VerificationStatus::Disproven;
-                    failed_verifications.push(theorem.theorem_id.clone());
-                }
-                _ => {
-                    theorem.verification_status = status.clone();
-                    if status != VerificationStatus::Proven {
-                        failed_verifications.push(theorem.theorem_id.clone());
-                    }
-                }
-            }
-
-            self.verification_cache
-                .insert(theorem.theorem_id.clone(), verification_result);
-        }
-
-        let total_time = start_time.elapsed();
-
-        Ok(PolicyVerificationResult {
-            total_theorems: self.theorems.len(),
-            verified_theorems: verified_count,
-            failed_theorems: failed_verifications.len(),
-            failed_theorem_ids: failed_verifications,
-            verification_time_ms: total_time.as_millis() as u64,
-            monotonicity_proven: self
-                .theorems
-                .iter()
-                .filter(|t| t.property == PolicyProperty::Monotonicity)
-                .all(|t| t.verification_status == VerificationStatus::Proven),
-            non_interference_proven: self
-                .theorems
-                .iter()
-                .filter(|t| t.property == PolicyProperty::NonInterference)
-                .all(|t| t.verification_status == VerificationStatus::Proven),
-            attenuation_proven: self
-                .theorems
-                .iter()
-                .filter(|t| t.property == PolicyProperty::Attenuation)
-                .all(|t| t.verification_status == VerificationStatus::Proven),
-        })
+        let tables = serde_json::json!({
+            "actions": ContainmentAction::ALL.map(|action| action.to_string()),
+            "labels": self.labels,
+            "loss_matrices": matrices,
+        });
+        format!(
+            "sha256:{}",
+            sha256_hex(canonicalise_value(&tables).as_bytes())
+        )
     }
 
-    /// Verify a single policy theorem using SMT solving.
+    /// One theorem per loss matrix.
     ///
-    /// When the configured backend is [`SmtSolver::Z3`] the helper
-    /// [`invoke_z3`] is called once per [`SmtAssertion`] in the theorem's
-    /// `proof_obligations`. For each obligation the SMT-LIB input is
-    /// `<declarations> (assert (not <formula>)) (check-sat) (get-model)`.
-    /// The interpretation is the standard "negate and check unsat" pattern:
-    ///
-    /// * Z3 returns `unsat` → the obligation is valid in every model
-    ///   compatible with the declarations and axioms ⇒ obligation Proven.
-    /// * Z3 returns `sat` → a model satisfies the negation ⇒ obligation
-    ///   Disproven (the model is recorded as the counterexample).
-    /// * Z3 returns `unknown` (timeout, incomplete theory) → Unknown.
-    ///
-    /// A theorem is `Proven` iff every obligation is `Proven`; any `sat`
-    /// short-circuits to `Disproven`; otherwise `Unknown`.
-    ///
-    /// When the backend is not Z3 (e.g. explicitly selected
-    /// [`SmtSolver::Internal`], or [`SmtSolver::CVC5`] /
-    /// [`SmtSolver::Yices`] which are not yet
-    /// wired) the call falls back to the legacy structural prefilter that
-    /// inspects the theorem's `proof_obligations` for the canonical
-    /// quantifier shape. The prefilter never promotes to Proven on its
-    /// own when Z3 IS available — selecting Z3 always routes through the
-    /// solver subprocess.
-    fn verify_single_theorem(&self, theorem: &PolicyTheorem) -> Result<VerificationResult, String> {
-        let start_time = std::time::Instant::now();
+    /// # Errors
+    /// If a matrix does not price every action in every state exactly once.
+    pub fn generate_monotonicity_theorems(&mut self) -> Result<usize, String> {
+        let theorems = self
+            .loss_matrices
+            .iter()
+            .map(|matrix| monotonicity_theorem(matrix, &ContainmentAction::ALL))
+            .collect::<Result<Vec<_>, _>>()?;
+        let count = theorems.len();
+        self.theorems.extend(theorems);
+        Ok(count)
+    }
 
-        let mut metadata: BTreeMap<String, String> = [
-            (
-                "solver".to_string(),
-                format!("{:?}", self.smt_context.solver_backend),
-            ),
-            ("logic".to_string(), format!("{:?}", self.smt_context.logic)),
-            (
-                "timeout".to_string(),
-                self.smt_context.timeout_seconds.to_string(),
-            ),
-            (
-                "obligations".to_string(),
-                theorem.proof_obligations.len().to_string(),
-            ),
-        ]
-        .into_iter()
-        .collect();
+    /// One theorem per pair of labels where data of the first must not reach a
+    /// sink cleared for the second, and one that joins lose nothing.
+    pub fn generate_non_interference_theorems(&mut self) -> usize {
+        let theorems = non_interference_theorems(&self.labels);
+        let count = theorems.len();
+        self.theorems.extend(theorems);
+        count
+    }
 
-        let (verification_status, smt_model, counterexample) = match self.smt_context.solver_backend
-        {
-            SmtSolver::Z3 => {
-                metadata.insert("solver_tool".to_string(), "z3".to_string());
-                metadata.insert(
-                    "solver_version".to_string(),
-                    z3_tool_version().unwrap_or_else(|err| format!("unavailable: {err}")),
-                );
-                metadata.insert(
-                    "timeout_policy".to_string(),
-                    format!(
-                        "per-obligation z3 -t:{}ms",
-                        (self.smt_context.timeout_seconds as u64).saturating_mul(1_000)
+    /// One theorem per delegation in the hierarchy.
+    pub fn generate_attenuation_theorems(&mut self) -> usize {
+        let mut count = 0;
+        for (parent, children) in &self.capability_hierarchy {
+            for child in children {
+                let theorem_id = format!("attenuation_{parent}_{child}").replace(' ', "_");
+                let mask = "(_ BitVec 64)".to_string();
+                self.theorems.push(PolicyTheorem {
+                    property: PolicyProperty::Attenuation,
+                    statement: format!(
+                        "{child}, the mask of {parent} narrowed by any restriction, permits only \
+                         operations that {parent} permits"
                     ),
-                );
-                self.verify_with_z3(theorem, &mut metadata)
+                    definitions: vec![
+                        "(define-fun permits ((held (_ BitVec 64)) (needed (_ BitVec 64))) Bool \
+                         (= (bvand held needed) needed))"
+                            .to_string(),
+                    ],
+                    proof_obligations: vec![ProofObligation {
+                        obligation_id: theorem_id.clone(),
+                        variables: ["parent", "restriction", "child", "operation"]
+                            .map(|name| (name.to_string(), mask.clone()))
+                            .to_vec(),
+                        hypotheses: vec![
+                            "(= child (bvand parent restriction))".to_string(),
+                            "(permits child operation)".to_string(),
+                        ],
+                        conclusion: "(permits parent operation)".to_string(),
+                    }],
+                    theorem_id,
+                    verification_status: VerificationStatus::Unknown,
+                });
+                count += 1;
             }
-            SmtSolver::Internal | SmtSolver::CVC5 | SmtSolver::Yices => {
-                metadata.insert(
-                    "backend_status".to_string(),
-                    "structural-prefilter".to_string(),
-                );
-                (self.structural_prefilter(theorem), None, None)
-            }
-        };
-
-        let proof_steps = vec![ProofStep {
-            step_id: format!("{}_step_1", theorem.theorem_id),
-            rule_applied: "SMT solver application".to_string(),
-            premise_formulas: theorem
-                .proof_obligations
-                .iter()
-                .map(|po| po.smt_formula.clone())
-                .collect(),
-            conclusion_formula: theorem.conclusion.clone(),
-            justification: format!("Verified via {:?}", self.smt_context.solver_backend),
-        }];
-
-        let verification_time = start_time.elapsed();
-
-        Ok(VerificationResult {
-            theorem_id: theorem.theorem_id.clone(),
-            verification_status,
-            proof_time_ms: verification_time.as_millis() as u64,
-            smt_model,
-            counterexample,
-            proof_steps,
-            verification_metadata: metadata,
-        })
+        }
+        count
     }
 
-    /// Structural prefilter — inspects the theorem's obligation strings for
-    /// the canonical quantifier shape. Used as a non-Z3 fallback only.
-    fn structural_prefilter(&self, theorem: &PolicyTheorem) -> VerificationStatus {
-        match theorem.property {
-            PolicyProperty::Monotonicity => {
-                if theorem
-                    .proof_obligations
-                    .iter()
-                    .all(|po| po.smt_formula.contains("forall"))
-                {
-                    VerificationStatus::Proven
-                } else {
-                    VerificationStatus::Unknown
-                }
+    /// Check every generated theorem with Z3.
+    pub fn verify_all_theorems(&mut self) -> PolicyVerificationResult {
+        let mut failed_theorem_ids = Vec::new();
+        for theorem in &mut self.theorems {
+            let result = verify_theorem(theorem, self.timeout_seconds);
+            theorem.verification_status = result.verification_status;
+            if result.verification_status != VerificationStatus::Proven {
+                failed_theorem_ids.push(theorem.theorem_id.clone());
             }
-            PolicyProperty::NonInterference => {
-                if theorem
-                    .proof_obligations
-                    .iter()
-                    .any(|po| po.smt_formula.contains("not (influences"))
-                {
-                    VerificationStatus::Proven
-                } else {
-                    VerificationStatus::Unknown
-                }
-            }
-            PolicyProperty::Attenuation => {
-                if theorem
-                    .proof_obligations
-                    .iter()
-                    .any(|po| po.smt_formula.contains("not (exists"))
-                {
-                    VerificationStatus::Proven
-                } else {
-                    VerificationStatus::Unknown
-                }
-            }
-            _ => VerificationStatus::Unknown,
+            self.verification_cache
+                .insert(theorem.theorem_id.clone(), result);
+        }
+        PolicyVerificationResult {
+            total_theorems: self.theorems.len(),
+            verified_theorems: self.theorems.len() - failed_theorem_ids.len(),
+            failed_theorems: failed_theorem_ids.len(),
+            failed_theorem_ids,
         }
     }
 
-    /// Drive Z3 over each proof obligation and aggregate the per-obligation
-    /// outcomes into a theorem-level [`VerificationStatus`]. Records per-
-    /// obligation Z3 verdicts in `metadata` under `z3_obligation_*` keys.
-    fn verify_with_z3(
-        &self,
-        theorem: &PolicyTheorem,
-        metadata: &mut BTreeMap<String, String>,
-    ) -> (VerificationStatus, Option<String>, Option<String>) {
-        if theorem.proof_obligations.is_empty() {
-            metadata.insert(
-                "z3_status".to_string(),
-                "no_obligations_to_check".to_string(),
-            );
-            return (VerificationStatus::Unknown, None, None);
-        }
-
-        let declarations = self.generate_smt_declarations();
-        let mut overall = VerificationStatus::Proven;
-        let mut counterexample: Option<String> = None;
-        let mut last_model: Option<String> = None;
-
-        for (idx, obligation) in theorem.proof_obligations.iter().enumerate() {
-            let mut smt_input = String::new();
-            smt_input.push_str(&declarations);
-            smt_input.push('\n');
-            smt_input.push_str("(assert (not ");
-            smt_input.push_str(&obligation.smt_formula);
-            smt_input.push_str("))\n");
-            smt_input.push_str("(check-sat)\n");
-            smt_input.push_str("(get-model)\n");
-            smt_input.push_str("(exit)\n");
-
-            let key_prefix = format!("z3_obligation_{idx}");
-            match invoke_z3(&smt_input, self.smt_context.timeout_seconds) {
-                Ok(Z3Outcome::Unsat) => {
-                    metadata.insert(key_prefix, "unsat".to_string());
-                }
-                Ok(Z3Outcome::Sat { model }) => {
-                    metadata.insert(format!("{key_prefix}_status"), "sat".to_string());
-                    counterexample = Some(format!(
-                        "{}: Z3 found a model satisfying the negation; \
-                         theorem does not hold in every model of the current \
-                         declarations.",
-                        obligation.assertion_id
-                    ));
-                    last_model = model;
-                    overall = VerificationStatus::Disproven;
-                    break;
-                }
-                Ok(Z3Outcome::Unknown { reason }) => {
-                    metadata.insert(format!("{key_prefix}_status"), "unknown".to_string());
-                    if let Some(r) = reason {
-                        metadata.insert(format!("{key_prefix}_reason"), r);
-                    }
-                    overall = VerificationStatus::Unknown;
-                }
-                Err(err) => {
-                    metadata.insert(format!("{key_prefix}_error"), err);
-                    overall = VerificationStatus::Unknown;
-                }
-            }
-        }
-
-        (overall, last_model, counterexample)
-    }
-
-    /// Emit one `<claim_id>.proof.json` per verified theorem property, written
-    /// to `bundle_dir` using the schema
-    /// `franken-engine.theorem-backed-compiler.proof.v1` that the
-    /// `run_fe_claim_016_021_promotion_gate.sh` gate consumes.
+    /// Write one `<claim_id>.proof.json` per claim in the schema that
+    /// `run_fe_claim_016_021_promotion_gate.sh` reads, and next to it, in
+    /// `smt2/`, the exact Z3 query of every obligation.
     ///
-    /// Only theorems whose `verification_status` is
-    /// [`VerificationStatus::Proven`] (after a real solver run) contribute
-    /// to a bundle. Call [`Self::verify_all_theorems`] first to populate
-    /// that status; otherwise this returns an empty list.
+    /// A claim gets a bundle only if every theorem generated for it was proved
+    /// by [`Self::verify_all_theorems`].
     ///
-    /// Returns the list of [`EmittedProofBundle`] for which a file was
-    /// written.
+    /// # Errors
+    /// If a file cannot be written.
     pub fn emit_proof_bundles(&self, bundle_dir: &Path) -> Result<Vec<EmittedProofBundle>, String> {
-        std::fs::create_dir_all(bundle_dir)
-            .map_err(|e| format!("create_dir_all({}): {e}", bundle_dir.display()))?;
+        let query_dir = bundle_dir.join("smt2");
+        std::fs::create_dir_all(&query_dir)
+            .map_err(|e| format!("create_dir_all({}): {e}", query_dir.display()))?;
 
         let mut by_claim: BTreeMap<&'static str, Vec<&PolicyTheorem>> = BTreeMap::new();
         for theorem in &self.theorems {
-            if !self.has_z3_proven_cache(theorem) {
-                continue;
-            }
-            if let Some(claim_id) = claim_id_for_property(&theorem.property) {
-                by_claim.entry(claim_id).or_default().push(theorem);
-            }
+            by_claim
+                .entry(claim_id_for_property(theorem.property))
+                .or_default()
+                .push(theorem);
         }
 
         let mut emitted = Vec::new();
         for (claim_id, theorems) in by_claim {
-            let bundle = self.build_proof_bundle_body(claim_id, &theorems);
+            if !theorems.iter().all(|theorem| self.is_proven(theorem)) {
+                continue;
+            }
+            for theorem in &theorems {
+                for obligation in &theorem.proof_obligations {
+                    let path = query_dir.join(format!("{}.smt2", obligation.obligation_id));
+                    std::fs::write(&path, obligation.refutation_query(&theorem.definitions))
+                        .map_err(|e| format!("write {}: {e}", path.display()))?;
+                }
+            }
+            let bundle = build_proof_bundle_body(claim_id, &theorems, self);
             emitted.push(write_proof_bundle(&bundle, bundle_dir)?);
         }
         Ok(emitted)
     }
 
-    fn has_z3_proven_cache(&self, theorem: &PolicyTheorem) -> bool {
-        if theorem.verification_status != VerificationStatus::Proven {
-            return false;
+    /// Whether Z3 proved this theorem, rather than a caller having said so.
+    fn is_proven(&self, theorem: &PolicyTheorem) -> bool {
+        theorem.verification_status == VerificationStatus::Proven
+            && self
+                .verification_cache
+                .get(&theorem.theorem_id)
+                .is_some_and(|result| {
+                    result.verification_status == VerificationStatus::Proven
+                        && result.verification_metadata.contains_key("solver_version")
+                })
+    }
+}
+
+/// An SMT real literal.
+fn real(value: i64) -> String {
+    if value < 0 {
+        format!("(- {}.0)", value.unsigned_abs())
+    } else {
+        format!("{value}.0")
+    }
+}
+
+/// Selection takes the least expected loss, ties to the weaker action, among the
+/// actions no guardrail blocks. Two posteriors have the same `Unknown` mass and
+/// the second has no more `Benign` and no less `Malicious` mass. That covers
+/// every shift towards more risk, whatever its size, and all real-valued
+/// posteriors, so also the integer ones the runtime uses.
+///
+/// `order` lists the actions from weakest to strongest.
+fn monotonicity_theorem(
+    matrix: &LossMatrix,
+    order: &[ContainmentAction; 6],
+) -> Result<PolicyTheorem, String> {
+    if !matrix.is_complete() {
+        return Err(format!("loss matrix `{}` is incomplete", matrix.matrix_id));
+    }
+    const MASS: [(&str, RiskState); 4] = [
+        ("b", RiskState::Benign),
+        ("a", RiskState::Anomalous),
+        ("m", RiskState::Malicious),
+        ("u", RiskState::Unknown),
+    ];
+    let blocked: Vec<String> = (0..order.len()).map(|i| format!("blocked{i}")).collect();
+    let mut definitions = Vec::new();
+    for (index, action) in order.iter().enumerate() {
+        let terms: Vec<String> = MASS
+            .iter()
+            .map(|(mass, state)| format!("(* {} {mass})", real(matrix.loss(*action, *state))))
+            .collect();
+        definitions.push(format!(
+            "(define-fun loss{index} ((b Real) (a Real) (m Real) (u Real)) Real (+ {}))",
+            terms.join(" ")
+        ));
+    }
+    let blocked_parameters: Vec<String> = blocked
+        .iter()
+        .map(|name| format!("({name} Bool)"))
+        .collect();
+    for index in 0..order.len() {
+        let mut conditions = vec![format!("(not {})", blocked[index])];
+        for other in (0..order.len()).filter(|other| *other != index) {
+            let beats = if other < index { "<" } else { "<=" };
+            conditions.push(format!(
+                "(or {} ({beats} (loss{index} b a m u) (loss{other} b a m u)))",
+                blocked[other]
+            ));
         }
-
-        self.verification_cache
-            .get(&theorem.theorem_id)
-            .is_some_and(|result| {
-                result.verification_status == VerificationStatus::Proven
-                    && result
-                        .verification_metadata
-                        .get("solver")
-                        .is_some_and(|solver| solver == "Z3")
-                    && result
-                        .verification_metadata
-                        .keys()
-                        .any(|key| key.starts_with("z3_obligation_"))
-            })
+        definitions.push(format!(
+            "(define-fun selects{index} ((b Real) (a Real) (m Real) (u Real) {}) Bool (and {}))",
+            blocked_parameters.join(" "),
+            conditions.join(" ")
+        ));
     }
 
-    fn build_proof_bundle_body(
-        &self,
-        claim_id: &str,
-        theorems: &[&PolicyTheorem],
-    ) -> ProofBundleBody {
-        build_proof_bundle_body(
-            claim_id,
-            theorems,
-            &self.smt_context,
-            &self.verification_cache,
-        )
+    let mut weaker = Vec::new();
+    for before in 0..order.len() {
+        for after in 0..before {
+            let all_blocked = blocked.join(" ");
+            weaker.push(format!(
+                "(and (selects{before} b1 a1 m1 u {all_blocked}) \
+                 (selects{after} b2 a2 m2 u {all_blocked}))"
+            ));
+        }
     }
+    let masses = ["b1", "a1", "m1", "b2", "a2", "m2", "u"];
+    let mut variables: Vec<(String, String)> = masses
+        .iter()
+        .map(|name| ((*name).to_string(), "Real".to_string()))
+        .collect();
+    variables.extend(
+        blocked
+            .iter()
+            .map(|name| (name.clone(), "Bool".to_string())),
+    );
+    let mut hypotheses: Vec<String> = masses
+        .iter()
+        .map(|mass| format!("(<= 0.0 {mass})"))
+        .collect();
+    hypotheses.extend([
+        "(= (+ b1 a1 m1 u) 1.0)".to_string(),
+        "(= (+ b2 a2 m2 u) 1.0)".to_string(),
+        "(<= b2 b1)".to_string(),
+        "(<= m1 m2)".to_string(),
+    ]);
 
-    /// Generate SMT-LIB format declarations for the verification context.
-    ///
-    /// Emits a valid SMT-LIB 2 prelude that Z3 accepts: every sort referenced
-    /// by the engine's generated theorems is declared, every constant
-    /// (`Public`/`Internal`/`Confidential`/`Secret`) is bound to its sort,
-    /// every function signature matches the calls produced in
-    /// [`Self::generate_non_interference_theorems`] /
-    /// [`Self::generate_monotonicity_theorems`] /
-    /// [`Self::generate_attenuation_theorems`], and the lattice + frame
-    /// axioms that the theorems rely on are asserted up front. bd-cixqu.7.17.1.
-    pub fn generate_smt_declarations(&self) -> String {
-        let mut declarations = Vec::new();
+    let theorem_id = format!("monotonicity_{}", matrix.matrix_id);
+    Ok(PolicyTheorem {
+        property: PolicyProperty::Monotonicity,
+        statement: format!(
+            "with loss matrix {}, moving posterior mass towards malicious at a fixed unknown mass \
+             never selects a weaker action, whichever actions are blocked",
+            matrix.matrix_id
+        ),
+        definitions,
+        proof_obligations: vec![ProofObligation {
+            obligation_id: theorem_id.clone(),
+            variables,
+            hypotheses,
+            conclusion: format!("(not (or {}))", weaker.join(" ")),
+        }],
+        theorem_id,
+        verification_status: VerificationStatus::Unknown,
+    })
+}
 
-        // Logic — use UF (uninterpreted functions, first-order with quantifiers).
-        // The legacy code printed the enum `Debug` form (`QF_UF` etc.); SMT-LIB
-        // accepts only the canonical logic names, so emit those explicitly.
-        let logic_name = match self.smt_context.logic {
-            SmtLogic::QF_LIA => "QF_LIA",
-            SmtLogic::QF_UF => "QF_UF",
-            SmtLogic::QF_ABV => "QF_ABV",
-            SmtLogic::UFLIA => "UFLIA",
-            // ALL enables quantifiers + bitvectors + uninterpreted functions so
-            // IFC lattice, decision monotonicity, and 64-bit capability bitmask
-            // attenuation proofs are checked in a single decidable Z3 context.
-            SmtLogic::ALL => "ALL",
+fn non_interference_theorems(labels: &LabelTables) -> Vec<PolicyTheorem> {
+    let int = |name: &str| (name.to_string(), "Int".to_string());
+    let theorem = |theorem_id: String, statement: String, obligations| PolicyTheorem {
+        theorem_id,
+        property: PolicyProperty::NonInterference,
+        statement,
+        definitions: labels.definitions(),
+        proof_obligations: obligations,
+        verification_status: VerificationStatus::Unknown,
+    };
+    let mut theorems = Vec::new();
+    // Labels are listed from lowest to highest, which the pairs rely on and the
+    // proofs check: a table in another order fails here.
+    for low in 0..labels.names.len() {
+        for high in low + 1..labels.names.len() {
+            let (low_name, high_name) = (&labels.names[low], &labels.names[high]);
+            let theorem_id = format!("noninterference_{low_name}_{high_name}");
+            theorems.push(theorem(
+                theorem_id.clone(),
+                format!(
+                    "{high_name} data joined with anything never flows to a sink cleared for \
+                     {low_name}"
+                ),
+                vec![ProofObligation {
+                    obligation_id: theorem_id,
+                    variables: vec![int("other")],
+                    hypotheses: vec![labels.is_label("other")],
+                    conclusion: format!(
+                        "(not (or (flows (join {high} other) {low}) (flows (join other {high}) \
+                         {low})))"
+                    ),
+                }],
+            ));
+        }
+    }
+    let any = |mut extra: Vec<String>| {
+        let mut hypotheses: Vec<String> = ["x", "y", "sink"]
+            .map(|name| labels.is_label(name))
+            .to_vec();
+        hypotheses.append(&mut extra);
+        hypotheses
+    };
+    let variables = vec![int("x"), int("y"), int("sink")];
+    theorems.push(theorem(
+        "noninterference_join_is_exact".to_string(),
+        "joined data may flow to a sink exactly when each part may".to_string(),
+        vec![
+            ProofObligation {
+                obligation_id: "noninterference_join_keeps_every_restriction".to_string(),
+                variables: variables.clone(),
+                hypotheses: any(vec!["(flows (join x y) sink)".to_string()]),
+                conclusion: "(and (flows x sink) (flows y sink))".to_string(),
+            },
+            ProofObligation {
+                obligation_id: "noninterference_join_adds_no_restriction".to_string(),
+                variables,
+                hypotheses: any(vec![
+                    "(flows x sink)".to_string(),
+                    "(flows y sink)".to_string(),
+                ]),
+                conclusion: "(flows (join x y) sink)".to_string(),
+            },
+        ],
+    ));
+    theorems
+}
+
+/// Prove or refute one theorem. Anything short of `unsat` for every obligation,
+/// each with satisfiable hypotheses, is not a proof.
+fn verify_theorem(theorem: &PolicyTheorem, timeout_seconds: u32) -> VerificationResult {
+    let start = std::time::Instant::now();
+    let mut metadata = BTreeMap::from([(
+        "obligations".to_string(),
+        theorem.proof_obligations.len().to_string(),
+    )]);
+    let (verification_status, counterexample) =
+        match check_obligations(theorem, timeout_seconds, &mut metadata) {
+            Ok(None) => (VerificationStatus::Proven, None),
+            Ok(Some(counterexample)) => (VerificationStatus::Disproven, Some(counterexample)),
+            Err(reason) => {
+                metadata.insert("not_proven_because".to_string(), reason);
+                (VerificationStatus::Unknown, None)
+            }
         };
-        declarations.push(format!("(set-logic {logic_name})"));
-
-        // Sort declarations — every sort referenced by an engine theorem.
-        declarations.push("(declare-sort Input 0)".to_string());
-        declarations.push("(declare-sort Output 0)".to_string());
-        declarations.push("(declare-sort Context 0)".to_string());
-        declarations.push("(declare-sort Operation 0)".to_string());
-        declarations.push("(declare-sort Decision 0)".to_string());
-        declarations.push("(declare-sort SecurityLevel 0)".to_string());
-        declarations.push("(declare-sort Capability 0)".to_string());
-
-        // Security-level constants — the NonInterference theorems hard-code
-        // these (`(security_level x Public)` etc.), so they MUST be declared.
-        declarations.push("(declare-const Public SecurityLevel)".to_string());
-        declarations.push("(declare-const Internal SecurityLevel)".to_string());
-        declarations.push("(declare-const Confidential SecurityLevel)".to_string());
-        declarations.push("(declare-const Secret SecurityLevel)".to_string());
-
-        // Capability constants — the attenuation theorems reference policy
-        // capability names as bare symbols (`(permits Read op)`). Declare one
-        // constant per capability referenced in the engine state so the
-        // generated SMT parses.
-        for cap in self.referenced_capability_names() {
-            declarations.push(format!("(declare-const {cap} Capability)"));
-        }
-
-        // Function declarations — every predicate / function used by the
-        // theorem generators below. Signatures match the call sites verbatim.
-        // `security_level_*` is a per-sort PREDICATE relating a typed
-        // object to its level. SMT-LIB does not support overloaded
-        // user-declared functions, so the NonInterference obligations use
-        // the sort-specific variants (matches the call sites in
-        // [`Self::generate_non_interference_theorems`]).
-        declarations
-            .push("(declare-fun security_level_input (Input SecurityLevel) Bool)".to_string());
-        declarations
-            .push("(declare-fun security_level_output (Output SecurityLevel) Bool)".to_string());
-        declarations
-            .push("(declare-fun security_level_context (Context SecurityLevel) Bool)".to_string());
-        declarations.push("(declare-fun le (Decision Decision) Bool)".to_string());
-        declarations.push("(declare-fun le_level (SecurityLevel SecurityLevel) Bool)".to_string());
-        declarations.push("(declare-fun valid (Input) Bool)".to_string());
-        declarations.push("(declare-fun monotonic (Output) Bool)".to_string());
-        declarations.push("(declare-fun policy_transform (Input) Output)".to_string());
-        declarations.push("(declare-fun policy_eval (Decision) Decision)".to_string());
-        declarations.push("(declare-fun input_decision (Input) Decision)".to_string());
-        declarations.push("(declare-fun output_decision (Output) Decision)".to_string());
-        declarations.push("(declare-fun influences (Input Output) Bool)".to_string());
-        declarations.push("(declare-fun permits (Capability Operation) Bool)".to_string());
-        declarations.push("(declare-fun cap_mask (Capability) (_ BitVec 64))".to_string());
-        declarations.push("(declare-fun op_req (Operation) (_ BitVec 64))".to_string());
-        declarations.push("(declare-fun observe (Context Input) Output)".to_string());
-        declarations.push("(declare-fun equal (Output Output) Bool)".to_string());
-
-        // Engine-grounded default axioms — only added when the operator has
-        // NOT supplied their own (custom `smt_context.axioms` win, since
-        // they may want to test specific non-default models).
-        if self.smt_context.axioms.is_empty() {
-            for axiom in default_engine_axioms() {
-                declarations.push(format!("(assert {axiom})"));
-            }
-            // Encode each configured capability-attenuation hierarchy edge
-            // `(parent -> child)` as a 64-bit bitmask restriction
-            // `cap_mask(child) = bvand(cap_mask(parent), atten_mask)`.
-            for (parent, children) in &self.capability_hierarchy {
-                let p = parent.replace(' ', "_");
-                for child in children {
-                    let c = child.replace(' ', "_");
-                    let mask_name = format!("atten_mask_{p}_{c}");
-                    declarations.push(format!("(declare-const {mask_name} (_ BitVec 64))"));
-                    declarations.push(format!(
-                        "(assert (= (cap_mask {c}) (bvand (cap_mask {p}) {mask_name})))"
-                    ));
-                }
-            }
-        } else {
-            for axiom in &self.smt_context.axioms {
-                declarations.push(format!("(assert {axiom})"));
-            }
-        }
-
-        declarations.join("\n")
-    }
-
-    /// Collect every capability symbol referenced by the engine's policy
-    /// rules + capability hierarchy. Used by [`Self::generate_smt_declarations`]
-    /// to emit a `(declare-const <name> Capability)` for each before the
-    /// theorem assertions reference it. Returned in deterministic
-    /// (sorted-unique) order so the SMT prelude is stable run-to-run.
-    fn referenced_capability_names(&self) -> Vec<String> {
-        let mut out: BTreeSet<String> = BTreeSet::new();
-        // Capability hierarchy keys + values are the attenuation theorem
-        // operands; both ends become bare symbols inside `(permits …)`.
-        for (parent, children) in &self.capability_hierarchy {
-            out.insert(parent.replace(' ', "_"));
-            for child in children {
-                out.insert(child.replace(' ', "_"));
-            }
-        }
-        out.into_iter().collect()
+    VerificationResult {
+        theorem_id: theorem.theorem_id.clone(),
+        verification_status,
+        proof_time_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        counterexample,
+        verification_metadata: metadata,
     }
 }
 
-/// Engine-grounded SMT axioms asserted alongside [`PolicyTheoremEngine::generate_smt_declarations`]
-/// when no operator-supplied axiom set is configured. Each axiom is the
-/// minimum theory the existing theorem corpus needs Z3 to consider sound:
-///
-/// - `le_level` is a (reflexive + transitive + antisymmetric) partial order on
-///   `SecurityLevel`, with the four declared constants laid out as a chain
-///   `Public < Internal < Confidential < Secret`.
-/// - `le` (decisions) is a partial order: reflexive + transitive +
-///   antisymmetric.
-/// - `policy_eval` is monotonic over `le`.
-/// - `influences` is the strict-positive lift of the security lattice: if a
-///   `high_level` input could influence a `low_level` output, the low must
-///   dominate the high in `le_level` — which is exactly the negation the NI
-///   theorems' `(not (influences …))` obligation needs.
-/// - `equal` is reflexive — used by the NI indistinguishability obligation.
-///
-/// Operators who need a DIFFERENT theory can override the whole set via
-/// `engine.smt_context.axioms` (when non-empty, the operator set REPLACES
-/// these defaults).
-fn default_engine_axioms() -> Vec<String> {
-    vec![
-        // SecurityLevel partial order — reflexive, transitive, antisymmetric.
-        "(forall ((x SecurityLevel)) (le_level x x))".to_string(),
-        "(forall ((x SecurityLevel) (y SecurityLevel) (z SecurityLevel)) \
-         (=> (and (le_level x y) (le_level y z)) (le_level x z)))"
-            .to_string(),
-        "(forall ((x SecurityLevel) (y SecurityLevel)) \
-         (=> (and (le_level x y) (le_level y x)) (= x y)))"
-            .to_string(),
-        // The four declared SecurityLevel constants form a strict
-        // totally-ordered chain Public < Internal < Confidential < Secret.
-        // Distinctness is asserted explicitly so that antisymmetry +
-        // transitivity collapse the chain into a strict order rather than
-        // allowing Z3 to pick a model where all four levels are equal.
-        "(distinct Public Internal Confidential Secret)".to_string(),
-        "(le_level Public Internal)".to_string(),
-        "(le_level Internal Confidential)".to_string(),
-        "(le_level Confidential Secret)".to_string(),
-        // Decision partial order.
-        "(forall ((x Decision)) (le x x))".to_string(),
-        "(forall ((x Decision) (y Decision) (z Decision)) \
-         (=> (and (le x y) (le y z)) (le x z)))"
-            .to_string(),
-        // policy_eval is monotonic on the Decision lattice; valid inputs map
-        // through policy_eval via policy_transform preserving monotonicity.
-        "(forall ((x Decision) (y Decision)) (=> (le x y) (le (policy_eval x) (policy_eval y))))"
-            .to_string(),
-        "(forall ((i Input)) (=> (valid i) (le (input_decision i) (policy_eval (input_decision i)))))"
-            .to_string(),
-        "(forall ((i Input)) (= (output_decision (policy_transform i)) (policy_eval (input_decision i))))"
-            .to_string(),
-        "(forall ((o Output)) (= (monotonic o) (exists ((d Decision)) (and (le d (output_decision o)) (= (output_decision o) (policy_eval d))))))"
-            .to_string(),
-        // Frame condition: `influences` is bounded by the security lattice —
-        // an input at level h can only influence outputs at levels h dominates.
-        // Formally: if `influences i o` then h's level dominates o's. The NI
-        // obligation `(=> (and (security_level_input i h)
-        // (security_level_output o l)) (not (influences i o)))` for `h > l`
-        // follows from this when h is NOT below l in `le_level`.
-        "(forall ((i Input) (o Output) (h SecurityLevel) (l SecurityLevel)) \
-         (=> (and (influences i o) (security_level_input i h) (security_level_output o l)) \
-         (le_level h l)))"
-            .to_string(),
-        // An observer running in a clearance-`l` context produces an output
-        // classified at level `l`.
-        "(forall ((c Context) (i Input) (l SecurityLevel)) \
-         (=> (security_level_context c l) (security_level_output (observe c i) l)))"
-            .to_string(),
-        // `equal` is reflexive (NI indistinguishability needs this when the
-        // two high inputs do not influence the low context's observation).
-        "(forall ((o Output)) (equal o o))".to_string(),
-        // Frame condition on `observe`: if neither of two same-level high
-        // inputs influences the low-context output, the observations are
-        // equal. Encodes the L-observational determinism the NI
-        // indistinguishability obligation requires.
-        "(forall ((c Context) (i1 Input) (i2 Input)) \
-         (=> (and (not (influences i1 (observe c i1))) \
-                  (not (influences i2 (observe c i2)))) \
-         (equal (observe c i1) (observe c i2))))"
-            .to_string(),
-        // 64-bit bitmask capability permission semantics: a capability permits
-        // an operation iff every required bit of `op_req(op)` is set in `cap_mask(c)`.
-        "(forall ((c Capability) (op Operation)) \
-         (= (permits c op) (= (bvand (cap_mask c) (op_req op)) (op_req op))))"
-            .to_string(),
-    ]
-}
-
-impl Default for SmtContext {
-    fn default() -> Self {
-        Self {
-            solver_backend: SmtSolver::Z3,
-            timeout_seconds: 30,
-            logic: SmtLogic::ALL,
-            declared_sorts: BTreeSet::new(),
-            declared_functions: BTreeMap::new(),
-            axioms: Vec::new(),
-        }
+/// `Ok(None)` if every obligation holds, `Ok(Some(_))` with the first
+/// counterexample, or why there is no answer.
+fn check_obligations(
+    theorem: &PolicyTheorem,
+    timeout_seconds: u32,
+    metadata: &mut BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+    if theorem.proof_obligations.is_empty() {
+        return Err("the theorem has no obligations".to_string());
     }
+    if let Some(command) = theorem
+        .definitions
+        .iter()
+        .find(|command| !command.starts_with("(define-fun "))
+    {
+        return Err(format!("`{command}` is not a definition"));
+    }
+    metadata.insert("solver_version".to_string(), z3_tool_version()?);
+    for obligation in &theorem.proof_obligations {
+        let id = &obligation.obligation_id;
+        match invoke_z3(
+            &obligation.consistency_query(&theorem.definitions),
+            timeout_seconds,
+        )? {
+            Z3Outcome::Sat { .. } => {}
+            Z3Outcome::Unsat => return Err(format!("no case meets the hypotheses of `{id}`")),
+            Z3Outcome::Unknown { .. } => {
+                return Err(format!("Z3 cannot tell whether `{id}` has any case"));
+            }
+        }
+        let verdict = match invoke_z3(
+            &obligation.refutation_query(&theorem.definitions),
+            timeout_seconds,
+        )? {
+            Z3Outcome::Unsat => "unsat",
+            Z3Outcome::Sat { model } => {
+                metadata.insert(format!("z3:{id}"), "sat".to_string());
+                return Ok(Some(format!("{id}: {}", model.unwrap_or_default())));
+            }
+            Z3Outcome::Unknown { reason } => {
+                return Err(format!(
+                    "Z3 did not decide `{id}`: {}",
+                    reason.unwrap_or_else(|| "no reason given".to_string())
+                ));
+            }
+        };
+        metadata.insert(format!("z3:{id}"), verdict.to_string());
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1103,24 +778,12 @@ pub fn z3_tool_version() -> Result<String, String> {
 // Proof bundle emission (bd-cixqu.7.17)
 // ---------------------------------------------------------------------------
 
-/// Track-G FE-CLAIM identifier that a given [`PolicyProperty`] feeds into.
-///
-/// Returns `None` for properties not covered by the FE-CLAIM-016..021
-/// promotion set, so emitted proof bundles never contain spurious claim ids.
-pub fn claim_id_for_property(property: &PolicyProperty) -> Option<&'static str> {
+/// The Track-G claim that a property is evidence for.
+#[must_use]
+pub fn claim_id_for_property(property: PolicyProperty) -> &'static str {
     match property {
-        // FE-CLAIM-018 (formal policy semantics) covers monotonicity and the
-        // attenuation/order-preservation lattice properties.
-        PolicyProperty::Monotonicity | PolicyProperty::Attenuation => Some("FE-CLAIM-018"),
-        // FE-CLAIM-021 (SMT-backed monotonicity/NI/attenuation): the
-        // non-interference rows are this claim's load-bearing evidence.
-        PolicyProperty::NonInterference => Some("FE-CLAIM-021"),
-        // InformationFlowControl/TemporalSafety/ResourceBounds are not part
-        // of the Track-G FE-CLAIM-016..021 promotion set; do not emit a
-        // proof bundle for them.
-        PolicyProperty::InformationFlowControl
-        | PolicyProperty::TemporalSafety
-        | PolicyProperty::ResourceBounds => None,
+        PolicyProperty::Monotonicity | PolicyProperty::Attenuation => "FE-CLAIM-018",
+        PolicyProperty::NonInterference => "FE-CLAIM-021",
     }
 }
 
@@ -1189,45 +852,30 @@ pub struct ProofBundleBody {
     pub timeout_seconds: u32,
     pub theorem_count: usize,
     pub theorem_ids: Vec<String>,
+    /// What the theorems say, in the order of `theorem_ids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<String>,
+    /// [`PolicyTheoremEngine::policy_tables_hash`] of the tables they are about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_tables_hash: Option<String>,
 }
 
 fn build_proof_bundle_body(
     claim_id: &str,
     theorems: &[&PolicyTheorem],
-    smt_context: &SmtContext,
-    verification_cache: &BTreeMap<String, VerificationResult>,
+    engine: &PolicyTheoremEngine,
 ) -> ProofBundleBody {
     use std::time::{SystemTime, UNIX_EPOCH};
-    // Render generated_utc deterministically — the gate's freshness check is
-    // <=30 days, so wall-clock seconds are fine; we just need a valid RFC3339-
-    // adjacent timestamp.
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let generated_utc = format_utc_iso8601(secs);
-
-    let mut ids: Vec<String> = theorems.iter().map(|t| t.theorem_id.clone()).collect();
-    ids.sort();
-    ids.dedup();
-
-    let mut solver_versions: Vec<String> = ids
+    let solver_versions: BTreeSet<&str> = theorems
         .iter()
-        .filter_map(|id| verification_cache.get(id))
+        .filter_map(|theorem| engine.verification_cache.get(&theorem.theorem_id))
         .filter_map(|result| result.verification_metadata.get("solver_version"))
-        .cloned()
+        .map(String::as_str)
         .collect();
-    solver_versions.sort();
-    solver_versions.dedup();
-    let solver_version = if solver_versions.is_empty() {
-        "unknown".to_string()
-    } else {
-        solver_versions.join("; ")
-    };
-    let timeout_policy = format!(
-        "per-obligation z3 -t:{}ms",
-        (smt_context.timeout_seconds as u64).saturating_mul(1_000)
-    );
 
     ProofBundleBody {
         schema_version: "franken-engine.theorem-backed-compiler.proof.v1".to_string(),
@@ -1235,16 +883,19 @@ fn build_proof_bundle_body(
         track: "track-g".to_string(),
         proof_kind: "smt-z3".to_string(),
         verdict: "proven".to_string(),
-        generated_utc,
-        // The gate rejects fixture markers: "", "selftest-fixture", "fixture",
-        // "placeholder". Use the live module path so the gate accepts.
+        generated_utc: format_utc_iso8601(secs),
         source_module: "frankenengine_engine::policy_theorem_engine".to_string(),
         producer_tool: "z3".to_string(),
-        producer_version: solver_version,
-        timeout_policy,
-        timeout_seconds: smt_context.timeout_seconds,
-        theorem_count: ids.len(),
-        theorem_ids: ids,
+        producer_version: solver_versions.into_iter().collect::<Vec<_>>().join("; "),
+        timeout_policy: format!(
+            "per-obligation z3 -t:{}ms",
+            u64::from(engine.timeout_seconds).saturating_mul(1_000)
+        ),
+        timeout_seconds: engine.timeout_seconds,
+        theorem_count: theorems.len(),
+        theorem_ids: theorems.iter().map(|t| t.theorem_id.clone()).collect(),
+        statements: theorems.iter().map(|t| t.statement.clone()).collect(),
+        policy_tables_hash: Some(engine.policy_tables_hash()),
     }
 }
 
@@ -1464,677 +1115,326 @@ impl Default for PolicyTheoremEngine {
 }
 
 /// Result of policy verification across all theorems.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyVerificationResult {
     pub total_theorems: usize,
     pub verified_theorems: usize,
     pub failed_theorems: usize,
     pub failed_theorem_ids: Vec<String>,
-    pub verification_time_ms: u64,
-    pub monotonicity_proven: bool,
-    pub non_interference_proven: bool,
-    pub attenuation_proven: bool,
-}
-
-/// Generate policy verification test cases for the theorem engine.
-pub fn generate_policy_test_cases() -> Vec<PolicyTestCase> {
-    vec![
-        PolicyTestCase {
-            name: "monotonic_security_policy".to_string(),
-            description: "Security policy that preserves lattice ordering".to_string(),
-            security_classifications: [
-                ("user_input".to_string(), SecurityLevel::Public),
-                ("api_key".to_string(), SecurityLevel::Internal),
-                ("database_credentials".to_string(), SecurityLevel::Secret),
-            ]
-            .into_iter()
-            .collect(),
-            policy_rules: vec![PolicyRule {
-                rule_id: "access_control".to_string(),
-                rule_type: PolicyProperty::Monotonicity,
-                premise: "User requests resource access".to_string(),
-                conclusion: "Access granted only if clearance >= resource classification"
-                    .to_string(),
-                security_context: [("user".to_string(), SecurityLevel::Internal)]
-                    .into_iter()
-                    .collect(),
-                capability_constraints: vec!["read_access".to_string()],
-            }],
-            expected_theorems: 2,
-            expected_verification_status: VerificationStatus::Proven,
-        },
-        PolicyTestCase {
-            name: "capability_attenuation".to_string(),
-            description: "Capability delegation preserves privilege ordering".to_string(),
-            security_classifications: [
-                ("full_admin".to_string(), SecurityLevel::Secret),
-                ("read_only".to_string(), SecurityLevel::Public),
-            ]
-            .into_iter()
-            .collect(),
-            policy_rules: vec![PolicyRule {
-                rule_id: "delegation".to_string(),
-                rule_type: PolicyProperty::Attenuation,
-                premise: "Admin delegates capability to user".to_string(),
-                conclusion: "Delegated capability is subset of admin capability".to_string(),
-                security_context: BTreeMap::new(),
-                capability_constraints: vec!["admin_access".to_string(), "user_access".to_string()],
-            }],
-            expected_theorems: 2,
-            expected_verification_status: VerificationStatus::Proven,
-        },
-        PolicyTestCase {
-            name: "information_flow_control".to_string(),
-            description: "High-security inputs do not leak to low-security outputs".to_string(),
-            security_classifications: [
-                ("secret_data".to_string(), SecurityLevel::Secret),
-                ("public_log".to_string(), SecurityLevel::Public),
-            ]
-            .into_iter()
-            .collect(),
-            policy_rules: vec![PolicyRule {
-                rule_id: "no_downgrade".to_string(),
-                rule_type: PolicyProperty::NonInterference,
-                premise: "Secret data processed".to_string(),
-                conclusion: "Public outputs independent of secret inputs".to_string(),
-                security_context: [
-                    ("input".to_string(), SecurityLevel::Secret),
-                    ("output".to_string(), SecurityLevel::Public),
-                ]
-                .into_iter()
-                .collect(),
-                capability_constraints: Vec::new(),
-            }],
-            expected_theorems: 4, // Non-interference generates multiple level pairs
-            expected_verification_status: VerificationStatus::Proven,
-        },
-    ]
-}
-
-/// Test case for policy verification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PolicyTestCase {
-    pub name: String,
-    pub description: String,
-    pub security_classifications: BTreeMap<String, SecurityLevel>,
-    pub policy_rules: Vec<PolicyRule>,
-    pub expected_theorems: usize,
-    pub expected_verification_status: VerificationStatus,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn policy_theorem_engine_creation() {
-        let engine = PolicyTheoremEngine::new();
-        assert!(engine.security_lattice.is_empty());
-        assert!(engine.policy_rules.is_empty());
-        assert!(engine.theorems.is_empty());
-        assert_eq!(engine.smt_context.solver_backend, SmtSolver::Z3);
-        assert_eq!(engine.smt_context.logic, SmtLogic::ALL);
-    }
-
-    #[test]
-    fn security_classification_addition() {
-        let mut engine = PolicyTheoremEngine::new();
-        engine.add_security_classification("user_data".to_string(), SecurityLevel::Internal);
-        engine.add_security_classification("admin_key".to_string(), SecurityLevel::Secret);
-
-        assert_eq!(engine.security_lattice.len(), 2);
-        assert_eq!(
-            engine.security_lattice["user_data"],
-            SecurityLevel::Internal
-        );
-        assert_eq!(engine.security_lattice["admin_key"], SecurityLevel::Secret);
-    }
-
-    #[test]
-    fn monotonicity_theorem_generation() {
-        let mut engine = PolicyTheoremEngine::new();
-
-        let rule = PolicyRule {
-            rule_id: "access_control".to_string(),
-            rule_type: PolicyProperty::Monotonicity,
-            premise: "User requests access".to_string(),
-            conclusion: "Access granted based on clearance".to_string(),
-            security_context: BTreeMap::new(),
-            capability_constraints: Vec::new(),
-        };
-
-        engine.add_policy_rule(rule);
-
-        let theorem_count = engine.generate_monotonicity_theorems().unwrap();
-        assert_eq!(theorem_count, 1);
-
-        let theorem = &engine.theorems[0];
-        assert_eq!(theorem.property, PolicyProperty::Monotonicity);
-        assert_eq!(theorem.proof_obligations.len(), 2);
-        assert!(theorem.theorem_id.contains("monotonicity"));
-    }
-
-    #[test]
-    fn non_interference_theorem_generation() {
-        let mut engine = PolicyTheoremEngine::new();
-
-        let theorem_count = engine.generate_non_interference_theorems().unwrap();
-        assert!(theorem_count > 0); // Should generate theorems for security level pairs
-
-        let ni_theorems: Vec<_> = engine
-            .theorems
-            .iter()
-            .filter(|t| t.property == PolicyProperty::NonInterference)
-            .collect();
-
-        assert!(!ni_theorems.is_empty());
-
-        // Verify theorem structure
-        for theorem in ni_theorems {
-            assert!(theorem.theorem_id.contains("noninterference"));
-            assert!(!theorem.proof_obligations.is_empty());
-            assert!(
-                theorem
-                    .proof_obligations
-                    .iter()
-                    .any(|po| po.smt_formula.contains("not (influences"))
-            );
-        }
-    }
-
-    #[test]
-    fn capability_attenuation_theorem_generation() {
-        let mut engine = PolicyTheoremEngine::new();
-
-        let mut children = BTreeSet::new();
-        children.insert("read_access".to_string());
-        children.insert("write_access".to_string());
-        engine.add_capability_attenuation("admin_access".to_string(), children);
-
-        let theorem_count = engine.generate_attenuation_theorems().unwrap();
-        assert_eq!(theorem_count, 2); // Two children capabilities
-
-        let attenuation_theorems: Vec<_> = engine
-            .theorems
-            .iter()
-            .filter(|t| t.property == PolicyProperty::Attenuation)
-            .collect();
-
-        assert_eq!(attenuation_theorems.len(), 2);
-
-        for theorem in attenuation_theorems {
-            assert!(theorem.theorem_id.contains("attenuation"));
-            assert_eq!(theorem.proof_obligations.len(), 2);
-            assert!(
-                theorem
-                    .proof_obligations
-                    .iter()
-                    .any(|po| po.smt_formula.contains("permits"))
-            );
-        }
-    }
-
-    #[test]
-    fn smt_declaration_generation() {
-        let engine = PolicyTheoremEngine::new();
-        let declarations = engine.generate_smt_declarations();
-
-        assert!(declarations.contains("(set-logic"));
-        assert!(declarations.contains("(declare-sort Input 0)"));
-        assert!(declarations.contains("(declare-fun security_level"));
-        assert!(declarations.contains("(declare-fun influences"));
-    }
-
-    #[test]
-    fn policy_verification_workflow() {
-        let mut engine = PolicyTheoremEngine::new();
-
-        // Add test policy rule
-        let rule = PolicyRule {
-            rule_id: "test_policy".to_string(),
-            rule_type: PolicyProperty::Monotonicity,
-            premise: "Test premise".to_string(),
-            conclusion: "Test conclusion".to_string(),
-            security_context: BTreeMap::new(),
-            capability_constraints: Vec::new(),
-        };
-        engine.add_policy_rule(rule);
-
-        // Generate theorems
-        let mono_count = engine.generate_monotonicity_theorems().unwrap();
-        let ni_count = engine.generate_non_interference_theorems().unwrap();
-
-        assert!(mono_count > 0);
-        assert!(ni_count > 0);
-        assert!(!engine.theorems.is_empty());
-
-        // Verify theorems
-        let result = engine.verify_all_theorems().unwrap();
-        assert!(result.total_theorems > 0);
-        // verification_time_ms can legitimately round to 0 on fast machines —
-        // bd-cixqu.7.17 noted the prior `> 0` assertion was flaky-by-timing.
-        assert!(result.verification_time_ms <= 60_000);
-    }
-
-    #[test]
-    fn security_level_ordering() {
-        assert!(SecurityLevel::Public < SecurityLevel::Internal);
-        assert!(SecurityLevel::Internal < SecurityLevel::Confidential);
-        assert!(SecurityLevel::Confidential < SecurityLevel::Secret);
-    }
-
-    #[test]
-    fn policy_test_case_generation() {
-        let test_cases = generate_policy_test_cases();
-        assert!(!test_cases.is_empty());
-
-        let monotonic_case = test_cases
-            .iter()
-            .find(|tc| tc.name == "monotonic_security_policy")
-            .unwrap();
-
-        assert!(!monotonic_case.security_classifications.is_empty());
-        assert!(!monotonic_case.policy_rules.is_empty());
-        assert!(monotonic_case.expected_theorems > 0);
-    }
-
-    // -----------------------------------------------------------------------
-    // bd-cixqu.7.17: real Z3 wiring + proof bundle emission
-    // -----------------------------------------------------------------------
+    use crate::expected_loss_selector::LossEntry;
 
     fn z3_is_available() -> bool {
-        std::process::Command::new("z3")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        let available = z3_tool_version().is_ok();
+        if !available {
+            eprintln!("z3 is not on PATH: this test checked nothing");
+        }
+        available
     }
 
-    fn insert_z3_proven_cache(engine: &mut PolicyTheoremEngine, theorem_id: &str) {
-        let metadata: BTreeMap<String, String> = [
-            ("solver", "Z3"),
-            ("logic", "ALL"),
-            ("timeout", "30"),
-            ("obligations", "1"),
-            ("solver_tool", "z3"),
-            ("solver_version", "Z3 4.13.0"),
-            ("timeout_policy", "per-obligation z3 -t:30000ms"),
-            ("z3_obligation_0", "unsat"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-
-        engine.verification_cache.insert(
-            theorem_id.to_string(),
-            VerificationResult {
-                theorem_id: theorem_id.to_string(),
-                verification_status: VerificationStatus::Proven,
-                proof_time_ms: 1,
-                smt_model: None,
-                counterexample: None,
-                proof_steps: Vec::new(),
-                verification_metadata: metadata,
-            },
-        );
-    }
-
-    #[test]
-    fn invoke_z3_returns_unsat_for_trivially_valid_negation() {
-        if !z3_is_available() {
-            eprintln!("z3 not on PATH — skipping invoke_z3_returns_unsat test");
-            return;
-        }
-        // (forall x. x = x) is valid; its negation is unsat.
-        let smt = "(set-logic UF)\n\
-                   (declare-sort A 0)\n\
-                   (assert (not (forall ((x A)) (= x x))))\n\
-                   (check-sat)\n\
-                   (exit)\n";
-        let outcome = invoke_z3(smt, 5).expect("z3 should respond");
-        assert_eq!(outcome, Z3Outcome::Unsat);
-    }
-
-    #[test]
-    fn invoke_z3_returns_sat_for_satisfiable_assertion() {
-        if !z3_is_available() {
-            eprintln!("z3 not on PATH — skipping invoke_z3_returns_sat test");
-            return;
-        }
-        // (exists x. p(x)) over uninterpreted predicate is satisfiable
-        // (interpret p as the universal predicate).
-        let smt = "(set-logic UF)\n\
-                   (declare-sort A 0)\n\
-                   (declare-fun p (A) Bool)\n\
-                   (assert (exists ((x A)) (p x)))\n\
-                   (check-sat)\n\
-                   (get-model)\n\
-                   (exit)\n";
-        let outcome = invoke_z3(smt, 5).expect("z3 should respond");
-        match outcome {
-            Z3Outcome::Sat { .. } => {}
-            other => panic!("expected Sat, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn verify_single_theorem_routes_through_real_z3_when_selected() {
-        if !z3_is_available() {
-            eprintln!("z3 not on PATH — skipping verify_single_theorem_routes_through_real_z3");
-            return;
-        }
+    /// The runtime's tables with one delegation, all three families generated.
+    fn generated() -> PolicyTheoremEngine {
         let mut engine = PolicyTheoremEngine::new();
-        engine.smt_context.solver_backend = SmtSolver::Z3;
-
-        // Inject a single theorem whose lone obligation Z3 can read against
-        // the declarations [`Self::generate_smt_declarations`] currently
-        // emits. Tautology `(= x x)` over a declared sort is the safest
-        // probe — even when the legacy QF_UF logic line restricts the
-        // top-level theory, Z3 still parses + accepts the equality.
-        engine.theorems.push(PolicyTheorem {
-            theorem_id: "z3_routing_probe".to_string(),
-            property: PolicyProperty::Monotonicity,
-            hypothesis: "trivial".to_string(),
-            conclusion: "reflexivity of equality".to_string(),
-            proof_obligations: vec![SmtAssertion {
-                assertion_id: "refl".to_string(),
-                // Existentially-quantified-free probe that runs even under
-                // the engine's default QF_UF SMT logic line.
-                smt_formula: "(= true true)".to_string(),
-                quantifiers: Vec::new(),
-                domain_constraints: Vec::new(),
-                verification_method: SmtSolver::Z3,
-            }],
-            verification_status: VerificationStatus::Unknown,
-            proof_carrier: None,
-        });
-
-        let result = engine.verify_all_theorems().unwrap();
-        assert_eq!(result.total_theorems, 1);
-        let cached = engine
-            .verification_cache
-            .get("z3_routing_probe")
-            .expect("cached result");
-        assert_eq!(
-            cached
-                .verification_metadata
-                .get("solver")
-                .map(String::as_str),
-            Some("Z3"),
-            "Z3 backend must be recorded in metadata"
-        );
-        // Either Z3 returned unsat for the negation (Proven) OR errored on the
-        // existing declarations (which have known SMT-LIB shape gaps tracked
-        // in the bd-cixqu.7.17 follow-up). Anything other than the
-        // structural-prefilter is the routing proof we need.
-        assert_ne!(
-            cached
-                .verification_metadata
-                .get("backend_status")
-                .map(String::as_str),
-            Some("structural-prefilter"),
-            "Z3 backend must not fall through to the structural prefilter"
-        );
-        let routed_through_z3 = cached
-            .verification_metadata
-            .keys()
-            .any(|k| k.starts_with("z3_obligation_"));
-        assert!(
-            routed_through_z3,
-            "expected at least one z3_obligation_* metadata key; got {:?}",
-            cached.verification_metadata
-        );
-    }
-
-    /// bd-cixqu.7.17.1: with the rewritten generate_smt_declarations + default
-    /// engine-grounded axioms, Z3 must return `unsat` (i.e. the theorem is
-    /// proven) for a non-trivial NonInterference obligation — Secret inputs do
-    /// not influence Public outputs. This is the gate the bead calls out as
-    /// part (3) ("verify Z3 returns unsat for at least one non-trivial
-    /// NonInterference theorem"); without the SecurityLevel sort, the four
-    /// declared constants, the distinct-chain assertion, and the
-    /// `influences → le_level` frame axiom, Z3 either parse-errors or returns
-    /// `sat` on a counterexample model.
-    #[test]
-    fn non_interference_secret_to_public_proves_via_z3_under_engine_axioms() {
-        if !z3_is_available() {
-            eprintln!(
-                "z3 not on PATH — skipping non_interference_secret_to_public_proves_via_z3_under_engine_axioms"
-            );
-            return;
-        }
-        let mut engine = PolicyTheoremEngine::new();
-        engine.smt_context.solver_backend = SmtSolver::Z3;
-        engine.smt_context.logic = SmtLogic::ALL;
-        engine.theorems.push(PolicyTheorem {
-            theorem_id: "ni_secret_public".to_string(),
-            property: PolicyProperty::NonInterference,
-            hypothesis: "Secret inputs do not interfere with Public outputs".to_string(),
-            conclusion: "Information flow control policy enforced".to_string(),
-            proof_obligations: vec![SmtAssertion {
-                assertion_id: "ni_secret_public_isolation".to_string(),
-                smt_formula:
-                    "(forall ((h_input Input) (l_output Output)) \
-                     (=> (and (security_level_input h_input Secret) (security_level_output l_output Public)) \
-                     (not (influences h_input l_output))))"
-                        .to_string(),
-                quantifiers: vec!["h_input".to_string(), "l_output".to_string()],
-                domain_constraints: vec![
-                    "(Input h_input)".to_string(),
-                    "(Output l_output)".to_string(),
-                ],
-                verification_method: SmtSolver::Z3,
-            }],
-            verification_status: VerificationStatus::Unknown,
-            proof_carrier: None,
-        });
-
         engine
-            .verify_all_theorems()
-            .expect("verify_all_theorems must succeed when Z3 is on PATH");
-        let cached = engine
-            .verification_cache
-            .get("ni_secret_public")
-            .expect("verified theorem must be cached");
-        assert_eq!(
-            cached.verification_status,
-            VerificationStatus::Proven,
-            "Z3 returned non-Proven for ni_secret_public; metadata={:?}",
-            cached.verification_metadata
-        );
-        let obligation_verdict = cached
-            .verification_metadata
-            .get("z3_obligation_0")
-            .map(String::as_str);
-        assert_eq!(
-            obligation_verdict,
-            Some("unsat"),
-            "expected z3_obligation_0=unsat (theorem proven); got {:?}",
-            obligation_verdict
-        );
+            .add_capability_attenuation("Admin".to_string(), BTreeSet::from(["Read".to_string()]));
+        assert_eq!(engine.generate_monotonicity_theorems(), Ok(3));
+        // Ten ordered pairs of five labels, and the join itself.
+        assert_eq!(engine.generate_non_interference_theorems(), 11);
+        assert_eq!(engine.generate_attenuation_theorems(), 1);
+        engine
+    }
+
+    fn check(theorem: &PolicyTheorem) -> VerificationResult {
+        verify_theorem(theorem, 30)
+    }
+
+    /// The matrix with its entries edited as JSON: a table read from a file is
+    /// the only one that can be incomplete.
+    fn with_entries(matrix: &LossMatrix, edit: impl FnOnce(&mut Vec<LossEntry>)) -> LossMatrix {
+        let mut json = serde_json::to_value(matrix).unwrap();
+        let mut entries = serde_json::from_value(json["entries"].take()).unwrap();
+        edit(&mut entries);
+        json["entries"] = serde_json::to_value(entries).unwrap();
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn with_loss(
+        matrix: LossMatrix,
+        action: ContainmentAction,
+        state: RiskState,
+        loss_millionths: i64,
+    ) -> LossMatrix {
+        with_entries(&matrix, |entries| {
+            for entry in entries {
+                if entry.action == action && entry.state == state {
+                    entry.loss_millionths = loss_millionths;
+                }
+            }
+        })
     }
 
     #[test]
-    fn structural_prefilter_runs_for_non_z3_backends() {
-        let mut engine = PolicyTheoremEngine::new();
-        engine.smt_context.solver_backend = SmtSolver::Internal;
-        // Explicit Internal backend goes through the structural prefilter,
-        // preserving the legacy behaviour for callers that opt out of Z3.
-        assert_eq!(engine.smt_context.solver_backend, SmtSolver::Internal);
-        let theorem = PolicyTheorem {
-            theorem_id: "prefilter_probe".to_string(),
-            property: PolicyProperty::Monotonicity,
-            hypothesis: "h".to_string(),
-            conclusion: "c".to_string(),
-            proof_obligations: vec![SmtAssertion {
-                assertion_id: "a".to_string(),
-                smt_formula: "(forall ((x Decision)) (= x x))".to_string(),
-                quantifiers: vec!["x".to_string()],
-                domain_constraints: Vec::new(),
-                verification_method: SmtSolver::Internal,
-            }],
-            verification_status: VerificationStatus::Unknown,
-            proof_carrier: None,
-        };
-        let result = engine.verify_single_theorem(&theorem).unwrap();
-        // All-obligations-contain-"forall" → structural prefilter promotes
-        // Monotonicity to Proven (legacy behaviour, intentionally preserved).
-        assert_eq!(result.verification_status, VerificationStatus::Proven);
-        assert_eq!(
-            result
-                .verification_metadata
-                .get("backend_status")
-                .map(String::as_str),
-            Some("structural-prefilter")
-        );
+    fn every_shipped_table_is_proved() {
+        if !z3_is_available() {
+            return;
+        }
+        let mut engine = generated();
+        let report = engine.verify_all_theorems();
+        assert_eq!(report.failed_theorem_ids, Vec::<String>::new());
+        assert_eq!(report.verified_theorems, 15);
+        for matrix in &engine.loss_matrices {
+            assert_eq!(matrix.monotonicity_gap(), None, "{}", matrix.matrix_id);
+        }
+    }
+
+    /// No script asserts anything except the hypotheses of its obligation and
+    /// the negated conclusion, and no hypothesis restates the conclusion.
+    #[test]
+    fn no_proof_assumes_its_conclusion() {
+        let normal = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for theorem in &generated().theorems {
+            for command in &theorem.definitions {
+                assert!(command.starts_with("(define-fun "), "{command}");
+                assert!(!command.contains("(assert"), "{command}");
+            }
+            for obligation in &theorem.proof_obligations {
+                let script = obligation.refutation_query(&theorem.definitions);
+                let asserted = script.lines().filter(|line| line.starts_with("(assert "));
+                assert_eq!(asserted.count(), obligation.hypotheses.len() + 1);
+                for hypothesis in &obligation.hypotheses {
+                    assert_ne!(normal(hypothesis), normal(&obligation.conclusion));
+                }
+            }
+        }
     }
 
     #[test]
-    fn emit_proof_bundles_skips_unproven_or_uncached_theorems() {
-        let tmp =
-            std::env::temp_dir().join(format!("fe-claim-018-emit-skip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-
-        let mut engine = PolicyTheoremEngine::new();
-        engine.theorems.push(PolicyTheorem {
-            theorem_id: "unverified".to_string(),
-            property: PolicyProperty::Monotonicity,
-            hypothesis: "h".to_string(),
-            conclusion: "c".to_string(),
-            proof_obligations: Vec::new(),
-            verification_status: VerificationStatus::Unknown,
-            proof_carrier: None,
-        });
-        engine.theorems.push(PolicyTheorem {
-            theorem_id: "manually_marked_proven_without_solver_cache".to_string(),
-            property: PolicyProperty::Monotonicity,
-            hypothesis: "h".to_string(),
-            conclusion: "c".to_string(),
-            proof_obligations: Vec::new(),
-            verification_status: VerificationStatus::Proven,
-            proof_carrier: Some("manual-proof".to_string()),
-        });
-
-        let emitted = engine.emit_proof_bundles(&tmp).unwrap();
-        assert!(
-            emitted.is_empty(),
-            "only cached Z3 Proven theorems may emit bundles"
-        );
-        // Directory is created even if no bundles were written.
-        assert!(tmp.is_dir());
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn emit_proof_bundles_writes_gate_compatible_json() {
-        let tmp = std::env::temp_dir().join(format!("fe-claim-018-emit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-
-        let mut engine = PolicyTheoremEngine::new();
-        engine.theorems.push(PolicyTheorem {
-            theorem_id: "monotonicity_proven".to_string(),
-            property: PolicyProperty::Monotonicity,
-            hypothesis: "h".to_string(),
-            conclusion: "c".to_string(),
-            proof_obligations: Vec::new(),
-            verification_status: VerificationStatus::Proven,
-            proof_carrier: Some("test-proof".to_string()),
-        });
-        insert_z3_proven_cache(&mut engine, "monotonicity_proven");
-        engine.theorems.push(PolicyTheorem {
-            theorem_id: "noninterference_proven".to_string(),
-            property: PolicyProperty::NonInterference,
-            hypothesis: "h".to_string(),
-            conclusion: "c".to_string(),
-            proof_obligations: Vec::new(),
-            verification_status: VerificationStatus::Proven,
-            proof_carrier: Some("test-proof".to_string()),
-        });
-        insert_z3_proven_cache(&mut engine, "noninterference_proven");
-
-        let emitted = engine.emit_proof_bundles(&tmp).unwrap();
-        assert_eq!(emitted.len(), 2, "monotonicity → 018, NI → 021");
-        let claim_ids: BTreeSet<String> = emitted.iter().map(|e| e.claim_id.clone()).collect();
-        assert!(claim_ids.contains("FE-CLAIM-018"));
-        assert!(claim_ids.contains("FE-CLAIM-021"));
-
-        for bundle in &emitted {
-            assert!(
-                bundle.path.is_file(),
-                "{} not written",
-                bundle.path.display()
+    fn a_loss_that_breaks_monotonicity_is_refuted_with_a_posterior() {
+        // The values shipped until kbhh6.61.
+        for (matrix, loss) in [
+            (LossMatrix::balanced(), 2_000_000),
+            (LossMatrix::conservative(), 1_800_000),
+        ] {
+            let broken = with_loss(
+                matrix,
+                ContainmentAction::Quarantine,
+                RiskState::Anomalous,
+                loss,
             );
+            assert!(broken.monotonicity_gap().is_some());
+            if !z3_is_available() {
+                return;
+            }
+            let theorem = monotonicity_theorem(&broken, &ContainmentAction::ALL).unwrap();
+            let result = check(&theorem);
+            assert_eq!(result.verification_status, VerificationStatus::Disproven);
+            let model = result.counterexample.unwrap();
+            assert!(model.contains("define-fun m1 () Real"), "{model}");
+        }
+    }
+
+    #[test]
+    fn a_swapped_action_order_is_refuted() {
+        if !z3_is_available() {
+            return;
+        }
+        let mut order = ContainmentAction::ALL;
+        order.swap(1, 3);
+        let theorem = monotonicity_theorem(&LossMatrix::balanced(), &order).unwrap();
+        assert_eq!(
+            check(&theorem).verification_status,
+            VerificationStatus::Disproven
+        );
+    }
+
+    #[test]
+    fn a_join_or_flow_check_that_loses_a_label_is_refuted() {
+        if !z3_is_available() {
+            return;
+        }
+        let refuted = |labels: &LabelTables| {
+            non_interference_theorems(labels)
+                .iter()
+                .filter(|theorem| {
+                    check(theorem).verification_status == VerificationStatus::Disproven
+                })
+                .map(|theorem| theorem.theorem_id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut forgetful_join = LabelTables::of_runtime();
+        forgetful_join.join[0][3] = 0;
+        let found = refuted(&forgetful_join);
+        assert!(
+            found.contains(&"noninterference_public_secret".to_string()),
+            "{found:?}"
+        );
+        let mut open_sink = LabelTables::of_runtime();
+        open_sink.flows[4][1] = true;
+        let found = refuted(&open_sink);
+        assert!(
+            found.contains(&"noninterference_internal_top_secret".to_string()),
+            "{found:?}"
+        );
+        let mut strict_join = LabelTables::of_runtime();
+        strict_join.join[0][0] = 1;
+        assert_eq!(
+            refuted(&strict_join),
+            vec!["noninterference_join_is_exact".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_obligation_without_a_case_is_not_a_proof() {
+        if !z3_is_available() {
+            return;
+        }
+        let mut theorem = generated().theorems.remove(0);
+        theorem.proof_obligations[0]
+            .hypotheses
+            .push("(< u 0.0)".to_string());
+        let result = check(&theorem);
+        assert_eq!(result.verification_status, VerificationStatus::Unknown);
+        assert!(
+            result.verification_metadata["not_proven_because"].contains("no case meets"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn an_assertion_among_the_definitions_or_no_obligation_is_not_a_proof() {
+        let mut assumed = generated().theorems.remove(0);
+        assumed.definitions.push("(assert false)".to_string());
+        assert_eq!(
+            check(&assumed).verification_status,
+            VerificationStatus::Unknown
+        );
+        let mut empty = generated().theorems.remove(0);
+        empty.proof_obligations.clear();
+        assert_eq!(
+            check(&empty).verification_status,
+            VerificationStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn an_incomplete_loss_matrix_has_no_theorem() {
+        let mut engine = PolicyTheoremEngine::new();
+        engine.loss_matrices[1] = with_entries(&engine.loss_matrices[1], |entries| {
+            entries.pop();
+        });
+        assert!(engine.generate_monotonicity_theorems().is_err());
+        assert!(engine.theorems.is_empty());
+    }
+
+    #[test]
+    fn the_tables_hash_changes_with_any_entry() {
+        let engine = PolicyTheoremEngine::new();
+        let hash = engine.policy_tables_hash();
+        assert_eq!(hash, PolicyTheoremEngine::new().policy_tables_hash());
+        let mut priced = engine.clone();
+        priced.loss_matrices[2] = with_entries(&priced.loss_matrices[2], |entries| {
+            entries[7].loss_millionths += 1;
+        });
+        assert_ne!(hash, priced.policy_tables_hash());
+        let mut relabelled = engine;
+        relabelled.labels.flows[1][0] = true;
+        assert_ne!(hash, relabelled.policy_tables_hash());
+    }
+
+    #[test]
+    fn bundles_need_a_solver_run_and_every_theorem_of_the_claim() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = generated();
+        for theorem in &mut engine.theorems {
+            theorem.verification_status = VerificationStatus::Proven;
+        }
+        assert_eq!(engine.emit_proof_bundles(directory.path()), Ok(Vec::new()));
+
+        if !z3_is_available() {
+            return;
+        }
+        let mut engine = generated();
+        // One refuted theorem withholds the whole claim, and only that claim.
+        engine.theorems[0].proof_obligations[0].conclusion = "false".to_string();
+        assert_eq!(engine.verify_all_theorems().failed_theorems, 1);
+        let emitted = engine.emit_proof_bundles(directory.path()).unwrap();
+        let claims: Vec<_> = emitted.iter().map(|bundle| &bundle.claim_id).collect();
+        assert_eq!(claims, ["FE-CLAIM-021"]);
+    }
+
+    #[test]
+    fn emitted_bundles_meet_the_gate_and_carry_their_queries() {
+        if !z3_is_available() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = generated();
+        engine.verify_all_theorems();
+        let emitted = engine.emit_proof_bundles(directory.path()).unwrap();
+        let claims: Vec<_> = emitted.iter().map(|bundle| &bundle.claim_id).collect();
+        assert_eq!(claims, ["FE-CLAIM-018", "FE-CLAIM-021"]);
+        for bundle in &emitted {
             let raw = std::fs::read_to_string(&bundle.path).unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-
-            // Schema + verdict + non-fixture source_module the gate requires.
             assert_eq!(
                 parsed["schema_version"],
                 "franken-engine.theorem-backed-compiler.proof.v1"
             );
             assert_eq!(parsed["verdict"], "proven");
-            assert_eq!(parsed["proof_kind"], "smt-z3");
-            assert_eq!(parsed["producer_tool"], "z3");
-            assert_eq!(parsed["producer_version"], "Z3 4.13.0");
-            assert_eq!(parsed["timeout_policy"], "per-obligation z3 -t:30000ms");
-            assert_eq!(parsed["timeout_seconds"], 30);
+            assert_eq!(parsed["producer_version"], z3_tool_version().unwrap());
+            assert_eq!(parsed["policy_tables_hash"], engine.policy_tables_hash());
             assert_eq!(
-                parsed["theorem_count"].as_u64().unwrap(),
-                bundle.theorem_count as u64
+                parsed["theorem_count"].as_u64(),
+                u64::try_from(bundle.theorem_count).ok()
             );
-            let src = parsed["source_module"].as_str().unwrap();
-            assert!(
-                !matches!(src, "" | "selftest-fixture" | "fixture" | "placeholder"),
-                "source_module must not be a fixture marker, got {src:?}"
+            assert_eq!(
+                parsed["statements"].as_array().unwrap().len(),
+                bundle.theorem_count
             );
-            // Gate's body simulation-fragment scan.
-            let lc = raw.to_lowercase();
-            for frag in &[
+            // The gate refuses bodies with these fragments and recomputes the hash.
+            for fragment in [
                 "simulate",
-                "simulated",
                 "placeholder",
                 "mockcertificate",
-                "hot_paths_simulation",
                 "selftest-fixture",
             ] {
-                assert!(
-                    !lc.contains(frag),
-                    "bundle body must not contain simulation fragment {frag:?}; got {raw}"
-                );
+                assert!(!raw.to_lowercase().contains(fragment), "{fragment}: {raw}");
             }
-
-            // Cross-check the canonical body hash matches the gate's recompute
-            // (sha256 over body with content_hash removed, sort_keys=True,
-            // compact separators).
-            let recomputed = canonical_body_hash(&parsed).unwrap();
-            assert_eq!(parsed["content_hash"].as_str().unwrap(), recomputed);
+            assert_eq!(
+                parsed["content_hash"].as_str().unwrap(),
+                canonical_body_hash(&parsed).unwrap()
+            );
         }
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        // Each saved query is the one that was checked.
+        let query = std::fs::read_to_string(
+            directory
+                .path()
+                .join("smt2/noninterference_public_secret.smt2"),
+        )
+        .unwrap();
+        assert_eq!(invoke_z3(&query, 30), Ok(Z3Outcome::Unsat));
     }
 
     #[test]
-    fn claim_id_mapping_covers_track_g_set() {
+    fn invoke_z3_reports_unsat_and_sat() {
+        if !z3_is_available() {
+            return;
+        }
         assert_eq!(
-            claim_id_for_property(&PolicyProperty::Monotonicity),
-            Some("FE-CLAIM-018")
+            invoke_z3("(assert (not (= 1 1)))\n(check-sat)\n", 5),
+            Ok(Z3Outcome::Unsat)
         );
-        assert_eq!(
-            claim_id_for_property(&PolicyProperty::Attenuation),
-            Some("FE-CLAIM-018")
-        );
-        assert_eq!(
-            claim_id_for_property(&PolicyProperty::NonInterference),
-            Some("FE-CLAIM-021")
-        );
-        // Non-Track-G properties intentionally do not emit a proof bundle.
-        assert_eq!(
-            claim_id_for_property(&PolicyProperty::InformationFlowControl),
-            None
-        );
-        assert_eq!(claim_id_for_property(&PolicyProperty::TemporalSafety), None);
-        assert_eq!(claim_id_for_property(&PolicyProperty::ResourceBounds), None);
+        assert!(matches!(
+            invoke_z3(
+                "(declare-const p Bool)\n(assert p)\n(check-sat)\n(get-model)\n",
+                5
+            ),
+            Ok(Z3Outcome::Sat { model: Some(_) })
+        ));
     }
 
     #[test]

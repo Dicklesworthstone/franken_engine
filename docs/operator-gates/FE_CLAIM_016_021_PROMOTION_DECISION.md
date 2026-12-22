@@ -98,13 +98,18 @@ committed 6-claim `repro.lock` bundle exists.** Under the G.10 simultaneous
   and 6 validator classes rather than full whole-compiler and optimization-pass
   proof-carrying compilation (`FE-CLAIM-019`/`FE-CLAIM-020`).
 
-- **FE-CLAIM-018 / 021 (G.7) — real Z3 path, no qualifying live bundle.**
-  `policy_theorem_engine.rs::verify_single_theorem` now defaults to
-  `SmtSolver::Z3`, invokes Z3 with the standard negate-and-check pattern, and
-  fails closed on `sat`, `unknown`, timeouts, and subprocess errors. The
-  `emit_track_g_proof_bundles` binary drives a representative theorem corpus
-  and can emit FE-CLAIM-018/021 bundles. No such current bundle is present for
-  the live gate to recheck, so neither broad claim is yet observed.
+- **FE-CLAIM-018 / 021 (G.7) — proofs about the shipped tables, narrower than
+  the claims.** Until `kbhh6.61` the solver was given the monotonicity property
+  as an axiom, so it "proved" the property for any policy, including the
+  shipped one, which violated it. `policy_theorem_engine.rs` now has no axioms.
+  It generates the loss matrices, the label join and the flow check from the
+  Rust the runtime runs, and proves that a riskier posterior never selects a
+  weaker action, that data above a sink's clearance never flows to it whatever
+  it is joined with, and that a narrowed capability mask permits nothing its
+  parent did not. A bundle carries the hash of those tables.
+  This is less than either claim says: it covers neither a semantics for the
+  policy language and its merge operators (018) nor whole programs (021). No
+  bundle is committed for the live gate to recheck.
 
 - **FE-CLAIM-019 (G.8) — fail-closed verification paths, no qualifying live
   bundle.** `optimization_proof_carriers.rs::verify_proof_obligation` routes
@@ -184,9 +189,10 @@ To promote FE-CLAIM-016..021 to `observed`:
      6 real JS modules through `IR0->IR3` lowering + all 6 G.6 differential
      validators with positive & negative controls); still needs committed
      reproducibility bundle + whole-compiler / optimization-pass composition;
-   - 018/021: install/pin Z3 in the verification environment, execute the
-     Z3-backed producer, and independently recheck the emitted theorem bundles
-     against the exact source revision;
+   - 018/021: either narrow the claims to what `kbhh6.61` proves (see above) or
+     prove the rest, then run `./scripts/run_track_g_full_proof_bundle.sh`,
+     which rechecks every query with a separate Z3 process, at the exact source
+     revision;
    - 019: emit and independently recheck a non-fixture bundle from the bounded
      Z3 and differential/property runner paths over product obligations;
    - 020: compose the above end-to-end.

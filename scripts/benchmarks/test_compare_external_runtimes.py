@@ -619,6 +619,34 @@ class PairedColdTests(unittest.TestCase):
         self.assertEqual([p["status"] for p in result["runs"]], ["ok", "timeout"])
         self.assertEqual(result["runs"][0]["max_gc_pause_ns"], 10)
 
+    def test_profile_phase_keeps_completed_and_refused_cases_packed(self):
+        source = Path(__file__).resolve()
+        samples = [dict(runtime="frankenengine", command=["engine", "run"])]
+        timed = bench._PackedSamples(samples)
+        refused = bench._PackedSamples([{"status": "exit_error", "stderr": "bad input"}])
+        rows = [dict(status="running", samples=timed, source=str(source),
+                     source_sha256=bench.digest_file(source)),
+                dict(status="not_comparable", samples=refused),
+                dict(status="running", samples=timed, source=str(source), source_sha256="changed")]
+        # A failed profile must be checkpointed, even if a subsequent
+        # workload is skipped or has changed on disk.
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(bench, "execute", return_value={"status": "timeout"}) as execute:
+                bench.profile_cases(rows, Path(directory), 2, 10)
+            execute.assert_called_once_with(
+                ["engine", "run", "--emit-profile", str(Path(directory) / "0" / "0.json")], 10)
+        self.assertEqual([row["samples"] for row in rows], [timed, refused, timed])
+        for i in (0, 2):
+            self.assertIsInstance(rows[i]["gc_probes"]["runs"], bench._PackedSamples)
+            self.assertEqual(rows[i]["reason"], "GC probe failed")
+        restored = json.loads(json.dumps(rows, default=bench._checkpoint_value))
+        self.assertEqual([row["status"] for row in restored], ["not_comparable"] * 3)
+        self.assertEqual([row["samples"] for row in restored], [samples, refused.unpack(), samples])
+        self.assertEqual([row["gc_probes"] for row in restored], [
+            {"status": "failed", "runs": [{"status": "timeout"}]},
+            {"status": "skipped", "runs": []},
+            {"status": "failed", "runs": [{"status": "source_changed"}]}])
+
     def observations(self):
         samples = []
         for phase, times in (("preflight", [1000]), ("warmup", [1, 2000]), ("measured", [85, 100, 115])):
@@ -656,6 +684,11 @@ class PairedColdTests(unittest.TestCase):
         self.assertEqual(row["stats"]["frankenengine"]["cv"], 0.15)
         self.assertEqual(row["stats"]["frankenengine"]["p95_ms"], 115)
         self.assertEqual(row["paired_estimates"], summarize(samples[::2] + samples[1::2])["paired_estimates"])
+        packed = bench._PackedSamples(samples)
+        restored = dict(samples=packed, stats=bench.summarize(samples, bench.COLD_NAMES))
+        bench.cold_case(restored, SimpleNamespace(samples=3, warmups=2), bca_ci)
+        self.assertIs(restored["samples"], packed)
+        self.assertEqual(json.loads(json.dumps(restored, default=bench._checkpoint_value)), row)
         for peer, ratio in (("node", 2), ("bun", 3)):
             paired = row["paired_estimates"][peer]
             self.assertEqual(paired["independent_pairs"], 3)

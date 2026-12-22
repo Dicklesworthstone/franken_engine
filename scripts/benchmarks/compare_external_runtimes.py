@@ -425,6 +425,23 @@ def _checkpoint_value(value: object) -> list[dict[str, Any]]:
     raise TypeError(f"Cannot serialize {type(value).__name__}")
 
 
+def profile_cases(cases: list[dict[str, Any]], directory: Path, count: int, timeout: float) -> None:
+    # Profiled children inherit the same launcher RSS floor as timed ones.
+    # Decode just the current case for replay checks, and keep earlier probe
+    # results compact even when a later probe in that set failed.
+    for index, row in enumerate(cases):
+        if row["status"] != "running":
+            row["gc_probes"] = {"status": "skipped", "runs": []}
+            continue
+        path = directory / str(index)
+        path.mkdir(parents=True)
+        probes = collect_gc_probes(dict(row, samples=row["samples"].unpack()), path, count, timeout)
+        probes["runs"] = _PackedSamples(probes["runs"])
+        row["gc_probes"] = probes
+        if probes["status"] != "complete":
+            row.update(status="not_comparable", reason="GC probe failed")
+
+
 def summarize(samples: list[dict[str, Any]], names: tuple[str, ...] = NAMES) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for name in names:
@@ -588,8 +605,11 @@ def paired_estimates(blocks, bootstrap):
 
 
 def cold_case(row, args, bootstrap):
+    samples = row["samples"]
+    if isinstance(samples, _PackedSamples):
+        samples = samples.unpack()
     try:
-        blocks = cold_blocks(row["samples"], args.samples, args.warmups)
+        blocks = cold_blocks(samples, args.samples, args.warmups)
     except ValueError as error:
         row.update(status="not_comparable", reason=str(error))
         return
@@ -749,22 +769,8 @@ def main(argv: list[str] | None = None) -> int:
             save()
             if not args.paired_cold:
                 print_case(row)
-    # All timed children have been reaped. Probes and paired statistics need
-    # the original per-launch records, including failed rounds.
-    for row in report["cases"]:
-        if isinstance(row["samples"], _PackedSamples):
-            row["samples"] = row["samples"].unpack()
     if args.gc_probes:
-        for index, row in enumerate(report["cases"]):
-            if row["status"] != "running":
-                row["gc_probes"] = {"status": "skipped", "runs": []}
-                continue
-            directory = args.out / "gc-profiles" / str(index)
-            directory.mkdir(parents=True)
-            probes = collect_gc_probes(row, directory, args.gc_probes, args.timeout)
-            row["gc_probes"] = probes
-            if probes["status"] != "complete":
-                row.update(status="not_comparable", reason="GC probe failed")
+        profile_cases(report["cases"], args.out / "gc-profiles", args.gc_probes, args.timeout)
         save()
     if args.paired_cold:
         # Importing NumPy and SciPy before any remaining launch raises the

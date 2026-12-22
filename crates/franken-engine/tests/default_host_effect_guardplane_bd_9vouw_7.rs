@@ -765,7 +765,13 @@ fn assert_quarantined_before_execution(
         "{error}"
     );
     assert_eq!(orchestrator.execution_count(), attempts_before);
-    assert!(orchestrator.last_failed_trace_id().is_none());
+    // The refusal is signed under its own trace (kbhh6.64).
+    let record = orchestrator.ledger().entries().last().expect("a record");
+    assert_eq!(record.metadata["outcome"], "refused_while_contained");
+    assert_eq!(
+        orchestrator.last_failed_trace_id(),
+        Some(record.trace_id.as_str())
+    );
     assert!(orchestrator.last_failed_console_output().is_empty());
     assert!(orchestrator.last_failed_host_effect_journal().is_empty());
 }
@@ -991,6 +997,53 @@ fn a_stored_quarantine_is_refused_by_a_later_frankenctl_process() {
         std::fs::read(&damaged).expect("damaged database remains"),
         b"not a database"
     );
+}
+
+/// kbhh6.58: no flag names the database, and the caller picks another name.
+#[cfg(feature = "sibling-persistence")]
+#[test]
+fn a_quarantined_program_stays_refused_under_another_name_with_default_settings() {
+    let directory = guardplane_artifact_dir("quarantine_by_content");
+    let state = directory.join("state");
+    let program = directory.join("program.js");
+    std::fs::write(&program, "console.log('ran');").expect("write program");
+    let changed = directory.join("changed.js");
+    std::fs::write(&changed, "console.log('ran', 2);").expect("write changed program");
+    let frankenctl = |command: &str, input: &std::path::Path, name: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .arg(command)
+            .arg("--input")
+            .arg(input)
+            .args(["--extension-id", name])
+            .env_remove("FRANKENENGINE_STATE_DB")
+            .env("XDG_STATE_HOME", &state)
+            .output()
+            .expect("run frankenctl")
+    };
+
+    let before = frankenctl("run", &program, "second-name");
+    assert_eq!(before.status.code(), Some(0), "{before:?}");
+    assert!(!state.exists(), "an ordinary run stores nothing");
+    let quarantine = frankenctl("quarantine", &program, "first-name");
+    assert_eq!(quarantine.status.code(), Some(0), "{quarantine:?}");
+
+    for (input, name) in [
+        (&program, "first-name"),
+        (&program, "second-name"),
+        (&changed, "first-name"),
+    ] {
+        let refused = frankenctl("run", input, name);
+        assert_eq!(refused.status.code(), Some(2), "{name}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("quarantined"),
+            "{name}: {refused:?}"
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&refused.stdout).expect("failure report");
+        assert_eq!(report["outcome"], "refused_while_contained");
+    }
+    let other = frankenctl("run", &changed, "second-name");
+    assert_eq!(other.status.code(), Some(0), "{other:?}");
 }
 
 #[test]

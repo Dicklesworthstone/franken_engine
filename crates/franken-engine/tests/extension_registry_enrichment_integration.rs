@@ -1116,6 +1116,7 @@ fn enrichment_manifest(
         version,
         publisher_id: publisher_id.clone(),
         publisher_key: publisher_key.clone(),
+        entry: "main.fir".to_string(),
         capabilities: vec![enrichment_capability("net:outbound")],
         artifacts,
         build: enrichment_build_descriptor(),

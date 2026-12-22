@@ -96,6 +96,7 @@ fn manifest(
         version,
         publisher_id: publisher_id.clone(),
         publisher_key: publisher_key.clone(),
+        entry: "main.fir".to_string(),
         capabilities: vec![capability("net:outbound")],
         artifacts,
         build: build_descriptor(),

@@ -59,6 +59,11 @@ pub enum ContainmentError {
         extension_id: String,
         current_state: ContainmentState,
     },
+    /// The same program was quarantined under another name.
+    ContentContained {
+        extension_id: String,
+        contained_as: String,
+    },
     /// Action not applicable in current state.
     InvalidTransition {
         from: ContainmentState,
@@ -85,6 +90,13 @@ impl fmt::Display for ContainmentError {
                 extension_id,
                 current_state,
             } => write!(f, "{extension_id} already in state: {current_state}"),
+            Self::ContentContained {
+                extension_id,
+                contained_as,
+            } => write!(
+                f,
+                "{extension_id} runs the program that was quarantined as {contained_as}"
+            ),
             Self::InvalidTransition { from, action } => {
                 write!(f, "cannot apply {action} from state {from}")
             }

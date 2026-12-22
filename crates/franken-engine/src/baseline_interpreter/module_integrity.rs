@@ -26,6 +26,8 @@ struct ObservedInputs {
 #[derive(Debug, Clone, Default)]
 pub struct ModuleSourceIntegrity {
     expected: Option<Arc<BTreeMap<String, String>>>,
+    /// `expected` lists what a signed package may load, not what a run loaded.
+    signed_package: bool,
     observed: Arc<Mutex<ObservedInputs>>,
 }
 
@@ -35,6 +37,17 @@ impl ModuleSourceIntegrity {
     pub fn replaying(expected: BTreeMap<String, String>) -> Self {
         Self {
             expected: Some(Arc::new(expected)),
+            signed_package: false,
+            observed: Arc::default(),
+        }
+    }
+
+    /// Refuse every file that is not in this root-relative content-hash map of
+    /// a signed package. A program need not load all of them.
+    pub(crate) fn admitting(files: BTreeMap<String, String>) -> Self {
+        Self {
+            expected: Some(Arc::new(files)),
+            signed_package: true,
             observed: Arc::default(),
         }
     }
@@ -42,6 +55,7 @@ impl ModuleSourceIntegrity {
     pub(crate) fn new_attempt(&self) -> Self {
         Self {
             expected: self.expected.clone(),
+            signed_package: self.signed_package,
             observed: Arc::default(),
         }
     }
@@ -75,6 +89,12 @@ impl ModuleSourceIntegrity {
         let failure = if let Some(expected) = &self.expected {
             match expected.get(&key) {
                 Some(expected_hash) if expected_hash == &hash => None,
+                Some(_) if self.signed_package => Some(format!(
+                    "`{key}` differs from the file the publisher signed"
+                )),
+                None if self.signed_package => {
+                    Some(format!("`{key}` is not listed in the signed package"))
+                }
                 Some(_) => Some(format!("module integrity content mismatch for `{key}`")),
                 None => Some(format!("module integrity input `{key}` was not recorded")),
             }
@@ -119,7 +139,8 @@ impl ModuleSourceIntegrity {
         if let Some(error) = &observed.failure {
             return Err(error.clone());
         }
-        if let Some(expected) = &self.expected
+        if !self.signed_package
+            && let Some(expected) = &self.expected
             && let Some(missing) = expected
                 .keys()
                 .find(|key| !observed.hashes.contains_key(*key))
@@ -147,6 +168,29 @@ mod tests {
         let fresh = integrity.new_attempt();
         fresh.observe(root, &path, b"changed").unwrap();
         assert_eq!(fresh.finish().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_signed_package_loads_only_its_own_files_and_need_not_load_all() {
+        let root = Path::new("/package");
+        let listed =
+            |name: &str, bytes: &[u8]| (name.to_string(), ContentHash::compute(bytes).to_hex());
+        let package = ModuleSourceIntegrity::admitting(BTreeMap::from([
+            listed("lib/a.js", b"a"),
+            listed("lib/b.js", b"b"),
+        ]));
+        package.observe(root, &root.join("lib/a.js"), b"a").unwrap();
+        assert_eq!(package.finish().unwrap().len(), 1);
+
+        let changed = package.new_attempt();
+        assert!(changed.observe(root, &root.join("lib/a.js"), b"A").is_err());
+        assert!(
+            changed.finish().is_err(),
+            "a caught loader error still fails the run"
+        );
+        let unlisted = package.new_attempt();
+        assert!(unlisted.observe(root, &root.join("evil.js"), b"a").is_err());
+        assert!(unlisted.finish().is_err());
     }
 
     #[test]

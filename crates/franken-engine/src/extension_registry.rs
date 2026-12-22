@@ -240,6 +240,22 @@ pub struct PublisherIdentity {
 // BuildDescriptor — reproducible build metadata
 // ---------------------------------------------------------------------------
 
+/// The ID a registry gives the publisher with this key.
+///
+/// # Errors
+/// If no ID can be derived from the key.
+pub fn publisher_id(key: &VerificationKey) -> Result<EngineObjectId, RegistryError> {
+    engine_object_id::derive_id(
+        ObjectDomain::SignedManifest,
+        REGISTRY_ZONE,
+        &SchemaId::from_definition(PUBLISHER_SCHEMA_DEF),
+        key.as_bytes(),
+    )
+    .map_err(|e| RegistryError::SignatureInvalid {
+        reason: format!("failed to derive publisher ID: {e}"),
+    })
+}
+
 /// Describes how an extension package was built for reproducibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildDescriptor {
@@ -346,6 +362,8 @@ pub struct ExtensionManifest {
     pub publisher_id: EngineObjectId,
     /// Publisher verification key (for offline verification).
     pub publisher_key: VerificationKey,
+    /// Path of the artifact that runs.
+    pub entry: String,
     /// Capability declarations.
     pub capabilities: Vec<CapabilityDeclaration>,
     /// Content-addressed artifact list.
@@ -365,9 +383,11 @@ pub struct ExtensionManifest {
 impl ExtensionManifest {
     /// Compute the canonical unsigned bytes for signing.
     pub fn unsigned_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
+        // A publisher key may sign other kinds of object too.
+        let mut buf = b"franken-engine.extension-manifest.v2".to_vec();
         append_len_prefixed(&mut buf, self.scope.as_bytes());
         append_len_prefixed(&mut buf, self.name.as_bytes());
+        append_len_prefixed(&mut buf, self.entry.as_bytes());
         buf.extend_from_slice(&self.version.major.to_le_bytes());
         buf.extend_from_slice(&self.version.minor.to_le_bytes());
         buf.extend_from_slice(&self.version.patch.to_le_bytes());
@@ -754,16 +774,7 @@ impl ExtensionRegistry {
         display_name: &str,
         verification_key: VerificationKey,
     ) -> Result<EngineObjectId, RegistryError> {
-        let schema_id = SchemaId::from_definition(PUBLISHER_SCHEMA_DEF);
-        let publisher_id = engine_object_id::derive_id(
-            ObjectDomain::SignedManifest,
-            REGISTRY_ZONE,
-            &schema_id,
-            verification_key.as_bytes(),
-        )
-        .map_err(|e| RegistryError::SignatureInvalid {
-            reason: format!("failed to derive publisher ID: {e}"),
-        })?;
+        let publisher_id = publisher_id(&verification_key)?;
 
         // Reject duplicate publisher registration to prevent re-registration
         // of revoked publishers (which would create a second active entry).
@@ -1486,6 +1497,7 @@ mod tests {
             version,
             publisher_id: publisher_id.clone(),
             publisher_key: publisher_key.clone(),
+            entry: "main.fir".to_string(),
             capabilities: vec![test_capability()],
             artifacts,
             build: test_build_descriptor(),

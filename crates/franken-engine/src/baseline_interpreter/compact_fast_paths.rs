@@ -19015,6 +19015,59 @@ mod tests {
     }
 
     #[test]
+    fn fast_tarjan_nested_bypass_bounds_the_longer_path_to_the_inner_loop() {
+        use crate::hash_tiers::ContentHash;
+        use crate::ir_contract::Ir3Module;
+        use Ir3Instruction::{Inc, Jump, JumpIf, LoadInt};
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"nested-bypass"), "nested.js");
+        module.instructions = vec![
+            LoadInt { dst: 0, value: 1 },
+            JumpIf { cond: 0, target: 8 }, // outer header
+            Inc { dst: 0, src: 0 },
+            Inc { dst: 0, src: 0 },
+            LoadInt { dst: 0, value: 1 },
+            JumpIf { cond: 0, target: 7 }, // inner header
+            Jump { target: 5 },
+            Jump { target: 1 }, // only reachable through the inner loop
+            Jump { target: 1 }, // short outer backedge
+        ];
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let outer = program.fast_loop_quantum_at(1).unwrap();
+        let inner = program.fast_loop_quantum_at(5).unwrap();
+        assert_eq!(program.loop_quantum_at(1), Some(outer));
+        assert_eq!(program.loop_quantum_at(5), Some(inner));
+        assert_eq!(outer.max_iter_cost, 4);
+        assert_eq!(outer.scc_contiguous_len, 0);
+        assert_eq!(inner.max_iter_cost, 2);
+        let a = outer.header_scc_id;
+        let b = inner.header_scc_id;
+        assert_ne!(a, b);
+        for ids in [&program.loop_scc_ids, &program.fast_loop_scc_ids] {
+            assert_eq!(ids.as_ref(), &[0, a, a, a, a, b, b, 0, a]);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_nested_bypass_preserves_method_calls_and_budget_prefixes() {
+        let source = "let i=0, sum=0; const text='AB';
+                      while(i<128) {
+                          const code=text.charCodeAt(i&1); i++;
+                          if(code===65) continue;
+                          let k=0; while(k<3) { sum+=k; k++; }
+                      } sum;";
+        let module = lower_script(source);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let call = module
+            .instructions
+            .iter()
+            .position(|op| matches!(op, Ir3Instruction::CallMethod { .. }))
+            .unwrap();
+        assert_ne!(program.fast_loop_scc_ids[call], 0);
+        assert_quantum_budgets(source, 192);
+    }
+
+    #[test]
     fn fast_tarjan_quantum_matches_tier_r_on_global_var_arithmetic_loop() {
         let src = r#"
             var sum = 0;

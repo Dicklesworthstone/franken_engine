@@ -18346,8 +18346,8 @@ impl CompactTier1Program {
     }
 
     /// Iterative Tarjan SCC + Kahn acyclic longest-path AARA bound pass
-    /// (`[RC-E1]` / `g2vrp.15`). Decomposes nested loops until innermost
-    /// single-entry Compact-only loop SCCs are isolated and statically bounded.
+    /// (`[RC-E1]` / `g2vrp.15`). Bound paths back to each single-entry
+    /// header independently of any nested loops.
     fn compute_tarjan_loop_quanta(
         cells: &[CompactTier1Instruction],
         loops: &mut LoopTable,
@@ -18557,18 +18557,25 @@ impl LoopGraph {
                         }
                     }
                 }
+                if visited < comp.len() {
+                    // Kahn visited exactly the header and the vertices whose
+                    // internal predecessors were all visited. Keep their bound
+                    // for paths that skip the inner cycle. Any path into the
+                    // residual leaves this quantum before charging its first
+                    // instruction, including at a join after an inner loop.
+                    let mut residual = Vec::with_capacity(comp.len() - visited);
+                    comp.retain(|&v| {
+                        if v == header || indegree[position[v]] == 0 {
+                            return true;
+                        }
+                        position[v] = usize::MAX;
+                        residual.push(v);
+                        false
+                    });
+                    worklist.push(residual);
+                }
                 for &v in &comp {
                     position[v] = usize::MAX;
-                }
-
-                if visited < comp.len() {
-                    // Nested inner loop exists inside `comp \ {header}`: decompose
-                    // recursively so the innermost hot loop gets hoisted!
-                    let residual: Vec<usize> = comp.into_iter().filter(|&v| v != header).collect();
-                    if !residual.is_empty() {
-                        worklist.push(residual);
-                    }
-                    continue;
                 }
 
                 if complete_path

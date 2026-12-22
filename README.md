@@ -27,7 +27,7 @@ Each rule pays for itself by closing a class of failure that binding-led runtime
 | **Signed evidence for containment** (`Charter §3` + `§6`) | Containment actions taken without auditable evidence become indistinguishable from misconfiguration; rolling them back leaves no record that they happened. | Runtime evidence entries are Ed25519-signed with the invocation's runtime authority key and batch-sealed via chained `EvidenceChainReceipt` envelopes (individual `EvidenceEntry` records carry no `prev_hash`); artifact bundles ship with a `run_manifest.json` carrying schema id, host facts, content hashes, and operator-verification commands. |
 | **Claim-language constraints** (`Charter §7`) | Documentation drifts ahead of evidence faster than evidence is rebuilt. README claims become marketing. | The `docs/CLAIM_TO_PROOF_MATRIX_V1.md` gate refuses prose whose actual wording state is stronger than `allowed_state` and emits exact `downgrade_text` for any violation. Forbidden absolute-superiority terms (`guarantees`, `unbreakable`, `always`, `proves`, `category-defining`, `>=Nx faster`) require backing artifacts. |
 
-The rules compose. A containment action is replay-anchored *and* signed, so a counterfactual replay under a different policy snapshot can reconstruct what *would* have happened, and the result is itself signed evidence rather than a footnote.
+Operators can compare a recorded containment decision with the action another policy would have chosen. The original decision has signed evidence. The counterfactual comparison is currently unsigned.
 
 ---
 
@@ -733,40 +733,38 @@ All four configured-signing flags are required together. Before reading or execu
 
 ### Counterfactual replay
 
-`counterfactual_evaluator.rs` answers "what would the runtime have done under policy snapshot X instead of Y?" against a captured trace. The original event stream and randomness transcript are fixed; only the policy snapshot is substituted. The output is a signed counterfactual decision record that ships alongside the original, so operators can audit a containment without ever applying the alternative policy in production.
+To investigate a containment decision without deploying another policy, use the comparison engine in [`counterfactual_replay_engine.rs`](crates/franken-engine/src/counterfactual_replay_engine.rs). It verifies the input traces and evaluates alternate policies against recorded decision snapshots. The resulting `ReplayComparisonResult` includes per-policy reports, ranked recommendations, assumptions and an artifact hash. [`counterfactual_evaluator.rs`](crates/franken-engine/src/counterfactual_evaluator.rs) estimates the difference between candidate and baseline policies and reports uncertainty.
+
+The comparison result carries no producer signature. Signed counterfactual decisions that an independent party can verify remain a goal tracked by `bd-rc-1212-ls9oh.11`.
 
 ---
 
 ## Evidence Ledger Anatomy
 
-`evidence_ledger.rs` is the canonical sink for everything the runtime decides. The fields below describe the *shape* of an entry. See `evidence_contract.rs`, `evidence_emission.rs`, and `evidence_ordering.rs` for the exact serde types and ordering rules, and `evidence_replay_checker.rs` for the replay-equivalence checker.
+[`evidence_ledger.rs`](crates/franken-engine/src/evidence_ledger.rs) records each decision in an `EvidenceEntry`. Its schema separates the decision from the batch that establishes its position in the ledger.
 
+| What to inspect | Fields on `EvidenceEntry` |
+|---|---|
+| Entry identity and format | `schema_version`, `entry_id`, `evidence_hash` |
+| Decision context | `trace_id`, `decision_id`, `policy_id`, `epoch_id`, `timestamp_ns` |
+| Decision and supporting evidence | `decision_type`, `candidates`, `constraints`, `chosen_action`, `witnesses`, `metadata` |
+| Producer authentication | `signed_envelope` |
+
+The ledger verifies the producer's signature over the individual entry before storage. Its `signed_envelope` identifies the producer, key provenance, signing epoch, verification key and signature.
+
+To check ordering, verify the separate signed `EvidenceChainReceipt` for the ledger and run. Each `EvidenceChainLink` binds a sequence number, entry ID and evidence hash to the preceding chain hash. At genesis, `previous_chain_hash` is `null`. The receipt commits to the ordered links and `head_chain_hash`. Changing an entry or reordering the batch breaks verification against the original receipt.
+
+In the JSON from `frankenctl run`, `evidence_entries` is a count. To inspect the first decision in a nonempty batch, compare it with the first receipt link. At genesis expect sequence zero and both comparisons to be true. Use strict replay with a pinned trust snapshot to verify authenticity.
+
+```sh
+jq '.evidence_chain_artifact
+    | .entries[0] as $entry
+    | .receipt.links[0] as $link
+    | {decision: $entry.decision_id, producer: $entry.signed_envelope.producer_id,
+       sequence: $link.sequence, previous: $link.previous_chain_hash,
+       same_entry: ($entry.entry_id == $link.entry_id),
+       same_evidence: ($entry.evidence_hash == $link.evidence_hash)}' demo.run.json
 ```
-{
-  "schema_id":   "franken-engine.evidence-record.v1",
-  "trace_id":    "trace-…",
-  "decision_id": "decision-…",
-  "policy_id":   "policy-…",
-  "epoch":       <SecurityEpoch::as_u64()>,
-  "kind":        "TraceEntry" | "DecisionRecord" | "AuditEvent" | "Receipt",
-  "payload":     { /* kind-specific, content-bound */ },
-  "content_hash":  <Sha256 of length-prefixed canonical encoding>,
-  "prev_hash":     <content_hash of the previous entry in this trace>,
-  "signed_by":     <Ed25519 verification key id>,
-  "signature":     <Ed25519 signature over content_hash + prev_hash>,
-  "generated_unix_ns": <i128>
-}
-```
-
-Chained content hashes give cheap tamper detection: rewriting any entry invalidates every downstream `prev_hash`. The Ed25519 signature requires the originating runtime's signing key, so a stolen entry cannot be re-anchored into another ledger.
-
-Decision records additionally include:
-
-- the input event sketch that triggered the decision
-- the guardplane posterior at decision time
-- the e-process boundary state and the expected-loss matrix entry
-- the chosen action and its capability witness
-- any pre-emption / rollback receipt id (for promotion-controller decisions)
 
 The `franken-engine.proof-artifact-manifest.v1` schema wraps a bundle of evidence records, the `commands.txt` transcript, the structured `events.jsonl`, and per-step logs into the artifact bundle described in **Artifact Bundle Anatomy** below.
 
@@ -948,7 +946,7 @@ The runtime is attacked in CI, not only defended in production. The adversarial 
 | Component | Module / runner | Role |
 |---|---|---|
 | **Red-team attacker harness** | `tests/red_team_execution_harness.rs` + `tests/red_team_scenarios/` (`bd-28otw`, commit `39ded447`) | Drives real adversarial workloads instead of hardcoded baseline assumptions. The harness loads scenarios from the corpus directory and dispatches them through the engine. |
-| **Compromise-rate metric gate** | `red_team_compromise_rate_metric_gate.rs` + `compromise_rate_disruptive_floor_metric_gate.rs` (`bd-1vwza`) | TARGETED via `FE-CLAIM-011`: FrankenEngine probes execute, but the published runner hardcodes Node/Bun outcomes and does not produce comparable reference-runtime receipts. |
+| **Compromise-rate metric gate** | `red_team_compromise_rate_metric_gate.rs` + `compromise_rate_disruptive_floor_metric_gate.rs` (`bd-1vwza`) | `FE-CLAIM-011` remains TARGETED. [The comparator](scripts/red_team_compromise_rate_metric.py) runs FrankenEngine, Node and Bun and records per-runtime outcomes. A valid committed campaign with comparable results is still outstanding (`bd-0lim8`). |
 | **Red/Blue coevolution** | `adversarial_coevolution_harness.rs`, demo `examples/19_red_blue_coevolution` | Co-evolves attack and defense populations; its demo directory is a fixture shape check (it runs no engine code; its signatures are placeholders). |
 | **Adversarial campaign** | `adversarial_campaign.rs` (~208 KB) | Long-running campaigns against the runtime under controlled fault-injection. |
 | **Adversarial supremacy synthesis** | `adversarial_supremacy_synthesis.rs` | Generates the worst-case witness inputs the rest of the harness will replay. |

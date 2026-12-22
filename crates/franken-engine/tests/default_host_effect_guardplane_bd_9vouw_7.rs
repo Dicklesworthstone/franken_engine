@@ -932,6 +932,67 @@ fn quarantine_survives_state_db_reopen_and_is_seen_by_an_already_open_orchestrat
     }
 }
 
+/// The shipped command, as a new process, honours a quarantine that another
+/// process stored. A database it cannot read is refused and left unchanged.
+#[cfg(feature = "sibling-persistence")]
+#[test]
+fn a_stored_quarantine_is_refused_by_a_later_frankenctl_process() {
+    let directory = guardplane_artifact_dir("state_db_cli");
+    let state_db = directory.join("containment.db");
+    let program = directory.join("program.js");
+    std::fs::write(&program, "console.log('ran');").expect("write program");
+    let run = |extension_id: &str, state_db: &std::path::Path| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .arg("run")
+            .arg("--input")
+            .arg(&program)
+            .args(["--extension-id", extension_id, "--state-db"])
+            .arg(state_db)
+            .output()
+            .expect("run frankenctl")
+    };
+
+    // Before the quarantine the same command runs, so the refusal below is
+    // caused by the stored record and by nothing else.
+    let before = run("default-host-guard", &state_db);
+    assert_eq!(before.status.code(), Some(0), "{before:?}");
+    {
+        let mut original = quarantine_orchestrator(LaneChoice::QuickJs);
+        original.open_state_db(&state_db).expect("open state db");
+        contain_at_host_effect(&mut original);
+    }
+
+    for restart in 0..2 {
+        let refused = run("default-host-guard", &state_db);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "restart {restart}: {refused:?}"
+        );
+        assert!(
+            stderr.contains("default-host-guard") && stderr.contains("quarantined"),
+            "restart {restart}: {stderr}"
+        );
+        assert!(!String::from_utf8_lossy(&refused.stdout).contains("\"ran\""));
+    }
+    let unrelated = run("another-extension", &state_db);
+    assert_eq!(unrelated.status.code(), Some(0), "{unrelated:?}");
+
+    let damaged = directory.join("damaged.db");
+    std::fs::write(&damaged, b"not a database").expect("write damaged database");
+    let refused = run("another-extension", &damaged);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("damaged.db"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        std::fs::read(&damaged).expect("damaged database remains"),
+        b"not a database"
+    );
+}
+
 #[test]
 fn corrupt_or_incompatible_quarantine_records_fail_closed_before_source_ingestion() {
     let mut original = quarantine_orchestrator(LaneChoice::QuickJs);

@@ -166,6 +166,7 @@ use frankenengine_engine::time_travel_debugger::{
 use frankenengine_engine::ts_normalization::{
     SourceIngestionSummary, prepare_source_entry_for_public_entrypoints,
 };
+use frankenengine_engine::workspace_locator::{BuildIdentity, build_identity};
 use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
     DenyAllHostIo, HostIoCapability, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
@@ -227,7 +228,7 @@ fn path_to_str(path: &Path) -> Result<&str, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CommandSpec {
-    Version,
+    Version { json: bool },
     Help,
     HelpTopic(HelpTopic),
     Compile(CompileArgs),
@@ -1247,6 +1248,7 @@ struct CompileCommandOutput {
 #[derive(Debug, Clone, Serialize)]
 struct RunCommandOutput<'a> {
     schema_version: String,
+    build: BuildIdentity,
     extension_id: String,
     trace_id: String,
     decision_id: String,
@@ -2454,10 +2456,7 @@ fn run(raw_args: Vec<String>) -> Result<i32, String> {
     let remediation = command_remediation(command_name);
 
     let outcome = match command {
-        CommandSpec::Version => {
-            println!("frankenctl {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
-        }
+        CommandSpec::Version { json } => execute_version(json),
         CommandSpec::Help => {
             println!("{}", usage());
             Ok(0)
@@ -2509,7 +2508,11 @@ fn parse_command(args: &[String]) -> Result<CommandSpec, String> {
     match args[0].as_str() {
         "help" => parse_help_command(&args[1..]),
         "--help" | "-h" => Ok(CommandSpec::Help),
-        "version" => Ok(CommandSpec::Version),
+        "version" => match &args[1..] {
+            [] => Ok(CommandSpec::Version { json: false }),
+            [flag] if flag == "--json" => Ok(CommandSpec::Version { json: true }),
+            [other, ..] => Err(format!("unknown version argument `{other}`")),
+        },
         "compile" => parse_compile_command(&args[1..]),
         "check" => parse_check_command(&args[1..]),
         "witness" => parse_witness_command(&args[1..]),
@@ -2535,6 +2538,29 @@ fn parse_command(args: &[String]) -> Result<CommandSpec, String> {
         "runtime" => parse_runtime_command(&args[1..]),
         other => Err(format!("unknown command `{other}`\n\n{}", usage())),
     }
+}
+
+/// The first line stays `frankenctl <version>`: install.sh compares it.
+fn execute_version(json: bool) -> Result<i32, String> {
+    let build = build_identity();
+    if json {
+        print_json(&build)?;
+    } else {
+        println!("frankenctl {}", build.version);
+        println!(
+            "features: {}",
+            if build.features.is_empty() {
+                "none".to_string()
+            } else {
+                build.features.join(", ")
+            }
+        );
+        println!(
+            "revision: {}",
+            build.revision.as_deref().unwrap_or("not recorded")
+        );
+    }
+    Ok(0)
 }
 
 fn parse_help_command(args: &[String]) -> Result<CommandSpec, String> {
@@ -8700,6 +8726,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         .map_err(|error| format!("failed to sign run replay input: {error}"))?;
     let output = RunCommandOutput {
         schema_version: RUN_COMMAND_SCHEMA_VERSION.to_string(),
+        build: build_identity(),
         extension_id: result.extension_id.clone(),
         trace_id: result.trace_id.clone(),
         decision_id: result.decision_id.clone(),
@@ -9455,6 +9482,7 @@ fn write_certificate_bundle(
 #[derive(Debug, Clone, Serialize)]
 struct AgentSandboxCommandOutput<'a> {
     schema_version: String,
+    build: BuildIdentity,
     manifest_schema_version: String,
     report: AgentSandboxReport,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -9899,6 +9927,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     };
     let output = AgentSandboxCommandOutput {
         schema_version: AGENT_SANDBOX_COMMAND_SCHEMA_VERSION.to_string(),
+        build: build_identity(),
         manifest_schema_version: AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION.to_string(),
         report,
         report_path: args.out.as_ref().map(|path| path.display().to_string()),
@@ -21356,7 +21385,7 @@ fn usage() -> String {
         "frankenctl usage:",
         "",
         "PRODUCTION-READY SURFACES:",
-        "  frankenctl version",
+        "  frankenctl version [--json]  # version, build features and source revision",
         "  frankenctl help [command]",
         "  frankenctl compile --input <source.js> --out <artifact.json> [--goal script|module]",
         "      [--parser-max-tokens <n>] [--max-source-bytes <n>]",
@@ -21442,7 +21471,7 @@ fn usage() -> String {
 
 fn command_label(command: &CommandSpec) -> &'static str {
     match command {
-        CommandSpec::Version => "version",
+        CommandSpec::Version { .. } => "version",
         CommandSpec::Help => "help",
         CommandSpec::HelpTopic(_) => "help",
         CommandSpec::Compile(_) => "compile",
@@ -21735,6 +21764,11 @@ fn run_usage() -> String {
         "  report's replay input so strict replay reuses it.",
         "",
         EXECUTION_OVERRIDES_HELP,
+        "",
+        "  --state-db keeps quarantines in this database, so later runs still",
+        "  refuse them. It needs the `sibling-persistence` feature, which the",
+        "  default build and install.sh include. A `--no-default-features` build",
+        "  refuses the flag; `frankenctl version` lists the features of a build.",
         "",
         "  --emit-trace writes the run's recorded nondeterminism trace — the",
         "  exact input `frankenctl replay debug --trace` consumes, enabling",

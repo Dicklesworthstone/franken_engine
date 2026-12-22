@@ -10,7 +10,9 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 // golden_diag lives under tests/_support/ so cargo does NOT compile it as a
@@ -24,6 +26,11 @@ mod golden_diag;
 // Shared scrub patterns now live in golden_diag (bd-ub6x8.12); only re-export
 // the names for readability inside this file.
 use golden_diag::{SCRUB_ISO_TIMESTAMP, SCRUB_PROJECT_PATH, SCRUB_TARGET_PATH, SCRUB_TMP_PATH};
+
+/// `frankenctl version` lists the features and commit of the build under test.
+/// `frankenctl_version_reports_its_features_and_revision` checks their values.
+static SCRUB_BUILD_IDENTITY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^(features|revision): .*$").unwrap());
 
 /// Represents the captured output from a CLI command execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +98,9 @@ fn scrub_output(content: &str) -> String {
         .into_owned();
     scrubbed = SCRUB_TMP_PATH
         .replace_all(&scrubbed, "[TMP_PATH]")
+        .into_owned();
+    scrubbed = SCRUB_BUILD_IDENTITY
+        .replace_all(&scrubbed, "$1: [BUILD]")
         .into_owned();
     scrubbed = SCRUB_TARGET_PATH
         .replace_all(&scrubbed, "[TARGET_PATH]")

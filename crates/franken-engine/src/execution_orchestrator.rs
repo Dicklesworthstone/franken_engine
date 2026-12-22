@@ -3433,7 +3433,10 @@ impl ExecutionOrchestrator {
             let _ = path;
             Err(StorageError::BackendUnavailable {
                 backend: "frankensqlite".to_string(),
-                detail: "durable --state-db requires the `sibling-persistence` feature".to_string(),
+                detail: "this build has no `sibling-persistence` feature, so it cannot keep a \
+                         durable --state-db. The default build and install.sh include it; \
+                         `frankenctl version` lists the features of a build"
+                    .to_string(),
             })
         }
     }
@@ -17194,12 +17197,7 @@ mod tests {
             let epoch = SecurityEpoch::from_raw(raw_epoch);
             let capability_summary =
                 ExecutionOrchestrator::capability_multiset_summary(&pkg.capabilities);
-            let ev = ExecutionOrchestrator::build_evidence(
-                &pkg,
-                &exec,
-                capability_summary,
-                epoch,
-            );
+            let ev = ExecutionOrchestrator::build_evidence(&pkg, &exec, capability_summary, epoch);
             assert_eq!(ev.epoch, epoch);
         }
     }

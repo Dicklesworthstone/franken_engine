@@ -2948,6 +2948,70 @@ fn frankenctl_version_exits_successfully() {
     assert!(!stdout.trim().is_empty(), "version should output something");
 }
 
+/// Holds for whatever features the test run selects, so a default run and a
+/// `--no-default-features` run each check their own build.
+#[test]
+fn frankenctl_version_reports_its_features_and_revision() {
+    let built_with = [
+        (
+            "asupersync-integration",
+            cfg!(feature = "asupersync-integration"),
+        ),
+        ("governance-surfaces", cfg!(feature = "governance-surfaces")),
+        ("sibling-dataframes", cfg!(feature = "sibling-dataframes")),
+        ("sibling-persistence", cfg!(feature = "sibling-persistence")),
+        ("sibling-service-api", cfg!(feature = "sibling-service-api")),
+        ("sibling-tui", cfg!(feature = "sibling-tui")),
+    ];
+    let revision = option_env!("FRANKENENGINE_GIT_SHA").filter(|value| !value.is_empty());
+    let version = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(args)
+            .output()
+            .expect("version command should execute");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("stdout should be utf8")
+    };
+
+    let json: serde_json::Value =
+        serde_json::from_str(&version(&["version", "--json"])).expect("version JSON");
+    let features: Vec<&str> = json["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .map(|feature| feature.as_str().expect("feature name"))
+        .collect();
+    for (name, enabled) in built_with {
+        assert_eq!(features.contains(&name), enabled, "{name} in {features:?}");
+    }
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["revision"].as_str(), revision);
+
+    let text = version(&["version"]);
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some(concat!("frankenctl ", env!("CARGO_PKG_VERSION")))
+    );
+    let listed = if features.is_empty() {
+        "none".to_string()
+    } else {
+        features.join(", ")
+    };
+    assert_eq!(lines.next(), Some(format!("features: {listed}").as_str()));
+    assert_eq!(
+        lines.next(),
+        Some(format!("revision: {}", revision.unwrap_or("not recorded")).as_str())
+    );
+    assert_eq!(lines.next(), None);
+
+    let refused = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+        .args(["version", "--yaml"])
+        .output()
+        .expect("version command should execute");
+    assert!(!refused.status.success());
+}
+
 #[test]
 fn frankenctl_dash_h_shows_help() {
     let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))

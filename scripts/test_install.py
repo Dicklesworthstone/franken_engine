@@ -124,8 +124,8 @@ HAS_GUM=0
         self.make_archive({"one/frankenctl": NEW, "two/frankenctl": NEW})
         self.assert_refused(self.shell('if extract_and_install "$FIXTURE_ARCHIVE"; then :; fi'))
 
-    def package(self, omit=""):
-        entries = {"pkg/frankenctl": NEW}
+    def package(self, omit="", cli=NEW):
+        entries = {"pkg/frankenctl": cli}
         for name in HELPERS:
             entries["pkg/" + name] = b'#!/bin/sh\nprintf "%s\\n" "$@"\nexit 23\n'
         entries.update({"pkg/" + name: b"test data" for name in INPUTS})
@@ -190,6 +190,14 @@ HAS_GUM=0
         result = self.offline_install(before="VERSION=v0.3.0")
         self.assert_refused(result)
         self.assertIn("version mismatch", result.stderr)
+
+    def test_pinned_version_accepts_a_binary_that_also_lists_its_build(self):
+        listing = NEW + b"echo 'features: sibling-persistence'\necho 'revision: not recorded'\n"
+        self.package(cli=listing)
+        self.assert_refused(self.offline_install(before="VERSION=v0.3.0"))
+        result = self.offline_install(before="VERSION=v0.2.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.old.read_bytes(), listing)
 
     def test_archive_without_binary_cannot_reuse_previous_extraction(self) -> None:
         stale = self.work / "extract" / "frankenctl"
@@ -310,14 +318,17 @@ if install_from_release v0.2.0; then :; fi
         self.assertNotIn("fallback", (self.root / "downloads").read_text())
 
 
-    def source_fixture(self, *, missing_lock: bool = False, operators: bool = False) -> tuple[dict[str, str], str]:
+    def source_fixture(
+        self, *, missing_lock: bool = False, operators: bool = False,
+        manifest: str = '[package]\nname="frankenengine-engine"\nversion="0.2.0"\n',
+    ) -> tuple[dict[str, str], str]:
         """Real local Git fetches; a declared Cargo double tests orchestration only."""
         origin = self.root / "origin"
         origin.mkdir()
         crate = origin / "crates/franken-engine"
         crate.mkdir(parents=True)
         (origin / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/franken-engine"]\n')
-        (crate / "Cargo.toml").write_text('[package]\nname="frankenengine-engine"\nversion="0.2.0"\n')
+        (crate / "Cargo.toml").write_text(manifest)
         if operators:
             (crate / "src/bin").mkdir(parents=True)
             for name in HELPERS:
@@ -361,6 +372,7 @@ source = pathlib.Path(args[args.index("--manifest-path") + 1]).parent
     "bypass": os.environ.get("RCH_CARGO_WRAPPER_BYPASS"),
     "target_dir": os.environ.get("CARGO_TARGET_DIR"),
     "rustc_wrapper": os.environ.get("RUSTC_WRAPPER"),
+    "revision": os.environ.get("FRANKENENGINE_GIT_SHA"),
 }))
 if not args or args[0] != "build":
     sys.exit(19)
@@ -418,12 +430,42 @@ if mode == "failure":
         self.assertEqual(receipt["rustc_wrapper"], env["RUSTC_WRAPPER"])
         self.assertEqual(receipt["cwd"], str(self.work / "source"))
         self.assertIn("--locked", receipt["args"])
+        # This fixture has no governance-surfaces feature, like older tags.
         self.assertIn("--no-default-features", receipt["args"])
+        self.assertEqual(receipt["revision"], selected)
         self.assertIn("--message-format=json-render-diagnostics", receipt["args"])
         self.assertIn(selected, result.stdout)
         lock_sha = hashlib.sha256((self.work / "source/Cargo.lock").read_bytes()).hexdigest()
         self.assertIn(lock_sha, result.stdout)
         self.assertFalse((self.work / "source/main-only").exists(), "fetch must use the requested tag")
+
+    def test_source_build_and_dsr_release_enable_the_same_features(self) -> None:
+        import json
+        import shlex
+        import yaml
+
+        def selection(args: list[str]) -> list[str]:
+            """Every argument that changes which Cargo features are enabled."""
+            chosen = []
+            for index, arg in enumerate(args):
+                if arg in ("--features", "-F"):
+                    chosen += args[index + 1].replace(",", " ").split()
+                elif arg.startswith(("--features=", "-F")):
+                    chosen += arg.partition("=")[2].replace(",", " ").split() or [arg]
+                elif arg in ("--no-default-features", "--all-features"):
+                    chosen.append(arg)
+            return sorted(chosen)
+
+        root = Path(__file__).resolve().parents[1]
+        manifest = (root / "crates/franken-engine/Cargo.toml").read_text()
+        env, _ = self.source_fixture(manifest=manifest)
+        result = self.shell('SOURCE_REF=v0.2.0; if install_from_source; then :; fi', env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        installed = json.loads((self.root / "cargo-receipt.json").read_text())["args"]
+        recipe = yaml.safe_load((root / "scripts/dsr/franken_engine.yaml").read_text())
+        released = shlex.split(recipe["build_cmd"])
+        self.assertEqual(selection(installed), selection(released))
+        self.assertNotIn("--no-default-features", installed)
 
     def test_source_build_failure_is_fatal_even_with_a_stale_binary(self) -> None:
         env, _ = self.source_fixture()

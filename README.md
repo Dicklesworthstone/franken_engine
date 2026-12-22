@@ -1548,7 +1548,7 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/franken_engine/ma
 irm https://raw.githubusercontent.com/Dicklesworthstone/franken_engine/main/install.ps1 | iex
 ```
 
-The installers download a matching `frankenctl` release asset, verify its `SHA256` sidecar (and a cosign signature when present), and install to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). Published releases (`v0.1.0` / `v0.2.0`) include prebuilt binaries for **Linux x86_64**, **macOS Apple Silicon (arm64)**, and **Windows x86_64**; on other platforms the bash installer falls back to a standalone source build that requires no `/dp` checkout. Pass `--help` (bash) / `-EasyMode` (PowerShell adds the dir to PATH) for options. For Test262, lockstep and release gates, see [Unix operator tools](#unix-operator-tools).
+The installers download a matching `frankenctl` release asset, verify its `SHA256` sidecar (and a cosign signature when present), and install to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). Published releases (`v0.1.0` / `v0.2.0`) include prebuilt binaries for **Linux x86_64**, **macOS Apple Silicon (arm64)**, and **Windows x86_64**; on other platforms the bash installer falls back to a source build that requires no `/dp` checkout and enables the same Cargo features as a release. `frankenctl version` lists the features and, for release and installer builds, the source commit. Pass `--help` (bash) / `-EasyMode` (PowerShell adds the dir to PATH) for options. For Test262, lockstep and release gates, see [Unix operator tools](#unix-operator-tools).
 
 ### Build from source
 
@@ -1564,7 +1564,7 @@ cargo test -p frankenengine-control-plane-integration-tests --no-default-feature
 cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test buffer_value_bd_9vouw_104
 ```
 
-In standalone mode the core interpreter compiles, governance modules fall back to local-only behavior, and external policy integration is disabled. Suitable for development and testing.
+In standalone mode the core interpreter compiles, governance modules fall back to local-only behavior, and external policy integration is disabled. There is no durable storage: `frankenctl run --state-db` is refused, so a quarantine lasts only as long as the process. Suitable for development and testing.
 
 The companion test package explicitly retains Asupersync and the non-authoritative TEE simulator in its standalone tests. Its defaults forward engine defaults for the unchanged Buffer public API target, which can be run with `cargo test -p frankenengine-control-plane-integration-tests --test buffer_value_bd_9vouw_104`. The explicit `--no-default-features` commands above preserve the separate standalone coverage.
 
@@ -2502,7 +2502,7 @@ As of `v0.2.0` (2026-10-04, superseding `v0.1.0`) the project ships checksum-ver
 curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/franken_engine/main/install.sh | bash
 ```
 
-On platforms without a prebuilt asset the bash installer falls back to a source build. You can build directly in Standalone Mode with `cargo build --release --no-default-features -p frankenengine-engine --bin frankenctl`; it uses workspace and registry sources and needs no `/dp` checkout. Add `--all-features` for the registry-backed Full Integration Mode. See *Installation* above. The release workflow builds the self-contained standalone binary for Linux x86_64, macOS Apple Silicon, and Windows x86_64.
+On platforms without a prebuilt asset the bash installer falls back to a source build. You can build directly with `cargo build --release -p frankenengine-engine --bin frankenctl`; it uses workspace, registry and pinned Git sources and needs no `/dp` checkout. Add `--no-default-features` for Standalone Mode, which omits durable `--state-db` storage. Add `--all-features` for the registry-backed Full Integration Mode. See *Installation* above. The release workflow builds the self-contained standalone binary for Linux x86_64, macOS Apple Silicon, and Windows x86_64.
 
 ### 10. How do I add a new claim to the README?
 

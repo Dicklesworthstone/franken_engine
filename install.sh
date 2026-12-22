@@ -184,10 +184,11 @@ compute_sha256() {
   else die "no SHA-256 tool found (install sha256sum, shasum, or openssl)"; fi
 }
 
-# frankenctl exposes `frankenctl version` (subcommand), not `--version`.
+# frankenctl exposes `frankenctl version` (subcommand), not `--version`. Only the
+# first line is the version; later lines list the build's features and revision.
 bin_version() {
   local bin="${1:-$DEST_DIR/$BINARY_NAME}"
-  "$bin" version 2>/dev/null || "$bin" --version 2>/dev/null
+  { "$bin" version 2>/dev/null || "$bin" --version 2>/dev/null; } | sed -n 1p
 }
 
 # Map OS/arch → Rust target triple (matches the dsr release matrix / DCG installer).
@@ -242,7 +243,7 @@ preflight_checks() {
   mkdir -p "$DEST_DIR" 2>/dev/null || die "cannot create install dir: $DEST_DIR"
   [ -w "$DEST_DIR" ] || die "install dir not writable: $DEST_DIR"
   if [ -x "$DEST_DIR/$BINARY_NAME" ]; then
-    info "Existing install: $(bin_version | head -n1 || echo unknown)"
+    info "Existing install: $(bin_version || echo unknown)"
   fi
 }
 
@@ -608,20 +609,24 @@ install_from_source() {
   [ -f "$src/Cargo.lock" ] || die "source has no Cargo.lock: ${REPO}@${revision}"
   lock_sha="$(compute_sha256 "$src/Cargo.lock")" || die "cannot hash source Cargo.lock"
   info "Source commit: $revision; Cargo.lock SHA-256: $lock_sha"
-  info "Building $BINARY_NAME from source (Standalone Mode — this can take a while)"
-  # --no-default-features is what makes this build standalone: the default
-  # feature set pulls in sibling control-plane crates by absolute /dp path,
-  # which only exist in the upstream dev monorepo.
+  info "Building $BINARY_NAME from source (this can take a while)"
   # Invoke the caller's normal Cargo shim, with its admission and target/cache
   # environment untouched. Keep rendered diagnostics on stderr, and capture
   # only the machine-readable build stream. --locked forbids lockfile updates.
   local manifest="$src/crates/franken-engine/Cargo.toml" helper artifact
+  # Build the feature set of scripts/dsr/franken_engine.yaml, so a source install
+  # and a published release accept the same commands. test_install.py compares
+  # them. Tags older than this feature keep the build they were released with.
+  local -a features=(--no-default-features)
+  if grep -q '^governance-surfaces = ' "$manifest"; then
+    features=(--features frankenengine-engine/governance-surfaces)
+  fi
   local -a bins=(--bin "$BINARY_NAME") helpers=()
   # Older source tags can predate the operator suite.
   if [[ -f "$src/crates/franken-engine/src/bin/franken_test262_runner.rs" ]]; then
     for helper in "${OPERATOR_BINS[@]}"; do bins+=(--bin "$helper"); done
   fi
-  (cd "$src" && cargo build --release --locked --no-default-features \
+  (cd "$src" && FRANKENENGINE_GIT_SHA="$revision" cargo build --release --locked "${features[@]}" \
     --message-format=json-render-diagnostics --manifest-path "$src/Cargo.toml" \
     -p "$CARGO_PACKAGE" "${bins[@]}" > "$messages") \
     || die "source build failed for ${REPO}@${revision}; previous install unchanged"
@@ -678,7 +683,7 @@ self_test() {
 
 final_summary() {
   [ "$QUIET" -eq 1 ] && return 0
-  local ver; ver="$(bin_version | head -n1 || echo "$BINARY_NAME")"
+  local ver; ver="$(bin_version || echo "$BINARY_NAME")"
   echo
   draw_box "0;32" \
     "\033[1;32m✓ $BINARY_NAME installed\033[0m" \

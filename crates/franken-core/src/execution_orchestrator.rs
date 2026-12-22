@@ -6917,12 +6917,7 @@ mod tests {
             let epoch = SecurityEpoch::from_raw(raw_epoch);
             let capability_summary =
                 ExecutionOrchestrator::capability_multiset_summary(&pkg.capabilities);
-            let ev = ExecutionOrchestrator::build_evidence(
-                &pkg,
-                &exec,
-                capability_summary,
-                epoch,
-            );
+            let ev = ExecutionOrchestrator::build_evidence(&pkg, &exec, capability_summary, epoch);
             assert_eq!(ev.epoch, epoch);
         }
     }

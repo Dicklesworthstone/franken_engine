@@ -15,7 +15,9 @@ targets:
   - linux/amd64
 
 build_cmd: >-
-  RCH_REQUIRE_REMOTE=1 rch exec -- cargo build --release --locked
+  RCH_REQUIRE_REMOTE=1 rch exec --
+  env FRANKENENGINE_GIT_SHA="${DSR_RELEASE_GIT_SHA:-}"
+  cargo build --release --locked
   -p frankenengine-engine
   -p frankenengine-core
   --features frankenengine-engine/governance-surfaces
@@ -36,6 +38,7 @@ checks:
   - cargo fmt --all -- --check
   - git diff --check
   - cargo metadata --manifest-path Cargo.toml --locked --format-version 1 >/dev/null
+  - python3 scripts/test_install.py
   - bash scripts/e2e/readme_cli_workflow_smoke.sh
   - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" TEST262_RUNNER_BIN="${CARGO_TARGET_DIR:-target}/release/franken_test262_runner" python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators scripts.tests.test_release_cli scripts.tests.test_test262_real_corpus scripts.tests.test_replay_coverage_metric_gate scripts.tests.test_section14_score
   - FRANKEN_BIN_DIR="${CARGO_TARGET_DIR:-target}/release" bash scripts/e2e/workspace_portability_and_skew_smoke.sh

@@ -127,6 +127,47 @@ fn compute_build_fingerprint(
     Ok(hex_encode_lower(&final_bytes))
 }
 
+/// Enabled features under their manifest spelling, which the upper-case
+/// `CARGO_FEATURE_*` variables lose. `default` only names other features.
+fn enabled_features(manifest: &str) -> Vec<String> {
+    let variable = |name: &str| format!("CARGO_FEATURE_{}", name.to_uppercase().replace('-', "_"));
+    let mut names: Vec<String> = manifest
+        .lines()
+        .skip_while(|line| line.trim() != "[features]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter(|line| !line.starts_with(['#', ' ', '\t']))
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name.trim()))
+        .filter(|name| *name != "default" && std::env::var_os(variable(name)).is_some())
+        .map(str::to_string)
+        .collect();
+    names.sort_unstable();
+    let enabled = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT")
+        .count();
+    assert_eq!(
+        names.len(),
+        enabled,
+        "enabled features missing from Cargo.toml: {names:?}"
+    );
+    names
+}
+
+/// The commit a release build passes in, with `-dirty` appended when its
+/// checkout had changes. Empty when the builder recorded none.
+fn source_revision() -> String {
+    let revision = std::env::var("FRANKENENGINE_GIT_SHA").unwrap_or_default();
+    let revision = revision.trim();
+    let commit = revision.strip_suffix("-dirty").unwrap_or(revision);
+    assert!(
+        revision.is_empty()
+            || (matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())),
+        "FRANKENENGINE_GIT_SHA must be a full commit id, optionally followed by -dirty"
+    );
+    revision.to_string()
+}
+
 fn main() {
     // Keep test fixtures outside the build inputs.
     println!("cargo:rerun-if-changed=build.rs");
@@ -153,4 +194,13 @@ fn main() {
     println!("cargo:rustc-env=FRANKENENGINE_CARGO_DEBUG_INFO={debug_info}");
     println!("cargo:rustc-env=FRANKENENGINE_SIBLING_CLI_ABI_VERSION={sibling_abi_version}");
     println!("cargo:rustc-env=FRANKENENGINE_BUILD_FINGERPRINT={build_fingerprint}");
+    let manifest = std::fs::read_to_string("Cargo.toml").expect("read the package manifest");
+    println!(
+        "cargo:rustc-env=FRANKENENGINE_BUILD_FEATURES={}",
+        enabled_features(&manifest).join(",")
+    );
+    println!(
+        "cargo:rustc-env=FRANKENENGINE_BUILD_REVISION={}",
+        source_revision()
+    );
 }

@@ -69,6 +69,11 @@ The supported operator build modes are:
 - full integration mode:
   `cargo check -p frankenengine-engine --all-features`
 
+`install.sh` and the `/dsr` release both build the default features plus
+`governance-surfaces`. `scripts/test_install.py` fails if their selections
+differ. `frankenctl version` lists the features of a build. Standalone builds
+have no `sibling-persistence`, so they refuse `frankenctl run --state-db`.
+
 Standalone mode is the blocking portability gate. Full integration mode verifies
 the control-plane, persistence, service, and dataframe surfaces.
 The fleet and Buffer targets use the existing control-plane test package's

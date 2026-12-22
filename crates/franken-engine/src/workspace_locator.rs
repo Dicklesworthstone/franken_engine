@@ -341,6 +341,33 @@ pub fn discover_engine_crate_dir_or_cwd() -> PathBuf {
         })
 }
 
+/// What this binary was built from, for operators comparing two installs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildIdentity {
+    pub version: String,
+    /// Source commit, ending in `-dirty` when the checkout had changes. `None`
+    /// when the build did not set `FRANKENENGINE_GIT_SHA`.
+    pub revision: Option<String>,
+    /// Enabled Cargo features, sorted.
+    pub features: Vec<String>,
+    pub build_fingerprint: String,
+}
+
+#[must_use]
+pub fn build_identity() -> BuildIdentity {
+    BuildIdentity {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        revision: Some(env!("FRANKENENGINE_BUILD_REVISION").to_string())
+            .filter(|revision| !revision.is_empty()),
+        features: env!("FRANKENENGINE_BUILD_FEATURES")
+            .split(',')
+            .filter(|feature| !feature.is_empty())
+            .map(str::to_string)
+            .collect(),
+        build_fingerprint: BUILD_FINGERPRINT.to_string(),
+    }
+}
+
 /// Build the canonical `--build-fingerprint` payload for `binary_name`.
 #[must_use]
 pub fn current_build_fingerprint(binary_name: &str) -> BuildFingerprintPayload {

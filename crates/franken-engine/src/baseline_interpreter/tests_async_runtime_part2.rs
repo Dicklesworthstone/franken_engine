@@ -166,17 +166,19 @@ fn isolated_result_label_clone_has_an_exact_transient_ceiling_bd_8hv4e() {
     // A same-module callback runs as a nested call on the live register
     // stack (65ccf179a), not in a snapshot the wrapper restores. Like
     // every ordinary call, it leaves its dead frames' registers in place
-    // until a later frame at that depth clears them. Every other
-    // component is exactly back at the baseline; the only residual is
-    // the register file's contents.
-    let register_bytes = |core: &InterpreterCore| {
-        core.registers_memory_bytes()
-            .saturating_add(core.register_labels_memory_bytes())
-    };
+    // until a later frame at that depth clears them. The run label stays
+    // raised too: native code that is not known to pass a labelled result on
+    // may decide something with it (kbhh6.63). Every other component is
+    // exactly back at the baseline.
+    assert_eq!(exact_core.run_label, argument_label);
+    let residual_bytes = exact_core
+        .registers_memory_bytes()
+        .saturating_add(exact_core.register_labels_memory_bytes())
+        .saturating_add(InterpreterCore::estimate_label_bytes(&argument_label));
     assert_eq!(
         exact_core
             .estimated_memory_bytes()
-            .saturating_sub(register_bytes(&exact_core)),
+            .saturating_sub(residual_bytes),
         baseline.saturating_sub(baseline_register_bytes)
     );
     assert_eq!(

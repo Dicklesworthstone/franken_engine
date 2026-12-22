@@ -7429,39 +7429,50 @@ mod ifc_taint_closures_rc_c1 {
         }
     }
 
-    #[test]
-    fn implicit_flow_forward_joins_reject_output_leaks_in_large_modules() {
-        let prefix = format!("let n = 0; {}", "n += 1; ".repeat(600));
-        for output in ["bit", "n"] {
-            let module = module_for(&format!(
-                "{prefix} let bit = 0;
-                 if (__secretPayload) bit = 1; else bit = 2;
-                 console.log({output}); n;"
-            ));
-            assert!(module.instructions.len() >= 1024);
-            let compact = CompactTier1Program::compile(&module).expect("large module");
-            for value in ["selected", ""] {
-                for use_compact in [false, true] {
-                    let mut core = core_with_secret_box(value);
+    /// After a branch on the secret, `value` keeps `label`: the join ends the
+    /// branch's hold on later values. Printing it is refused even when it is
+    /// public, because the branch decided what ran before it (kbhh6.63).
+    fn check_after_secret_branch(branch: &str, value: &str, label: Label, expected: Option<i64>) {
+        let compile = |module: &Ir3Module| CompactTier1Program::compile(module).expect("compile");
+        let quiet = module_for(&format!("{branch} {value};"));
+        let quiet_compact = compile(&quiet);
+        let printing = module_for(&format!("{branch} console.log({value}); {value};"));
+        let printing_compact = compile(&printing);
+        for secret in ["selected", ""] {
+            for use_compact in [false, true] {
+                let run = |module: &Ir3Module, compact: &CompactTier1Program| {
+                    let mut core = core_with_secret_box(secret);
                     let result = if use_compact {
-                        core.execute_ephemeral_with_compact_tier1(&module, &compact)
+                        core.execute_ephemeral_with_compact_tier1(module, compact)
                     } else {
-                        core.execute(&module)
+                        core.execute(module)
                     };
-                    if output == "bit" {
-                        assert!(matches!(
-                            result,
-                            Err(InterpreterError::CapabilityDenied { capability })
-                                if capability == "console:log:confidentiality"
-                        ));
-                    } else {
-                        let result = result.expect("public output after merge");
-                        assert_eq!(result.completion_label, Label::Public);
-                        assert_eq!(result.value, Value::Int(600));
-                    }
+                    assert_eq!(core.run_label, Label::Secret, "{value}");
+                    result
+                };
+                let result = run(&quiet, &quiet_compact).expect("no output, no refusal");
+                assert_eq!(result.completion_label, label, "{value}");
+                if let Some(expected) = expected {
+                    assert_eq!(result.value, Value::Int(expected));
                 }
+                assert!(matches!(
+                    run(&printing, &printing_compact),
+                    Err(InterpreterError::CapabilityDenied { capability })
+                        if capability == "console:log:confidentiality"
+                ));
             }
         }
+    }
+
+    #[test]
+    fn implicit_flow_forward_joins_reject_output_leaks_in_large_modules() {
+        let branch = format!(
+            "let n = 0; {} let bit = 0; if (__secretPayload) bit = 1; else bit = 2;",
+            "n += 1; ".repeat(600)
+        );
+        assert!(module_for(&branch).instructions.len() >= 1024);
+        check_after_secret_branch(&branch, "bit", Label::Secret, None);
+        check_after_secret_branch(&branch, "n", Label::Public, Some(600));
     }
 
     #[test]
@@ -7879,38 +7890,12 @@ mod ifc_taint_closures_rc_c1 {
 
     #[test]
     fn implicit_flow_repeated_conditions_retain_the_label_until_the_join() {
-        for output in ["score", "42"] {
-            let module = module_for(&format!(
-                "let score = 0;
-                 for (let i = 0; i < 128; ++i) {{
-                   if (__secretPayload === 'selected') score++; else score--;
-                 }}
-                 console.log({output});
-                 42;"
-            ));
-            let compact = CompactTier1Program::compile(&module).expect("compile loop");
-            for value in ["selected", "other"] {
-                for use_compact in [false, true] {
-                    let mut core = core_with_secret_box(value);
-                    let result = if use_compact {
-                        core.execute_ephemeral_with_compact_tier1(&module, &compact)
-                    } else {
-                        core.execute(&module)
-                    };
-                    if output == "score" {
-                        assert!(matches!(
-                            result,
-                            Err(InterpreterError::CapabilityDenied { capability })
-                                if capability == "console:log:confidentiality"
-                        ));
-                    } else {
-                        let result = result.expect("public output after reconvergence");
-                        assert_eq!(result.completion_label, Label::Public);
-                        assert_eq!(result.value, Value::Int(42));
-                    }
-                }
-            }
-        }
+        let branch = "let score = 0;
+             for (let i = 0; i < 128; ++i) {
+               if (__secretPayload === 'selected') score++; else score--;
+             }";
+        check_after_secret_branch(branch, "score", Label::Secret, None);
+        check_after_secret_branch(branch, "42", Label::Public, Some(42));
     }
 
     #[test]
@@ -7954,28 +7939,15 @@ mod ifc_taint_closures_rc_c1 {
             "unexpected error for early-return implicit flow: {early_err:?}"
         );
 
-        // 3. Post-dominator reconvergence: code AFTER the Secret branch merges stays Public!
-        let post_module = module_for(
+        // 3. A value computed after the branches rejoin stays Public.
+        check_after_secret_branch(
             "let secretBit = 0;\n\
-             if (__secretPayload === 'top-secret-token') { secretBit = 1; }\n\
-             let publicAfter = 42;\n\
-             console.log(publicAfter);\n\
-             publicAfter;",
+             if (__secretPayload === 'selected') { secretBit = 1; }\n\
+             let publicAfter = 42;",
+            "publicAfter",
+            Label::Public,
+            Some(42),
         );
-        let compact_plan =
-            CompactTier1Program::compile(&post_module).expect("compile compact tier1");
-        for compact in [false, true] {
-            let mut post_core = core_with_secret_box("top-secret-token");
-            let result = if compact {
-                post_core.execute_ephemeral_with_compact_tier1(&post_module, &compact_plan)
-            } else {
-                post_core.execute(&post_module)
-            }
-            .expect("post-dominator reconvergence must not overtaint subsequent Public code");
-            assert_eq!(result.value, Value::Int(42));
-            assert_eq!(result.completion_label, Label::Public);
-            assert_eq!(result.console_output.len(), 1);
-        }
     }
 
     #[test]

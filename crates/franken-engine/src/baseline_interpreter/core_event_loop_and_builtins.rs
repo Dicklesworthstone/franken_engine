@@ -10508,6 +10508,9 @@ impl InterpreterCore {
             return Ok(None);
         };
         let last_key = last.to_string();
+        if self.for_in_iterators.contains_key(&array_id) {
+            self.mark_deleted_for_in_iterators(array_id, &JsString::from(last_key.as_str()));
+        }
         // A queued dictionary loses the last key and first value. Packed
         // storage instead loses one slot and any released overflow bytes.
         let removed_bytes = match packed_before {

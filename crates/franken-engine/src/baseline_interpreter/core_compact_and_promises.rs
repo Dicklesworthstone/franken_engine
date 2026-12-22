@@ -2417,12 +2417,33 @@ impl InterpreterCore {
         Ok(Value::Iterator(handle))
     }
 
+    /// Whether an object or one it inherits from stores the property `key`.
+    fn finds_property(heap: &Heap, object_id: ObjectId, key: &JsString) -> bool {
+        let key = RuntimePropertyKey::String(key.clone());
+        let mut next = Some(object_id);
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            let Some(object) = next.and_then(|id| heap.get(id.0 as usize)) else {
+                return false;
+            };
+            if object.contains_own_runtime_property(&key) {
+                return true;
+            }
+            next = object.prototype;
+        }
+        false
+    }
+
     pub(super) fn advance_for_in_iterator(
         &mut self,
         iterator: Value,
     ) -> Result<Option<Value>, InterpreterError> {
         let handle = self.expect_iterator_handle(iterator)?;
-        let (trace_index, next_value) = match self.iterator_state_mut(handle)? {
+        let heap: &Heap = &self.heap;
+        let iterator = self
+            .iterators
+            .get_mut(handle as usize)
+            .ok_or(InterpreterError::IteratorNotFound { handle })?;
+        let (trace_index, next_value) = match iterator {
             RuntimeIteratorState::ForIn(state) => {
                 if state.closed || state.done {
                     state.done = true;
@@ -2432,7 +2453,11 @@ impl InterpreterCore {
                     while state.next_index < state.keys.len() {
                         let key = state.keys[state.next_index].clone();
                         state.next_index += 1;
-                        if !state.deleted_keys.contains(&key) {
+                        // Node visits a deleted key that is back, or still
+                        // inherited, when its turn comes.
+                        if !state.deleted_keys.contains(&key)
+                            || Self::finds_property(heap, state.object_id, &key)
+                        {
                             next_value = Some(Value::Str(key));
                             break;
                         }
@@ -6956,9 +6981,11 @@ impl InterpreterCore {
     /// `size` on `object_id` reaches: a Map or Set instance's (implicit
     /// prototype link), or one whose chain reaches %Map.prototype% /
     /// %Set.prototype% (a subclass instance, `Object.create(Map.prototype)`).
+    /// An instance whose prototype was replaced has lost it (bd-qv1p8).
     pub(super) fn collection_size_owner(&self, object_id: ObjectId) -> Option<&'static str> {
         ["Map", "Set"].into_iter().find(|owner| {
-            self.collection_storage_id(object_id, owner).is_some()
+            (self.collection_storage_id(object_id, owner).is_some()
+                && !self.lost_standard_prototype(object_id, owner))
                 || self.chain_reaches_canonical_prototype(object_id, owner)
         })
     }
@@ -8042,8 +8069,6 @@ impl InterpreterCore {
         Some(builtin)
     }
 
-    /// Resolve a Map/Set prototype method name to its receiver-aware builtin
-    /// callable (bd-juodx). `.size` is a data property, not a method.
     /// Whether an object of a standard kind no longer inherits from the
     /// prototype of that kind, so the methods of the kind are not its own
     /// (bd-qv1p8). Streams and HTTP objects have no such prototype to lose.
@@ -8066,6 +8091,8 @@ impl InterpreterCore {
         })
     }
 
+    /// Resolve a Map/Set prototype method name to its receiver-aware builtin
+    /// callable (bd-juodx). `size` is an accessor, not a method.
     pub(super) fn collection_prototype_method(
         type_tag: &str,
         key: &str,
@@ -11384,9 +11411,6 @@ impl InterpreterCore {
             let removed = self.remove_object_runtime_property(object_id, key)?;
             if removed && virtual_property {
                 self.delete_virtual_own_property(object_id, key)?;
-            }
-            if removed && let Some(key) = key.string() {
-                self.mark_deleted_for_in_iterators(object_id, key);
             }
             return Ok(removed);
         };

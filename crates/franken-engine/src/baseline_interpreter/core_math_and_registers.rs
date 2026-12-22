@@ -8724,6 +8724,8 @@ impl InterpreterCore {
         }
     }
 
+    /// Tell the running `for..in` loops over an object that it lost `key`.
+    /// Everything that removes a string-keyed property calls this.
     pub(super) fn mark_deleted_for_in_iterators(&mut self, object_id: ObjectId, key: &JsString) {
         let Some(handles) = self.for_in_iterators.get(&object_id) else {
             return;
@@ -9570,7 +9572,9 @@ impl InterpreterCore {
             object.properties.remove(key);
         });
         self.disconnect_mapped_argument(object_id, key);
-        let removed_key = RuntimePropertyKey::String(JsString::from(key));
+        let removed_name = JsString::from(key);
+        self.mark_deleted_for_in_iterators(object_id, &removed_name);
+        let removed_key = RuntimePropertyKey::String(removed_name);
         self.set_own_runtime_property_label(object_id, &removed_key, &Label::Public)?;
         self.set_own_property_attributes(object_id, &removed_key, PropertyAttributes::DEFAULT)?;
         Ok(true)
@@ -9679,6 +9683,7 @@ impl InterpreterCore {
         if let Some(key) = key.as_str() {
             self.disconnect_mapped_argument(object_id, key);
         }
+        self.mark_deleted_for_in_iterators(object_id, key);
         let removed_key = RuntimePropertyKey::String(key.clone());
         self.set_own_runtime_property_label(object_id, &removed_key, &Label::Public)?;
         self.set_own_property_attributes(object_id, &removed_key, PropertyAttributes::DEFAULT)?;

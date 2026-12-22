@@ -130,6 +130,35 @@ fn a_warm_loop_notices_that_the_prototype_is_gone() {
     }
 }
 
+/// `size` is an accessor of the prototype, so it goes with the prototype, also
+/// in a loop that has read it many times. Expected values are Node v26.15.1's.
+#[test]
+fn a_collection_that_lost_its_prototype_has_no_size() {
+    let cold = r#"
+class M extends Map { get size() { return 'sub ' + super.size; } }
+const out = [new M([[1, 1]]).size];
+for (const make of [() => new Map([[1, 2]]), () => new Set([1])]) for (const proto of [null, {}, { size: 'mine' }]) {
+  const c = make();
+  Object.setPrototypeOf(c, proto);
+  out.push(c.size, 'size' in c);
+}
+const crossed = Object.setPrototypeOf(new Map(), Set.prototype);
+try { out.push(crossed.size); } catch (e) { out.push(e.name); }
+out.join(' ');"#;
+    assert_eq!(
+        eval(cold),
+        "sub 1  false  false mine true  false  false mine true TypeError"
+    );
+    for make in ["new Map([[1, 1]])", "new Set([1])"] {
+        let warm = format!(
+            "const c = {make}; let sum = 0;\n\
+             for (let i = 0; i < 900; i++) {{ if (i === 400) Object.setPrototypeOf(c, null); sum += c.size === 1 ? 1 : 0; }}\n\
+             String(sum);"
+        );
+        assert_eq!(eval(&warm), "400", "{make}");
+    }
+}
+
 /// bd-9vouw.346: %Function.prototype% is a built-in function whose [[Call]]
 /// ignores its receiver and arguments and returns undefined (ES2020 19.2.3).
 /// These exercise both invocation and the callback IsCallable checks.

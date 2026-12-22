@@ -46,6 +46,14 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"var k = []; for (var x in Date) k.push(x); var p = []; for (var y in Promise) p.push(y); Promise.extra = 1; var q = []; for (var z in Promise) q.push(z); console.log(k.length, p.length, q.join(), Object.keys(Date).length, Object.keys(Promise).join(), Object.prototype.propertyIsEnumerable.call(Promise, 'all'));"#,
         "0 0 extra 0 extra false",
     ),
+    // A key the body removes is not visited, whatever removed it: `pop` and
+    // `shift` did not tell the loop. A key that is back, or still inherited,
+    // when its turn comes is visited (after the bar). Node v26.15.1.
+    (
+        "for_in_while_the_body_removes_keys",
+        r#"const run = (o, op) => { const s = []; for (const k in o) { s.push(k); if (s.length < 6) op(o, s.length); } return s.join(''); }; const like = { 0: 'x', 1: 'y', 2: 'z', length: 3 }; console.log(run([1, 2, 3], (a) => a.pop()), run([1, 2, 3], (a) => a.shift()), run([1, , 3], (a) => a.pop()), run([1, , 3], (a) => a.shift()), run([1, 2, 3, 4], (a) => a.splice(1, 2)), run([3, , 1], (a) => a.sort()), run(like, (a) => Array.prototype.pop.call(a)), run([1, 2, 3], (a) => { for (const j in a) if (j === '1') a.pop(); }), run({ a: 1, b: 2 }, (o) => Reflect.deleteProperty(o, 'b')), '|', run({ a: 1, b: 2, c: 3 }, (o, n) => { if (n === 1) { delete o.b; o.b = 9; } }), run({ a: 1, b: 2, c: 3 }, (o, n) => { if (n === 1) delete o.c; else if (n === 2) o.c = 9; }), run([1, 2, 3], (a) => { a.pop(); a.push(7); }), run([1, 2, 3], (a) => { a.length = 1; a[2] = 5; }), run(Object.assign(Object.create({ b: 0 }), { a: 1, b: 2 }), (o) => { delete o.b; }));"#,
+        "01 01 0 0 01 0 01length 01 a | abc abc 012 02 ab",
+    ),
 ];
 fn console_output(source: &str) -> Result<String, String> {
     let tree = CanonicalEs2020Parser

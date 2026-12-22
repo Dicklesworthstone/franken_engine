@@ -416,7 +416,7 @@ impl InterpreterCore {
             ],
         )?;
         if method == "@fetch" {
-            let promise_label = label.join(&Label::Internal);
+            let promise_label = label.join(&self.fetch_answer_floor(id));
             self.join_pending_promise_label(promise, &promise_label)?;
             self.join_into_pending_hostcall_result_label(Some(promise_label))?;
         }
@@ -455,13 +455,13 @@ impl InterpreterCore {
             core.json_observe_reachable_value(&value)?;
             let label = core.json_parse_context_label()?;
             let promise = crate::promise_model::PromiseHandle(promise);
+            let settlement_label = if method == "@fetch" {
+                label.join(&core.fetch_answer_floor(id))
+            } else {
+                label.clone()
+            };
             if !success {
-                let error = core.throw_guest_value(value, label.clone())?;
-                let settlement_label = if method == "@fetch" {
-                    label.join(&Label::Internal)
-                } else {
-                    label
-                };
+                let error = core.throw_guest_value(value, label)?;
                 core.complete_fetch_promise(Some(module), promise, Err(error), settlement_label)?;
                 return Ok(Value::Undefined);
             }
@@ -505,7 +505,7 @@ impl InterpreterCore {
                         Some(module),
                         promise,
                         result,
-                        label.join(&Label::Internal),
+                        settlement_label.clone(),
                     );
                 }
                 if matches!(method, "blob" | "formData") {
@@ -517,11 +517,6 @@ impl InterpreterCore {
             })();
             core.json_release_temporary(scratch);
             if let Err(error) = completed {
-                let settlement_label = if method == "@fetch" {
-                    label.join(&Label::Internal)
-                } else {
-                    label
-                };
                 core.complete_fetch_promise(Some(module), promise, Err(error), settlement_label)?;
             }
             Ok(Value::Undefined)

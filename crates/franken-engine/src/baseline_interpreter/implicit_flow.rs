@@ -83,6 +83,9 @@ enum BuiltinUse {
     Stores(u32),
     /// Settles a promise. Only an object can delay or redirect it.
     Settles,
+    /// Ends a request. Its first argument is the last of the body, or like
+    /// the others a function to call once the request is sent.
+    EndsRequest,
     /// Calls its receiver with the arguments (`call`).
     Calls,
     /// Calls its receiver with a list (`apply`): the list's length counts.
@@ -515,6 +518,9 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         }
         K::PromiseResolve | K::PromiseReject => BuiltinUse::Settles,
         K::RegExpTest | K::RegExpPrototypeExec => BuiltinUse::Matches,
+        // The request keeps the label of its body and is checked when sent.
+        K::HttpClientRequestWrite | K::ClientRequestWrite => BuiltinUse::Stores(0),
+        K::HttpClientRequestEnd | K::ClientRequestEnd => BuiltinUse::EndsRequest,
         K::ArrayPush | K::ArrayUnshift => BuiltinUse::Stores(0),
         // The key decides the size and order of the collection, and the event
         // name decides which listeners run.
@@ -1004,6 +1010,17 @@ impl InterpreterCore {
                     return self.higher_registers(chosen, [Some(args.start)]);
                 }
                 Ok(chosen)
+            }
+            BuiltinUse::EndsRequest => {
+                let body = args.count > 0 && !self.may_settle_later(&self.read_reg(args.start)?);
+                let skipped = u32::from(body);
+                self.higher_range(
+                    self.higher_registers(None, [callee, receiver])?,
+                    RegRange {
+                        start: args.start.saturating_add(skipped),
+                        count: args.count - skipped,
+                    },
+                )
             }
             BuiltinUse::Matches => {
                 let expression = receiver.or((args.count > 0).then_some(args.start));

@@ -504,6 +504,8 @@ impl InterpreterCore {
             owned_promise = Some(promise);
             let pins = core.gc_pin_network_values([Value::Promise(promise.0)]);
             let mut scratch = 0;
+            // Until there is a request, nothing says who answered.
+            let mut answer_floor = Label::Internal;
             let completed = (|| {
                 let request_result = (|| {
                     if args.count == 0 {
@@ -514,6 +516,7 @@ impl InterpreterCore {
                     let request = core.prepare_fetch_request(module, input, init, &mut scratch)?;
                     core.gc_pin_network_values([Value::Object(request)]);
                     core.json_observe_reachable_value(&Value::Object(request))?;
+                    answer_floor = core.fetch_answer_floor(request);
                     let slots = core.heap[request.0 as usize]
                         .fetch_request_slots()
                         .expect("authenticated Request");
@@ -535,7 +538,7 @@ impl InterpreterCore {
                         // Keep the outgoing Request labeled with its true input
                         // provenance so public stream uploads pass the
                         // net:request confidentiality sink; start_fetch_stream_read
-                        // applies the response Label::Internal floor to the
+                        // applies the floor of the answer to the
                         // returned Promise without tainting the Request or its
                         // upload reader.
                         let request_label = core.json_parse_context_label()?;
@@ -558,7 +561,7 @@ impl InterpreterCore {
                     }
                     core.send_fetch_request_object(request, &mut scratch, false)
                 })();
-                let label = core.json_parse_context_label()?.join(&Label::Internal);
+                let label = core.json_parse_context_label()?.join(&answer_floor);
                 core.finish_fetch_request_dispatch(module, promise, request_result, label)
             })();
             core.json_release_temporary(scratch);
@@ -576,6 +579,16 @@ impl InterpreterCore {
         self.gc_exit_builtin();
         cleanup?;
         outcome
+    }
+
+    /// The least label of what comes back for `request`. A redirect to another
+    /// origin adds the label of that origin when it is followed.
+    pub(super) fn fetch_answer_floor(&self, request: ObjectId) -> Label {
+        self.heap[request.0 as usize]
+            .fetch_request_slots()
+            .map_or(Label::Internal, |slots| {
+                self.network_answer_label(slots.url.as_str(), &Label::Public)
+            })
     }
 
     /// Snapshot native Request state after all observable conversions. Guest
@@ -859,9 +872,9 @@ impl InterpreterCore {
                         headers.clone(),
                         body.clone(),
                         permit.unwrap_or(EgressPermit::Labels),
-                    )?;
+                    );
                     self.json_observe_label(response_label.clone())?;
-                    let bytes = match outcome {
+                    let bytes = match outcome? {
                         NetworkRequestOutcome::Response(bytes) => bytes,
                         NetworkRequestOutcome::Unavailable
                         | NetworkRequestOutcome::TransportFailure => {

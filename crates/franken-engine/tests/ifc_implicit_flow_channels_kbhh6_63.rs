@@ -906,6 +906,13 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
             format!("(async () => {{ await {a}; if (S.length) await {b}; }})();"),
             [1, 1],
         ),
+        (
+            "a protected body that is written and not sent",
+            "const r = http.request({ host: '127.0.0.1', port: 9, method: 'POST' }); \
+             r.on('error', () => {}); r.write(S); send(1);"
+                .to_string(),
+            [1, 1],
+        ),
     ];
     for (name, body, sent) in rows {
         for (declared, sent) in [false, true].into_iter().zip(sent) {
@@ -934,6 +941,21 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
             );
         }
     }
+}
+
+/// A server in the program gets a `data` event only for a body that is not
+/// empty, so the event tells whether it was.
+#[test]
+fn a_protected_body_sent_to_a_server_in_the_program_is_confined() {
+    let body = "const s = http.createServer((q, r) => { \
+                q.on('data', () => emit(0)); q.on('end', () => r.end()); }); \
+                s.listen(0, '127.0.0.1', () => { const c = http.request( \
+                { host: '127.0.0.1', port: s.address().port, method: 'POST' }); \
+                c.on('error', () => {}); c.end('x'.slice(0, bitAt(0))); });";
+    let sent = |text: &str, protected| run(body, Sink::Network, false, text, protected).output;
+    let [one, zero] = OPPOSITES;
+    assert_ne!(sent(one, false), sent(zero, false), "the event must tell");
+    assert_eq!(sent(one, true), sent(zero, true));
 }
 
 #[test]

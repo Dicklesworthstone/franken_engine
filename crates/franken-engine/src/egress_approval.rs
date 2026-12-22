@@ -683,11 +683,11 @@ impl EgressGate {
             .unwrap_or_default()
     }
 
-    /// `None` for a gate without approvals: such a run replays as it always
-    /// did.
+    /// Recorded even without approvals: a gate moves the decision on a `fetch`
+    /// from its arguments to the request, and the refusal is recorded there.
     #[must_use]
-    pub fn replay_record(&self) -> Option<EgressReplay> {
-        (!self.approvals.is_empty()).then(|| EgressReplay {
+    pub fn replay_record(&self) -> EgressReplay {
+        EgressReplay {
             approvals: self
                 .approvals
                 .iter()
@@ -701,7 +701,7 @@ impl EgressGate {
             approvers: self.approvers.clone(),
             checked_at_ms: self.checked_at_ms,
             admitted: self.admitted(),
-        })
+        }
     }
 }
 
@@ -1056,7 +1056,7 @@ mod tests {
                 Err(EgressRefusal::AlreadyUsed)
             );
         }
-        let record = gate.replay_record().unwrap();
+        let record = gate.replay_record();
         let text = serde_json::to_string(&record).unwrap();
         assert!(!text.contains(&hex::encode([9; EGRESS_KEY_LEN])));
 
@@ -1069,10 +1069,10 @@ mod tests {
             replayed.admit(&sent, &Label::Internal, &Label::Public),
             Err(EgressRefusal::AlreadyUsed)
         );
-        assert_eq!(replayed.replay_record(), Some(record));
+        assert_eq!(replayed.replay_record(), record);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
 
-        let raced = EgressGate::for_replay("agent", &raced.replay_record().unwrap()).unwrap();
+        let raced = EgressGate::for_replay("agent", &raced.replay_record()).unwrap();
         assert_eq!(
             raced.admit(&sent, &Label::Internal, &Label::Public),
             Err(EgressRefusal::AlreadyUsed)
@@ -1091,7 +1091,12 @@ mod tests {
         }
         let refused = gate.refused().unwrap();
         assert_eq!(refused.pending, pending(first, Label::Internal));
-        assert_eq!(gate.replay_record(), None);
+        let replayed = EgressGate::for_replay("agent", &gate.replay_record()).unwrap();
+        assert_eq!(
+            replayed.admit(&refused.pending.request, &Label::Internal, &Label::Internal),
+            Err(EgressRefusal::NoApproval)
+        );
+        assert_eq!(replayed.refused(), Some(refused.clone()));
         assert!(!format!("{refused:?}").contains("4711"));
         let text = serde_json::to_string(&refused.pending).unwrap();
         assert_eq!(

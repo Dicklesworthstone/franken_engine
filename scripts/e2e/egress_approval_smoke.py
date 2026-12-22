@@ -374,7 +374,8 @@ def replay_cases(bench):
 def declared_public_cases(bench):
     """An answer may decide the next request only if its origin is declared."""
     service = Service()
-    refused = bench.cli(*bench.sandbox_args(PAGED, [service]))
+    undeclared = bench.path("undeclared.json")
+    refused = bench.cli(*bench.sandbox_args(PAGED, [service]), "--out", undeclared)
     advice = ((report(refused).get("egress") or {}).get("refused") or {}).get("next_step", "")
     bench.check(
         "an undeclared answer cannot decide a request, and the refusal names the setting",
@@ -395,6 +396,8 @@ def declared_public_cases(bench):
                 exit=done.returncode, arrived=arrived)
 
     service.close()
+    replay = bench.cli("replay", "run", "--trace", undeclared, "--mode", "strict")
+    bench.check("a run whose second request was refused replays offline", replay.returncode == 0, stderr=replay.stderr[-300:])
     replay = bench.cli("replay", "run", "--trace", saved, "--mode", "strict")
     bench.check("a declared run replays offline", replay.returncode == 0, stderr=replay.stderr[-300:])
     document = json.loads(saved.read_text())

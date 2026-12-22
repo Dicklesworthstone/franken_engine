@@ -9388,6 +9388,11 @@ impl InterpreterCore {
 
         let port_state = self.loopback_ports.get(&port).copied();
         if internal_loopback_candidate {
+            if port_state.is_some() {
+                // A server in this program gets a `data` event only for a body
+                // that is not empty.
+                self.raise_run_label(&lifecycle_label)?;
+            }
             match port_state {
                 Some(LoopbackPortState::Live { server, generation })
                     if self.http_servers.contains_key(&server) =>

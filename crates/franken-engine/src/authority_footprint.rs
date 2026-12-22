@@ -37,15 +37,16 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ast::{ParseGoal, SourceSpan, Statement, SyntaxTree};
+use crate::ast::{ImportClause, ParseGoal, SourceSpan, Statement, SyntaxTree};
 use crate::capability::RuntimeCapability;
 use crate::effect_set::EffectKind;
 use crate::ifc_artifacts::Label;
 use crate::ir_contract::{Ir0Module, Ir1Op, Ir1PropertyKey, Ir2Module};
+use crate::js_string::JsString;
 use crate::jsx_tsx_parser::JsxRuntimeMode;
 use crate::lowering_pipeline::{
     EVAL_VALUE_CAPABILITY, Ir2FlowProofArtifact, LoweringContext, LoweringPipelineError,
-    has_ambient_fs_require, lower_ir0_to_ir3,
+    ModuleLoad, crypto_method_capability, has_ambient_fs_require, lower_ir0_to_ir3, module_loads,
 };
 use crate::parser::{CanonicalEs2020Parser, ParserOptions, source_has_use_strict_directive};
 use crate::react_compilation_pipeline::{
@@ -520,21 +521,76 @@ fn detect_restricted_host_module_import(
     for statement in &tree.body {
         if let Statement::Import(import) = statement {
             let raw = import.source.as_utf8_projection();
-            let normalized = raw.strip_prefix("node:").unwrap_or(raw);
-            let effect = match normalized {
-                "child_process" | "worker_threads" | "cluster" => Some(EffectKind::ProcSpawn),
-                "net" | "http" | "https" | "http2" | "dns" | "dgram" | "tls" => {
-                    Some(EffectKind::NetConnect)
-                }
-                "vm" | "inspector" => Some(EffectKind::Eval),
-                _ => None,
-            };
+            let effect = restricted_host_module_effect(raw).or_else(|| {
+                (core_module_name(raw) == "module" && reaches_create_require(&import.clause))
+                    .then_some(EffectKind::FsRead)
+            });
             if let Some(required_effect) = effect {
                 return Some((required_effect, format!("import \"{raw}\""), import.span));
             }
         }
     }
     None
+}
+
+fn core_module_name(specifier: &str) -> &str {
+    specifier.strip_prefix("node:").unwrap_or(specifier)
+}
+
+/// The authority that a core module object may exercise.
+fn restricted_host_module_effect(specifier: &str) -> Option<EffectKind> {
+    match core_module_name(specifier) {
+        "child_process" | "worker_threads" | "cluster" => Some(EffectKind::ProcSpawn),
+        "net" | "http" | "https" | "http2" | "dns" | "dgram" | "tls" => {
+            Some(EffectKind::NetConnect)
+        }
+        "vm" | "inspector" => Some(EffectKind::Eval),
+        _ => None,
+    }
+}
+
+/// `createRequire` of the core module `module` returns a `require` that loads
+/// any module.
+fn reaches_create_require(clause: &ImportClause) -> bool {
+    match clause {
+        ImportClause::SideEffect => false,
+        ImportClause::Named { specifiers } => specifiers
+            .iter()
+            .any(|item| matches!(item.import_name.as_str(), "createRequire" | "default")),
+        _ => true,
+    }
+}
+
+/// The first `import()` whose module object could exercise authority that no
+/// later operation names. A computed name could be any module, so it counts
+/// like a computed `require`.
+fn restricted_module_load(
+    loads: &[ModuleLoad],
+) -> Option<(EffectKind, String, Option<SourceSpan>)> {
+    loads.iter().find_map(|(name, span)| {
+        let Some(name) = name else {
+            return Some((EffectKind::FsRead, "import()".to_string(), *span));
+        };
+        let name = name.as_utf8_projection();
+        let effect =
+            restricted_host_module_effect(name).or_else(|| match core_module_name(name) {
+                "fs" | "fs/promises" | "module" => Some(EffectKind::FsRead),
+                _ => None,
+            })?;
+        Some((effect, format!("import(\"{name}\")"), *span))
+    })
+}
+
+/// Whether the program may hold the module object of `crypto`, whose methods
+/// that read randomness are checked only when called.
+fn may_hold_crypto_module(tree: &SyntaxTree, loads: &[ModuleLoad]) -> bool {
+    let is_crypto = |name: &JsString| core_module_name(name.as_utf8_projection()) == "crypto";
+    loads
+        .iter()
+        .any(|(name, _)| name.as_ref().is_some_and(is_crypto))
+        || tree.body.iter().any(
+            |statement| matches!(statement, Statement::Import(import) if is_crypto(&import.source)),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -893,7 +949,7 @@ fn analyze_source(
         parse_goal,
         &ParserOptions::default(),
     );
-    let syntax_tree = match parse_result {
+    let mut syntax_tree = match parse_result {
         Ok(tree) => tree,
         Err(error) => return fail_closed(format!("parse failed: {error}")),
     };
@@ -931,6 +987,18 @@ fn analyze_source(
         return report_from_ambient_violation(base(true), required_effect, accessor, Some(span));
     }
 
+    let loads = match module_loads(
+        &mut syntax_tree,
+        commonjs && parse_goal == ParseGoal::Script,
+    ) {
+        Ok(loads) => loads,
+        Err(error) => return fail_closed(format!("module load analysis failed: {error}")),
+    };
+    if let Some((required_effect, accessor, span)) = restricted_module_load(&loads) {
+        return report_from_ambient_violation(base(true), required_effect, accessor, span);
+    }
+    let crypto_module = may_hold_crypto_module(&syntax_tree, &loads);
+
     let ir0 = Ir0Module::from_syntax_tree_with_source(syntax_tree, source_label, &prepared_source);
     let context = LoweringContext::new(
         CHECK_TRACE_ID.to_string(),
@@ -942,17 +1010,23 @@ fn analyze_source(
 
     #[deny(unreachable_patterns)]
     let report = match lower_ir0_to_ir3(&ir0, &context) {
-        Ok(output) => match ReadNames::of(&output.ir2).module_loader() {
-            Some(span) => report_from_ambient_violation(
-                base(true),
-                EffectKind::FsRead,
-                "module.require".to_string(),
-                span,
-            ),
-            None => {
-                report_from_clean_lowering(base(true), &output.ir2, &output.ir2_flow_proof_artifact)
+        Ok(output) => {
+            let names = ReadNames::of(&output.ir2, crypto_module);
+            match names.module_loader() {
+                Some(span) => report_from_ambient_violation(
+                    base(true),
+                    EffectKind::FsRead,
+                    "module.require".to_string(),
+                    span,
+                ),
+                None => report_from_clean_lowering(
+                    base(true),
+                    &output.ir2,
+                    &names,
+                    &output.ir2_flow_proof_artifact,
+                ),
             }
-        },
+        }
         Err(LoweringPipelineError::AmbientAuthorityViolation {
             required_effect,
             accessor,
@@ -1076,11 +1150,16 @@ struct ReadNames<'a> {
     /// Free names used as values; `typeof name` is not such a use.
     values: Vec<(&'a str, Option<SourceSpan>)>,
     properties: Vec<(&'a str, Option<SourceSpan>)>,
+    /// The program may hold the module object of `crypto`.
+    crypto_module: bool,
 }
 
 impl<'a> ReadNames<'a> {
-    fn of(ir2: &'a Ir2Module) -> Self {
-        let mut names = Self::default();
+    fn of(ir2: &'a Ir2Module, crypto_module: bool) -> Self {
+        let mut names = Self {
+            crypto_module,
+            ..Self::default()
+        };
         for op in &ir2.ops {
             names.visit(&op.inner, op.span);
         }
@@ -1128,7 +1207,8 @@ impl<'a> ReadNames<'a> {
         let names_global = ["globalThis", "global"]
             .iter()
             .any(|name| self.globals.contains(name));
-        let names_crypto = self.globals.contains("crypto")
+        let names_crypto = self.crypto_module
+            || self.globals.contains("crypto")
             || names_global && self.properties.iter().any(|(key, _)| *key == "crypto");
         let values = self
             .values
@@ -1136,6 +1216,12 @@ impl<'a> ReadNames<'a> {
             .filter(|(name, _)| *name == "fetch")
             .map(|(_, span)| ("net:request", *span));
         let properties = self.properties.iter().filter_map(|(key, span)| {
+            if self.crypto_module
+                && let Some(tag) = crypto_method_capability(key)
+                && capability_for_tag(tag) == Some(RuntimeCapability::RandomRead)
+            {
+                return Some((tag, *span));
+            }
             let tag = match *key {
                 "fetch" if names_global => "net:request",
                 "randomUUID" if names_crypto => "builtin:CryptoRandomUUID",
@@ -1163,6 +1249,7 @@ impl<'a> ReadNames<'a> {
 fn report_from_clean_lowering(
     mut report: AuthorityFootprintReport,
     ir2: &Ir2Module,
+    names: &ReadNames<'_>,
     flow_proof: &Ir2FlowProofArtifact,
 ) -> AuthorityFootprintReport {
     // Per-op required capabilities → minimal footprint with call sites.
@@ -1199,7 +1286,7 @@ fn report_from_clean_lowering(
     for tag in &ir2.required_capabilities {
         record_requirement(&tag.0, None);
     }
-    for (tag, span) in ReadNames::of(ir2).calls_checked_at_runtime() {
+    for (tag, span) in names.calls_checked_at_runtime() {
         record_requirement(tag, span);
     }
     for (tag, mut sites) in requirements {
@@ -1587,6 +1674,124 @@ mod tests {
             .find(|f| f.kind == CheckFindingKind::AmbientAuthorityViolation)
             .expect("require is an ambient-authority access");
         assert_eq!(finding.implied_capability, Some(RuntimeCapability::FsRead));
+    }
+
+    fn analyze_entry(source: &str, goal: ParseGoal) -> AuthorityFootprintReport {
+        analyze_entry_authority_footprint(source, "entry.js", goal, goal == ParseGoal::Script)
+    }
+
+    #[test]
+    fn a_module_loaded_by_name_is_judged_by_what_it_can_do() {
+        // Files and packages are analyzed on their own.
+        for source in [
+            "const d = require('./dep'); d.a;",
+            "require('dep');",
+            "let d; try { d = require('./dep'); } catch (e) { d = null; } d;",
+            "function f() { return require('../lib/data.json').a; } f();",
+            "if (require.main === module) { module.exports = 1; }",
+            "import('./dep').then((d) => d.a);",
+            "import('os').then((os) => os.platform());",
+        ] {
+            let report = analyze_entry(source, ParseGoal::Script);
+            assert_eq!(
+                report.outcome(),
+                CheckOutcome::Clean,
+                "{source}: {report:?}"
+            );
+        }
+        let script = ParseGoal::Script;
+        let module = ParseGoal::Module;
+        for (source, goal, capability) in [
+            (
+                "require('child_process');",
+                script,
+                RuntimeCapability::FsRead,
+            ),
+            (
+                "const n = './dep'; require(n);",
+                script,
+                RuntimeCapability::FsRead,
+            ),
+            (
+                "const r = require; r('./dep');",
+                script,
+                RuntimeCapability::FsRead,
+            ),
+            (
+                "require.main.require('fs');",
+                script,
+                RuntimeCapability::FsRead,
+            ),
+            (
+                "const n = './dep'; import(n);",
+                script,
+                RuntimeCapability::FsRead,
+            ),
+            (
+                "import('fs').then((fs) => fs);",
+                script,
+                RuntimeCapability::FsRead,
+            ),
+            (
+                "function f() { return import('child_process'); } f();",
+                script,
+                RuntimeCapability::ProcessSpawn,
+            ),
+            (
+                "const http = await import('node:http'); http;",
+                module,
+                RuntimeCapability::NetworkEgress,
+            ),
+            (
+                "import { createRequire } from 'module'; createRequire(import.meta.url)('fs');",
+                module,
+                RuntimeCapability::FsRead,
+            ),
+        ] {
+            let report = analyze_entry(source, goal);
+            assert_eq!(report.findings.len(), 1, "{source}: {report:?}");
+            assert_eq!(
+                report.findings[0].kind,
+                CheckFindingKind::AmbientAuthorityViolation,
+                "{source}"
+            );
+            assert_eq!(
+                report.findings[0].implied_capability,
+                Some(capability),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn randomness_read_through_the_crypto_module_object_is_reported() {
+        for (source, random) in [
+            ("import c from 'crypto'; const f = c.randomUUID; f();", true),
+            (
+                "import * as c from 'node:crypto'; const f = (m) => m.randomBytes(4); f(c);",
+                true,
+            ),
+            ("const c = await import('crypto'); c.randomInt(9);", true),
+            (
+                "import c from 'crypto'; const f = c.createHash; f('sha256');",
+                false,
+            ),
+            (
+                "import os from 'os'; const o = { randomUUID() {} }; o.randomUUID(); os;",
+                false,
+            ),
+        ] {
+            let report = analyze_entry(source, ParseGoal::Module);
+            assert!(report.analyzable, "{source}: {report:?}");
+            assert_eq!(
+                report
+                    .required_capabilities
+                    .iter()
+                    .any(|need| need.capability == Some(RuntimeCapability::RandomRead)),
+                random,
+                "{source}: {report:?}"
+            );
+        }
     }
 
     #[test]

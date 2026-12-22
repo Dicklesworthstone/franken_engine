@@ -35,9 +35,6 @@ enum Expect {
     /// Names the bead that owns the fix.
     KnownFailure(&'static str),
     DeniedByDesign,
-    /// Ordinary ES2020 Script mode intentionally withholds CommonJS `require`,
-    /// so `typeof require === 'undefined'` takes the guarded fallback branch.
-    ScriptWithholdsCommonJs(&'static str),
 }
 
 /// Case id -> expectation. Every corpus case must appear exactly once.
@@ -57,7 +54,8 @@ enum Expect {
 /// DataView Float64/Int16/BigInt64 accessors (2026-09-28), 33 with ES2022
 /// private class elements (bd-9vouw.64, 2026-09-30), and 08 and 44 with the
 /// backtracking RegExp matcher for look-around and backreferences
-/// (bd-9vouw.89).
+/// (bd-9vouw.89), and 49 once a plain `.js` file ran as CommonJS
+/// (bd-9vouw.541, 2026-12-22).
 const LEDGER: &[(&str, Expect)] = &[
     ("01_closure", Expect::Pass),
     ("02_class_super", Expect::Pass),
@@ -107,10 +105,7 @@ const LEDGER: &[(&str, Expect)] = &[
     ("46_catch_message", Expect::Pass),
     ("47_number_to_string", Expect::Pass),
     ("48_ambient_process", Expect::DeniedByDesign),
-    (
-        "49_ambient_require_fs",
-        Expect::ScriptWithholdsCommonJs("no-require"),
-    ),
+    ("49_ambient_require_fs", Expect::Pass),
     ("50_getter_label_join", Expect::Pass),
     ("51_function_own_props_and_statics", Expect::Pass),
     ("52_es2020_typeof_50_globals", Expect::Pass),
@@ -272,12 +267,6 @@ fn evaluate_observations(
                     "{id}: expected an ambient-authority refusal, {detail}"
                 ));
             }
-            Some(Expect::ScriptWithholdsCommonJs(expected_script_out)) if !matches!(observed, Observed::Output(text) if text == expected_script_out) =>
-            {
-                problems.push(format!(
-                    "{id}: expected Script-mode withheld-CommonJS output {expected_script_out:?}, {detail}"
-                ));
-            }
             _ => {}
         }
     }
@@ -350,9 +339,6 @@ fn negative_fault_injection_trips_two_way_ratchet_with_readable_diff() {
             Some(Expect::DeniedByDesign) => Observed::Failed(
                 "compile failed for probe: ambient authority violation on host global".to_string(),
             ),
-            Some(Expect::ScriptWithholdsCommonJs(expected_script_out)) => {
-                Observed::Output(expected_script_out.to_string())
-            }
             Some(Expect::KnownFailure(_)) => {
                 Observed::Failed("compile failed for probe: unsupported with statement".to_string())
             }

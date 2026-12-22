@@ -8449,9 +8449,9 @@ pub(crate) fn reflect_member_capability(member: &str) -> Option<&'static str> {
 }
 
 /// The member name of an unshadowed `process.<name>` / `process["<name>"]`
-/// reference. A source binding named `process` in scope or a computed
-/// non-literal key yields `None`, so the recognizers below only ever match the
-/// global. Like the process-shape read path (bd-y30zw), only a *source*
+/// reference. A source binding named `process` in scope, an assignment to the
+/// global or a computed key yields `None`, so the recognizers below only ever
+/// match the engine's own. Like the process-shape read path (bd-y30zw), only a *source*
 /// binding shadows: the plain name entry that path installs for the injected
 /// receiver must not hide `process.exit` after a `process.argv` read.
 pub(super) fn unshadowed_process_member<'a>(
@@ -8467,12 +8467,7 @@ pub(super) fn unshadowed_process_member<'a>(
     else {
         return None;
     };
-    if !matches!(object.as_ref(), Expression::Identifier(name) if name == "process")
-        || has_source_lexical_binding(binding_lookup, "process")
-    {
-        return None;
-    }
-    if *computed {
+    if *computed || !names_engine_process(object, binding_lookup) {
         return None;
     }
     well_formed_static_name(property)

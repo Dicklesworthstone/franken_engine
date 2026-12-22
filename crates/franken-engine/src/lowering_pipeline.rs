@@ -94,7 +94,7 @@ mod native_module_source;
 pub(crate) mod path_module;
 mod resource_management;
 mod util_module;
-pub(crate) use util_module::has_ambient_fs_require;
+pub(crate) use util_module::{ModuleLoad, has_ambient_fs_require, module_loads};
 pub(crate) use util_module::{
     native_facade_sources_digest, native_runtime_module_source_bytes, native_runtime_module_tree,
 };
@@ -192,6 +192,9 @@ fn commonjs_wrapper_sentinel(name: &str) -> String {
 
 const FORBID_DYNAMIC_CODEGEN_SENTINEL: &str = "\0lexical\0\0forbid-dynamic-codegen";
 const CONFORMANCE_EVAL_SENTINEL: &str = "\0lexical\0\0conformance-eval";
+/// The unit assigns the global `process`, so `process.platform` and the other
+/// recognized members may not be the engine's.
+const REPLACED_PROCESS_SENTINEL: &str = "\0lexical\0\0replaced-process";
 
 fn global_object_alias_sentinel(name: &str) -> String {
     format!("{LEXICAL_BINDING_SENTINEL_PREFIX}\0global-object-alias\0{name}")
@@ -1905,6 +1908,14 @@ fn lower_ir0_to_ir1_on_current_stack(
     }
     if conformance_eval && !forbid_dynamic_codegen {
         binding_lookup.insert(CONFORMANCE_EVAL_SENTINEL.to_string(), 0);
+    }
+    if ir0
+        .tree
+        .body
+        .iter()
+        .any(|statement| PROCESS_REPLACEMENT.in_statement(statement))
+    {
+        binding_lookup.insert(REPLACED_PROCESS_SENTINEL.to_string(), 0);
     }
     // ESM alias recognizers have no require callee on which to check the
     // sentinel. Keep their source declarations as runtime imports too.
@@ -19534,9 +19545,62 @@ fn is_environment_object(
     else {
         return false;
     };
-    well_formed_static_name(property) == Some("env")
-        && matches!(object.as_ref(), Expression::Identifier(name)
-            if name == "process" && !has_source_lexical_binding(binding_lookup, name))
+    well_formed_static_name(property) == Some("env") && names_engine_process(object, binding_lookup)
+}
+
+/// Whether `expression` is the name `process` and still means what the engine
+/// provides: no declaration shadows it and nothing in the unit replaces it.
+fn names_engine_process(
+    expression: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> bool {
+    matches!(expression, Expression::Identifier(name) if name == "process")
+        && !has_source_lexical_binding(binding_lookup, "process")
+        && !binding_lookup.contains_key(REPLACED_PROCESS_SENTINEL)
+}
+
+/// A write that replaces the global `process`. `process ??= x` and the other
+/// logical forms keep it, because it is never nullish or falsy.
+const PROCESS_REPLACEMENT: with_statement::Search = with_statement::Search {
+    statement: |statement| {
+        let binding = match statement {
+            Statement::ForIn(head) if head.binding_kind.is_none() => &head.binding,
+            Statement::ForOf(head) if head.binding_kind.is_none() => &head.binding,
+            _ => return false,
+        };
+        binding.binding_names().contains(&"process")
+    },
+    expression: |expression| {
+        matches!(expression, Expression::Assignment {
+            operator: AssignmentOperator::Assign,
+            left,
+            ..
+        } if assigns_process(left))
+    },
+};
+
+fn assigns_process(target: &Expression) -> bool {
+    match target {
+        Expression::Identifier(name) => name == "process",
+        Expression::Member {
+            object,
+            property,
+            computed,
+            ..
+        } => {
+            matches!(object.as_ref(), Expression::Identifier(name)
+                if name == "globalThis" || name == "global")
+                && static_member_property_name(property, *computed).as_deref() == Some("process")
+        }
+        Expression::ObjectLiteral(properties) => properties
+            .iter()
+            .any(|property| assigns_process(&property.value)),
+        Expression::ArrayLiteral(elements) => elements.iter().flatten().any(assigns_process),
+        Expression::SpreadElement(rest) => assigns_process(rest),
+        // An element with a default value.
+        Expression::Assignment { left, .. } => assigns_process(left),
+        _ => false,
+    }
 }
 
 /// Admit only a named read of the unshadowed ambient environment. A read is

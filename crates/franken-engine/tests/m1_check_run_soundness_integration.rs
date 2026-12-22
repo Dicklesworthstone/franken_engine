@@ -456,6 +456,27 @@ fn vector_corpus() -> Vec<CorpusVector> {
             expect_error_code: Some("FE-CAP-0004"),
         },
         CorpusVector {
+            id: "crypto_default_import_stored_member",
+            goal: ParseGoal::Module,
+            source: r#"import crypto from 'crypto'; const f = crypto.randomUUID; f();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "crypto_default_import_passed_on",
+            goal: ParseGoal::Module,
+            source: r#"import crypto from 'crypto'; const f = (c) => c.randomBytes(4); f(crypto);"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "crypto_namespace_import",
+            goal: ParseGoal::Module,
+            source: r#"import * as crypto from 'crypto'; crypto.randomUUID();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
             id: "constructor_of_method",
             goal: ParseGoal::Script,
             source: r#"[].map.constructor("return 42")();"#,
@@ -789,8 +810,10 @@ fn compile_check_and_run_agree_on_which_programs_can_start() {
     let dir = std::env::temp_dir().join(format!("m1-early-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     for (file, source, starts) in [
-        ("return.js", "return 5;", false),
-        ("return_in_block.js", "if (1) { return; }", false),
+        ("return.js", "return 5;", true),
+        ("return_in_block.js", "if (1) { return; }", true),
+        ("script_return.js", "return 5;", false),
+        ("script_return_in_block.js", "if (1) { return; }", false),
         ("return.mjs", "return 5;", false),
         ("return.cjs", "return 5;", true),
         (
@@ -815,9 +838,10 @@ fn compile_check_and_run_agree_on_which_programs_can_start() {
         let input = dir.join(file);
         std::fs::write(&input, format!("{source}\n")).expect("write program");
         let input = input.to_str().unwrap();
-        let goal = match file.rsplit('.').next() {
-            Some("mjs") => "module",
-            _ => "script",
+        let goal: &[&str] = if file.starts_with("script_") {
+            &["--goal", "script"]
+        } else {
+            &[]
         };
         let artifact = dir.join(format!("{file}.json"));
         for arguments in [
@@ -827,14 +851,13 @@ fn compile_check_and_run_agree_on_which_programs_can_start() {
                 "compile",
                 "--input",
                 input,
-                "--goal",
-                goal,
                 "--out",
                 artifact.to_str().unwrap(),
             ],
         ] {
             let done = Command::new(frankenctl)
                 .args(&arguments)
+                .args(goal)
                 .output()
                 .expect("frankenctl");
             assert_eq!(

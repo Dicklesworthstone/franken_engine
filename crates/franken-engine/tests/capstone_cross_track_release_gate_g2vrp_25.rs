@@ -652,7 +652,6 @@ fn capstone_ac2_split_contract_and_franken_node_consumer_boundary() {
 enum ProbeExpect {
     Pass,
     DeniedByDesign,
-    ScriptWithholdsCommonJs(&'static str),
 }
 
 const PROBE_LEDGER: &[(&str, ProbeExpect)] = &[
@@ -704,10 +703,7 @@ const PROBE_LEDGER: &[(&str, ProbeExpect)] = &[
     ("46_catch_message", ProbeExpect::Pass),
     ("47_number_to_string", ProbeExpect::Pass),
     ("48_ambient_process", ProbeExpect::DeniedByDesign),
-    (
-        "49_ambient_require_fs",
-        ProbeExpect::ScriptWithholdsCommonJs("no-require"),
-    ),
+    ("49_ambient_require_fs", ProbeExpect::Pass),
     ("50_getter_label_join", ProbeExpect::Pass),
     ("51_function_own_props_and_statics", ProbeExpect::Pass),
     ("52_es2020_typeof_50_globals", ProbeExpect::Pass),
@@ -734,7 +730,6 @@ struct ReleaseReadinessPayload {
     probes_total: usize,
     probes_passed: usize,
     probes_denied_by_design: usize,
-    probes_withheld_cjs: usize,
     ts_react_replay_verified: bool,
     claim_matrix_exit: i32,
     archive_sha256: String,
@@ -920,7 +915,6 @@ fn capstone_ac3_dist_archive_offline_installer_and_shipped_61_probe_truth_gate()
     let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let passed_count = AtomicUsize::new(0);
     let denied_count = AtomicUsize::new(0);
-    let withheld_count = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4)
@@ -996,33 +990,6 @@ fn capstone_ac3_dist_archive_offline_installer_and_shipped_61_probe_truth_gate()
                                 denied_count.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        ProbeExpect::ScriptWithholdsCommonJs(expected_msg) => {
-                            if !output.status.success() {
-                                failures.lock().expect("lock").push(format!(
-                                    "{id}: expected guarded fallback `{expected_msg}`, failed: {}",
-                                    String::from_utf8_lossy(&output.stderr)
-                                ));
-                                continue;
-                            }
-                            let rep: serde_json::Value = serde_json::from_slice(
-                                &fs::read(&out_path).expect("read probe report"),
-                            )
-                            .expect("parse probe report");
-                            let text = rep["console_output"]
-                                .as_array()
-                                .expect("console_output")
-                                .iter()
-                                .map(|e| e["message"].as_str().unwrap_or_default())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            if text != expected_msg {
-                                failures.lock().expect("lock").push(format!(
-                                    "{id}: expected `{expected_msg}`, got `{text}`"
-                                ));
-                            } else {
-                                withheld_count.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
                     }
                 }
             });
@@ -1037,17 +1004,12 @@ fn capstone_ac3_dist_archive_offline_installer_and_shipped_61_probe_truth_gate()
     );
     let probes_passed = passed_count.load(Ordering::Relaxed);
     let probes_denied = denied_count.load(Ordering::Relaxed);
-    let probes_withheld = withheld_count.load(Ordering::Relaxed);
     assert_eq!(
-        probes_passed, 56,
-        "expected 56/61 exact Node-passing probes"
+        probes_passed, 57,
+        "expected 57/61 exact Node-passing probes"
     );
     assert_eq!(probes_denied, 4, "expected 4/61 DeniedByDesign probes");
-    assert_eq!(
-        probes_withheld, 1,
-        "expected 1/61 ScriptWithholdsCommonJs probe"
-    );
-    assert_eq!(probes_passed + probes_denied + probes_withheld, 61);
+    assert_eq!(probes_passed + probes_denied, 61);
 
     // 5. Execute TypeScript, React compile + doctor, and offline replay round-trip
     //    on the exact installed binary.
@@ -1171,7 +1133,6 @@ fn capstone_ac3_dist_archive_offline_installer_and_shipped_61_probe_truth_gate()
         probes_total: 61,
         probes_passed,
         probes_denied_by_design: probes_denied,
-        probes_withheld_cjs: probes_withheld,
         ts_react_replay_verified: true,
         claim_matrix_exit: claim_status,
         archive_sha256: archive_sha,

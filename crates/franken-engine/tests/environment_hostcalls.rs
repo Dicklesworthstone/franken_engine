@@ -569,6 +569,11 @@ fn engine_fixed_process_members_need_no_grant_bd_9vouw_200() {
              os.platform() === process.platform && os.arch() === process.arch;",
             "true",
         ),
+        ("process ??= {}; process.platform;", "linux"),
+        (
+            "(function (process) { return process.platform; })({ platform: 'mine' });",
+            "mine",
+        ),
     ] {
         let provider = CountedProvider::snapshot();
         let result = execute(
@@ -593,6 +598,17 @@ fn engine_fixed_process_members_need_no_grant_bd_9vouw_200() {
         "process.versions = {};",
         "delete process.platform;",
         "globalThis.process.platform;",
+        // Once the program replaces `process`, its members are not the engine's.
+        "process = { platform: 'mine' }; process.platform;",
+        "process = { env: { NODE_ENV: 'mine' } }; process.env.NODE_ENV;",
+        "function replace() { process = {}; } replace(); process.arch;",
+        "({ process } = { process: {} }); process.version;",
+        "({ a: process = {} } = {}); process.version;",
+        "[process] = [{}]; process.platform;",
+        "for (process of [{}]) process.platform;",
+        "for (process in { a: 1 }) process.platform;",
+        "globalThis.process = {}; process.platform;",
+        "global['process'] = {}; process.platform;",
     ] {
         assert!(
             matches!(

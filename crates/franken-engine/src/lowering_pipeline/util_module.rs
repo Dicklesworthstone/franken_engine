@@ -85,6 +85,8 @@ use crate::ast::{
     BindingPattern, CatchClause, Expression, MethodDefinition, SourceSpan, Statement, SwitchCase,
     SyntaxTree, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
+use crate::baseline_interpreter::is_node_core_module_specifier;
+use crate::js_string::JsString;
 use crate::module_resolver::NativeBuiltinModule;
 use crate::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
 
@@ -701,6 +703,136 @@ pub(crate) fn has_ambient_fs_require(tree: &SyntaxTree) -> Result<bool, Lowering
 
 pub(super) fn mutates_global_require(tree: &SyntaxTree) -> bool {
     fs_module::mutates_global_require(tree)
+}
+
+/// A module that code loads with `import()`: the name if it is a literal, and
+/// where.
+pub(crate) type ModuleLoad = (Option<JsString>, Option<SourceSpan>);
+
+/// The `import()` calls in `tree`, for static analysis.
+///
+/// In a CommonJS module, a free `require` of a file or package by its literal
+/// name also becomes an `import()` of it. Both load a module that is analyzed
+/// on its own and take no other authority. `require.main` becomes the `module`
+/// it may be. A `require` of a core module, or of a computed name, stays for
+/// lowering to judge.
+pub(crate) fn module_loads(
+    tree: &mut SyntaxTree,
+    commonjs: bool,
+) -> Result<Vec<ModuleLoad>, LoweringPipelineError> {
+    const LOADS: Search = Search {
+        statement: |_| false,
+        expression: |expression| {
+            matches!(expression, Expression::Identifier(name)
+                if name == "import" || name == "require")
+        },
+    };
+    if !tree.body.iter().any(|node| LOADS.in_statement(node)) {
+        return Ok(Vec::new());
+    }
+    let mut root = BTreeSet::new();
+    var_names(&tree.body, &mut root);
+    lexical_names(&tree.body, &mut root);
+    if !commonjs || fs_module::mutates_global_require(tree) {
+        root.insert("require".to_string());
+    }
+    let mut walker = ModuleLoads {
+        scopes: vec![root],
+        loads: Vec::new(),
+    };
+    for statement in &mut tree.body {
+        walker.statement(statement)?;
+    }
+    Ok(walker.loads)
+}
+
+struct ModuleLoads {
+    /// Names declared in each enclosing scope, innermost last.
+    scopes: Vec<BTreeSet<String>>,
+    loads: Vec<ModuleLoad>,
+}
+
+impl ModuleLoads {
+    fn scoped(
+        &mut self,
+        names: BTreeSet<String>,
+        walk: impl FnOnce(&mut Self) -> Outcome,
+    ) -> Outcome {
+        self.scopes.push(names);
+        let outcome = walk(self);
+        self.scopes.pop();
+        outcome
+    }
+
+    fn declares(&self, name: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.contains(name))
+    }
+
+    fn is_free_require(&self, expression: &Expression) -> bool {
+        matches!(expression, Expression::Identifier(name) if name == "require")
+            && !self.declares("require")
+    }
+}
+
+impl Walk for ModuleLoads {
+    scoped_walk!();
+
+    fn statement(&mut self, statement: &mut Statement) -> Outcome {
+        let mut names = BTreeSet::new();
+        loop_head_names(statement, &mut names);
+        // A dynamic object environment can supply its own `require`.
+        if matches!(statement, Statement::With(_)) {
+            names.insert("require".to_string());
+        }
+        self.scoped(names, |walker| walk_statement(walker, statement))
+    }
+
+    fn class(
+        &mut self,
+        name: Option<&str>,
+        super_class: Option<&mut Expression>,
+        body: &mut [MethodDefinition],
+    ) -> Outcome {
+        let names = name.map(str::to_string).into_iter().collect();
+        self.scoped(names, |walker| walk_class(walker, super_class, body))
+    }
+
+    fn expression(&mut self, expression: &mut Expression) -> Outcome {
+        let is_main = matches!(expression, Expression::Member {
+            object,
+            property,
+            computed: false,
+            ..
+        } if self.is_free_require(object)
+            && !self.declares("module")
+            && matches!(property.as_ref(), Expression::Identifier(name) if name == "main"));
+        if is_main {
+            *expression = Expression::Identifier("module".to_string());
+            return Ok(());
+        }
+        if let Expression::Call {
+            callee,
+            arguments,
+            span,
+            ..
+        } = expression
+        {
+            let name = match arguments.as_slice() {
+                [Expression::StringLiteral(name)] => Some(name),
+                _ => None,
+            };
+            if matches!(callee.as_ref(), Expression::Identifier(callee) if callee == "import") {
+                self.loads.push((name.cloned(), *span));
+            } else if self.is_free_require(callee)
+                && name
+                    .and_then(JsString::as_str)
+                    .is_some_and(|name| !is_node_core_module_specifier(name))
+            {
+                **callee = Expression::Identifier("import".to_string());
+            }
+        }
+        walk_expression(self, expression)
+    }
 }
 
 /// Install private first-use loaders through the existing lowering hook.

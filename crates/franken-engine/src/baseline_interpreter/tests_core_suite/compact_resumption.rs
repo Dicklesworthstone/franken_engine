@@ -103,6 +103,10 @@ fn prepared_entry_and_owned_worker_have_equal_heap_admission() {
     let charge = |m: &Ir3Module| InterpreterCore::retained_module_program_bytes(m, label);
     // Force slack independent of the lowerer's current growth strategy.
     output.ir3.instructions.reserve(1024);
+    let small_limit = charge(&output.ir3) - 1;
+    // Include enough unused storage to exceed even the live realm, not
+    // just the instruction stream. The comparison below finds its cutoff.
+    output.ir3.instructions.reserve(8192);
     let before = charge(&output.ir3);
     let owner = crate::lowering_pipeline::EntryLowering::from(output).ir3;
     assert!(before > charge(&worker));
@@ -121,16 +125,32 @@ fn prepared_entry_and_owned_worker_have_equal_heap_admission() {
                 core.execute_ephemeral(&worker)
             }
         };
-        config.max_total_memory_bytes = charge(&worker) - 1;
+        for limit in [charge(&worker) - 1, small_limit] {
+            config.max_total_memory_bytes = limit;
+            let refusal = run(config.clone(), false).unwrap_err();
+            assert!(matches!(
+                refusal,
+                InterpreterError::MemoryBudgetExceeded { .. }
+            ));
+            assert_eq!(run(config.clone(), true).unwrap_err(), refusal);
+        }
+        // Find the owned worker's first success, independent of how much
+        // the builtins, registers and collection cost in this profile.
+        let mut low = small_limit;
+        let mut high = before - 1;
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            config.max_total_memory_bytes = mid;
+            match run(config.clone(), false) {
+                Ok(_) => high = mid,
+                Err(InterpreterError::MemoryBudgetExceeded { .. }) => low = mid,
+                Err(error) => panic!("unexpected failure at {mid} bytes: {error}"),
+            }
+        }
+        config.max_total_memory_bytes = low;
         let refusal = run(config.clone(), false).unwrap_err();
-        assert!(matches!(
-            refusal,
-            InterpreterError::MemoryBudgetExceeded { .. }
-        ));
         assert_eq!(run(config.clone(), true).unwrap_err(), refusal);
-        // A limit that cannot fit the oversized IR alone must now allow
-        // both complete runs, including the collection and console output.
-        config.max_total_memory_bytes = before - 1;
+        config.max_total_memory_bytes = high;
         let expected = run(config.clone(), false).unwrap();
         let actual = run(config, true).unwrap();
         assert_eq!(expected.console_output[0].message, "127 4");

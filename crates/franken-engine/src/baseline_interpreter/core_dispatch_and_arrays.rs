@@ -7809,7 +7809,6 @@ impl InterpreterCore {
     pub(super) fn suspend_on_async_module_dependency(
         &mut self,
         dependency_promise: crate::promise_model::PromiseHandle,
-        dependency: String,
     ) -> Result<(), InterpreterError> {
         let module_specifier = self.current_module_specifier.clone().ok_or_else(|| {
             InterpreterError::ModuleEvaluationFailed {
@@ -7824,9 +7823,7 @@ impl InterpreterCore {
             result_promise.0,
             TopLevelAwaitResumptionContext {
                 module_specifier,
-                continuation: ModuleAwaitContinuation::Dependency {
-                    specifier: dependency,
-                },
+                continuation: ModuleAwaitContinuation::Dependency,
             },
         );
         self.push_event("module_dependency_suspended", "ok", None);
@@ -8433,16 +8430,15 @@ impl InterpreterCore {
                 let error_value = self.js_value_to_value(&reason);
                 let _ = self.raise_await_rejection_with_label(error_value, label)?;
             }
-            (ModuleAwaitContinuation::Dependency { .. }, Ok(_)) => {}
-            (ModuleAwaitContinuation::Dependency { specifier }, Err(reason)) => {
+            (ModuleAwaitContinuation::Dependency, Ok(_)) => {}
+            (ModuleAwaitContinuation::Dependency, Err(reason)) => {
                 // Static dependency failures abort the importing module; they
-                // do not enter its guest catch handlers or replace the value
-                // with a description of the rejected Promise.
+                // do not enter its guest catch handlers. The error text names
+                // the thrown value, as for a module that throws at once.
                 let value = self.js_value_to_value(&reason);
+                let description = self.uncaught_exception_description(&value);
                 self.rearm_nested_module_throw(Some((value, label)))?;
-                return Err(InterpreterError::UncaughtException {
-                    value: format!("async module dependency rejected: {specifier}"),
-                });
+                return Err(InterpreterError::UncaughtException { value: description });
             }
         }
         Ok(())
@@ -15869,10 +15865,8 @@ impl InterpreterCore {
                     };
                     self.write_reg_with_label(dst, namespace, result_label)?;
                     self.ip += 1;
-                    if let Some((dependency, evaluation_promise)) =
-                        self.pending_async_module_import.take()
-                    {
-                        self.suspend_on_async_module_dependency(evaluation_promise, dependency)?;
+                    if let Some((_, evaluation_promise)) = self.pending_async_module_import.take() {
+                        self.suspend_on_async_module_dependency(evaluation_promise)?;
                         return Ok(DispatchOutcome::Complete(LabeledReturn {
                             value: Value::Undefined,
                             label: Label::Public,

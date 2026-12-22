@@ -14635,7 +14635,7 @@ enum ModuleAwaitContinuation {
     AwaitValue { result_register: u32 },
     /// Resume an importer after an async dependency settles. A rejection is a
     /// module-graph evaluation failure, not a catchable body-level throw.
-    Dependency { specifier: String },
+    Dependency,
 }
 
 /// Context for resuming any module after a pending top-level await or async

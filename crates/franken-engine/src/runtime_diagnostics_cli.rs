@@ -110,6 +110,9 @@ pub fn parse_decision_type(input: &str) -> Option<DecisionType> {
         "capability_decision" => Some(DecisionType::CapabilityDecision),
         "contract_evaluation" => Some(DecisionType::ContractEvaluation),
         "remote_authorization" => Some(DecisionType::RemoteAuthorization),
+        "guest_failure" => Some(DecisionType::GuestFailure),
+        "program_rejected" => Some(DecisionType::ProgramRejected),
+        "resource_limit" => Some(DecisionType::ResourceLimit),
         _ => None,
     }
 }
@@ -4005,7 +4008,10 @@ fn matches_export_filter(filter: &EvidenceExportFilter, record: &EvidenceExportR
 fn severity_from_evidence_entry(entry: &EvidenceEntry) -> EvidenceSeverity {
     match entry.decision_type {
         DecisionType::Revocation | DecisionType::EpochTransition => EvidenceSeverity::Critical,
-        DecisionType::PolicyUpdate => EvidenceSeverity::Warning,
+        DecisionType::PolicyUpdate
+        | DecisionType::GuestFailure
+        | DecisionType::ProgramRejected
+        | DecisionType::ResourceLimit => EvidenceSeverity::Warning,
         DecisionType::SecurityAction => {
             let action = entry.chosen_action.action_name.to_ascii_lowercase();
             match action.as_str() {
@@ -4533,6 +4539,9 @@ mod tests {
             ("capability_decision", DecisionType::CapabilityDecision),
             ("contract_evaluation", DecisionType::ContractEvaluation),
             ("remote_authorization", DecisionType::RemoteAuthorization),
+            ("guest_failure", DecisionType::GuestFailure),
+            ("program_rejected", DecisionType::ProgramRejected),
+            ("resource_limit", DecisionType::ResourceLimit),
         ];
         for (input, expected) in &cases {
             assert_eq!(

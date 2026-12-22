@@ -22,7 +22,9 @@ use sqlmodel::{Model, Value};
 #[cfg(feature = "sibling-persistence")]
 use sqlmodel_core::Row as SqlModelRow;
 #[cfg(feature = "sibling-persistence")]
-use sqlmodel_frankensqlite::{FrankenConnection, FrankenExclusiveTransaction};
+use sqlmodel_frankensqlite::{
+    FrankenConnection, FrankenExclusiveTransaction, FrankenExclusiveTransactionError,
+};
 
 use crate::fleet_immune_protocol::FleetTrustStateCasMint;
 #[cfg(feature = "sibling-persistence")]
@@ -2342,6 +2344,64 @@ impl FrankensqliteStorageAdapter<FleetTrustStateFrankensqliteBackend> {
     }
 }
 
+/// How long one state operation waits for other processes on the same file.
+#[cfg(feature = "sibling-persistence")]
+const STATE_DB_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Repeat `attempt` while it fails only because another process has the file.
+#[cfg(feature = "sibling-persistence")]
+fn wait_while_busy<T, E>(
+    mut attempt: impl FnMut() -> Result<T, E>,
+    busy: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let started = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(1);
+    loop {
+        match attempt() {
+            Err(error) if busy(&error) && started.elapsed() < STATE_DB_WAIT => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(50));
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Why a step of a state transaction failed. `busy` means that another process
+/// holds or changed the database, so the whole transaction can run again.
+#[cfg(feature = "sibling-persistence")]
+struct StateStepError {
+    busy: bool,
+    detail: String,
+}
+
+#[cfg(feature = "sibling-persistence")]
+impl fmt::Display for StateStepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+#[cfg(feature = "sibling-persistence")]
+impl From<sqlmodel_core::Error> for StateStepError {
+    fn from(error: sqlmodel_core::Error) -> Self {
+        Self {
+            busy: error.is_retryable(),
+            detail: error.to_string(),
+        }
+    }
+}
+
+#[cfg(feature = "sibling-persistence")]
+impl From<String> for StateStepError {
+    fn from(detail: String) -> Self {
+        Self {
+            busy: false,
+            detail,
+        }
+    }
+}
+
 /// General-purpose durable FrankenSQLite backend (`g2vrp.13`) backed by
 /// `/dp/sqlmodel_rust` -> `/dp/frankensqlite` strict control-plane file admission.
 #[cfg(feature = "sibling-persistence")]
@@ -2379,12 +2439,99 @@ impl DurableFrankensqliteBackend {
                 backend: "frankensqlite".to_string(),
                 detail: "state-db path must be valid UTF-8".to_string(),
             })?;
-        let connection = FrankenConnection::open_strict_durable_control_plane_file(path_str)
-            .map_err(|error| StorageError::BackendUnavailable {
-                backend: "frankensqlite".to_string(),
-                detail: format!("failed to open strict durable state database: {error}"),
-            })?;
+        let _opening = Self::lock_for_opening(path)?;
+        Self::discard_abandoned_creation(path)?;
+        let connection = wait_while_busy(
+            || {
+                FrankenConnection::open_strict_durable_control_plane_file(path_str)
+                    .map_err(StateStepError::from)
+            },
+            |error| error.busy,
+        )
+        .map_err(|error| StorageError::BackendUnavailable {
+            backend: "frankensqlite".to_string(),
+            detail: format!("failed to open strict durable state database: {error}"),
+        })?;
         Ok(Self { connection })
+    }
+
+    /// Only one process at a time opens the file, so that a file still empty
+    /// under this lock was left by a creation that never finished.
+    fn lock_for_opening(path: &Path) -> Result<std::fs::File, StorageError> {
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".open-lock");
+        let failed = |error: &dyn fmt::Display| StorageError::BackendUnavailable {
+            backend: "frankensqlite".to_string(),
+            detail: format!(
+                "cannot lock `{}` to open the state database: {error}",
+                Path::new(&lock_path).display()
+            ),
+        };
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lock_path)
+            .map_err(|error| failed(&error))?;
+        wait_while_busy(
+            || lock.try_lock(),
+            |error| matches!(error, std::fs::TryLockError::WouldBlock),
+        )
+        .map_err(|error| failed(&error))?;
+        Ok(lock)
+    }
+
+    /// The driver creates the file empty and then fills it. If the process is
+    /// killed in between, the driver refuses the empty file from then on, and
+    /// its record of that file refuses a new one. Neither holds any state, so
+    /// remove both, unless a log beside them does.
+    fn discard_abandoned_creation(path: &Path) -> Result<(), StorageError> {
+        let beside = |suffix: &str| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        };
+        let length = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|metadata| metadata.len())
+        };
+        if length(path) != Some(0) || length(&beside("-wal")).unwrap_or(0) != 0 {
+            return Ok(());
+        }
+        // The empty file goes last: while it exists, this runs again.
+        for stale in [beside("-fsqlite-ns-use"), path.to_path_buf()] {
+            match std::fs::remove_file(&stale) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(StorageError::BackendUnavailable {
+                        backend: "frankensqlite".to_string(),
+                        detail: format!("cannot replace the empty `{}`: {error}", stale.display()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `steps` in one exclusive transaction, from the start again if
+    /// another process held the database or committed first.
+    fn transact<T>(
+        &self,
+        mut steps: impl FnMut(&mut FrankenExclusiveTransaction<'_>) -> Result<T, StateStepError>,
+    ) -> Result<T, String> {
+        wait_while_busy(
+            || {
+                self.connection
+                    .with_exclusive_transaction_result(&mut steps)
+            },
+            |error| match error {
+                FrankenExclusiveTransactionError::Database(error) => error.is_retryable(),
+                FrankenExclusiveTransactionError::Operation(step) => step.busy,
+                FrankenExclusiveTransactionError::OperationRollback { .. } => false,
+            },
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn decode_row(store: StoreKind, row: &SqlModelRow) -> Result<StoreRecord, String> {
@@ -2419,21 +2566,20 @@ impl DurableFrankensqliteBackend {
         tx: &mut FrankenExclusiveTransaction<'_>,
         store: StoreKind,
         key: &str,
-    ) -> Result<Option<StoreRecord>, String> {
-        let rows = tx
-            .query_sync(
-                "SELECT record_key, value_hex, metadata_json, revision \
-                 FROM franken_storage_records \
-                 WHERE store_kind = ?1 AND record_key = ?2 LIMIT 1;",
-                &[
-                    Value::Text(store.as_str().to_string()),
-                    Value::Text(key.to_string()),
-                ],
-            )
-            .map_err(|error| error.to_string())?;
-        rows.first()
+    ) -> Result<Option<StoreRecord>, StateStepError> {
+        let rows = tx.query_sync(
+            "SELECT record_key, value_hex, metadata_json, revision \
+             FROM franken_storage_records \
+             WHERE store_kind = ?1 AND record_key = ?2 LIMIT 1;",
+            &[
+                Value::Text(store.as_str().to_string()),
+                Value::Text(key.to_string()),
+            ],
+        )?;
+        Ok(rows
+            .first()
             .map(|row| Self::decode_row(store, row))
-            .transpose()
+            .transpose()?)
     }
 
     fn upsert_in_tx(
@@ -2442,7 +2588,7 @@ impl DurableFrankensqliteBackend {
         key: &str,
         value: &[u8],
         metadata: &BTreeMap<String, String>,
-    ) -> Result<StoreRecord, String> {
+    ) -> Result<StoreRecord, StateStepError> {
         let current_rev = Self::read_in_tx(tx, store, key)?
             .map(|existing| existing.revision)
             .unwrap_or(0);
@@ -2468,8 +2614,7 @@ impl DurableFrankensqliteBackend {
                 Value::Text(metadata_json),
                 Value::BigInt(next_rev_i64),
             ],
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
         Ok(StoreRecord {
             store,
             key: key.to_string(),
@@ -2483,19 +2628,35 @@ impl DurableFrankensqliteBackend {
 #[cfg(feature = "sibling-persistence")]
 impl FrankensqliteBackend for DurableFrankensqliteBackend {
     fn apply_control_plane_profile(&mut self) -> Result<(), String> {
-        self.connection
-            .with_exclusive_transaction_result::<_, String>(|tx| {
-                FrankenExclusiveTransaction::execute_raw(
-                    tx,
-                    "CREATE TABLE IF NOT EXISTS franken_storage_meta (\
+        self.transact(|tx| {
+            // Every run opens this file. One that finds the tables does
+            // not write, so runs do not conflict with each other.
+            let tables = tx.query_sync(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN \
+                     ('franken_storage_meta', 'franken_storage_records');",
+                &[],
+            )?;
+            if tables.len() == 2
+                && !tx
+                    .query_sync(
+                        "SELECT schema_version FROM franken_storage_meta \
+                             WHERE meta_key = 'singleton' LIMIT 1;",
+                        &[],
+                    )?
+                    .is_empty()
+            {
+                return Ok(());
+            }
+            FrankenExclusiveTransaction::execute_raw(
+                tx,
+                "CREATE TABLE IF NOT EXISTS franken_storage_meta (\
                         meta_key TEXT NOT NULL PRIMARY KEY, \
                         schema_version BIGINT NOT NULL\
                      );",
-                )
-                .map_err(|error| error.to_string())?;
-                FrankenExclusiveTransaction::execute_raw(
-                    tx,
-                    "CREATE TABLE IF NOT EXISTS franken_storage_records (\
+            )?;
+            FrankenExclusiveTransaction::execute_raw(
+                tx,
+                "CREATE TABLE IF NOT EXISTS franken_storage_records (\
                         store_kind TEXT NOT NULL, \
                         record_key TEXT NOT NULL, \
                         value_hex TEXT NOT NULL, \
@@ -2503,52 +2664,40 @@ impl FrankensqliteBackend for DurableFrankensqliteBackend {
                         revision BIGINT NOT NULL, \
                         PRIMARY KEY (store_kind, record_key)\
                      );",
-                )
-                .map_err(|error| error.to_string())?;
-                tx.execute_sync(
-                    "INSERT OR IGNORE INTO franken_storage_meta (meta_key, schema_version) \
+            )?;
+            tx.execute_sync(
+                "INSERT OR IGNORE INTO franken_storage_meta (meta_key, schema_version) \
                      VALUES ('singleton', ?1);",
-                    &[Value::BigInt(i64::from(STORAGE_SCHEMA_VERSION))],
-                )
-                .map_err(|error| error.to_string())?;
-                Ok(())
-            })
-            .map_err(|error| error.to_string())
+                &[Value::BigInt(i64::from(STORAGE_SCHEMA_VERSION))],
+            )?;
+            Ok(())
+        })
     }
 
     fn current_schema_version(&self) -> Result<u32, String> {
-        self.connection
-            .with_exclusive_transaction_result::<_, String>(|tx| {
-                let rows = tx
-                    .query_sync(
-                        "SELECT schema_version FROM franken_storage_meta \
+        self.transact(|tx| {
+            let rows = tx.query_sync(
+                "SELECT schema_version FROM franken_storage_meta \
                          WHERE meta_key = 'singleton' LIMIT 1;",
-                        &[],
-                    )
-                    .map_err(|error| error.to_string())?;
-                let Some(row) = rows.first() else {
-                    return Ok(STORAGE_SCHEMA_VERSION);
-                };
-                let v = row
-                    .get_named::<i64>("schema_version")
-                    .map_err(|error| error.to_string())?;
-                u32::try_from(v).map_err(|_| format!("invalid schema_version {v}"))
-            })
-            .map_err(|error| error.to_string())
+                &[],
+            )?;
+            let Some(row) = rows.first() else {
+                return Ok(STORAGE_SCHEMA_VERSION);
+            };
+            let v = row.get_named::<i64>("schema_version")?;
+            Ok(u32::try_from(v).map_err(|_| format!("invalid schema_version {v}"))?)
+        })
     }
 
     fn migrate_to(&mut self, target_version: u32) -> Result<(), String> {
-        self.connection
-            .with_exclusive_transaction_result::<_, String>(|tx| {
-                tx.execute_sync(
-                    "UPDATE franken_storage_meta SET schema_version = ?1 \
+        self.transact(|tx| {
+            tx.execute_sync(
+                "UPDATE franken_storage_meta SET schema_version = ?1 \
                      WHERE meta_key = 'singleton';",
-                    &[Value::BigInt(i64::from(target_version))],
-                )
-                .map_err(|error| error.to_string())?;
-                Ok(())
-            })
-            .map_err(|error| error.to_string())
+                &[Value::BigInt(i64::from(target_version))],
+            )?;
+            Ok(())
+        })
     }
 
     fn put_record(
@@ -2558,11 +2707,7 @@ impl FrankensqliteBackend for DurableFrankensqliteBackend {
         value: &[u8],
         metadata: &BTreeMap<String, String>,
     ) -> Result<StoreRecord, String> {
-        self.connection
-            .with_exclusive_transaction_result::<_, String>(|tx| {
-                Self::upsert_in_tx(tx, store, key, value, metadata)
-            })
-            .map_err(|error| error.to_string())
+        self.transact(|tx| Self::upsert_in_tx(tx, store, key, value, metadata))
     }
 
     fn compare_and_swap_record(
@@ -2573,23 +2718,19 @@ impl FrankensqliteBackend for DurableFrankensqliteBackend {
         value: &[u8],
         metadata: &BTreeMap<String, String>,
     ) -> Result<CompareAndSwapOutcome, String> {
-        self.connection
-            .with_exclusive_transaction_result::<_, String>(|tx| {
-                let current = Self::read_in_tx(tx, store, key)?;
-                let current_rev = current.as_ref().map(|record| record.revision);
-                if current_rev != expected_revision {
-                    return Ok(CompareAndSwapOutcome::Conflict { current });
-                }
-                let applied = Self::upsert_in_tx(tx, store, key, value, metadata)?;
-                Ok(CompareAndSwapOutcome::Applied(applied))
-            })
-            .map_err(|error| error.to_string())
+        self.transact(|tx| {
+            let current = Self::read_in_tx(tx, store, key)?;
+            let current_rev = current.as_ref().map(|record| record.revision);
+            if current_rev != expected_revision {
+                return Ok(CompareAndSwapOutcome::Conflict { current });
+            }
+            let applied = Self::upsert_in_tx(tx, store, key, value, metadata)?;
+            Ok(CompareAndSwapOutcome::Applied(applied))
+        })
     }
 
     fn get_record(&self, store: StoreKind, key: &str) -> Result<Option<StoreRecord>, String> {
-        self.connection
-            .with_exclusive_transaction_result(|tx| Self::read_in_tx(tx, store, key))
-            .map_err(|error| error.to_string())
+        self.transact(|tx| Self::read_in_tx(tx, store, key))
     }
 
     fn query_records(
@@ -2597,55 +2738,47 @@ impl FrankensqliteBackend for DurableFrankensqliteBackend {
         store: StoreKind,
         query: &StoreQuery,
     ) -> Result<Vec<StoreRecord>, String> {
-        self.connection
-            .with_exclusive_transaction_result::<_, String>(|tx| {
-                let rows = tx
-                    .query_sync(
-                        "SELECT record_key, value_hex, metadata_json, revision \
+        self.transact(|tx| {
+            let rows = tx.query_sync(
+                "SELECT record_key, value_hex, metadata_json, revision \
                          FROM franken_storage_records \
                          WHERE store_kind = ?1 \
                          ORDER BY record_key ASC;",
-                        &[Value::Text(store.as_str().to_string())],
-                    )
-                    .map_err(|error| error.to_string())?;
-                let mut records = Vec::with_capacity(rows.len());
-                for row in &rows {
-                    let record = Self::decode_row(store, row)?;
-                    if let Some(prefix) = &query.key_prefix
-                        && !record.key.starts_with(prefix)
-                    {
-                        continue;
-                    }
-                    if !query
-                        .metadata_filters
-                        .iter()
-                        .all(|(k, v)| record.metadata.get(k) == Some(v))
-                    {
-                        continue;
-                    }
-                    records.push(record);
+                &[Value::Text(store.as_str().to_string())],
+            )?;
+            let mut records = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let record = Self::decode_row(store, row)?;
+                if let Some(prefix) = &query.key_prefix
+                    && !record.key.starts_with(prefix)
+                {
+                    continue;
                 }
-                Ok(canonicalize_records(records, query.limit))
-            })
-            .map_err(|error| error.to_string())
+                if !query
+                    .metadata_filters
+                    .iter()
+                    .all(|(k, v)| record.metadata.get(k) == Some(v))
+                {
+                    continue;
+                }
+                records.push(record);
+            }
+            Ok(canonicalize_records(records, query.limit))
+        })
     }
 
     fn delete_record(&mut self, store: StoreKind, key: &str) -> Result<bool, String> {
-        self.connection
-            .with_exclusive_transaction_result::<_, String>(|tx| {
-                let affected = tx
-                    .execute_sync(
-                        "DELETE FROM franken_storage_records \
+        self.transact(|tx| {
+            let affected = tx.execute_sync(
+                "DELETE FROM franken_storage_records \
                          WHERE store_kind = ?1 AND record_key = ?2;",
-                        &[
-                            Value::Text(store.as_str().to_string()),
-                            Value::Text(key.to_string()),
-                        ],
-                    )
-                    .map_err(|error| error.to_string())?;
-                Ok(affected > 0)
-            })
-            .map_err(|error| error.to_string())
+                &[
+                    Value::Text(store.as_str().to_string()),
+                    Value::Text(key.to_string()),
+                ],
+            )?;
+            Ok(affected > 0)
+        })
     }
 
     fn put_batch(
@@ -2653,21 +2786,19 @@ impl FrankensqliteBackend for DurableFrankensqliteBackend {
         store: StoreKind,
         entries: &[BatchPutEntry],
     ) -> Result<Vec<StoreRecord>, String> {
-        self.connection
-            .with_exclusive_transaction_result::<_, String>(|tx| {
-                let mut out = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    out.push(Self::upsert_in_tx(
-                        tx,
-                        store,
-                        &entry.key,
-                        &entry.value,
-                        &entry.metadata,
-                    )?);
-                }
-                Ok(out)
-            })
-            .map_err(|error| error.to_string())
+        self.transact(|tx| {
+            let mut out = Vec::with_capacity(entries.len());
+            for entry in entries {
+                out.push(Self::upsert_in_tx(
+                    tx,
+                    store,
+                    &entry.key,
+                    &entry.value,
+                    &entry.metadata,
+                )?);
+            }
+            Ok(out)
+        })
     }
 }
 
@@ -6230,6 +6361,92 @@ mod tests {
             loaded.metadata.get("extension_id"),
             Some(&"ext-alpha".to_string())
         );
+    }
+
+    #[test]
+    #[cfg(feature = "sibling-persistence")]
+    fn a_state_database_whose_creation_was_killed_opens_again() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let path = dir.path().join("state.db");
+        let own_file = dir.path().join("state.db-notes.txt");
+        std::fs::write(&own_file, "kept").unwrap();
+        // The state a kill leaves, and then the refusal it used to cause, which
+        // also makes the driver record the empty file.
+        std::fs::write(&path, "").unwrap();
+        assert!(
+            FrankenConnection::open_strict_durable_control_plane_file(path.to_str().unwrap())
+                .is_err(),
+            "the driver refuses an empty file"
+        );
+
+        let put = |adapter: &mut DurableFrankensqliteStorageAdapter| {
+            adapter.put(
+                StoreKind::PolicyCache,
+                "key".to_string(),
+                b"value".to_vec(),
+                BTreeMap::new(),
+                &ctx(),
+            )
+        };
+        let mut adapter = DurableFrankensqliteStorageAdapter::open_durable_file(&path)
+            .expect("an abandoned creation is replaced");
+        assert_eq!(put(&mut adapter).unwrap().revision, 1);
+        drop(adapter);
+        let mut adapter = DurableFrankensqliteStorageAdapter::open_durable_file(&path)
+            .expect("a finished database is kept");
+        assert_eq!(put(&mut adapter).unwrap().revision, 2);
+        assert_eq!(std::fs::read_to_string(own_file).unwrap(), "kept");
+    }
+
+    #[test]
+    #[cfg(feature = "sibling-persistence")]
+    fn an_empty_state_database_beside_a_log_is_not_replaced() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let path = dir.path().join("state.db");
+        let log = dir.path().join("state.db-wal");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&log, "records").unwrap();
+        DurableFrankensqliteStorageAdapter::open_durable_file(&path)
+            .expect_err("records in the log may be all that is left of the state");
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        assert_eq!(std::fs::read(&log).unwrap(), b"records");
+    }
+
+    /// Every run reads the shared state file, so users must wait for each other.
+    #[test]
+    #[cfg(feature = "sibling-persistence")]
+    fn many_users_of_one_state_database_all_succeed() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let path = dir.path().join("state.db");
+        std::thread::scope(|scope| {
+            for user in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    let mut adapter =
+                        DurableFrankensqliteStorageAdapter::open_durable_file(path).expect("open");
+                    for _ in 0..3 {
+                        adapter
+                            .put(
+                                StoreKind::PolicyCache,
+                                format!("user-{user}"),
+                                b"value".to_vec(),
+                                BTreeMap::new(),
+                                &ctx(),
+                            )
+                            .expect("write");
+                    }
+                });
+            }
+        });
+        let mut adapter =
+            DurableFrankensqliteStorageAdapter::open_durable_file(&path).expect("reopen");
+        for user in 0..8 {
+            let record = adapter
+                .get(StoreKind::PolicyCache, &format!("user-{user}"), &ctx())
+                .expect("read")
+                .expect("no write is lost");
+            assert_eq!(record.revision, 3);
+        }
     }
 
     #[test]

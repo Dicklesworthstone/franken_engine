@@ -184,7 +184,8 @@ fn bd_kxp4o_engine_verifies_normal_core_authenticated_wire() {
     engine_entry
         .verify_with_trusted_identity(&engine_trusted_identity)
         .expect("engine verifies normal core evidence end to end");
-    assert_eq!(engine_entry.schema_version, current_schema_version());
+    // Core still writes 2.0, which a 2.1 reader accepts.
+    assert_eq!(engine_entry.schema_version.to_string(), "2.0.0");
 }
 
 fn make_entry(
@@ -465,11 +466,11 @@ fn chosen_action_serde_roundtrip() {
 // ===========================================================================
 
 #[test]
-fn current_schema_version_is_2_0_0() {
+fn current_schema_version_is_2_1_0() {
     let v = current_schema_version();
     assert_eq!(v.major_val(), 2);
-    assert_eq!(v.minor_val(), 0);
-    assert_eq!(v.to_string(), "2.0.0");
+    assert_eq!(v.minor_val(), 1);
+    assert_eq!(v.to_string(), "2.1.0");
 }
 
 #[test]
@@ -835,7 +836,7 @@ fn ledger_error_incompatible_schema_display() {
     };
     assert_eq!(
         err.to_string(),
-        "incompatible schema: entry 3.0.0, reader 2.0.0"
+        "incompatible schema: entry 3.0.0, reader 2.1.0"
     );
 }
 
@@ -1327,7 +1328,7 @@ fn ledger_error_equality() {
 fn entry_schema_version_matches_current() {
     let entry = sample_entry();
     assert_eq!(entry.schema_version.major, 2);
-    assert_eq!(entry.schema_version.minor, 0);
+    assert_eq!(entry.schema_version.minor, 1);
 }
 
 // ===========================================================================

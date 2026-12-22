@@ -5,7 +5,7 @@ expression: scrubbed_actual
 {
   "schema_version": {
     "major": 2,
-    "minor": 0,
+    "minor": 1,
     "patch": 0
   },
   "entry_id": "[ENTRY_ID]",

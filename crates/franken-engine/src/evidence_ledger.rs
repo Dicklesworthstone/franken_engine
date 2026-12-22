@@ -55,9 +55,16 @@ impl SchemaVersionExt for SchemaVersion {
     }
 }
 
+/// Version 2.1 added the decision types for runs that end without a security
+/// decision, and the [`TERMINAL_RECORD`] mark. A 2.0 record files every such
+/// ending as a `SecurityAction` with action `terminate`.
 pub fn current_schema_version() -> SchemaVersion {
-    SchemaVersion::new(2, 0, 0)
+    SchemaVersion::new(2, 1, 0)
 }
+
+/// Metadata key, inside the signed content, of the one record that says how a
+/// run ended.
+pub const TERMINAL_RECORD: &str = "terminal_record";
 
 const DETACHED_EVIDENCE_SIGNATURE_DOMAIN: &str = "franken-engine.detached-evidence-signature.v1";
 const EVIDENCE_CHAIN_LINK_DOMAIN: &str = "franken-engine.evidence-chain-link.v1";
@@ -105,6 +112,13 @@ pub enum DecisionType {
     ContractEvaluation,
     /// Remote operation authorization.
     RemoteAuthorization,
+    /// The program failed on its own, for example with an uncaught exception.
+    GuestFailure,
+    /// The program was refused before it ran: it does not parse, or asks for
+    /// something its profile does not allow.
+    ProgramRejected,
+    /// An instruction, memory, stack or work limit ended or refused the run.
+    ResourceLimit,
 }
 
 impl fmt::Display for DecisionType {
@@ -118,6 +132,9 @@ impl fmt::Display for DecisionType {
             Self::CapabilityDecision => "capability_decision",
             Self::ContractEvaluation => "contract_evaluation",
             Self::RemoteAuthorization => "remote_authorization",
+            Self::GuestFailure => "guest_failure",
+            Self::ProgramRejected => "program_rejected",
+            Self::ResourceLimit => "resource_limit",
         };
         f.write_str(name)
     }
@@ -5360,7 +5377,7 @@ mod tests {
     #[test]
     fn schema_version_current() {
         assert_eq!(current_schema_version().major, 2);
-        assert_eq!(current_schema_version().minor, 0);
+        assert_eq!(current_schema_version().minor, 1);
     }
 
     #[test]
@@ -5381,7 +5398,7 @@ mod tests {
 
     #[test]
     fn schema_version_display() {
-        assert_eq!(current_schema_version().to_string(), "2.0.0");
+        assert_eq!(current_schema_version().to_string(), "2.1.0");
     }
 
     // -- Builder --
@@ -6274,6 +6291,9 @@ mod tests {
         assert!(DecisionType::ExtensionLifecycle < DecisionType::CapabilityDecision);
         assert!(DecisionType::CapabilityDecision < DecisionType::ContractEvaluation);
         assert!(DecisionType::ContractEvaluation < DecisionType::RemoteAuthorization);
+        assert!(DecisionType::RemoteAuthorization < DecisionType::GuestFailure);
+        assert!(DecisionType::GuestFailure < DecisionType::ProgramRejected);
+        assert!(DecisionType::ProgramRejected < DecisionType::ResourceLimit);
     }
 
     // -- Enrichment: error trait --
@@ -6307,6 +6327,9 @@ mod tests {
             DecisionType::CapabilityDecision,
             DecisionType::ContractEvaluation,
             DecisionType::RemoteAuthorization,
+            DecisionType::GuestFailure,
+            DecisionType::ProgramRejected,
+            DecisionType::ResourceLimit,
         ] {
             let json = serde_json::to_string(&dt).expect("serde serialization should succeed");
             let restored: DecisionType =
@@ -6439,7 +6462,7 @@ mod tests {
     }
 
     #[test]
-    fn decision_type_display_all_eight() {
+    fn decision_types_have_distinct_names() {
         let types = [
             DecisionType::SecurityAction,
             DecisionType::PolicyUpdate,
@@ -6449,6 +6472,9 @@ mod tests {
             DecisionType::CapabilityDecision,
             DecisionType::ContractEvaluation,
             DecisionType::RemoteAuthorization,
+            DecisionType::GuestFailure,
+            DecisionType::ProgramRejected,
+            DecisionType::ResourceLimit,
         ];
         let mut seen = std::collections::BTreeSet::new();
         for dt in &types {
@@ -6456,7 +6482,7 @@ mod tests {
             assert!(!s.is_empty());
             seen.insert(s);
         }
-        assert_eq!(seen.len(), 8, "all 8 types have unique display strings");
+        assert_eq!(seen.len(), types.len());
     }
 
     #[test]
@@ -7245,6 +7271,9 @@ mod tests {
             DecisionType::CapabilityDecision,
             DecisionType::ContractEvaluation,
             DecisionType::RemoteAuthorization,
+            DecisionType::GuestFailure,
+            DecisionType::ProgramRejected,
+            DecisionType::ResourceLimit,
         ];
         for (i, dt) in types.iter().enumerate() {
             let entry = EvidenceEntryBuilder::new(

@@ -760,8 +760,8 @@ fn enrichment_ledger_error_display_all_unique() {
 #[test]
 fn enrichment_schema_version_ext_major_minor() {
     let v = current_schema_version();
-    assert_eq!(v.major_val(), 1);
-    assert_eq!(v.minor_val(), 0);
+    assert_eq!(v.major_val(), 2);
+    assert_eq!(v.minor_val(), 1);
 }
 
 // ---------------------------------------------------------------------------

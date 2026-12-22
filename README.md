@@ -27,7 +27,7 @@ Each rule pays for itself by closing a class of failure that binding-led runtime
 | **Signed evidence for containment** (`Charter §3` + `§6`) | Containment actions taken without auditable evidence become indistinguishable from misconfiguration; rolling them back leaves no record that they happened. | Runtime evidence entries are Ed25519-signed with the invocation's runtime authority key and batch-sealed via chained `EvidenceChainReceipt` envelopes (individual `EvidenceEntry` records carry no `prev_hash`); artifact bundles ship with a `run_manifest.json` carrying schema id, host facts, content hashes, and operator-verification commands. |
 | **Claim-language constraints** (`Charter §7`) | Documentation drifts ahead of evidence faster than evidence is rebuilt. README claims become marketing. | The `docs/CLAIM_TO_PROOF_MATRIX_V1.md` gate refuses prose whose actual wording state is stronger than `allowed_state` and emits exact `downgrade_text` for any violation. Forbidden absolute-superiority terms (`guarantees`, `unbreakable`, `always`, `proves`, `category-defining`, `>=Nx faster`) require backing artifacts. |
 
-Library code can compare a recorded containment decision with the action another policy would have chosen. No `frankenctl` command does this yet. The original decision has signed evidence. The counterfactual comparison is currently unsigned.
+`frankenctl replay counterfactual` answers what a recorded run would have come to under another loss table. It authenticates and replays the original, runs the program again on the recorded inputs, and signs both decisions with the reason they differ. If the program would have needed an input that was not recorded, the answer is `unknown`.
 
 ---
 
@@ -733,9 +733,9 @@ All four configured-signing flags are required together. Before reading or execu
 
 ### Counterfactual replay
 
-The comparison engine in [`counterfactual_replay_engine.rs`](crates/franken-engine/src/counterfactual_replay_engine.rs) investigates a containment decision without deploying another policy. It is a library, built with the opt-in `governance-surfaces` feature, and no command calls it. It verifies the input traces and evaluates alternate policies against recorded decision snapshots. The resulting `ReplayComparisonResult` includes per-policy reports, ranked recommendations, assumptions and an artifact hash. [`counterfactual_evaluator.rs`](crates/franken-engine/src/counterfactual_evaluator.rs) estimates the difference between candidate and baseline policies and reports uncertainty.
+`frankenctl replay counterfactual --trace <report.json> --policy <balanced|conservative|permissive|table.json>` judges a recorded run by another loss table without deploying it. The original must authenticate against a pinned trust snapshot and replay exactly. The program then runs again on the recorded inputs, and only the loss table differs; capability checks, information-flow checks and the fixed containment thresholds stay as they are. Imported modules are read again and must match their recorded hashes; no other file, network or process effect is performed. The signed answer holds both tables, both endings, the first guard decision that differs with its risk and losses, and `enacted: false`. `frankenctl verify counterfactual` checks the signature against a pinned registry, judges the run again and compares the whole answer. Separately, the library in [`counterfactual_replay_engine.rs`](crates/franken-engine/src/counterfactual_replay_engine.rs) compares policies over many recorded decision snapshots. It is built with the opt-in `governance-surfaces` feature, and no command calls it. It verifies the input traces and evaluates alternate policies against recorded decision snapshots. The resulting `ReplayComparisonResult` includes per-policy reports, ranked recommendations, assumptions and an artifact hash. [`counterfactual_evaluator.rs`](crates/franken-engine/src/counterfactual_evaluator.rs) estimates the difference between candidate and baseline policies and reports uncertainty.
 
-The comparison result carries no producer signature. Signed counterfactual decisions that an independent party can verify remain a goal tracked by `bd-rc-1212-ls9oh.11`.
+The library's results are estimates and carry no producer signature. The command's answer covers one run, and it says `unknown` where the other policy would have let the program go on to an effect, module or call that was never recorded.
 
 ---
 
@@ -1661,7 +1661,7 @@ These seven cover binary checks, compile/run artifacts, strict replay, and diagn
 | `frankenctl compile --input <file> --out <path> --goal script` | Source → versioned compile artifact. |
 | `frankenctl verify compile-artifact --input <path>` | Validate a compile artifact's integrity and schema. |
 | `frankenctl run --input <file> --extension-id <id> --out <path>` | Execute source through the orchestrator and emit an execution report. |
-| `frankenctl replay run --trace <path> --mode strict` | Replay a captured nondeterminism trace and abort on first divergence. |
+| `frankenctl replay run --trace <path> --mode strict` | Replay a captured nondeterminism trace and abort on first divergence. `frankenctl replay counterfactual` and `frankenctl verify counterfactual` judge the run by another loss table and check the signed answer. |
 | `frankenctl doctor --input <runtime_input.json> --summary` | Preflight + incident-window triage on a runtime-input bundle. |
 | `FRANKENCTL_BIN=./target/release/frankenctl ./scripts/e2e/readme_cli_workflow_smoke.sh` | End-to-end smoke (compile → verify → run → replay) with a content-hash bundle. |
 
@@ -2536,7 +2536,7 @@ Project-specific jargon, defined once.
 | **Claim-to-Proof Matrix** | `docs/CLAIM_TO_PROOF_MATRIX_V1.md` + `claim_to_proof_matrix_v1.json`, the binding ledger of every README/PLAN claim, its allowed wording state, owning bead, and verification command. |
 | **Claim language policy** | Charter §7. Defines `observed` / `target` / `hypothesis`; bans absolute-superiority wording without artifacts. |
 | **Compile artifact** | The output of `frankenctl compile`: a versioned, content-hashed JSON record of an IR3 program. Subject to `frankenctl verify compile-artifact`. |
-| **Counterfactual replay** | Replay with a substituted policy snapshot, to answer "what would the runtime have done under policy X instead of Y?" Implemented in `counterfactual_evaluator.rs`. |
+| **Counterfactual replay** | Replay with a substituted policy snapshot, to answer "what would the runtime have done under policy X instead of Y?" `frankenctl replay counterfactual` signs the answer for one recorded run; `counterfactual_evaluator.rs` estimates it over many. |
 | **Decision receipt** | An evidence-ledger entry recording a single high-impact decision. Receipt signing + transparency-log/MMR proofs are OBSERVED (`FE-CLAIM-004`); TEE binding remains HYPOTHESIS (`FE-CLAIM-004-TEE`). |
 | **Declassification receipt** | A signed evidence entry authorizing an IFC label downgrade. OBSERVED via `bd-dpfvh`. |
 | **DEVIATION** | The `AGENTS.md` mechanism for marking an in-tree implementation that doesn't yet match a binding rule. Each DEVIATION names the rule, the impact, and the required fix (typically a P0 follow-up bead). The typed-heavy persistence stores deviation was resolved 2026-05-21. |

@@ -7,6 +7,9 @@ right type. Strict replay must then authenticate it and either reproduce the run
 or name the signed reason why it cannot. With --old-binary, a report written by
 that older release must still replay.
 
+An auditor with a key of their own then asks what other loss tables would have
+made of an allowed, a contained and a denied run. Every step is a new process.
+
 Endings that need an embedder (cancellation, a process spawn, a revoked witness,
 an extension that is already quarantined) are covered by
 every_ended_run_has_one_signed_terminal_record_of_the_right_type in
@@ -60,6 +63,23 @@ SANDBOX_ENDINGS = {
         "require('fs').writeFileSync('out.txt', 'x');", ["builtin", "fs_read"], "fs:write",
     ),
     "confidentiality denial": (BRANCH, ["builtin", "fs_read"], "console:log:confidentiality"),
+}
+
+
+# case: (program, sandbox grants or None for a plain run, exit, policy, verdict, recorded and other ending)
+OTHER_POLICIES = {
+    "allowed, same table": ("console.log('fine');", None, 0, "balanced", "same", "completed", "completed"),
+    "allowed, stricter table": ("console.log('fine');", None, 0, "strict", "different", "completed", None),
+    "contained, same table": ("Function('return 1')();", None, 3, "balanced", "same", "contained", "contained"),
+    "contained, lenient table": ("Function('return 1')();", None, 3, "lenient", "different", "contained", "completed"),
+    "contained, then an unrecorded write": (
+        "Function('return 1')(); require('fs').writeFileSync('effect', 'ran');",
+        ["builtin", "fs_write"], 3, "lenient", "unknown", "contained", None,
+    ),
+    "denied, lenient table": (
+        "require('fs').readFileSync('key.txt');", ["builtin", "fs_write"], 2, "lenient", "same",
+        "capability_denied", "capability_denied",
+    ),
 }
 
 
@@ -139,6 +159,123 @@ class Bench:
             row["stderr"] = (done.stderr + (replayed.stderr if replayed else ""))[-600:]
         self.add(row)
 
+    def init(self, producer, epoch):
+        """A signing key and its public registry, as command-line options."""
+        done = self.cli(
+            "evidence", "init", "--producer-id", producer, "--key-out", f"{producer}.seed",
+            "--trust-out", f"{producer}.public.json", "--epoch", epoch,
+        )
+        digest = json.loads(done.stdout)["evidence_trust_snapshot_digest"]
+        trust = [f"{producer}.public.json", digest]
+        return ["--evidence-key-file", f"{producer}.seed", "--evidence-producer-id", producer], trust
+
+    def other_policies(self):
+        runtime, (snapshot, digest) = self.init("runtime", 7)
+        original = ["--trust-snapshot", snapshot, "--expected-trust-digest", digest]
+        auditor, (snapshot, digest) = self.init("auditor", 3)
+        signer = ["--signer-trust-snapshot", snapshot, "--expected-signer-trust-digest", digest]
+
+        def ask(name, policy, out):
+            return self.cli(
+                "replay", "counterfactual", "--trace", f"{name}.report.json", "--policy", policy, "--out", out,
+                *original, *auditor, *signer,
+            )
+
+        def check(name, answer, trust=signer):
+            return self.cli(
+                "verify", "counterfactual", "--input", answer, "--trace", f"{name}.report.json", *original, *trust
+            )
+
+        def record(name, program, grants, suffix="js"):
+            command = ["run", "--extension-id", name]
+            if grants:
+                command = ["agent-sandbox", "--manifest", f"{name}.manifest.json"]
+                (self.work / f"{name}.manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+                            "agent_id": name,
+                            "tool_grants": [{"tool_name": grant, "capability_tag": grant} for grant in grants],
+                            "host_io_root": str(self.work / "root"),
+                        }
+                    )
+                )
+            (self.work / f"{name}.{suffix}").write_text(program)
+            return self.cli(
+                *command, "--input", f"{name}.{suffix}", "--out", f"{name}.report.json", *runtime, *original
+            )
+
+        # Every answer holds both tables, so a new one starts as a copy.
+        record("tables", "1;", None)
+        ask("tables", "balanced", "tables.json")
+        table = json.loads((self.work / "tables.json").read_text())["counterfactual"]["recorded_policy"]["loss_matrix"]
+        for policy, loss in (("lenient", 0), ("strict", 90_000_000)):
+            entries = [{**e, "loss_millionths": loss} if e["action"] == "Allow" else e for e in table["entries"]]
+            (self.work / f"{policy}.json").write_text(json.dumps({"matrix_id": policy, "entries": entries}))
+
+        for number, (case, (program, grants, want_exit, policy, *want)) in enumerate(OTHER_POLICIES.items()):
+            name = f"asked{number}"
+            done = record(name, program, grants)
+            report = (self.work / f"{name}.report.json").read_bytes()
+            asked = ask(name, policy if policy == "balanced" else f"{policy}.json", f"{name}.answer.json")
+            signed = json.loads(asked.stdout) if asked.stdout else {"counterfactual": {}}
+            answer = signed["counterfactual"]
+            checked = check(name, f"{name}.answer.json")
+            facts = json.loads(checked.stdout) if checked.returncode == 0 else {}
+            (self.work / f"{name}.forged.json").write_text(
+                json.dumps({**signed, "counterfactual": {**answer, "reason": "It was harmless."}})
+            )
+            refused = {
+                "changed answer": check(name, f"{name}.forged.json"),
+                "signer pinned to the recorded run's registry": check(name, f"{name}.answer.json", []),
+                "answer used as a run report": self.cli(
+                    "replay", "run", "--trace", f"{name}.answer.json", "--mode", "strict", *original
+                ),
+            }
+            ending = (answer.get("alternative") or {}).get("outcome")
+            row = {
+                "ending": f"another policy: {case}",
+                "exit": done.returncode,
+                "asked_exit": asked.returncode,
+                "verdict": answer.get("verdict"),
+                "recorded": (answer.get("recorded") or {}).get("outcome"),
+                "alternative": ending,
+                "reason": answer.get("reason"),
+                "verified": facts.get("recomputed") is True and facts.get("signer_producer_id") == "auditor",
+                "accepted_but_wrong": [what for what, result in refused.items() if result.returncode == 0],
+                "stderr": (done.stderr + asked.stderr + checked.stderr)[-600:],
+            }
+            verdict, recorded, other = want
+            row["ok"] = (
+                done.returncode == want_exit
+                and asked.returncode == (3 if verdict == "unknown" else 0)
+                and (row["verdict"], row["recorded"]) == (verdict, recorded)
+                and (other is None or ending == other)
+                and (ending is None) == (verdict == "unknown")
+                and answer.get("enacted") is False
+                and row["verified"]
+                and not row["accepted_but_wrong"]
+                and (self.work / f"{name}.report.json").read_bytes() == report
+                and not (self.work / "root/effect").exists()
+            )
+            self.add(row)
+
+        # The module files are inputs of the run: a changed one answers nothing.
+        (self.work / "dep.mjs").write_text("export const value = 1;")
+        done = record("imports", "import { value } from './dep.mjs'; console.log(value);", None, "mjs")
+        before = ask("imports", "permissive", "imports.answer.json")
+        (self.work / "dep.mjs").write_text("export const value = 2;")
+        after = ask("imports", "permissive", "imports.changed.json")
+        checked = check("imports", "imports.answer.json")
+        self.add(
+            {
+                "ending": "another policy: a changed imported module",
+                "exits": [done.returncode, before.returncode, after.returncode, checked.returncode],
+                "stderr": (done.stderr + before.stderr + after.stderr)[-600:],
+                "ok": done.returncode == before.returncode == 0 and 0 not in (after.returncode, checked.returncode),
+            }
+        )
+
     def add(self, row):
         self.rows.append(row)
         print(("ok   " if row["ok"] else "FAIL ") + json.dumps(row, sort_keys=True), file=sys.stderr)
@@ -180,8 +317,10 @@ def main():
             done, report = bench.capture(name, program, "agent-sandbox", "--manifest", f"{name}.manifest.json")
             bench.case(ending, done, report, 2, "SecurityAction", "terminate", "capability_denied", None, denied)
 
+        bench.other_policies()
+
         # Only stops by a security decision may be counted as containments.
-        stops = [row for row in bench.rows if row["record_type"] == "SecurityAction" and row["action"] != "allow"]
+        stops = [row for row in bench.rows if row.get("record_type") == "SecurityAction" and row["action"] != "allow"]
         bench.add(
             {
                 "ending": "count of containments",

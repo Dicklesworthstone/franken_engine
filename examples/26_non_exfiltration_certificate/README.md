@@ -31,7 +31,9 @@ scope statement included).
 ## Read before quoting
 
 The certificate covers **explicit data flows only** and certifies **within
-the analyzed subset**; unanalyzed constructs, covert/timing channels, and
-control-flow implicit channels never certify — they refuse with provenance.
+the analyzed subset**. Unanalyzed constructs refuse with provenance. Covert,
+timing and control-flow implicit channels are not checked: a program that
+branches on a secret can still certify, and the certificate then says nothing
+about what that branch reveals.
 Boundary: [`docs/E8_NON_USE_CERTIFICATE_THREAT_MODEL_V1.md`](../../docs/E8_NON_USE_CERTIFICATE_THREAT_MODEL_V1.md).
 Positioning narrative: [`docs/E8_STRATEGIC_POSITIONING_V1.md`](../../docs/E8_STRATEGIC_POSITIONING_V1.md).

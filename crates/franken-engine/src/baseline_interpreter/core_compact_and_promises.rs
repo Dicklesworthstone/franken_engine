@@ -12509,6 +12509,8 @@ impl InterpreterCore {
         module: &Ir3Module,
         error: InterpreterError,
     ) -> Result<(), InterpreterError> {
+        // Before the labels a conversion method observed are dropped.
+        self.raise_for_fault(module, &error)?;
         self.clear_pending_hostcall_result_label();
         match self.route_isolated_explicit_throw(module, error)? {
             None => Ok(()),
@@ -14130,6 +14132,9 @@ impl InterpreterCore {
         reason: crate::object_model::JsValue,
         label: crate::ifc_artifacts::Label,
     ) -> Result<(), InterpreterError> {
+        // Which reaction runs, and whether an `await` throws, now depends on
+        // whatever labelled the rejection.
+        self.raise_run_label(&label)?;
         let previous_promise_bytes = self.promise_runtime_memory_bytes();
         let (next_store_bytes, next_queue_bytes) = self
             .promise_store

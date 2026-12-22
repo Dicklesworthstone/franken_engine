@@ -23,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{ConsoleLevel, InterpreterError, LaneChoice};
 use frankenengine_engine::bayesian_posterior::RiskState;
+use frankenengine_engine::containment_executor::SandboxPolicy;
 use frankenengine_engine::control_plane_mock_inventory::{
     OrchestratorContextRefactorOutcome, OrchestratorContextRefactorRunManifest,
     write_orchestrator_context_refactor_bundle_in_root,
@@ -44,6 +45,7 @@ use frankenengine_engine::ifc_artifacts::{
 use frankenengine_engine::ir_contract::{ExecutionOutcome, Ir0Module, verify_ir4_linkage};
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+use frankenengine_engine::runtime_config::RuntimeConfig;
 use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_engine::signature_preimage::{SIGNATURE_SENTINEL, Signature, SigningKey};
 
@@ -1467,12 +1469,35 @@ fn canonical_capability_count_prevents_alias_duplicate_and_unknown_risk_inflatio
 
 #[test]
 fn posterior_and_stopping_state_are_isolated_per_extension() {
+    // Only a refused host call moves the posterior of a run that finishes. At
+    // this prior the live guardplane sandboxes the first host call, and the
+    // sandbox policy does not include `console`. The posteriors compared below
+    // start from the default prior.
+    let refusing_orch = || {
+        let mut runtime = RuntimeConfig::default();
+        runtime.guardplane.priors.benign_millionths = 399_800;
+        runtime.guardplane.priors.anomalous_millionths = 600_000;
+        runtime.guardplane.priors.malicious_millionths = 100;
+        runtime.guardplane.priors.unknown_millionths = 100;
+        ExecutionOrchestrator::new_lab_with_runtime_config(
+            OrchestratorConfig {
+                sandbox_policy: SandboxPolicy {
+                    allowed_capabilities: vec!["heap_allocate".into(), "builtin".into()],
+                    max_memory_bytes: 32 * 1024 * 1024,
+                    ..SandboxPolicy::default()
+                },
+                ..OrchestratorConfig::default()
+            },
+            runtime,
+        )
+    };
     let broad = package_with_caps(
         "ext-broad-risk",
-        "42",
+        "console.log('refused'); 42;",
         &[
             "vm_dispatch",
             "heap_allocate",
+            "console",
             "gc_invoke",
             "ir_lowering",
             "policy_read",
@@ -1485,11 +1510,12 @@ fn posterior_and_stopping_state_are_isolated_per_extension() {
         ],
     );
     let target = simple_package("ext-isolated-target", "42");
-    let mut interleaved = default_orch();
+    let mut interleaved = refusing_orch();
     let broad_result = interleaved.execute(&broad).unwrap();
+    assert!(broad_result.console_output.is_empty());
     let target_after_broad = interleaved.execute(&target).unwrap();
 
-    let mut fresh = default_orch();
+    let mut fresh = refusing_orch();
     let fresh_target = fresh.execute(&target).unwrap();
 
     assert_ne!(broad_result.posterior, fresh_target.posterior);
@@ -2132,7 +2158,7 @@ fn recompute_script_ir3_hash(
             &ParserOptions::default(),
         )
         .expect("independent parse should succeed");
-    let ir0 = Ir0Module::from_syntax_tree(tree, &source_label);
+    let ir0 = Ir0Module::from_syntax_tree_with_source(tree, &source_label, source);
     let ctx = LoweringContext::new("recompute-trace", "recompute-decision", "default-policy");
     let output = lower_ir0_to_ir3(&ir0, &ctx).expect("independent lowering should succeed");
     output.ir3.content_hash()

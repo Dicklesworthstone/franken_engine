@@ -33,6 +33,7 @@ use crate::baseline_interpreter::{
     CompactTier1Program, ConsoleEntry, ExecutionResult, FailedConsoleSink, GuestExceptionClass,
     HookAction, IfcRuntimeFlowAudit, InterpreterConfig, InterpreterError, InterpreterHook,
     LaneChoice, LaneExecutionCapture, LaneReason, LaneRouter, ModuleSourceIntegrity, RoutedResult,
+    generated_code_fault_code,
 };
 use crate::bayesian_posterior::{Evidence, Posterior, RiskState, UpdateResult, UpdaterStore};
 use crate::capability::RuntimeCapability;
@@ -57,7 +58,7 @@ use crate::evidence_ledger::{
     CandidateAction, ChosenAction, DecisionType, EvidenceChainArtifact, EvidenceChainReceipt,
     EvidenceEntries, EvidenceEntry, EvidenceEntryBuilder, EvidenceSigningAuthority,
     EvidenceVerificationIdentity, FreshEvidenceBatch, InMemoryLedger, LabEvidenceAuthority,
-    LedgerError, RuntimeEvidenceAuthority, ValidatedChainedBatch, Witness,
+    LedgerError, RuntimeEvidenceAuthority, TERMINAL_RECORD, ValidatedChainedBatch, Witness,
     derive_runtime_evidence_ledger_id,
 };
 use crate::execution_cell::{
@@ -95,6 +96,7 @@ use crate::optimal_stopping::{
     EscalationPolicy, Observation as StoppingObservation, OptimalStoppingCertificate,
     STOPPING_SCHEMA_VERSION, StoppingDecision,
 };
+use crate::package_admission::{AdmittedPackage, PackageRefusal};
 use crate::parser::{CanonicalEs2020Parser, ParseError, ParserOptions, ParserSource};
 use crate::policy_checkpoint::{
     PolicyCheckpointV2, VersionedCheckpointError, verify_chain_linkage_v2,
@@ -1984,6 +1986,12 @@ impl FailedExecutionReplayContext {
         }
     }
 
+    /// The decision type a schema 2.1 terminal record carries for this error.
+    #[must_use]
+    pub fn decision_type(&self) -> DecisionType {
+        RunEnding::of(&OrchestratorError::Interpreter(self.error.clone()), "").decision_type
+    }
+
     /// Commitment used by the signed terminal evidence entry. Serialization
     /// failures propagate to callers rather than producing a placeholder hash.
     pub fn content_hash(&self) -> Result<ContentHash, serde_json::Error> {
@@ -2139,21 +2147,30 @@ impl DurableQuarantine {
         }
         let barrier: Self =
             serde_json::from_slice(&record.value).map_err(|_| invalid("malformed payload"))?;
-        if barrier.schema_version != Self::SCHEMA_VERSION {
+        if barrier.receipt.target_extension_id != extension_id {
+            return Err(invalid("quarantine receipt identity or integrity mismatch"));
+        }
+        barrier.validate()
+    }
+
+    fn validate(&self) -> Result<(), ContainmentError> {
+        let invalid = |detail: &str| ContainmentError::Internal {
+            detail: format!("invalid durable quarantine record: {detail}"),
+        };
+        if self.schema_version != Self::SCHEMA_VERSION {
             return Err(invalid("unsupported schema version"));
         }
-        if barrier.receipt.target_extension_id != extension_id
-            || barrier.receipt.action != ContainmentAction::Quarantine
-            || barrier.receipt.new_state != ContainmentState::Quarantined
-            || !barrier.receipt.success
-            || !barrier.receipt.verify_integrity()
+        if self.receipt.action != ContainmentAction::Quarantine
+            || self.receipt.new_state != ContainmentState::Quarantined
+            || !self.receipt.success
+            || !self.receipt.verify_integrity()
         {
             return Err(invalid("quarantine receipt identity or integrity mismatch"));
         }
-        if barrier.trace_id.trim().is_empty()
-            || barrier.policy_id.trim().is_empty()
-            || !barrier.receipt.evidence_refs.contains(&barrier.trace_id)
-            || barrier
+        if self.trace_id.trim().is_empty()
+            || self.policy_id.trim().is_empty()
+            || !self.receipt.evidence_refs.contains(&self.trace_id)
+            || self
                 .receipt
                 .metadata
                 .get("decision_id")
@@ -2163,6 +2180,48 @@ impl DurableQuarantine {
         }
         Ok(())
     }
+}
+
+/// The same quarantine, found by what ran instead of what the caller named it.
+/// Renaming an extension would otherwise lift its quarantine.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuarantinedContent {
+    /// Hash of the entry source, in hex.
+    content_hash: String,
+    barrier: DurableQuarantine,
+}
+
+impl QuarantinedContent {
+    fn key(content_hash: &str) -> String {
+        format!("quarantine-content/v1/{content_hash}")
+    }
+
+    fn from_record(
+        record: &StoreRecord,
+        content_hash: &str,
+    ) -> Result<ContainmentReceipt, ContainmentError> {
+        let found: Option<Self> = serde_json::from_slice(&record.value).ok();
+        let Some(found) = found.filter(|found| {
+            record.store == StoreKind::PolicyCache
+                && record.key == Self::key(content_hash)
+                && found.content_hash == content_hash
+        }) else {
+            return Err(ContainmentError::Internal {
+                detail: "invalid durable quarantine record: content identity mismatch".to_string(),
+            });
+        };
+        found.barrier.validate()?;
+        Ok(found.barrier.receipt)
+    }
+}
+
+/// The newest revocation list of one authority that this machine has used.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeenRevocations {
+    sequence: u64,
+    digest: String,
 }
 
 #[derive(Debug)]
@@ -2181,6 +2240,163 @@ impl From<OrchestratorError> for PendingPostCellFailure {
             uncommitted_evidence_chain: None,
             containment_saga_failure: None,
         }
+    }
+}
+
+/// Metadata key that says why a recorded run cannot be replayed.
+pub const REPLAY_UNAVAILABLE: &str = "replay_unavailable";
+
+/// How a run that did not finish ended, for the record that says so.
+struct RunEnding {
+    decision_type: DecisionType,
+    /// A containment action for a security decision, otherwise what the
+    /// runtime did with the run.
+    action: &'static str,
+    outcome: &'static str,
+    rationale: String,
+    metadata: Vec<(&'static str, String)>,
+}
+
+impl RunEnding {
+    /// Only a decision of the guardplane, a capability or flow check, or the
+    /// containment state is a security action. Counting security actions must
+    /// not count programs that crashed (bd-rc-2026-12-14-bridge-kbhh6.64).
+    ///
+    /// The text of an interpreter error stays out of the record: it can hold
+    /// protected data, and the report that carries the record can reach the
+    /// agent. The replay context commits to the exact error.
+    fn of(error: &OrchestratorError, extension_id: &str) -> Self {
+        use DecisionType::{
+            ExtensionLifecycle, GuestFailure, ProgramRejected, ResourceLimit, SecurityAction,
+        };
+        use InterpreterError as I;
+        use OrchestratorError as O;
+
+        let error = error.primary_error();
+        let mut metadata = Vec::new();
+        let (decision_type, action, outcome) = match error {
+            O::Interpreter(I::CapabilityDenied { capability }) => {
+                metadata.push(("denied_capability", capability.clone()));
+                (SecurityAction, "terminate", "capability_denied")
+            }
+            O::Interpreter(I::ContainmentActionRequested { .. } | I::Terminated { .. }) => {
+                (SecurityAction, "terminate", "execution_failed")
+            }
+            O::IfcRuntimeGuardBlocked { detail } => {
+                metadata.push(("detail", detail.clone()));
+                (SecurityAction, "terminate", "flow_refused")
+            }
+            O::CapabilityWitnessRejected { detail } => {
+                metadata.push(("detail", detail.clone()));
+                (SecurityAction, "terminate", "capability_witness_rejected")
+            }
+            O::PackageRefused(refusal) => {
+                metadata.push(("package_refusal", refusal.code().to_string()));
+                (SecurityAction, "refuse", "package_refused")
+            }
+            O::Containment(ContainmentError::ContentContained { contained_as, .. }) => {
+                metadata.push(("contained_as", contained_as.clone()));
+                (SecurityAction, "quarantine", "refused_while_contained")
+            }
+            O::Containment(ContainmentError::AlreadyContained { current_state, .. }) => {
+                let action = match current_state {
+                    ContainmentState::Quarantined => "quarantine",
+                    ContainmentState::Suspended => "suspend",
+                    _ => "terminate",
+                };
+                (SecurityAction, action, "refused_while_contained")
+            }
+            O::Interpreter(error) => {
+                metadata.push(("error_kind", generated_code_fault_code(error).to_string()));
+                match error {
+                    I::Cancelled => (ExtensionLifecycle, "stop", "cancelled"),
+                    error if is_resource_limit(error) => {
+                        (ResourceLimit, "stop", "execution_failed")
+                    }
+                    _ => (GuestFailure, "stop", "execution_failed"),
+                }
+            }
+            O::WorkBudget(_) | O::ResourceCertificateRejected { .. } => {
+                (ResourceLimit, "refuse", "resource_refused")
+            }
+            O::Lowering(lowering) => {
+                metadata.extend(lowering_refusal_metadata(lowering));
+                (ProgramRejected, "refuse", "rejected_at_lowering")
+            }
+            O::Parse(_)
+            | O::TsNormalization(_)
+            | O::EmptySource
+            | O::EmptyExtensionId
+            | O::ResolvedEntryRejected { .. }
+            | O::InvalidModuleRoot { .. }
+            | O::InvalidModuleConditions { .. } => {
+                (ProgramRejected, "refuse", "rejected_before_run")
+            }
+            _ => (ExtensionLifecycle, "stop", "runtime_failed"),
+        };
+        let mut rationale = outcome.to_string();
+        for (key, value) in &metadata {
+            rationale.push_str(&format!(" {key}={value}"));
+        }
+        rationale.push_str(&format!(" extension_id={extension_id}"));
+        Self {
+            decision_type,
+            action,
+            outcome,
+            rationale,
+            metadata,
+        }
+    }
+}
+
+fn is_resource_limit(error: &InterpreterError) -> bool {
+    match error {
+        InterpreterError::BudgetExhausted { .. }
+        | InterpreterError::StackOverflow { .. }
+        | InterpreterError::StringLimitExceeded { .. }
+        | InterpreterError::MemoryBudgetExceeded { .. }
+        | InterpreterError::ScopeDepthExceeded { .. }
+        | InterpreterError::ConsoleBudgetExceeded { .. } => true,
+        // The host I/O budget ends a run with a fixed code after this prefix.
+        InterpreterError::InternalError { details } => details
+            .strip_prefix("host effect dispatch failed for ")
+            .and_then(|rest| rest.rsplit_once(": "))
+            .is_some_and(|(_, code)| HostIoBudgetError::from_code(code).is_some()),
+        _ => false,
+    }
+}
+
+fn lowering_refusal_metadata(error: &LoweringPipelineError) -> Vec<(&'static str, String)> {
+    match error {
+        LoweringPipelineError::AmbientAuthorityViolation {
+            required_effect,
+            caller_profile,
+            accessor,
+            span,
+        } => [
+            ("rejection_kind", "ambient_authority".to_string()),
+            ("violated_effect", required_effect.to_string()),
+            ("rejection_target", accessor.clone()),
+            ("caller_profile", caller_profile.to_string()),
+        ]
+        .into_iter()
+        .chain(span.map(|span| ("span_start_line", span.start_line.to_string())))
+        .collect(),
+        LoweringPipelineError::UnauthorizedFlow {
+            op_index,
+            source_label,
+            sink_clearance,
+            detail,
+        } => vec![
+            ("rejection_kind", "unauthorized_flow".to_string()),
+            (
+                "violated_effect",
+                format!("{source_label}->{sink_clearance}"),
+            ),
+            ("rejection_target", detail.clone()),
+            ("op_index", op_index.to_string()),
+        ],
+        _ => vec![("rejection_kind", "unsupported_program".to_string())],
     }
 }
 
@@ -2302,6 +2518,8 @@ pub enum OrchestratorError {
     InvalidModuleConditions {
         detail: String,
     },
+    /// The signed package was not admitted, or one was required and missing.
+    PackageRefused(PackageRefusal),
     PreparedExecutionContextMismatch {
         reserved_extension_id: String,
         requested_extension_id: String,
@@ -2378,6 +2596,7 @@ impl fmt::Display for OrchestratorError {
             Self::InvalidModuleConditions { detail } => {
                 write!(f, "invalid package conditions: {detail}")
             }
+            Self::PackageRefused(refusal) => write!(f, "package refused: {refusal}"),
             Self::PreparedExecutionContextMismatch {
                 reserved_extension_id,
                 requested_extension_id,
@@ -2735,6 +2954,8 @@ pub struct ExecutionOrchestrator {
     /// the retained failure journal must use the same trace the successful path
     /// would have reported, never a locally minted substitute.
     last_failed_trace_id: Option<String>,
+    /// The signed refusal of the latest admission check, or why signing failed.
+    admission_refusal_record: Option<Result<(String, EvidenceChainArtifact), OrchestratorError>>,
     /// Console output the most recent failed execution printed before it
     /// failed. The lane writes it through this shared sink because a failed
     /// execution returns only its error.
@@ -2742,6 +2963,15 @@ pub struct ExecutionOrchestrator {
     /// Lane-owned observation before the core is dropped. It is not a
     /// replay artifact until all surrounding execution boundaries finalize.
     execution_capture: Arc<LaneExecutionCapture>,
+    egress_gate: Option<Arc<crate::egress_approval::EgressGate>>,
+    /// Calls the next execution serves after loading its program.
+    call_session: Option<Arc<crate::extension_calls::CallSession>>,
+    /// The decision about the signed package of the next run, if it has one.
+    package_admission: Option<Result<AdmittedPackage, PackageRefusal>>,
+    /// Where quarantines are kept when no state database was opened. The file
+    /// is created by the first quarantine, not by ordinary runs.
+    default_state_db: Option<std::path::PathBuf>,
+    default_state: Option<Box<dyn StorageAdapter + Send>>,
     capture_ifc_audit: bool,
     last_failed_execution_replay_context: Option<FailedExecutionReplayContext>,
     /// `process.argv` the host launched the program with (bd-my9hk).
@@ -3124,8 +3354,14 @@ impl ExecutionOrchestrator {
             process_spawn_attempt: None,
             retained_host_effects: RetainedHostEffects::Empty,
             last_failed_trace_id: None,
+            admission_refusal_record: None,
             last_failed_console_output: Arc::default(),
             execution_capture: Arc::default(),
+            egress_gate: None,
+            call_session: None,
+            package_admission: None,
+            default_state_db: None,
+            default_state: None,
             capture_ifc_audit: false,
             last_failed_execution_replay_context: None,
             process_argv: Vec::new(),
@@ -3441,6 +3677,68 @@ impl ExecutionOrchestrator {
         }
     }
 
+    /// Keep quarantines, and the newest revocation list, in this database when
+    /// [`Self::open_state_db`] was not used. Later runs with the same path see
+    /// them. A run with nothing to remember does not create the file.
+    pub fn set_default_state_db(&mut self, path: impl Into<std::path::PathBuf>) {
+        self.default_state_db = Some(path.into());
+        self.default_state = None;
+    }
+
+    /// Run only the program of this admitted package, or refuse to run.
+    ///
+    /// Every module the program loads must be a listed, unchanged file. Set
+    /// `whole_package` if modules may come from anywhere in the package, and
+    /// not only from the directory of its entry.
+    pub fn set_package_admission(
+        &mut self,
+        admission: Result<AdmittedPackage, PackageRefusal>,
+        whole_package: bool,
+    ) {
+        let files = admission
+            .as_ref()
+            .map(|package| package.loadable_files(whole_package))
+            .unwrap_or_default();
+        self.module_source_integrity = ModuleSourceIntegrity::admitting(files);
+        self.package_admission = Some(admission);
+    }
+
+    /// The store that holds quarantines. The default file is looked for on
+    /// each call, because another process may have created it since.
+    fn containment_store(
+        &mut self,
+        create: bool,
+    ) -> Result<&mut (dyn StorageAdapter + Send), ContainmentError> {
+        #[cfg(feature = "sibling-persistence")]
+        if self.default_state.is_none()
+            && let Some(path) = &self.default_state_db
+            && (create || path.exists())
+        {
+            let failed = |error: &dyn fmt::Display| {
+                Self::quarantine_storage_error(
+                    "store",
+                    format!(
+                        "cannot open the default state file `{}`: {error}",
+                        path.display()
+                    ),
+                )
+            };
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| failed(&error))?;
+            }
+            self.default_state = Some(Box::new(
+                DurableFrankensqliteStorageAdapter::open_durable_file(path)
+                    .map_err(|error| failed(&error))?,
+            ));
+        }
+        #[cfg(not(feature = "sibling-persistence"))]
+        let _ = create;
+        Ok(match &mut self.default_state {
+            Some(store) => &mut **store,
+            None => &mut *self.storage_adapter,
+        })
+    }
+
     fn quarantine_storage_error(operation: &str, error: impl fmt::Display) -> ContainmentError {
         ContainmentError::Internal {
             detail: format!("durable quarantine {operation} failed: {error}"),
@@ -3450,10 +3748,67 @@ impl ExecutionOrchestrator {
     /// Check before parsing, resolving, or installing any effect provider.
     /// The read is intentionally not cached: another orchestrator sharing the
     /// database may have quarantined the identity since our previous run.
+    ///
+    /// Refusing an extension is a security decision, so it is signed here for
+    /// every entry point, and linked to the original containment if there is one.
     fn ensure_containment_admission(
         &mut self,
-        extension_id: &str,
+        package: &ExtensionPackage,
     ) -> Result<(), OrchestratorError> {
+        let extension_id = package.extension_id.as_str();
+        self.admission_refusal_record = None;
+        let mut contained_by = self
+            .containment_executor
+            .receipts(extension_id)
+            .last()
+            .map(|receipt| (*receipt).clone());
+        let refused = self
+            .check_containment_admission(package, &mut contained_by)
+            .and_then(|()| self.check_package_admission(package));
+        if let Err(error) = &refused
+            && matches!(
+                error,
+                OrchestratorError::PackageRefused(_)
+                    | OrchestratorError::Containment(
+                        ContainmentError::AlreadyContained { .. }
+                            | ContainmentError::ContentContained { .. }
+                    )
+            )
+        {
+            let link = contained_by.map(|receipt| {
+                [
+                    ("contained_by_receipt", receipt.receipt_id),
+                    ("contained_by_evidence", receipt.evidence_refs.join(",")),
+                ]
+            });
+            self.admission_refusal_record =
+                Some(self.commit_refusal(None, extension_id, error, link.into_iter().flatten()));
+        }
+        refused
+    }
+
+    /// Whether this package may still run: quarantines and the package decision
+    /// are read again. Unlike the check before a run, a refusal is not signed
+    /// here, because the run it ends signs its own end.
+    ///
+    /// # Errors
+    /// If the package may not run, or the store cannot be read.
+    pub fn recheck_admission(
+        &mut self,
+        package: &ExtensionPackage,
+    ) -> Result<(), OrchestratorError> {
+        self.check_containment_admission(package, &mut None)?;
+        self.check_package_admission(package)
+    }
+
+    /// Refuse a quarantined extension under any name, and a quarantined name
+    /// with any content.
+    fn check_containment_admission(
+        &mut self,
+        package: &ExtensionPackage,
+        contained_by: &mut Option<ContainmentReceipt>,
+    ) -> Result<(), OrchestratorError> {
+        let extension_id = package.extension_id.as_str();
         self.containment_executor
             .ensure_execution_allowed(extension_id)?;
         let context = EventContext::new(
@@ -3462,32 +3817,171 @@ impl ExecutionOrchestrator {
             self.config.policy_id.clone(),
         )
         .map_err(|error| Self::quarantine_storage_error("admission context", error))?;
-        let record = self
-            .storage_adapter
-            .get(
-                StoreKind::PolicyCache,
-                &DurableQuarantine::key(extension_id),
-                &context,
-            )
-            .map_err(|error| Self::quarantine_storage_error("read", error))?;
-        if let Some(record) = record {
+        let content_hash = ContentHash::compute(package.source.as_bytes()).to_hex();
+        let store = self.containment_store(false)?;
+        let mut read = |key: &str| {
+            store
+                .get(StoreKind::PolicyCache, key, &context)
+                .map_err(|error| Self::quarantine_storage_error("read", error))
+        };
+        if let Some(record) = read(&DurableQuarantine::key(extension_id))? {
             DurableQuarantine::validate_record(&record, extension_id)?;
+            *contained_by = serde_json::from_slice::<DurableQuarantine>(&record.value)
+                .ok()
+                .map(|barrier| barrier.receipt);
             return Err(ContainmentError::AlreadyContained {
                 extension_id: extension_id.to_string(),
                 current_state: ContainmentState::Quarantined,
             }
             .into());
         }
+        if let Some(record) = read(&QuarantinedContent::key(&content_hash))? {
+            let receipt = QuarantinedContent::from_record(&record, &content_hash)?;
+            let contained_as = receipt.target_extension_id.clone();
+            *contained_by = Some(receipt);
+            return Err(ContainmentError::ContentContained {
+                extension_id: extension_id.to_string(),
+                contained_as,
+            }
+            .into());
+        }
         Ok(())
+    }
+
+    /// A run with a package executes what was admitted, with no more authority
+    /// than its publisher asked for.
+    fn check_package_admission(
+        &mut self,
+        package: &ExtensionPackage,
+    ) -> Result<(), OrchestratorError> {
+        let admitted = match &self.package_admission {
+            None => return Ok(()),
+            Some(Err(refusal)) => return Err(OrchestratorError::PackageRefused(refusal.clone())),
+            Some(Ok(admitted)) => admitted.clone(),
+        };
+        admitted
+            .covers_run(&package.source, &package.capabilities)
+            .and_then(|()| self.check_revocations_are_newest(&admitted))
+            .map_err(OrchestratorError::PackageRefused)
+    }
+
+    /// Remember the newest revocation list, so an older copy cannot bring a
+    /// revoked package back.
+    fn check_revocations_are_newest(
+        &mut self,
+        admitted: &AdmittedPackage,
+    ) -> Result<(), PackageRefusal> {
+        let (authority, sequence, digest) = admitted.revocations();
+        let key = format!("package-revocations/v1/{authority}");
+        let offered = SeenRevocations {
+            sequence,
+            digest: digest.to_hex(),
+        };
+        let unavailable =
+            |error: &dyn fmt::Display| PackageRefusal::RevocationHistory(error.to_string());
+        let context = EventContext::new(
+            "package-admission",
+            "package-admission",
+            self.config.policy_id.clone(),
+        )
+        .map_err(|error| unavailable(&error))?;
+        let store = self
+            .containment_store(true)
+            .map_err(|error| unavailable(&error))?;
+        let mut current = store
+            .get(StoreKind::PolicyCache, &key, &context)
+            .map_err(|error| unavailable(&error))?;
+        // Another process can store a newer list between the read and the
+        // write. Sequence numbers only rise, so this ends.
+        loop {
+            if let Some(record) = &current {
+                let seen: SeenRevocations =
+                    serde_json::from_slice(&record.value).map_err(|error| unavailable(&error))?;
+                if seen == offered {
+                    return Ok(());
+                }
+                if seen.sequence > sequence {
+                    return Err(PackageRefusal::StaleRevocations {
+                        offered: sequence,
+                        newest: seen.sequence,
+                    });
+                }
+                if seen.sequence == sequence {
+                    return Err(PackageRefusal::ConflictingRevocations { sequence });
+                }
+            }
+            match store
+                .compare_and_swap(
+                    StoreKind::PolicyCache,
+                    key.clone(),
+                    current.as_ref().map(|record| record.revision),
+                    serde_json::to_vec(&offered).map_err(|error| unavailable(&error))?,
+                    BTreeMap::new(),
+                    &context,
+                )
+                .map_err(|error| unavailable(&error))?
+            {
+                CompareAndSwapOutcome::Applied(_) => return Ok(()),
+                CompareAndSwapOutcome::Conflict { current: newer } => current = newer,
+            }
+        }
+    }
+
+    /// Quarantine an extension on the operator's decision: this name, and this
+    /// program under any name. The record is signed like any other containment.
+    ///
+    /// # Errors
+    /// If the extension is already contained, or the quarantine cannot be
+    /// stored.
+    pub fn quarantine_by_operator(
+        &mut self,
+        package: &ExtensionPackage,
+    ) -> Result<(ContainmentReceipt, EvidenceChainArtifact), OrchestratorError> {
+        self.check_containment_admission(package, &mut None)?;
+        let (_, trace_id, decision_id) = self.allocate_attempt_identifiers();
+        let extension_id = package.extension_id.as_str();
+        self.containment_executor.register(extension_id);
+        let receipt = self.containment_executor.execute(
+            ContainmentAction::Quarantine,
+            extension_id,
+            &ContainmentContext {
+                decision_id: decision_id.clone(),
+                epoch: self.config.epoch,
+                evidence_refs: vec![trace_id.clone()],
+                ..ContainmentContext::default()
+            },
+        )?;
+        self.persist_quarantine(&receipt, package, &trace_id, &decision_id)?;
+        let (entries, chain_receipt) = self.sign_run_ending(
+            &trace_id,
+            &decision_id,
+            extension_id,
+            RunEnding {
+                decision_type: DecisionType::SecurityAction,
+                action: "quarantine",
+                outcome: "quarantined_by_operator",
+                rationale: format!("quarantined_by_operator extension_id={extension_id}"),
+                metadata: vec![
+                    ("containment_receipt", receipt.receipt_id.clone()),
+                    (REPLAY_UNAVAILABLE, "nothing was run".to_string()),
+                ],
+            },
+        )?;
+        self.commit_evidence_chain_batch(entries.clone(), chain_receipt.clone())?;
+        Ok((receipt, EvidenceChainArtifact::new(entries, chain_receipt)))
     }
 
     /// Publish the first terminal quarantine atomically, never replacing an
     /// existing barrier. The in-memory transition already took effect, so a
     /// rejected write also keeps this orchestrator closed to the identity.
     /// Only a successful commit permits reporting successful durable quarantine.
+    ///
+    /// The name is stored first: a crash between the two writes still leaves
+    /// the extension quarantined under it.
     fn persist_quarantine(
         &mut self,
         receipt: &ContainmentReceipt,
+        package: &ExtensionPackage,
         trace_id: &str,
         decision_id: &str,
     ) -> Result<(), ContainmentError> {
@@ -3499,11 +3993,11 @@ impl ExecutionOrchestrator {
             policy_id: self.config.policy_id.clone(),
             receipt: receipt.clone(),
         };
-        let value = serde_json::to_vec(&barrier)
-            .map_err(|error| Self::quarantine_storage_error("serialization", error))?;
-        let key = DurableQuarantine::key(&receipt.target_extension_id);
-        let record = match self
-            .storage_adapter
+        let encode = |value: serde_json::Result<Vec<u8>>| {
+            value.map_err(|error| Self::quarantine_storage_error("serialization", error))
+        };
+        let store = self.containment_store(true)?;
+        let mut publish = |key: String, value: Vec<u8>| match store
             .compare_and_swap(
                 StoreKind::PolicyCache,
                 key,
@@ -3517,17 +4011,29 @@ impl ExecutionOrchestrator {
             CompareAndSwapOutcome::Applied(record)
             | CompareAndSwapOutcome::Conflict {
                 current: Some(record),
-            } => record,
-            CompareAndSwapOutcome::Conflict { current: None } => {
-                return Err(ContainmentError::Internal {
-                    detail: "durable quarantine commit conflicted without an existing barrier"
-                        .to_string(),
-                });
-            }
+            } => Ok(record),
+            CompareAndSwapOutcome::Conflict { current: None } => Err(ContainmentError::Internal {
+                detail: "durable quarantine commit conflicted without an existing barrier"
+                    .to_string(),
+            }),
         };
         // A conflict is safe only if it is another valid quarantine for this
         // exact identity. Corruption is never repaired by overwriting authority.
-        DurableQuarantine::validate_record(&record, &receipt.target_extension_id)
+        let extension_id = &receipt.target_extension_id;
+        let record = publish(
+            DurableQuarantine::key(extension_id),
+            encode(serde_json::to_vec(&barrier))?,
+        )?;
+        DurableQuarantine::validate_record(&record, extension_id)?;
+        let content_hash = ContentHash::compute(package.source.as_bytes()).to_hex();
+        let record = publish(
+            QuarantinedContent::key(&content_hash),
+            encode(serde_json::to_vec(&QuarantinedContent {
+                content_hash: content_hash.clone(),
+                barrier,
+            }))?,
+        )?;
+        QuarantinedContent::from_record(&record, &content_hash).map(drop)
     }
 
     /// Flow edges recorded by the data-contract ingress guard during the most
@@ -4556,6 +5062,20 @@ impl ExecutionOrchestrator {
         self.capture_ifc_audit = enabled;
     }
 
+    /// Install the operator's approvals for network requests that carry
+    /// labelled data. The caller keeps its handle to read back what was sent
+    /// and what was refused.
+    pub fn set_egress_gate(&mut self, gate: Arc<crate::egress_approval::EgressGate>) {
+        self.egress_gate = Some(gate);
+    }
+
+    /// Keep the program of the next execution loaded and serve these calls to
+    /// its exports. That execution returns when the host has no more calls, or
+    /// when a call ended the instance.
+    pub fn set_call_session(&mut self, session: Arc<crate::extension_calls::CallSession>) {
+        self.call_session = Some(session);
+    }
+
     /// Ordered IFC checks from the last interpreter attempt. Missing before
     /// dispatch or if capture was disabled. Check at_capacity for truncation.
     #[must_use]
@@ -4793,7 +5313,7 @@ impl ExecutionOrchestrator {
         package: &ExtensionPackage,
     ) -> Result<PreparedRuntimeFlowGuards, OrchestratorError> {
         self.validate_package(package, None)?;
-        self.ensure_containment_admission(&package.extension_id)?;
+        self.ensure_containment_admission(package)?;
         let reserved = self.reserve_execution_context(package)?;
         let prepared = match self.prepare_lowering_output(
             package,
@@ -4832,7 +5352,7 @@ impl ExecutionOrchestrator {
         resolved: &ResolutionOutcome,
     ) -> Result<OrchestratorResult, OrchestratorError> {
         let process_spawn_attempt = self.begin_execution_attempt()?;
-        self.ensure_containment_admission(&package.extension_id)?;
+        self.ensure_containment_admission(package)?;
         if !resolved.module.record.dependencies.is_empty() {
             return Err(OrchestratorError::ResolvedEntryRejected {
                 detail: format!(
@@ -4901,7 +5421,7 @@ impl ExecutionOrchestrator {
         process_spawn_attempt: Option<InstalledProcessSpawnAttempt>,
         module_replay_capture: Option<ModuleReplayCapture>,
     ) -> Result<OrchestratorResult, OrchestratorError> {
-        self.ensure_containment_admission(&package.extension_id)?;
+        self.ensure_containment_admission(package)?;
         let record = &resolved.module.record;
         if record.compilation_input_bytes() > self.config.parser_options.budget.max_source_bytes {
             return Err(OrchestratorError::ResolvedEntryRejected {
@@ -5048,7 +5568,7 @@ impl ExecutionOrchestrator {
         resolver: ExecutionModuleResolver,
         process_spawn_attempt: Option<InstalledProcessSpawnAttempt>,
     ) -> Result<OrchestratorResult, OrchestratorError> {
-        self.ensure_containment_admission(&package.extension_id)?;
+        self.ensure_containment_admission(package)?;
         if resolver.entry_referrer() != resolved.module.record.id {
             return Err(OrchestratorError::ResolvedEntryRejected {
                 detail: "runtime resolver entry identity does not match the resolved entry"
@@ -5108,8 +5628,11 @@ impl ExecutionOrchestrator {
         self.retained_host_effects = RetainedHostEffects::Empty;
         self.last_cx_effect_receipts.clear();
         self.last_failed_trace_id = None;
+        self.admission_refusal_record = None;
         self.execution_capture = Arc::new(LaneExecutionCapture {
             ifc: self.capture_ifc_audit.then(std::sync::OnceLock::new),
+            egress: self.egress_gate.clone(),
+            calls: self.call_session.take(),
             ..LaneExecutionCapture::default()
         });
         self.last_failed_execution_replay_context = None;
@@ -5161,7 +5684,7 @@ impl ExecutionOrchestrator {
         // its original grants. Check before lowering, attempt identifiers,
         // recorder setup, or any guest-triggered provider/resolver activity.
         // A normal completed execution remains Running and can be reused.
-        self.ensure_containment_admission(&package.extension_id)?;
+        self.ensure_containment_admission(package)?;
         // Commit attacker-controlled capability metadata before any execution
         // or host effect. The post-effect evidence phase consumes only this
         // fixed-size summary, so containment cannot be delayed by re-hashing an
@@ -5214,6 +5737,8 @@ impl ExecutionOrchestrator {
         // and the signed ledger batch have all committed successfully.
         let mut pending_adaptive_router: Option<StagedAdaptiveRouterUpdate> = None;
         let mut pending_failed_execution_replay_context = None;
+        // Why a run without that context cannot be replayed.
+        let mut replay_gap = "the program was refused before it ran";
         let mut pending_guest_exception = None;
         let mut execution_cx = Self::build_cell_close_context(
             &trace_id,
@@ -5544,8 +6069,12 @@ impl ExecutionOrchestrator {
                 });
             }
             let (routed, guardplane_report) = match execution {
-                Ok(executed) => executed,
+                Ok(executed) => {
+                    replay_gap = "the program had finished when the run failed";
+                    executed
+                }
                 Err(primary_error) => {
+                    replay_gap = "the interpreter reported no replayable state";
                     let mut failure = PendingPostCellFailure::from(primary_error);
                     // A matching terminal error is insufficient for replay:
                     // every expected module and host outcome must have been
@@ -5603,6 +6132,16 @@ impl ExecutionOrchestrator {
                             .iter()
                             .any(|entry| matches!(entry, HostEffectJournalEntry::ProcessSpawn { .. }))
                     );
+                    if matches!(
+                        failure.primary_error.primary_error(),
+                        OrchestratorError::Interpreter(InterpreterError::Cancelled)
+                    ) {
+                        replay_gap = "the run was cancelled";
+                    } else if has_process_effect {
+                        replay_gap = "the program started a process";
+                    } else if !host_effects_recorded || !module_inputs_recorded {
+                        replay_gap = "host or module inputs were not recorded";
+                    }
                     if host_effects_recorded
                         && !has_process_effect
                         && module_inputs_recorded
@@ -5636,22 +6175,6 @@ impl ExecutionOrchestrator {
                             return Err(failure);
                         }
                         pending_failed_execution_replay_context = Some(context);
-                    }
-                    // Terminal resource refusals and uncaught errors need the
-                    // same signed record as capability denials. Evidence
-                    // construction failure never masks the interpreter error.
-                    match self.terminal_failure_evidence(
-                        &trace_id,
-                        &decision_id,
-                        package,
-                        &failure.primary_error,
-                        pending_failed_execution_replay_context.as_ref(),
-                    ) {
-                        Ok(Some(evidence)) => {
-                            failure.uncommitted_evidence_chain = Some(Box::new(evidence));
-                        }
-                        Ok(None) => {}
-                        Err(evidence_error) => failure.additional_errors.push(evidence_error),
                     }
                     return Err(failure);
                 }
@@ -5873,6 +6396,30 @@ impl ExecutionOrchestrator {
             Ok((result, ir4_witness_hash, validated_batch))
         })();
 
+        // Every way out of the pipeline passes here, so each failed run gets
+        // one record. A failure to sign never replaces the original error.
+        let mut terminal_record_staged = false;
+        let pipeline_result = pipeline_result.map_err(|mut failure| {
+            if failure.uncommitted_evidence_chain.is_none() {
+                match self.terminal_failure_evidence(
+                    &trace_id,
+                    &decision_id,
+                    &package.extension_id,
+                    &failure.primary_error,
+                    pending_failed_execution_replay_context
+                        .as_ref()
+                        .ok_or(replay_gap),
+                ) {
+                    Ok(evidence) => {
+                        terminal_record_staged = true;
+                        failure.uncommitted_evidence_chain = Some(Box::new(evidence));
+                    }
+                    Err(error) => failure.additional_errors.push(error),
+                }
+            }
+            failure
+        });
+
         // Synchronize extension-host `Cx` effect budget consumption back into
         // the execution context and retain all structured boundary receipts on
         // both success and failure outcomes.
@@ -6032,21 +6579,15 @@ impl ExecutionOrchestrator {
             }
             (Err(mut failure), close_result) => {
                 let mut committed_evidence_chain = None;
-                // A captured terminal failure is a completed runtime decision.
-                // Commit only after exact recording and cell cleanup succeed;
-                // later failures retain the staged evidence and primary error
-                // without publishing a replayable completion of that prefix.
+                // Commit the terminal record only after exact recording and
+                // cell cleanup succeed; later failures retain the staged
+                // evidence and primary error without publishing a replayable
+                // completion of that prefix. A cell that closed cleanly without
+                // a transcript never ran the program.
                 if close_result.is_ok()
-                    && cell_execution_transcript.is_some()
+                    && terminal_record_staged
                     && failure.additional_errors.is_empty()
                     && failure.containment_saga_failure.is_none()
-                    && (pending_failed_execution_replay_context.is_some()
-                        || matches!(
-                            failure.primary_error.as_ref(),
-                            OrchestratorError::Interpreter(
-                                InterpreterError::CapabilityDenied { .. }
-                            )
-                        ))
                     && let Some(evidence) = failure.uncommitted_evidence_chain.as_ref()
                 {
                     match self.commit_evidence_chain_batch(
@@ -6109,85 +6650,88 @@ impl ExecutionOrchestrator {
         }
     }
 
-    /// Commit a signed, hash-chained `SecurityAction` decision record when a
-    /// program is refused at lowering (`bd-9vouw.61`), binding the refusal to
-    /// the attempt's `trace_id` and the orchestrator's runtime signing key.
-    pub fn record_lowering_rejection_evidence(
+    /// Sign and commit the record of a run that was refused before it had an
+    /// execution cell, and return it with its trace id. A run that did have a
+    /// cell carries its record in the error, so this returns `None` for it.
+    pub fn record_refusal_evidence(
         &mut self,
         extension_id: &str,
         error: &OrchestratorError,
     ) -> Result<Option<(String, EvidenceChainArtifact)>, OrchestratorError> {
-        let OrchestratorError::Lowering(lowering) = error.primary_error() else {
+        if error.post_cell_failure().is_some() {
             return Ok(None);
-        };
-        let (rationale, kind, effect_or_flow, accessor_or_detail, span_line) =
-            match lowering.as_ref() {
-                LoweringPipelineError::AmbientAuthorityViolation {
-                    required_effect,
-                    caller_profile,
-                    accessor,
-                    span,
-                } => (
-                    format!(
-                        "rejected_at_lowering kind=ambient_authority accessor={accessor} \
-                         required_effect={required_effect} caller_profile={caller_profile} \
-                         extension_id={extension_id}"
-                    ),
-                    "ambient_authority",
-                    required_effect.to_string(),
-                    accessor.clone(),
-                    span.map(|s| s.start_line.to_string()),
-                ),
-                LoweringPipelineError::UnauthorizedFlow {
-                    op_index,
-                    source_label,
-                    sink_clearance,
-                    detail,
-                } => (
-                    format!(
-                        "rejected_at_lowering kind=unauthorized_flow op_index={op_index} \
-                         source_label={source_label} sink_clearance={sink_clearance} \
-                         extension_id={extension_id}"
-                    ),
-                    "unauthorized_flow",
-                    format!("{source_label}->{sink_clearance}"),
-                    detail.clone(),
-                    None,
-                ),
-                _ => return Ok(None),
-            };
-        let trace_id = match self.last_failed_trace_id.clone() {
-            Some(existing) => existing,
-            None => self.allocate_attempt_identifiers().1,
-        };
-        let mut builder = EvidenceEntryBuilder::new_with_authority(
+        }
+        // A contained extension was already signed for at admission.
+        match self.admission_refusal_record.take() {
+            Some(record) => record.map(Some),
+            None => self
+                .commit_refusal(
+                    self.last_failed_trace_id.clone(),
+                    extension_id,
+                    error,
+                    std::iter::empty(),
+                )
+                .map(Some),
+        }
+    }
+
+    /// `trace_id` is the attempt's identifier if it already has one.
+    fn commit_refusal(
+        &mut self,
+        trace_id: Option<String>,
+        extension_id: &str,
+        error: &OrchestratorError,
+        link: impl Iterator<Item = (&'static str, String)>,
+    ) -> Result<(String, EvidenceChainArtifact), OrchestratorError> {
+        let trace_id = trace_id.unwrap_or_else(|| self.allocate_attempt_identifiers().1);
+        self.last_failed_trace_id = Some(trace_id.clone());
+        let mut ending = RunEnding::of(error, extension_id);
+        ending.metadata.extend(link);
+        ending.metadata.push((
+            REPLAY_UNAVAILABLE,
+            "the program was refused before it ran".to_string(),
+        ));
+        let (entries, receipt) = self.sign_run_ending(
             &trace_id,
-            format!("{trace_id}:decision:lowering-rejected"),
+            &format!("{trace_id}:decision"),
+            extension_id,
+            ending,
+        )?;
+        self.commit_evidence_chain_batch(entries.clone(), receipt.clone())?;
+        Ok((trace_id, EvidenceChainArtifact::new(entries, receipt)))
+    }
+
+    /// The one record that says how an unfinished run ended.
+    fn sign_run_ending(
+        &self,
+        trace_id: &str,
+        decision_id: &str,
+        extension_id: &str,
+        ending: RunEnding,
+    ) -> Result<(Vec<EvidenceEntry>, EvidenceChainReceipt), OrchestratorError> {
+        let mut builder = EvidenceEntryBuilder::new_with_authority(
+            trace_id,
+            format!("{decision_id}:{}", ending.outcome.replace('_', "-")),
             &self.config.policy_id,
             self.config.epoch,
-            DecisionType::SecurityAction,
+            ending.decision_type,
             &self.evidence_signing_authority,
         )
         .timestamp_ns(0)
-        .candidate(CandidateAction::new(
-            format!("{:?}", ContainmentAction::Terminate),
-            0,
-        ))
+        .candidate(CandidateAction::new(ending.action, 0))
         .chosen(ChosenAction {
-            action_name: format!("{}", ContainmentAction::Terminate),
+            action_name: ending.action.to_string(),
             expected_loss_millionths: 0,
-            rationale,
+            rationale: ending.rationale,
         })
-        .meta("outcome", "rejected_at_lowering")
-        .meta("rejection_kind", kind)
-        .meta("violated_effect", effect_or_flow)
-        .meta("rejection_target", accessor_or_detail)
-        .meta("extension_id", extension_id.to_string());
-        if let Some(line) = span_line {
-            builder = builder.meta("span_start_line", line);
+        .meta(TERMINAL_RECORD, "true")
+        .meta("outcome", ending.outcome)
+        .meta("extension_id", extension_id);
+        for (key, value) in ending.metadata {
+            builder = builder.meta(key, value);
         }
-        let entry = builder.build()?;
-        let entries = vec![entry];
+        builder = self.with_call_chain(builder);
+        let entries = vec![builder.build()?];
         let receipt = EvidenceChainReceipt::issue_with_authority(
             self.evidence_ledger_id().to_string(),
             self.ledger.evidence_chain_next_sequence(),
@@ -6195,14 +6739,23 @@ impl ExecutionOrchestrator {
             &entries,
             &self.evidence_signing_authority,
         )?;
-        self.commit_evidence_chain_batch(entries.clone(), receipt.clone())?;
-        Ok(Some((
-            trace_id,
-            EvidenceChainArtifact::new(entries, receipt),
-        )))
+        Ok((entries, receipt))
     }
 
     // -- Private helpers -----------------------------------------------------
+
+    /// Sign how many calls the attempt answered and the head of their chain.
+    fn with_call_chain(&self, builder: EvidenceEntryBuilder) -> EvidenceEntryBuilder {
+        match &self.execution_capture.calls {
+            Some(calls) => {
+                let chain = calls.chain();
+                builder
+                    .meta("export_calls", chain.calls.to_string())
+                    .meta("export_call_head", chain.head)
+            }
+            None => builder,
+        }
+    }
 
     fn commit_evidence_chain_batch(
         &mut self,
@@ -6231,91 +6784,40 @@ impl ExecutionOrchestrator {
         self.ledger.commit_validated_chained_batch(batch)
     }
 
-    /// Stage a signed terminal decision as a chained `SecurityAction` batch.
-    /// Capability denials retain their existing metadata; other interpreter
-    /// errors require a complete failure prefix. The context commitment binds
-    /// the exact error, executed IR3 and observed effects without certifying a
-    /// successful IR4 execution witness.
+    /// Stage the record of a run that failed inside its cell. With a `context`
+    /// the record commits to the exact error, executed IR3 and observed
+    /// effects. Without one it says why the run cannot be replayed.
     fn terminal_failure_evidence(
         &self,
         trace_id: &str,
         decision_id: &str,
-        package: &ExtensionPackage,
+        extension_id: &str,
         error: &OrchestratorError,
-        context: Option<&FailedExecutionReplayContext>,
-    ) -> Result<Option<UncommittedEvidenceChainEvidence>, OrchestratorError> {
-        let OrchestratorError::Interpreter(error) = error.primary_error() else {
-            return Ok(None);
-        };
-        let (outcome, suffix, rationale) = match error {
-            InterpreterError::CapabilityDenied { capability } => (
-                "capability_denied",
-                "capability-denied",
-                format!(
-                    "capability_denied capability={capability} extension_id={}",
-                    package.extension_id
-                ),
-            ),
-            _ if context.is_some() => (
-                "execution_failed",
-                "execution-failed",
-                format!("execution_failed extension_id={}", package.extension_id),
-            ),
-            _ => return Ok(None),
-        };
-        let mut builder = EvidenceEntryBuilder::new_with_authority(
-            trace_id,
-            format!("{decision_id}:{suffix}"),
-            &self.config.policy_id,
-            self.config.epoch,
-            DecisionType::SecurityAction,
-            &self.evidence_signing_authority,
-        )
-        .timestamp_ns(0)
-        .candidate(CandidateAction::new(
-            format!("{:?}", ContainmentAction::Terminate),
-            0,
-        ))
-        .chosen(ChosenAction {
-            action_name: format!("{}", ContainmentAction::Terminate),
-            expected_loss_millionths: 0,
-            rationale,
-        })
-        .meta("outcome", outcome)
-        .meta("extension_id", package.extension_id.clone());
-        if let InterpreterError::CapabilityDenied { capability } = error {
-            builder = builder.meta("denied_capability", capability.clone());
-        }
-        if let Some(context) = context {
-            let context_hash =
-                context
-                    .content_hash()
-                    .map_err(|error| LedgerError::SchemaValidationFailed {
+        context: Result<&FailedExecutionReplayContext, &str>,
+    ) -> Result<UncommittedEvidenceChainEvidence, OrchestratorError> {
+        let mut ending = RunEnding::of(error, extension_id);
+        match context {
+            Ok(context) => {
+                let context_hash = context.content_hash().map_err(|error| {
+                    LedgerError::SchemaValidationFailed {
                         reason: format!("failed execution context serialization failed: {error}"),
-                    })?;
-            let encoded_error = serde_json::to_string(&context.error).map_err(|error| {
-                LedgerError::SchemaValidationFailed {
-                    reason: format!("terminal interpreter error serialization failed: {error}"),
-                }
-            })?;
-            builder = builder
-                .meta("failed_execution_context_hash", context_hash.to_hex())
-                .meta("ir3_hash", context.ir3_hash.to_hex())
-                .meta("interpreter_error", encoded_error);
+                    }
+                })?;
+                ending
+                    .metadata
+                    .push(("failed_execution_context_hash", context_hash.to_hex()));
+                ending
+                    .metadata
+                    .push(("ir3_hash", context.ir3_hash.to_hex()));
+            }
+            Err(reason) => ending
+                .metadata
+                .push((REPLAY_UNAVAILABLE, reason.to_string())),
         }
-        let entry = builder.build()?;
-        let entries = vec![entry];
-        let receipt = EvidenceChainReceipt::issue_with_authority(
-            self.evidence_ledger_id().to_string(),
-            self.ledger.evidence_chain_next_sequence(),
-            self.ledger.evidence_chain_head(),
-            &entries,
-            &self.evidence_signing_authority,
-        )?;
+        let (entries, receipt) =
+            self.sign_run_ending(trace_id, decision_id, extension_id, ending)?;
         self.ledger.validate_chained_batch(&entries, &receipt)?;
-        Ok(Some(self.build_uncommitted_evidence_chain_evidence(
-            entries, receipt, None, None,
-        )))
+        Ok(self.build_uncommitted_evidence_chain_evidence(entries, receipt, None, None))
     }
 
     fn build_uncommitted_evidence_chain_evidence(
@@ -6592,39 +7094,14 @@ impl ExecutionOrchestrator {
         // `HybridRouter::eval` (`g2vrp.19`), deferring runtime-only classes
         // (`TemporalDeadZone` -> ReferenceError, `AssignmentToConst` -> TypeError)
         // and permitting top-level `return` in host-declared CommonJS wrappers.
-        if let Some(static_error) =
-            crate::static_semantics::analyze_with_strict_mode(&syntax_tree, script_strict)
-                .errors
-                .into_iter()
-                .find(|error| {
-                    !matches!(
-                        error.kind,
-                        crate::static_semantics::StaticErrorKind::TemporalDeadZone
-                            | crate::static_semantics::StaticErrorKind::AssignmentToConst
-                    ) && !(commonjs_entry
-                        && error.kind
-                            == crate::static_semantics::StaticErrorKind::ReturnOutsideFunction)
-                })
+        if let Some(error) =
+            crate::static_semantics::first_early_error(&syntax_tree, script_strict, commonjs_entry)
         {
             return Err(OrchestratorError::Parse(Box::new(
-                crate::parser::ParseError {
-                    code: crate::parser::ParseErrorCode::InvalidSyntax,
-                    message: format!(
-                        "{} ({})",
-                        static_error.message,
-                        static_error.kind.diagnostic_code()
-                    ),
-                    source_label: effective_source_label.to_string(),
-                    span: Some(static_error.span),
-                    witness: None,
-                },
+                error.into_parse_error(effective_source_label),
             )));
         }
-        let mut ir0 = if file_module {
-            Ir0Module::from_module_file(syntax_tree, ir0_source_label)
-        } else {
-            Ir0Module::from_syntax_tree(syntax_tree, ir0_source_label)
-        };
+        let mut ir0 = Ir0Module::from_module_file(syntax_tree, ir0_source_label);
         ir0.script_strict = Some(script_strict);
         let (output, ir3_hash) = lower_ir0_to_ir3_with_hash(&ir0, &lowering_ctx, false)?;
         let entry_flow_label_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
@@ -6806,6 +7283,9 @@ impl ExecutionOrchestrator {
         let file_read_class =
             crate::ifc_artifacts::ProtectedFileClass::from_metadata(&package.metadata)
                 .map_err(|detail| OrchestratorError::IfcRuntimeGuardBlocked { detail })?;
+        let public_network_origins =
+            crate::ifc_artifacts::PublicNetworkOrigins::from_metadata(&package.metadata)
+                .map_err(|detail| OrchestratorError::IfcRuntimeGuardBlocked { detail })?;
 
         let module_root = if self.module_resolver.is_some() {
             // A delivered entry's source label is an opaque identity. Do not
@@ -6824,6 +7304,7 @@ impl ExecutionOrchestrator {
             .min(memory_budget_bytes);
         quickjs_config.granted_capabilities = granted_capabilities.clone();
         quickjs_config.file_read_class = file_read_class;
+        quickjs_config.public_network_origins = public_network_origins.clone();
         quickjs_config.sandbox_policy = self.config.sandbox_policy.clone();
         quickjs_config.extension_id = Some(package.extension_id.clone());
         quickjs_config.cancellation_token = cancellation_token.cloned();
@@ -6859,6 +7340,7 @@ impl ExecutionOrchestrator {
             v8_config.max_total_memory_bytes.min(memory_budget_bytes);
         v8_config.granted_capabilities = granted_capabilities;
         v8_config.file_read_class = file_read_class;
+        v8_config.public_network_origins = public_network_origins;
         v8_config.sandbox_policy = self.config.sandbox_policy.clone();
         v8_config.extension_id = Some(package.extension_id.clone());
         v8_config.cancellation_token = cancellation_token.cloned();
@@ -7841,15 +8323,22 @@ impl ExecutionOrchestrator {
         builder = builder.witness(Witness {
             witness_id: format!("{trace_id}:execution"),
             witness_type: "execution_telemetry".to_string(),
+            // The report that carries this record can reach the agent, so a
+            // protected result shows only its label.
             value: format!(
                 "instructions={} hostcalls={} value={}",
                 exec.instructions_executed,
                 exec.hostcall_decision_count(),
-                exec.value
+                if exec.completion_label.can_flow_to(&Label::Internal) {
+                    exec.value.to_string()
+                } else {
+                    format!("[withheld: labeled {}]", exec.completion_label)
+                }
             ),
         });
 
         // Metadata.
+        builder = self.with_call_chain(builder.meta(TERMINAL_RECORD, "true"));
         builder = builder.meta("extension_id".to_string(), package.extension_id.clone());
         builder = builder.meta("extension_version".to_string(), package.version.clone());
         builder = builder.meta(
@@ -9145,7 +9634,7 @@ impl ExecutionOrchestrator {
             // evidence. A later cleanup/ledger failure must not erase the
             // terminal admission decision, and a storage failure is returned
             // while the local executor remains quarantined.
-            if let Err(error) = self.persist_quarantine(&receipt, trace_id, decision_id) {
+            if let Err(error) = self.persist_quarantine(&receipt, package, trace_id, decision_id) {
                 return Err(ContainmentPhaseError::QuarantinePersistence {
                     error,
                     receipt: Box::new(receipt),
@@ -9858,6 +10347,393 @@ mod tests {
         }));
     }
 
+    /// Run `package`, then return the entries that say how the run ended, after
+    /// checking their signatures.
+    fn terminal_records(
+        orch: &mut ExecutionOrchestrator,
+        package: &ExtensionPackage,
+    ) -> Vec<EvidenceEntry> {
+        let (trace_id, entries) = match orch.execute(package) {
+            Ok(result) => (result.trace_id, result.evidence_entries.into_vec()),
+            Err(error) => match error.post_cell_failure() {
+                Some(failure) => {
+                    let staged = failure.uncommitted_evidence_chain.as_ref();
+                    let artifact = failure
+                        .committed_evidence_chain
+                        .as_ref()
+                        .or(staged.map(|staged| &staged.artifact))
+                        .unwrap_or_else(|| panic!("no signed record of: {error}"));
+                    (failure.cleanup.trace_id.clone(), artifact.entries.clone())
+                }
+                None => {
+                    let (trace_id, artifact) = orch
+                        .record_refusal_evidence(&package.extension_id, &error)
+                        .expect("sign the refusal")
+                        .expect("a refusal has a record");
+                    (trace_id, artifact.entries)
+                }
+            },
+        };
+        let identity = orch.evidence_verification_identity();
+        let terminal: Vec<_> = entries
+            .into_iter()
+            .filter(|entry| entry.metadata.contains_key(TERMINAL_RECORD))
+            .collect();
+        for entry in &terminal {
+            entry.verify_with_trusted_identity(&identity).unwrap();
+            assert_eq!(entry.trace_id, trace_id);
+        }
+        terminal
+    }
+
+    /// Every way a run can end has one signed terminal record of the right
+    /// type (bd-rc-2026-12-14-bridge-kbhh6.64).
+    #[test]
+    fn every_ended_run_has_one_signed_terminal_record_of_the_right_type() {
+        use DecisionType::{
+            ExtensionLifecycle, GuestFailure, ProgramRejected, ResourceLimit, SecurityAction,
+        };
+        use frankenengine_extension_host::process_spawn::DenyAllProcessSpawn;
+
+        let refused = "the program was refused before it ran";
+        let with_limits = |instructions: u64, memory: Option<u64>| {
+            let mut runtime = RuntimeConfig::default();
+            runtime.execution.deterministic_budget = instructions;
+            runtime.execution.throughput_budget = instructions;
+            runtime.execution.max_total_memory_bytes = memory;
+            ExecutionOrchestrator::new_with_runtime_config(OrchestratorConfig::default(), runtime)
+        };
+        let commonjs = || {
+            ExecutionOrchestrator::new(OrchestratorConfig {
+                commonjs_entry: true,
+                ..OrchestratorConfig::default()
+            })
+        };
+        let script = |source: &str, extra: &[&str]| {
+            let mut package = package_with_source(source);
+            package.capabilities.push("builtin".to_string());
+            package
+                .capabilities
+                .extend(extra.iter().map(|tag| (*tag).to_string()));
+            package
+        };
+
+        let mut witness_revoked = ExecutionOrchestrator::with_defaults();
+        witness_revoked.capability_witness_revocation = Some(Err("revoked".to_string()));
+        let mut contract = ExecutionOrchestrator::with_defaults();
+        contract.set_data_contract_ingress(DataContractIfcIngress {
+            contract_id: "contract".to_string(),
+            contract_hash_hex: "00".repeat(32),
+            extension_id: simple_package().extension_id,
+            run_input_binding_id: "input".to_string(),
+            source_label: Label::Secret,
+            purpose: "test".to_string(),
+            sinks: vec![crate::data_contract::SinkBinding {
+                sink_id: "egress".to_string(),
+                clearance: ClearanceClass::NeverSink,
+                location: "net://egress".to_string(),
+                allowed_labels: BTreeSet::from([Label::Public]),
+            }],
+            declassification_routes: Vec::new(),
+        });
+        let mut cancelled = ExecutionOrchestrator::with_defaults();
+        cancelled.set_cancellation_token(CancellationToken::new());
+        cancelled.cancel_after_execution_override = true;
+        let mut quarantined = ExecutionOrchestrator::with_defaults();
+        quarantined
+            .containment_executor
+            .register(&simple_package().extension_id);
+        quarantined
+            .containment_executor
+            .execute(
+                ContainmentAction::Quarantine,
+                &simple_package().extension_id,
+                &ContainmentContext::default(),
+            )
+            .unwrap();
+        let mut spawned = commonjs();
+        spawned.set_process_spawn(
+            Arc::new(DenyAllProcessSpawn),
+            Arc::new(InMemoryHostEffectJournal::recording()),
+            authority_for_attempt_test(),
+        );
+        let mut modules_missing = ExecutionOrchestrator::with_defaults();
+        modules_missing.set_expected_imported_module_hashes(BTreeMap::from([(
+            "not-consumed.js".to_string(),
+            ContentHash::compute(b"module.exports = 42;").to_hex(),
+        )]));
+
+        // (ending, orchestrator, program, type, action, outcome, why no replay)
+        let endings = [
+            (
+                "normal",
+                ExecutionOrchestrator::with_defaults(),
+                simple_package(),
+                (SecurityAction, "allow"),
+                None,
+                None,
+            ),
+            (
+                "guest throw",
+                ExecutionOrchestrator::with_defaults(),
+                script("throw new Error('x');", &[]),
+                (GuestFailure, "stop"),
+                Some("execution_failed"),
+                None,
+            ),
+            (
+                "program does not parse",
+                ExecutionOrchestrator::with_defaults(),
+                package_with_source("let x = ;"),
+                (ProgramRejected, "refuse"),
+                Some("rejected_before_run"),
+                Some(refused),
+            ),
+            (
+                "program refused at lowering",
+                ExecutionOrchestrator::with_defaults(),
+                package_with_source("console.log(Object.keys(process.env).length);"),
+                (ProgramRejected, "refuse"),
+                Some("rejected_at_lowering"),
+                Some(refused),
+            ),
+            (
+                "instruction limit",
+                with_limits(20, None),
+                package_with_source("let n = 0; while (true) { n++; }"),
+                (ResourceLimit, "stop"),
+                Some("execution_failed"),
+                None,
+            ),
+            (
+                "memory limit",
+                with_limits(1_000_000, Some(65_536)),
+                script("const a = []; for (;;) a.push({ x: 'y' });", &[]),
+                (ResourceLimit, "stop"),
+                Some("execution_failed"),
+                None,
+            ),
+            (
+                "stack limit",
+                with_limits(10_000_000, None),
+                package_with_source("function f() { return 1 + f(); } f();"),
+                (ResourceLimit, "stop"),
+                Some("execution_failed"),
+                None,
+            ),
+            (
+                "capability denial",
+                ExecutionOrchestrator::with_defaults(),
+                package_with_source(r#""hostcall<\"net.write\">";"#),
+                (SecurityAction, "terminate"),
+                Some("capability_denied"),
+                None,
+            ),
+            (
+                "confidentiality denial",
+                commonjs(),
+                script(
+                    "const id = require('crypto').randomUUID(); if (id > '8') {} console.log('x');",
+                    &["module_load", "random_read"],
+                ),
+                (SecurityAction, "terminate"),
+                Some("capability_denied"),
+                None,
+            ),
+            (
+                "flow guard refusal",
+                ExecutionOrchestrator::with_defaults(),
+                script(
+                    r#""hostcall<\"declassify.audit\"> secret_token";"#,
+                    &["declassify.audit"],
+                ),
+                (SecurityAction, "terminate"),
+                Some("flow_refused"),
+                Some(refused),
+            ),
+            (
+                "data contract refusal",
+                contract,
+                simple_package(),
+                (SecurityAction, "terminate"),
+                Some("flow_refused"),
+                Some(refused),
+            ),
+            (
+                "capability witness refusal",
+                witness_revoked,
+                simple_package(),
+                (SecurityAction, "terminate"),
+                Some("capability_witness_rejected"),
+                Some(refused),
+            ),
+            (
+                "work pool refusal",
+                ExecutionOrchestrator::new(OrchestratorConfig {
+                    work_pool: Some(ExecutionWorkPool::new(1)),
+                    ..OrchestratorConfig::default()
+                }),
+                simple_package(),
+                (ResourceLimit, "refuse"),
+                Some("resource_refused"),
+                Some(refused),
+            ),
+            (
+                "guardplane stop",
+                ExecutionOrchestrator::with_defaults(),
+                script("Function('return 1')();", &[]),
+                (SecurityAction, "suspend"),
+                None,
+                None,
+            ),
+            (
+                "cancellation",
+                cancelled,
+                simple_package(),
+                (ExtensionLifecycle, "stop"),
+                Some("cancelled"),
+                Some("the run was cancelled"),
+            ),
+            (
+                "quarantined extension",
+                quarantined,
+                simple_package(),
+                (SecurityAction, "quarantine"),
+                Some("refused_while_contained"),
+                Some(refused),
+            ),
+            (
+                "failure after a process spawn",
+                spawned,
+                script(
+                    "require('child_process').execFileSync('refused-program');",
+                    &["module_load", "process_spawn"],
+                ),
+                (GuestFailure, "stop"),
+                Some("execution_failed"),
+                Some("the program started a process"),
+            ),
+            (
+                "failure with unrecorded inputs",
+                modules_missing,
+                package_with_source("throw 'x';"),
+                (GuestFailure, "stop"),
+                Some("execution_failed"),
+                Some("host or module inputs were not recorded"),
+            ),
+        ];
+
+        let mut containments = 0;
+        for (ending, mut orch, package, (decision_type, action), outcome, gap) in endings {
+            let records = terminal_records(&mut orch, &package);
+            let [record] = records.as_slice() else {
+                panic!("{ending}: {} terminal records", records.len());
+            };
+            assert_eq!(
+                (
+                    record.decision_type,
+                    record.chosen_action.action_name.as_str()
+                ),
+                (decision_type, action),
+                "{ending}: {:?}",
+                record.metadata
+            );
+            let field = |key: &str| record.metadata.get(key).map(String::as_str);
+            assert_eq!(field("outcome"), outcome, "{ending}");
+            assert_eq!(field(REPLAY_UNAVAILABLE), gap, "{ending}");
+            assert_eq!(
+                field("extension_id"),
+                Some(package.extension_id.as_str()),
+                "{ending}"
+            );
+            if record.decision_type == SecurityAction && record.chosen_action.action_name != "allow"
+            {
+                containments += 1;
+            }
+        }
+        // Capability, confidentiality, flow guard, data contract, witness,
+        // guardplane and quarantine. No crash or limit is among them.
+        assert_eq!(containments, 7);
+    }
+
+    #[test]
+    fn a_refused_extension_is_signed_for_at_every_entry_point_and_linked_to_its_quarantine() {
+        let package = simple_package();
+        let mut orch = ExecutionOrchestrator::with_defaults();
+        orch.containment_executor.register(&package.extension_id);
+        let receipt = orch
+            .containment_executor
+            .execute(
+                ContainmentAction::Quarantine,
+                &package.extension_id,
+                &ContainmentContext::default(),
+            )
+            .unwrap();
+        let resolved = resolved_entry_for_attempt_test();
+        for entry_point in 0..4 {
+            let error = match entry_point {
+                0 => orch.execute(&package).err(),
+                1 => orch.prepare_next_runtime_flow_guards(&package).err(),
+                2 => orch.execute_resolved_entry(&package, &resolved).err(),
+                _ => orch
+                    .execute_resolved_entry_with_resolver(
+                        &package,
+                        &resolved,
+                        resolver_for_attempt_test(&resolved.module.record.id),
+                    )
+                    .err(),
+            }
+            .expect("a quarantined extension is refused");
+            let entries = orch.ledger().entries();
+            assert_eq!(entries.len(), entry_point + 1);
+            let record = entries.last().unwrap().clone();
+            assert_eq!(record.metadata["contained_by_receipt"], receipt.receipt_id);
+            assert_eq!(record.metadata["outcome"], "refused_while_contained");
+            // Asking for the record returns the one already signed.
+            let (trace_id, artifact) = orch
+                .record_refusal_evidence(&package.extension_id, &error)
+                .unwrap()
+                .unwrap();
+            assert_eq!(artifact.entries, [record]);
+            assert_eq!(orch.last_failed_trace_id(), Some(trace_id.as_str()));
+            assert_eq!(orch.ledger().len(), entry_point + 1);
+        }
+        let traces: BTreeSet<_> = orch
+            .ledger()
+            .entries()
+            .iter()
+            .map(|entry| entry.trace_id.clone())
+            .collect();
+        assert_eq!(traces.len(), 4, "each refusal has its own identity");
+    }
+
+    /// If the refusal cannot be signed, the caller still learns why the program
+    /// was refused, and the ledger does not claim a record it does not have.
+    #[test]
+    fn a_refusal_that_cannot_be_signed_keeps_the_original_error() {
+        let package = simple_package();
+        let mut orch = ExecutionOrchestrator::with_defaults();
+        orch.containment_executor.register(&package.extension_id);
+        orch.containment_executor
+            .execute(
+                ContainmentAction::Quarantine,
+                &package.extension_id,
+                &ContainmentContext::default(),
+            )
+            .unwrap();
+        orch.ledger_commit_failure_override = true;
+        let error = orch.execute(&package).unwrap_err();
+        assert!(matches!(
+            error,
+            OrchestratorError::Containment(ContainmentError::AlreadyContained { .. })
+        ));
+        assert!(
+            orch.record_refusal_evidence(&package.extension_id, &error)
+                .is_err()
+        );
+        assert!(orch.ledger().is_empty());
+    }
+
     #[test]
     fn capability_denial_retains_uncommitted_evidence_when_close_or_commit_fails() {
         for commit_failure in [false, true] {
@@ -10095,9 +10971,17 @@ mod tests {
                 committed.entries[0].metadata["ir3_hash"],
                 context.ir3_hash.to_hex()
             );
-            assert_eq!(
-                committed.entries[0].metadata["interpreter_error"],
-                serde_json::to_string(&context.error).unwrap()
+            let entry = &committed.entries[0];
+            assert_eq!(entry.decision_type, DecisionType::GuestFailure);
+            assert_eq!(entry.decision_type, context.decision_type());
+            assert_eq!(entry.metadata[TERMINAL_RECORD], "true");
+            assert_eq!(entry.metadata["error_kind"], "uncaught_exception");
+            assert!(!entry.metadata.contains_key(REPLAY_UNAVAILABLE));
+            // The program chose this text, and it can be a protected value.
+            assert!(
+                !serde_json::to_string(entry)
+                    .unwrap()
+                    .contains("terminal failure")
             );
             let mut changed = context.clone();
             changed.console_output[0].message.push_str(" tampered");
@@ -11249,11 +12133,10 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(orchestrator.attempt_counter, 0);
         assert_eq!(orchestrator.execution_count(), 0);
-        assert!(orchestrator.ledger().is_empty());
+        assert_eq!(orchestrator.ledger().len(), 1);
         assert!(orchestrator.last_failed_console_output().is_empty());
-        assert!(orchestrator.last_failed_trace_id().is_none());
+        assert!(orchestrator.last_failed_trace_id().is_some());
     }
 
     #[cfg(unix)]
@@ -11288,11 +12171,6 @@ mod tests {
                 assert!(receipt.verify_integrity());
 
                 let entries = orchestrator.ledger().entries().to_vec();
-                let head = orchestrator
-                    .ledger()
-                    .evidence_chain_head()
-                    .map(str::to_owned);
-                let attempts = orchestrator.attempt_counter;
                 let sagas = orchestrator.saga_orchestrator.total_count();
                 let recorded = recorder.entries();
                 package.source =
@@ -11319,10 +12197,11 @@ mod tests {
                 ));
                 assert!(!root.path().join("effect.txt").exists());
                 assert_eq!(recorder.entries(), recorded);
-                assert_eq!(orchestrator.attempt_counter, attempts);
                 assert_eq!(orchestrator.execution_count(), 1);
-                assert_eq!(orchestrator.ledger().entries(), entries);
-                assert_eq!(orchestrator.ledger().evidence_chain_head(), head.as_deref());
+                let (refusal, earlier) = orchestrator.ledger().entries().split_last().unwrap();
+                assert_eq!(earlier, entries);
+                assert_eq!(refusal.metadata["outcome"], "refused_while_contained");
+                assert_eq!(refusal.metadata["contained_by_receipt"], receipt.receipt_id);
                 assert_eq!(orchestrator.saga_orchestrator.total_count(), sagas);
                 assert_eq!(
                     orchestrator
@@ -11383,8 +12262,7 @@ mod tests {
             OrchestratorError::Containment(ContainmentError::AlreadyContained { .. })
         ));
         assert!(orchestrator.reserved_execution_context.is_none());
-        assert_eq!(orchestrator.attempt_counter, 0);
-        assert!(orchestrator.ledger().is_empty());
+        assert_eq!(orchestrator.ledger().len(), 1);
     }
 
     fn resolved_entry_for_attempt_test() -> ResolutionOutcome {
@@ -11992,7 +12870,13 @@ mod tests {
                     .is_empty()
             );
             assert!(orchestrator.last_failed_console_output().is_empty());
-            assert!(orchestrator.last_failed_trace_id().is_none());
+            let refusal = orchestrator.ledger().entries().last().unwrap();
+            assert_eq!(
+                orchestrator.last_failed_trace_id(),
+                Some(refusal.trace_id.as_str())
+            );
+            assert_eq!(refusal.decision_type, DecisionType::SecurityAction);
+            assert_eq!(refusal.chosen_action.action_name, "quarantine");
             assert!(orchestrator.module_resolver.is_none());
             // Refusal must occur before opening a journal execution boundary.
             journal.begin_execution().unwrap();
@@ -16464,6 +17348,44 @@ mod tests {
         );
     }
 
+    /// The next run of `package` crosses the CUSUM boundary. A completed run
+    /// carries no evidence that would, so its earlier total is set below zero.
+    fn orchestrator_about_to_cross(
+        config: OrchestratorConfig,
+        package: &ExtensionPackage,
+    ) -> ExecutionOrchestrator {
+        let mut orch = ExecutionOrchestrator::new(config);
+        orch.last_cumulative_llr_by_extension
+            .insert(package.extension_id.clone(), -10_000_000);
+        orch
+    }
+
+    #[test]
+    fn stopping_boundary_does_not_contain_a_benign_run() {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let package = package_with_source("let total = 0; total += 45; total;");
+            let mut orch = orchestrator_about_to_cross(
+                OrchestratorConfig {
+                    force_lane: Some(lane),
+                    ..OrchestratorConfig::default()
+                },
+                &package,
+            );
+            for _ in 0..2 {
+                let result = orch.execute(&package).expect("benign run");
+                let certificate = result.optimal_stopping_certificate.as_ref().unwrap();
+                assert_eq!(certificate.algorithm, "cusum");
+                assert_eq!(result.risk_state, RiskState::Benign);
+                assert_eq!(result.containment_action, ContainmentAction::Allow);
+                assert!(result.containment_receipt.is_none());
+                assert_eq!(
+                    result.evidence_entries[0].chosen_action.action_name,
+                    "allow"
+                );
+            }
+        }
+    }
+
     #[test]
     fn stopping_boundary_guardplane_override_reports_effective_loss() {
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
@@ -16477,23 +17399,10 @@ mod tests {
                 "let total = 0; for (let i = 0; i < 8; i++) {{ total += i; }} {}",
                 package.source
             );
-            // Exercise CUSUM with observed budget pressure, while retaining
-            // an Allow-optimal posterior and the independent property hook.
-            // The granted capability count itself must not advance CUSUM.
-            let measured = ExecutionOrchestrator::new(config.clone())
-                .execute(&package)
-                .expect("measure the actual prefix before hook containment");
-            let budget = measured.instructions_executed + 1;
-            let mut runtime = RuntimeConfig::default();
-            runtime.execution.deterministic_budget = budget;
-            runtime.execution.throughput_budget = budget;
-            runtime.orchestrator.stopping_cusum_threshold_millionths = 100_000;
-            runtime.orchestrator.stopping_cusum_reference_millionths = 100_000;
-            let mut orch = ExecutionOrchestrator::new_with_runtime_config(config, runtime);
+            let mut orch = orchestrator_about_to_cross(config, &package);
             let result = orch
                 .execute(&package)
                 .expect("native guardplane containment");
-            assert!(result.instructions_executed * 10 > budget * 7);
             assert_eq!(result.risk_state, RiskState::Benign);
             assert_eq!(result.action_decision.action, ContainmentAction::Allow);
             assert_eq!(

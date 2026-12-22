@@ -1436,6 +1436,7 @@ fn classify_orchestrator_error(error: &OrchestratorError) -> FailureClass {
         | OrchestratorError::InvalidModuleRoot { .. }
         | OrchestratorError::InvalidModuleConditions { .. }
         | OrchestratorError::EmptyExtensionId
+        | OrchestratorError::PackageRefused(_)
         | OrchestratorError::ProcessSpawnAttempt(_)
         | OrchestratorError::ResolvedEntryRejected { .. }
         | OrchestratorError::PreparedExecutionContextMismatch { .. } => FailureClass::Runtime,

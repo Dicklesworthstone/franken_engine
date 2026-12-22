@@ -995,7 +995,7 @@ fn bonawitz_engine_coordinator_view_and_k_colluder_privacy_probe_n7_and_n25() {
     for n in [7usize, 25] {
         let k = collusion_threshold_k(n) as usize;
         let t = bonawitz_threshold_t(n);
-        assert!(t > k && 2 * t >= n + k + 1);
+        assert!(t > k && 2 * t > n + k);
 
         let fixture =
             BonawitzFixture::new(&format!("privacy-probe-{n}"), n, 6, DEFAULT_FIELD_MODULUS);

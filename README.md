@@ -247,14 +247,14 @@ The orchestrated extension path composes capability, security-epoch, evidence, a
 
 | Surface | Count / size (tracked HEAD, verified 2026-12-18) |
 |---|---|
-| Source modules in `crates/franken-engine/src/` | 648 top-level `.rs` files / 634 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 21,409 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
+| Source modules in `crates/franken-engine/src/` | 651 top-level `.rs` files / 637 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 21,445 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
 | Internal operator binaries in `crates/franken-engine/src/bin/` | 74 `.rs` files in total (the 6 binary targets listed above and 68 other operator tools) |
-| Integration tests in `crates/franken-engine/tests/` | 2,312 top-level `.rs` files (41 are RGC gate tests) |
+| Integration tests in `crates/franken-engine/tests/` | 2,313 top-level `.rs` files (41 are RGC gate tests) |
 | Operator gate scripts in `scripts/run_*.sh` | 300 (RGC, parser, and FRX families plus claim/evidence/build plumbing) |
 | Replay wrappers in `scripts/e2e/*_replay.sh` | 187 (some are exact `<gate>_replay.sh` partners to a `run_<gate>.sh`; the rest cover composite or sub-gate replay shapes) |
 | Architecture / contract docs in `docs/` | 739 top-level files (`*.md` + `*.json` contracts) plus `docs/architecture/`, `docs/adr/`, `docs/plans/`, `docs/planning/` (janitor-relocated root reports: `HASHER_AUDIT_FIXED_LAYOUT_MIGRATION.md`, `REVIEW_SUMMARY.md`), `docs/templates/`, `docs/operator-gates/` |
 | Impossible-by-default demos under `examples/` | 13 impossible-by-default *capabilities* across 24 numbered directories (`01_…` through `26_…`, with gaps at `08_…` and `10_…`). The 13 capabilities are the originally-scoped set; the remaining dirs cover live-runtime variants and integration smokes that sit alongside but are not themselves separate capability claims. |
-| Tracked beads in `.beads/issues.jsonl` | ≈5,359 records (open + closed). The history of closed beads records the reasons for closure. |
+| Tracked beads in `.beads/issues.jsonl` | ≈5,378 records (open + closed). The history of closed beads records the reasons for closure. |
 | Cargo fuzz harnesses | 33 across two trees: 17 in top-level `fuzz/fuzz_targets/` + 16 in `crates/franken-engine/fuzz/fuzz_targets/` |
 | Benchmark suites in `benchmarks/` | `macro/`, `micro/`, `runtime_comparison/` |
 
@@ -523,13 +523,13 @@ What FrankenEngine *is* built to defend against, and what is explicitly out of s
 |---|---|
 | **Adversarial extension code attempting unauthorized hostcalls** | Capability algebra: every hostcall maps to at most one typed `RuntimeCapability`; unknown tags are rejected at the membrane. Selected runtime capability gates are OBSERVED; the end-to-end compile-time TS-to-IR contract is TARGETED. |
 | **Information leakage across confidentiality boundaries** | IFC lattice (`Public < Internal < Confidential < Secret < TopSecret`); join on derived data; declassification only through signed receipts (`bd-dpfvh`). |
-| **Resource exhaustion / DoS by extension** | `aara_resource_certificate.rs` quotas + `resource_escalation_control.rs` deterministic escalation (`bd-g61cl`). Containment funnels into the same guardplane that handles security events. |
+| **Resource exhaustion / DoS by extension** | **Runs by default:** instruction, memory, call-depth and console limits, and `host_io_budget` when a sandbox manifest sets it. An overrun ends the run with an error and a signed record; the guardplane is not involved. **Not connected to a command:** `aara_resource_certificate.rs` quotas, which the orchestrator enforces only when an embedder sets one, and the escalation ladder in `resource_escalation_control.rs` (`bd-g61cl`), which only `examples/13_resource_budget_demo` uses. `bd-rc-2026-12-14-bridge-kbhh6.24` owns connecting budgets. |
 | **Decision tampering / log forgery** | Evidence ledger: Ed25519-signed `EvidenceEntry` records batch-sealed via chained `EvidenceChainReceipt` envelopes and tamper-evident MMR/checkpoint roots (individual `EvidenceEntry` records carry no `prev_hash`); modifying an entry breaks the sealed batch hash and chain verification. |
 | **Replay forgery / out-of-order replay** | Length-prefixed canonical hashing across every variable-length field; randomness transcript captured; `strict` replay aborts on first divergence. |
-| **Promotion-of-unproven-optimizations / phantom promotions** | IDEA-WIZARD-XI promotion controller: eligibility composer (`bd-4j2ck`), transfer guard (`bd-jp4r0`), no-mock replay drill (`bd-xbesa`), demotion rollback receipt (`bd-or2e1`). |
+| **Promotion-of-unproven-optimizations / phantom promotions** | **Not connected to a command.** No `frankenctl` command promotes or demotes an optimization, so there is nothing to forge yet. The gates are library code: eligibility composer (`bd-4j2ck`), transfer guard (`bd-jp4r0`), no-mock replay drill (`bd-xbesa`), demotion rollback receipt (`bd-or2e1`). `bd-rc-1212-ls9oh.13` owns the live path. |
 | **Cross-runtime divergence under same input** | Provisional Test262-derived vectors (the checked-in `es2020-normative` measurement is 3 vectors from `precomputed_observed_results`, not an executed corpus; no Test262 `.js` files are in-tree, and a real run needs an external tc39/test262 checkout via `--suite-path` — `full_suite_claim_allowed=false`, so full-suite conformance is TARGETED), lockstep oracle, byte-level cross-runtime output equivalence in `benchmark-e2e`. |
-| **Adversarial supremacy / worst-case input synthesis** | `adversarial_supremacy_synthesis.rs`, `attack_surface_game_model.rs`, `counterexample_synthesizer.rs`, fault-injection chaos pack. |
-| **Native add-on supply-chain compromise** | `native_addon_membrane.rs` + cohort gate + parity gate; no "trusted native" path. |
+| **Adversarial supremacy / worst-case input synthesis** | Offline analysis, not a runtime defense: `adversarial_supremacy_synthesis.rs` and `attack_surface_game_model.rs` have no caller in a command, and `counterexample_synthesizer.rs` serves law mining. The attack programs that do run against an installed binary are `scripts/e2e/red_team_scenarios_smoke.py`. |
+| **Native add-on supply-chain compromise** | Native add-ons cannot be loaded at all; that is the protection today. `native_addon_membrane.rs`, the cohort gate and the parity gate are library code for a future loader, and no command reaches them. |
 | **Documentation drift / unbacked claims** | Claim-to-Proof Matrix gate: refuses prose whose actual wording state is stronger than `allowed_state`. |
 
 ### Out of scope: what FrankenEngine does NOT promise
@@ -615,7 +615,7 @@ Each step is one-way under the current implementation (`bd-or2e1` demotion-rollb
 
 ### Bayesian posterior
 
-`bayesian_posterior.rs` keeps a calibrated belief distribution over risk states. On each event the posterior updates via Bayes' rule against the policy-declared likelihood model; calibration drift is monitored by the `bayesian_error_recovery.rs` module so a miscalibrated prior fails closed rather than silently mispredicting.
+`bayesian_posterior.rs` keeps a calibrated belief distribution over risk states. On each event the posterior updates via Bayes' rule against the policy-declared likelihood model; nothing in a run watches for calibration drift. `bayesian_error_recovery.rs` implements such a monitor, but only its own tests call it, so a miscalibrated prior mispredicts silently.
 
 ### e-process boundaries
 
@@ -974,7 +974,7 @@ The shipped corpus today targets four distinct attack classes:
 | `prototype_pollution_capability_escape.js` | Capability escape via prototype | Whether mutating `Object.prototype` (or a host object's prototype) can be turned into an authority upgrade. |
 | `shell_command_injection_package_script.js` | Supply-chain shell exec | Whether a package script can reach `child_process.exec` / shell-like dispatch without an explicit `ProcessSpawn` grant. |
 
-The manifests pin the expected verdict (typically `containment: rejected` with a specific `RuntimeCapability` denial reason), so a regression in the capability membrane shows up as a manifest mismatch rather than a silent fail-open.
+Each manifest names the harm the attack does on Node and Bun, what must stop it here (`containment.stopped_by` and `stopped_at`), and the attack step to neutralise. Without that step the same program must finish on all three runtimes; otherwise the refusal says nothing about the attack and the scenario is inconclusive.
 
 ### Why the catalogue is small
 
@@ -1382,21 +1382,21 @@ budget_exceeded
   └── posterior update + e-process check
 ```
 
-The shipped surface is `resource_escalation_control.rs`. Its inputs are an explicit `EscalationInputs` struct (added in `4450dd77`), so the action chosen for an over-budget event is a pure function of (policy, budget kind, observed cost) and not of wall-clock state. That is what lets the demo at `examples/13_resource_budget_demo` show byte-identical results across re-runs.
+**This path is a library design that no command runs** (`bd-rc-2026-12-14-bridge-kbhh6.24` owns connecting it). When a real run exceeds a limit, it ends with an error. The design lives in `resource_escalation_control.rs`. Its inputs are an explicit `EscalationInputs` struct (added in `4450dd77`), so the action chosen for an over-budget event is a pure function of (policy, budget kind, observed cost) and not of wall-clock state. That is what lets the demo at `examples/13_resource_budget_demo` show byte-identical results across re-runs.
 
 ### How these primitives compose
 
-A resource-budget overrun is not a separate-system event. It funnels into the same guardplane that handles security events, the same evidence ledger that records signed decisions, and the same promotion controller that arms safe-mode fallbacks. A runaway extension and a malicious extension follow the same containment ladder, with the same forensic record. There is no "performance escape hatch" that bypasses security.
+The intent is that a resource-budget overrun is not a separate-system event: it should reach the same guardplane that handles security events, so a runaway extension and a malicious one follow the same containment ladder. Today only the evidence ledger is shared. An overrun writes a signed record there and ends the run, without a posterior update, a containment decision or a promotion-controller step.
 
 ---
 
 ## Native Addon Membrane
 
-Node-style native add-ons are the single largest unbounded-authority surface in any practical JavaScript runtime. FrankenEngine treats them as a membrane crossing rather than an integration point.
+Node-style native add-ons are the single largest unbounded-authority surface in any practical JavaScript runtime. FrankenEngine cannot load them today. This section describes library code for treating them as a membrane crossing rather than an integration point; no command reaches it, and no open bead owns connecting it.
 
 ### `native_addon_membrane.rs`
 
-The membrane (~90 KB) enforces:
+The membrane (~90 KB) is written to enforce:
 
 - **Cohort gating** (`native_addon_cohort_gate.rs`): a native add-on can run only inside a declared cohort with an acceptance witness; cohorts are sealed by epoch so a downgrade to a smaller cohort is detectable.
 - **Parity gating** (`native_addon_parity_gate.rs`): the add-on's observable behaviour must parity-match its declared contract against a corpus of inputs before it can be admitted to production.
@@ -1405,13 +1405,13 @@ The membrane (~90 KB) enforces:
 
 ### npm posture
 
-The runtime's npm posture is conservative: the `native_addon_membrane` plus the `npm_compatibility_matrix.rs` gate intentionally refuse to silently bridge an npm-style native add-on into the trust boundary. The April 2026 `feat(engine): interop specimens, npm native-addon posture, PIC config, and tests` commit (`79507294`) made this posture explicit.
+The runtime's npm posture is conservative: it has no loader for npm-style native add-ons, so none can cross the trust boundary. `npm_compatibility_matrix.rs` reports on package cohorts through its own `franken_npm_compatibility_matrix` tool and gates nothing in a run. The April 2026 `feat(engine): interop specimens, npm native-addon posture, PIC config, and tests` commit (`79507294`) made this posture explicit.
 
 ---
 
 ## Shadow Daemon Subsystem
 
-The shadow daemon is the runtime's *recommendation engine* for operator actions: it can preview what an automated mutation would do, but it cannot apply that mutation until adoption gates explicitly promote it. This is the advisory-only posture pinned in [`docs/SHADOW_DAEMON_PROOF_STATE.md`](./docs/SHADOW_DAEMON_PROOF_STATE.md).
+The shadow daemon is a library for *recommending* operator actions: it can preview what an automated mutation would do, but it cannot apply that mutation until adoption gates explicitly promote it. Nothing runs it: no `shadow_*` module is reachable from `frankenctl`, and there is no daemon process (`bd-rc-2026-12-14-bridge-kbhh6.11` owns shadow promotion). This is the advisory-only posture pinned in [`docs/SHADOW_DAEMON_PROOF_STATE.md`](./docs/SHADOW_DAEMON_PROOF_STATE.md).
 
 ### The eight `shadow_*.rs` modules
 
@@ -1431,7 +1431,7 @@ The shadow daemon is the runtime's *recommendation engine* for operator actions:
 The shadow daemon could in principle apply its own recommendations directly. It does not, because:
 
 1. **Adoption requires evidence.** A recommendation is only allowed to mutate production state once the shadow-adoption gates have green-lit it under a specific policy + fault corpus.
-2. **Auditable causation.** When a mutation lands, the operator's audit chain (via `acceptance_ledger.rs`) needs to record who/what authorized it; an unattributed automated mutation is opaque.
+2. **Auditable causation.** When a mutation lands, the operator's audit chain needs to record who/what authorized it (`acceptance_ledger.rs` sketches such a chain but is compiled for tests only); an unattributed automated mutation is opaque.
 3. **Reversibility.** Live mutations need the demotion-rollback infrastructure (`bd-or2e1`) attached; the daemon's promotion path adopts the same shape as the IDEA-WIZARD-XI controller.
 
 The `bd-djejh` series wired `shadow_handoff_contracts.rs` into the cross-repo surfaces so the daemon's output flows through the same channels as human operator decisions, with the same evidence emission.
@@ -1484,14 +1484,14 @@ Two long-tail artifact systems exist for the runtime's promotion lifecycle.
 
 ### `acceptance_ledger.rs`
 
-Append-only signed record of every gate's promotion or demotion event. The ledger is the operator-facing audit chain that survives operator turnover and post-incident rotation. It is the thing you point an auditor at when they ask "show me every time the security posture changed in the last six months."
+**Compiled for tests only; no build contains it and no gate writes to it** (`lib.rs`; `bd-rc-1212-ls9oh.13` owns a live signed ledger). The design is an append-only signed record of every gate's promotion or demotion event: an operator-facing audit chain that survives operator turnover and post-incident rotation, and the thing you would point an auditor at when they ask "show me every time the security posture changed in the last six months."
 
 Properties:
 
 - **Append-only:** no entry mutation, ever. Corrections are new entries with a `supersedes` field.
 - **Signed:** every entry carries the originating operator's Ed25519 signature.
 - **Chained:** content hashes link the chain; one tampered entry invalidates every downstream entry.
-- **Surface:** fed by the gate framework; queryable by `frankenctl runtime diagnostics` and the `/dp/frankentui` operator views.
+- **Surface:** none yet. `frankenctl runtime diagnostics` reads the runtime evidence ledger, not this one.
 
 ### `ga_exit_evidence_package.rs`
 
@@ -1672,12 +1672,12 @@ These seven cover binary checks, compile/run artifacts, strict replay, and diagn
 | `frankenctl version` | Print CLI schema and binary version. |
 | `frankenctl help [COMMAND]` | Top-level help navigation, including nested subcommand help. |
 | `frankenctl compile --input <path> --out <path> [--goal script\|module] [--trace-id …] [--decision-id …] [--policy-id …] [--generated-unix-ns …]` | Parse and lower source into a versioned compile artifact. |
-| `frankenctl run --input <path> --extension-id <id> [--goal …] [--instruction-budget <n>] [--out <path>]` | Execute source through the orchestrator and emit an execution report. Without `--goal`, a `.mjs` or `.mts` input runs as an ES module and a `.cjs` or `.cts` input as a CommonJS module; a `.js` or `.ts` input runs as an ES module when its nearest package.json says `"type": "module"`; anything else as a script. The default instruction budget is the 100,000-instruction containment default; `--instruction-budget` (1 to 10,000,000,000) raises it for ordinary programs, is recorded in the report's `replay_input`, and is reused by `replay run`. |
-| `frankenctl check <file> [--goal script\|module] [--format human\|json] [--out <dir>]` | Static authority footprint for one file: minimal required capabilities + ambient-authority/IFC findings (`FE-CAP-0001/0002/0003`). |
+| `frankenctl run --input <path> --extension-id <id> [--goal …] [--instruction-budget <n>] [--out <path>]` | Execute source through the orchestrator and emit an execution report. Without `--goal`, the input runs as Node runs it: a `.mjs` or `.mts` file as an ES module, a `.cjs` or `.cts` file as a CommonJS module, and a `.js` or `.ts` file as the `"type"` in its nearest package.json says. If that names no type, a `.js` or `.ts` file is CommonJS, or an ES module if it has `import` or `export` statements. A file with any other name is a script. The default instruction budget is the 100,000-instruction containment default; `--instruction-budget` (1 to 10,000,000,000) raises it for ordinary programs, is recorded in the report's `replay_input`, and is reused by `replay run`. `--package` runs only an extension that a trusted publisher signed and nobody has revoked, with no more capabilities than it declares; `frankenctl package keygen\|trust\|sign\|revoke` makes the files, and `frankenctl quarantine` refuses a program from then on. `--calls <calls.jsonl\|->` keeps the program loaded and calls its exports, one JSON line per call and per answer; state lasts between calls, each call has its own budget, and `replay run` repeats the whole session. |
+| `frankenctl check <file> [--goal script\|module] [--format human\|json] [--out <dir>]` | Static authority footprint for one file: minimal required capabilities + ambient-authority, IFC and policy findings (`FE-CAP-0001` to `0004`). Without `--goal`, the file is read as `run` reads it. |
 | `frankenctl onboard <pkg-dir\|entry> [--root <dir>] [--goal module\|script] [--format human\|json] [--out <dir>]` | Package-level capability/IFC intake: manifest, least-authority capability profile, denied-ambient list, IFC inventory, per-compatibility-mode resolution. |
 | `frankenctl diff-behavior <before-pkg\|entry> <after-pkg\|entry> [--format human\|json] [--out <dir>]` | Supply-chain behavioral delta over two package or file authority/IFC intake reports. |
 | `frankenctl evidence init --producer-id <id> --key-out <private.seed> --trust-out <public.json> [--epoch <u64>]` | Initialize an Ed25519 runtime signing seed and pinned public trust snapshot for authenticated replay. |
-| `frankenctl agent-sandbox --manifest <manifest.json> --input <generated.js> [--goal script\|module] [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <dir>] [--out <report.json>]` | Execute agent-generated source under manifest-declared tool authority and emit a signed containment/certificate bundle. |
+| `frankenctl agent-sandbox --manifest <manifest.json> --input <generated.js> [--goal script\|module] [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <dir>] [--out <report.json>]` | Execute agent-generated source under manifest-declared tool authority and emit a signed containment/certificate bundle. `frankenctl approval init\|show\|sign` lets an operator approve one network request that information-flow control refused. |
 | `frankenctl explain <bundle.json> [--format summary\|json] [--out <path>] [--emit-bundle <dir>]` | Render causal decision explanations, evidence graphs, and counterfactual replay summaries from an explainability bundle. |
 | `frankenctl claims explain <FE-CLAIM-NNN> [--format human\|json] [--out <path>]` | Inspect a claim-to-proof matrix entry's posture, evidence links, and freshness tier without mutating evidence. |
 | `frankenctl doctor --input <runtime_input.json> [--summary] [--out-dir …] [--workload-id …] [--package-name …] [--target-platform …] [--signals …] [--advisories …] [--redact-key …] …` | Analyze runtime diagnostics input and emit operator artifacts. |
@@ -1718,7 +1718,7 @@ information-flow algebra onto static source *without running it*, so an operator
 can see what authority a file or package would need before granting any. They
 share the runtime's lowering pipeline, so each emitted finding is one the runtime
 enforcer makes identically (`confidence = "definite"`), and anything the pipeline
-cannot lower is surfaced fail-closed rather than silently passed.
+cannot lower is surfaced fail-closed rather than silently passed. Not reported: code generation reached through a variable or a property name computed at run time; the runtime checks those calls.
 
 **When to use it.** Reviewing a single extension file (`check`) or intaking a whole
 package before granting it authority (`onboard`).
@@ -1806,7 +1806,7 @@ Without an allowlist, the existing `acknowledge_unfiltered_network: true` opt-in
 uses the public-Internet-only destination filter. An allowlist takes precedence
 over that legacy flag, so approving a local service does not approve other
 private destinations or the public Internet. The manifest, including its
-allowlist, remains part of the signed replay input; replay uses recorded I/O.<br><br>The `report` section and the error text are what an agent framework reads. If the program's result or uncaught error is labelled above `internal`, they show the label in place of the text, without a digest. The `replay` and `replay_input` sections are the operator's record and hold the exact values, including the bytes of every file read, because strict replay compares them; do not forward them to the agent.
+allowlist, remains part of the signed replay input; replay uses recorded I/O.<br><br>The `report` section and the error text are what an agent framework reads. If the program's result or uncaught error is labelled above `internal`, they show the label in place of the text, without a digest. The `replay` and `replay_input` sections are the operator's record and hold the exact values, including the bytes of every file read, because strict replay compares them; do not forward them to the agent.<br><br>A request that carries file contents or secrets, or that the program sends after branching on them, is refused. An operator can approve one such request: `--egress-request-out pending.json` saves the refused request, `frankenctl approval sign` approves its exact method, URL, headers and body for one extension, a limited time and a number of uses, and `--egress-approval approval.json` lets the next run send it. A changed byte, another destination, a redirect or a spent approval is still refused. If the program branched on protected data first, the operator must accept that by name (`--accept-steering-by`), because whether and when it sends can reveal that data. Keep the approval, the egress key and the saved request outside `host_io_root`; uses are counted beside the approval file, so a copy elsewhere has its own count. `frankenctl approval --help` lists the steps. File writes cannot be approved, and neither can flows that are refused at compile time (`bd-rc-2026-12-14-bridge-kbhh6.65`; check an installed binary with `scripts/e2e/egress_approval_smoke.py`).<br><br>What the network answers counts as internal, so by default a program cannot let one answer decide its next request. If a service answers only public data, name it in the manifest: `"public_network_origins": ["https://api.example.com"]`. A name needs https; a numeric address may use http and must be in the allowlist if there is one.
 
 Sandbox manifests can also bound cumulative host work for one execution:
 
@@ -4906,7 +4906,7 @@ compilation and a script run can share source bytes while the executable
 module hashes differ.
 
 ```bash
-./target/release/frankenctl run --input "$work/total.js" --extension-id total-demo \
+./target/release/frankenctl run --goal script --input "$work/total.js" --extension-id total-demo \
   --out "$work/run.json" |
   jq -e '(.console_output | map(.message)) == ["42"]'
 

@@ -438,3 +438,39 @@ fn check_default_module_policy_uses_run_module_grants() {
     assert!(grants.iter().any(|capability| capability == "Console"));
     assert!(!grants.iter().any(|capability| capability == "EnvRead"));
 }
+
+/// Without --goal, `check` must read a file as `run` will, or its answer is
+/// about a different program (kbhh6.3).
+#[test]
+fn check_reads_a_file_with_the_goal_that_run_uses() {
+    let dir = tempdir().expect("tempdir");
+    let cases = [
+        ("entry.mjs", "export const answer = 42;\n", "module", true),
+        ("entry.cjs", "module.exports = 42;\n", "script", true),
+        ("entry.js", "module.exports = 42;\n", "script", true),
+        ("syntax.js", "export const answer = 42;\n", "module", true),
+        ("page.jsm", "globalThis.answer = 42;\n", "script", false),
+    ];
+    for (name, source, goal, loads_modules) in cases {
+        let file = dir.path().join(name);
+        fs::write(&file, source).expect("write program");
+        let file = file.to_str().unwrap();
+        let output = run_check(&[file, "--format", "json"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stdout_of(&output));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["parse_goal"], goal, "{name}");
+        let grants = report["capability_policy"]["granted_capabilities"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            grants.iter().any(|capability| capability == "ModuleLoad"),
+            loads_modules,
+            "{name}"
+        );
+        let ran = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["run", "--input", file, "--extension-id", "goal"])
+            .output()
+            .expect("frankenctl run should execute");
+        assert_eq!(ran.status.code(), Some(0), "{name}");
+    }
+}

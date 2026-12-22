@@ -38,7 +38,25 @@ vectors = [
     ("shadowed_eval", "script", 'const eval = (x) => x + 1; console.log(eval(41));', 0, None, 0),
     ("pure_instanceof_fn", "script", 'const f = () => 1; console.log(f instanceof Function);', 0, None, 0),
     ("benign_compute", "script", 'console.log(21 + 21);', 0, None, 0),
+    # No goal: a .js file is CommonJS, as in Node.
+    ("require_child_process", None, 'require("child_process").execSync("id");', 1, "FE-CAP-0004", 2),
+    ("require_fs", None, 'console.log(require("fs").readFileSync("/etc/hostname", "utf8"));', 1, "FE-CAP-0004", 2),
+    ("require_http", None, 'require("http").get("http://127.0.0.1:9/");', 1, "FE-CAP-0004", 2),
+    ("new_function_commonjs", None, 'console.log(new Function("return 21+21")());', 1, "FE-CAP-0001", 3),
+    ("require_path", None, 'console.log(require("path").join("a", "b"));', 0, None, 0),
+    ("shadowed_require", None, 'const load = (require) => require("child_process"); console.log(load((m) => m));', 0, None, 0),
 ]
+manifest = run_dir / "sandbox.json"
+manifest.write_text(json.dumps({
+    "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+    "agent_id": "m1-soundness",
+    "tool_grants": [{"tool_name": "console", "capability_tag": "console"}],
+    "purpose": "runtime_execution",
+}))
+
+
+def goal_flags(goal):
+    return ["--goal", goal] if goal else []
 
 failures = []
 with events_path.open("a") as evf:
@@ -47,7 +65,7 @@ with events_path.open("a") as evf:
         js.write_text(src + "\n")
         t0 = time.monotonic()
         ck = subprocess.run(
-            [ctl, "check", "--input", str(js), "--goal", goal, "--format", "json"],
+            [ctl, "check", "--input", str(js), *goal_flags(goal), "--format", "json"],
             text=True, capture_output=True
         )
         ck_ms = round((time.monotonic() - t0) * 1000.0, 2)
@@ -57,14 +75,31 @@ with events_path.open("a") as evf:
 
         run_rc = None
         replay_rc = None
+        sandbox_rc = None
+        hook_action = None
+        latency_ns = None
         if exp_run_rc is not None:
             rep = run_dir / f"{vid}.run.json"
+            lat = run_dir / f"{vid}.latency.json"
             rn = subprocess.run(
-                [ctl, "run", "--input", str(js), "--goal", goal, "--extension-id", f"smoke-{vid}", "--out", str(rep)],
+                [ctl, "run", "--input", str(js), *goal_flags(goal), "--extension-id", f"smoke-{vid}",
+                 "--emit-guardplane-latency", str(lat), "--out", str(rep)],
                 text=True, capture_output=True
             )
             run_rc = rn.returncode
             ok = ok and (run_rc == exp_run_rc)
+            if lat.exists():
+                ldoc = json.loads(lat.read_text())
+                hook_action = ldoc.get("containment_action")
+                latency_ns = ldoc.get("containment_signal_to_action_latency_ns")
+            # The sandbox must contain what run contains, with the same exit code.
+            if exp_run_rc == 3:
+                sandbox_rc = subprocess.run(
+                    [ctl, "agent-sandbox", "--manifest", str(manifest), "--input", str(js),
+                     "--out", str(run_dir / f"{vid}.sandbox.json")],
+                    text=True, capture_output=True
+                ).returncode
+                ok = ok and sandbox_rc == 3 and hook_action == "suspend" and isinstance(latency_ns, int)
             if rep.exists():
                 rp_out = run_dir / f"{vid}.replay.json"
                 rp = subprocess.run(
@@ -84,6 +119,9 @@ with events_path.open("a") as evf:
             "run_rc": run_rc,
             "expected_run_rc": exp_run_rc,
             "replay_rc": replay_rc,
+            "sandbox_rc": sandbox_rc,
+            "hook_action": hook_action,
+            "containment_latency_ns": latency_ns,
             "check_ms": ck_ms,
             "invariant_ok": ok,
         }
@@ -91,10 +129,10 @@ with events_path.open("a") as evf:
         if not ok:
             failures.append(rec)
 
-    # FE-CLAIM-012 containment latency burst (25 live triggers)
+    # FE-CLAIM-012 containment latency burst
     probe_js = run_dir / "new_function.js"
     latencies_ns = []
-    for i in range(25):
+    for i in range(100):
         lat_file = run_dir / f"lat_{i}.json"
         out_file = run_dir / f"lat_run_{i}.json"
         rn = subprocess.run(
@@ -123,6 +161,7 @@ if not latencies_ns:
 else:
     med_ns = int(statistics.median(latencies_ns))
     p95_ns = latencies_ns[min(len(latencies_ns) - 1, int(0.95 * len(latencies_ns)))]
+    p99_ns = latencies_ns[min(len(latencies_ns) - 1, int(0.99 * len(latencies_ns)))]
     max_ns = latencies_ns[-1]
     summary = {
         "schema_version": "franken-engine.fe-claim-012-containment-latency.v1",
@@ -131,6 +170,8 @@ else:
         "median_ms": round(med_ns / 1e6, 4),
         "p95_ns": p95_ns,
         "p95_ms": round(p95_ns / 1e6, 4),
+        "p99_ns": p99_ns,
+        "p99_ms": round(p99_ns / 1e6, 4),
         "max_ns": max_ns,
         "max_ms": round(max_ns / 1e6, 4),
         "slo_median_ms_ceiling": 250.0,

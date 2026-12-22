@@ -2276,12 +2276,13 @@ impl InterpreterCore {
         let result = match (state.completion, error) {
             (StreamPipelineCompletion::Callback(callback), error) => {
                 let arguments = error.map_or_else(Vec::new, |error| vec![error]);
-                self.invoke_inline_method_call_with_argument_label(
+                self.invoke_callback(
                     Some(module),
                     callback,
                     Value::Undefined,
                     arguments,
                     Some(settlement_label),
+                    CallbackResult::Unused,
                 )
                 .map(|_| ())
             }
@@ -11027,6 +11028,7 @@ impl InterpreterCore {
         // only come into existence during execution, and any caller mutation
         // between runs routes through the non-repeat fresh-seed path.
         self.iterators.clear();
+        self.for_in_iterators.clear();
         for object_id in self
             .mapped_argument_bindings
             .keys()
@@ -11122,7 +11124,7 @@ impl InterpreterCore {
             && !self.top_level_await_resumption_contexts.is_empty()
             && self.continue_module_checkpoint(Some(module))?
         {
-            return self.run_event_loop_until_idle_with_module(Some(module));
+            return self.run_loaded_program(module);
         }
         // Writable completion callbacks occupy Node's internal stream-tick
         // checkpoint ahead of Promise/nextTick work and Immediate macrotasks.
@@ -11133,7 +11135,28 @@ impl InterpreterCore {
         // The end of the entry's first tick: a rejection nothing handled by
         // now fails the program before any timer runs, as in Node.
         self.raise_unhandled_rejection()?;
-        self.run_event_loop_until_idle_with_module(Some(module))
+        self.run_loaded_program(module)
+    }
+
+    /// Run what the entry left to do, or serve a host that calls its exports.
+    fn run_loaded_program(&mut self, module: &Ir3Module) -> Result<(), InterpreterError> {
+        if self.export_calls.is_none() {
+            return self.run_event_loop_until_idle_with_module(Some(module));
+        }
+        // The host calls as soon as the entry is evaluated. Timers the entry
+        // started go on during calls that wait.
+        self.run_event_loop_until(Some(module), |core| {
+            core.top_level_await_resumption_contexts.is_empty()
+        })?;
+        let evaluated = self.top_level_await_resumption_contexts.is_empty()
+            && self
+                .top_level_await_outcome
+                .as_ref()
+                .is_none_or(Result::is_ok);
+        if evaluated {
+            self.serve_export_calls(module)?;
+        }
+        Ok(())
     }
 
     pub(super) fn run_top_level_execution(
@@ -16348,6 +16371,16 @@ impl InterpreterCore {
                 "parse",
                 Value::BuiltinFunction(BuiltinFunction::static_hostcall("builtin:UrlParse")),
             ),
+            (
+                "resolve",
+                Value::BuiltinFunction(BuiltinFunction::static_hostcall("builtin:UrlResolve")),
+            ),
+            (
+                "resolveObject",
+                Value::BuiltinFunction(BuiltinFunction::static_hostcall(
+                    "builtin:UrlResolveObject",
+                )),
+            ),
         ])?;
         self.mutate_builtin_prototypes(|prototypes| {
             prototypes.insert(URL_MODULE_KEY.to_string(), object);
@@ -16736,6 +16769,8 @@ impl InterpreterCore {
             | NativeBuiltinModule::Readline
             | NativeBuiltinModule::ReadlinePromises
             | NativeBuiltinModule::AsyncHooks
+            | NativeBuiltinModule::Tty
+            | NativeBuiltinModule::Punycode
             | NativeBuiltinModule::DiagnosticsChannel => {
                 self.source_builtin_module(module, native, import_bound)
             }
@@ -16958,6 +16993,8 @@ impl InterpreterCore {
                 "urlToHttpOptions",
                 "format",
                 "parse",
+                "resolve",
+                "resolveObject",
             ],
             NativeBuiltinModule::Timers => Self::timer_global_kinds()
                 .into_iter()
@@ -17063,6 +17100,15 @@ impl InterpreterCore {
                 vec!["Interface", "createInterface", "Readline"]
             }
             NativeBuiltinModule::AsyncHooks => vec!["AsyncLocalStorage"],
+            NativeBuiltinModule::Tty => vec!["isatty", "ReadStream", "WriteStream"],
+            NativeBuiltinModule::Punycode => vec![
+                "version",
+                "ucs2",
+                "decode",
+                "encode",
+                "toASCII",
+                "toUnicode",
+            ],
             NativeBuiltinModule::DiagnosticsChannel => vec![
                 "channel",
                 "hasSubscribers",
@@ -17906,6 +17952,8 @@ impl InterpreterCore {
                 "\0franken-engine/native-diagnostics_channel/esm"
             }
             NativeBuiltinModule::AsyncHooks => "\0franken-engine/native-async_hooks/esm",
+            NativeBuiltinModule::Tty => "\0franken-engine/native-tty/esm",
+            NativeBuiltinModule::Punycode => "\0franken-engine/native-punycode/esm",
         }
     }
 
@@ -18520,6 +18568,16 @@ impl InterpreterCore {
             NativeBuiltinModule::AsyncHooks => (
                 NativeBuiltinModule::AsyncHooks,
                 "\0franken-engine/native-async_hooks",
+                None,
+            ),
+            NativeBuiltinModule::Tty => (
+                NativeBuiltinModule::Tty,
+                "\0franken-engine/native-tty",
+                None,
+            ),
+            NativeBuiltinModule::Punycode => (
+                NativeBuiltinModule::Punycode,
+                "\0franken-engine/native-punycode",
                 None,
             ),
             _ => {

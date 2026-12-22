@@ -681,7 +681,7 @@ impl InterpreterCore {
     /// work can finish without entering the bytecode dispatch loop. Poll the
     /// same live authority before taking ownership of each queued job so a
     /// cancelled execution cannot settle more promises or invoke callbacks.
-    fn check_event_job_cancellation(&mut self) -> Result<(), InterpreterError> {
+    pub(super) fn check_event_job_cancellation(&mut self) -> Result<(), InterpreterError> {
         if self
             .config
             .cancellation_token
@@ -718,6 +718,16 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
     ) -> Result<(), InterpreterError> {
+        self.run_event_loop_until(module, |_| false)
+    }
+
+    /// Run event-loop turns until `done` holds between two of them, or nothing
+    /// is left to do.
+    pub(super) fn run_event_loop_until(
+        &mut self,
+        module: Option<&Ir3Module>,
+        done: impl Fn(&Self) -> bool,
+    ) -> Result<(), InterpreterError> {
         // bd-9vouw.58: a run gets as many event-loop turns as instructions
         // (at least the historical 10,000), so the operator's
         // --instruction-budget bounds timer-driven work as it bounds straight
@@ -725,13 +735,24 @@ impl InterpreterCore {
         // so turns keep their own bound. A fixed 10,000 failed 10,001
         // setTimeout callbacks that Node runs, as an internal invariant
         // violation.
-        let max_turns = self.config.instruction_budget.max(10_000);
+        let allowance = if self.export_calls.is_some() {
+            // The budget is counted from the start of the instance.
+            self.config
+                .instruction_budget
+                .saturating_sub(self.instructions_executed)
+        } else {
+            self.config.instruction_budget
+        };
+        let max_turns = allowance.max(10_000);
         let mut turns: u64 = 0;
         let mut import_batch_end = None;
 
         while (self.event_loop.has_pending_work() || !self.next_tick_queue.is_empty())
             && turns < max_turns
         {
+            if done(self) {
+                return Ok(());
+            }
             self.check_event_job_cancellation()?;
             // bd-suwvw: unref'd timers do not keep the loop alive. When every
             // remaining macrotask is an unref'd (or cancelled) timer and no
@@ -977,9 +998,10 @@ impl InterpreterCore {
         handler: crate::closure_model::ClosureHandle,
         arguments: Vec<Value>,
         task_label: Label,
+        result: CallbackResult,
     ) -> Result<(Value, Label), InterpreterError> {
         let callee = self.promise_reaction_callee(handler)?;
-        self.execute_promise_reaction_callee(module, callee, arguments, task_label)
+        self.execute_promise_reaction_callee(module, callee, arguments, task_label, result)
     }
 
     pub(super) fn execute_promise_reaction_callee(
@@ -988,6 +1010,7 @@ impl InterpreterCore {
         callee: Value,
         arguments: Vec<Value>,
         task_label: Label,
+        result: CallbackResult,
     ) -> Result<(Value, Label), InterpreterError> {
         let module = module.ok_or_else(|| InterpreterError::TypeError {
             expected: "module-backed Promise reaction handler dispatch".to_string(),
@@ -997,12 +1020,13 @@ impl InterpreterCore {
         // value-dependent on the delivered argument. Run the whole isolated
         // callback under the queued task label so ignored arguments cannot
         // make side effects, hostcalls, or nested Promise work appear Public.
-        let result = self.invoke_inline_method_call_with_argument_label(
+        let result = self.invoke_callback(
             Some(module),
             callee,
             Value::Undefined,
             arguments,
             Some(task_label),
+            result,
         );
         match &result {
             Ok(_) => self.push_component_event(
@@ -1553,12 +1577,13 @@ impl InterpreterCore {
                 got: "missing module context".to_string(),
             })?;
             let previous = self.enter_job_frame(task.async_frame);
-            let result = self.invoke_inline_method_call_with_argument_label(
+            let result = self.invoke_callback(
                 Some(module),
                 task.callback,
                 Value::Undefined,
                 task.args,
                 Some(task.label),
+                CallbackResult::Unused,
             );
             self.leave_job_frame(previous);
             result?;
@@ -1794,6 +1819,7 @@ impl InterpreterCore {
                                     handler,
                                     vec![argument],
                                     task_label.clone(),
+                                    CallbackResult::Settles,
                                 )
                             }) {
                                 // The chain result is resolved with the
@@ -1854,6 +1880,7 @@ impl InterpreterCore {
                                 *handler,
                                 Vec::new(),
                                 task_label.clone(),
+                                CallbackResult::Unused,
                             )
                         })?;
                     }
@@ -1975,12 +2002,13 @@ impl InterpreterCore {
                         let reject_fn = self
                             .make_promise_capability(BuiltinFunctionKind::PromiseReject, *promise);
                         let then_callee = self.promise_reaction_callee(*then_handler)?;
-                        let invocation = self.invoke_inline_method_call_with_argument_label(
+                        let invocation = self.invoke_callback(
                             module,
                             then_callee,
                             thenable_value,
                             vec![resolve_fn, reject_fn],
                             Some(task_label.clone()),
+                            CallbackResult::Unused,
                         );
                         if let Err(err) = invocation {
                             // ES 25.6.1.3.1 step 3: if calling `then` throws,
@@ -2078,12 +2106,13 @@ impl InterpreterCore {
             // The invocation pins its callee and full argument vector. No
             // other values are held by this dispatch frame after transfer.
             Some(module) => self.with_event_job_gc_request(Vec::new(), |core| {
-                core.invoke_inline_method_call_with_argument_label(
+                core.invoke_callback(
                     Some(module),
                     callee,
                     Value::Undefined,
                     callback_args,
                     Some(macrotask.label.clone()),
+                    CallbackResult::Unused,
                 )
                 .map(|_| ())
             }),
@@ -2229,12 +2258,13 @@ impl InterpreterCore {
                         }
                         match module {
                             Some(module) => self
-                                .invoke_inline_method_call_with_argument_label(
+                                .invoke_callback(
                                     Some(module),
                                     Value::Closure(closure_id),
                                     Value::Undefined,
                                     Vec::new(),
                                     Some(macrotask.label.clone()),
+                                    CallbackResult::Unused,
                                 )
                                 .map(|_| ()),
                             None => Ok(()),
@@ -2315,22 +2345,24 @@ impl InterpreterCore {
             // call (bd-9vouw.77). Elsewhere a caller may hold unpinned values.
             Some(module) if self.gc_in_event_loop_phase() => self
                 .with_gc_nested_request(Vec::new(), |this| {
-                    this.invoke_inline_method_call_with_argument_label(
+                    this.invoke_callback(
                         Some(module),
                         callback,
                         Value::Undefined,
                         args,
                         Some(label),
+                        CallbackResult::Unused,
                     )
                 })
                 .map(|(value, _)| value),
             Some(module) => self
-                .invoke_inline_method_call_with_argument_label(
+                .invoke_callback(
                     Some(module),
                     callback,
                     Value::Undefined,
                     args,
                     Some(label),
+                    CallbackResult::Unused,
                 )
                 .map(|(value, _)| value),
             None => {
@@ -16853,6 +16885,33 @@ impl InterpreterCore {
         )
     }
 
+    /// Run a callback whose result the caller treats as `result` says. Without
+    /// it, the current instruction decides, and an event-loop job has none.
+    pub(super) fn invoke_callback(
+        &mut self,
+        module: Option<&Ir3Module>,
+        callee: Value,
+        receiver: Value,
+        arguments: impl AsRef<[Value]> + Into<Vec<Value>>,
+        argument_label: Option<Label>,
+        result: CallbackResult,
+    ) -> Result<(Value, Label), InterpreterError> {
+        self.preflight_inline_method_call_with_argument_label(
+            module,
+            &callee,
+            arguments.as_ref().len(),
+            argument_label.as_ref(),
+        )?;
+        self.invoke_callback_preflighted(
+            module,
+            callee,
+            receiver,
+            arguments,
+            argument_label,
+            result,
+        )
+    }
+
     pub(super) fn invoke_inline_method_call_with_argument_label_preflighted(
         &mut self,
         module: Option<&Ir3Module>,
@@ -16861,11 +16920,30 @@ impl InterpreterCore {
         arguments: impl AsRef<[Value]> + Into<Vec<Value>>,
         argument_label: Option<Label>,
     ) -> Result<(Value, Label), InterpreterError> {
+        self.invoke_callback_preflighted(
+            module,
+            callee,
+            receiver,
+            arguments,
+            argument_label,
+            CallbackResult::ByInstruction,
+        )
+    }
+
+    pub(super) fn invoke_callback_preflighted(
+        &mut self,
+        module: Option<&Ir3Module>,
+        callee: Value,
+        receiver: Value,
+        arguments: impl AsRef<[Value]> + Into<Vec<Value>>,
+        argument_label: Option<Label>,
+        result: CallbackResult,
+    ) -> Result<(Value, Label), InterpreterError> {
         if let Some(module) = module {
             // An explicit aggregate opens a new observation context.
             // Only reuse an already Public context when isolation will
             // also preserve the caller's pending Public result.
-            let result = match argument_label.as_ref() {
+            let fast = match argument_label.as_ref() {
                 None => {
                     self.try_fast_public_callback(module, &callee, &receiver, arguments.as_ref())
                 }
@@ -16877,20 +16955,21 @@ impl InterpreterCore {
                 ),
                 Some(_) => None,
             };
-            if let Some(value) = result {
+            if let Some(value) = fast {
                 return Ok((value, Label::Public));
             }
         }
         // Array iteration supplies fixed-size argument arrays. Move them
         // into a vector only when entering an actual nested call. Dynamic
         // callers already own a Vec and pass it through unchanged.
-        self.invoke_inline_method_call_with_labels_preflighted(
+        self.run_labeled_callback(
             module,
             callee,
             receiver,
             arguments.into(),
             argument_label,
             None,
+            result,
         )
     }
 
@@ -16902,6 +16981,30 @@ impl InterpreterCore {
         arguments: Vec<Value>,
         argument_label: Option<Label>,
         call_labels: Option<IsolatedCallLabels>,
+    ) -> Result<(Value, Label), InterpreterError> {
+        self.run_labeled_callback(
+            module,
+            callee,
+            receiver,
+            arguments,
+            argument_label,
+            call_labels,
+            CallbackResult::ByInstruction,
+        )
+    }
+
+    /// One callback. The run label is raised by whatever entering it, or using
+    /// its result, gives away.
+    #[allow(clippy::too_many_arguments)]
+    fn run_labeled_callback(
+        &mut self,
+        module: Option<&Ir3Module>,
+        callee: Value,
+        receiver: Value,
+        arguments: Vec<Value>,
+        argument_label: Option<Label>,
+        call_labels: Option<IsolatedCallLabels>,
+        result: CallbackResult,
     ) -> Result<(Value, Label), InterpreterError> {
         if let Some(module) = module {
             self.raise_for_guest_entry(module, &callee)?;
@@ -16915,7 +17018,7 @@ impl InterpreterCore {
             call_labels,
         )?;
         if let Some(module) = module {
-            self.raise_for_callback_result(module, &value, &label)?;
+            self.raise_for_callback_result(module, &value, &label, result)?;
         }
         Ok((value, label))
     }
@@ -17690,7 +17793,7 @@ impl InterpreterCore {
             explicit_new_target,
         )?;
         if let Some(module) = module {
-            self.raise_for_callback_result(module, &value, &label)?;
+            self.raise_for_callback_result(module, &value, &label, CallbackResult::ByInstruction)?;
         }
         Ok((value, label))
     }

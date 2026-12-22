@@ -1068,6 +1068,34 @@ fn frankenctl_cli_two_pass_bundle_is_byte_identical_replayable_and_third_party_v
         );
     }
 
+    // A contract may name the input by a relative path. A module run makes the
+    // input absolute, and the contract then named another file (bd-9vouw.541).
+    for file_name in ["honest_agent.js", "honest_agent.mjs"] {
+        std::fs::write(temp.path().join(file_name), SOURCE).expect("write js");
+        contract.input_bindings[0].path = Some(file_name.to_string());
+        std::fs::write(
+            temp.path().join("relative.json"),
+            serde_json::to_vec_pretty(&contract).expect("contract json"),
+        )
+        .expect("write contract");
+        let out = Command::new(bin)
+            .current_dir(temp.path())
+            .args(["run", "--input", file_name, "--extension-id", EXTENSION_ID])
+            .args([
+                "--data-contract",
+                "relative.json",
+                "--out",
+                "relative.report.json",
+            ])
+            .output()
+            .expect("run frankenctl run");
+        assert!(
+            out.status.success(),
+            "{file_name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     // 2. Non-self-fed strict replay via `frankenctl replay run` against the
     //    pinned trust snapshot must succeed with zero divergences.
     let replay_report = temp.path().join("replay_report.json");

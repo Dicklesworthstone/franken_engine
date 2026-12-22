@@ -311,11 +311,11 @@ fn kk_17_multiple_operator_overrides_preserve_ordered_audit_trail() {
         .unwrap();
     assert!(det.should_terminate());
 
-    det.override_saturation("op-1", "first check", &hash_hex("t1"), 20_000)
+    det.override_saturation("op-1", "first check", hash_hex("t1"), 20_000)
         .unwrap();
     det.observe_round(&obs(2, AttackClass::PromptInjection, 600, 5_000, "ov2"))
         .unwrap();
-    det.override_saturation("op-2", "second check", &hash_hex("t2"), 30_000)
+    det.override_saturation("op-2", "second check", hash_hex("t2"), 30_000)
         .unwrap();
 
     let (sk, vk) = generate_keypair_from_seed(&[99; 32]);
@@ -363,12 +363,14 @@ fn kk_19_receipt_serde_roundtrip_preserves_verification() {
 #[test]
 fn kk_20_track_u_campaign_terminates_gracefully_on_noise_floor_saturation() {
     let (sk, vk) = generate_keypair_from_seed(&[77; 32]);
-    let mut base_campaign = CampaignConfig::default();
-    base_campaign.campaign_label = "kk-u-hardened".to_string();
-    base_campaign.max_candidates_per_strategy = 2;
-    base_campaign.max_mutations_per_base = 1;
-    base_campaign.include_obfuscation = false;
-    base_campaign.promotion_trials = 2;
+    let base_campaign = CampaignConfig {
+        campaign_label: "kk-u-hardened".to_string(),
+        max_candidates_per_strategy: 2,
+        max_mutations_per_base: 1,
+        include_obfuscation: false,
+        promotion_trials: 2,
+        ..CampaignConfig::default()
+    };
 
     let campaign_cfg = CapacityBoundedCampaignConfig {
         base_campaign,
@@ -408,12 +410,14 @@ fn kk_20_track_u_campaign_terminates_gracefully_on_noise_floor_saturation() {
 #[test]
 fn kk_21_track_u_campaign_terminates_on_kl_budget_exhaustion() {
     let (sk, vk) = generate_keypair_from_seed(&[88; 32]);
-    let mut base_campaign = CampaignConfig::default();
-    base_campaign.campaign_label = "kk-u-budget".to_string();
-    base_campaign.max_candidates_per_strategy = 2;
-    base_campaign.max_mutations_per_base = 1;
-    base_campaign.include_obfuscation = false;
-    base_campaign.promotion_trials = 1;
+    let base_campaign = CampaignConfig {
+        campaign_label: "kk-u-budget".to_string(),
+        max_candidates_per_strategy: 2,
+        max_mutations_per_base: 1,
+        include_obfuscation: false,
+        promotion_trials: 1,
+        ..CampaignConfig::default()
+    };
 
     let mut budget = KLBudget::try_new("b-tight", 100_000, 20_000).unwrap();
     budget
@@ -449,12 +453,14 @@ fn kk_21_track_u_campaign_terminates_on_kl_budget_exhaustion() {
 #[test]
 fn kk_22_track_u_campaign_is_byte_deterministic_across_replays() {
     let (sk, _) = generate_keypair_from_seed(&[66; 32]);
-    let mut base_campaign = CampaignConfig::default();
-    base_campaign.campaign_label = "kk-u-det".to_string();
-    base_campaign.max_candidates_per_strategy = 1;
-    base_campaign.max_mutations_per_base = 1;
-    base_campaign.include_obfuscation = false;
-    base_campaign.promotion_trials = 1;
+    let base_campaign = CampaignConfig {
+        campaign_label: "kk-u-det".to_string(),
+        max_candidates_per_strategy: 1,
+        max_mutations_per_base: 1,
+        include_obfuscation: false,
+        promotion_trials: 1,
+        ..CampaignConfig::default()
+    };
 
     let cfg = CapacityBoundedCampaignConfig {
         base_campaign,
@@ -619,7 +625,7 @@ fn kk_28_report_surfaces_operator_override_status_and_summary() {
     det.override_saturation(
         "oncall-eng",
         "recalibrating bounds",
-        &hash_hex("auth"),
+        hash_hex("auth"),
         15_000,
     )
     .unwrap();

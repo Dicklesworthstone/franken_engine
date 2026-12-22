@@ -2988,6 +2988,7 @@ fn frankenctl_version_reports_its_features_and_revision() {
     assert_eq!(json["revision"].as_str(), revision);
 
     let text = version(&["version"]);
+    assert_eq!(text, version(&["--version"]));
     let mut lines = text.lines();
     assert_eq!(
         lines.next(),

@@ -40,7 +40,7 @@ impl InterpreterCore {
     /// The label of the text `error` prints. A thrown value brings its own
     /// label and those of the objects its message may come from; any other
     /// error may name an operand, whose label the run already carries.
-    fn failure_text_label(&self, error: &InterpreterError) -> Label {
+    pub(super) fn failure_text_label(&self, error: &InterpreterError) -> Label {
         if matches!(
             error,
             InterpreterError::CapabilityDenied { .. }
@@ -2329,6 +2329,10 @@ pub(super) fn execute_lane_with_provisioned_stack(
             _ => None,
         };
         core.audit_public_flows = audit.is_some();
+        if let Some(ExecutionObservation::Replay(sink)) = &execution_observation {
+            core.egress_gate.clone_from(&sink.egress);
+            core.export_calls.clone_from(&sink.calls);
+        }
         core.module_resolver = module_resolver;
         if let Some(hook) = hook {
             core.set_hook(hook);

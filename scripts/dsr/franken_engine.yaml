@@ -40,9 +40,20 @@ checks:
   - cargo metadata --manifest-path Cargo.toml --locked --format-version 1 >/dev/null
   - python3 scripts/test_install.py
   - bash scripts/e2e/readme_cli_workflow_smoke.sh
+  - python3 scripts/tests/test_red_team_comparator.py
+  - FRANKENENGINE_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/e2e/red_team_scenarios_smoke.py --all
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/e2e/ifc_implicit_flow_smoke.py
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/e2e/ifc_implicit_flow_smoke.py --declare-public
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/e2e/egress_approval_smoke.py
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/e2e/terminal_records_smoke.py
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/e2e/signed_package_smoke.py
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/e2e/source_text_residue_smoke.py
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/e2e/installed_build_smoke.py
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/e2e/extension_calls_smoke.py
   - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" TEST262_RUNNER_BIN="${CARGO_TARGET_DIR:-target}/release/franken_test262_runner" python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators scripts.tests.test_release_cli scripts.tests.test_test262_real_corpus scripts.tests.test_replay_coverage_metric_gate scripts.tests.test_section14_score
   - FRANKEN_BIN_DIR="${CARGO_TARGET_DIR:-target}/release" bash scripts/e2e/workspace_portability_and_skew_smoke.sh
   - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/benchmarks/test_compare_external_runtimes.py --require-live -v
+  - python3 scripts/benchmarks/test_compare_change.py --require-live
   - node scripts/tests/stream_buffering.cjs
   # Live Node exercises the shipped factory sources. Keep the two operator
   # modes explicit and run native VM tests independently below.

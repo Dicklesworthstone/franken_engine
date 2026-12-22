@@ -8000,7 +8000,7 @@ impl InterpreterCore {
                             else {
                                 break;
                             };
-                            if !self.iterators.is_empty() {
+                            if self.for_in_iterators.contains_key(&arr_id) {
                                 break;
                             }
                             let Some(len_u32) = (match self.heap.value.get(arr_id.0 as usize) {
@@ -8059,7 +8059,7 @@ impl InterpreterCore {
                             else {
                                 break;
                             };
-                            if !self.iterators.is_empty() {
+                            if self.for_in_iterators.contains_key(&arr_id) {
                                 break;
                             }
                             let Some(len_u32) = (match self.heap.value.get(arr_id.0 as usize) {
@@ -22579,6 +22579,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `pop` and `shift` leave the compact path for a `for..in` over that very
+    /// array, which has to skip the removed keys, and for no other iterator.
+    #[test]
+    fn array_pop_and_shift_stay_compact_unless_a_for_in_watches_the_array() {
+        const LOOP: &str = "while (i < 200) { q.push(i); q.push(i + 1); \
+                            sum = sum + q.pop(); sum = sum + q.shift(); i = i + 1; }";
+        let alone = format!("var q = []; var i = 0; var sum = 0; {LOOP} sum;");
+        let unrelated = format!(
+            "var seen = 0; for (var x of [1, 2]) {{ seen = seen + x; }} \
+             for (var y in {{ a: 1 }}) {{ seen = seen + 1; }} {alone}"
+        );
+        let watched = format!(
+            "var q = [0]; var i = 0; var sum = 0; var keys = 0; \
+             for (var k in q) {{ keys = keys + 1; {LOOP} }} sum + keys;"
+        );
+        assert_fast_matches_tier_r(&alone, Value::Int(40_000), 100_000);
+        assert_fast_matches_tier_r(&unrelated, Value::Int(40_000), 100_000);
+        assert_fast_matches_tier_r(&watched, Value::Int(39_802), 100_000);
+
+        let outside_compact = |source: &str| {
+            let module = lower_script(source);
+            let program = CompactTier1Program::compile(&module).expect("compact program");
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.instruction_budget = 100_000;
+            config.granted_capabilities = test_capabilities();
+            let mut core = InterpreterCore::new(config, "pop-shift-guards");
+            core.execute_with_trace_handoff(&module, Some(&program), TraceHandoff::RetainInCore)
+                .expect("the queue runs");
+            assert!(source == alone || core.iterators.iter_live().count() > 0);
+            core.instructions_executed - core.tier_i_specialized_instructions_executed
+        };
+        let base = outside_compact(&alone);
+        let with_unrelated = outside_compact(&unrelated);
+        let with_watcher = outside_compact(&watched);
+        assert!(
+            with_unrelated < base + 100,
+            "unrelated iterators moved work off the compact path: {base} -> {with_unrelated}"
+        );
+        assert!(
+            with_watcher >= base + 400,
+            "every removal from the watched array must leave: {base} -> {with_watcher}"
+        );
     }
 
     #[test]

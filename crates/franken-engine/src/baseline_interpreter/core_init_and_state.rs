@@ -1452,6 +1452,7 @@ impl InterpreterCore {
             temporarily_suspended_execution_bytes: 0,
             iterators: ReclaimableTable::new("iterator", Self::estimate_iterator_bytes),
             collection_iterators: BTreeMap::new(),
+            for_in_iterators: BTreeMap::new(),
             collection_for_each_cursors: Vec::new(),
             iteration_traces: Vec::new(),
             function_prototypes: SeedTrackedField::new(BTreeMap::new()),
@@ -1670,6 +1671,8 @@ impl InterpreterCore {
             active_inline_callback_context_label: None,
             pc_label_stack: Vec::new(),
             run_label: Label::Public,
+            egress_gate: None,
+            export_calls: None,
             ipdom_cache: BTreeMap::new(),
             ifc_runtime_flow_audit: Vec::new(),
             audit_public_flows: false,
@@ -4108,6 +4111,14 @@ impl InterpreterCore {
             };
             return self.dispatch_environment_hostcall(canonical, args);
         }
+        // Reached only without the env_read grant (`granted_environment_read`):
+        // the switch is not set, and no provider is asked about it.
+        if capability == crate::capability::ENV_MODE_READ_CAPABILITY {
+            return Ok(Value::Undefined);
+        }
+        if capability == crate::capability::ENV_MODE_HAS_CAPABILITY {
+            return Ok(Value::Bool(false));
+        }
         // bd-3894s slice (2b): the `net:request` egress is handled by a single
         // shared seam — [`Self::perform_net_request_effect`] — used by BOTH the
         // immediate `http.get`/`fetch` forms (which reach here as a `net:request`
@@ -4121,8 +4132,6 @@ impl InterpreterCore {
         if capability.starts_with("net:") || capability.starts_with("net.") {
             self.check_host_io_confidentiality(capability, args)?;
             let args_label = self.join_arg_range_label(args)?;
-            let response_label =
-                hostcall_result_contract(capability).result_label(&args_label, None);
             let url = if args.count >= 1 {
                 match self.read_reg(args.start)? {
                     Value::Str(s) => s.to_string(),
@@ -4132,6 +4141,7 @@ impl InterpreterCore {
             } else {
                 String::new()
             };
+            let response_label = self.network_answer_label(&url, &args_label);
             let options = if args.count >= 2 {
                 Some(self.read_reg(args.start + 1)?)
             } else {
@@ -4156,7 +4166,8 @@ impl InterpreterCore {
                 None
             };
             let (method, headers, body) = self.resolve_net_request_options(options.as_ref());
-            let response = self.perform_net_request_effect(url, method, headers, body)?;
+            let response =
+                self.perform_net_request_effect(url, method, headers, body, EgressPermit::Labels)?;
             // The egress produced a real `IncomingMessage` (`Value::Object`) on
             // success, or `Value::Undefined` on a denied/failed egress (the signed
             // DENIED receipt is already recorded).
@@ -4178,7 +4189,12 @@ impl InterpreterCore {
                     )?;
                     Value::Undefined
                 }
-                _ => response,
+                Some(_) => {
+                    // No answer: the callback never runs.
+                    self.raise_run_label(&response_label)?;
+                    response
+                }
+                None => response,
             };
             // bd-3894s slice (2d): when a real response was produced, drive its
             // readable stream (`'data'` then `'end'`) on later turns so
@@ -4586,13 +4602,14 @@ impl InterpreterCore {
         method: String,
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
+        permit: EgressPermit,
     ) -> Result<Value, InterpreterError> {
         let response_method = match method.as_str() {
             "HEAD" => "HEAD",
             "CONNECT" => "CONNECT",
             _ => "GET",
         };
-        match self.perform_net_request_bytes(url, method, headers, body)? {
+        match self.perform_net_request_bytes(url, method, headers, body, permit)? {
             fetch::NetworkRequestOutcome::Response(bytes) => {
                 self.build_net_response_value(&bytes, response_method)
             }
@@ -4601,6 +4618,20 @@ impl InterpreterCore {
             // a second time or weakening a provider refusal.
             _ => Ok(Value::Undefined),
         }
+    }
+
+    /// Label of whatever a request for `url` gets back, a failure included.
+    /// `request` is the label of what was sent.
+    pub(super) fn network_answer_label(&self, url: &str, request: &Label) -> Label {
+        let declared_public = self
+            .config
+            .public_network_origins
+            .as_ref()
+            .is_some_and(|origins| origins.covers(url));
+        if declared_public {
+            return request.clone();
+        }
+        hostcall_result_contract("net:request").result_label(request, None)
     }
 
     /// The one authorized, recorded request mechanism shared by Node HTTP
@@ -4612,13 +4643,15 @@ impl InterpreterCore {
         method: String,
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
+        permit: EgressPermit,
     ) -> Result<fetch::NetworkRequestOutcome, InterpreterError> {
         use fetch::NetworkRequestOutcome;
 
         // Check at the shared transport boundary, after user conversions,
         // callbacks and deferred HTTP writes, on every redirect as well.
-        // Permission to release a payload does not authorize a timing channel.
-        if !self.run_label.can_flow_to(&Label::Public) {
+        // Permission to release a payload does not authorize a timing channel;
+        // an operator approval names the steering label it accepts.
+        if matches!(permit, EgressPermit::Labels) && !self.run_label.can_flow_to(&Label::Public) {
             let timing = self.run_label.clone();
             self.record_ifc_runtime_flow_audit(
                 "net:request",
@@ -5464,13 +5497,10 @@ impl InterpreterCore {
                         .map(|state| state.lifecycle_label.clone())
                         .unwrap_or(Label::Public),
                 ),
-            PendingHttpTask::DeliverExternalResponse { request, .. } => self
+            PendingHttpTask::DeliverExternalResponse { request, label, .. } => self
                 .http_client_requests
                 .get(request)
-                .map(|state| {
-                    hostcall_result_contract("net:request")
-                        .result_label(&state.lifecycle_label, None)
-                })
+                .map(|state| label.join(&state.lifecycle_label))
                 .unwrap_or(Label::TopSecret),
             PendingHttpTask::MessageData { message }
             | PendingHttpTask::MessageEnd { message }
@@ -9459,9 +9489,11 @@ impl InterpreterCore {
             )
         };
         let slots = self.validate_http_client_terminal_slots(request)?;
-        if self
-            .evaluate_sink_flow_decision("net:request", &egress_label, &Label::Public)
-            .is_err()
+        let permit = self.approved_egress(&url, &method, &headers, body.as_deref(), &egress_label);
+        if permit.is_none()
+            && self
+                .evaluate_sink_flow_decision("net:request", &egress_label, &Label::Public)
+                .is_err()
         {
             // Use the same exact-request refusal journal as the legacy facade.
             // Reserve delivery first, then roll it back if evidence cannot be
@@ -9481,13 +9513,21 @@ impl InterpreterCore {
             self.mark_http_client_request_ended(request, slots);
             return Ok(Value::Undefined);
         }
+        let label = self.network_answer_label(&url, &lifecycle_label);
         let delivery_sequence =
             self.schedule_http_task(PendingHttpTask::DeliverExternalResponse {
                 request,
                 response: None,
+                label: label.clone(),
             })?;
         self.mark_http_client_request_ended(request, slots);
-        let response = self.perform_net_request_effect(url, method, headers, body)?;
+        let response = self.perform_net_request_effect(
+            url,
+            method,
+            headers,
+            body,
+            permit.unwrap_or(EgressPermit::Labels),
+        )?;
         if let Value::Object(response_id) = response {
             let Some(PendingHttpTask::DeliverExternalResponse { response, .. }) =
                 self.pending_http_tasks.get_mut(&delivery_sequence)
@@ -9497,6 +9537,9 @@ impl InterpreterCore {
                 });
             };
             *response = Some(response_id);
+        } else {
+            // The program will see an error event in place of an answer.
+            self.raise_run_label(&label)?;
         }
         Ok(Value::Undefined)
     }
@@ -10307,12 +10350,13 @@ impl InterpreterCore {
                 let publication = (|| {
                     if let (Some(module), Some(callback)) = (module, response_callback) {
                         self.with_event_job_gc_request(Vec::new(), |core| {
-                            core.invoke_inline_method_call_with_argument_label(
+                            core.invoke_callback(
                                 Some(module),
                                 Value::Closure(callback),
                                 Value::Undefined,
                                 vec![Value::Object(message)],
                                 Some(response_label.clone()),
+                                CallbackResult::Unused,
                             )
                         })?;
                     }
@@ -10331,14 +10375,17 @@ impl InterpreterCore {
                     return Err(error);
                 }
             }
-            PendingHttpTask::DeliverExternalResponse { request, response } => {
+            PendingHttpTask::DeliverExternalResponse {
+                request,
+                response,
+                label,
+            } => {
                 let (response_callback, lifecycle_label) = self
                     .http_client_requests
                     .get(&request)
                     .map(|state| (state.response_callback, state.lifecycle_label.clone()))
                     .ok_or(InterpreterError::ObjectNotFound { id: request.0 })?;
-                let response_label =
-                    hostcall_result_contract("net:request").result_label(&lifecycle_label, None);
+                let response_label = label.join(&lifecycle_label);
                 let Some(response) = response else {
                     let error = self.http_error_value("ERR_NETWORK")?;
                     let _ = self.emit_loopback_event(
@@ -10357,12 +10404,13 @@ impl InterpreterCore {
                 )?;
                 if let (Some(module), Some(callback)) = (module, response_callback) {
                     self.with_event_job_gc_request(Vec::new(), |core| {
-                        core.invoke_inline_method_call_with_argument_label(
+                        core.invoke_callback(
                             Some(module),
                             Value::Closure(callback),
                             Value::Undefined,
                             vec![Value::Object(response)],
                             Some(response_label.clone()),
+                            CallbackResult::Unused,
                         )
                     })?;
                 }
@@ -10525,12 +10573,13 @@ impl InterpreterCore {
                     let emission = (|| {
                         if let Some(callback) = leading_callback {
                             self.with_event_job_gc_request(Vec::new(), |core| {
-                                core.invoke_inline_method_call_with_argument_label(
+                                core.invoke_callback(
                                     Some(module),
                                     Value::Closure(callback),
                                     Value::Object(target),
                                     arguments.clone(),
                                     Some(label.clone()),
+                                    CallbackResult::Unused,
                                 )
                             })?;
                         }
@@ -11829,12 +11878,13 @@ impl InterpreterCore {
         state.fired = true;
 
         let invoke = |core: &mut Self| {
-            core.invoke_inline_method_call_with_argument_label_preflighted(
+            core.invoke_callback_preflighted(
                 Some(module),
                 original_listener,
                 Value::Object(target),
                 arguments,
                 Some(argument_label),
+                CallbackResult::Unused,
             )
         };
         // An armed network event may enter through a once wrapper's builtin
@@ -11963,12 +12013,13 @@ impl InterpreterCore {
                 let _ = self.remove_once_event_listener(target_id, &event, &record.listener);
             }
             let invoke = |core: &mut Self| {
-                core.invoke_inline_method_call_with_argument_label(
+                core.invoke_callback(
                     Some(module),
                     record.listener,
                     Value::Object(target_id),
                     arguments.clone(),
                     Some(emission_label.clone()),
+                    CallbackResult::Unused,
                 )
             };
             if self.gc_network_task_active() {
@@ -15112,12 +15163,13 @@ impl InterpreterCore {
         arguments: Vec<Value>,
         label: Label,
     ) -> Result<(), InterpreterError> {
-        self.invoke_inline_method_call_with_argument_label_preflighted(
+        self.invoke_callback_preflighted(
             Some(module),
             callback,
             Value::Object(object_id),
             arguments,
             Some(label),
+            CallbackResult::Unused,
         )?;
         Ok(())
     }

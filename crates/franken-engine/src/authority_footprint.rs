@@ -41,17 +41,18 @@ use crate::ast::{ParseGoal, SourceSpan, Statement, SyntaxTree};
 use crate::capability::RuntimeCapability;
 use crate::effect_set::EffectKind;
 use crate::ifc_artifacts::Label;
-use crate::ir_contract::{Ir0Module, Ir2Module};
+use crate::ir_contract::{Ir0Module, Ir1Op, Ir1PropertyKey, Ir2Module};
 use crate::jsx_tsx_parser::JsxRuntimeMode;
 use crate::lowering_pipeline::{
     EVAL_VALUE_CAPABILITY, Ir2FlowProofArtifact, LoweringContext, LoweringPipelineError,
     has_ambient_fs_require, lower_ir0_to_ir3,
 };
-use crate::parser::{CanonicalEs2020Parser, ParserOptions};
+use crate::parser::{CanonicalEs2020Parser, ParserOptions, source_has_use_strict_directive};
 use crate::react_compilation_pipeline::{
     ReactCompileConfig, ReactInputLanguage, compile_react_module,
 };
 use crate::react_jsx_lowering::{BuildMode, LoweringDiagnosticSeverity, ReactLoweringConfig};
+use crate::static_semantics::first_early_error;
 use crate::ts_normalization::prepare_source_entry_for_public_entrypoints;
 
 /// Schema id stamped on every emitted report and `run_manifest.json`.
@@ -760,6 +761,24 @@ pub fn analyze_authority_footprint(
     )
 }
 
+/// Analyze the entry file of a run. A script with a top-level `return` does not
+/// start, so it is not analyzable. The other entry points here cannot tell a
+/// script from a CommonJS module, where that `return` is valid, and allow it.
+pub fn analyze_entry_authority_footprint(
+    source: &str,
+    source_label: &str,
+    parse_goal: ParseGoal,
+    commonjs_entry: bool,
+) -> AuthorityFootprintReport {
+    analyze_source(
+        source,
+        source_label,
+        parse_goal,
+        commonjs_entry,
+        react_language_for_source_label(source_label),
+    )
+}
+
 /// Analyze a single source file with an explicit optional React JSX/TSX
 /// language override (used by `franken-lsp` when `languageId` is
 /// `"javascriptreact"` or `"typescriptreact"` even without a `.jsx`/`.tsx`
@@ -768,6 +787,16 @@ pub fn analyze_authority_footprint_with_react_language(
     source: &str,
     source_label: &str,
     parse_goal: ParseGoal,
+    react_language: Option<ReactInputLanguage>,
+) -> AuthorityFootprintReport {
+    analyze_source(source, source_label, parse_goal, true, react_language)
+}
+
+fn analyze_source(
+    source: &str,
+    source_label: &str,
+    parse_goal: ParseGoal,
+    commonjs: bool,
     react_language: Option<ReactInputLanguage>,
 ) -> AuthorityFootprintReport {
     let source_sha256 = hex::encode(Sha256::digest(source.as_bytes()));
@@ -868,6 +897,12 @@ pub fn analyze_authority_footprint_with_react_language(
         Ok(tree) => tree,
         Err(error) => return fail_closed(format!("parse failed: {error}")),
     };
+    let script_strict = parse_goal == ParseGoal::Module
+        || source_has_use_strict_directive(&prepared_source, parse_goal);
+    if let Some(error) = first_early_error(&syntax_tree, script_strict, commonjs) {
+        let error = error.into_parse_error(source_label);
+        return fail_closed(format!("parse failed: {error}"));
+    }
 
     // First-class fs module objects are a runtime facade, but the static check
     // historically reports their free CommonJS loader as the bounded ambient
@@ -907,9 +942,17 @@ pub fn analyze_authority_footprint_with_react_language(
 
     #[deny(unreachable_patterns)]
     let report = match lower_ir0_to_ir3(&ir0, &context) {
-        Ok(output) => {
-            report_from_clean_lowering(base(true), &output.ir2, &output.ir2_flow_proof_artifact)
-        }
+        Ok(output) => match ReadNames::of(&output.ir2).module_loader() {
+            Some(span) => report_from_ambient_violation(
+                base(true),
+                EffectKind::FsRead,
+                "module.require".to_string(),
+                span,
+            ),
+            None => {
+                report_from_clean_lowering(base(true), &output.ir2, &output.ir2_flow_proof_artifact)
+            }
+        },
         Err(LoweringPipelineError::AmbientAuthorityViolation {
             required_effect,
             accessor,
@@ -1026,6 +1069,95 @@ fn is_declassification_capability(capability: &str) -> bool {
         .is_some_and(|head| head == "declassify")
 }
 
+/// What a program reads by name, with where it reads it.
+#[derive(Default)]
+struct ReadNames<'a> {
+    globals: BTreeSet<&'a str>,
+    /// Free names used as values; `typeof name` is not such a use.
+    values: Vec<(&'a str, Option<SourceSpan>)>,
+    properties: Vec<(&'a str, Option<SourceSpan>)>,
+}
+
+impl<'a> ReadNames<'a> {
+    fn of(ir2: &'a Ir2Module) -> Self {
+        let mut names = Self::default();
+        for op in &ir2.ops {
+            names.visit(&op.inner, op.span);
+        }
+        names
+    }
+
+    /// Operations inside a function have no span of their own here and take
+    /// that of the function.
+    fn visit(&mut self, op: &'a Ir1Op, span: Option<SourceSpan>) {
+        match op {
+            Ir1Op::LoadName {
+                name,
+                allow_missing,
+            } => {
+                self.globals.insert(name);
+                if !allow_missing {
+                    self.values.push((name, span));
+                }
+            }
+            Ir1Op::GetProperty {
+                key: Ir1PropertyKey::Static(key),
+            } => {
+                if let Some(key) = key.as_str() {
+                    self.properties.push((key, span));
+                }
+            }
+            Ir1Op::DeclareFunction { body_ops, .. } | Ir1Op::CreateFunction { body_ops, .. } => {
+                for op in body_ops {
+                    self.visit(op, span);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Operations the runtime checks only when it calls a value it has read:
+    /// `fetch`, and the methods of `crypto` that read randomness. No
+    /// instruction names them, so without this a program that fetches would be
+    /// reported as needing nothing (kbhh6.3).
+    ///
+    /// A property counts wherever the program also names the object it belongs
+    /// to, because the receiver may be an alias. `cache.fetch()` in a program
+    /// that never names the global object stays clean.
+    fn calls_checked_at_runtime(&self) -> Vec<(&'static str, Option<SourceSpan>)> {
+        let names_global = ["globalThis", "global"]
+            .iter()
+            .any(|name| self.globals.contains(name));
+        let names_crypto = self.globals.contains("crypto")
+            || names_global && self.properties.iter().any(|(key, _)| *key == "crypto");
+        let values = self
+            .values
+            .iter()
+            .filter(|(name, _)| *name == "fetch")
+            .map(|(_, span)| ("net:request", *span));
+        let properties = self.properties.iter().filter_map(|(key, span)| {
+            let tag = match *key {
+                "fetch" if names_global => "net:request",
+                "randomUUID" if names_crypto => "builtin:CryptoRandomUUID",
+                "getRandomValues" if names_crypto => "builtin:CryptoRandomFillSync",
+                "generateKey" if names_crypto => "builtin:SubtleCryptoGenerateKey",
+                _ => return None,
+            };
+            Some((tag, *span))
+        });
+        values.chain(properties).collect()
+    }
+
+    /// `module.require(...)`, which loads what `require` would.
+    fn module_loader(&self) -> Option<Option<SourceSpan>> {
+        let (_, span) = self
+            .properties
+            .iter()
+            .find(|(key, _)| *key == "require" && self.globals.contains("module"))?;
+        Some(*span)
+    }
+}
+
 /// Build the report for a file that lowered cleanly: project per-op capability
 /// requirements and IFC flow facts back onto source spans.
 fn report_from_clean_lowering(
@@ -1066,6 +1198,9 @@ fn report_from_clean_lowering(
     // Aggregate module-level tags that never landed on a spanned op still count.
     for tag in &ir2.required_capabilities {
         record_requirement(&tag.0, None);
+    }
+    for (tag, span) in ReadNames::of(ir2).calls_checked_at_runtime() {
+        record_requirement(tag, span);
     }
     for (tag, mut sites) in requirements {
         sites.sort();

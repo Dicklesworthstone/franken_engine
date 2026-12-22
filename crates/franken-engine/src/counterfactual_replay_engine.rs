@@ -3494,7 +3494,12 @@ mod tests {
         assert_eq!(format!("{v2}"), "candidate@v2:v2 policy");
 
         let result = engine
-            .compare(&[trace.clone()], &[v1, v2.clone()], &default_scope(), None)
+            .compare(
+                std::slice::from_ref(&trace),
+                &[v1, v2.clone()],
+                &default_scope(),
+                None,
+            )
             .expect("v1 and v2 of the same policy name should both be compared");
         assert_eq!(result.policy_reports.len(), 2);
         assert_eq!(

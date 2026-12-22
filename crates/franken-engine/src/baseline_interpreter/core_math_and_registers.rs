@@ -8552,9 +8552,32 @@ impl InterpreterCore {
         if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
             return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));
         }
+        if let RuntimeIteratorState::ForIn(state) = &iterator {
+            self.for_in_iterators
+                .entry(state.object_id)
+                .or_default()
+                .insert(handle);
+        }
         self.iterators.push(iterator);
         self.estimated_memory_bytes = requested_bytes;
         Ok(handle)
+    }
+
+    /// Drop a reclaimed iterator from the index of `for..in` iterators.
+    pub(super) fn forget_for_in_iterator(
+        &mut self,
+        handle: usize,
+        iterator: &RuntimeIteratorState,
+    ) {
+        if let RuntimeIteratorState::ForIn(state) = iterator
+            && let Ok(handle) = u32::try_from(handle)
+            && let Some(handles) = self.for_in_iterators.get_mut(&state.object_id)
+        {
+            handles.remove(&handle);
+            if handles.is_empty() {
+                self.for_in_iterators.remove(&state.object_id);
+            }
+        }
     }
 
     pub(super) fn expect_iterator_handle(&self, iterator: Value) -> Result<u32, InterpreterError> {
@@ -8702,9 +8725,12 @@ impl InterpreterCore {
     }
 
     pub(super) fn mark_deleted_for_in_iterators(&mut self, object_id: ObjectId, key: &JsString) {
-        for iterator in self.iterators.iter_mut() {
-            if let RuntimeIteratorState::ForIn(state) = iterator
-                && state.object_id == object_id
+        let Some(handles) = self.for_in_iterators.get(&object_id) else {
+            return;
+        };
+        for handle in handles {
+            if let Some(RuntimeIteratorState::ForIn(state)) =
+                self.iterators.get_mut(*handle as usize)
             {
                 state.deleted_keys.insert(key.clone());
             }
@@ -9402,9 +9428,8 @@ impl InterpreterCore {
         let Some(object) = self.heap.get(heap_index) else {
             return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
         };
-        let has_for_in_on_object = array_length_assignment.is_some() && self.iterators.iter().any(
-            |it| matches!(it, RuntimeIteratorState::ForIn(state) if state.object_id == object_id),
-        );
+        let has_for_in_on_object =
+            array_length_assignment.is_some() && self.for_in_iterators.contains_key(&object_id);
         let dense_truncation_fast = array_length_assignment.is_some()
             && object.properties.is_dense_elems_active()
             && !has_for_in_on_object

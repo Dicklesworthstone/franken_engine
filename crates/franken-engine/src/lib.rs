@@ -292,6 +292,7 @@ pub mod e9_first_activation;
 #[cfg(feature = "governance-surfaces")]
 pub mod e9_shadow_candidate_discovery;
 pub mod effect_set;
+pub mod egress_approval;
 pub mod engine_object_id;
 #[cfg(feature = "governance-surfaces")]
 pub mod engine_product_blocker_ledger;
@@ -328,13 +329,13 @@ pub mod execution_truth_ledger;
 #[cfg(feature = "governance-surfaces")]
 pub mod expected_info_value_scoring;
 pub mod expected_loss_selector;
+pub mod extension_calls;
 #[cfg(feature = "governance-surfaces")]
 pub mod extension_host_authority_guard;
 pub mod extension_host_lifecycle;
 #[cfg(feature = "governance-surfaces")]
 pub mod extension_host_topology_assessment;
 pub mod extension_lifecycle_manager;
-#[cfg(feature = "governance-surfaces")]
 pub mod extension_registry;
 pub mod feature_parity_tracker;
 #[cfg(feature = "governance-surfaces")]
@@ -608,6 +609,7 @@ pub mod orchestration_context_contract;
 pub mod outcome_capability_narrowing;
 #[cfg(feature = "governance-surfaces")]
 pub mod pac_bayes_bound;
+pub mod package_admission;
 pub mod package_intake;
 #[cfg(feature = "governance-surfaces")]
 pub mod parallel_interference_gate;
@@ -3143,16 +3145,7 @@ fn checked_syntax_tree(
     let script_strict = syntax_tree.goal == ParseGoal::Module
         || parser::source_has_use_strict_directive(source, syntax_tree.goal);
     if let Some(static_error) =
-        static_semantics::analyze_with_strict_mode(&syntax_tree, script_strict)
-            .errors
-            .into_iter()
-            .find(|error| {
-                !matches!(
-                    error.kind,
-                    static_semantics::StaticErrorKind::TemporalDeadZone
-                        | static_semantics::StaticErrorKind::AssignmentToConst
-                )
-            })
+        static_semantics::first_early_error(&syntax_tree, script_strict, false)
     {
         let eval_error = EvalError::parse_failure(format!(
             "{} ({})",

@@ -103,8 +103,14 @@ label into `run_label` on any other outcome:
   write, a length, an iteration count, and any builtin that changes state or is
   not on the reviewed list. The label always rises.
 
-Every other operation labels its result with the join of its operands. Each
-network, file, console, process and exit-code sink checks
+Every other operation labels its result with the join of its operands.
+
+A promise or request handle carries only the labels of the request, because it
+exists whatever the answer is. The answer's label is on the settled value. If the
+answer decides that a promise is rejected or an error callback runs, the label
+rises: after a failed request, later sends to a public sink are refused.
+
+Each network, file, console, process and exit-code sink checks
 `join(value label, run_label)` against its clearance.
 
 If the rule is complete, two runs whose `run_label` stays within a sink's
@@ -115,6 +121,146 @@ An observer then learns at most where the sequence stops: `log2(n + 1)` bits for
 checked by generated pairs of runs and by hand-written programs. It is not a
 machine-checked proof, and completeness of the reviewed builtin list is assumed.
 Budget exhaustion, the virtual clock and real time are outside it.
+
+## What the Network Answers
+
+An answer, or the failure to get one, is `Internal`, because an allowed address
+can be an internal service. The network sink takes only `Public`, so a program
+whose next request depends on an earlier answer is refused.
+
+An `agent-sandbox` manifest can name origins that answer only public data in
+`public_network_origins`. What such an origin answers then has the label of the
+request it answers. So the answer to a request that carried protected data, or
+that protected data decided, stays protected. The operator vouches for the
+origin; nothing checks that its answers are public.
+
+The declaration is matched against the address and TLS flag that the transport
+connects with, taken from the same function. A name counts only over `https`,
+where the certificate proves who answered. A numeric address also counts over
+`http`, and must be in `network_allowlist` if there is one. Every redirect is
+judged by its own destination. The declaration grants no access, free manifest
+metadata cannot make one, and it is part of the signed replay input. The value
+returned directly by the old synchronous form `http.get(url)` stays `Internal`.
+
+## Operator Approval of One Network Request
+
+`egress_approval.rs` lets an operator lift the network refusal for one request.
+The approval is signed and names the extension, the destination (method, scheme,
+host, port), the label of the data, the highest label the operator accepts as
+having steered the program, a validity window and a number of uses. It commits
+to the whole request (method, URL, headers, body) with an HMAC.
+
+The interpreter consults approvals only for a request whose labels the ordinary
+sink check would refuse, and sends only if every field matches. With approvals
+installed, `fetch` is decided on the finished request and not on its arguments.
+What this gives:
+
+- **What is released is what was approved.** The request that arrives is byte
+  for byte the one the operator could read. The guest chooses only whether and
+  when it is sent. If `run_label` is above public, that choice depends on
+  labelled data, and the operator has to accept its label by name.
+- **No more sends than approved.** A use is claimed before sending, by creating
+  a file that must not exist and syncing its directory. Concurrent runs cannot
+  claim the same use, and a crash loses the use. This assumes the directory is
+  on one local filesystem, is not restored from a copy, and is not writable by
+  the guest; `agent-sandbox` refuses an approval inside `host_io_root`.
+- **An approval does not confirm guesses.** Its HMAC key is derived from a key
+  that only the operator and the runtime hold. The saved request and the
+  operator's replay record do contain the data.
+
+A redirect is a new request and needs its own approval. Validity is judged once,
+when the run starts, so a run can still send after the window closes. Replay
+uses the recorded approvals and touches no use files. File writes, console
+output, process arguments and compile-time flow refusals cannot be approved.
+
+## The Signed Record of How a Run Ended
+
+Every ended run has one entry whose signed metadata carries `terminal_record`.
+Its decision type says what kind of ending it was:
+
+| Type | Meaning |
+|---|---|
+| `SecurityAction` | The guardplane, a capability or flow check, or an existing quarantine decided. The action is `allow` for a normal run. |
+| `GuestFailure` | The program threw or hit a runtime error. |
+| `ResourceLimit` | An instruction, memory, stack, console, host I/O or work budget ran out. |
+| `ProgramRejected` | The program was refused before it ran; `rejection_kind` says whether for ambient authority, a static flow or something else. |
+| `ExtensionLifecycle` | The run was cancelled or the runtime failed. |
+
+So containments are the terminal `SecurityAction` entries whose action is not
+`allow`. The record names the kind of error but not its text, which can hold
+protected data; `failed_execution_context_hash` commits to the exact error. A run
+that cannot be replayed says why in `replay_unavailable`.
+
+A library caller receives the record in the returned error. For a program that
+never got a cell it calls `record_refusal_evidence`; refusing a contained
+extension is signed at once, with a link to its containment receipt. Records
+before schema 2.1 file every failure as `SecurityAction` with action `terminate`
+and have no terminal mark. Replay still checks them by that rule.
+
+## Admission of Signed Packages, and Quarantine
+
+`package_admission.rs` decides whether a signed package may run, before any of
+it is parsed. The publisher's manifest lists every file with its hash, the file
+that runs and the capabilities it needs. The operator supplies a trust file,
+whose digest every run must name, and a revocation list. `run` and
+`agent-sandbox` admit a package only if all of this holds:
+
+- a trusted, unexpired publisher signed the manifest and owns its scope;
+- every listed file has its signed bytes, and the program is the signed entry;
+- the list is signed by the pinned authority, is no older than one this machine
+  has used, and names neither the publisher, the package nor any of its files.
+
+The run gets no capability that the manifest does not declare. The module loader
+compares each file again when it reads it and refuses files that are not listed,
+so a change between the check and the load is caught. Without a package the
+report says `unsigned`, and `FRANKENENGINE_REQUIRE_SIGNED_PACKAGES=1` refuses the
+run.
+
+A quarantine covers the extension id with any program, and the program's exact
+bytes under any id. Both records are kept in `--state-db` or a default database,
+so later processes see them. An unreadable database refuses every run.
+
+What this does not give:
+
+- Any change to an unsigned program, even a space, makes it another program.
+  Only a signature ties versions to a publisher.
+- Files that the program reads as data through `fs` are not compared.
+- A machine that has never used a newer list cannot tell that a list is old, and
+  a restored copy of the database forgets what it knew.
+- An ordinary `run` rarely ends in quarantine by itself; `frankenctl quarantine`
+  is the operator's way to make one. No command lifts it.
+
+## Calls Into a Loaded Extension
+
+`frankenctl run --calls` runs the entry module once and then calls what it
+exports, one JSON line per call. Library users install a
+`extension_calls::CallSession` on the orchestrator instead.
+
+| What | From one call to the next |
+|---|---|
+| Heap, module state, timers, unsettled promises | Stay. Timers run while a call or the end of the session waits for them. |
+| Instruction budget | Fresh for each call. A spent budget ends the instance. |
+| Capabilities | Those of the run. A denied one ends the instance. |
+| Labels | A call's arguments carry the label the host gives them. If labelled data decides what runs, the program keeps that label in every later call. |
+| Thrown error or rejected promise | Belongs to its call. The next call is served. |
+| Quarantine or revocation | Checked again before a call when the state database, trust file or revocation list changed, and at least once a second. The refused call and pending timers do not run. |
+
+Each call is a record in a hash chain: export, arguments, label, budget, result
+and instructions used. The signed evidence holds the number of calls and the
+head of the chain. The replay input holds the whole log; replay calls the
+exports again and names the first call that differs. Calls are not signed one by
+one, so evidence exists only once the session has ended. A process that is
+killed leaves the answers it gave, each with its chain head, and no signature.
+
+Other limits:
+
+- Memory is collected between calls and between the jobs of an asynchronous one,
+  never while a function runs. So a single call that allocates more than the heap
+  limit ends the instance even if most of it is garbage. Timer callbacks have the
+  same limit.
+- The call log, arguments included, grows for as long as the session lasts.
+- `agent-sandbox` does not take `--calls`, and neither does a run with
+  `--data-contract`.
 
 ## Flow-Envelope Sealed-Sink Authorization
 

@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use frankenengine_engine::ast::{self, ParseGoal};
 use frankenengine_engine::authority_footprint::{
-    AuthorityFootprintReport, CheckOutcome, analyze_authority_footprint,
+    AuthorityFootprintReport, CheckOutcome, analyze_entry_authority_footprint,
 };
 use frankenengine_engine::baseline_interpreter::{
     ConsoleEntry, IfcRuntimeFlowAudit, InterpreterConfig, InterpreterError, JsonParseMode,
@@ -67,20 +67,27 @@ use frankenengine_engine::differential_oracle_perf::{
     run_differential_perf_with_witness, run_tier_control_perf_with_witness,
 };
 use frankenengine_engine::e8_analyzed_subset::{E8AnalyzedSubsetScan, scan_source};
+use frankenengine_engine::egress_approval::{
+    ApprovalTerms, EgressApproval, EgressApprovalError, EgressGate, EgressKey, EgressRefusal,
+    EgressReplay, PendingEgress,
+};
 use frankenengine_engine::engine_object_id::{ObjectDomain, SchemaId, derive_id};
 use frankenengine_engine::evidence_ledger::{
-    EVIDENCE_CHAIN_RECEIPT_SCHEMA_VERSION, EvidenceChainArtifact, EvidenceChainArtifactRef,
-    EvidenceSignatureEnvelope, EvidenceTrustSnapshot, EvidenceVerificationIdentity,
-    RuntimeEvidenceAuthority, derive_runtime_evidence_ledger_id,
+    DecisionType, EVIDENCE_CHAIN_RECEIPT_SCHEMA_VERSION, EvidenceChainArtifact,
+    EvidenceChainArtifactRef, EvidenceEntry, EvidenceSignatureEnvelope, EvidenceTrustSnapshot,
+    EvidenceVerificationIdentity, RuntimeEvidenceAuthority, TERMINAL_RECORD,
+    derive_runtime_evidence_ledger_id,
 };
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, FailedExecutionReplayContext, OrchestratorConfig,
-    OrchestratorError, OrchestratorResult, UncommittedEvidenceChainEvidence,
+    OrchestratorError, OrchestratorResult, REPLAY_UNAVAILABLE, UncommittedEvidenceChainEvidence,
 };
+use frankenengine_engine::extension_calls::{CallChain, CallLog, CallSession};
 use frankenengine_engine::fleet_trace_total_order::{
     FleetNodeProvenance, FleetTraceNode, assemble_fleet_trace, node_id_from_session,
 };
 use frankenengine_engine::hash_tiers::ContentHash;
+use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::{Ir0Module, Ir4Module};
 use frankenengine_engine::jsx_tsx_parser::JsxRuntimeMode;
 use frankenengine_engine::lowering_pipeline::{
@@ -155,6 +162,7 @@ use frankenengine_engine::runtime_explain_views::{
 };
 use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_engine::signature_preimage::{SIGNING_KEY_LEN, SigningKey, VerificationKey};
+use frankenengine_engine::static_semantics::first_early_error;
 use frankenengine_engine::third_party_verifier::{
     BenchmarkClaimBundle, ClaimedBenchmarkOutcome, THIRD_PARTY_VERIFIER_COMPONENT,
     ThirdPartyVerificationReport, VerificationCheckResult, VerificationVerdict, VerifierEvent,
@@ -175,6 +183,12 @@ use frankenengine_extension_host::host_io::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+
+#[path = "frankenctl/calls.rs"]
+mod calls;
+#[path = "frankenctl/package.rs"]
+mod package;
+use package::{PackageArgs, PackageCommand, PackageDecision, PackageStatus, QuarantineArgs};
 
 const FRANKENCTL_SCHEMA_VERSION: &str = "franken-engine.frankenctl.v1";
 const RUN_COMMAND_SCHEMA_VERSION: &str = "franken-engine.frankenctl.run.v2";
@@ -238,6 +252,9 @@ enum CommandSpec {
     DiffBehavior(DiffBehaviorArgs),
     Run(Box<RunArgs>),
     EvidenceInit(EvidenceInitArgs),
+    Approval(ApprovalArgs),
+    Package(PackageCommand),
+    Quarantine(QuarantineArgs),
     AgentSandbox(Box<AgentSandboxArgs>),
     Explain(ExplainArgs),
     Claims(ClaimsArgs),
@@ -266,6 +283,9 @@ enum HelpTopic {
     DiffBehavior,
     Run,
     Evidence,
+    Approval,
+    Package,
+    Quarantine,
     AgentSandbox,
     Explain,
     Claims,
@@ -311,6 +331,9 @@ impl HelpTopic {
             Self::DiffBehavior => diff_behavior_usage(),
             Self::Run => run_usage(),
             Self::Evidence => evidence_usage(),
+            Self::Approval => approval_usage(),
+            Self::Package => package::package_usage(),
+            Self::Quarantine => package::quarantine_usage(),
             Self::AgentSandbox => agent_sandbox_usage(),
             Self::Explain => explain_usage(),
             Self::Claims => claims_usage(),
@@ -353,6 +376,8 @@ struct CompileArgs {
     input: PathBuf,
     out: PathBuf,
     parse_goal: ParseGoal,
+    /// Lower the file as the CommonJS module that `run` makes of it.
+    commonjs_entry: bool,
     parser_options: ParserOptions,
     profile_flow: bool,
     trace_id: String,
@@ -385,6 +410,7 @@ struct CheckPolicyManifest {
 struct CheckArgs {
     input: PathBuf,
     parse_goal: ParseGoal,
+    commonjs_entry: bool,
     format: CheckOutputFormat,
     policy: CheckPolicySelection,
     /// Optional bundle directory for `run_manifest.json` + `events.jsonl`.
@@ -474,10 +500,13 @@ enum ClockEpochSelection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunArgs {
     input: PathBuf,
+    /// Empty when `--package` is to name the extension.
     extension_id: String,
+    /// The signed package that `input` belongs to.
+    package: PackageArgs,
     parse_goal: ParseGoal,
-    /// `--goal commonjs`: run the entry as a CommonJS module, as Node runs a
-    /// `.js` entry outside a "type": "module" package (bd-rff5g): lexical
+    /// Run the entry as a CommonJS module, as Node runs a `.js` entry
+    /// outside a "type": "module" package (bd-rff5g): lexical
     /// `require`, `module`, `exports`, `__filename` and `__dirname`, and
     /// relative requires through the authenticated loader.
     commonjs_entry: bool,
@@ -534,6 +563,8 @@ struct RunArgs {
     /// `--safe-mode`: force deterministic Tier-R baseline execution and disable
     /// Tier-B / Compact-Tier-1 fast paths (`bd-perf-v8-qjs-gap-closure-e3bf8.8`).
     safe_mode: bool,
+    /// `--calls`: keep the program loaded and answer these calls.
+    calls: Option<calls::CallArgs>,
     /// `--witness-mode` / `--diagnostic-witness`: Mazurkiewicz causal-cone
     /// witness compression mode (`RC-1210-5A`).
     witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
@@ -640,6 +671,7 @@ impl ExecutionOverrides {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentSandboxArgs {
     manifest: PathBuf,
+    package: PackageArgs,
     ifc_audit: bool,
     input: PathBuf,
     parse_goal: ParseGoal,
@@ -660,6 +692,7 @@ struct AgentSandboxArgs {
     instruction_budget: Option<u64>,
     /// Resource limits and version-sensitive built-ins for this run.
     overrides: ExecutionOverrides,
+    egress: EgressArgs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1250,6 +1283,7 @@ struct RunCommandOutput<'a> {
     schema_version: String,
     build: BuildIdentity,
     extension_id: String,
+    package: PackageStatus,
     trace_id: String,
     decision_id: String,
     policy_id: String,
@@ -1291,6 +1325,9 @@ struct RunCommandOutput<'a> {
     console_output: Vec<ConsoleEntry>,
     #[serde(default)]
     dropped_console_entries: u64,
+    /// `--calls`: length and head of the call chain, as in the signed evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calls: Option<CallChain>,
     observability_mode: ObservabilityModeOutput,
 }
 
@@ -1323,6 +1360,9 @@ struct RunReplayInput {
     source: String,
     source_label: String,
     extension_id: String,
+    /// The signed package that was admitted. Replay does not decide again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_id: Option<String>,
     parse_goal: String,
     policy_id: String,
     policy_epoch: u64,
@@ -1340,6 +1380,12 @@ struct RunReplayInput {
     /// Its host root is never opened during replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_sandbox_manifest: Option<AgentSandboxManifest>,
+    /// Operator approvals the run was given and spent (kbhh6.65).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    egress: Option<EgressReplay>,
+    /// The ordered calls to the program's exports (kbhh6.57).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calls: Option<CallLog>,
     /// `--instruction-budget` override used by the run (bd-9vouw.6). Absent
     /// for default-budget runs, so earlier reports keep their exact bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1476,6 +1522,9 @@ struct FailedRunReplayInput {
     source: String,
     source_label: String,
     extension_id: String,
+    /// The signed package that was admitted. Replay does not decide again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_id: Option<String>,
     parse_goal: String,
     policy_id: String,
     policy_epoch: u64,
@@ -1518,6 +1567,12 @@ struct FailedRunReplayInput {
     host_io_exception_provenance: Option<HostIoExceptionProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution: Option<FailedExecutionReplayContext>,
+    /// Operator approvals the run was given and spent (kbhh6.65).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    egress: Option<EgressReplay>,
+    /// The ordered calls to the program's exports (kbhh6.57).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calls: Option<CallLog>,
 }
 
 impl FailedRunReplayInput {
@@ -1583,6 +1638,14 @@ struct ReplayableFailedRunReport {
     replay_input_signature: Option<EvidenceSignatureEnvelope>,
 }
 
+/// The part of a lowering rejection report that replay reads.
+#[derive(Debug, Deserialize)]
+struct RefusedProgramReport {
+    trace_id: String,
+    evidence_ledger_id: String,
+    evidence_chain_artifact: EvidenceChainArtifact,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct OrchestrationFailureOutput {
     schema_version: String,
@@ -1614,6 +1677,8 @@ struct OrchestrationFailureOutput {
     replay_input: Option<FailedRunReplayInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replay_input_signature: Option<EvidenceSignatureEnvelope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    egress: Option<EgressOutput>,
     observability_mode: ObservabilityModeOutput,
 }
 
@@ -2053,6 +2118,10 @@ struct ReplayCommandOutput {
     /// Re-executed decisions equal the reported ones (bd-mpu1z).
     #[serde(skip_serializing_if = "Option::is_none")]
     decisions_match: Option<bool>,
+    /// The report was decided with an earlier loss table. The decisions are the
+    /// same; these losses of actions that were not chosen are not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    earlier_loss_table: Option<Vec<String>>,
     /// Original per-node trace identities and witnesses bound by fleet replay.
     #[serde(skip_serializing_if = "Option::is_none")]
     fleet_nodes: Option<Vec<FleetNodeProvenance>>,
@@ -2472,6 +2541,9 @@ fn run(raw_args: Vec<String>) -> Result<i32, String> {
         CommandSpec::DiffBehavior(args) => execute_diff_behavior(args),
         CommandSpec::Run(args) => execute_run(*args),
         CommandSpec::EvidenceInit(args) => execute_evidence_init(args),
+        CommandSpec::Approval(args) => execute_approval(args),
+        CommandSpec::Package(command) => package::execute_package(command),
+        CommandSpec::Quarantine(args) => package::execute_quarantine(args),
         CommandSpec::AgentSandbox(args) => execute_agent_sandbox(*args),
         CommandSpec::Explain(args) => execute_explain(args),
         CommandSpec::Claims(args) => execute_claims(args),
@@ -2508,7 +2580,7 @@ fn parse_command(args: &[String]) -> Result<CommandSpec, String> {
     match args[0].as_str() {
         "help" => parse_help_command(&args[1..]),
         "--help" | "-h" => Ok(CommandSpec::Help),
-        "version" => match &args[1..] {
+        "version" | "--version" => match &args[1..] {
             [] => Ok(CommandSpec::Version { json: false }),
             [flag] if flag == "--json" => Ok(CommandSpec::Version { json: true }),
             [other, ..] => Err(format!("unknown version argument `{other}`")),
@@ -2520,6 +2592,9 @@ fn parse_command(args: &[String]) -> Result<CommandSpec, String> {
         "diff-behavior" => parse_diff_behavior_command(&args[1..]),
         "run" => parse_run_command(&args[1..]),
         "evidence" => parse_evidence_command(&args[1..]),
+        "approval" => parse_approval_command(&args[1..]),
+        "package" => package::parse_package_command(&args[1..]),
+        "quarantine" => package::parse_quarantine_command(&args[1..]),
         "agent-sandbox" => parse_agent_sandbox_command(&args[1..]),
         "explain" => parse_explain_command(&args[1..]),
         "claims" => parse_claims_command(&args[1..]),
@@ -2594,6 +2669,18 @@ fn parse_help_command(args: &[String]) -> Result<CommandSpec, String> {
             };
             parse_leaf_help_topic("evidence init", HelpTopic::Evidence, rest)
         }
+        "approval" => {
+            let known = |value: &String| matches!(value.as_str(), "init" | "show" | "sign");
+            let skip = 1 + usize::from(args.get(1).is_some_and(known));
+            parse_leaf_help_topic("approval", HelpTopic::Approval, &args[skip..])
+        }
+        "package" => {
+            let known =
+                |value: &String| matches!(value.as_str(), "keygen" | "trust" | "sign" | "revoke");
+            let skip = 1 + usize::from(args.get(1).is_some_and(known));
+            parse_leaf_help_topic("package", HelpTopic::Package, &args[skip..])
+        }
+        "quarantine" => parse_leaf_help_topic("quarantine", HelpTopic::Quarantine, &args[1..]),
         "agent-sandbox" => {
             parse_leaf_help_topic("agent-sandbox", HelpTopic::AgentSandbox, &args[1..])
         }
@@ -2613,7 +2700,7 @@ fn parse_help_command(args: &[String]) -> Result<CommandSpec, String> {
         "orchestrate" => parse_leaf_help_topic("orchestrate", HelpTopic::Orchestrate, &args[1..]),
         "runtime" => parse_leaf_help_topic("runtime", HelpTopic::Runtime, &args[1..]),
         other => Err(format!(
-            "unknown help topic `{other}` (expected compile|check|witness|onboard|diff-behavior|run|evidence|agent-sandbox|explain|claims|doctor|verify|benchmark|replay|differential-oracle|oracle|react|gates|reports|test|synth|orchestrate|runtime)"
+            "unknown help topic `{other}` (expected compile|check|witness|onboard|diff-behavior|run|evidence|approval|package|quarantine|agent-sandbox|explain|claims|doctor|verify|benchmark|replay|differential-oracle|oracle|react|gates|reports|test|synth|orchestrate|runtime)"
         )),
     }
 }
@@ -2754,7 +2841,7 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
 
     let mut input: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
-    let mut goal = ParseGoal::Script;
+    let mut goal: Option<ParseGoal> = None;
     let mut trace_id = "trace-frankenctl-compile".to_string();
     let mut decision_id = "decision-frankenctl-compile".to_string();
     let mut policy_id = "frankenctl.compile.v1".to_string();
@@ -2767,7 +2854,7 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
         match args[index].as_str() {
             "--input" => input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?)),
             "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
-            "--goal" => goal = parse_goal(&next_arg(args, &mut index, "--goal")?)?,
+            "--goal" => goal = Some(parse_goal(&next_arg(args, &mut index, "--goal")?)?),
             "--trace-id" => trace_id = next_arg(args, &mut index, "--trace-id")?,
             "--decision-id" => decision_id = next_arg(args, &mut index, "--decision-id")?,
             "--policy-id" => policy_id = next_arg(args, &mut index, "--policy-id")?,
@@ -2793,11 +2880,16 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
 
     let input = input.ok_or_else(|| "compile requires --input <path>".to_string())?;
     let out = out.ok_or_else(|| "compile requires --out <path>".to_string())?;
+    let (parse_goal, commonjs_entry) = match goal {
+        Some(goal) => (goal, false),
+        None => goal_of_file(&input, &parser_options),
+    };
 
     Ok(CommandSpec::Compile(CompileArgs {
         input,
         out,
-        parse_goal: goal,
+        parse_goal,
+        commonjs_entry,
         parser_options,
         profile_flow,
         trace_id,
@@ -3013,13 +3105,72 @@ fn parse_witness_command(args: &[String]) -> Result<CommandSpec, String> {
     Ok(CommandSpec::Witness(command))
 }
 
+/// The goal of a file given without --goal, and whether it is a CommonJS
+/// module, as Node decides them. `.mjs` / `.mts` is an ES module and `.cjs` /
+/// `.cts` a CommonJS module (bd-9vouw.415). A `.js` / `.ts` file is what its
+/// package's `"type"` says (bd-9vouw.419); without one it is a CommonJS
+/// module unless its syntax makes it an ES module (bd-9vouw.541). Anything
+/// else is a script.
+fn goal_of_file(input: &Path, parser_options: &ParserOptions) -> (ParseGoal, bool) {
+    let module = match input.extension().and_then(|extension| extension.to_str()) {
+        Some("mjs" | "mts") => true,
+        Some("cjs" | "cts") => false,
+        Some("js" | "ts") => match package_type(input).as_deref() {
+            Some("module") => true,
+            Some("commonjs") => false,
+            _ => has_module_syntax(input, parser_options),
+        },
+        _ => return (ParseGoal::Script, false),
+    };
+    if module {
+        (ParseGoal::Module, false)
+    } else {
+        (ParseGoal::Script, true)
+    }
+}
+
+/// Whether a file is an ES module by its syntax alone: it does not parse as a
+/// script, and as a module it does or gets further. The module loader applies
+/// the same test to a dependency. Only a file with one of the words that can
+/// make the difference is parsed for it.
+fn has_module_syntax(input: &Path, parser_options: &ParserOptions) -> bool {
+    let Ok(source) = fs::read_to_string(input) else {
+        return false;
+    };
+    if !["import", "export", "await"]
+        .iter()
+        .any(|word| source.contains(word))
+    {
+        return false;
+    }
+    let Ok(prepared) = prepare_source_entry_for_public_entrypoints(
+        &source,
+        &input.display().to_string(),
+        "module-syntax",
+        "module-syntax",
+        "frankenctl",
+    ) else {
+        return false;
+    };
+    let reach = |goal| {
+        CanonicalEs2020Parser
+            .parse_with_options(prepared.prepared_source.as_str(), goal, parser_options)
+            .map_or_else(
+                |error| error.span.map_or(0, |span| span.start_offset),
+                |_| u64::MAX,
+            )
+    };
+    let script = reach(ParseGoal::Script);
+    script != u64::MAX && reach(ParseGoal::Module) > script
+}
+
 fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
     if has_help_flag(args) {
         return Ok(CommandSpec::HelpTopic(HelpTopic::Check));
     }
 
     let mut input: Option<PathBuf> = None;
-    let mut goal = ParseGoal::Script;
+    let mut goal: Option<ParseGoal> = None;
     let mut format = CheckOutputFormat::Human;
     let mut policy = CheckPolicySelection::Default;
     let mut out: Option<PathBuf> = None;
@@ -3031,7 +3182,7 @@ fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
     while index < args.len() {
         match args[index].as_str() {
             "--input" => input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?)),
-            "--goal" => goal = parse_goal(&next_arg(args, &mut index, "--goal")?)?,
+            "--goal" => goal = Some(parse_goal(&next_arg(args, &mut index, "--goal")?)?),
             "--format" => {
                 format = parse_check_output_format(&next_arg(args, &mut index, "--format")?)?
             }
@@ -3074,9 +3225,14 @@ fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
         return Err("witness synthesis requires --emit-witness, --witness-signing-key, and --witness-epoch together; the result is a Draft requiring independent promotion".to_string());
     }
 
+    let (parse_goal, commonjs_entry) = goal.map_or_else(
+        || goal_of_file(&input, &ParserOptions::default()),
+        |goal| (goal, false),
+    );
     Ok(CommandSpec::Check(CheckArgs {
         input,
-        parse_goal: goal,
+        parse_goal,
+        commonjs_entry,
         format,
         policy,
         out,
@@ -3453,6 +3609,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
 
     let mut input: Option<PathBuf> = None;
     let mut extension_id: Option<String> = None;
+    let mut package = PackageArgs::default();
     let mut goal = ParseGoal::Script;
     let mut commonjs_entry = false;
     let mut goal_given = false;
@@ -3471,6 +3628,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut data_contract_purpose = DEFAULT_DATA_CONTRACT_PURPOSE.to_string();
     let mut certificate_out: Option<PathBuf> = None;
     let mut state_db: Option<PathBuf> = None;
+    let mut calls: Option<PathBuf> = None;
     let mut witness: Option<PathBuf> = None;
     let mut witness_trust_root: Option<PathBuf> = None;
     let mut expected_witness_trust_digest: Option<String> = None;
@@ -3532,6 +3690,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
             "--state-db" => {
                 state_db = Some(PathBuf::from(next_arg(args, &mut index, "--state-db")?));
             }
+            "--calls" => calls = Some(PathBuf::from(next_arg(args, &mut index, "--calls")?)),
             "--witness" => {
                 witness = Some(PathBuf::from(next_arg(args, &mut index, "--witness")?));
             }
@@ -3632,6 +3791,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
             }
             flag => {
                 if !signing.parse_flag(args, &mut index)?
+                    && !package.parse_flag(args, &mut index)?
                     && !overrides.parse_flag(args, &mut index)?
                 {
                     return Err(format!("unknown run flag `{flag}`"));
@@ -3649,8 +3809,18 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
                 .to_string(),
         );
     }
-    let extension_id =
-        extension_id.ok_or_else(|| "run requires --extension-id <id>".to_string())?;
+    let package = package.finish()?;
+    if package.is_given() && module_root.is_some() {
+        return Err(
+            "--module-root cannot be combined with --package: modules load from the package"
+                .to_string(),
+        );
+    }
+    let extension_id = match extension_id {
+        Some(extension_id) => extension_id,
+        None if package.is_given() => String::new(),
+        None => return Err("run requires --extension-id <id>".to_string()),
+    };
     let witness_trust = parse_witness_trust_args(
         witness_trust_root,
         expected_witness_trust_digest,
@@ -3660,27 +3830,32 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
         return Err("--witness requires --witness-trust-root, --expected-witness-trust-digest, and --witness-epoch together".to_string());
     }
     let evidence_authority = signing.finish()?;
-    // Without --goal, the extension decides as Node's does: `.mjs` / `.mts`
-    // is an ES module and `.cjs` / `.cts` a CommonJS module (bd-9vouw.415);
-    // a `.js` / `.ts` file is an ES module in a `"type": "module"` package
-    // (bd-9vouw.419); anything else stays a script.
     if !goal_given {
-        match input.extension().and_then(|extension| extension.to_str()) {
-            Some("mjs" | "mts") => goal = ParseGoal::Module,
-            Some("cjs" | "cts") => commonjs_entry = true,
-            Some("js" | "ts") if package_scope_is_module(&input) => goal = ParseGoal::Module,
-            _ => {}
+        let mut parser_options = overrides.parser_options();
+        if let Some(tokens) = parser_max_token_count {
+            parser_options.budget.max_token_count = tokens;
         }
+        let (file_goal, commonjs) = goal_of_file(&input, &parser_options);
+        goal = file_goal;
+        commonjs_entry |= commonjs;
     }
     // Fail closed: a certificate bundle is meaningless without the data
     // contract that declares the claims it certifies.
     if certificate_out.is_some() && data_contract.is_none() {
         return Err("--certificate-out requires --data-contract <contract.json>".to_string());
     }
+    // The contract lists the sinks it allows, and the answers are not one.
+    if calls.is_some() && data_contract.is_some() {
+        return Err("--calls cannot be combined with --data-contract".to_string());
+    }
+    let calls = calls
+        .map(|calls| calls::CallArgs::new(calls, out.as_deref()))
+        .transpose()?;
 
     Ok(CommandSpec::Run(Box::new(RunArgs {
         input,
         extension_id,
+        package,
         parse_goal: goal,
         commonjs_entry,
         module_root,
@@ -3705,6 +3880,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
         parser_max_token_count,
         overrides,
         safe_mode,
+        calls,
         witness_mode,
     })))
 }
@@ -3743,6 +3919,8 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut cell_close_budget_ms: Option<u64> = None;
     let mut instruction_budget: Option<u64> = None;
     let mut overrides = ExecutionOverrides::default();
+    let mut egress = EgressArgs::default();
+    let mut package = PackageArgs::default();
 
     let mut index = 0usize;
     while index < args.len() {
@@ -3793,6 +3971,8 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
             }
             flag => {
                 if !signing.parse_flag(args, &mut index)?
+                    && !egress.parse_flag(args, &mut index)?
+                    && !package.parse_flag(args, &mut index)?
                     && !overrides.parse_flag(args, &mut index)?
                 {
                     return Err(format!("unknown agent-sandbox flag `{flag}`"));
@@ -3812,6 +3992,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
 
     Ok(CommandSpec::AgentSandbox(Box::new(AgentSandboxArgs {
         manifest,
+        package: package.finish()?,
         ifc_audit,
         input,
         parse_goal: goal,
@@ -3824,6 +4005,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
         cell_close_budget_ms,
         instruction_budget,
         overrides,
+        egress: egress.finish()?,
     })))
 }
 
@@ -5833,16 +6015,32 @@ fn execute_compile(args: CompileArgs) -> Result<i32, String> {
         &source_label,
         &prepared.prepared_source,
     );
+    // The lowering takes a `.cjs` file for CommonJS whatever the goal.
+    let commonjs = args.commonjs_entry
+        || matches!(
+            args.input
+                .extension()
+                .and_then(|extension| extension.to_str()),
+            Some("cjs" | "cts")
+        );
+    if let Some(error) = first_early_error(&ir0.tree, ir0.script_strict.unwrap_or(false), commonjs)
+    {
+        let error = error.into_parse_error(&source_label);
+        return Err(format!("parse failed: {error}"));
+    }
     let typed_hostcall_annotations = prepared
         .normalization_output
         .as_ref()
         .map(|out| out.typed_hostcall_annotations.clone());
-    let context = LoweringContext::new(
+    let mut context = LoweringContext::new(
         args.trace_id.clone(),
         args.decision_id.clone(),
         args.policy_id.clone(),
     )
     .with_typed_hostcall_annotations(typed_hostcall_annotations);
+    if args.commonjs_entry {
+        context = context.with_authenticated_commonjs_runtime_bindings();
+    }
     let (lowering, flow_profile) = if args.profile_flow {
         let start = std::time::Instant::now();
         let (output, sparse_flow) = lower_ir0_to_ir3_profiled(&ir0, &context)
@@ -6268,7 +6466,7 @@ fn execute_check(args: CheckArgs) -> Result<i32, String> {
     let (policy_id, granted_capabilities) = match &args.policy {
         CheckPolicySelection::Default => (
             OrchestratorConfig::default().policy_id,
-            run_cli_capability_set(args.parse_goal, false),
+            run_cli_capability_set(args.parse_goal, args.commonjs_entry),
         ),
         CheckPolicySelection::Strict => (
             "strict".to_string(),
@@ -6285,8 +6483,13 @@ fn execute_check(args: CheckArgs) -> Result<i32, String> {
             (manifest.policy_id, manifest.granted_capabilities)
         }
     };
-    let report = analyze_authority_footprint(&source, source_label.as_str(), args.parse_goal)
-        .with_capability_policy(policy_id, granted_capabilities);
+    let report = analyze_entry_authority_footprint(
+        &source,
+        source_label.as_str(),
+        args.parse_goal,
+        args.commonjs_entry,
+    )
+    .with_capability_policy(policy_id, granted_capabilities);
 
     if let Some(witness_path) = args.emit_witness.as_ref() {
         if report.outcome() != CheckOutcome::Clean {
@@ -6305,7 +6508,7 @@ fn execute_check(args: CheckArgs) -> Result<i32, String> {
         })?;
         let witness = synthesize_check_capability_witness(
             &report,
-            args.parse_goal,
+            run_cli_capability_set(args.parse_goal, args.commonjs_entry),
             signing_key,
             SecurityEpoch::from_raw(epoch),
         )?;
@@ -6332,7 +6535,7 @@ fn execute_check(args: CheckArgs) -> Result<i32, String> {
 
 fn synthesize_check_capability_witness(
     report: &AuthorityFootprintReport,
-    parse_goal: ParseGoal,
+    granted: BTreeSet<RuntimeCapability>,
     signing_key: SigningKey,
     epoch: SecurityEpoch,
 ) -> Result<CapabilityWitness, String> {
@@ -6352,10 +6555,7 @@ fn synthesize_check_capability_witness(
     )
     .map_err(|error| format!("failed to derive witness policy id: {error}"))?;
 
-    let mut required_tags: BTreeSet<String> = run_cli_capability_set(parse_goal, false)
-        .into_iter()
-        .map(|cap| cap.to_string())
-        .collect();
+    let mut required_tags: BTreeSet<String> = granted.iter().map(ToString::to_string).collect();
     for req in &report.required_capabilities {
         required_tags.insert(req.capability_tag.clone());
     }
@@ -7058,6 +7258,494 @@ fn execute_evidence_init(args: EvidenceInitArgs) -> Result<i32, String> {
     Ok(0)
 }
 
+/// `agent-sandbox` options for sending labelled data under an operator's
+/// approval (kbhh6.65).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EgressArgs {
+    request_out: Option<PathBuf>,
+    approvals: Vec<PathBuf>,
+    approver: Option<VerificationKey>,
+    key_file: Option<PathBuf>,
+}
+
+impl EgressArgs {
+    fn parse_flag(&mut self, args: &[String], index: &mut usize) -> Result<bool, String> {
+        let Some(flag) = args.get(*index).map(String::as_str) else {
+            return Ok(false);
+        };
+        let repeated = match flag {
+            "--egress-request-out" => self.request_out.is_some(),
+            "--egress-approval" => false,
+            "--egress-approver" => self.approver.is_some(),
+            "--egress-key" => self.key_file.is_some(),
+            _ => return Ok(false),
+        };
+        if repeated {
+            return Err(format!("{flag} may be specified only once"));
+        }
+        let value = next_arg(args, index, flag)?;
+        match flag {
+            "--egress-request-out" => self.request_out = Some(value.into()),
+            "--egress-approval" => self.approvals.push(value.into()),
+            "--egress-approver" => self.approver = Some(parse_approver_key(&value)?),
+            _ => self.key_file = Some(value.into()),
+        }
+        Ok(true)
+    }
+
+    fn finish(self) -> Result<Self, String> {
+        match (self.approvals.is_empty(), &self.approver, &self.key_file) {
+            (true, None, None) | (false, Some(_), Some(_)) => Ok(self),
+            _ => Err(
+                "--egress-approval, --egress-approver and --egress-key must be given together"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Check the approvals before any guest code runs. Without approvals the
+    /// gate only remembers the first refused request.
+    fn open_gate(&self, extension_id: &str) -> Result<EgressGate, String> {
+        if let Some(path) = &self.request_out
+            && path.symlink_metadata().is_ok()
+        {
+            return Err(format!(
+                "--egress-request-out `{}` already exists",
+                path.display()
+            ));
+        }
+        let (Some(approver), Some(key_file)) = (&self.approver, &self.key_file) else {
+            return Ok(EgressGate::capturing(extension_id));
+        };
+        let approvals = self
+            .approvals
+            .iter()
+            .map(|path| {
+                // Uses are recorded beside the real file, whatever link names it.
+                let real = fs::canonicalize(path).map_err(|error| {
+                    format!(
+                        "cannot open --egress-approval `{}`: {error}",
+                        path.display()
+                    )
+                })?;
+                let directory = real.parent().unwrap_or(Path::new("/")).to_path_buf();
+                Ok((load_json_file::<EgressApproval>(&real)?, directory))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        EgressGate::load(
+            extension_id,
+            approvals,
+            vec![approver.clone()],
+            &read_egress_key(key_file)?,
+            unix_time_ms()?,
+        )
+        .map_err(|error| format!("egress approval refused before the run: {error}"))
+    }
+}
+
+fn parse_approver_key(value: &str) -> Result<VerificationKey, String> {
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(value, &mut bytes)
+        .map_err(|_| "--egress-approver expects a public key of 64 hex digits".to_string())?;
+    VerificationKey::from_bytes(bytes)
+        .map_err(|error| format!("invalid --egress-approver: {error}"))
+}
+
+/// The egress key is stored like a signing seed: 32 raw bytes, owner-only.
+fn read_egress_key(path: &Path) -> Result<EgressKey, String> {
+    read_private_evidence_signing_key(path)
+        .map(|key| EgressKey::from_bytes(*key.as_bytes()))
+        .map_err(|error| format!("--egress-key `{}`: {error}", path.display()))
+}
+
+fn unix_time_ms() -> Result<u64, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .ok_or_else(|| "the system clock is outside the supported range".to_string())
+}
+
+fn write_new_file(path: &Path, private: bool, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut file = create_new_evidence_file(path, private)?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("failed to write `{}`: {error}", path.display()))
+}
+
+/// What a run did with approvals. It never shows the refused request, because
+/// an agent framework reads this report.
+#[derive(Debug, Clone, Serialize)]
+struct EgressOutput {
+    /// Ids of the approvals spent, in order.
+    approvals_used: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<EgressRefusalOutput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EgressRefusalOutput {
+    reason: EgressRefusal,
+    value_label: String,
+    steered_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_path: Option<String>,
+    next_step: String,
+}
+
+fn egress_output(args: &EgressArgs, gate: &EgressGate) -> Option<EgressOutput> {
+    let approvals_used = gate.admitted();
+    let refused = gate.refused().map(|refused| {
+        let written = args.request_out.as_deref().map(|path| {
+            let bytes = encode_json_value(&refused.pending, "pending egress request")?;
+            write_new_file(path, true, &bytes).map(|()| path)
+        });
+        let (request_path, next_step) = match written {
+            None => (
+                None,
+                "Rerun with --egress-request-out <pending.json> to give an operator the exact \
+                 request to approve."
+                    .to_string(),
+            ),
+            Some(Err(error)) => (
+                None,
+                format!("The request could not be saved for review: {error}"),
+            ),
+            Some(Ok(path)) => {
+                let request = shell_word(&path.display().to_string());
+                let steering = if refused.pending.steered_by.can_flow_to(&Label::Public) {
+                    String::new()
+                } else {
+                    format!(" --accept-steering-by {}", refused.pending.steered_by)
+                };
+                (
+                    Some(path.display().to_string()),
+                    format!(
+                        "An operator can review the request with `frankenctl approval show \
+                         --request {request}` and approve it with `frankenctl approval sign \
+                         --request {request} --signing-key <operator.seed> --egress-key \
+                         <egress.key> --valid-for-minutes 60{steering} --out <approval.json>`. \
+                         Then rerun with --egress-approval <approval.json> --egress-approver \
+                         <operator public key> --egress-key <egress.key>."
+                    ),
+                )
+            }
+        };
+        let next_step = if refused
+            .pending
+            .value_label
+            .join(&refused.pending.steered_by)
+            == Label::Internal
+        {
+            format!(
+                "{next_step} If the label comes from the answer of an earlier request, and what \
+                 that service answers is public, name its origin in the manifest's \
+                 `public_network_origins` instead."
+            )
+        } else {
+            next_step
+        };
+        let output = EgressRefusalOutput {
+            reason: refused.reason,
+            value_label: refused.pending.value_label.to_string(),
+            steered_by: refused.pending.steered_by.to_string(),
+            request_path,
+            next_step,
+        };
+        eprintln!(
+            "network request refused (data: {}, steered by: {}): {}\n{}",
+            output.value_label, output.steered_by, refused.reason, output.next_step
+        );
+        output
+    });
+    (refused.is_some() || !approvals_used.is_empty()).then_some(EgressOutput {
+        approvals_used,
+        refused,
+    })
+}
+
+/// Quote a path for a POSIX shell when it needs it.
+fn shell_word(word: &str) -> String {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+@%=:,".contains(&byte);
+    if !word.is_empty() && word.bytes().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// Give a replay the recorded approvals. It spends nothing outside itself.
+fn install_replay_egress(
+    orchestrator: &mut ExecutionOrchestrator,
+    extension_id: &str,
+    record: Option<&EgressReplay>,
+) -> Result<Option<Arc<EgressGate>>, String> {
+    record
+        .map(|record| {
+            let gate = EgressGate::for_replay(extension_id, record)
+                .map(Arc::new)
+                .map_err(|error| format!("recorded egress approvals are invalid: {error}"))?;
+            orchestrator.set_egress_gate(Arc::clone(&gate));
+            Ok(gate)
+        })
+        .transpose()
+}
+
+fn egress_diverged(gate: Option<&Arc<EgressGate>>, record: Option<&EgressReplay>) -> bool {
+    gate.map(|gate| gate.admitted()).as_ref() != record.map(|record| &record.admitted)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApprovalArgs {
+    Init {
+        signing_key_out: PathBuf,
+        egress_key_out: PathBuf,
+    },
+    Show {
+        request: PathBuf,
+    },
+    Sign {
+        request: PathBuf,
+        signing_key: PathBuf,
+        egress_key: PathBuf,
+        valid_for_minutes: u64,
+        max_uses: u32,
+        accept_steering_by: Label,
+        out: PathBuf,
+    },
+}
+
+fn parse_approval_command(args: &[String]) -> Result<CommandSpec, String> {
+    if args.is_empty() || has_help_flag(args) {
+        return Ok(CommandSpec::HelpTopic(HelpTopic::Approval));
+    }
+    let subcommand = args[0].as_str();
+    let allowed: &[&str] = match subcommand {
+        "init" => &["--signing-key-out", "--egress-key-out"],
+        "show" => &["--request"],
+        "sign" => &[
+            "--request",
+            "--signing-key",
+            "--egress-key",
+            "--valid-for-minutes",
+            "--max-uses",
+            "--accept-steering-by",
+            "--out",
+        ],
+        other => {
+            return Err(format!(
+                "unknown approval subcommand `{other}` (expected init, show or sign)"
+            ));
+        }
+    };
+    let mut values = BTreeMap::new();
+    let mut index = 1;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        if !allowed.contains(&flag) {
+            return Err(format!("unknown approval {subcommand} flag `{flag}`"));
+        }
+        if values
+            .insert(flag, next_arg(args, &mut index, flag)?)
+            .is_some()
+        {
+            return Err(format!("{flag} may be specified only once"));
+        }
+        index += 1;
+    }
+    let mut required = |flag: &str| {
+        values
+            .remove(flag)
+            .ok_or_else(|| format!("approval {subcommand} requires {flag}"))
+    };
+    let parsed = match subcommand {
+        "init" => ApprovalArgs::Init {
+            signing_key_out: required("--signing-key-out")?.into(),
+            egress_key_out: required("--egress-key-out")?.into(),
+        },
+        "show" => ApprovalArgs::Show {
+            request: required("--request")?.into(),
+        },
+        _ => ApprovalArgs::Sign {
+            request: required("--request")?.into(),
+            signing_key: required("--signing-key")?.into(),
+            egress_key: required("--egress-key")?.into(),
+            valid_for_minutes: parse_positive_u64(
+                &required("--valid-for-minutes")?,
+                "--valid-for-minutes",
+            )?,
+            out: required("--out")?.into(),
+            max_uses: values.get("--max-uses").map_or(Ok(1), |value| {
+                parse_positive_u64(value, "--max-uses").and_then(|uses| {
+                    u32::try_from(uses).map_err(|_| "--max-uses is too large".to_string())
+                })
+            })?,
+            accept_steering_by: values
+                .get("--accept-steering-by")
+                .map_or(Ok(Label::Public), |value| parse_ifc_label(value))?,
+        },
+    };
+    Ok(CommandSpec::Approval(parsed))
+}
+
+fn parse_ifc_label(value: &str) -> Result<Label, String> {
+    [
+        Label::Public,
+        Label::Internal,
+        Label::Confidential,
+        Label::Secret,
+        Label::TopSecret,
+    ]
+    .into_iter()
+    .find(|label| label.to_string() == value)
+    .ok_or_else(|| {
+        format!("unknown label `{value}` (expected public, internal, confidential, secret or top_secret)")
+    })
+}
+
+fn execute_approval(args: ApprovalArgs) -> Result<i32, String> {
+    use zeroize::Zeroizing;
+
+    match args {
+        ApprovalArgs::Init {
+            signing_key_out,
+            egress_key_out,
+        } => {
+            let mut seeds = Zeroizing::new([[0u8; SIGNING_KEY_LEN]; 2]);
+            for seed in seeds.iter_mut() {
+                rand::rngs::OsRng
+                    .try_fill_bytes(seed)
+                    .map_err(|_| "operating-system randomness is unavailable".to_string())?;
+            }
+            let approver = SigningKey::from_bytes(seeds[0])
+                .map_err(|_| "generated signing key was invalid".to_string())?
+                .verification_key();
+            write_new_file(&signing_key_out, true, &seeds[0])?;
+            write_new_file(&egress_key_out, true, &seeds[1])?;
+            print_json(&serde_json::json!({
+                "approver_public_key": approver.to_hex(),
+                "signing_key_path": signing_key_out,
+                "egress_key_path": egress_key_out,
+            }))?;
+        }
+        ApprovalArgs::Show { request } => {
+            print!("{}", describe_pending_egress(&load_json_file(&request)?));
+        }
+        ApprovalArgs::Sign {
+            request,
+            signing_key,
+            egress_key,
+            valid_for_minutes,
+            max_uses,
+            accept_steering_by,
+            out,
+        } => {
+            let pending: PendingEgress = load_json_file(&request)?;
+            let now = unix_time_ms()?;
+            let mut id = [0u8; 16];
+            rand::rngs::OsRng
+                .try_fill_bytes(&mut id)
+                .map_err(|_| "operating-system randomness is unavailable".to_string())?;
+            let approval = EgressApproval::sign(
+                &pending,
+                &ApprovalTerms {
+                    steering_accepted: accept_steering_by,
+                    max_uses,
+                    not_before_ms: now,
+                    not_after_ms: valid_for_minutes
+                        .checked_mul(60_000)
+                        .and_then(|span| now.checked_add(span))
+                        .ok_or("--valid-for-minutes is too large")?,
+                },
+                id,
+                &read_egress_key(&egress_key)?,
+                &read_private_evidence_signing_key(&signing_key)?,
+            )
+            .map_err(|error| match error {
+                EgressApprovalError::SteeringNotAccepted { ref steered_by } => format!(
+                    "not approved: {error}. To accept it, add --accept-steering-by {steered_by}"
+                ),
+                error => format!("not approved: {error}"),
+            })?;
+            write_new_file(
+                &out,
+                false,
+                &encode_json_value(&approval, "egress approval")?,
+            )?;
+            eprint!("{}", describe_pending_egress(&pending));
+            print_json(&serde_json::json!({
+                "approval_path": out,
+                "approval_id": approval.approval_id,
+                "approver_public_key": approval.authorized_by.to_hex(),
+                "extension_id": approval.extension_id,
+                "destination": approval.destination.to_string(),
+                "steering_accepted": approval.steering_accepted.to_string(),
+                "max_uses": approval.max_uses,
+                "not_after_ms": approval.not_after_ms,
+            }))?;
+        }
+    }
+    Ok(0)
+}
+
+/// The request in full, for the operator's terminal. Guest text is escaped, so
+/// it cannot hide or restyle what follows it.
+fn describe_pending_egress(pending: &PendingEgress) -> String {
+    const SHOWN_BODY_BYTES: usize = 64 * 1024;
+
+    let request = &pending.request;
+    let mut text = format!(
+        "Extension:   {}\nDestination: {}\nURL:         {}\n",
+        pending.extension_id.escape_debug(),
+        request.destination().map_or_else(
+            || "none: this request cannot be approved".to_string(),
+            |destination| destination.to_string().escape_debug().to_string()
+        ),
+        request.url.escape_debug(),
+    );
+    for (name, value) in &request.headers {
+        text.push_str(&format!(
+            "Header:      {}: {}\n",
+            name.escape_debug(),
+            value.escape_debug()
+        ));
+    }
+    match &request.body {
+        None => text.push_str("Body:        none\n"),
+        Some(body) => {
+            text.push_str(&format!("Body:        {} bytes\n", body.len()));
+            let shown = &body[..body.len().min(SHOWN_BODY_BYTES)];
+            match std::str::from_utf8(shown) {
+                Ok(shown) => {
+                    for line in shown.split('\n') {
+                        text.push_str(&format!("  | {}\n", line.escape_debug()));
+                    }
+                }
+                Err(_) => text.push_str(&format!("  hex {}\n", hex::encode(shown))),
+            }
+            if shown.len() < body.len() {
+                text.push_str(&format!(
+                    "  NOT SHOWN: the remaining {} bytes\n",
+                    body.len() - shown.len()
+                ));
+            }
+        }
+    }
+    text.push_str(&format!("Data label:  {}\n", pending.value_label));
+    if pending.steered_by.can_flow_to(&Label::Public) {
+        text.push_str("Steered by:  nothing protected\n");
+    } else {
+        text.push_str(&format!(
+            "Steered by:  {0}\n  The program read {0} data and branched on it before sending. Whether and\n  \
+             when it sends can reveal that data, besides the contents above.\n",
+            pending.steered_by
+        ));
+    }
+    text
+}
+
 fn load_pinned_runtime_snapshot(
     trust: &ReplayEvidenceTrustArgs,
 ) -> Result<(EvidenceTrustSnapshot, String), String> {
@@ -7332,6 +8020,7 @@ mod configured_evidence_tests {
         .expect("manifest");
         AgentSandboxArgs {
             manifest,
+            package: PackageArgs::default(),
             ifc_audit: false,
             input,
             parse_goal: ParseGoal::Script,
@@ -7344,6 +8033,7 @@ mod configured_evidence_tests {
             cell_close_budget_ms: None,
             instruction_budget: None,
             overrides: ExecutionOverrides::default(),
+            egress: EgressArgs::default(),
         }
     }
 
@@ -7397,7 +8087,10 @@ mod configured_evidence_tests {
             let effects = input["execution"]["host_effect_transcript"]
                 .as_array()
                 .unwrap();
-            assert_eq!(effects.len(), 1);
+            // The refused request is on record, and nothing was sent.
+            assert_eq!(effects.len(), 2);
+            assert_eq!(effects[1][0]["kind"], "network_request");
+            assert_eq!(effects[1][1]["Err"]["kind"], "denied");
             assert_eq!(effects[0][0]["kind"], "fs_read");
             assert_eq!(
                 effects[0][1]["Ok"]["bytes"],
@@ -7431,6 +8124,126 @@ mod configured_evidence_tests {
                 listener.accept().unwrap_err().kind(),
                 std::io::ErrorKind::WouldBlock
             );
+        }
+    }
+
+    /// An approval sends one exact request once, and both that run and the
+    /// refused second one replay with the service gone (kbhh6.65).
+    #[test]
+    fn sandbox_sends_an_approved_file_once_and_replays_it_offline() {
+        use std::io::{Read, Write};
+
+        let dir = directory();
+        let (_, authority) = initialize(&dir);
+        let mut args = sandbox_fixture(&dir, authority.clone());
+        args.emit_evidence_trust = None;
+        args.ifc_audit = true;
+        fs::write(dir.join("root/input"), "4711").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let mut policy: serde_json::Value = load_json_file(&args.manifest).unwrap();
+        policy["tool_grants"] = serde_json::json!([
+            {"tool_name": "js", "capability_tag": "builtin"},
+            {"tool_name": "read", "capability_tag": "fs_read"},
+            {"tool_name": "network", "capability_tag": "network_egress"}
+        ]);
+        policy["network_allowlist"] = serde_json::json!([endpoint]);
+        write_json_file(&args.manifest, &policy).unwrap();
+        fs::write(
+            &args.input,
+            format!(
+                "const body=require('fs').readFileSync('input','utf8');
+                 fetch('http://{endpoint}/sink',{{method:'POST',body}});"
+            ),
+        )
+        .unwrap();
+
+        // Refused, and saved for the operator.
+        let pending = dir.join("pending.json");
+        args.egress.request_out = Some(pending.clone());
+        args.out = Some(dir.join("refused-first.json"));
+        assert_eq!(execute_agent_sandbox(args.clone()).unwrap(), 2);
+        assert!(
+            execute_agent_sandbox(args.clone())
+                .unwrap_err()
+                .contains("already exists")
+        );
+        args.egress.request_out = None;
+
+        let keys = |name: &str| dir.join(name);
+        execute_approval(ApprovalArgs::Init {
+            signing_key_out: keys("operator.seed"),
+            egress_key_out: keys("egress.key"),
+        })
+        .unwrap();
+        let approval = dir.join("approval.json");
+        execute_approval(ApprovalArgs::Sign {
+            request: pending,
+            signing_key: keys("operator.seed"),
+            egress_key: keys("egress.key"),
+            valid_for_minutes: 5,
+            max_uses: 1,
+            accept_steering_by: Label::Public,
+            out: approval.clone(),
+        })
+        .unwrap();
+        args.egress.approver = Some(
+            read_private_evidence_signing_key(&keys("operator.seed"))
+                .unwrap()
+                .verification_key(),
+        );
+        args.egress.key_file = Some(keys("egress.key"));
+        args.egress.approvals = vec![approval];
+
+        let service = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !received.ends_with(b"4711") {
+                let read = stream.read(&mut chunk).unwrap();
+                assert_ne!(read, 0, "the request ended before its body");
+                received.extend_from_slice(&chunk[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+            // Dropping the listener here refuses any later connection.
+            received
+        });
+        let sent = dir.join("sent.json");
+        args.out = Some(sent.clone());
+        assert_eq!(execute_agent_sandbox(args.clone()).unwrap(), 0);
+        assert!(service.join().unwrap().starts_with(b"POST /sink HTTP/1.1"));
+        let report: serde_json::Value = load_json_file(&sent).unwrap();
+        let used = report["egress"]["approvals_used"].as_array().unwrap();
+        assert_eq!(used.len(), 1);
+        let audit = &report["replay"]["replay_input"]["ifc_flow_audit"]["entries"];
+        let released = audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["decision"] == "Declassified")
+            .expect("the release is audited");
+        assert_eq!(released["receipt_id"], used[0]);
+
+        let again = dir.join("again.json");
+        args.out = Some(again.clone());
+        assert_eq!(execute_agent_sandbox(args).unwrap(), 2);
+        let report: serde_json::Value = load_json_file(&again).unwrap();
+        assert_eq!(report["egress"]["refused"]["reason"], "already_used");
+
+        for trace in [sent, again] {
+            let replay = ReplayArgs {
+                out: Some(trace.with_extension("replay.json")),
+                trace,
+                compare_trace: None,
+                mode: ReplayMode::Strict,
+                fleet_trace: None,
+                evidence_trust: Some(authority.trust.clone()),
+                witness_trust: None,
+                tui_snapshot: None,
+            };
+            assert_eq!(execute_replay(replay).unwrap(), 0);
         }
     }
 
@@ -7477,6 +8290,15 @@ mod configured_evidence_tests {
             assert_eq!(success["report"]["completion_label"], label);
             assert_eq!(success["report"]["execution_value"], shown);
             assert_eq!(success["replay"]["execution_value"], CONTENTS);
+            // Outside the operator's replay section the contents appear only
+            // when the agent may see them.
+            let mut agent_facing = success.clone();
+            agent_facing["replay"].take();
+            assert_eq!(
+                agent_facing.to_string().contains(CONTENTS),
+                class.is_none(),
+                "{agent_facing}"
+            );
             assert_eq!(execute_replay(replay.clone()).unwrap(), 0);
             success["report"]["execution_value"] = "something else".into();
             write_json_file(&trace, &success).unwrap();
@@ -7489,6 +8311,13 @@ mod configured_evidence_tests {
             assert!(text.contains(shown), "{text}");
             assert_eq!(text.contains(CONTENTS), class.is_none(), "{text}");
             assert_eq!(failure["classification"], "execution_failed");
+            let mut agent_facing = failure.clone();
+            agent_facing["replay_input"].take();
+            assert_eq!(
+                agent_facing.to_string().contains(CONTENTS),
+                class.is_none(),
+                "{agent_facing}"
+            );
             assert!(
                 failure["replay_input"]["execution"]["error"]
                     .to_string()
@@ -7500,6 +8329,119 @@ mod configured_evidence_tests {
             let error = execute_replay(replay.clone()).unwrap_err();
             assert!(error.contains("error text differs"), "{error}");
         }
+    }
+
+    /// A report from the 0.3.0 release build of 093f153d4, before records had
+    /// a type for each kind of ending. Its signatures and its record must stay
+    /// good; whether it re-executes depends on how the program is lowered today.
+    #[test]
+    fn a_schema_2_0_failure_report_still_verifies() {
+        let saved: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/failed_run_evidence_schema_2_0.json"
+        ))
+        .unwrap();
+        let dir = directory();
+        let snapshot = dir.join("trust-2-0.json");
+        write_json_file(&snapshot, &saved["trust"]).unwrap();
+        let report: ReplayableFailedRunReport =
+            serde_json::from_value(saved["report"].clone()).unwrap();
+        let mut artifact = report.committed_evidence_chain.clone().unwrap();
+        let input = report.replay_input.as_ref().unwrap();
+        assert_eq!(artifact.entries[0].schema_version.minor, 0);
+        let trust = ReplayEvidenceTrustArgs {
+            snapshot,
+            expected_digest: saved["report"]["evidence_trust_snapshot_digest"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        };
+        authenticate_failed_run_report_evidence(&report, &artifact, input, &trust).unwrap();
+        assert!(
+            failed_run_evidence_divergences(&artifact, input)
+                .unwrap()
+                .is_empty()
+        );
+
+        // The old rule still catches what it caught.
+        artifact.entries[0].chosen_action.action_name = "allow".to_string();
+        artifact.entries[0].metadata.remove("interpreter_error");
+        assert_eq!(
+            failed_run_evidence_divergences(&artifact, input)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// Both reports were written by the 0.3.0 release.
+    #[test]
+    fn reports_from_before_schema_2_1_still_replay() {
+        let dir = directory();
+        let replay = |saved: &serde_json::Value, name: &str| {
+            let trace = dir.join(format!("{name}.json"));
+            let snapshot = dir.join(format!("{name}-trust.json"));
+            write_json_file(&trace, &saved["report"]).unwrap();
+            write_json_file(&snapshot, &saved["trust"]).unwrap();
+            let out = dir.join(format!("{name}-replay.json"));
+            let digest = saved["report"]["evidence_trust_snapshot_digest"].as_str();
+            let result = |authenticated: bool, out: Option<PathBuf>| {
+                execute_replay(ReplayArgs {
+                    trace: trace.clone(),
+                    compare_trace: None,
+                    mode: ReplayMode::Strict,
+                    out,
+                    fleet_trace: None,
+                    evidence_trust: authenticated.then(|| ReplayEvidenceTrustArgs {
+                        snapshot: snapshot.clone(),
+                        expected_digest: digest.unwrap().to_string(),
+                    }),
+                    witness_trust: None,
+                    tui_snapshot: None,
+                })
+            };
+            result(true, Some(out.clone()))
+                .or_else(|_| result(false, Some(out.clone())))
+                .map(|_| load_json_file::<serde_json::Value>(&out).unwrap())
+        };
+        let failed: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/failed_run_evidence_schema_2_0.json"
+        ))
+        .unwrap();
+        let report = replay(&failed, "failed").unwrap();
+        assert_eq!(report["evidence_authenticated"], true);
+        assert_eq!(report["failed_execution_content_match"], true);
+
+        let finished: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/run_report_evidence_schema_2_0.json"
+        ))
+        .unwrap();
+        let report = replay(&finished, "finished").unwrap();
+        assert_eq!(report["evidence_authenticated"], true);
+        assert_eq!(report["unsigned_execution_content_match"], true);
+        assert_eq!(report["decisions_match"], true);
+        assert_eq!(
+            report["earlier_loss_table"],
+            serde_json::json!([
+                "expected loss of `Quarantine` (millionths): reported 10982000, now 11010000"
+            ])
+        );
+
+        // Only the losses of other actions may differ, and only in old records.
+        let entries = "/report/evidence_chain_artifact/entries/0";
+        let mut other_choice = finished.clone();
+        let entry = other_choice.pointer_mut(entries).unwrap();
+        entry["chosen_action"]["expected_loss_millionths"] = 1.into();
+        let error = replay(&other_choice, "other-choice").unwrap_err();
+        assert!(error.contains("differs from the reported"), "{error}");
+        let mut other_filter = finished.clone();
+        let entry = other_filter.pointer_mut(entries).unwrap();
+        entry["candidates"][2]["filtered"] = true.into();
+        replay(&other_filter, "other-filter").unwrap_err();
+        let mut new_record = finished;
+        let entry = new_record.pointer_mut(entries).unwrap();
+        entry["schema_version"]["minor"] = 1.into();
+        let error = replay(&new_record, "new-record").unwrap_err();
+        assert!(error.contains("reported 10982000, now 11010000"), "{error}");
     }
 
     #[test]
@@ -7556,7 +8498,10 @@ mod configured_evidence_tests {
         let effects = input["execution"]["host_effect_transcript"]
             .as_array()
             .unwrap();
-        assert_eq!(effects.len(), 1);
+        // The refused request is on record, and nothing was sent.
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[1][0]["kind"], "network_request");
+        assert_eq!(effects[1][1]["Err"]["kind"], "denied");
         assert_eq!(effects[0][0]["kind"], "fs_read");
         let expected: FailedExecutionReplayContext =
             serde_json::from_value(input["execution"].clone()).unwrap();
@@ -8404,8 +9349,19 @@ fn new_cli_orchestrator(
     Ok((orchestrator, authority))
 }
 
+fn admitted_package_id(decision: Option<&PackageDecision>) -> Option<String> {
+    decision
+        .and_then(|decision| decision.admission.as_ref().ok())
+        .map(|package| package.package_id().to_string())
+}
+
 fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     validate_run_paths(&args)?;
+    if let Some(root) = args.package.root()? {
+        args.module_root = Some(root);
+    }
+    // A contract names the input as the operator does.
+    let contract_input = args.input.display().to_string();
     anchor_run_module_paths(&mut args)?;
     let configured_evidence = args
         .evidence_authority
@@ -8414,8 +9370,17 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         .transpose()?;
     let source = fs::read_to_string(&args.input)
         .map_err(|error| format!("failed to read source `{}`: {error}", args.input.display()))?;
+    let decision = args.package.decide(&args.input, &source)?;
+    let refused = decision
+        .as_ref()
+        .is_some_and(|decision| decision.admission.is_err());
+    if args.extension_id.is_empty()
+        && let Some(name) = decision.as_ref().and_then(|decision| decision.name.clone())
+    {
+        args.extension_id = name;
+    }
     let source_hash = ContentHash::compute(source.as_bytes());
-    let bound_contract = load_and_bind_data_contract(&args, &source_hash)?;
+    let bound_contract = load_and_bind_data_contract(&args, &contract_input, &source_hash)?;
     let data_contract = bound_contract.as_ref().map(|(_, binding)| binding.clone());
 
     let source_label = args.input.display().to_string();
@@ -8425,6 +9390,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     // uncertified with span provenance, never a silent non-use claim).
     let e8_scan: Option<E8AnalyzedSubsetScan> = bound_contract
         .as_ref()
+        .filter(|_| !refused)
         .map(|_| scan_source(&source, &source_label, args.parse_goal));
     let loaded_witness = args
         .witness
@@ -8432,6 +9398,10 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         .map(|path| load_json_file::<CapabilityWitness>(path))
         .transpose()?;
     let mut capabilities = run_cli_capabilities(args.parse_goal, args.commonjs_entry);
+    let package_id = admitted_package_id(decision.as_ref());
+    if let Some(Ok(package)) = decision.as_ref().map(|decision| &decision.admission) {
+        capabilities.retain(|capability| package.declares(capability));
+    }
     if let Some(witness) = loaded_witness.as_ref() {
         let allowed: BTreeSet<&str> = witness
             .required_capabilities
@@ -8487,6 +9457,13 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     )?;
     let replay_cell_close_budget_ms = orchestrator_config.cell_close_budget_ms;
     let run_epoch = orchestrator_config.epoch;
+    // Before the orchestrator, so that it outlives it: see
+    // `calls::AdmissionWatch`.
+    let call_session = args
+        .calls
+        .as_ref()
+        .map(|calls| calls.open(&args, &package))
+        .transpose()?;
     let (mut orchestrator, evidence_authority) = new_cli_orchestrator(
         orchestrator_config,
         run_runtime_config(args.instruction_budget, &args.overrides),
@@ -8500,14 +9477,12 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     if args.safe_mode {
         orchestrator.set_safe_mode(true);
     }
-    if let Some(state_db) = args.state_db.as_ref() {
-        orchestrator.open_state_db(state_db).map_err(|error| {
-            format!(
-                "failed to open durable control-plane database `{}`: {error}",
-                state_db.display()
-            )
-        })?;
-    }
+    package::install_admission(
+        &mut orchestrator,
+        args.state_db.as_deref(),
+        decision.as_ref(),
+        true,
+    )?;
     if let Some(witness) = loaded_witness.as_ref() {
         orchestrator.set_capability_witness(witness.clone());
     }
@@ -8525,6 +9500,9 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         .map_err(|error| format!("failed to derive data-contract IFC ingress binding: {error}"))?;
     if let Some(ingress) = data_contract_ingress.as_ref() {
         orchestrator.set_data_contract_ingress(ingress.clone());
+    }
+    if let Some(session) = &call_session {
+        orchestrator.set_call_session(Arc::clone(session));
     }
     let (execution, json_parse_probe) =
         JsonParseProbe::measure(args.json_parse_mode, || orchestrator.execute(&package));
@@ -8546,6 +9524,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
                 witness_mode: args.witness_mode,
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
                 package: &package,
+                package_id: package_id.as_deref(),
                 source_label: &source_label,
                 policy_id: &policy_id,
                 epoch: run_epoch,
@@ -8556,6 +9535,8 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
                 capability_witness: loaded_witness.as_ref(),
                 data_contract_ingress: data_contract_ingress.as_ref(),
                 agent_sandbox_manifest: None,
+                egress: None,
+                calls: call_session.as_deref(),
             };
             let emitted = if let Some(rejection) = lowering_rejection(&error) {
                 emit_lowering_rejection("run", &failed_ctx, &mut orchestrator, &error, rejection)
@@ -8564,7 +9545,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
                     "run",
                     &args.input,
                     args.out.as_deref(),
-                    &orchestrator,
+                    &mut orchestrator,
                     &error,
                     Some(&failed_ctx),
                 )
@@ -8649,6 +9630,8 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
             let receipt = e8_preflight_receipt
                 .as_ref()
                 .expect("data-contract runs always build a preflight receipt");
+            let mut granted = run_cli_capability_set(args.parse_goal, args.commonjs_entry);
+            granted.retain(|capability| package.capabilities.contains(&capability.to_string()));
             Some(write_certificate_bundle(
                 dir,
                 contract,
@@ -8658,7 +9641,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
                 &result,
                 &policy_id,
                 args.parse_goal,
-                run_cli_capability_set(args.parse_goal, args.commonjs_entry),
+                granted,
                 configured_evidence
                     .as_ref()
                     .and_then(LoadedRunEvidenceAuthority::certificate_authority),
@@ -8686,6 +9669,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         source: package.source.clone(),
         source_label: source_label.clone(),
         extension_id: package.extension_id.clone(),
+        package_id,
         parse_goal: args.parse_goal.as_str().to_string(),
         policy_id: policy_id.clone(),
         policy_epoch: result.epoch.as_u64(),
@@ -8694,6 +9678,8 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         capability_witness: loaded_witness,
         data_contract_ingress,
         agent_sandbox_manifest: None,
+        egress: None,
+        calls: call_session.as_deref().map(CallSession::log),
         instruction_budget: args.instruction_budget,
         clock_epoch_ms: resolved_clock_epoch_ms,
         parser_max_token_count: args.parser_max_token_count,
@@ -8728,6 +9714,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         schema_version: RUN_COMMAND_SCHEMA_VERSION.to_string(),
         build: build_identity(),
         extension_id: result.extension_id.clone(),
+        package: PackageStatus::of(decision.as_ref()),
         trace_id: result.trace_id.clone(),
         decision_id: result.decision_id.clone(),
         policy_id,
@@ -8757,6 +9744,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         replay_input_signature,
         console_output: result.console_output.clone(),
         dropped_console_entries: result.dropped_console_entries,
+        calls: call_session.as_deref().map(CallSession::chain),
         observability_mode: default_capture_observability_mode(),
     };
 
@@ -8769,7 +9757,9 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     if let Some(path) = args.out.as_ref() {
         write_bytes_file(path, &output_bytes)?;
     }
-    write_json_bytes_stdout(&output_bytes)?;
+    if call_session.is_none() {
+        write_json_bytes_stdout(&output_bytes)?;
+    }
 
     // Canonical CLI exit disposition shared with `agent-sandbox` (M1-S2,
     // bd-rc-2026-12-14-bridge-kbhh6.3): emit the full signed report for
@@ -9387,17 +10377,17 @@ mod run_profile_tests {
 
 fn load_and_bind_data_contract(
     args: &RunArgs,
+    input_path: &str,
     source_hash: &ContentHash,
 ) -> Result<Option<(DataContract, DataContractRunBinding)>, String> {
     let Some(path) = args.data_contract.as_ref() else {
         return Ok(None);
     };
     let contract: DataContract = load_json_file(path)?;
-    let input_path = args.input.display().to_string();
     let binding = contract
         .bind_to_run(
             &args.extension_id,
-            &input_path,
+            input_path,
             &args.data_contract_purpose,
             Some(source_hash),
         )
@@ -9483,6 +10473,7 @@ fn write_certificate_bundle(
 struct AgentSandboxCommandOutput<'a> {
     schema_version: String,
     build: BuildIdentity,
+    package: PackageStatus,
     manifest_schema_version: String,
     report: AgentSandboxReport,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -9493,6 +10484,8 @@ struct AgentSandboxCommandOutput<'a> {
     e8_preflight_receipt: Option<E8RefusalLedgerReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     certificate_bundle: Option<CertificateBundleSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    egress: Option<EgressOutput>,
     evidence_chain_instance_id: String,
     evidence_ledger_id: String,
     evidence_chain_head: String,
@@ -9531,6 +10524,18 @@ fn sandbox_evidence_paths(args: &AgentSandboxArgs) -> Result<Vec<(&'static str, 
     if let Some(path) = args.emit_evidence_trust.as_deref() {
         files.push(("--emit-evidence-trust", path));
     }
+    if let Some(path) = args.egress.request_out.as_deref() {
+        files.push(("--egress-request-out", path));
+    }
+    if let Some(path) = args.egress.key_file.as_deref() {
+        files.push(("--egress-key", path));
+    }
+    files.extend(
+        args.egress
+            .approvals
+            .iter()
+            .map(|path| ("--egress-approval", path.as_path())),
+    );
     let certificate_paths = args
         .certificate_out
         .as_deref()
@@ -9583,7 +10588,7 @@ fn validate_sandbox_evidence_roots(
         {
             return Err(format!("{flag} must be outside host_io_root"));
         }
-        if flag == "--evidence-key-file"
+        if matches!(flag, "--evidence-key-file" | "--egress-key")
             && (resolved_path_within(path, &module_root)?
                 || bundle
                     .as_ref()
@@ -9591,10 +10596,9 @@ fn validate_sandbox_evidence_roots(
                     .transpose()?
                     .unwrap_or(false))
         {
-            return Err(
-                "private evidence key must be outside the source directory and certificate bundle"
-                    .to_string(),
-            );
+            return Err(format!(
+                "{flag} is private and must be outside the source directory and certificate bundle"
+            ));
         }
         // A second name in the guest tree would bypass path containment.
         match fs::metadata(path) {
@@ -9627,6 +10631,14 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         )
     })?;
 
+    let egress_files: Vec<_> = protected
+        .iter()
+        .filter(|(flag, _)| flag.starts_with("--egress"))
+        .cloned()
+        .collect();
+    validate_sandbox_evidence_roots(&args, &manifest, &egress_files)?;
+    package::keep_state_from_guest(&manifest, args.parse_goal == ParseGoal::Module)?;
+    let egress_gate = Arc::new(args.egress.open_gate(&manifest.agent_id)?);
     let configured_evidence = if let Some(authority) = &args.evidence_authority {
         validate_sandbox_evidence_roots(&args, &manifest, &protected)?;
         Some(load_configured_run_evidence_authority(authority)?)
@@ -9635,6 +10647,11 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     };
     let source = fs::read_to_string(&args.input)
         .map_err(|error| format!("failed to read source `{}`: {error}", args.input.display()))?;
+    let decision = args.package.decide(&args.input, &source)?;
+    let refused = decision
+        .as_ref()
+        .is_some_and(|decision| decision.admission.is_err());
+    let package_id = admitted_package_id(decision.as_ref());
     let source_hash = ContentHash::compute(source.as_bytes());
     let module_goal = args.parse_goal == ParseGoal::Module;
 
@@ -9671,6 +10688,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     // (uncertified) even for a clean scan — honest until that surface lands.
     let e8_scan: Option<E8AnalyzedSubsetScan> = bound_contract
         .as_ref()
+        .filter(|_| !refused)
         .map(|_| scan_source(&source, &args.input.display().to_string(), args.parse_goal));
     let package = manifest
         .to_extension_package(
@@ -9704,6 +10722,8 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         &source_hash,
     )?;
     orchestrator.set_capture_ifc_audit(args.ifc_audit);
+    package::install_admission(&mut orchestrator, None, decision.as_ref(), false)?;
+    orchestrator.set_egress_gate(Arc::clone(&egress_gate));
     let data_contract_ingress = bound_contract
         .as_ref()
         .map(|(contract, binding)| contract.ifc_ingress(binding))
@@ -9748,6 +10768,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
                 package: &package,
+                package_id: package_id.as_deref(),
                 source_label: &source_label,
                 policy_id: &policy_id,
                 epoch: run_epoch,
@@ -9758,6 +10779,8 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 capability_witness: None,
                 data_contract_ingress: data_contract_ingress.as_ref(),
                 agent_sandbox_manifest: Some(&manifest),
+                egress: Some((&args.egress, &egress_gate)),
+                calls: None,
             };
             if let Some(rejection) = lowering_rejection(&error) {
                 return emit_lowering_rejection(
@@ -9772,7 +10795,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 "agent-sandbox",
                 &args.input,
                 args.out.as_deref(),
-                &orchestrator,
+                &mut orchestrator,
                 &error,
                 Some(&failed_ctx),
             );
@@ -9861,6 +10884,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         source: package.source.clone(),
         source_label: args.input.display().to_string(),
         extension_id: package.extension_id.clone(),
+        package_id,
         parse_goal: args.parse_goal.as_str().to_string(),
         policy_id: policy_id.clone(),
         policy_epoch: result.epoch.as_u64(),
@@ -9869,6 +10893,8 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         capability_witness: None,
         data_contract_ingress,
         agent_sandbox_manifest: Some(manifest),
+        calls: None,
+        egress: egress_gate.replay_record(),
         instruction_budget: args.instruction_budget,
         clock_epoch_ms: None,
         parser_max_token_count: None,
@@ -9928,12 +10954,14 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     let output = AgentSandboxCommandOutput {
         schema_version: AGENT_SANDBOX_COMMAND_SCHEMA_VERSION.to_string(),
         build: build_identity(),
+        package: PackageStatus::of(decision.as_ref()),
         manifest_schema_version: AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION.to_string(),
         report,
         report_path: args.out.as_ref().map(|path| path.display().to_string()),
         data_contract: bound_contract.map(|(_, binding)| binding),
         e8_preflight_receipt,
         certificate_bundle,
+        egress: egress_output(&args.egress, &egress_gate),
         evidence_chain_instance_id,
         evidence_ledger_id,
         evidence_chain_head: result.evidence_chain_receipt.head_chain_hash.clone(),
@@ -12102,6 +13130,7 @@ struct FailedRunEmitContext<'a> {
     witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
     emit_evidence_trust: Option<&'a Path>,
     package: &'a ExtensionPackage,
+    package_id: Option<&'a str>,
     source_label: &'a str,
     policy_id: &'a str,
     epoch: SecurityEpoch,
@@ -12112,6 +13141,8 @@ struct FailedRunEmitContext<'a> {
     capability_witness: Option<&'a CapabilityWitness>,
     data_contract_ingress: Option<&'a DataContractIfcIngress>,
     agent_sandbox_manifest: Option<&'a AgentSandboxManifest>,
+    egress: Option<(&'a EgressArgs, &'a EgressGate)>,
+    calls: Option<&'a CallSession>,
 }
 
 fn export_run_evidence_trust_snapshot(
@@ -12296,6 +13327,7 @@ mod failed_run_input_compatibility_tests {
             witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
             emit_evidence_trust: Some(&trust_path),
             package: &package,
+            package_id: None,
             source_label: "unused-placeholder.cjs",
             policy_id: &config.policy_id,
             epoch: config.epoch,
@@ -12306,13 +13338,15 @@ mod failed_run_input_compatibility_tests {
             capability_witness: None,
             data_contract_ingress: None,
             agent_sandbox_manifest: None,
+            egress: None,
+            calls: None,
         };
         assert_eq!(
             emit_orchestration_failure(
                 "run",
                 input_path,
                 Some(&report_path),
-                &orchestrator,
+                &mut orchestrator,
                 &error,
                 Some(&context),
             )
@@ -12360,11 +13394,39 @@ mod failed_run_input_compatibility_tests {
     }
 }
 
+/// Sign the record of a program that was refused before it had an execution
+/// cell. If that fails, the refusal is still the first thing reported.
+fn sign_refusal(
+    orchestrator: &mut ExecutionOrchestrator,
+    extension_id: &str,
+    error: &OrchestratorError,
+    error_message: &str,
+) -> Result<(String, EvidenceChainArtifact), String> {
+    let (trace_id, artifact) = orchestrator
+        .record_refusal_evidence(extension_id, error)
+        .map_err(|evidence_error| {
+            format!("{error_message}; failed to sign the refusal: {evidence_error}")
+        })?
+        .ok_or_else(|| error_message.to_string())?;
+    artifact
+        .verify_genesis(
+            &orchestrator.evidence_verification_identity(),
+            orchestrator.evidence_ledger_id(),
+            &trace_id,
+        )
+        .map_err(|verification_error| {
+            format!(
+                "{error_message}; refusing to emit an unverified refusal record: {verification_error}"
+            )
+        })?;
+    Ok((trace_id, artifact))
+}
+
 fn emit_orchestration_failure(
     command: &str,
     input: &Path,
     out: Option<&Path>,
-    orchestrator: &ExecutionOrchestrator,
+    orchestrator: &mut ExecutionOrchestrator,
     error: &OrchestratorError,
     run_ctx: Option<&FailedRunEmitContext<'_>>,
 ) -> Result<i32, String> {
@@ -12373,9 +13435,15 @@ fn emit_orchestration_failure(
     } else {
         format_orchestration_error(command, input, error)
     };
-    let lifecycle = error
-        .post_cell_failure()
-        .ok_or_else(|| error_message.clone())?;
+    let refusal = match (error.post_cell_failure(), run_ctx) {
+        (None, Some(ctx)) => Some(sign_refusal(
+            orchestrator,
+            &ctx.package.extension_id,
+            error,
+            &error_message,
+        )?),
+        _ => None,
+    };
     let trusted_identity = orchestrator.evidence_verification_identity();
     let evidence_chain_instance_id = orchestrator.evidence_chain_instance_id().to_string();
     let evidence_ledger_id = orchestrator.evidence_ledger_id().to_string();
@@ -12385,10 +13453,19 @@ fn emit_orchestration_failure(
         .evidence_chain_head()
         .map(str::to_string);
 
-    let (committed_evidence_chain, uncommitted_evidence_chain) = if let Some(committed) =
-        lifecycle.committed_evidence_chain.as_ref()
+    let (trace_id, committed_evidence_chain, uncommitted_evidence_chain) = if let Some((
+        trace_id,
+        record,
+    )) = refusal
     {
-        committed
+        (trace_id, Some(record), None)
+    } else {
+        let lifecycle = error
+            .post_cell_failure()
+            .ok_or_else(|| error_message.clone())?;
+        let trace_id = lifecycle.cleanup.trace_id.clone();
+        if let Some(committed) = lifecycle.committed_evidence_chain.as_ref() {
+            committed
                 .verify_genesis(
                     &trusted_identity,
                     &evidence_ledger_id,
@@ -12399,12 +13476,12 @@ fn emit_orchestration_failure(
                         "{error_message}; refusing to emit unverified committed failure evidence: {verification_error}"
                     )
                 })?;
-        (Some(committed.clone()), None)
-    } else {
-        let uncommitted = error
-            .uncommitted_evidence_chain()
-            .ok_or_else(|| error_message.clone())?;
-        uncommitted
+            (trace_id, Some(committed.clone()), None)
+        } else {
+            let uncommitted = error
+                .uncommitted_evidence_chain()
+                .ok_or_else(|| error_message.clone())?;
+            uncommitted
             .verify_with_context(
                 &trusted_identity,
                 &evidence_chain_instance_id,
@@ -12418,14 +13495,24 @@ fn emit_orchestration_failure(
                     "{error_message}; refusing to emit unverified failure evidence: {verification_error}"
                 )
             })?;
-        (None, Some(uncommitted.clone()))
+            (trace_id, None, Some(uncommitted.clone()))
+        }
     };
 
     let classification = orchestrator
         .last_failed_execution_replay_context()
         .map(FailedExecutionReplayContext::outcome)
         .or_else(|| classify_run_error(error))
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| {
+            committed_evidence_chain
+                .as_ref()
+                .or(uncommitted_evidence_chain
+                    .as_ref()
+                    .map(|staged| &staged.artifact))
+                .and_then(terminal_record)
+                .and_then(|record| record.metadata.get("outcome").cloned())
+        });
     let outcome = classification.clone();
     let (evidence_trust_snapshot_digest, replay_input, replay_input_signature) =
         if let Some(ctx) = run_ctx {
@@ -12454,6 +13541,7 @@ fn emit_orchestration_failure(
                     source_label: delivered_entry
                         .map_or_else(|| ctx.source_label.to_string(), |entry| entry.id.clone()),
                     extension_id: ctx.package.extension_id.clone(),
+                    package_id: ctx.package_id.map(str::to_string),
                     parse_goal: ctx.parse_goal.as_str().to_string(),
                     policy_id: ctx.policy_id.to_string(),
                     policy_epoch: epoch.as_u64(),
@@ -12484,12 +13572,14 @@ fn emit_orchestration_failure(
                     agent_sandbox_manifest: ctx.agent_sandbox_manifest.cloned(),
                     host_io_exception_provenance: Some(HostIoExceptionProvenance::ProviderInternal),
                     execution: Some(execution.clone()),
+                    egress: ctx.egress.and_then(|(_, gate)| gate.replay_record()),
+                    calls: ctx.calls.map(CallSession::log),
                 };
                 let sig = ctx
                     .evidence_authority
                     .sign_detached(
                         &failed_run_replay_input_preimage(
-                            &lifecycle.cleanup.trace_id,
+                            &trace_id,
                             &evidence_ledger_id,
                             &committed.receipt.head_chain_hash,
                             &input_payload,
@@ -12511,7 +13601,7 @@ fn emit_orchestration_failure(
         schema_version: ORCHESTRATION_FAILURE_SCHEMA_VERSION.to_string(),
         command: command.to_string(),
         input_path: input.display().to_string(),
-        trace_id: lifecycle.cleanup.trace_id.clone(),
+        trace_id,
         exit_code: 2,
         error: error_message.clone(),
         outcome,
@@ -12527,6 +13617,9 @@ fn emit_orchestration_failure(
         uncommitted_evidence_chain,
         replay_input,
         replay_input_signature,
+        egress: run_ctx
+            .and_then(|ctx| ctx.egress)
+            .and_then(|(args, gate)| egress_output(args, gate)),
         observability_mode: default_capture_observability_mode(),
     };
     if let Some(path) = out
@@ -12535,7 +13628,9 @@ fn emit_orchestration_failure(
         output.report_path = None;
         output.report_write_error = Some(write_error);
     }
-    print_json(&output)?;
+    if run_ctx.is_none_or(|ctx| ctx.calls.is_none()) {
+        print_json(&output)?;
+    }
     eprintln!("{error_message}");
     if let Some(write_error) = output.report_write_error.as_deref() {
         eprintln!("failure report file was not written: {write_error}");
@@ -12546,11 +13641,7 @@ fn emit_orchestration_failure(
 /// The failure text an agent framework reads. A program can put a protected
 /// file in an uncaught error, so labelled text is withheld here; the signed
 /// replay input keeps the exact error.
-fn format_sandbox_error(
-    input: &Path,
-    error: &OrchestratorError,
-    label: Option<&frankenengine_engine::ifc_artifacts::Label>,
-) -> String {
+fn format_sandbox_error(input: &Path, error: &OrchestratorError, label: Option<&Label>) -> String {
     match label.and_then(withheld_text) {
         Some(withheld) => format!(
             "agent-sandbox failed for `{}`: interpreter: {withheld}",
@@ -12642,7 +13733,7 @@ fn lowering_rejection(error: &OrchestratorError) -> Option<LoweringRejection> {
 }
 
 /// bd-9vouw.61: write the refusal report (stdout and `--out`) for a program
-/// rejected while lowering, including a signed, hash-chained `SecurityAction`
+/// rejected while lowering, including a signed, hash-chained `ProgramRejected`
 /// decision record anchored in the run's runtime authority; exit 2 as before.
 fn emit_lowering_rejection(
     command: &str,
@@ -12654,22 +13745,15 @@ fn emit_lowering_rejection(
     let input = run_ctx.input;
     let out = run_ctx.out;
     let error_message = format_orchestration_error(command, input, error);
-    let (trace_id, evidence_chain_artifact) = orchestrator
-        .record_lowering_rejection_evidence(&run_ctx.package.extension_id, error)
-        .map_err(|evidence_err| {
-            format!("{error_message}; failed to record lowering rejection evidence: {evidence_err}")
-        })?
-        .ok_or_else(|| {
-            format!("{error_message}; lowering error did not produce a rejection decision")
-        })?;
+    let (trace_id, evidence_chain_artifact) = sign_refusal(
+        orchestrator,
+        &run_ctx.package.extension_id,
+        error,
+        &error_message,
+    )?;
     let trusted_identity = orchestrator.evidence_verification_identity();
     let evidence_chain_instance_id = orchestrator.evidence_chain_instance_id().to_string();
     let evidence_ledger_id = orchestrator.evidence_ledger_id().to_string();
-    evidence_chain_artifact
-        .verify_genesis(&trusted_identity, &evidence_ledger_id, &trace_id)
-        .map_err(|verify_err| {
-            format!("{error_message}; refusing to emit unverified lowering rejection evidence: {verify_err}")
-        })?;
     let evidence_trust_snapshot_digest = export_run_evidence_trust_snapshot(
         run_ctx.emit_evidence_trust,
         run_ctx.configured_evidence,
@@ -14976,6 +16060,7 @@ fn execute_replay(args: ReplayArgs) -> Result<i32, String> {
         failed_execution_content_match: None,
         randomness_transcript_match: None,
         decisions_match: None,
+        earlier_loss_table: None,
         fleet_nodes,
         tui_frame_hash: None,
         tui_snapshot: None,
@@ -15423,11 +16508,20 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
     if args.evidence_trust.is_some() {
         validate_authenticated_sandbox_shape(&raw_value)?;
     }
-    if raw_value
+    let schema_version = raw_value
         .get("schema_version")
-        .and_then(serde_json::Value::as_str)
-        == Some(ORCHESTRATION_FAILURE_SCHEMA_VERSION)
-    {
+        .and_then(serde_json::Value::as_str);
+    if schema_version == Some(LOWERING_REJECTION_SCHEMA_VERSION) {
+        let rejection: RefusedProgramReport = serde_json::from_value(raw_value)
+            .map_err(|error| format!("failed to parse the rejection report: {error}"))?;
+        return Err(why_not_replayable(
+            args.evidence_trust.as_ref(),
+            &rejection.evidence_chain_artifact,
+            &rejection.evidence_ledger_id,
+            &rejection.trace_id,
+        ));
+    }
+    if schema_version == Some(ORCHESTRATION_FAILURE_SCHEMA_VERSION) {
         let failed_report: ReplayableFailedRunReport =
             serde_json::from_value(raw_value).map_err(|error| {
                 format!("failed to parse replayable orchestration failure report: {error}")
@@ -15668,11 +16762,21 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
         provenance,
     ));
     orchestrator.set_host_io(replay_io.clone(), Some(replay_io));
+    let egress_gate = install_replay_egress(
+        &mut orchestrator,
+        &input.extension_id,
+        input.egress.as_ref(),
+    )?;
+    let replayed_calls = calls::install_replay_calls(&mut orchestrator, input.calls.as_ref());
     let (execution, probe) =
         JsonParseProbe::measure(input.json_parse_probe.map(|p| p.mode), || {
             orchestrator.execute(&package)
         });
     let replayed = execution.map_err(|error| format!("re-execution failed: {error}"))?;
+    divergences.extend(calls::replayed_calls_divergence(replayed_calls.as_ref()));
+    if egress_diverged(egress_gate.as_ref(), input.egress.as_ref()) {
+        divergences.push("spent egress approvals differ from the recording".to_string());
+    }
     if probe != input.json_parse_probe {
         divergences.push("JSON parse path counts differ from the recording".to_string());
     }
@@ -15755,6 +16859,7 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
         failed_execution_content_match: None,
         randomness_transcript_match: Some(randomness_transcript_match),
         decisions_match: Some(decisions_match),
+        earlier_loss_table: earlier_loss_table_differences(&report, &replayed),
         fleet_nodes: None,
         tui_frame_hash: None,
         tui_snapshot: None,
@@ -15954,10 +17059,14 @@ fn execute_failed_run_report_replay(
     let artifact = report.committed_evidence_chain.as_ref().ok_or_else(|| {
         "failed-run replay requires a committed_evidence_chain artifact".to_string()
     })?;
-    let input = report
-        .replay_input
-        .as_ref()
-        .ok_or_else(|| "failed-run replay requires a replay_input payload".to_string())?;
+    let Some(input) = report.replay_input.as_ref() else {
+        return Err(why_not_replayable(
+            args.evidence_trust.as_ref(),
+            artifact,
+            &report.evidence_ledger_id,
+            &report.trace_id,
+        ));
+    };
     let witness_trust = load_pinned_capability_witness_trust(
         input.capability_witness.as_ref(),
         args.witness_trust.as_ref(),
@@ -16137,6 +17246,13 @@ fn execute_failed_run_report_replay(
         HostIoExceptionProvenance::ProviderInternal,
     ));
     orchestrator.set_host_io(replay_io.clone(), Some(replay_io));
+    let egress_gate = install_replay_egress(
+        &mut orchestrator,
+        &input.extension_id,
+        input.egress.as_ref(),
+    )?;
+
+    let replayed_calls = calls::install_replay_calls(&mut orchestrator, input.calls.as_ref());
 
     let mut ir3_hash_match = input.execution.as_ref().map(|_| false);
     let mut execution_content_match = input.execution.as_ref().map(|_| false);
@@ -16156,8 +17272,12 @@ fn execute_failed_run_report_replay(
         },
     );
     let execution = execution?;
+    divergences.extend(calls::replayed_calls_divergence(replayed_calls.as_ref()));
     if probe != input.json_parse_probe {
         divergences.push("JSON parse path counts differ from the recorded failure".to_string());
+    }
+    if egress_diverged(egress_gate.as_ref(), input.egress.as_ref()) {
+        divergences.push("spent egress approvals differ from the recorded failure".to_string());
     }
     if let Some(expected) = &input.ifc_flow_audit
         && (input.agent_sandbox_manifest.is_none()
@@ -16228,10 +17348,15 @@ fn execute_failed_run_report_replay(
             if let Some(actual_artifact) = replayed_committed {
                 divergences.extend(failed_run_evidence_divergences(actual_artifact, input)?);
                 for (reported, actual) in artifact.entries.iter().zip(&actual_artifact.entries) {
-                    if reported.decision_type != actual.decision_type
-                        || reported.candidates != actual.candidates
+                    // `failed_run_evidence_divergences` has checked the type
+                    // and action of each record by the rule of its own schema.
+                    // They are only comparable within one schema.
+                    let same_ending = precedes_schema_2_1(reported)
+                        || (reported.decision_type == actual.decision_type
+                            && reported.candidates == actual.candidates
+                            && reported.chosen_action == actual.chosen_action);
+                    if !same_ending
                         || reported.constraints != actual.constraints
-                        || reported.chosen_action != actual.chosen_action
                         || reported.witnesses != actual.witnesses
                     {
                         divergences.push(
@@ -16291,6 +17416,7 @@ fn execute_failed_run_report_replay(
         failed_execution_content_match: execution_content_match,
         randomness_transcript_match,
         decisions_match: Some(decisions_match),
+        earlier_loss_table: None,
         fleet_nodes: None,
         tui_frame_hash: None,
         tui_snapshot: None,
@@ -16302,6 +17428,42 @@ fn execute_failed_run_report_replay(
     }
     print_json(&output)?;
     Ok(0)
+}
+
+/// The one entry that says how a run ended. Records before schema 2.1 carry no
+/// such mark.
+fn terminal_record(artifact: &EvidenceChainArtifact) -> Option<&EvidenceEntry> {
+    artifact
+        .entries
+        .iter()
+        .find(|entry| entry.metadata.contains_key(TERMINAL_RECORD))
+}
+
+/// The reason a report's signed record gives for having no replay. With a trust
+/// snapshot the record is authenticated first.
+fn why_not_replayable(
+    trust: Option<&ReplayEvidenceTrustArgs>,
+    artifact: &EvidenceChainArtifact,
+    ledger_id: &str,
+    trace_id: &str,
+) -> String {
+    let authenticate = |trust: &ReplayEvidenceTrustArgs| -> Result<(), String> {
+        load_pinned_runtime_snapshot(trust)?
+            .0
+            .to_runtime_registry()
+            .map_err(|error| format!("invalid runtime trust registry: {error}"))?
+            .verify_chain_artifact(artifact, ledger_id, trace_id, 0, None)
+            .map_err(|error| format!("signed evidence chain rejected: {error}"))
+    };
+    let authenticity = match trust.map(authenticate) {
+        Some(Err(error)) => return error,
+        Some(Ok(())) => "authenticated",
+        None => "unauthenticated",
+    };
+    let reason = terminal_record(artifact)
+        .and_then(|record| record.metadata.get(REPLAY_UNAVAILABLE))
+        .map_or("the report has no replay_input payload", String::as_str);
+    format!("this run cannot be replayed: {reason} ({authenticity} record)")
 }
 
 fn failed_run_evidence_divergences(
@@ -16321,7 +17483,24 @@ fn failed_run_evidence_divergences(
         divergences.push("committed evidence lacks the recorded terminal decision".to_string());
         return Ok(divergences);
     };
-    if entry.chosen_action.action_name != "terminate" {
+    // Schema 2.0 filed every failed run as `terminate` and kept the exact error
+    // in the record. Since 2.1 the record has a type for each kind of ending
+    // and only the context hash commits to the error.
+    let marked = !precedes_schema_2_1(entry);
+    if marked {
+        if !entry.metadata.contains_key(TERMINAL_RECORD) {
+            divergences.push("failed-run evidence is not a terminal record".to_string());
+        }
+        if let Some(execution) = input.execution.as_ref()
+            && entry.decision_type != execution.decision_type()
+        {
+            divergences.push("the decision type does not match the recorded error".to_string());
+        }
+    } else if entry.decision_type != DecisionType::SecurityAction
+        || entry.chosen_action.action_name != "terminate"
+        || entry.candidates.len() != 1
+        || entry.candidates[0].action_name != "Terminate"
+    {
         divergences.push("failed-run evidence does not terminate the execution".to_string());
     }
     if entry.metadata.get("denied_capability") != input.denied_capability.as_ref() {
@@ -16344,7 +17523,7 @@ fn failed_run_evidence_divergences(
             .map_err(|error| format!("failed to encode terminal interpreter error: {error}"))?;
         if entry.metadata.get("failed_execution_context_hash") != Some(&context_hash)
             || entry.metadata.get("ir3_hash") != Some(&execution.ir3_hash.to_hex())
-            || entry.metadata.get("interpreter_error") != Some(&encoded_error)
+            || (!marked && entry.metadata.get("interpreter_error") != Some(&encoded_error))
             || entry.trace_id != execution.randomness_transcript.session_id
         {
             divergences
@@ -21402,7 +22581,11 @@ fn usage() -> String {
         "      [--explain [bundle.json]] [--explain-out <bundle.json>]",
         "      [--emit-profile <profile.json>] [--safe-mode]",
         "      [--json-parse-mode eager|watched]",
+        "      [--calls <calls.jsonl|->]  # keep the program loaded and call its exports",
         "  frankenctl evidence init --producer-id <id> --key-out <private.seed> --trust-out <public.json> [--epoch <u64>]",
+        "  frankenctl approval init|show|sign  # let an operator approve one labelled network request",
+        "  frankenctl package keygen|trust|sign|revoke  # sign extensions, and choose whose to run",
+        "  frankenctl quarantine --input <source.js> --extension-id <id>  # refuse this program from now on",
         "  frankenctl agent-sandbox --manifest <manifest.json> --input <generated.js> [--goal script|module] [--ifc-audit]",
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>] [--out <report.json>]",
         "      # run agent-generated code under manifest-declared tool authority; certificate bundle on exit",
@@ -21481,6 +22664,9 @@ fn command_label(command: &CommandSpec) -> &'static str {
         CommandSpec::DiffBehavior(_) => "diff-behavior",
         CommandSpec::Run(_) => "run",
         CommandSpec::EvidenceInit(_) => "evidence-init",
+        CommandSpec::Approval(_) => "approval",
+        CommandSpec::Package(_) => "package",
+        CommandSpec::Quarantine(_) => "quarantine",
         CommandSpec::Explain(_) => "explain",
         CommandSpec::Claims(ClaimsArgs {
             mode: ClaimsMode::Explain(_),
@@ -21545,6 +22731,12 @@ fn command_remediation(command: &str) -> &'static str {
         "evidence-init" => {
             "Choose unused key/snapshot paths in existing directories; retain the private seed and independently pin the public snapshot digest."
         }
+        "package" => {
+            "Verify the key, trust, manifest and revocation-list paths, and use a new output path; see `frankenctl package --help`."
+        }
+        "quarantine" => {
+            "Verify the source path and that the state database can be written; see `frankenctl quarantine --help`."
+        }
         "explain" => "Verify the explain bundle path, then rerun `frankenctl explain`.",
         "claims-explain" => {
             "Verify the claim id, matrix path, artifact paths, and optional Beads JSONL snapshot, then rerun `frankenctl claims explain`."
@@ -21593,6 +22785,7 @@ fn compile_usage() -> String {
         "      [--profile-flow]  # report lowering time and sparse graph work on stdout",
         "      [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "      [--generated-unix-ns <u64>]  # fixed clock input for byte-identical proof runs",
+        "  Without --goal, the file is read as frankenctl run reads it.",
     ]
     .join("\n")
 }
@@ -21604,6 +22797,8 @@ fn check_usage() -> String {
         "      [--policy default|strict|<manifest.json>]",
         "      [--emit-witness <draft.json> --witness-signing-key <private.seed> --witness-epoch <n>]",
         "  frankenctl check --input <file> [--format json] [--out <bundle-dir>]",
+        "  Without --goal, <file> is read as frankenctl run reads it, which is as Node",
+        "  does: see frankenctl run --help.",
         "",
         "  Parses + lowers <file> to IR2 and reports, projected onto source spans:",
         "    - the minimal capability footprint required by its SUPPORTED syntax,",
@@ -21615,6 +22810,8 @@ fn check_usage() -> String {
         "    - a least-authority suggestion.",
         "  This is the inferred authority footprint for SUPPORTED syntax — not a proof",
         "  of noninterference for arbitrary JS/TS. Unanalyzable constructs fail closed.",
+        "  Not reported: code generation reached through a variable or through a",
+        "  property name computed at run time. The runtime checks those calls.",
         "",
         "  --policy default uses the same script/module grants as frankenctl run.",
         "  --policy strict admits no host capabilities. A manifest supplies explicit",
@@ -21727,6 +22924,39 @@ fn evidence_usage() -> String {
     .join("\n")
 }
 
+fn approval_usage() -> String {
+    [
+        "approval usage:",
+        "  frankenctl approval init --signing-key-out <operator.seed> --egress-key-out <egress.key>",
+        "  frankenctl approval show --request <pending.json>",
+        "  frankenctl approval sign --request <pending.json> --signing-key <operator.seed>",
+        "      --egress-key <egress.key> --valid-for-minutes <n> [--max-uses <n>]",
+        "      [--accept-steering-by internal|confidential|secret|top_secret] --out <approval.json>",
+        "",
+        "  Lets agent-sandbox send one network request that information-flow control",
+        "  refuses. The usual steps:",
+        "    1. agent-sandbox ... --egress-request-out pending.json   (refused, exit 2)",
+        "    2. approval show --request pending.json                  (read what would leave)",
+        "    3. approval sign --request pending.json ... --out approval.json",
+        "    4. agent-sandbox ... --egress-approval approval.json",
+        "         --egress-approver <operator public key> --egress-key egress.key",
+        "",
+        "  init creates the operator's signing seed and the egress key, both owner-only,",
+        "  and prints the public key for --egress-approver. Only the operator needs the",
+        "  seed. The runtime needs the egress key too.",
+        "",
+        "  An approval covers the exact method, URL, headers and body for one extension.",
+        "  Anything else is refused, redirects included. The approval does not contain the",
+        "  request, and without the egress key it cannot be used to test guesses of it.",
+        "  The saved request does contain it. Existing files are never overwritten.",
+        "",
+        "  --accept-steering-by is needed when the program branched on protected data",
+        "  before sending. Whether and when it sends then says something about that data.",
+        "  --max-uses defaults to 1.",
+    ]
+    .join("\n")
+}
+
 fn run_usage() -> String {
     [
         "run usage:",
@@ -21745,14 +22975,24 @@ fn run_usage() -> String {
         "      [--instruction-budget <n>] [--parser-max-tokens <n>] [--max-heap-objects <n>]",
         "      [--max-heap-bytes <n>] [--max-console-entries <n>] [--max-source-bytes <n>]",
         "      [--node-builtins node22|node24|node26]",
+        "      [--package <signed-extension.json> --package-trust <trust.json>",
+        "       --expected-package-trust-digest <hex> --package-revocations <list.json>]",
+        "      [--calls <calls.jsonl|->]",
         "",
-        "  --goal commonjs runs the entry as a CommonJS module, as Node runs a .js",
-        "  entry outside a \"type\": \"module\" package: require, module, exports,",
-        "  __filename and __dirname are defined and relative requires load files.",
+        "  --package runs a program only if a trusted publisher signed it, every",
+        "  listed file is unchanged, and nothing about it is revoked. The run gets",
+        "  no capability that the package does not declare. `frankenctl package",
+        "  --help` shows how to sign and trust. Without --package the report says",
+        "  `unsigned`; FRANKENENGINE_REQUIRE_SIGNED_PACKAGES=1 refuses such runs.",
+        "",
+        "  Without --goal the entry runs as Node runs it: .mjs/.mts as an ES module,",
+        "  .cjs/.cts as CommonJS, and .js/.ts as the \"type\" in its nearest package.json",
+        "  says. If that names no type, a .js/.ts entry is CommonJS, or an ES module if",
+        "  it has import or export statements. A file with any other name is a script.",
+        "  --goal script runs the entry as a browser's <script>: no require, and a",
+        "  top-level var is a property of the global object.",
+        "  In CommonJS require, module, exports, __filename and __dirname are defined.",
         "  Module loads stay inside --module-root (default: the entry's directory).",
-        "  Without --goal, .mjs/.mts run as ES modules and .cjs/.cts as CommonJS;",
-        "  a .js/.ts entry runs as an ES module when its nearest package.json says",
-        "  \"type\": \"module\"; anything else runs as a script.",
         "",
         "  --instruction-budget overrides the interpreter instruction budget (default",
         "  100000, at most 10000000000). Exhaustion still fails closed; the value is",
@@ -21765,10 +23005,22 @@ fn run_usage() -> String {
         "",
         EXECUTION_OVERRIDES_HELP,
         "",
+        "  --calls keeps the program loaded and calls what its entry module exports,",
+        "  one JSON line per call, from a file or (-) standard input:",
+        "      {\"id\":1,\"export\":\"add\",\"args\":[2],\"label\":\"Public\",\"instruction_budget\":50000}",
+        "  Only `export` is required. Each answer is one JSON line on standard output;",
+        "  the run report, with the log that `frankenctl replay` repeats, goes to --out.",
+        "  Heap, module state and timers last from call to call. So does the label of",
+        "  protected data that steered the program. --instruction-budget is the budget",
+        "  of the load and of each call that names none. A thrown error ends its call;",
+        "  a spent budget or a denied capability ends the instance. A quarantine or a",
+        "  revocation is noticed before the next call and stops the program.",
+        "",
         "  --state-db keeps quarantines in this database, so later runs still",
-        "  refuse them. It needs the `sibling-persistence` feature, which the",
-        "  default build and install.sh include. A `--no-default-features` build",
-        "  refuses the flag; `frankenctl version` lists the features of a build.",
+        "  refuse them. The default is described in `frankenctl quarantine --help`.",
+        "  It needs the `sibling-persistence` feature, which the default build and",
+        "  install.sh include. A `--no-default-features` build refuses the flag;",
+        "  `frankenctl version` lists the features of a build.",
         "",
         "  --emit-trace writes the run's recorded nondeterminism trace — the",
         "  exact input `frankenctl replay debug --trace` consumes, enabling",
@@ -21845,6 +23097,24 @@ fn agent_sandbox_usage() -> String {
         "      [--cell-close-budget-ms <n>] [--instruction-budget <n>] [--max-heap-objects <n>]",
         "      [--max-heap-bytes <n>] [--max-console-entries <n>] [--max-source-bytes <n>]",
         "      [--node-builtins node22|node24|node26] [--ifc-audit]",
+        "      [--egress-request-out <pending.json>]",
+        "      [--egress-approval <approval.json>... --egress-approver <64-hex public key>",
+        "       --egress-key <egress.key>]",
+        "      [--package <signed-extension.json> --package-trust <trust.json>",
+        "       --expected-package-trust-digest <hex> --package-revocations <list.json>]",
+        "",
+        "  --package runs only a signed, unchanged and unrevoked program, and",
+        "  refuses a tool grant that the package does not declare. See",
+        "  `frankenctl package --help`.",
+        "",
+        "  A request that carries file contents or secrets, or that the program",
+        "  sends after branching on them, is refused. --egress-request-out saves",
+        "  the first such request for an operator; `frankenctl approval --help`",
+        "  shows how to approve it. Each approval covers one exact request, for",
+        "  a limited time and number of uses. Uses are recorded beside the",
+        "  approval file, so keep approvals, the key and the saved request",
+        "  outside host_io_root. A copy of an approval in another directory has",
+        "  its own count.",
         "",
         "  --ifc-audit signs ordered interpreter sink checks in the replay input",
         "  on success and committed interpreter failure. Strict replay compares",
@@ -21863,6 +23133,12 @@ fn agent_sandbox_usage() -> String {
         "  numeric IP:port destinations), or acknowledge_unfiltered_network:",
         "  true for public-Internet-only egress. An allowlist takes precedence;",
         "  [] denies all connections. Every DNS candidate must be approved.",
+        "",
+        "  What the network answers is labelled internal, and a program that lets",
+        "  such an answer decide anything sends no further request. If an origin",
+        "  answers only public data, name it in public_network_origins, such as",
+        "  [\"https://api.example.com\"]. A name needs https; a numeric address may",
+        "  use http.",
         "",
         "  With --data-contract and --certificate-out, the signed E8",
         "  certificate bundle is written on exit with the agent's effective",
@@ -22145,16 +23421,80 @@ fn run_report_decision_divergences(
         // replay. The original batch is authenticated separately when trust
         // inputs are supplied; the deterministic decisions still compare.
         if reported.decision_type != actual.decision_type
-            || reported.candidates != actual.candidates
             || reported.chosen_action != actual.chosen_action
+            || !same_candidates(reported, actual)
         {
             divergences.push(format!(
-                "evidence entry {index}: re-executed decision `{}` differs from the reported `{}`",
-                actual.chosen_action.action_name, reported.chosen_action.action_name
+                "evidence entry {index}: re-executed decision `{}` differs from the reported `{}`{}",
+                actual.chosen_action.action_name,
+                reported.chosen_action.action_name,
+                loss_differences(reported, actual)
+                    .iter()
+                    .map(|difference| format!("; {difference}"))
+                    .collect::<String>()
             ));
         }
     }
     divergences
+}
+
+/// Evidence schema 2.1 came with a corrected loss table and a decision type for
+/// each kind of ending.
+fn precedes_schema_2_1(entry: &EvidenceEntry) -> bool {
+    (entry.schema_version.major, entry.schema_version.minor) < (2, 1)
+}
+
+/// The same actions were considered and filtered in the same way, at the same
+/// losses. Losses in a record from before schema 2.1 came from an earlier table,
+/// so they do not have to be equal; the caller compares the chosen one exactly.
+fn same_candidates(reported: &EvidenceEntry, actual: &EvidenceEntry) -> bool {
+    reported.candidates.len() == actual.candidates.len()
+        && reported
+            .candidates
+            .iter()
+            .zip(&actual.candidates)
+            .all(|(reported_action, action)| {
+                reported_action.action_name == action.action_name
+                    && reported_action.filtered == action.filtered
+                    && reported_action.filter_reason == action.filter_reason
+                    && (reported_action.expected_loss_millionths == action.expected_loss_millionths
+                        || precedes_schema_2_1(reported))
+            })
+}
+
+fn loss_differences(reported: &EvidenceEntry, actual: &EvidenceEntry) -> Vec<String> {
+    reported
+        .candidates
+        .iter()
+        .zip(&actual.candidates)
+        .filter(|(reported, actual)| {
+            reported.action_name == actual.action_name
+                && reported.expected_loss_millionths != actual.expected_loss_millionths
+        })
+        .map(|(reported, actual)| {
+            format!(
+                "expected loss of `{}` (millionths): reported {}, now {}",
+                actual.action_name,
+                reported.expected_loss_millionths,
+                actual.expected_loss_millionths
+            )
+        })
+        .collect()
+}
+
+fn earlier_loss_table_differences(
+    report: &ReplayableRunReport,
+    replayed: &OrchestratorResult,
+) -> Option<Vec<String>> {
+    let differences: Vec<String> = report
+        .evidence_chain_artifact
+        .entries
+        .iter()
+        .zip(&replayed.evidence_entries)
+        .filter(|(reported, _)| precedes_schema_2_1(reported))
+        .flat_map(|(reported, actual)| loss_differences(reported, actual))
+        .collect();
+    (!differences.is_empty()).then_some(differences)
 }
 
 fn replay_run_usage() -> String {
@@ -22515,32 +23855,19 @@ fn runtime_usage() -> String {
     .join("\n")
 }
 
-/// Node's package scope lookup for a `.js` (or type-stripped `.ts`) file
-/// (bd-9vouw.419): the nearest package.json at or above the file's
-/// directory decides, and `"type": "module"` makes the file an ES module.
-/// The lookup stops at that package.json whatever it says. A file that
-/// does not exist, or a package.json that is not a JSON object, keeps the
-/// default goal.
-fn package_scope_is_module(input: &Path) -> bool {
-    let Ok(file) = std::fs::canonicalize(input) else {
-        return false;
-    };
-    let mut directory = file.parent();
-    while let Some(current) = directory {
-        if let Ok(text) = std::fs::read_to_string(current.join("package.json")) {
-            return serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|manifest| {
-                    manifest
-                        .get("type")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|kind| kind == "module")
-                })
-                .unwrap_or(false);
-        }
-        directory = current.parent();
-    }
-    false
+/// The `"type"` of the package a file belongs to (bd-9vouw.419): the nearest
+/// package.json at or above the file's directory decides, and the lookup stops
+/// there whatever it says. None for a file that does not exist and for a
+/// package.json that names no type or is not a JSON object.
+fn package_type(input: &Path) -> Option<String> {
+    let file = std::fs::canonicalize(input).ok()?;
+    file.ancestors()
+        .skip(1)
+        .find_map(|directory| std::fs::read_to_string(directory.join("package.json")).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())?
+        .get("type")?
+        .as_str()
+        .map(str::to_string)
 }
 
 #[cfg(test)]

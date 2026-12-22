@@ -1950,16 +1950,18 @@ fn evidence_entry_candidates_cover_all_containment_actions() {
 
 // -- bd-sxh8o.4: benign completion must not be labelled containment -----------
 
+/// How broad an extension's grants are is not evidence about what it did, so
+/// repeating a benign run never moves even a very sensitive stopping policy.
+/// `stopping_boundary_does_not_contain_a_benign_run` in the orchestrator's
+/// unit tests covers a policy that does cross.
 #[test]
-fn stopping_boundary_preserves_benign_completed_runs() {
+fn stopping_boundary_ignores_capability_breadth_of_benign_runs() {
     use frankenengine_engine::baseline_interpreter::LaneChoice;
     use frankenengine_engine::bayesian_posterior::RiskState;
     use frankenengine_engine::runtime_config::RuntimeConfig;
 
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let mut config = RuntimeConfig::default();
-        // Capability breadth genuinely crosses this sensitive stopping
-        // policy while the permissive loss policy selects Allow.
         config.orchestrator.stopping_cusum_threshold_millionths = 100_000;
         config.orchestrator.stopping_cusum_reference_millionths = 100_000;
         let mut orchestrator = ExecutionOrchestrator::try_new_lab_with_runtime_config(
@@ -1992,7 +1994,7 @@ fn stopping_boundary_preserves_benign_completed_runs() {
         .map(str::to_string)
         .collect();
 
-        for observations in 1..=2 {
+        for observations in 1..=6 {
             let result = orchestrator
                 .execute(&package)
                 .expect("finite native computation");
@@ -2000,10 +2002,8 @@ fn stopping_boundary_preserves_benign_completed_runs() {
             assert_eq!(result.risk_state, RiskState::Benign);
             assert_eq!(result.action_decision.action, ContainmentAction::Allow);
             let certificate = result.optimal_stopping_certificate.as_ref().unwrap();
-            assert_eq!(
-                certificate.algorithm, "cusum",
-                "fixture must actually cross"
-            );
+            assert_eq!(certificate.algorithm, "none");
+            assert_eq!(certificate.cusum_statistic_millionths, Some(0));
             assert_eq!(certificate.observations_before_stop, observations);
             assert_eq!(result.containment_action, ContainmentAction::Allow);
             assert!(result.containment_receipt.is_none());
@@ -2012,7 +2012,6 @@ fn stopping_boundary_preserves_benign_completed_runs() {
                 result.evidence_entries[0].chosen_action.action_name,
                 "allow"
             );
-            package.capabilities = vec!["vm_dispatch".to_string(), "heap_allocate".to_string()];
         }
     }
 }
@@ -2126,7 +2125,8 @@ fn the_instruction_budget_never_changes_the_verdict_bd_kbhh6_60() {
         "const f = (x) => (x * 7 + 1) % 101; let s = 0; for (let i = 0; i < 30; i++) s = f(s); s;",
         "const a = []; for (let i = 0; i < 25; i++) a.push({ i }); JSON.stringify(a).length;",
     ] {
-        let package = simple_package("ext-budget-sweep", source);
+        let mut package = simple_package("ext-budget-sweep", source);
+        package.capabilities.push("builtin".to_string());
         for preset in [
             LossMatrixPreset::Balanced,
             LossMatrixPreset::Conservative,
@@ -2863,6 +2863,17 @@ fn commonjs_entry_package(
     package
 }
 
+/// `process.nextTick` and `queueMicrotask` need the timer grant.
+fn commonjs_job_package(
+    root: &std::path::Path,
+    entry: &std::path::Path,
+    id: &str,
+) -> ExtensionPackage {
+    let mut package = commonjs_entry_package(root, entry, id);
+    package.capabilities.push("timer".to_string());
+    package
+}
+
 fn console_lines(
     result: &frankenengine_engine::execution_orchestrator::OrchestratorResult,
 ) -> Vec<String> {
@@ -2954,7 +2965,7 @@ throw new Error("dependency");"#,
             ..OrchestratorConfig::default()
         });
         let result = orchestrator
-            .execute(&commonjs_entry_package(
+            .execute(&commonjs_job_package(
                 root.path(),
                 &root.path().join("app.cjs"),
                 "ext-cjs-checkpoint",
@@ -3016,7 +3027,7 @@ queueMicrotask(() => console.log("micro"));
             ..OrchestratorConfig::default()
         });
         let result = orchestrator
-            .execute(&commonjs_entry_package(
+            .execute(&commonjs_job_package(
                 root.path(),
                 &root.path().join("app.cjs"),
                 "ext-sync-require-jobs",
@@ -3087,7 +3098,7 @@ process.nextTick(() => console.log("never"));"#,
                 ..OrchestratorConfig::default()
             });
             let error = orchestrator
-                .execute(&commonjs_entry_package(
+                .execute(&commonjs_job_package(
                     root.path(),
                     &root.path().join("app.cjs"),
                     "ext-cjs-job-failure",
@@ -5197,11 +5208,27 @@ fn plas_authenticated_witness_strips_ambient_console_from_dynamic_codegen_bd_11u
     let mut pkg = simple_package("plas-strip-ambient-console", source);
     pkg.capabilities = vec!["vm_dispatch".to_string(), "builtin".to_string()];
 
-    // Positive control without a witness: default orchestrator grants capture-only Console.
+    // Positive control: the same witness with `console` granted prints. Without
+    // any witness the default guardplane suspends the call to `Function`.
+    let (witness, trust_root) = build_active_custom_plas_witness(
+        &signer,
+        source,
+        &[
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "builtin:FunctionConstructor",
+            "console",
+            "console:log",
+        ],
+        &[("env_read", "env access excluded by witness")],
+    );
     let mut control = ExecutionOrchestrator::with_defaults();
+    control.set_capability_witness_trust_root(trust_root);
+    control.set_capability_witness(witness);
     let control_res = control
         .execute(&pkg)
-        .expect("non-witness control retains default capture-only console");
+        .expect("a witness that grants console lets generated code print");
     assert_eq!(
         control_res
             .console_output
@@ -5253,16 +5280,41 @@ fn plas_authenticated_witness_strips_ambient_console_from_dynamic_codegen_bd_11u
     }
 
     // Case 3: Dynamic codegen in an orchestrated extension without `Timer`
-    // must also never escalate to RuntimeCapability::Timer.
-    let mut timer_pkg = simple_package(
-        "plas-no-codegen-timer-escalation",
-        "Function(\"setTimeout(() => {}, 0)\")();",
-    );
+    // must also never escalate to RuntimeCapability::Timer. With the grant the
+    // same program finishes.
+    let timer_source = "Function(\"setTimeout(() => {}, 0)\")();";
+    let mut timer_pkg = simple_package("plas-no-codegen-timer-escalation", timer_source);
     timer_pkg.capabilities = vec!["vm_dispatch".to_string(), "builtin".to_string()];
-    let mut timer_orch = ExecutionOrchestrator::with_defaults();
-    let timer_err = timer_orch
-        .execute(&timer_pkg)
-        .expect_err("dynamic setTimeout must fail closed without Timer grant");
+    let run_with_grants = |extra: &[&str]| {
+        let required = [
+            &[
+                "vm_dispatch",
+                "heap_allocate",
+                "builtin",
+                "builtin:FunctionConstructor",
+            ],
+            extra,
+        ]
+        .concat();
+        let (witness, trust_root) = build_active_custom_plas_witness(
+            &signer,
+            timer_source,
+            &required,
+            &[("env_read", "env access excluded by witness")],
+        );
+        let mut orch = ExecutionOrchestrator::with_defaults();
+        orch.set_capability_witness_trust_root(trust_root);
+        orch.set_capability_witness(witness);
+        orch.execute(&timer_pkg)
+    };
+    let granted = run_with_grants(&["timer", "builtin:SetTimeout"])
+        .expect("a witness that grants timers lets generated code start one");
+    assert_eq!(
+        granted.containment_action,
+        frankenengine_engine::expected_loss_selector::ContainmentAction::Allow
+    );
+    let timer_err =
+        run_with_grants(&[]).expect_err("dynamic setTimeout must fail closed without Timer grant");
     assert!(
         matches!(
             timer_err.primary_error(),

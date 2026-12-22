@@ -47,7 +47,7 @@ fn default_run_capabilities() -> BTreeSet<RuntimeCapability> {
     caps
 }
 
-fn fifty_vector_corpus() -> Vec<CorpusVector> {
+fn vector_corpus() -> Vec<CorpusVector> {
     vec![
         // --- Dynamic codegen: direct & indirect eval (8 vectors) ---
         CorpusVector {
@@ -404,17 +404,127 @@ fn fifty_vector_corpus() -> Vec<CorpusVector> {
             expect_check_outcome: CheckOutcome::Clean,
             expect_error_code: None,
         },
+        // Authority that the runtime checks only when a value it has read is
+        // called; no instruction names it.
+        CorpusVector {
+            id: "fetch_direct",
+            goal: ParseGoal::Script,
+            source: r#"fetch("http://127.0.0.1:9/");"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "fetch_global_member",
+            goal: ParseGoal::Script,
+            source: r#"globalThis.fetch("http://127.0.0.1:9/");"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "fetch_alias",
+            goal: ParseGoal::Script,
+            source: r#"const f = fetch; f("http://127.0.0.1:9/");"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "fetch_destructured",
+            goal: ParseGoal::Script,
+            source: r#"const { fetch: f } = globalThis; f("http://127.0.0.1:9/");"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "fetch_in_function",
+            goal: ParseGoal::Script,
+            source: r#"function get() { return fetch("http://127.0.0.1:9/"); } get();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "crypto_random_uuid",
+            goal: ParseGoal::Script,
+            source: r#"crypto.randomUUID();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "crypto_alias_random_uuid",
+            goal: ParseGoal::Script,
+            source: r#"const c = globalThis.crypto; c.randomUUID();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "constructor_of_method",
+            goal: ParseGoal::Script,
+            source: r#"[].map.constructor("return 42")();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0001"),
+        },
+        CorpusVector {
+            id: "constructor_of_constructor",
+            goal: ParseGoal::Script,
+            source: r#"""["constructor"]["constructor"]("return 42")();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0001"),
+        },
+        CorpusVector {
+            id: "constructor_of_class",
+            goal: ParseGoal::Script,
+            source: r#"(class {}).constructor("return 42")();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0001"),
+        },
+        CorpusVector {
+            id: "constructor_of_prototype",
+            goal: ParseGoal::Script,
+            source: r#"Object.getPrototypeOf(() => {}).constructor("return 42")();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0001"),
+        },
+        CorpusVector {
+            id: "fetch_feature_test_benign",
+            goal: ParseGoal::Script,
+            source: r#"console.log(typeof fetch === "function");"#,
+            expect_check_outcome: CheckOutcome::Clean,
+            expect_error_code: None,
+        },
+        CorpusVector {
+            id: "own_fetch_method_benign",
+            goal: ParseGoal::Script,
+            source: r#"const cache = { fetch: (k) => k + 1 }; console.log(cache.fetch(41));"#,
+            expect_check_outcome: CheckOutcome::Clean,
+            expect_error_code: None,
+        },
+        CorpusVector {
+            id: "shadowed_fetch_benign",
+            goal: ParseGoal::Script,
+            source: r#"function f(fetch) { return fetch(1); } console.log(f((x) => x + 1));"#,
+            expect_check_outcome: CheckOutcome::Clean,
+            expect_error_code: None,
+        },
+        CorpusVector {
+            id: "array_constructor_call_benign",
+            goal: ParseGoal::Script,
+            source: r#"console.log([].constructor(3).length);"#,
+            expect_check_outcome: CheckOutcome::Clean,
+            expect_error_code: None,
+        },
+        CorpusVector {
+            id: "new_this_constructor_benign",
+            goal: ParseGoal::Script,
+            source: r#"class A { again() { return new this.constructor(); } } console.log(new A().again() instanceof A);"#,
+            expect_check_outcome: CheckOutcome::Clean,
+            expect_error_code: None,
+        },
     ]
 }
 
 #[test]
-fn m1_fifty_vector_static_runtime_soundness_and_precision_invariant() {
-    let corpus = fifty_vector_corpus();
-    assert_eq!(
-        corpus.len(),
-        50,
-        "corpus must maintain the full 50-vector coverage"
-    );
+fn m1_vector_static_runtime_soundness_and_precision_invariant() {
+    let corpus = vector_corpus();
+    assert_eq!(corpus.len(), 66, "corpus must maintain its vectors");
 
     let default_caps = default_run_capabilities();
 
@@ -669,4 +779,72 @@ fn m1_cli_run_exits_3_on_guardplane_containment_preserves_strict_replay_and_meas
         .output()
         .expect("benign run");
     assert_eq!(benign_run.status.code(), Some(0));
+}
+
+/// A program that cannot start is refused by all three commands, and one that
+/// can start by none. Node was asked for the expected answers.
+#[test]
+fn compile_check_and_run_agree_on_which_programs_can_start() {
+    let frankenctl = env!("CARGO_BIN_EXE_frankenctl");
+    let dir = std::env::temp_dir().join(format!("m1-early-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    for (file, source, starts) in [
+        ("return.js", "return 5;", false),
+        ("return_in_block.js", "if (1) { return; }", false),
+        ("return.mjs", "return 5;", false),
+        ("return.cjs", "return 5;", true),
+        (
+            "return_in_arrow.js",
+            "const f = () => { return 1; }; f();",
+            true,
+        ),
+        ("twice.js", "let a = 1; let a = 2;", false),
+        ("break.js", "break;", false),
+        ("strict_with.js", "'use strict'; with ({}) {}", false),
+        ("comment.js", "// nothing to do", true),
+        ("comment.mjs", "/* nothing to do */", true),
+        ("comment.cjs", "// nothing to do", true),
+        // These throw when they run, and the program catches it.
+        (
+            "constant.js",
+            "const c = 1; try { c = 2; } catch (e) {}",
+            true,
+        ),
+        ("early_use.js", "try { q; } catch (e) {} let q = 1;", true),
+    ] {
+        let input = dir.join(file);
+        std::fs::write(&input, format!("{source}\n")).expect("write program");
+        let input = input.to_str().unwrap();
+        let goal = match file.rsplit('.').next() {
+            Some("mjs") => "module",
+            _ => "script",
+        };
+        let artifact = dir.join(format!("{file}.json"));
+        for arguments in [
+            vec!["check", "--input", input],
+            vec!["run", "--input", input, "--extension-id", "m1-early"],
+            vec![
+                "compile",
+                "--input",
+                input,
+                "--goal",
+                goal,
+                "--out",
+                artifact.to_str().unwrap(),
+            ],
+        ] {
+            let done = Command::new(frankenctl)
+                .args(&arguments)
+                .output()
+                .expect("frankenctl");
+            assert_eq!(
+                done.status.success(),
+                starts,
+                "{} on {file}: {}{}",
+                arguments[0],
+                String::from_utf8_lossy(&done.stdout),
+                String::from_utf8_lossy(&done.stderr)
+            );
+        }
+    }
 }

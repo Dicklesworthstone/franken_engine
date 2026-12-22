@@ -8139,7 +8139,7 @@ fn native_http_client_request_public_body_reaches_real_socket() {
     assert!(entries[0].1.is_ok());
     assert!(core.http_client_requests[&request].ended);
     assert!(
-        matches!(core.pending_http_tasks.values().next(), Some(PendingHttpTask::DeliverExternalResponse { request: target, response: Some(_) }) if *target == request)
+        matches!(core.pending_http_tasks.values().next(), Some(PendingHttpTask::DeliverExternalResponse { request: target, response: Some(_), .. }) if *target == request)
     );
     assert_eq!(
         core.estimated_memory_bytes(),

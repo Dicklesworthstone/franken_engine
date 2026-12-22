@@ -1267,7 +1267,7 @@ mod tests {
             .override_saturation(
                 "secops-lead",
                 "suspect rate-distortion floor miscalibrated for new parser grammar",
-                &test_corpus_hash("auth-ticket-42"),
+                test_corpus_hash("auth-ticket-42"),
                 2_000,
             )
             .unwrap();

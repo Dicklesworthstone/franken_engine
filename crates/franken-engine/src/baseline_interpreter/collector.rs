@@ -1146,6 +1146,15 @@ impl InterpreterCore {
         self.gc.pinned_values.clear();
     }
 
+    /// Keep a value the host holds between event-loop jobs.
+    pub(super) fn gc_pin_event_loop_value(&mut self, value: Value) {
+        self.gc.pinned_values.push(value);
+    }
+
+    pub(super) fn gc_unpin_event_loop_value(&mut self) {
+        self.gc.pinned_values.pop();
+    }
+
     /// A nested run loop can collect while its caller's context is suspended.
     /// Pin the old frame even on equal IDs: guest enterWith can replace it.
     pub(super) fn enter_job_frame(&mut self, frame: Option<u32>) -> Option<u32> {
@@ -1717,7 +1726,8 @@ impl InterpreterCore {
         if !dead_iterators.is_empty() {
             let before = self.recompute_base_estimated_memory_bytes();
             for id in dead_iterators {
-                if self.iterators.reclaim(id).is_some() {
+                if let Some(iterator) = self.iterators.reclaim(id) {
+                    self.forget_for_in_iterator(id, &iterator);
                     reclaimed_iterators += 1;
                 }
             }
@@ -2322,6 +2332,8 @@ impl InterpreterCore {
             // Weak: a reclaimed iterator or storage is pruned on the next
             // visit (bd-9vouw.131).
             collection_iterators: _,
+            // Weak: an entry leaves when its iterator is reclaimed.
+            for_in_iterators: _,
             collection_for_each_cursors,
             iteration_traces: _,
             function_prototypes,
@@ -2562,6 +2574,8 @@ impl InterpreterCore {
             active_inline_callback_context_label: _,
             pc_label_stack: _,
             run_label: _,
+            egress_gate: _,
+            export_calls: _,
             ipdom_cache: _,
             ifc_runtime_flow_audit: _,
             audit_public_flows: _,
@@ -5617,6 +5631,56 @@ mod tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    /// A key deleted during a `for..in` is skipped, with other iterators and
+    /// other loops alive. Node 26.15.1 prints the value. The index that finds
+    /// those loops names exactly the table's `for..in` iterators, also after
+    /// a collection.
+    #[test]
+    fn for_in_index_follows_deletions_and_collections() {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.instruction_budget = 1_000_000_000;
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "for-in-index");
+        let module = carrier_module(
+            "const out = []; for (const v of [1, 2]) out.push(v);\n\
+             function truncate(a) { for (const k in a) { out.push('t' + k); a.length = 1; } }\n\
+             function pop(a) { for (const k in a) { out.push('p' + k); a.pop(); } }\n\
+             function shift(a) { for (const k in a) { out.push('s' + k); a.shift(); } }\n\
+             function other(a, b) { for (const k in a) { out.push('o' + k); b.pop(); b.length = 0; } }\n\
+             function remove(o) { for (const k in o) { out.push('d' + k); delete o.y; } }\n\
+             for (let i = 0; i < 3; i++) {\n\
+               truncate([1, 2, 3]); pop([1, 2, 3]); shift([1, 2, 3]);\n\
+               other([1, 2, 3], [7, 8]); remove({ x: 1, y: 2 });\n\
+               if (i < 2) out.length = 2;\n\
+             }\n\
+             out.join(',')",
+        );
+        let result = core.execute(&module).expect("the loops run");
+        assert_eq!(result.value, Value::str("1,2,t0,p0,p1,s0,s1,o0,o1,o2,dx"));
+
+        let in_table = |core: &InterpreterCore| {
+            let mut found = BTreeMap::<ObjectId, BTreeSet<u32>>::new();
+            for (id, iterator) in core.iterators.iter_live() {
+                if let RuntimeIteratorState::ForIn(state) = iterator {
+                    found.entry(state.object_id).or_default().insert(id as u32);
+                }
+            }
+            found
+        };
+        let created = in_table(&core);
+        assert_eq!(created.len(), 15, "one loop per call");
+        assert_eq!(core.for_in_iterators, created);
+        core.collect_garbage();
+        assert!(core.for_in_iterators.len() < created.len());
+        assert_eq!(core.for_in_iterators, in_table(&core));
     }
 
     #[test]

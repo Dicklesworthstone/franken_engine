@@ -189,7 +189,8 @@ fn lowering_time_rejection_writes_a_rejection_report() {
         .expect("signed lowering rejection entries");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["metadata"]["outcome"], "rejected_at_lowering");
-    assert_eq!(entries[0]["chosen_action"]["action_name"], "terminate");
+    assert_eq!(entries[0]["chosen_action"]["action_name"], "refuse");
+    assert_eq!(entries[0]["decision_type"], "ProgramRejected");
     assert!(entries[0]["signed_envelope"]["signature"].is_object());
     assert!(
         written["evidence_chain_head"]
@@ -197,14 +198,20 @@ fn lowering_time_rejection_writes_a_rejection_report() {
             .is_some_and(|head| !head.is_empty())
     );
 
-    // A lowering failure that is not a security refusal keeps its old shape:
-    // no rejection report.
+    // A program that does not parse is refused for another reason, and its
+    // signed record says so.
     let (output, report) = run(&dir, "syntax", "let x = ;\n");
     assert_eq!(output.status.code(), Some(2));
-    assert!(
-        !report.exists(),
-        "a syntax error is not a rejection: {}",
-        String::from_utf8_lossy(&output.stderr)
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report).expect("failure report written"))
+            .expect("report json");
+    assert!(written.get("rejection").is_none());
+    assert_eq!(written["outcome"], "rejected_before_run");
+    let entry = &written["committed_evidence_chain"]["entries"][0];
+    assert_eq!(entry["decision_type"], "ProgramRejected");
+    assert_eq!(
+        entry["metadata"]["replay_unavailable"],
+        "the program was refused before it ran"
     );
 }
 

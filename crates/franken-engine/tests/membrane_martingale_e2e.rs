@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! End-to-end verification for `[RC-1210-2]` (`bd-rc-2026-12-10-epic-jjbob.3` / `.4`):
-//! 1. Loss-matrix calibration (`balanced-v1` prior coherence, benign `Allow` under
+//! 1. Loss-matrix calibration (`balanced-v2` prior coherence, benign `Allow` under
 //!    `EngineCoreCaps`, broad-risk `Challenge` preservation).
 //! 2. Capability-scoped host-I/O handler stacks (`create_handler_stack_for_granted_capabilities`)
 //!    denying ungranted effects fail-closed even when a live `HostIoProvider` is installed.
@@ -21,6 +21,7 @@ use frankenengine_engine::algebraic_effects::EffectError;
 use frankenengine_engine::baseline_interpreter::InterpreterError;
 use frankenengine_engine::bayesian_posterior::Posterior;
 use frankenengine_engine::capability::{CapabilityProfile, RuntimeCapability};
+use frankenengine_engine::containment_executor::SandboxPolicy;
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig, OrchestratorError,
 };
@@ -173,7 +174,7 @@ fn benign_engine_core_run_selects_allow_and_broad_risk_selects_challenge() {
     assert_eq!(
         result.containment_action,
         ContainmentAction::Allow,
-        "benign EngineCoreCaps run under balanced-v1 must select Allow, not Challenge"
+        "benign EngineCoreCaps run under balanced-v2 must select Allow, not Challenge"
     );
     assert_eq!(
         result.guardplane_hook_scope(),
@@ -210,20 +211,20 @@ fn benign_engine_core_run_selects_allow_and_broad_risk_selects_challenge() {
         "neutral broad-grant run must leave Bayesian posterior at default prior"
     );
 
-    // Broad-risk (11 canonical RuntimeCapability tags) WITH real behavioral evidence (consuming
-    // >70% of its instruction budget) must trigger breadth-amplified risk escalation.
-    let broad_anomaly_pkg = ExtensionPackage {
-        extension_id: "broad-anomaly-e2e".to_string(),
+    // Using almost all of its instruction budget must not change that: the caller chooses the
+    // budget, so the share says nothing about what the program did (kbhh6.60).
+    let broad_busy_pkg = ExtensionPackage {
+        extension_id: "broad-busy-e2e".to_string(),
         source: "let total = 0; for (let i = 0; i < 32; i++) { total += i; } total;".to_string(),
-        source_file: Some("broad_anomaly.js".to_string()),
+        source_file: Some("broad_busy.js".to_string()),
         module_root: None,
-        capabilities: broad_caps,
+        capabilities: broad_caps.clone(),
         version: "1.0.0".to_string(),
         metadata: BTreeMap::new(),
     };
     let measured = lab_orchestrator()
-        .execute(&broad_anomaly_pkg)
-        .expect("measure instruction footprint of broad anomaly fixture");
+        .execute(&broad_busy_pkg)
+        .expect("measure instruction footprint of the busy fixture");
     let tight_budget = measured.instructions_executed + 1;
     let mut tight_runtime = RuntimeConfig::default();
     tight_runtime.execution.deterministic_budget = tight_budget;
@@ -233,23 +234,58 @@ fn benign_engine_core_run_selects_allow_and_broad_risk_selects_challenge() {
         tight_runtime,
     )
     .expect("tight-budget lab orchestrator must construct");
-    let broad_anomaly_result = tight_orchestrator
-        .execute(&broad_anomaly_pkg)
-        .expect("broad-risk package with resource anomaly executes and updates posterior");
-    assert!(
-        broad_anomaly_result.instructions_executed * 10 > tight_budget * 7,
-        "anomaly fixture must exceed the 70% resource-utilization evidence threshold"
+    let broad_busy_result = tight_orchestrator
+        .execute(&broad_busy_pkg)
+        .expect("a run that fits its budget finishes");
+    assert!(broad_busy_result.instructions_executed * 10 > tight_budget * 7);
+    assert_eq!(broad_busy_result.posterior, prior);
+    assert_eq!(
+        broad_busy_result.containment_action,
+        ContainmentAction::Allow
     );
+
+    // Broad-risk WITH real behavioral evidence must escalate. At this prior the live guardplane
+    // sandboxes the first host call, and the sandbox policy does not include `console`.
+    let mut sandboxing_runtime = RuntimeConfig::default();
+    sandboxing_runtime.guardplane.priors.benign_millionths = 399_800;
+    sandboxing_runtime.guardplane.priors.anomalous_millionths = 600_000;
+    sandboxing_runtime.guardplane.priors.malicious_millionths = 100;
+    sandboxing_runtime.guardplane.priors.unknown_millionths = 100;
+    let mut refused_caps = broad_caps;
+    refused_caps.push("console".to_string());
+    let broad_refused_result = ExecutionOrchestrator::try_new_lab_with_runtime_config(
+        OrchestratorConfig {
+            sandbox_policy: SandboxPolicy {
+                allowed_capabilities: vec!["heap_allocate".into(), "builtin".into()],
+                max_memory_bytes: 32 * 1024 * 1024,
+                ..SandboxPolicy::default()
+            },
+            ..OrchestratorConfig::default()
+        },
+        sandboxing_runtime,
+    )
+    .expect("sandboxing lab orchestrator must construct")
+    .execute(&ExtensionPackage {
+        extension_id: "broad-refused-e2e".to_string(),
+        source: "console.log('refused'); 1;".to_string(),
+        source_file: Some("broad_refused.js".to_string()),
+        module_root: None,
+        capabilities: refused_caps,
+        version: "1.0.0".to_string(),
+        metadata: BTreeMap::new(),
+    })
+    .expect("a sandbox refusal is a structured outcome");
+    assert!(broad_refused_result.console_output.is_empty());
     assert!(
-        broad_anomaly_result.posterior.p_benign < prior.p_benign,
-        "broad-risk resource anomaly must decrease benign posterior mass (got {:?} vs prior {:?})",
-        broad_anomaly_result.posterior,
+        broad_refused_result.posterior.p_benign < prior.p_benign,
+        "a refused host call must decrease benign posterior mass (got {:?} vs prior {:?})",
+        broad_refused_result.posterior,
         prior
     );
     assert_ne!(
-        broad_anomaly_result.containment_action,
+        broad_refused_result.containment_action,
         ContainmentAction::Allow,
-        "broad-risk (11-capability) package with resource anomaly must escalate past Allow"
+        "a broad-risk package with a refused host call must escalate past Allow"
     );
 }
 

@@ -91,9 +91,11 @@ mod commonjs_exports;
 mod date_locale;
 mod disposal;
 mod event_target;
+mod export_calls;
 mod fetch;
 mod form_data_intrinsics;
 mod implicit_flow;
+use implicit_flow::CallbackResult;
 mod inspect;
 mod intl;
 mod intl_segmenter;
@@ -103,6 +105,7 @@ mod json_parse;
 pub use json_parse::{JsonParseMode, JsonParseProbe};
 mod json_stringify;
 mod legacy_regexp;
+mod legacy_url;
 mod module_integrity;
 mod module_linking;
 mod native_program_cache;
@@ -2450,7 +2453,7 @@ fn interpreter_error_telemetry_code(err: &InterpreterError) -> u32 {
 /// runs and free of variable/adversarial payload text, so the audit `outcome`
 /// stays a clean fault classification rather than embedding hostile thrown
 /// content. A new error variant added later falls into the catch-all bucket.
-fn generated_code_fault_code(err: &InterpreterError) -> &'static str {
+pub(crate) fn generated_code_fault_code(err: &InterpreterError) -> &'static str {
     match err {
         InterpreterError::CapabilityDenied { .. } => "capability_denied",
         InterpreterError::BudgetExhausted { .. } => "budget_exhausted",
@@ -8128,6 +8131,8 @@ fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static s
             "builtin:UrlToHttpOptions" => Some(("url", "urlToHttpOptions")),
             "builtin:UrlFormat" => Some(("url", "format")),
             "builtin:UrlParse" => Some(("url", "parse")),
+            "builtin:UrlResolve" => Some(("url", "resolve")),
+            "builtin:UrlResolveObject" => Some(("url", "resolveObject")),
             _ => None,
         })
         // The members of `require('os')` (bd-9vouw.204).
@@ -17370,6 +17375,9 @@ pub struct InterpreterConfig {
     /// reads. It cannot change a sink clearance or grant a capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_read_class: Option<crate::ifc_artifacts::ProtectedFileClass>,
+    /// Origins whose answers the operator declared public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_network_origins: Option<crate::ifc_artifacts::PublicNetworkOrigins>,
     /// Optional explicit IFC flow policy enforced at runtime sink checks.
     #[serde(default)]
     pub ifc_flow_policy: Option<crate::ifc_artifacts::FlowPolicy>,
@@ -17419,6 +17427,7 @@ impl PartialEq for InterpreterConfig {
             && self.disallow_dynamic_codegen == other.disallow_dynamic_codegen
             && self.restrict_codegen_to_caller_grants == other.restrict_codegen_to_caller_grants
             && self.file_read_class == other.file_read_class
+            && self.public_network_origins == other.public_network_origins
             && self.ifc_flow_policy == other.ifc_flow_policy
             && self.declassification_receipts == other.declassification_receipts
             && self.trusted_declassification_authorizers
@@ -17456,6 +17465,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
+            public_network_origins: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -17493,6 +17503,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
+            public_network_origins: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -17536,6 +17547,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
+            public_network_origins: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -17579,6 +17591,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
+            public_network_origins: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -17751,6 +17764,20 @@ pub(crate) struct LaneExecutionCapture {
     /// IFC label of the failure's error text.
     pub failure_text_label: std::sync::OnceLock<Label>,
     pub ifc: Option<std::sync::OnceLock<IfcRuntimeFlowAudit>>,
+    /// Operator approvals the interpreter may spend during this attempt.
+    pub egress: Option<Arc<crate::egress_approval::EgressGate>>,
+    /// Calls to the program's exports, served once it has loaded.
+    pub calls: Option<Arc<crate::extension_calls::CallSession>>,
+}
+
+/// How a network request passed the label check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EgressPermit {
+    /// The request's own labels allow it. The transport still checks what
+    /// steered the run.
+    Labels,
+    /// The operator approved this request, and what steered the run.
+    Approved,
 }
 
 const MAX_IFC_RUNTIME_FLOW_AUDIT_ENTRIES: usize = 1024;
@@ -19954,6 +19981,8 @@ enum PendingHttpTask {
     DeliverExternalResponse {
         request: ObjectId,
         response: Option<ObjectId>,
+        /// Label of whatever the network answers.
+        label: Label,
     },
     MessageData {
         message: ObjectId,
@@ -20589,6 +20618,12 @@ pub struct InterpreterCore {
     /// `collection_clear` move back (bd-9vouw.131). An exhausted iterator
     /// leaves; a reclaimed or finished handle is pruned on the next visit.
     collection_iterators: BTreeMap<ObjectId, BTreeSet<u32>>,
+    /// The `for..in` iterators in `iterators`, by the object they enumerate:
+    /// a key deleted from the object has to reach them. Searching the whole
+    /// table instead made every array `length` write cost a step for each
+    /// iterator the program had created. Exact: an entry leaves with the
+    /// iterator it names.
+    for_in_iterators: BTreeMap<ObjectId, BTreeSet<u32>>,
     /// The (storage, next position) cursors of the Map/Set forEach calls in
     /// progress, innermost last, moved back like `collection_iterators`
     /// (bd-9vouw.131).
@@ -21273,6 +21308,10 @@ pub struct InterpreterCore {
     /// if the bytes are public. Kept for the entire execution, outside
     /// restorable module, callback and suspended activation frames.
     run_label: Label,
+    /// Operator approvals for requests the labels alone would refuse.
+    egress_gate: Option<Arc<crate::egress_approval::EgressGate>>,
+    /// Where a host's calls come from once the program has loaded.
+    export_calls: Option<Arc<crate::extension_calls::CallSession>>,
     /// Bounded cache of immediate post-dominator tables keyed by the
     /// deterministic CFG control-flow fingerprint of the `Ir3Module`
     /// (immune to heap-pointer reuse across transient modules).

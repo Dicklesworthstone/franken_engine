@@ -1605,8 +1605,8 @@ mod tests {
             assert!((2..=n).contains(&t), "t={t} out of [2, {n}]");
             assert!(t > k, "Shamir privacy violated at n={n}: t={t} <= k={k}");
             assert!(
-                2 * t >= n + k + 1,
-                "active equivocation quorum violated at n={n}: 2*{t} < {n} + {k} + 1"
+                2 * t > n + k,
+                "active equivocation quorum violated at n={n}: 2*{t} <= {n} + {k}"
             );
         }
     }

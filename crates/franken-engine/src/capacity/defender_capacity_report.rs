@@ -1043,7 +1043,7 @@ mod tests {
             timestamp_ns: 10,
         })
         .unwrap();
-        det.override_saturation("op", "suspect bound", &corpus_hash("ticket"), 20)
+        det.override_saturation("op", "suspect bound", corpus_hash("ticket"), 20)
             .unwrap();
         let (sk, vk) = generate_keypair_from_seed(&[43; 32]);
         let signed = det.emit_signed_saturation_receipt(&sk).unwrap();

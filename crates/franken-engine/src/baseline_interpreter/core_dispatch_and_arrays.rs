@@ -1718,7 +1718,7 @@ impl InterpreterCore {
                     && self.active_execution_context_label().is_none()
                     && self.mapped_argument_bindings.is_empty()
                     && self.object_mutation_labels.is_empty()
-                    && self.iterators.is_empty()
+                    && !self.for_in_iterators.contains_key(&arr_id)
                     && self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
                         obj.brand() != Some(PROXY_TYPE_TAG) && obj.typed_array.is_none()
                     })
@@ -1792,7 +1792,7 @@ impl InterpreterCore {
                     && self.active_execution_context_label().is_none()
                     && self.mapped_argument_bindings.is_empty()
                     && self.object_mutation_labels.is_empty()
-                    && self.iterators.is_empty()
+                    && !self.for_in_iterators.contains_key(&arr_id)
                     && self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
                         obj.brand() != Some(PROXY_TYPE_TAG) && obj.typed_array.is_none()
                     })
@@ -3872,8 +3872,6 @@ impl InterpreterCore {
                     end_label,
                     reachable_request_label,
                 )?;
-                let response_label = hostcall_result_contract("net:request")
-                    .result_label(&request_label, None);
                 // Capture the request state (immutable reads) before the mutable
                 // egress. `None` => already ended (idempotent no-op).
                 let req_index = req_id.0 as usize;
@@ -3935,7 +3933,15 @@ impl InterpreterCore {
                 } else {
                     Some(body_str.into_bytes())
                 };
-                if !request_label.can_flow_to(&Label::Public) {
+                let response_label = self.network_answer_label(&url, &request_label);
+                let permit = self.approved_egress(
+                    &url,
+                    &method,
+                    &headers,
+                    body.as_deref(),
+                    &request_label,
+                );
+                if permit.is_none() && !request_label.can_flow_to(&Label::Public) {
                     self.record_deferred_network_ifc_denial(
                         &url,
                         &method,
@@ -3967,7 +3973,13 @@ impl InterpreterCore {
                         slots.ended = true;
                     }
                 });
-                let response = self.perform_net_request_effect(url, method, headers, body)?;
+                let response = self.perform_net_request_effect(
+                    url,
+                    method,
+                    headers,
+                    body,
+                    permit.unwrap_or(EgressPermit::Labels),
+                )?;
                 match response {
                     Value::Object(rid) => {
                         // bd-3894s slice (2d): the request's own event
@@ -4029,6 +4041,7 @@ impl InterpreterCore {
                         // Denied/failed egress: surface it to the request's `'error'`
                         // listeners (deferred) instead of firing any response/data/end.
                         // The signed DENIED `EffectReceipt` is already recorded.
+                        self.raise_run_label(&response_label)?;
                         let err = self.build_request_error_value()?;
                         self.schedule_http_task(PendingHttpTask::EmitLegacyEvent {
                             target: req_id,
@@ -12279,6 +12292,9 @@ impl InterpreterCore {
         if !matches!(err, InterpreterError::UncaughtException { .. }) {
             return Ok(Some(err));
         }
+        // A builtin that throws a guest-visible error reaches the handler from
+        // here, without passing the dispatch loop's own check.
+        self.raise_for_fault(module, &err)?;
         let Some((thrown, thrown_label)) = self.take_pending_exception_slot() else {
             return Ok(Some(err));
         };
@@ -12329,6 +12345,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         err: InterpreterError,
     ) -> Result<Option<InterpreterError>, InterpreterError> {
+        self.raise_for_fault(module, &err)?;
         let (thrown, thrown_label) = if matches!(err, InterpreterError::UncaughtException { .. }) {
             let Some((thrown, thrown_label)) = self.take_pending_exception_slot() else {
                 return Ok(Some(err));
@@ -12623,6 +12640,8 @@ impl InterpreterCore {
             ) {
                 Ok(value) => value,
                 Err(err) => {
+                    // Before the labels a callback observed are consumed below.
+                    self.raise_for_fault(module, &err)?;
                     if matches!(err, InterpreterError::UncaughtException { .. })
                         && self.pending_exception.is_some()
                     {
@@ -12699,6 +12718,8 @@ impl InterpreterCore {
         ) {
             Ok(value) => value,
             Err(err) => {
+                // Before the labels a callback observed are consumed below.
+                self.raise_for_fault(module, &err)?;
                 if matches!(err, InterpreterError::UncaughtException { .. })
                     && self.pending_exception.is_some()
                 {
@@ -12744,7 +12765,14 @@ impl InterpreterCore {
         let args_label = self
             .join_arg_range_label(args)?
             .join(self.get_register_label(callee)?);
-        self.write_reg_with_label(dst, result, args_label.join(&callback_result_label))?;
+        let result_label = if builtin.kind == BuiltinFunctionKind::StaticHostcall
+            && implicit_flow::answers_through_promise(&builtin.module_specifier, &result)
+        {
+            args_label
+        } else {
+            args_label.join(&callback_result_label)
+        };
+        self.write_reg_with_label(dst, result, result_label)?;
         self.ip += 1;
         Ok(())
     }
@@ -12890,6 +12918,7 @@ impl InterpreterCore {
                         // of letting `?` escape the loop. Non-throw errors (e.g.
                         // a missing `next` TypeError) leave `pending_exception`
                         // unset and propagate unchanged.
+                        self.raise_for_fault(module, &err)?;
                         let Some((thrown, thrown_label)) = self.take_pending_exception_slot()
                         else {
                             return Err(err);
@@ -13043,6 +13072,11 @@ impl InterpreterCore {
                 args,
                 dst,
             } => {
+                // A mode switch such as NODE_ENV is an ordinary environment
+                // read once env_read is granted: from here on it has that
+                // tag's gate, evidence, sink check and Secret result.
+                let granted_environment_read = self.granted_environment_read(&capability.0);
+                let capability = granted_environment_read.as_ref().unwrap_or(capability);
                 // Apply shared capability gate logic
                 if check_hostcall_capability_gate(self, &capability.0, self.ip as u32)? {
                     self.emit_witness(
@@ -13180,7 +13214,9 @@ impl InterpreterCore {
                         // via the sandboxed provider's network mechanism. The gate
                         // above (`check_hostcall_capability_gate`) has already
                         // authorized it against the granted NetworkEgress capability.
-                        self.check_host_io_confidentiality(&capability.0, args)?;
+                        if !self.decided_per_request(&capability.0) {
+                            self.check_host_io_confidentiality(&capability.0, args)?;
+                        }
                         if capability.0 == crate::capability::FS_READ_PROMISE_CAPABILITY {
                             self.dispatch_fs_promise_read(args)?
                         } else if matches!(capability.0.as_str(), "net:fetch" | "net.fetch") {
@@ -13196,7 +13232,9 @@ impl InterpreterCore {
                                 ..
                             }) = module.instructions.get(self.ip + 1)
                             {
-                                self.check_host_io_confidentiality(&sink_cap.0, args)?;
+                                if !self.decided_per_request(&sink_cap.0) {
+                                    self.check_host_io_confidentiality(&sink_cap.0, args)?;
+                                }
                             } else {
                                 self.check_sink_confidentiality(
                                     args,
@@ -13217,8 +13255,13 @@ impl InterpreterCore {
                     }
                 };
                 let runtime_result_label = self.take_pending_hostcall_result_label();
-                let result_label = hostcall_result_contract(&capability.0)
-                    .result_label(&args_label, runtime_result_label.as_ref());
+                let result_label = if implicit_flow::answers_through_promise(&capability.0, &result)
+                {
+                    args_label
+                } else {
+                    hostcall_result_contract(&capability.0)
+                        .result_label(&args_label, runtime_result_label.as_ref())
+                };
                 self.write_reg_with_label(dst, result, result_label)?;
                 self.ip += 1;
             }

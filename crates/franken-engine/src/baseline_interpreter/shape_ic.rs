@@ -1702,6 +1702,15 @@ pub(super) enum IpIcSlot {
     /// objects/arrays/RegExps. Boxed so hot `GlobalName`/`PropRead`/`IndexRead`
     /// slots stay compact in L1 cache.
     ProtoMethod(Box<ProtoMethodIc>),
+    /// Resolution of the intrinsic Map/Set size getter. The backing store
+    /// can change without a shape transition, so never cache its length.
+    CollectionSize {
+        receiver_shape_id: u32,
+        proto_id: ObjectId,
+        proto_shape_id: u32,
+        owner: &'static str,
+        witness: PropertyWitnessWords,
+    },
     /// Monomorphic `String.prototype` method read (`GetProperty` on `Value::Str`).
     StringProtoMethod(Box<StringProtoMethodIc>),
     /// Monomorphic new own-property addition (`SetProperty`/`SetPropertySloppy`)

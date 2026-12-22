@@ -70,6 +70,66 @@ fn a_real_own_property_still_wins_over_the_virtual_builtin() {
     assert_eq!(eval(source), "7 false true includes true");
 }
 
+const STANDARD_KINDS: &str = r#"
+const make = { Map: () => new Map(), Set: () => new Set(), WeakMap: () => new WeakMap(),
+  WeakSet: () => new WeakSet(), Date: () => new Date(0), RegExp: () => /a/,
+  ArrayBuffer: () => new ArrayBuffer(1), DataView: () => new DataView(new ArrayBuffer(1)) };
+const method = { Map: 'get', Set: 'add', WeakMap: 'get', WeakSet: 'add', Date: 'getTime',
+  RegExp: 'test', ArrayBuffer: 'slice', DataView: 'getInt8' };
+const wrong = [];
+"#;
+
+/// bd-qv1p8: the methods come from the prototype chain, whatever kind of
+/// object it is. Expected strings are Node v26.15.1's output.
+#[test]
+fn an_object_that_lost_its_prototype_has_none_of_its_methods() {
+    let lost = r#"
+for (const kind of Object.keys(make)) for (const proto of [null, {}, Array.prototype, Promise.prototype]) {
+  const v = make[kind]();
+  Object.setPrototypeOf(v, proto);
+  const own = globalThis[kind].prototype[method[kind]];
+  if (v[method[kind]] === own || (proto === null && v.toString !== undefined)) wrong.push(kind);
+}
+wrong.join() + ' done';"#;
+    assert_eq!(eval(&format!("{STANDARD_KINDS}{lost}")), " done");
+    let kept = r#"
+for (const kind of Object.keys(make)) {
+  const C = globalThis[kind], between = Object.create(C.prototype), v = make[kind]();
+  for (const proto of [between, null, C.prototype]) Object.setPrototypeOf(v, proto);
+  if (v[method[kind]] !== C.prototype[method[kind]]) wrong.push(kind);
+  Object.setPrototypeOf(v, between);
+  if (v[method[kind]] !== C.prototype[method[kind]]) wrong.push(kind);
+}
+class M extends Map {}
+class D extends Date {}
+[wrong.join(), new M([[1, 2]]).get(1), new D(5).getTime()].join(' ');"#;
+    assert_eq!(eval(&format!("{STANDARD_KINDS}{kept}")), " 2 5");
+}
+
+/// The same in a loop that has already run the method many times.
+#[test]
+fn a_warm_loop_notices_that_the_prototype_is_gone() {
+    for (make, call) in [
+        ("new Map()", "m.set(i, 1)"),
+        ("new Map()", "m.get(i)"),
+        ("new Map()", "m.has(i)"),
+        ("new Map()", "m.delete(i)"),
+        ("new Set()", "m.add(i)"),
+        ("new Set()", "m.has(i)"),
+        ("new Set()", "m.delete(i)"),
+    ] {
+        for proto in ["null", "Promise.prototype"] {
+            let source = format!(
+                "const m = {make}; let at = -1, name = 'no throw';\n\
+                 function step(i) {{ {call}; if (i === 400) Object.setPrototypeOf(m, {proto}); }}\n\
+                 try {{ for (let i = 0; i < 900; i++) {{ at = i; step(i); }} }} catch (e) {{ name = e.name; }}\n\
+                 name + ' ' + at;"
+            );
+            assert_eq!(eval(&source), "TypeError 401", "{call}, {proto}");
+        }
+    }
+}
+
 /// bd-9vouw.346: %Function.prototype% is a built-in function whose [[Call]]
 /// ignores its receiver and arguments and returns undefined (ES2020 19.2.3).
 /// These exercise both invocation and the callback IsCallable checks.

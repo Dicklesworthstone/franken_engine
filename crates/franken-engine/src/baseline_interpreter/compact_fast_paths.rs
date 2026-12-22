@@ -2930,9 +2930,38 @@ impl InterpreterCore {
             if proto_shape_id == SHAPE_ID_UNVERIFIED {
                 return None;
             }
-            if self.prototype_getter_at(proto_id, &prop_key).is_some()
-                || super::legacy_regexp::is_legacy_regexp_static(key_str)
-            {
+            if self.prototype_getter_at(proto_id, &prop_key).is_some() {
+                // The ordinary walk checks stored properties before virtual
+                // getters. Only a direct, unshadowed intrinsic can skip it.
+                if key_str != "size"
+                    || receiver_proto != Some(proto_id)
+                    || self
+                        .heap
+                        .get(proto_id.0 as usize)?
+                        .properties
+                        .contains_key(key_str)
+                {
+                    return None;
+                }
+                let owner = ["Map", "Set"]
+                    .into_iter()
+                    .find(|name| self.builtin_prototypes.get(*name) == Some(&proto_id))?;
+                let size = self.collection_size(object_id, owner)?;
+                *current_slot = IpIcSlot::CollectionSize {
+                    receiver_shape_id,
+                    proto_id,
+                    proto_shape_id,
+                    owner,
+                    witness: PropertyWitnessWords::for_string_at_depth_mode(
+                        self.config.witness_mode,
+                        key_str,
+                        proto_id,
+                        1,
+                    ),
+                };
+                return Some(Value::Int(i64::try_from(size).unwrap_or(i64::MAX)));
+            }
+            if super::legacy_regexp::is_legacy_regexp_static(key_str) {
                 return None;
             }
             let raw_own = self
@@ -4286,9 +4315,12 @@ impl InterpreterCore {
             }
             Some(val)
         } else if let Some(val) = self.populate_proto_method_ic(ic_slot, oid, &key_owned) {
-            if let IpIcSlot::ProtoMethod(ref pm) = *ic_slot
-                && let Some(ref w) = pm.witness
-            {
+            let witness = match &*ic_slot {
+                IpIcSlot::ProtoMethod(pm) => pm.witness.as_ref(),
+                IpIcSlot::CollectionSize { witness, .. } => Some(witness),
+                _ => None,
+            };
+            if let Some(w) = witness {
                 w.fold_into_mode(self.config.witness_mode, read_witness);
             } else if let Some(k) = key_owned.as_str() {
                 fold_string_property_found_at_depth_mode(
@@ -6775,6 +6807,30 @@ impl InterpreterCore {
                                         } else {
                                             None
                                         }
+                                    } else {
+                                        None
+                                    }
+                                }
+                                IpIcSlot::CollectionSize {
+                                    receiver_shape_id,
+                                    proto_id,
+                                    proto_shape_id,
+                                    owner,
+                                    witness,
+                                } if key_str.as_str() == Some("size") => {
+                                    // Verified shapes exclude proxies, non-public properties
+                                    // and deleted virtual keys. A different receiver can have
+                                    // the same shape, so recheck its link and private brand.
+                                    if let Some((shape, obj)) = obj_and_shape
+                                        && shape == *receiver_shape_id
+                                        && !obj.is_null_prototype
+                                        && obj.prototype == Some(*proto_id)
+                                        && self.heap.slot_shape_id(proto_id.0 as usize)
+                                            == Some(*proto_shape_id)
+                                        && let Some(size) = self.collection_size(oid, owner)
+                                    {
+                                        witness.fold_into_mode(witness_mode, &mut read_witness);
+                                        Some(Value::Int(i64::try_from(size).unwrap_or(i64::MAX)))
                                     } else {
                                         None
                                     }
@@ -19496,6 +19552,107 @@ mod tests {
             assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
             assert_eq!(observed.decision_records(), reference.decision_records());
         }
+    }
+
+    #[test]
+    fn quantum_collection_size_reads_live_storage_and_preserves_budget_prefixes() {
+        assert_reads_stay_in_quantum(
+            "const m=new Map(), t=new Set(), key='size'; m.set(1,2); t.add(3); let s=0;",
+            &["m.size", "t[key]"],
+        );
+        assert_quantum_budgets(
+            "const m=new Map(), t=new Set(); let sum=0;
+             for(let i=0;i<128;i++) {
+                 m.set(i%4, i); t.add(i); t.delete(i-2);
+                 sum += m.size + t['size'];
+             } sum;",
+            128 * 6 - 7,
+        );
+    }
+
+    #[test]
+    fn quantum_collection_size_rechecks_key_receiver_and_descriptor() {
+        for (src, answer) in [
+            (
+                "const m=new Map(), t=new Set(); m.set(1,2); t.add(1); t.add(2);
+                 let sum=0; for(let i=0;i<80;i++) sum+=(i%2 ? m : t).size; sum;",
+                120,
+            ),
+            (
+                "const m=new Map(); m.x=5; let sum=0;
+                 for(let i=0;i<80;i++) sum+=m[i%2 ? 'size' : 'x']; sum;",
+                200,
+            ),
+            (
+                "const t=new Set(), proto=Set.prototype; t.add(1); let sum=0;
+                 for(let i=0;i<80;i++) {
+                     if(i===37) delete proto.size;
+                     sum+=t.size===undefined ? 10 : t.size;
+                 } sum;",
+                467,
+            ),
+            (
+                "const m=new Map(), proto=Map.prototype; let sum=0, calls=0;
+                 const desc={get(){calls++; return this===m ? 5 : 0;}};
+                 for(let i=0;i<80;i++) {
+                     if(i===37) Object.defineProperty(proto,'size',desc);
+                     sum+=m.size;
+                 } calls*1000+sum;",
+                43215,
+            ),
+            (
+                "const m=new Map(); let sum=0;
+                 for(let i=0;i<80;i++) {
+                     if(i===37) Object.defineProperty(m,'size',{value:7});
+                     sum+=m.size;
+                 } sum;",
+                301,
+            ),
+            (
+                "class C extends Map { get size(){return 3;} }
+                 const m=new C(), p=new Proxy(new Set(), {get(){return 5;}});
+                 let sum=0; for(let i=0;i<80;i++) sum+=m.size+p.size; sum;",
+                640,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
+        }
+    }
+
+    #[test]
+    fn quantum_collection_size_defers_to_gc_and_preserves_mutation_labels() {
+        use super::Label;
+
+        let module = lower_script(
+            "const m=new Map(); m.set(0,1); let sum=0;
+             for(let i=0;i<200;i++) sum+=m.size; sum;",
+        );
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let mut core = at_read_loop_header(&module, &program, super::WitnessMode::default());
+        let quantum = program.fast_loop_quantum_at(core.ip).unwrap();
+        core.config.instruction_budget = 100_000;
+        let map = core
+            .registers
+            .value
+            .iter()
+            .find_map(|value| match value {
+                Value::Object(id) if core.collection_storage_id(*id, "Map").is_some() => Some(*id),
+                _ => None,
+            })
+            .expect("live Map receiver");
+        core.set_gc_stress_interval(Some(1));
+        assert!(!core.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None));
+        core.set_gc_stress_interval(None);
+        core.join_object_mutation_label(map, &Label::Secret)
+            .unwrap();
+        assert!(!core.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None));
+        let result = core
+            .run_loop_labeled_with_compact_tier1(&module, Some(&program))
+            .unwrap();
+        assert_eq!(
+            (result.value, result.label),
+            (Value::Int(200), Label::Secret)
+        );
     }
 
     #[test]

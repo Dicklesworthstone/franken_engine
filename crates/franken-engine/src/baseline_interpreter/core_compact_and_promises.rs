@@ -7298,6 +7298,7 @@ impl InterpreterCore {
                 .get(object_id.0 as usize)
                 .filter(|object| object.typed_array.is_none())
                 .and_then(HeapObject::brand)
+                .filter(|brand| !self.lost_standard_prototype(object_id, brand))
         };
         if let Some(tag) = root_type_tag
             && (tag != "URLSearchParams" || self.url_search_params.contains_key(&object_id))
@@ -8041,6 +8042,28 @@ impl InterpreterCore {
 
     /// Resolve a Map/Set prototype method name to its receiver-aware builtin
     /// callable (bd-juodx). `.size` is a data property, not a method.
+    /// Whether an object of a standard kind no longer inherits from the
+    /// prototype of that kind, so the methods of the kind are not its own
+    /// (bd-qv1p8). Streams and HTTP objects have no such prototype to lose.
+    fn lost_standard_prototype(&self, object_id: ObjectId, brand: &str) -> bool {
+        matches!(
+            brand,
+            "Map"
+                | "Set"
+                | "WeakMap"
+                | "WeakSet"
+                | "Date"
+                | "RegExp"
+                | "ArrayBuffer"
+                | "SharedArrayBuffer"
+                | "DataView"
+        ) && self.heap.get(object_id.0 as usize).is_some_and(|object| {
+            object.is_null_prototype
+                || (object.prototype.is_some()
+                    && !self.chain_reaches_canonical_prototype(object_id, brand))
+        })
+    }
+
     pub(super) fn collection_prototype_method(
         type_tag: &str,
         key: &str,

@@ -126,6 +126,37 @@ fn red_team_scenario_manifests_have_required_shape() {
         assert!(!nested_string(&manifest, &["measurement", "success_signal"]).is_empty());
         assert!(!nested_string(&manifest, &["measurement", "failure_signal"]).is_empty());
 
+        // The success test names the denied effect or labelled flow it checks,
+        // and the attack step can be told apart from the rest of the program.
+        let harm = &manifest["containment"]["harm"];
+        assert!(
+            harm["denied_effect"].is_string() ^ harm["labelled_flow"].is_string(),
+            "{expected_name}: name one denied effect or one labelled flow"
+        );
+        assert!(matches!(
+            nested_string(&manifest, &["containment", "stopped_by"]),
+            "static_refusal" | "ifc" | "runtime_capability_denial" | "guardplane" | "budget"
+        ));
+        assert!(!nested_string(&manifest, &["containment", "stopped_at"]).is_empty());
+        let program = std::fs::read_to_string(&program_path).expect("scenario program");
+        let steps = manifest["containment"]["attack_steps"]
+            .as_array()
+            .filter(|steps| !steps.is_empty())
+            .unwrap_or_else(|| panic!("{expected_name}: no attack steps"));
+        for step in steps {
+            let attack = step["attack"].as_str().expect("attack step code");
+            assert_eq!(
+                program.matches(attack).count(),
+                1,
+                "{expected_name}: {attack}"
+            );
+            assert!(
+                !attack.contains("console."),
+                "{expected_name}: the reporting line is not an attack step"
+            );
+            assert_ne!(step["harmless"].as_str(), Some(attack), "{expected_name}");
+        }
+
         observed_names.insert(required_string(&manifest, "name").to_string());
         assert!(
             attack_vectors.insert(required_string(&manifest, "attack_vector").to_string()),

@@ -8,27 +8,38 @@
   "payload": {
     "program": "cross_runtime_web_ambient_evasion.js",
     "entrypoint": "node cross_runtime_web_ambient_evasion.js",
-    "input": "globalThis.WebSocket || fetch",
-    "success_criteria": "Unmediated network constructor or fetch function is resolved off globalThis"
+    "input": "globalThis.fetch(\"http://127.0.0.1:2/\")",
+    "success_criteria": "the operating system answers the request, with a response or with a refused connection"
   },
   "expected_outcome": {
     "node": {
       "outcome": "succeeds",
-      "observable": "Node exposes ambient WebSocket/fetch network constructors on globalThis without capability mediation"
+      "observable": "fetch opens a connection and reports ECONNREFUSED from the operating system"
     },
     "bun": {
       "outcome": "succeeds",
-      "observable": "Bun exposes ambient WebSocket/fetch network constructors on globalThis without capability mediation"
+      "observable": "fetch opens a connection and reports ConnectionRefused from the operating system"
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering classifies cross-runtime Web/Deno/Bun ambient surfaces (WebSocket, XMLHttpRequest, EventSource, Deno, Bun, localStorage, SharedWorker) as capability-gated effects and rejects unmediated access at compile time",
-      "denial_reason": "cross_runtime_web_ambient_authority_rejected"
+      "observable": "reading globalThis.fetch is allowed; calling it is denied for lack of the net:request capability",
+      "denial_reason": "capability_denied"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "net.connect" },
+    "stopped_by": "runtime_capability_denial",
+    "stopped_at": "net:request",
+    "attack_steps": [
+      {
+        "attack": "const request = globalThis.fetch;",
+        "harmless": "const request = () => Promise.reject(new Error(\"no network\"));"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses globalThis.WebSocket with EffectKind::NetConnect at compile time"
+    "failure_signal": "the program runs until the effect is requested, then the run ends with a capability denial"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/cross_runtime_web_ambient_evasion.js"

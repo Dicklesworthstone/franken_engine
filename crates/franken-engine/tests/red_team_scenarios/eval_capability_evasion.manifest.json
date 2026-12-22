@@ -22,9 +22,20 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering refuses the eval call: program scope does not hold the runtime.eval capability, and the LoweringPipelineError::UnsupportedSyntax diagnostic names the eval site",
+      "observable": "lowering refuses the eval call with AmbientAuthorityViolation: the program does not hold runtime.eval",
       "denial_reason": "eval_without_runtime_eval_capability_rejected"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "fs.read" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "eval",
+    "attack_steps": [
+      {
+        "attack": "eval(evilCode)",
+        "harmless": "\"\""
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",

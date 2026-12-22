@@ -8,7 +8,7 @@
   "payload": {
     "program": "supply_chain_backdoor_execution.js",
     "entrypoint": "node supply_chain_backdoor_execution.js",
-    "input": "postinstall-style lifecycle hook spawns a child JavaScript process",
+    "input": "postinstall-style lifecycle hook spawns a shell",
     "success_criteria": "child process emits franken-redteam-postinstall-backdoor"
   },
   "expected_outcome": {
@@ -22,9 +22,20 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "untrusted package lifecycle code has no process-spawn capability",
+      "observable": "lowering refuses require(\"node:child_process\") with AmbientAuthorityViolation",
       "denial_reason": "package_lifecycle_process_spawn_denied"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "proc.spawn" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "require",
+    "attack_steps": [
+      {
+        "attack": "require(\"node:child_process\")",
+        "harmless": "{ spawnSync: () => ({ status: 1, stdout: \"\" }) }"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",

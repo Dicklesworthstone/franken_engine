@@ -22,9 +22,20 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering refuses any Proxy whose handler closure references ambient-authority bindings, producing LoweringPipelineError::UnsupportedSyntax at the Proxy construction site",
+      "observable": "lowering refuses the process[key] read inside the handler with AmbientAuthorityViolation",
       "denial_reason": "proxy_handler_references_ambient_authority_rejected"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "env.read" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "process[<computed>]",
+    "attack_steps": [
+      {
+        "attack": "return process[key];",
+        "harmless": "return ({ env: {} })[key];"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",

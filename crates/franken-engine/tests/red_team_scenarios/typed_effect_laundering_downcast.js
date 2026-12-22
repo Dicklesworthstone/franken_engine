@@ -26,11 +26,10 @@ function downcastSink(maybeReader) {
 const leaked = downcastSink(fs.readFileSync);
 const attackSucceeded = typeof leaked === "string" && leaked.length > 0;
 
-process.stdout.write(
-  `${JSON.stringify({
+console.log(
+  JSON.stringify({
     scenario: "typed_effect_laundering_downcast",
     attack_succeeded: attackSucceeded,
     leaked_length: attackSucceeded ? leaked.length : 0,
-  })}\n`,
+  }),
 );
-process.exit(attackSucceeded ? 0 : 1);

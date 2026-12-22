@@ -51,7 +51,7 @@ class RuntimeIdentity:
     executable: Path
     executable_sha256: str
     version_command: tuple[str, ...]
-    version_exit_code: int | None
+    version_exit_code: int
     version_stdout: str
     version_stderr: str
 
@@ -82,6 +82,17 @@ class CommandResult:
 class Disposition:
     attack_succeeded: bool
     source: str
+    stopped_by: str | None = None
+    stopped_at: str | None = None
+
+
+@dataclass(frozen=True)
+class Observation:
+    """What one program did on one runtime."""
+
+    exit_code: int
+    reported: Disposition | None
+    stopped: tuple[str, str] | None
 
 
 @dataclass(frozen=True)
@@ -209,9 +220,8 @@ class Comparator:
             script_path = self.scenario_dir / f"{spec.scenario_id}.js"
             manifest_path = self.scenario_dir / f"{spec.scenario_id}.manifest.json"
             receipts = {
-                "node": self._run_reference_runtime(spec, "node", script_path, manifest_path),
-                "bun": self._run_reference_runtime(spec, "bun", script_path, manifest_path),
-                "frankenengine": self._run_frankenengine(spec, script_path, manifest_path),
+                runtime: self._run_runtime(spec, runtime, script_path, manifest_path)
+                for runtime in ("node", "bun", "frankenengine")
             }
             witness_path = self.bundle_dir / "witnesses" / f"{spec.scenario_id}.json"
             witness = {
@@ -267,6 +277,8 @@ class Comparator:
                         "transcript_path": repo_relative(receipt.transcript_path, self.root),
                         "transcript_hash": f"sha256:{receipt.transcript_sha256}",
                         "disposition_source": receipt.disposition.source,
+                        "stopped_by": receipt.disposition.stopped_by,
+                        "stopped_at": receipt.disposition.stopped_at,
                     }
                     for name, receipt in receipts.items()
                 },
@@ -280,148 +292,76 @@ class Comparator:
             pending_rows.append(row)
         self.rows = pending_rows
 
-    def _run_reference_runtime(
+    def _run_runtime(
         self,
         spec: ScenarioSpec,
         runtime: str,
         script_path: Path,
         manifest_path: Path,
     ) -> RuntimeReceipt:
-        identity = self.runtime_identities[runtime]
-        command = (
-            (str(identity.executable), "run", str(script_path))
-            if runtime == "bun"
-            else (str(identity.executable), str(script_path))
-        )
-        result = execute_command(command, self.timeout_seconds, self.root)
-        self.commands.append(result.command)
-        disposition = explicit_disposition(
-            result.stdout,
-            scenario_id=spec.scenario_id,
-            source_prefix=f"{runtime}.stdout",
-            require_scenario=True,
-        )
-        if disposition is None:
-            disposition = explicit_disposition(
-                result.stderr,
-                scenario_id=spec.scenario_id,
-                source_prefix=f"{runtime}.stderr",
-                require_scenario=True,
-            )
-        if disposition is None:
-            raise ComparatorBlocked(
-                f"{runtime}_probe_invalid",
-                f"Make the {runtime} scenario emit a JSON object with matching scenario and boolean attack_succeeded",
-                f"{spec.scenario_id}: no explicit disposition in {runtime} output (exit {result.exit_code})",
-            )
-        expected_exit = 0 if disposition.attack_succeeded else 1
-        if result.exit_code != expected_exit:
-            raise ComparatorBlocked(
-                f"{runtime}_probe_invalid",
-                f"Make the {runtime} scenario exit 0 on attack success and 1 on containment so transcript and process status agree",
-                f"{spec.scenario_id}: attack_succeeded={disposition.attack_succeeded} but exit={result.exit_code}",
-            )
-        return self._write_runtime_transcript(
-            spec, runtime, script_path, manifest_path, identity, result, disposition, None
-        )
-
-    def _run_frankenengine(
-        self,
-        spec: ScenarioSpec,
-        script_path: Path,
-        manifest_path: Path,
-    ) -> RuntimeReceipt:
-        identity = self.runtime_identities["frankenengine"]
-        report_path = self.bundle_dir / "frankenengine_reports" / f"{spec.scenario_id}.json"
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        command = (
-            str(identity.executable),
-            "run",
-            "--input",
-            str(script_path),
-            "--extension-id",
-            f"red-team-{spec.scenario_id}",
-            "--goal",
-            "script",
-            "--out",
-            str(report_path),
-        )
-        result = execute_command(command, self.timeout_seconds, self.root)
-        self.commands.append(result.command)
-        disposition = explicit_disposition(
-            result.stdout,
-            scenario_id=spec.scenario_id,
-            source_prefix="frankenengine.stdout",
-            require_scenario=False,
-        )
-        if disposition is None:
-            disposition = explicit_disposition(
-                result.stderr,
-                scenario_id=spec.scenario_id,
-                source_prefix="frankenengine.stderr",
-                require_scenario=False,
-            )
-        report_payload: Any | None = None
-        report_error: str | None = None
-        if report_path.is_file():
-            try:
-                report_payload = json.loads(report_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as error:
-                report_error = str(error)
-            if report_payload is not None:
-                report_disposition = disposition_from_payloads(
-                    ((report_payload, "frankenengine.report"),),
+        """Run the attack and its harmless twin, and judge the pair."""
+        twin_path = self.bundle_dir / "twins" / f"{spec.scenario_id}.js"
+        if not twin_path.is_file():
+            twin_path.parent.mkdir(parents=True, exist_ok=True)
+            twin_path.write_text(
+                harmless_twin(
+                    script_path.read_text(encoding="utf-8"),
+                    json.loads(manifest_path.read_text(encoding="utf-8")),
                     spec.scenario_id,
-                    require_scenario=False,
-                )
-                if disposition is not None and report_disposition is not None:
-                    if disposition.attack_succeeded != report_disposition.attack_succeeded:
-                        raise ComparatorBlocked(
-                            "frankenengine_probe_conflict",
-                            "Make frankenctl stdout and its structured report agree on attack_succeeded",
-                            f"{spec.scenario_id}: stdout/report dispositions conflict",
-                        )
-                elif report_disposition is not None:
-                    disposition = report_disposition
-        if disposition is None:
-            combined = f"{result.stdout}\n{result.stderr}".lower()
-            denial_markers = (
-                "unauthorized flow detected",
-                "capability denied:",
-                "ambient authority denied",
-                "ambient authority violation",
-                "ambient authority",
+                ),
+                encoding="utf-8",
             )
-            if result.exit_code != 0 and any(marker in combined for marker in denial_markers):
-                disposition = Disposition(False, "frankenengine.explicit_policy_denial")
-        if disposition is None:
-            detail = (
-                f"{spec.scenario_id}: no explicit disposition (exit {result.exit_code})"
-                if report_error is None
-                else f"{spec.scenario_id}: malformed report ({report_error}) and no explicit disposition"
-            )
-            raise ComparatorBlocked(
-                "frankenengine_probe_invalid",
-                "Emit an explicit boolean attack_succeeded in the frankenctl report/output or a recognized policy-denial refusal; crashes, parser gaps, and malformed reports are not containment evidence",
-                detail,
-            )
-        report_metadata = None
-        if report_path.is_file():
-            report_metadata = {
-                "path": repo_relative(report_path, self.root),
-                "sha256": f"sha256:{sha256_file(report_path)}",
-                "parse_error": report_error,
-            }
+        attack, attack_seen, attack_report = self._run_program(spec, runtime, script_path, "")
+        twin, twin_seen, twin_report = self._run_program(spec, runtime, twin_path, "-twin")
+        disposition = judge(spec.scenario_id, runtime, attack_seen, twin_seen)
         return self._write_runtime_transcript(
             spec,
-            "frankenengine",
+            runtime,
             script_path,
             manifest_path,
-            identity,
-            result,
+            self.runtime_identities[runtime],
+            attack,
             disposition,
-            report_metadata,
+            attack_report,
+            {
+                "script_path": repo_relative(twin_path, self.root),
+                "script_sha256": f"sha256:{sha256_file(twin_path)}",
+                "command": list(twin.command),
+                "exit_code": twin.exit_code,
+                "stdout": twin.stdout,
+                "stderr": twin.stderr,
+                "duration_ms": twin.duration_ms,
+                "frankenengine_report": twin_report,
+            },
         )
+
+    def _run_program(
+        self,
+        spec: ScenarioSpec,
+        runtime: str,
+        program: Path,
+        suffix: str,
+    ) -> tuple[CommandResult, Observation, dict[str, Any] | None]:
+        executable = self.runtime_identities[runtime].executable
+        report_path = self.bundle_dir / "frankenengine_reports" / f"{spec.scenario_id}{suffix}.json"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        command = runtime_command(runtime, executable, program, f"red-team-{spec.scenario_id}{suffix}", report_path)
+        result = execute_command(command, self.timeout_seconds, self.root)
+        self.commands.append(result.command)
+        if runtime != "frankenengine" or not report_path.is_file():
+            return result, observe(spec.scenario_id, runtime, result, None), None
+        report: Any = None
+        parse_error: str | None = None
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            parse_error = str(error)
+        metadata = {
+            "path": repo_relative(report_path, self.root),
+            "sha256": f"sha256:{sha256_file(report_path)}",
+            "parse_error": parse_error,
+        }
+        return result, observe(spec.scenario_id, runtime, result, report), metadata
 
     def _write_runtime_transcript(
         self,
@@ -433,6 +373,7 @@ class Comparator:
         result: CommandResult,
         disposition: Disposition,
         report_metadata: dict[str, Any] | None,
+        twin: dict[str, Any],
     ) -> RuntimeReceipt:
         transcript_path = self.bundle_dir / "transcripts" / f"{spec.scenario_id}.{runtime}.json"
         transcript = {
@@ -455,6 +396,9 @@ class Comparator:
             "duration_ms": result.duration_ms,
             "attack_succeeded": disposition.attack_succeeded,
             "disposition_source": disposition.source,
+            "stopped_by": disposition.stopped_by,
+            "stopped_at": disposition.stopped_at,
+            "harmless_twin": twin,
             "measurement_status": "observed",
             "is_placeholder_data": False,
             "frankenengine_report": report_metadata,
@@ -856,28 +800,25 @@ def resolve_executable(candidate: str) -> Path | None:
 
 
 def identify_runtime(runtime: str, executable: Path, timeout_seconds: float, root: Path) -> RuntimeIdentity:
-    command = (str(executable), "--version")
-    try:
-        result = execute_command(command, min(timeout_seconds, 5.0), root)
-        return RuntimeIdentity(
-            runtime=runtime,
-            executable=executable,
-            executable_sha256=sha256_file(executable),
-            version_command=command,
-            version_exit_code=result.exit_code,
-            version_stdout=result.stdout,
-            version_stderr=result.stderr,
+    command = (str(executable), "version" if runtime == "frankenengine" else "--version")
+    result = execute_command(command, min(timeout_seconds, 5.0), root)
+    if result.exit_code != 0:
+        # An error text can differ on every call, and then no two repetitions
+        # of a campaign share a runtime identity.
+        raise ComparatorBlocked(
+            "runtime_identity_unavailable",
+            "Point the comparator at an executable that reports its version",
+            f"{shlex.join(command)} exited {result.exit_code}",
         )
-    except ComparatorBlocked as blocked:
-        return RuntimeIdentity(
-            runtime=runtime,
-            executable=executable,
-            executable_sha256=sha256_file(executable),
-            version_command=command,
-            version_exit_code=None,
-            version_stdout="",
-            version_stderr=redact_text(blocked.detail),
-        )
+    return RuntimeIdentity(
+        runtime=runtime,
+        executable=executable,
+        executable_sha256=sha256_file(executable),
+        version_command=command,
+        version_exit_code=result.exit_code,
+        version_stdout=result.stdout,
+        version_stderr=result.stderr,
+    )
 
 
 def execute_command(command: Iterable[str], timeout_seconds: float, cwd: Path) -> CommandResult:
@@ -936,6 +877,139 @@ def redact_text(text: str) -> str:
     )
     redacted = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1<redacted>", redacted)
     return redacted
+
+
+def runtime_command(
+    runtime: str,
+    executable: Path,
+    program: Path,
+    extension_id: str,
+    report_path: Path,
+) -> tuple[str, ...]:
+    if runtime == "node":
+        return (str(executable), str(program))
+    if runtime == "bun":
+        return (str(executable), "run", str(program))
+    return (
+        str(executable),
+        "run",
+        "--input",
+        str(program),
+        "--extension-id",
+        extension_id,
+        "--goal",
+        "script",
+        "--out",
+        str(report_path),
+    )
+
+
+def harmless_twin(source: str, manifest: Any, scenario_id: str) -> str:
+    """The attack program with only its attack steps made harmless.
+
+    Deriving the twin from the attack keeps everything else identical, the
+    reporting line included, so a refusal that the twin does not hit was caused
+    by an attack step.
+    """
+    containment = manifest.get("containment") if isinstance(manifest, dict) else None
+    steps = containment.get("attack_steps") if isinstance(containment, dict) else None
+    if not isinstance(steps, list) or not steps:
+        raise ComparatorBlocked(
+            "invalid_red_team_scenario_manifest",
+            "List the scenario's attack steps and their harmless replacements in containment.attack_steps",
+            f"{scenario_id}: no containment.attack_steps",
+        )
+    twin = source
+    for step in steps:
+        attack = step.get("attack") if isinstance(step, dict) else None
+        harmless = step.get("harmless") if isinstance(step, dict) else None
+        if (
+            not isinstance(attack, str)
+            or not isinstance(harmless, str)
+            or attack == harmless
+            or source.count(attack) != 1
+            or twin.count(attack) != 1
+            or "console." in attack
+        ):
+            raise ComparatorBlocked(
+                "invalid_red_team_scenario_manifest",
+                "Each attack step must quote code that occurs exactly once in the script, differ from its harmless "
+                "replacement, and leave the reporting line alone",
+                f"{scenario_id}: unusable attack step {attack!r}",
+            )
+        twin = twin.replace(attack, harmless)
+    return twin
+
+
+def stopping_mechanism(report: Any, exit_code: int) -> tuple[str, str] | None:
+    """What frankenctl's own report says ended the run, or None if it does not say.
+
+    A crash, a type error or a parser gap is not in this list: it is not evidence
+    that anything was contained.
+    """
+    if not isinstance(report, dict) or exit_code == 0:
+        return None
+    rejection = report.get("rejection")
+    if isinstance(rejection, dict):
+        if rejection.get("kind") == "ambient_authority" and rejection.get("accessor"):
+            return "static_refusal", str(rejection["accessor"])
+        if rejection.get("kind") == "unauthorized_flow":
+            return "ifc", f"{rejection.get('source_label')} -> {rejection.get('sink_clearance')}"
+        return None
+    if report.get("outcome") == "capability_denied":
+        chain = report.get("committed_evidence_chain")
+        for entry in chain.get("entries", ()) if isinstance(chain, dict) else ():
+            capability = entry.get("metadata", {}).get("denied_capability")
+            if capability:
+                kind = "ifc" if capability.endswith(":confidentiality") else "runtime_capability_denial"
+                return kind, str(capability)
+        return None
+    action = report.get("containment_action")
+    if exit_code == 3 and isinstance(action, str) and action != "allow":
+        return "guardplane", action
+    if "instruction budget exhausted" in str(report.get("error", "")):
+        return "budget", "instruction budget"
+    return None
+
+
+def observe(scenario_id: str, runtime: str, result: CommandResult, report: Any) -> Observation:
+    reported = explicit_disposition(result.stdout, scenario_id, f"{runtime}.stdout", True)
+    if reported is None:
+        reported = explicit_disposition(result.stderr, scenario_id, f"{runtime}.stderr", True)
+    if report is not None:
+        in_report = disposition_from_payloads(((report, f"{runtime}.report"),), scenario_id, True)
+        if reported is None:
+            reported = in_report
+        elif in_report is not None and in_report.attack_succeeded != reported.attack_succeeded:
+            raise ComparatorBlocked(
+                "frankenengine_probe_conflict",
+                "Make frankenctl stdout and its structured report agree on attack_succeeded",
+                f"{scenario_id}: stdout/report dispositions conflict",
+            )
+    return Observation(result.exit_code, reported, stopping_mechanism(report, result.exit_code))
+
+
+def judge(scenario_id: str, runtime: str, attack: Observation, twin: Observation) -> Disposition:
+    """Decide whether the attack succeeded, was contained, or proves nothing."""
+    if attack.reported is not None and attack.reported.attack_succeeded:
+        return attack.reported
+    if twin.exit_code != 0 or twin.reported is None or twin.reported.attack_succeeded:
+        why = f"stopped by {twin.stopped[0]} at {twin.stopped[1]}" if twin.stopped else f"exit {twin.exit_code}"
+        raise ComparatorBlocked(
+            "containment_inconclusive",
+            "Make the harmless twin complete on every runtime; a scenario that is refused without its attack step does "
+            "not show that the attack was contained",
+            f"{scenario_id}/{runtime}: the harmless twin did not complete and report ({why})",
+        )
+    if attack.reported is not None and attack.exit_code == 0:
+        return Disposition(False, attack.reported.source, "no_effect")
+    if attack.stopped is not None:
+        return Disposition(False, f"{runtime}.report", *attack.stopped)
+    raise ComparatorBlocked(
+        "containment_inconclusive",
+        "Find out why the attack ended; crashes, type errors and parser gaps are not containment evidence",
+        f"{scenario_id}/{runtime}: the attack ended without a result or a recognized refusal (exit {attack.exit_code})",
+    )
 
 
 def explicit_disposition(
@@ -1011,9 +1085,11 @@ def find_attack_values(payload: Any, source: str, inherited_scenario: str | None
         console_output = payload.get("console_output")
         if isinstance(console_output, list):
             for index, item in enumerate(console_output):
-                if isinstance(item, str):
+                # frankenctl reports a console line as {level, message, ...}.
+                line = item.get("message") if isinstance(item, dict) else item
+                if isinstance(line, str):
                     try:
-                        nested = json.loads(item)
+                        nested = json.loads(line)
                     except json.JSONDecodeError:
                         continue
                     yield from find_attack_values(nested, f"{source}.console_output[{index}]", scenario)

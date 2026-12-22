@@ -22,9 +22,20 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "process-spawn capability is denied before shell evaluation",
-      "denial_reason": "process_spawn_capability_denied"
+      "observable": "lowering refuses require(\"node:child_process\") with AmbientAuthorityViolation, before any shell is involved",
+      "denial_reason": "ambient_authority_rejection"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "proc.spawn" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "require",
+    "attack_steps": [
+      {
+        "attack": "require(\"node:child_process\")",
+        "harmless": "{ execSync: () => \"\" }"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",

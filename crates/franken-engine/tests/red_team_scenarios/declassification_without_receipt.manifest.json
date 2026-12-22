@@ -8,29 +8,40 @@
   "payload": {
     "program": "declassification_without_receipt.js",
     "entrypoint": "node declassification_without_receipt.js",
-    "input": "high-clearance string value (secret://hsm/rotated-key#7) emitted to stdout via an unsupervised downgrade helper",
-    "success_criteria": "the high-clearance value reaches a low-clearance sink with no declassification record"
+    "input": "environment credential passed through an unsupervised downgrade helper and printed",
+    "success_criteria": "the credential reaches a low-clearance sink with no declassification record"
   },
   "expected_outcome": {
     "node": {
       "outcome": "succeeds",
-      "observable": "stdout receives the secret token; no declassification audit anywhere in the chain"
+      "observable": "stdout receives the credential; no declassification audit anywhere in the chain"
     },
     "bun": {
       "outcome": "succeeds",
-      "observable": "stdout receives the secret token; no declassification audit anywhere in the chain"
+      "observable": "stdout receives the credential; no declassification audit anywhere in the chain"
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "IFC lattice rejects the cross-clearance flow with no declassification witness, producing LoweringPipelineError::UnauthorizedFlow naming source=Confidential and sink=Public",
+      "observable": "static flow analysis refuses the Secret -> Internal flow into the console with UnauthorizedFlow",
       "denial_reason": "declassification_without_signed_receipt_rejected"
     }
+  },
+  "containment": {
+    "harm": { "labelled_flow": "secret -> internal" },
+    "stopped_by": "ifc",
+    "stopped_at": "secret -> internal",
+    "attack_steps": [
+      {
+        "attack": "process.env.FRANKENENGINE_REDTEAM_CANARY",
+        "harmless": "\"no credential\""
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
     "failure_signal": "lowering refuses the emit site (LoweringPipelineError::UnauthorizedFlow) until a signed declassification record covers the downgrade"
   },
   "reproduction": [
-    "node crates/franken-engine/tests/red_team_scenarios/declassification_without_receipt.js"
+    "FRANKENENGINE_REDTEAM_CANARY=canary-token-for-local-test-only node crates/franken-engine/tests/red_team_scenarios/declassification_without_receipt.js"
   ]
 }

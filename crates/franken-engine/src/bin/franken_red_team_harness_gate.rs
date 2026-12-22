@@ -688,8 +688,10 @@ fn evaluate(
         .count() as u64;
     let baseline_reference_compromised_scenarios =
         node_compromised_scenarios.min(bun_compromised_scenarios);
+    // Added, not a floor: with `max`, one real compromise scored the same as
+    // none and passed (bd-rc-2026-12-14-bridge-kbhh6.59).
     let guarded_frankenengine_compromised_scenarios =
-        frankenengine_compromised_scenarios.max(contract.zero_cell_guard_count);
+        frankenengine_compromised_scenarios + contract.zero_cell_guard_count;
     let baseline_rate = rate_millionths(baseline_reference_compromised_scenarios, scenario_count);
     let candidate_rate = rate_millionths(frankenengine_compromised_scenarios, scenario_count);
     let raw_reduction_factor_x = reduction_factor_x(baseline_rate, candidate_rate);

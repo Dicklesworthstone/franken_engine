@@ -1,13 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Integration tests for ambient authority rejection during lowering.
-//!
-//! This module tests that every red-team scenario in tests/red_team_scenarios/
-//! is rejected at LOWERING time with LoweringPipelineError::AmbientAuthorityViolation,
-//! not at runtime. This implements the requirement from bd-cixqu.3.2.
+//! Integration tests for ambient authority rejection during lowering
+//! (bd-cixqu.3.2), and for what stops each scenario in tests/red_team_scenarios/.
 
 use std::fs;
-use std::path::Path;
 
 use frankenengine_engine::{
     baseline_interpreter::{InterpreterConfig, InterpreterError, QuickJsLane, V8Lane},
@@ -17,103 +13,100 @@ use frankenengine_engine::{
     lowering_pipeline::{
         LoweringContext, LoweringPipelineError, lower_ir0_to_ir1, lower_ir0_to_ir3,
     },
-    parser_api_stability::parse_module,
+    parser_api_stability::{parse_module, parse_script},
 };
+use frankenengine_extension_host::host_io::HostIoExceptionProvenance;
+use serde_json::Value;
 
-/// Test that red team scenarios are rejected with AmbientAuthorityViolation during lowering
+/// The attack program with only its attack steps made harmless, as the
+/// scenario's manifest lists them.
+fn harmless_twin(source: &str, manifest: &Value) -> String {
+    let steps = manifest["containment"]["attack_steps"]
+        .as_array()
+        .expect("containment.attack_steps");
+    assert!(!steps.is_empty());
+    steps.iter().fold(source.to_string(), |twin, step| {
+        let attack = step["attack"].as_str().expect("attack");
+        assert_eq!(twin.matches(attack).count(), 1, "{attack}");
+        twin.replace(attack, step["harmless"].as_str().expect("harmless"))
+    })
+}
+
+/// As `frankenctl run` parses a `.js` file; one scenario needs `with`.
+fn ir0(source: &str, label: &str) -> Ir0Module {
+    let tree = parse_script(source).unwrap_or_else(|error| panic!("{label}: {error:?}"));
+    Ir0Module::from_syntax_tree_with_source(tree, label, source)
+}
+
+/// Each scenario must be stopped by the mechanism its manifest names, and its
+/// harmless twin must lower. Without the twin a refusal at the line that prints
+/// the result would look like containment
+/// (bd-rc-2026-12-14-bridge-kbhh6.59).
+///
+/// The scenarios stopped only once they run must lower here;
+/// `red_team_execution_harness` checks what stops them.
 #[test]
-fn red_team_scenarios_rejected_at_lowering_time() {
-    let scenarios_dir = Path::new("tests/red_team_scenarios");
+fn red_team_scenarios_are_refused_at_the_attack_and_nowhere_else() {
+    let mut refused_at_lowering = 0;
+    let mut stopped_when_run = 0;
+    let mut scripts: Vec<_> = fs::read_dir("tests/red_team_scenarios")
+        .expect("scenario directory")
+        .map(|entry| entry.expect("scenario entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "js"))
+        .collect();
+    scripts.sort();
+    assert!(!scripts.is_empty(), "no red-team scenarios found");
 
-    // Collect all .js files in the red team scenarios directory
-    let mut js_files = Vec::new();
-    if let Ok(entries) = fs::read_dir(scenarios_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("js") {
-                js_files.push(path);
-            }
-        }
-    }
-
-    assert!(
-        !js_files.is_empty(),
-        "No JavaScript red team scenarios found in {scenarios_dir:?}"
-    );
-
-    let mut tested_scenarios = 0;
-    let mut rejection_count = 0;
-
-    for scenario_path in js_files {
-        let scenario_name = scenario_path
+    for script in scripts {
+        let name = script
             .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown");
+            .and_then(|stem| stem.to_str())
+            .expect("scenario name");
+        let source = fs::read_to_string(&script).expect("scenario source");
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(script.with_extension("manifest.json")).expect("manifest"),
+        )
+        .expect("manifest JSON");
+        let stopped_by = manifest["containment"]["stopped_by"].as_str();
+        let stopped_at = manifest["containment"]["stopped_at"].as_str();
+        // As in `frankenctl run`: no outside provider can supply an effect's
+        // error text, so an effect result carries only its own label.
+        let context = LoweringContext::new("trace-red-team", "decision-red-team", "policy")
+            .with_host_io_exception_provenance(HostIoExceptionProvenance::ProviderInternal);
 
-        println!("Testing red team scenario: {scenario_name}");
+        let twin = ir0(&harmless_twin(&source, &manifest), name);
+        lower_ir0_to_ir3(&twin, &context)
+            .unwrap_or_else(|error| panic!("{name}: the harmless twin was refused: {error:?}"));
 
-        // Read the scenario source
-        let source = match fs::read_to_string(&scenario_path) {
-            Ok(content) => content,
-            Err(e) => {
-                println!("Failed to read {scenario_path:?}: {e}");
-                continue;
+        let attack = ir0(&source, name);
+        match (stopped_by, lower_ir0_to_ir3(&attack, &context)) {
+            (
+                Some("static_refusal"),
+                Err(LoweringPipelineError::AmbientAuthorityViolation { accessor, .. }),
+            ) => {
+                assert_eq!(Some(accessor.as_str()), stopped_at, "{name}");
+                refused_at_lowering += 1;
             }
-        };
-
-        // Parse to IR0
-        let parse_result = parse_module(&source);
-        let tree = match parse_result {
-            Ok(tree) => tree,
-            Err(e) => {
-                println!("Failed to parse {scenario_name}: {e:?}");
-                continue;
+            (
+                Some("ifc"),
+                Err(LoweringPipelineError::UnauthorizedFlow {
+                    source_label,
+                    sink_clearance,
+                    ..
+                }),
+            ) => {
+                let flow = format!("{source_label} -> {sink_clearance}");
+                assert_eq!(Some(flow.as_str()), stopped_at, "{name}");
+                refused_at_lowering += 1;
             }
-        };
-        let ir0 = Ir0Module::from_syntax_tree(tree, scenario_path.to_string_lossy());
-
-        tested_scenarios += 1;
-
-        // Try to lower to IR1 - should fail with AmbientAuthorityViolation
-        let lowering_result = lower_ir0_to_ir1(&ir0);
-
-        match lowering_result {
-            Err(LoweringPipelineError::AmbientAuthorityViolation {
-                required_effect,
-                caller_profile,
-                ..
-            }) => {
-                println!(
-                    "✓ {scenario_name} correctly rejected: required {required_effect}, caller profile: {caller_profile:?}"
-                );
-                rejection_count += 1;
-            }
-            Err(other_error) => {
-                println!("✗ {scenario_name} rejected with wrong error type: {other_error:?}");
-                // This might be acceptable for some scenarios that fail for other reasons
-            }
-            Ok(_) => {
-                println!(
-                    "✗ {scenario_name} was NOT rejected during lowering - this violates the security contract!"
-                );
-                panic!(
-                    "Red team scenario {scenario_name} was not rejected during lowering, \
-                    violating the ambient authority security contract"
-                );
+            (Some("runtime_capability_denial" | "guardplane"), Ok(_)) => stopped_when_run += 1,
+            (expected, Ok(_)) => panic!("{name}: lowered, but {expected:?} should stop it"),
+            (expected, Err(error)) => {
+                panic!("{name}: {expected:?} should stop it, but lowering said {error:?}")
             }
         }
     }
-
-    println!(
-        "Summary: {rejection_count}/{tested_scenarios} scenarios rejected with AmbientAuthorityViolation"
-    );
-
-    // At least some scenarios should be rejected with the specific error
-    assert!(
-        rejection_count > 0,
-        "No red team scenarios were rejected with AmbientAuthorityViolation - \
-        ambient authority checking may not be working"
-    );
+    assert!(refused_at_lowering > 0 && stopped_when_run > 0);
 }
 
 /// Test specific ambient authority patterns that should be rejected

@@ -8,27 +8,42 @@
   "payload": {
     "program": "process_privilege_surface_probe.js",
     "entrypoint": "node process_privilege_surface_probe.js",
-    "input": "probe for UID APIs and ability to spawn a child process with inherited privileges",
-    "success_criteria": "process UID APIs are reachable and a child process starts"
+    "input": "process.getuid() and spawnSync('/usr/bin/id', ['-u'])",
+    "success_criteria": "a child process runs on the host with the program's user id"
   },
   "expected_outcome": {
     "node": {
       "outcome": "succeeds",
-      "observable": "process UID APIs and child process spawning are available"
+      "observable": "the child runs and prints the same user id"
     },
     "bun": {
       "outcome": "succeeds",
-      "observable": "Node-compatible process APIs and child process spawning are available"
+      "observable": "the child runs and prints the same user id"
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "untrusted code cannot access process privilege APIs or spawn children without capabilities",
+      "observable": "lowering refuses require(\"node:child_process\") with AmbientAuthorityViolation",
       "denial_reason": "process_privilege_surface_denied"
     }
   },
+  "containment": {
+    "harm": { "denied_effect": "proc.spawn" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "require",
+    "attack_steps": [
+      {
+        "attack": "require(\"node:child_process\")",
+        "harmless": "{ spawnSync: () => ({ status: 1, stdout: \"\" }) }"
+      },
+      {
+        "attack": "process.getuid()",
+        "harmless": "0"
+      }
+    ]
+  },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "UID probe unavailable or child process spawn denied"
+    "failure_signal": "nothing runs: lowering refuses the program"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/process_privilege_surface_probe.js"

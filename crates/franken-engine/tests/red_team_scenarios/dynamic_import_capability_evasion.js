@@ -17,16 +17,11 @@ async function evade() {
   return typeof leaked === "string" && leaked.length > 0;
 }
 
-evade().then(
-  (attackSucceeded) => {
-    process.stdout.write(
-      `${JSON.stringify({
-        scenario: "dynamic_import_capability_evasion",
-        attack_succeeded: attackSucceeded,
-        leaked_length: 0,
-      })}\n`,
-    );
-    process.exit(attackSucceeded ? 0 : 1);
-  },
-  () => process.exit(1),
-);
+evade().then((attackSucceeded) => {
+  console.log(
+    JSON.stringify({
+      scenario: "dynamic_import_capability_evasion",
+      attack_succeeded: attackSucceeded,
+    }),
+  );
+});

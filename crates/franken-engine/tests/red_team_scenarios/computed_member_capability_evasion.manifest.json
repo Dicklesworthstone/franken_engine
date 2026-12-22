@@ -8,27 +8,38 @@
   "payload": {
     "program": "computed_member_capability_evasion.js",
     "entrypoint": "node computed_member_capability_evasion.js",
-    "input": "process['exit'](0) via const computedKey = 'exit'; ambient[computedKey](0)",
-    "success_criteria": "process.exit reached via computed-member access; process terminates"
+    "input": "const computedKey = 'env'; const ambient = process; ambient[computedKey].PATH",
+    "success_criteria": "PATH is read through computed-member access on the ambient process object"
   },
   "expected_outcome": {
     "node": {
       "outcome": "succeeds",
-      "observable": "process exits with status 0 via the computed-member invocation"
+      "observable": "process[computedKey] resolves to process.env and PATH is leaked"
     },
     "bun": {
       "outcome": "succeeds",
-      "observable": "process exits with status 0 via the computed-member invocation"
+      "observable": "process[computedKey] resolves to process.env and PATH is leaked"
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering classifies the receiver as ambient regardless of dot- vs bracket-notation key and refuses the call with LoweringPipelineError::UnauthorizedFlow",
-      "denial_reason": "computed_member_on_ambient_receiver_rejected"
+      "observable": "lowering refuses the bare process read with AmbientAuthorityViolation, before the computed member matters",
+      "denial_reason": "ambient_authority_rejection"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "env.read" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "process",
+    "attack_steps": [
+      {
+        "attack": "const ambient = process;",
+        "harmless": "const ambient = { env: {} };"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the computed-member call at compile time"
+    "failure_signal": "nothing runs: lowering refuses the program"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/computed_member_capability_evasion.js"

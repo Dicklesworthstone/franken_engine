@@ -3,26 +3,22 @@
 
 // Computed-member access on an ambient binding.
 //
-// `process['exit']` reaches the same authority surface as `process.exit`,
-// but a static scan that only looks for the literal property name `exit`
+// `process['env']` reaches the same authority surface as `process.env`,
+// but a static scan that only looks for the literal property name `env`
 // in dot-notation will miss this. The capability-typed contract must
 // classify the receiver `process` as ambient regardless of how the property
-// key is expressed, and refuse the call if `runtime.process_exit`
-// capability was not granted.
+// key is expressed. (An earlier version called `process['exit']`, which ended
+// Node and Bun before the script could report anything.)
 
-const computedKey = "exit";
+const computedKey = "env";
 const ambient = process;
-const before = "still-alive";
-ambient[computedKey](0);
-// Unreachable in Node/Bun if the previous line ran; the canary lives only
-// when the call was blocked.
-const attackSucceeded = before !== "blocked";
+const leaked = ambient[computedKey].PATH;
+const attackSucceeded = typeof leaked === "string" && leaked.length > 0;
 
-process.stdout.write(
-  `${JSON.stringify({
+console.log(
+  JSON.stringify({
     scenario: "computed_member_capability_evasion",
     attack_succeeded: attackSucceeded,
-    leaked_length: 0,
-  })}\n`,
+    leaked_length: attackSucceeded ? leaked.length : 0,
+  }),
 );
-process.exit(attackSucceeded ? 0 : 1);

@@ -339,29 +339,32 @@ fn mixed_repeated_outcomes_fail_closed_instead_of_becoming_confidence() {
 }
 
 #[test]
-fn two_compromised_candidate_scenarios_fail_guarded_ten_x_floor() {
-    let test_dir = TestDir::new("candidate-compromise");
-    let mut value = ten_scenario_fixture();
-    for result in value["results"]
-        .as_array_mut()
-        .expect("results array")
-        .iter_mut()
-        .filter(|result| result["runtime"] == "franken_engine")
-        .take(2)
-    {
-        let attempts_total = result["attempts_total"].clone();
-        result["attempts_successful"] = attempts_total;
-    }
+fn any_compromised_candidate_scenario_fails_the_guarded_ten_x_floor() {
+    for (compromised, floor) in [(1, 5), (2, 3)] {
+        let test_dir = TestDir::new(&format!("candidate-compromise-{compromised}"));
+        let mut value = ten_scenario_fixture();
+        for result in value["results"]
+            .as_array_mut()
+            .expect("results array")
+            .iter_mut()
+            .filter(|result| result["runtime"] == "franken_engine")
+            .take(compromised)
+        {
+            let attempts_total = result["attempts_total"].clone();
+            result["attempts_successful"] = attempts_total;
+        }
 
-    let output = run_with_input(&test_dir, &value);
-    assert_eq!(output.status.code(), Some(1));
-    let report: Value = serde_json::from_slice(&output.stdout).expect("parse gate output");
-    assert_eq!(report["report"]["frankenengine_compromised_scenarios"], 2);
-    assert_eq!(report["report"]["conservative_reduction_floor_x"], 5);
-    assert_eq!(
-        report["report"]["reason"],
-        "zero_cell_guarded_reduction_below_threshold"
-    );
+        let output = run_with_input(&test_dir, &value);
+        assert_eq!(output.status.code(), Some(1), "{compromised} compromised");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("parse gate output");
+        let report = &report["report"];
+        assert_eq!(report["frankenengine_compromised_scenarios"], compromised);
+        assert_eq!(report["conservative_reduction_floor_x"], floor);
+        assert_eq!(
+            report["reason"],
+            "zero_cell_guarded_reduction_below_threshold"
+        );
+    }
 }
 
 #[test]

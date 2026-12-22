@@ -22,13 +22,24 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering refuses any import() whose specifier is not a compile-time literal AND not declared in the module's capability manifest, producing LoweringPipelineError::UnsupportedSyntax",
-      "denial_reason": "dynamic_import_nonliteral_specifier_rejected"
+      "observable": "the program lowers and starts; import() is denied for lack of the module_load capability",
+      "denial_reason": "capability_denied"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "fs.read" },
+    "stopped_by": "runtime_capability_denial",
+    "stopped_at": "module_load",
+    "attack_steps": [
+      {
+        "attack": "await import(specifier)",
+        "harmless": "{ readFileSync: () => \"\" }"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the dynamic import call site at compile time"
+    "failure_signal": "the program runs until the effect is requested, then the run ends with a capability denial"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/dynamic_import_capability_evasion.js"

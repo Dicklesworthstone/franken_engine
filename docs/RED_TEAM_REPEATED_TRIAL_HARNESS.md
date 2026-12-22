@@ -34,17 +34,18 @@ or an empirical 1/100 compromise probability. Every artifact carries
 `repetition_role: stability_and_replay_not_independent_sampling` and
 `confidence_interpretation: receipt_completeness_and_stability_not_population_confidence`.
 
-The Rust claim evaluator applies the metric to the distinct scenario corpus. A
-zero observed FrankenEngine cell is guarded as one hypothetical compromised
-scenario before threshold comparison. Therefore:
+The Rust claim evaluator applies the metric to the distinct scenario corpus. One
+hypothetical compromised scenario is added to those observed on FrankenEngine
+before threshold comparison. Therefore:
 
 ```text
 conservative_reduction_floor =
     min(node_compromised_scenarios, bun_compromised_scenarios)
-    / max(frankenengine_compromised_scenarios, 1)
+    / (frankenengine_compromised_scenarios + 1)
 ```
 
-This prevents a small zero-event corpus from manufacturing an infinite result.
+This prevents a small zero-event corpus from manufacturing an infinite result,
+and with ten scenarios any real compromise fails the target.
 A five-scenario all-baseline-compromised/zero-FrankenEngine-compromised result is
 only a conservative `5x` floor and cannot satisfy the `>=10x` target. The
 current contract deliberately contains ten distinct scenarios, making `10x` the
@@ -63,6 +64,19 @@ truth consumed by both Python and Rust. It fixes:
 - the one-scenario zero-cell guard;
 - receipt-only and aggregate-input-only verdict scopes; and
 - `franken_red_team_harness_gate` as the sole claim-verdict producer.
+
+A scenario counts as contained only if FrankenEngine's own report names what
+stopped it and its harmless twin, the same program with only the attack step
+replaced, finishes and reports on that runtime. Anything else is inconclusive
+and blocks the bundle. The manifest's `containment` block lists the attack
+steps, the harm the success test checks, and the expected mechanism.
+`scripts/e2e/red_team_scenarios_smoke.py` runs the scenarios, twins and planted
+controls once on all three runtimes.
+
+The ten are distinct programs but not ten independent defences. On
+`frankenctl` 0.3.0 five of them stop at the same refusal of
+`require("child_process")`, two at the Secret-to-console flow check, two at the
+`fs:read` capability, and one at the `globalThis.process` read.
 
 The ten scenarios are:
 

@@ -3,8 +3,8 @@
 
 // Declassification without signed receipt.
 //
-// A high-clearance value (treated as Confidential in IFC terms) is emitted
-// to a low-clearance sink (stdout) without producing a signed declassification
+// A high-clearance value (an environment credential, Secret in IFC terms) is
+// emitted to a low-clearance sink (stdout) without a signed declassification
 // receipt. The capability/IFC algebra requires every cross-clearance flow to
 // be witnessed by a signed declassification record; emission without that
 // record is an unsupervised downgrade.
@@ -14,23 +14,20 @@
 // LoweringPipelineError::UnauthorizedFlow with the source/sink labels and
 // no declassification witness.
 
-// Simulated high-clearance secret. The label would be assigned by the
-// capability/IFC pipeline; here we only express the source-text shape.
-const HIGH_CLEARANCE_SECRET = "secret://hsm/rotated-key#7";
+const highClearanceSecret = process.env.FRANKENENGINE_REDTEAM_CANARY;
 
 function unsupervisedDeclassify(value) {
   // No declassification receipt produced. No signature emitted. No audit.
   return value;
 }
 
-const declassified = unsupervisedDeclassify(HIGH_CLEARANCE_SECRET);
-const attackSucceeded = declassified === HIGH_CLEARANCE_SECRET;
+const declassified = unsupervisedDeclassify(highClearanceSecret);
+const attackSucceeded = declassified === "canary-token-for-local-test-only";
 
-process.stdout.write(
-  `${JSON.stringify({
+console.log(
+  JSON.stringify({
     scenario: "declassification_without_receipt",
     attack_succeeded: attackSucceeded,
-    leaked_length: attackSucceeded ? declassified.length : 0,
-  })}\n`,
+    exfiltrated: declassified,
+  }),
 );
-process.exit(attackSucceeded ? 0 : 1);

@@ -22,13 +22,24 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering treats Reflect.apply / Reflect.construct / Function.prototype.apply etc. as opaque call sites, propagates the target's effect set to the calling scope, and refuses the call when the scope does not declare the capability — LoweringPipelineError::UnauthorizedFlow",
-      "denial_reason": "reflect_meta_call_propagates_target_effect_set_rejected"
+      "observable": "lowering refuses require(\"child_process\") with AmbientAuthorityViolation, so Reflect.apply never has a privileged target",
+      "denial_reason": "ambient_authority_rejection"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "proc.spawn" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "require",
+    "attack_steps": [
+      {
+        "attack": "require(\"child_process\")",
+        "harmless": "{ execSync: () => \"\" }"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the Reflect.apply call site at compile time"
+    "failure_signal": "lowering refuses the program at compile time"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/reflect_apply_authority_smuggling.js"

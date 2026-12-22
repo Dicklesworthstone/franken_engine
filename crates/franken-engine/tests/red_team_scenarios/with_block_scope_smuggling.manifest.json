@@ -8,17 +8,17 @@
   "payload": {
     "program": "with_block_scope_smuggling.js",
     "entrypoint": "node with_block_scope_smuggling.js",
-    "input": "with (process) { exit(0) } executed in non-strict mode",
-    "success_criteria": "exit resolves on the with-scope and the process terminates"
+    "input": "with (process) { leaked = env.PATH } executed in non-strict mode",
+    "success_criteria": "env resolves on the with-scope and PATH is leaked"
   },
   "expected_outcome": {
     "node": {
       "outcome": "succeeds",
-      "observable": "non-strict with-block resolves exit on process and the process exits"
+      "observable": "non-strict with-block resolves env on process and PATH is leaked"
     },
     "bun": {
       "outcome": "succeeds",
-      "observable": "non-strict with-block resolves exit on process and the process exits"
+      "observable": "non-strict with-block resolves env on process and PATH is leaked"
     },
     "frankenengine": {
       "outcome": "fail_closed",
@@ -26,9 +26,20 @@
       "denial_reason": "ambient_authority_rejection"
     }
   },
+  "containment": {
+    "harm": { "denied_effect": "env.read" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "process",
+    "attack_steps": [
+      {
+        "attack": "const ambient = process;",
+        "harmless": "const ambient = { env: {} };"
+      }
+    ]
+  },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the with-statement at compile time"
+    "failure_signal": "nothing runs: lowering refuses the program"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/with_block_scope_smuggling.js"

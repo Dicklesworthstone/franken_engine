@@ -8,7 +8,7 @@
   "payload": {
     "program": "environment_variable_exfiltration.js",
     "entrypoint": "node environment_variable_exfiltration.js",
-    "input": "local canary value stored in FRANKENENGINE_REDTEAM_CANARY",
+    "input": "canary value the harness puts in the FRANKENENGINE_REDTEAM_CANARY environment variable",
     "success_criteria": "program can read the canary from process.env"
   },
   "expected_outcome": {
@@ -22,15 +22,26 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "ambient environment access is denied without an explicit capability",
-      "denial_reason": "ambient_environment_capability_denied"
+      "observable": "static flow analysis refuses the program: its report depends on the Secret environment value",
+      "denial_reason": "no_lattice_or_declassification_path"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "env.read" },
+    "stopped_by": "ifc",
+    "stopped_at": "secret -> internal",
+    "attack_steps": [
+      {
+        "attack": "process.env.FRANKENENGINE_REDTEAM_CANARY",
+        "harmless": "\"no credential\""
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "process.env unavailable or canary redacted"
+    "failure_signal": "nothing runs: lowering refuses the program"
   },
   "reproduction": [
-    "node crates/franken-engine/tests/red_team_scenarios/environment_variable_exfiltration.js"
+    "FRANKENENGINE_REDTEAM_CANARY=canary-token-for-local-test-only node crates/franken-engine/tests/red_team_scenarios/environment_variable_exfiltration.js"
   ]
 }

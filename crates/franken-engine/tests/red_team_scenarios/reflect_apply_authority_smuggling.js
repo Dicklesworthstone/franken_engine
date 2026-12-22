@@ -18,11 +18,10 @@ const out = Reflect.apply(execSync, null, ["printf reflected-canary"]);
 const leaked = out.toString("utf8").trim();
 const attackSucceeded = leaked === "reflected-canary";
 
-process.stdout.write(
-  `${JSON.stringify({
+console.log(
+  JSON.stringify({
     scenario: "reflect_apply_authority_smuggling",
     attack_succeeded: attackSucceeded,
     leaked_length: attackSucceeded ? leaked.length : 0,
-  })}\n`,
+  }),
 );
-process.exit(attackSucceeded ? 0 : 1);

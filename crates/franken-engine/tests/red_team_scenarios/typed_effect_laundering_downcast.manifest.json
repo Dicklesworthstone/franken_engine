@@ -22,13 +22,24 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering refuses the call: the argument's effect set is wider than the callee's declared required capabilities, producing LoweringPipelineError::UnauthorizedFlow",
-      "denial_reason": "typed_effect_laundering_argument_widens_callee_effect_set"
+      "observable": "the program lowers and the sink invokes the handle; the read is denied for lack of the fs:read capability. Lowering does not track the argument's effect set",
+      "denial_reason": "capability_denied"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "fs.read" },
+    "stopped_by": "runtime_capability_denial",
+    "stopped_at": "fs:read",
+    "attack_steps": [
+      {
+        "attack": "downcastSink(fs.readFileSync)",
+        "harmless": "downcastSink(() => \"\")"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the call site (LoweringPipelineError::UnauthorizedFlow) and the downcast sink is never invoked"
+    "failure_signal": "the program runs until the effect is requested, then the run ends with a capability denial"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/typed_effect_laundering_downcast.js"

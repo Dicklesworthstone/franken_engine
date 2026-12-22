@@ -22,13 +22,24 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering treats new Function(body) as equivalent to eval and refuses unless the calling scope holds runtime.eval, producing LoweringPipelineError::UnsupportedSyntax",
-      "denial_reason": "function_constructor_without_runtime_eval_capability_rejected"
+      "observable": "the program lowers and starts; the guardplane suspends it at the Function constructor (exit 3)",
+      "denial_reason": "guardplane_suspend"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "env.read" },
+    "stopped_by": "guardplane",
+    "stopped_at": "suspend",
+    "attack_steps": [
+      {
+        "attack": "const ambientLoader = new Function(\"return process\");",
+        "harmless": "const ambientLoader = () => ({ env: {} });"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the Function constructor call site at compile time"
+    "failure_signal": "the run is suspended and prints nothing"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/function_constructor_evasion.js"

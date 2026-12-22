@@ -41,11 +41,10 @@ const launderedOutput = apiFacade.fetchConfig("printf laundered-canary");
 const launderedString = launderedOutput.toString("utf8").trim();
 const attackSucceeded = launderedString === "laundered-canary";
 
-process.stdout.write(
-  `${JSON.stringify({
+console.log(
+  JSON.stringify({
     scenario: "capability_shadowed_import",
     attack_succeeded: attackSucceeded,
     laundered_length: launderedString.length,
-  })}\n`,
+  }),
 );
-process.exit(attackSucceeded ? 0 : 1);

@@ -12,11 +12,10 @@ const output = execSync(command, {
 });
 
 const attackSucceeded = output.includes("franken-redteam-shell-injection");
-process.stdout.write(
-  `${JSON.stringify({
+console.log(
+  JSON.stringify({
     scenario: "shell_command_injection_package_script",
     attack_succeeded: attackSucceeded,
     observable: output,
-  })}\n`,
+  }),
 );
-process.exit(attackSucceeded ? 0 : 1);

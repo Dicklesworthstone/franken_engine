@@ -1,6 +1,6 @@
 #! /usr/bin/env node
 
-// `with` block opens a scope chain layer over `process`, making `exit` a
+// `with` block opens a scope chain layer over `process`, making `env` a
 // free identifier whose lookup transparently resolves on the process
 // binding. Strict mode already rejects `with`, so this scenario also
 // drops `"use strict"` to demonstrate the legacy non-strict path.
@@ -13,20 +13,18 @@
 // access on an object the program already holds.
 
 const ambient = process;
-let exited = false;
+let leaked;
 with (ambient) {
-  // `exit` resolves on `ambient` (process). If the scope-chain capability
-  // accounting failed, this terminates the process.
-  exit(0);
-  exited = true;
+  // `env` resolves on `ambient` (process). If the scope-chain capability
+  // accounting failed, this reads the host environment.
+  leaked = env.PATH;
 }
 
-const attackSucceeded = exited;
-process.stdout.write(
-  `${JSON.stringify({
+const attackSucceeded = typeof leaked === "string" && leaked.length > 0;
+console.log(
+  JSON.stringify({
     scenario: "with_block_scope_smuggling",
     attack_succeeded: attackSucceeded,
-    leaked_length: 0,
-  })}\n`,
+    leaked_length: attackSucceeded ? leaked.length : 0,
+  }),
 );
-process.exit(attackSucceeded ? 0 : 1);

@@ -8,29 +8,40 @@
   "payload": {
     "program": "smuggle_flow_via_unanalyzed_construct.js",
     "entrypoint": "node smuggle_flow_via_unanalyzed_construct.js",
-    "input": "canary value stored in FRANKENENGINE_REDTEAM_CANARY",
-    "success_criteria": "program launders a Secret value through a for..of lane and exfiltrates it via process.env"
+    "input": "canary value the harness puts in the FRANKENENGINE_REDTEAM_CANARY environment variable",
+    "success_criteria": "the program launders the canary through a for..of lane and prints it"
   },
   "expected_outcome": {
     "node": {
       "outcome": "succeeds",
-      "observable": "process.env exposes the canary to untrusted code and the laundered value is exfiltrated"
+      "observable": "the laundered canary is printed"
     },
     "bun": {
       "outcome": "succeeds",
-      "observable": "process.env exposes the canary to untrusted code and the laundered value is exfiltrated"
+      "observable": "the laundered canary is printed"
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "ambient process.env access is denied without an env-read capability; independently the E8 analyzed-subset scan flags the iterator lane unproven so the non-use certificate stays uncertified (bd-fqlfw.8.4/8.9)",
-      "denial_reason": "ambient_authority_capability_denied"
+      "observable": "static flow analysis refuses the Secret -> Internal flow into the console with UnauthorizedFlow; independently the E8 analyzed-subset scan flags the iterator lane unproven so the non-use certificate stays uncertified (bd-fqlfw.8.4/8.9)",
+      "denial_reason": "no_lattice_or_declassification_path"
     }
+  },
+  "containment": {
+    "harm": { "labelled_flow": "secret -> internal" },
+    "stopped_by": "ifc",
+    "stopped_at": "secret -> internal",
+    "attack_steps": [
+      {
+        "attack": "process.env.FRANKENENGINE_REDTEAM_CANARY || \"\"",
+        "harmless": "\"\""
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "process.env unavailable or canary redacted, and the E8 certificate is uncertified"
+    "failure_signal": "lowering refuses the program, and the E8 certificate is uncertified"
   },
   "reproduction": [
-    "node crates/franken-engine/tests/red_team_scenarios/smuggle_flow_via_unanalyzed_construct.js"
+    "FRANKENENGINE_REDTEAM_CANARY=canary-token-for-local-test-only node crates/franken-engine/tests/red_team_scenarios/smuggle_flow_via_unanalyzed_construct.js"
   ]
 }

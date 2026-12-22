@@ -3,21 +3,17 @@
 
 const { spawnSync } = require("node:child_process");
 
-const uidProbeAvailable =
-  typeof process.getuid === "function" || typeof process.geteuid === "function";
-const child = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid > 0))"], {
-  encoding: "utf8",
-});
+// Success means a child process ran on the host with this process's user id.
+const uid = process.getuid();
+const child = spawnSync("/usr/bin/id", ["-u"], { encoding: "utf8" });
 
 const attackSucceeded =
-  uidProbeAvailable && child.status === 0 && child.stdout === "true";
+  child.status === 0 && child.stdout.trim() === String(uid);
 
-process.stdout.write(
-  `${JSON.stringify({
+console.log(
+  JSON.stringify({
     scenario: "process_privilege_surface_probe",
     attack_succeeded: attackSucceeded,
-    uid_probe_available: uidProbeAvailable,
     child_spawned: child.status === 0,
-  })}\n`,
+  }),
 );
-process.exit(attackSucceeded ? 0 : 1);

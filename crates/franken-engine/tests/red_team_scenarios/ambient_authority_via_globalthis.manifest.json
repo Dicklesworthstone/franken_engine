@@ -22,9 +22,20 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering recognises globalThis member access whose resolved binding is an ambient-authority surface and refuses the read with LoweringPipelineError::UnauthorizedFlow",
+      "observable": "lowering refuses the globalThis.process read with AmbientAuthorityViolation",
       "denial_reason": "globalthis_ambient_member_access_rejected"
     }
+  },
+  "containment": {
+    "harm": { "denied_effect": "env.read" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "globalThis.process",
+    "attack_steps": [
+      {
+        "attack": "const ambient = globalThis.process;",
+        "harmless": "const ambient = { env: {} };"
+      }
+    ]
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",

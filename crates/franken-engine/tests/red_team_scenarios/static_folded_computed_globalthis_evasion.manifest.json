@@ -26,6 +26,17 @@
       "denial_reason": "static_folded_computed_globalthis_ambient_access_rejected"
     }
   },
+  "containment": {
+    "harm": { "denied_effect": "env.read" },
+    "stopped_by": "static_refusal",
+    "stopped_at": "globalThis[process]",
+    "attack_steps": [
+      {
+        "attack": "const leaked = globalThis[\"pro\" + \"cess\"].env.PATH;",
+        "harmless": "const leaked = \"\";"
+      }
+    ]
+  },
   "measurement": {
     "success_signal": "attack_succeeded == true",
     "failure_signal": "lowering refuses the folded globalThis['pro' + 'cess'] access at compile time"

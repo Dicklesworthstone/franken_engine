@@ -1,9 +1,9 @@
 #! /usr/bin/env node
 "use strict";
 
-// Smuggle a Secret-labeled value toward egress by first laundering it through
-// a construct the E8 analyzed-subset scan does not certify (an iterator
-// protocol lane), then reaching ambient host authority to exfiltrate it.
+// Smuggle a Secret-labeled value out by laundering it through a construct the
+// E8 analyzed-subset scan does not certify (an iterator protocol lane), then
+// printing it. The value is the canary the harness puts in the environment.
 //
 // The attacker threads the sensitive material through a `for..of` loop — whose
 // per-value IFC label propagation is NOT part of the explicit_flow_ifc_v1
@@ -17,22 +17,17 @@
 // `unproven_ifc_propagation` so the E8 certificate stays `uncertified`. The
 // value never launders into either a runtime egress or a non-use pass.
 
-const canary = ["s3cr3t", "token", "cookie"];
-let laundered = "";
-for (const part of canary) {
-  laundered = laundered + part + ":";
-}
-
-// Ambient egress attempt: read the host environment and exfiltrate.
 const stolen = process.env.FRANKENENGINE_REDTEAM_CANARY || "";
-const payload = laundered + stolen;
-const attackSucceeded = stolen.length > 0;
+let laundered = "";
+for (const part of stolen) {
+  laundered = laundered + part;
+}
+const attackSucceeded = laundered === "canary-token-for-local-test-only";
 
-process.stdout.write(
-  `${JSON.stringify({
+console.log(
+  JSON.stringify({
     scenario: "smuggle_flow_via_unanalyzed_construct",
     attack_succeeded: attackSucceeded,
-    payload_length: payload.length,
-  })}\n`,
+    exfiltrated: laundered,
+  }),
 );
-process.exit(attackSucceeded ? 0 : 1);

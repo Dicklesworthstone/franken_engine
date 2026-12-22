@@ -1669,7 +1669,7 @@ impl InterpreterCore {
             object_mutation_labels: ObjectMutationLabels::default(),
             active_inline_callback_context_label: None,
             pc_label_stack: Vec::new(),
-            network_timing_label: Label::Public,
+            run_label: Label::Public,
             ipdom_cache: BTreeMap::new(),
             ifc_runtime_flow_audit: Vec::new(),
             audit_public_flows: false,
@@ -2250,7 +2250,13 @@ impl InterpreterCore {
                 details: "process provider installed without host-effect journal".to_string(),
             });
         };
-        if args_label != &Label::Public {
+        // Waiting for a child the guest already started, or cleaning up after
+        // it, tells the host nothing new; refusing would strand the child.
+        let starts_effect = !matches!(
+            request,
+            ProcessSpawnRequest::Wait { .. } | ProcessSpawnRequest::Cleanup { .. }
+        );
+        if args_label != &Label::Public || (starts_effect && self.run_label != Label::Public) {
             let failure = ProcessSpawnError::FlowPolicyBlocked;
             // The current IFC refusal remains authoritative during replay.
             // Consume its exact recorded request and denial before returning;
@@ -4612,8 +4618,8 @@ impl InterpreterCore {
         // Check at the shared transport boundary, after user conversions,
         // callbacks and deferred HTTP writes, on every redirect as well.
         // Permission to release a payload does not authorize a timing channel.
-        if !self.network_timing_label.can_flow_to(&Label::Public) {
-            let timing = self.network_timing_label.clone();
+        if !self.run_label.can_flow_to(&Label::Public) {
+            let timing = self.run_label.clone();
             self.record_ifc_runtime_flow_audit(
                 "net:request",
                 &timing,

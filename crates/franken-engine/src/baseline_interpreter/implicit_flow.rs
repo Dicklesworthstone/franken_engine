@@ -1,0 +1,1236 @@
+//! What a labelled operand can decide besides its own result
+//! (bd-rc-2026-12-14-bridge-kbhh6.63).
+//!
+//! A result label records data flow. It cannot record that a secret chose
+//! which function ran, which slot was written or whether an exception was
+//! caught. `run_label` records those: it is the join of every label that has
+//! steered this run, it never goes down, and every sink checks it.
+//!
+//! Each operation with a labelled operand has one default outcome that does
+//! not depend on the operand, and raises `run_label` on any other outcome:
+//!
+//! - No default: a branch, choosing a callee, choosing the object or key of a
+//!   write, a loop count, and a builtin that changes state. These always raise.
+//! - Default "no fault": raise when the instruction throws.
+//! - Default "no guest code": raise when native code enters a getter, trap,
+//!   conversion method, iterator method or callback.
+//! - Everything else labels its result with the join of its inputs.
+//!
+//! Two runs that differ only in labelled data therefore stay equal, apart from
+//! the contents of labelled slots, until one of them raises `run_label`. What
+//! an observer below that label has seen by then is a prefix of one fixed
+//! sequence. A guest that swallows a refusal gains nothing, because the label
+//! stays up.
+//!
+//! Not covered here: the instruction-count clock, resource exhaustion and real
+//! time (kbhh6.43 and kbhh6.44).
+
+use super::*;
+
+type Reg = u32;
+
+/// How one instruction uses the registers it reads.
+enum OperandUse<'a> {
+    /// `steers` decides something no result label records. `feeds` reaches
+    /// only labelled results.
+    Registers {
+        steers: [Option<Reg>; 2],
+        feeds: [Option<Reg>; 3],
+    },
+    /// Every argument reaches only the labelled result.
+    Arguments(RegRange),
+    Call {
+        callee: Reg,
+        receiver: Option<Reg>,
+        args: RegRange,
+    },
+    Construct {
+        callee: Reg,
+        new_target: Option<Reg>,
+        args: RegRange,
+    },
+    HostCall {
+        tag: &'a str,
+        args: RegRange,
+    },
+    Store {
+        object: Reg,
+        key: StoreKey,
+        value: Reg,
+    },
+    /// Settling from a promise or thenable takes longer than from any other
+    /// value, and other jobs run meanwhile.
+    Settle(Reg),
+}
+
+#[derive(Clone, Copy)]
+enum StoreKey {
+    Register(Reg),
+    Pool(u32),
+}
+
+/// What a builtin does with labelled operands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltinUse {
+    /// Its only effect is a result labelled with the join of its inputs.
+    Derives,
+    /// A sink: it checks its arguments' labels before any effect, and leaves
+    /// nothing behind that the guest can read back as public.
+    Checked,
+    /// Changes the receiver's shape in a way that does not depend on
+    /// arguments from this index on; those keep their label in storage.
+    Stores(u32),
+    /// Settles a promise. Only an object can delay or redirect it.
+    Settles,
+    /// Calls its receiver with the arguments (`call`).
+    Calls,
+    /// Calls its receiver with a list (`apply`): the list's length counts.
+    Applies,
+    /// Moves `lastIndex` on a global or sticky expression.
+    Matches,
+    /// Changes state, order or identity using its operands. The answer for
+    /// everything not listed.
+    Acts,
+}
+
+const NONE: [Option<Reg>; 2] = [None, None];
+
+fn feeds<'a>(registers: [Option<Reg>; 3]) -> OperandUse<'a> {
+    OperandUse::Registers {
+        steers: NONE,
+        feeds: registers,
+    }
+}
+
+fn steers<'a>(first: Reg, second: Option<Reg>) -> OperandUse<'a> {
+    OperandUse::Registers {
+        steers: [Some(first), second],
+        feeds: [None; 3],
+    }
+}
+
+/// There is no wildcard arm on purpose: a new instruction does not compile
+/// until someone decides what its operands can steer.
+fn operand_use(instruction: &Ir3Instruction) -> OperandUse<'_> {
+    use Ir3Instruction as I;
+    match *instruction {
+        // Reads no operand register.
+        I::LoadInt { .. }
+        | I::LoadBigInt { .. }
+        | I::LoadFloat { .. }
+        | I::LoadStr { .. }
+        | I::LoadBool { .. }
+        | I::LoadNull { .. }
+        | I::LoadUndefined { .. }
+        | I::Jump { .. }
+        | I::ReturnUndefined
+        | I::NewObject { .. }
+        | I::NewArray { .. }
+        | I::Halt
+        | I::LoadThis { .. }
+        | I::LoadNewTarget { .. }
+        | I::LoadSuper { .. }
+        | I::BeginTry { .. }
+        | I::EndTry
+        | I::EnterCatch { .. }
+        | I::EnterFinally
+        | I::EndFinally
+        | I::DiscardAbruptCompletion
+        | I::CreateClosure { .. }
+        | I::CreateArrowClosure { .. }
+        | I::PushCapture { .. }
+        | I::PushScope
+        | I::PopScope
+        | I::DeclareBinding { .. }
+        | I::LoadScoped { .. }
+        | I::LoadName { .. }
+        | I::ResolveNameStatus { .. }
+        | I::DeleteName { .. }
+        | I::CreatePerIterationBinding { .. }
+        | I::CreateGenerator { .. }
+        | I::CreateAsyncFunction { .. }
+        | I::CreateAsyncArrowClosure { .. }
+        | I::CreateAsyncGenerator { .. } => feeds([None; 3]),
+
+        // The result carries the join of both labels. An object operand can
+        // run conversion code, which the guest-entry check sees.
+        I::Add { lhs, rhs, .. }
+        | I::Sub { lhs, rhs, .. }
+        | I::Mul { lhs, rhs, .. }
+        | I::Div { lhs, rhs, .. }
+        | I::Mod { lhs, rhs, .. }
+        | I::Exp { lhs, rhs, .. }
+        | I::Lt { lhs, rhs, .. }
+        | I::Lte { lhs, rhs, .. }
+        | I::Gt { lhs, rhs, .. }
+        | I::Gte { lhs, rhs, .. }
+        | I::Eq { lhs, rhs, .. }
+        | I::StrictEq { lhs, rhs, .. }
+        | I::NotEq { lhs, rhs, .. }
+        | I::StrictNotEq { lhs, rhs, .. }
+        | I::BitAnd { lhs, rhs, .. }
+        | I::BitOr { lhs, rhs, .. }
+        | I::BitXor { lhs, rhs, .. }
+        | I::Shl { lhs, rhs, .. }
+        | I::Shr { lhs, rhs, .. }
+        | I::Ushr { lhs, rhs, .. }
+        | I::InstanceOf { lhs, rhs, .. }
+        | I::InOp { lhs, rhs, .. } => feeds([Some(lhs), Some(rhs), None]),
+
+        I::UnaryNeg { src, .. }
+        | I::UnaryPlus { src, .. }
+        | I::LogicalNot { src, .. }
+        | I::BitNot { src, .. }
+        | I::TypeOf { src, .. }
+        | I::Void { src, .. }
+        | I::Move { src, .. }
+        | I::Inc { src, .. }
+        | I::Dec { src, .. }
+        | I::StoreScoped { src, .. }
+        | I::PutName { src, .. }
+        | I::InitBinding { src, .. }
+        | I::ExportBinding { src, .. } => feeds([Some(src), None, None]),
+
+        I::GetProperty { obj, key, .. } => feeds([Some(obj), Some(key), None]),
+        I::GetPropertyStatic { obj, .. } => feeds([Some(obj), None, None]),
+
+        I::Return { value } | I::Throw { value } | I::AsyncThrow { error_reg: value } => {
+            feeds([Some(value), None, None])
+        }
+
+        // The initializer reads the iterable once. Each step decides whether
+        // the body runs again.
+        I::ForInInit { src, .. } | I::ForOfInit { src, .. } => feeds([Some(src), None, None]),
+        I::IteratorClose { iterator, .. } => feeds([Some(iterator), None, None]),
+        I::ForInNext { iterator, .. } | I::ForOfNext { iterator, .. } => steers(iterator, None),
+
+        I::JumpIf { cond, .. } | I::JumpIfNot { cond, .. } | I::JumpIfNullish { cond, .. } => {
+            steers(cond, None)
+        }
+
+        // The target is the literal being built, never a chosen object.
+        I::CreateDataProperty { obj, key, val } => OperandUse::Registers {
+            steers: [Some(key), None],
+            feeds: [Some(obj), Some(val), None],
+        },
+        I::ArrayPush { array, element } => feeds([Some(array), Some(element), None]),
+        I::ArraySlice { array, start, .. } => feeds([Some(array), Some(start), None]),
+        I::SpreadIntoArray { array, iterable } => feeds([Some(array), Some(iterable), None]),
+        I::SpreadIntoObject { target, source } => feeds([Some(target), Some(source), None]),
+        I::TemplateLiteral { parts, .. } => OperandUse::Arguments(parts),
+        I::ConstructSuper { args, .. } => OperandUse::Arguments(args),
+
+        I::DefineAccessor { key, func, .. } | I::DefineMethod { key, func, .. } => {
+            steers(key, Some(func))
+        }
+        I::DeleteProperty { obj, key, .. } => steers(obj, Some(key)),
+        I::RegisterDerivedConstructor {
+            constructor,
+            parent,
+            ..
+        } => steers(constructor, Some(parent)),
+        I::PutNameWithStatus { src, status, .. } => OperandUse::Registers {
+            steers: [Some(status), None],
+            feeds: [Some(src), None, None],
+        },
+        I::ImportModule { specifier, .. } => steers(specifier, None),
+
+        // `yield*` runs the iterable; a plain yield passes the value on.
+        I::Yield {
+            value, delegate, ..
+        } => {
+            if delegate {
+                steers(value, None)
+            } else {
+                feeds([Some(value), None, None])
+            }
+        }
+        I::AwaitValue { promise_reg: value }
+        | I::ModuleAwaitValue { promise_reg: value }
+        | I::AsyncReturn { value_reg: value } => OperandUse::Settle(value),
+
+        I::SetProperty { obj, key, val } | I::SetPropertySloppy { obj, key, val } => {
+            OperandUse::Store {
+                object: obj,
+                key: StoreKey::Register(key),
+                value: val,
+            }
+        }
+        I::SetPropertyStatic {
+            obj,
+            key_pool_index,
+            val,
+        }
+        | I::SetPropertySloppyStatic {
+            obj,
+            key_pool_index,
+            val,
+        } => OperandUse::Store {
+            object: obj,
+            key: StoreKey::Pool(key_pool_index),
+            value: val,
+        },
+
+        I::Call { callee, args, .. } => OperandUse::Call {
+            callee,
+            receiver: None,
+            args,
+        },
+        I::CallMethod {
+            receiver,
+            callee,
+            args,
+            ..
+        } => OperandUse::Call {
+            callee,
+            receiver: Some(receiver),
+            args,
+        },
+        I::Construct { callee, args, .. } => OperandUse::Construct {
+            callee,
+            new_target: None,
+            args,
+        },
+        I::ConstructWithNewTarget {
+            callee,
+            new_target,
+            args,
+            ..
+        } => OperandUse::Construct {
+            callee,
+            new_target: Some(new_target),
+            args,
+        },
+        I::HostCall {
+            ref capability,
+            args,
+            ..
+        } => OperandUse::HostCall {
+            tag: &capability.0,
+            args,
+        },
+    }
+}
+
+/// Hostcalls whose only effect is a labelled result. Anything absent acts.
+fn hostcall_derives_result(tag: &str) -> bool {
+    // These families are pure in the language itself. A replacer callback is
+    // guest code, which the guest-entry check sees.
+    if [
+        "builtin:Math",
+        "builtin:Number",
+        "builtin:StringPrototype",
+        "builtin:proto:",
+        "builtin:instanceof:",
+        "builtin:constructor-is:",
+        "number:",
+    ]
+    .iter()
+    .any(|family| tag.starts_with(family))
+    {
+        return true;
+    }
+    matches!(
+        tag,
+        "builtin:typeof"
+            | "builtin:String"
+            | "builtin:StringRaw"
+            | "builtin:StringFromCharCode"
+            | "builtin:StringFromCodePoint"
+            | "builtin:Boolean"
+            | "builtin:Symbol"
+            | "builtin:SymbolFor"
+            | "builtin:SymbolKeyFor"
+            | "builtin:parseInt"
+            | "builtin:parseFloat"
+            | "builtin:ParseFloat"
+            | "builtin:isNaN"
+            | "builtin:isFinite"
+            | "builtin:EncodeURI"
+            | "builtin:EncodeURIComponent"
+            | "builtin:DecodeURI"
+            | "builtin:DecodeURIComponent"
+            | "builtin:Escape"
+            | "builtin:Unescape"
+            | "builtin:Atob"
+            | "builtin:Btoa"
+            | "builtin:JsonParse"
+            | "builtin:JsonStringify"
+            | "builtin:JsonRawJson"
+            | "builtin:JsonIsRawJson"
+            | "builtin:Date"
+            | "builtin:Error"
+            | "builtin:TypeError"
+            | "builtin:RangeError"
+            | "builtin:SyntaxError"
+            | "builtin:ReferenceError"
+            | "builtin:EvalError"
+            | "builtin:URIError"
+            | "builtin:AggregateError"
+            | "builtin:RegExp"
+            | "builtin:Map"
+            | "builtin:Set"
+            | "builtin:MapPrototypeGet"
+            | "builtin:MapPrototypeHas"
+            | "builtin:SetPrototypeHas"
+            | "builtin:ArrayFrom"
+            | "builtin:ArrayOf"
+            | "builtin:ArrayIsArray"
+            | "builtin:ArrayPrototypeAt"
+            | "builtin:ArrayPrototypeConcat"
+            | "builtin:ArrayPrototypeEntries"
+            | "builtin:ArrayPrototypeEvery"
+            | "builtin:ArrayPrototypeFilter"
+            | "builtin:ArrayPrototypeFind"
+            | "builtin:ArrayPrototypeFindIndex"
+            | "builtin:ArrayPrototypeFlat"
+            | "builtin:ArrayPrototypeFlatMap"
+            | "builtin:ArrayPrototypeForEach"
+            | "builtin:ArrayPrototypeIncludes"
+            | "builtin:ArrayPrototypeIndexOf"
+            | "builtin:ArrayPrototypeJoin"
+            | "builtin:ArrayPrototypeKeys"
+            | "builtin:ArrayPrototypeLastIndexOf"
+            | "builtin:ArrayPrototypeMap"
+            | "builtin:ArrayPrototypeReduce"
+            | "builtin:ArrayPrototypeReduceRight"
+            | "builtin:ArrayPrototypeSlice"
+            | "builtin:ArrayPrototypeSome"
+            | "builtin:ArrayPrototypeToReversed"
+            | "builtin:ArrayPrototypeToSorted"
+            | "builtin:ArrayPrototypeToSpliced"
+            | "builtin:ArrayPrototypeValues"
+            | "builtin:ArrayPrototypeWith"
+            | "builtin:ObjectKeys"
+            | "builtin:ObjectValues"
+            | "builtin:ObjectEntries"
+            | "builtin:ObjectFromEntries"
+            | "builtin:ObjectGetOwnPropertyNames"
+            | "builtin:ObjectGetOwnPropertySymbols"
+            | "builtin:ObjectGetOwnPropertyDescriptor"
+            | "builtin:ObjectGetOwnPropertyDescriptors"
+            | "builtin:ObjectGetPrototypeOf"
+            | "builtin:ObjectHasOwn"
+            | "builtin:ObjectHasOwnProperty"
+            | "builtin:ObjectIs"
+            | "builtin:ObjectIsExtensible"
+            | "builtin:ObjectIsFrozen"
+            | "builtin:ObjectIsSealed"
+            | "builtin:ObjectPrototypePropertyIsEnumerable"
+            | "builtin:ObjectPrototypeToString"
+            | "builtin:ObjectPrototypeValueOf"
+            | "builtin:ObjectRest"
+            | "builtin:RequireObjectCoercible"
+            | "builtin:ToPropertyKey"
+            | "builtin:DestructureIteratorInit"
+            | "builtin:DestructureIteratorNext"
+            | "builtin:DestructureIteratorElide"
+            | "builtin:DestructureIteratorDone"
+            | "builtin:LiteralMethodReceiver"
+            | "builtin:SloppyThis"
+            | "builtin:BufferFrom"
+            | "builtin:BufferConcat"
+            | "builtin:BufferCompare"
+            | "builtin:BufferByteLength"
+            | "builtin:BufferIsBuffer"
+            | "builtin:BufferIsEncoding"
+            | "builtin:BufferObjectToString"
+            | "builtin:UtilFormat"
+            | "builtin:UtilInspect"
+            | "builtin:PathBasename"
+            | "builtin:PathDirname"
+            | "builtin:PathExtname"
+            | "builtin:PathIsAbsolute"
+            | "builtin:PathJoin"
+            | "builtin:PathNormalize"
+            | "builtin:PathParse"
+            | "builtin:PathRelative"
+            | "builtin:PathResolve"
+            | "builtin:QuerystringEscape"
+            | "builtin:QuerystringUnescape"
+            | "builtin:QuerystringParse"
+            | "builtin:QuerystringStringify"
+    )
+}
+
+fn hostcall_use(tag: &str) -> BuiltinUse {
+    use HostcallDispatchBinding as Binding;
+    let Some(row) = hostcall_registry_row(tag) else {
+        return BuiltinUse::Acts;
+    };
+    match row.dispatch {
+        // These see every operand's label at the boundary, before the effect.
+        Binding::Console | Binding::HostIo | Binding::ProcessSpawn => BuiltinUse::Checked,
+        Binding::Internal | Binding::DeterministicNoop => BuiltinUse::Checked,
+        Binding::Number => BuiltinUse::Derives,
+        Binding::Promise => match tag {
+            "promise:resolve" | "promise:reject" => BuiltinUse::Settles,
+            _ => BuiltinUse::Acts,
+        },
+        Binding::ModuleRequire
+        | Binding::ModuleImport
+        | Binding::Timer
+        | Binding::ClientRequest => BuiltinUse::Acts,
+        Binding::Builtin => match tag {
+            "builtin:ConsoleLog"
+            | "builtin:ConsoleError"
+            | "builtin:ConsoleWarn"
+            | "builtin:ConsoleInfo"
+            | "builtin:ProcessExit" => BuiltinUse::Checked,
+            "builtin:PromiseResolve" | "builtin:PromiseReject" => BuiltinUse::Settles,
+            "builtin:ReflectApply" => BuiltinUse::Applies,
+            "builtin:RegExpPrototypeTest" => BuiltinUse::Matches,
+            // Argument 0 is the receiver; Map.set also has a key.
+            "builtin:ArrayPrototypePush" | "builtin:ArrayPrototypeUnshift" => BuiltinUse::Stores(1),
+            "builtin:MapPrototypeSet"
+            | "builtin:ClassDefineField"
+            | "builtin:ObjectLiteralNamedEntry" => BuiltinUse::Stores(2),
+            _ => match tag.strip_prefix(APPLY_HOSTCALL_TARGET_PREFIX) {
+                Some(target) if hostcall_derives_result(target) => BuiltinUse::Derives,
+                Some(_) => BuiltinUse::Acts,
+                None if hostcall_derives_result(tag) => BuiltinUse::Derives,
+                None => BuiltinUse::Acts,
+            },
+        },
+    }
+}
+
+/// Builtin functions held as values. Anything absent acts on its operands.
+fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
+    use BuiltinFunctionKind as K;
+    match builtin.kind {
+        K::StaticHostcall => hostcall_use(&builtin.module_specifier),
+        K::StandardConstructor => {
+            if hostcall_derives_result(&format!("builtin:{}", &*builtin.module_specifier)) {
+                BuiltinUse::Derives
+            } else {
+                BuiltinUse::Acts
+            }
+        }
+        K::FunctionPrototypeCall => BuiltinUse::Calls,
+        K::FunctionPrototypeApply => BuiltinUse::Applies,
+        K::ConsoleLog | K::ConsoleError | K::ConsoleWarn | K::ConsoleInfo | K::ConsoleMethod => {
+            BuiltinUse::Checked
+        }
+        K::PromiseResolve | K::PromiseReject => BuiltinUse::Settles,
+        K::RegExpTest | K::RegExpPrototypeExec => BuiltinUse::Matches,
+        K::ArrayPush | K::ArrayUnshift => BuiltinUse::Stores(0),
+        // The key decides the size and order of the collection, and the event
+        // name decides which listeners run.
+        K::MapSet | K::EmitterEmit => BuiltinUse::Stores(1),
+        K::StringCharAt
+        | K::StringCharCodeAt
+        | K::StringAt
+        | K::StringToUpperCase
+        | K::StringToLowerCase
+        | K::StringTrim
+        | K::StringSplit
+        | K::StringIncludes
+        | K::StringStartsWith
+        | K::StringEndsWith
+        | K::StringIndexOf
+        | K::StringLastIndexOf
+        | K::StringSlice
+        | K::StringSubstring
+        | K::StringSubstr
+        | K::StringReplace
+        | K::StringReplaceAll
+        | K::StringRepeat
+        | K::StringPadStart
+        | K::StringPadEnd
+        | K::StringTrimStart
+        | K::StringTrimEnd
+        | K::StringCodePointAt
+        | K::StringLocaleCompare
+        | K::StringNormalize
+        | K::StringIsWellFormed
+        | K::StringToWellFormed
+        | K::StringToString
+        | K::StringValueOf
+        | K::StringPrototypeConcat
+        | K::StringIterator
+        | K::StringHtmlMethod
+        | K::NumberToFixed
+        | K::NumberToString
+        | K::NumberValueOf
+        | K::NumberToPrecision
+        | K::NumberToExponential
+        | K::NumberToLocaleString
+        | K::BooleanPrototypeToString
+        | K::BooleanPrototypeValueOf
+        | K::BigIntToString
+        | K::BigIntValueOf
+        | K::BigIntAsUintN
+        | K::BigIntAsIntN
+        | K::ArrayIndexOf
+        | K::ArrayIncludes
+        | K::ArrayAt
+        | K::ArrayFlat
+        | K::ArrayJoin
+        | K::ArrayToString
+        | K::ArrayForEach
+        | K::ArrayMap
+        | K::ArrayFilter
+        | K::ArrayFind
+        | K::ArrayFindIndex
+        | K::ArrayFindLast
+        | K::ArrayFindLastIndex
+        | K::ArrayFlatMap
+        | K::ArraySome
+        | K::ArrayEvery
+        | K::ArrayReduce
+        | K::ArrayReduceRight
+        | K::ArrayConcat
+        | K::ArraySliceMethod
+        | K::ArrayLastIndexOf
+        | K::ArrayToReversed
+        | K::ArrayToSorted
+        | K::ArrayWith
+        | K::ArrayToSpliced
+        | K::ArrayEntries
+        | K::ArrayKeys
+        | K::ArrayValues
+        | K::ArrayIsArray
+        | K::MapGet
+        | K::MapHas
+        | K::SetHas
+        | K::MapForEach
+        | K::SetForEach
+        | K::MapKeys
+        | K::MapValues
+        | K::MapEntries
+        | K::SetValues
+        | K::SetEntries
+        | K::ObjectHasOwnProperty
+        | K::ObjectPrototypePropertyIsEnumerable
+        | K::ObjectPrototypeValueOf
+        | K::ObjectPrototypeToString
+        | K::ObjectPrototypeIsPrototypeOf
+        | K::ErrorPrototypeToString
+        | K::FunctionPrototypeToString
+        | K::RegExpPrototypeToString
+        | K::SymbolPrototypeToString
+        | K::SymbolPrototypeValueOf
+        | K::DateConstructor
+        | K::DateGetTime
+        | K::DateUtc
+        | K::DateParse
+        | K::BufferToString
+        | K::BufferIndexOf
+        | K::BufferIncludes
+        | K::BufferEquals
+        | K::BufferCompare
+        | K::BufferReadUInt8
+        | K::BufferReadUInt16Le
+        | K::BufferReadUInt16Be
+        | K::BufferReadInt32Le
+        | K::BufferReadInt32Be
+        | K::BufferReadUInt32Le
+        | K::BufferReadUInt32Be
+        | K::BufferToJson
+        | K::MathAbs
+        | K::MathCeil
+        | K::MathFloor
+        | K::MathRound
+        | K::MathMax
+        | K::MathMin
+        | K::MathPow
+        | K::MathSqrt
+        | K::MathSin
+        | K::MathCos
+        | K::MathLog
+        | K::MathExp
+        | K::MathTan
+        | K::MathTrunc
+        | K::MathSign
+        | K::MathAtan2
+        | K::MathAsin
+        | K::MathAcos
+        | K::MathHypot
+        | K::MathImul
+        | K::MathAtan
+        | K::MathLog10
+        | K::MathLog2
+        | K::MathCbrt
+        | K::MathClz32
+        | K::MathFround => BuiltinUse::Derives,
+        _ => BuiltinUse::Acts,
+    }
+}
+
+/// Builtins that only keep or return what a callback gives them. The others
+/// decide something with it: whether to go on, what to keep, in what order.
+fn builtin_keeps_callback_result(builtin: &BuiltinFunction) -> bool {
+    use BuiltinFunctionKind as K;
+    match builtin.kind {
+        K::ArrayForEach
+        | K::ArrayMap
+        | K::ArrayReduce
+        | K::ArrayReduceRight
+        | K::MapForEach
+        | K::SetForEach
+        | K::StringReplace
+        | K::StringReplaceAll
+        | K::EmitterEmit
+        | K::FunctionPrototypeCall
+        | K::FunctionPrototypeApply => true,
+        K::StaticHostcall => hostcall_keeps_callback_result(&builtin.module_specifier),
+        _ => false,
+    }
+}
+
+fn hostcall_keeps_callback_result(tag: &str) -> bool {
+    matches!(
+        tag,
+        "builtin:ArrayFrom"
+            | "builtin:ArrayPrototypeForEach"
+            | "builtin:ArrayPrototypeMap"
+            | "builtin:ArrayPrototypeReduce"
+            | "builtin:ArrayPrototypeReduceRight"
+            | "builtin:StringPrototypeReplace"
+            | "builtin:StringPrototypeReplaceAll"
+            | "builtin:ReflectApply"
+            | "builtin:FunctionPrototypeCall"
+            | "builtin:FunctionPrototypeApply"
+    )
+}
+
+/// What the current instruction runs.
+enum Running<'a> {
+    Guest,
+    Builtin(BuiltinFunction),
+    HostCall(&'a str),
+    Operator(&'a Ir3Instruction),
+    Unknown,
+}
+
+/// Instructions that decide something with what a trap, conversion or
+/// iterator method returned. The rest put it in their labelled result.
+fn operator_decides_on_callback(instruction: &Ir3Instruction) -> bool {
+    use Ir3Instruction as I;
+    matches!(
+        instruction,
+        I::InstanceOf { .. }
+            | I::InOp { .. }
+            | I::DeleteProperty { .. }
+            | I::SetProperty { .. }
+            | I::SetPropertySloppy { .. }
+            | I::SetPropertyStatic { .. }
+            | I::SetPropertySloppyStatic { .. }
+            | I::CreateDataProperty { .. }
+            | I::DefineAccessor { .. }
+            | I::DefineMethod { .. }
+            | I::ForInInit { .. }
+            | I::ForInNext { .. }
+            | I::ForOfInit { .. }
+            | I::ForOfNext { .. }
+            | I::IteratorClose { .. }
+            | I::ArraySlice { .. }
+            | I::SpreadIntoArray { .. }
+            | I::SpreadIntoObject { .. }
+            | I::ConstructSuper { .. }
+            | I::ImportModule { .. }
+            | I::Yield { .. }
+    )
+}
+
+fn higher<'a>(current: Option<&'a Label>, next: &'a Label) -> Option<&'a Label> {
+    match current {
+        Some(label) if label >= next => Some(label),
+        _ if *next == Label::Public => current,
+        _ => Some(next),
+    }
+}
+
+impl InterpreterCore {
+    /// Record that data with this label steered the run.
+    pub(super) fn raise_run_label(&mut self, label: &Label) -> Result<(), InterpreterError> {
+        if *label <= self.run_label {
+            return Ok(());
+        }
+        let old = Self::estimate_label_bytes(&self.run_label);
+        let new = Self::estimate_label_bytes(label);
+        if old != 0 || new != 0 {
+            self.apply_memory_component_delta(old, new)?;
+        }
+        self.run_label = label.clone();
+        Ok(())
+    }
+
+    /// False only when no operand can carry a label. Registers past the frame
+    /// window and labels kept with objects are outside the register summary.
+    #[inline(always)]
+    pub(super) fn may_have_labeled_operands(&self) -> bool {
+        !self.all_register_labels_public
+            || !self.object_mutation_labels.is_empty()
+            || !self.argument_overflow.is_empty()
+    }
+
+    fn higher_registers<'a>(
+        &'a self,
+        mut current: Option<&'a Label>,
+        registers: impl IntoIterator<Item = Option<Reg>>,
+    ) -> Result<Option<&'a Label>, InterpreterError> {
+        for register in registers.into_iter().flatten() {
+            current = higher(current, self.get_register_label(register)?);
+        }
+        Ok(current)
+    }
+
+    fn higher_range<'a>(
+        &'a self,
+        current: Option<&'a Label>,
+        args: RegRange,
+    ) -> Result<Option<&'a Label>, InterpreterError> {
+        self.higher_registers(
+            current,
+            (0..args.count).map(|offset| args.start.checked_add(offset)),
+        )
+    }
+
+    /// The label an object holds for what was stored in it.
+    fn higher_contents<'a>(
+        &'a self,
+        current: Option<&'a Label>,
+        register: Reg,
+    ) -> Result<Option<&'a Label>, InterpreterError> {
+        if self.object_mutation_labels.is_empty() {
+            return Ok(current);
+        }
+        Ok(match self.read_reg(register)? {
+            Value::Object(id) => match self.object_mutation_labels.get(&id) {
+                Some(label) => higher(current, label),
+                None => current,
+            },
+            _ => current,
+        })
+    }
+
+    /// Before an instruction runs, raise the run label by every operand that
+    /// decides something its result cannot record.
+    pub(super) fn raise_for_steering_operands(
+        &mut self,
+        module: &Ir3Module,
+        instruction: &Ir3Instruction,
+    ) -> Result<(), InterpreterError> {
+        let label = self.steering_label(module, instruction)?.cloned();
+        match label {
+            Some(label) => self.raise_run_label(&label),
+            None => Ok(()),
+        }
+    }
+
+    fn steering_label(
+        &self,
+        module: &Ir3Module,
+        instruction: &Ir3Instruction,
+    ) -> Result<Option<&Label>, InterpreterError> {
+        match operand_use(instruction) {
+            OperandUse::Registers { steers, .. } => self.higher_registers(None, steers),
+            OperandUse::Arguments(_) => Ok(None),
+            OperandUse::Settle(register) => {
+                if self.may_settle_later(&self.read_reg(register)?) {
+                    self.higher_registers(None, [Some(register)])
+                } else {
+                    Ok(None)
+                }
+            }
+            OperandUse::Store { object, key, value } => {
+                let key_register = match key {
+                    StoreKey::Register(register) => Some(register),
+                    StoreKey::Pool(_) => None,
+                };
+                let chosen = self.higher_registers(None, [Some(object), key_register])?;
+                if *self.get_register_label(value)? != Label::Public
+                    && self.store_shapes_object(module, object, key)?
+                {
+                    return self.higher_registers(chosen, [Some(value)]);
+                }
+                Ok(chosen)
+            }
+            OperandUse::Construct {
+                callee,
+                new_target,
+                args,
+            } => {
+                if let Value::BuiltinFunction(builtin) = self.read_reg(callee)? {
+                    return match builtin_use(&builtin) {
+                        BuiltinUse::Derives => Ok(None),
+                        _ => self.higher_range(
+                            self.higher_registers(None, [Some(callee), new_target])?,
+                            args,
+                        ),
+                    };
+                }
+                self.higher_registers(None, [Some(callee), new_target])
+            }
+            OperandUse::HostCall { tag, args } => match hostcall_use(tag) {
+                // `Reflect.apply(target, thisArgument, list)`
+                BuiltinUse::Applies if args.count == 3 => {
+                    let target = self.read_reg(args.start)?;
+                    self.applied_label(
+                        &target,
+                        args.start,
+                        args.start.checked_add(1),
+                        RegRange {
+                            start: args.start.saturating_add(2),
+                            count: 1,
+                        },
+                        true,
+                    )
+                }
+                usage => self.builtin_steering_label(usage, None, None, args),
+            },
+            OperandUse::Call {
+                callee,
+                receiver,
+                args,
+            } => match self.read_reg(callee)? {
+                Value::BuiltinFunction(builtin) => {
+                    let usage = builtin_use(&builtin);
+                    if matches!(usage, BuiltinUse::Calls | BuiltinUse::Applies)
+                        && let Some(target) = receiver
+                    {
+                        // `target.call(thisArgument, ...)`
+                        let applies = usage == BuiltinUse::Applies;
+                        let this_argument = (args.count > 0).then_some(args.start);
+                        let rest = RegRange {
+                            start: args.start.saturating_add(1),
+                            count: args.count.saturating_sub(1),
+                        };
+                        let target_value = self.read_reg(target)?;
+                        return self.applied_label(
+                            &target_value,
+                            target,
+                            this_argument,
+                            rest,
+                            applies,
+                        );
+                    }
+                    self.builtin_steering_label(usage, Some(callee), receiver, args)
+                }
+                // The choice of function is the only thing a guest call adds:
+                // its parameters keep their labels.
+                _ => self.higher_registers(None, [Some(callee)]),
+            },
+        }
+    }
+
+    /// A call through `call`, `apply` or `Reflect.apply`.
+    fn applied_label(
+        &self,
+        target: &Value,
+        target_register: Reg,
+        this_argument: Option<Reg>,
+        rest: RegRange,
+        rest_is_list: bool,
+    ) -> Result<Option<&Label>, InterpreterError> {
+        match target {
+            Value::BuiltinFunction(builtin) => match builtin_use(builtin) {
+                BuiltinUse::Derives => Ok(None),
+                BuiltinUse::Checked => self.higher_registers(None, [Some(target_register)]),
+                _ => self.higher_range(
+                    self.higher_registers(None, [Some(target_register), this_argument])?,
+                    rest,
+                ),
+            },
+            _ => {
+                let chosen = self.higher_registers(None, [Some(target_register)])?;
+                if rest_is_list {
+                    // `arguments.length` is not labelled.
+                    self.higher_range(chosen, rest)
+                } else {
+                    Ok(chosen)
+                }
+            }
+        }
+    }
+
+    fn builtin_steering_label(
+        &self,
+        usage: BuiltinUse,
+        callee: Option<Reg>,
+        receiver: Option<Reg>,
+        args: RegRange,
+    ) -> Result<Option<&Label>, InterpreterError> {
+        match usage {
+            BuiltinUse::Derives => Ok(None),
+            // The check covers the arguments, not the choice of this sink.
+            BuiltinUse::Checked => self.higher_registers(None, [callee, receiver]),
+            BuiltinUse::Stores(keys) => self.higher_range(
+                self.higher_registers(None, [callee, receiver])?,
+                RegRange {
+                    start: args.start,
+                    count: args.count.min(keys),
+                },
+            ),
+            BuiltinUse::Settles => {
+                let chosen = self.higher_registers(None, [callee, receiver])?;
+                if args.count > 0 && self.may_settle_later(&self.read_reg(args.start)?) {
+                    return self.higher_registers(chosen, [Some(args.start)]);
+                }
+                Ok(chosen)
+            }
+            BuiltinUse::Matches => {
+                let expression = receiver.or((args.count > 0).then_some(args.start));
+                let keeps_position = match expression {
+                    Some(register) => self
+                        .regexp_source_flags_from_value(&self.read_reg(register)?)
+                        .is_none_or(|(_, flags)| flags.contains(['g', 'y'])),
+                    None => true,
+                };
+                if !keeps_position {
+                    return Ok(None);
+                }
+                self.higher_range(self.higher_registers(None, [callee, receiver])?, args)
+            }
+            BuiltinUse::Calls | BuiltinUse::Applies | BuiltinUse::Acts => {
+                let mut label =
+                    self.higher_range(self.higher_registers(None, [callee, receiver])?, args)?;
+                // Sorting or splicing an array of secrets moves public slots
+                // by what is inside, even through a public reference.
+                for register in receiver
+                    .into_iter()
+                    .chain((0..args.count).filter_map(|offset| args.start.checked_add(offset)))
+                {
+                    label = self.higher_contents(label, register)?;
+                }
+                Ok(label)
+            }
+        }
+    }
+
+    /// Whether storing a value changes more than the slot that is written: an
+    /// array's length, a match position, a prototype link, or a Proxy trap
+    /// that receives the value without its label.
+    fn store_shapes_object(
+        &self,
+        module: &Ir3Module,
+        object: Reg,
+        key: StoreKey,
+    ) -> Result<bool, InterpreterError> {
+        let shapes = |key: &str| matches!(key, "length" | "lastIndex" | "__proto__");
+        let special = match key {
+            StoreKey::Pool(index) => module
+                .constant_pool
+                .get(index as usize)
+                .is_none_or(|key| key.as_str().is_some_and(shapes)),
+            StoreKey::Register(register) => match self.read_reg(register)? {
+                Value::Str(key) => key.as_str().is_some_and(shapes),
+                Value::Int(_) | Value::Float(_) | Value::Symbol(_) => false,
+                _ => true,
+            },
+        };
+        if special {
+            return Ok(true);
+        }
+        match self.read_reg(object)? {
+            Value::Object(id) => Ok(self.proxy_record(id)?.is_some()),
+            _ => Ok(false),
+        }
+    }
+
+    /// The join of every label the current instruction reads. Outside the
+    /// module's own code only a synthetic call site can be running, and its
+    /// frame holds nothing but that call.
+    fn active_operand_label(&self, module: &Ir3Module) -> Result<Option<&Label>, InterpreterError> {
+        let Some(instruction) = module.instructions.get(self.ip) else {
+            let window = self
+                .register_labels
+                .len()
+                .saturating_sub(self.register_base)
+                .min(self.register_width)
+                .min(self.config.max_registers as usize);
+            return self.higher_registers(None, (0..window as u32).map(Some));
+        };
+        match operand_use(instruction) {
+            OperandUse::Registers { steers, feeds } => {
+                self.higher_registers(self.higher_registers(None, steers)?, feeds)
+            }
+            OperandUse::Arguments(args) | OperandUse::HostCall { args, .. } => {
+                self.higher_range(None, args)
+            }
+            OperandUse::Settle(register) => self.higher_registers(None, [Some(register)]),
+            OperandUse::Store { object, key, value } => {
+                let key = match key {
+                    StoreKey::Register(register) => Some(register),
+                    StoreKey::Pool(_) => None,
+                };
+                self.higher_registers(None, [Some(object), key, Some(value)])
+            }
+            OperandUse::Construct {
+                callee,
+                new_target,
+                args,
+            } => self.higher_range(
+                self.higher_registers(None, [Some(callee), new_target])?,
+                args,
+            ),
+            OperandUse::Call {
+                callee,
+                receiver,
+                args,
+            } => self.higher_range(self.higher_registers(None, [Some(callee), receiver])?, args),
+        }
+    }
+
+    /// Whether settling a promise with this value takes extra steps: it is a
+    /// promise, or an object with a `then` to call. Reads no guest code.
+    fn may_settle_later(&self, value: &Value) -> bool {
+        let Value::Object(id) = value else {
+            return value.is_object_like();
+        };
+        let then = RuntimePropertyKey::String(JsString::from("then"));
+        let mut current = Some(*id);
+        // A longer chain is not worth walking here: treat it as a thenable.
+        for _ in 0..64 {
+            let Some(id) = current else {
+                return false;
+            };
+            let Some(object) = self.heap.get(id.0 as usize) else {
+                return true;
+            };
+            if object.brand() == Some(PROXY_TYPE_TAG) {
+                return true;
+            }
+            if let Some(value) = object.own_runtime_property_value(&then) {
+                return value.is_object_like();
+            }
+            current = self.observable_prototype_link(object, id);
+        }
+        true
+    }
+
+    fn raise_for_operands(&mut self, module: &Ir3Module) -> Result<(), InterpreterError> {
+        let mut label = self.active_operand_label(module)?;
+        if let Some(pending) = &self.pending_hostcall_result_label {
+            label = higher(label, pending);
+        }
+        match label.cloned() {
+            Some(label) => self.raise_run_label(&label),
+            None => Ok(()),
+        }
+    }
+
+    /// The current instruction threw. If it had a labelled operand, both the
+    /// throw and the text of the engine's message can depend on it.
+    pub(super) fn raise_for_fault(
+        &mut self,
+        module: &Ir3Module,
+        error: &InterpreterError,
+    ) -> Result<(), InterpreterError> {
+        if self.pending_hostcall_result_label.is_none() && !self.may_have_labeled_operands() {
+            return Ok(());
+        }
+        if matches!(error, InterpreterError::UncaughtException { .. }) {
+            // A guest `throw` happens whatever the thrown value is, and one
+            // inside a called guest function is that function's own business.
+            let guest_threw = matches!(
+                module.instructions.get(self.ip),
+                Some(Ir3Instruction::Throw { .. } | Ir3Instruction::AsyncThrow { .. })
+            ) || matches!(self.running(module)?, Running::Guest);
+            if guest_threw {
+                return Ok(());
+            }
+        } else if Self::js_catchable_error_name(error).is_none() {
+            // The guest cannot observe it: the run ends here.
+            return Ok(());
+        }
+        self.raise_for_operands(module)
+    }
+
+    /// Native code is about to run a function while it works on labelled
+    /// operands. That it got this far depends on them. A direct call of a
+    /// guest function is not such a case: `steering_label` covers its callee.
+    pub(super) fn raise_for_guest_entry(
+        &mut self,
+        module: &Ir3Module,
+        entered: &Value,
+    ) -> Result<(), InterpreterError> {
+        if self.pending_hostcall_result_label.is_none() && !self.may_have_labeled_operands() {
+            return Ok(());
+        }
+        if let Value::BuiltinFunction(builtin) = entered
+            && builtin_use(builtin) == BuiltinUse::Derives
+        {
+            return Ok(());
+        }
+        if matches!(self.running(module)?, Running::Guest) {
+            return Ok(());
+        }
+        self.raise_for_operands(module)
+    }
+
+    /// Guest code returned a labelled value to native code that decides
+    /// something with it.
+    pub(super) fn raise_for_callback_result(
+        &mut self,
+        module: &Ir3Module,
+        value: &Value,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        if *label <= self.run_label {
+            return Ok(());
+        }
+        let decides = match self.running(module)? {
+            Running::Guest => false,
+            Running::Builtin(builtin) => !builtin_keeps_callback_result(&builtin),
+            Running::HostCall(tag) => !hostcall_keeps_callback_result(tag),
+            Running::Operator(instruction) => operator_decides_on_callback(instruction),
+            Running::Unknown => true,
+        };
+        if decides || self.may_settle_later(value) {
+            self.raise_run_label(label)?;
+        }
+        Ok(())
+    }
+
+    /// What the current instruction runs, seen through one `call`, `apply` or
+    /// `Reflect.apply`.
+    fn running<'a>(&self, module: &'a Ir3Module) -> Result<Running<'a>, InterpreterError> {
+        use Ir3Instruction as I;
+        let forwarded = |target: Reg| -> Result<Running<'a>, InterpreterError> {
+            Ok(match self.read_reg(target)? {
+                Value::BuiltinFunction(builtin) => match builtin_use(&builtin) {
+                    BuiltinUse::Calls | BuiltinUse::Applies => Running::Unknown,
+                    _ => Running::Builtin(builtin),
+                },
+                _ => Running::Guest,
+            })
+        };
+        let Some(instruction) = module.instructions.get(self.ip) else {
+            // A synthetic call site.
+            return Ok(Running::Unknown);
+        };
+        let (callee, receiver) = match instruction {
+            I::Call { callee, .. }
+            | I::Construct { callee, .. }
+            | I::ConstructWithNewTarget { callee, .. } => (*callee, None),
+            I::CallMethod {
+                callee, receiver, ..
+            } => (*callee, Some(*receiver)),
+            I::HostCall {
+                capability, args, ..
+            } => {
+                return if args.count == 3 && hostcall_use(&capability.0) == BuiltinUse::Applies {
+                    forwarded(args.start)
+                } else {
+                    Ok(Running::HostCall(&capability.0))
+                };
+            }
+            other => return Ok(Running::Operator(other)),
+        };
+        Ok(match (self.read_reg(callee)?, receiver) {
+            (Value::BuiltinFunction(builtin), Some(target))
+                if matches!(
+                    builtin_use(&builtin),
+                    BuiltinUse::Calls | BuiltinUse::Applies
+                ) =>
+            {
+                forwarded(target)?
+            }
+            (Value::BuiltinFunction(builtin), _) => Running::Builtin(builtin),
+            _ => Running::Guest,
+        })
+    }
+}

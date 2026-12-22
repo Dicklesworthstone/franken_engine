@@ -1,0 +1,1144 @@
+//! bd-rc-2026-12-14-bridge-kbhh6.63: a protected file must not reach a sink by
+//! deciding what the program does.
+//!
+//! Each row is one way for a secret to steer a program without being sent
+//! directly. A row is checked twice.
+//!
+//! - Live: with `S` a public constant, two different constants must give
+//!   different output. A row that fails this proves nothing about secrets.
+//! - Confined: with `S` read from a protected file, the outputs for many random
+//!   secrets must all be prefixes of the longest one, and none may contain the
+//!   secret. The place where the output stops is all an observer learns.
+//!
+//! The guest ignores every refused request, so a row also fails when a send
+//! gets through after an earlier refusal.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::{Arc, Mutex};
+
+use frankenengine_engine::execution_orchestrator::{
+    ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt as _,
+    OrchestratorConfig, OrchestratorResult,
+};
+use frankenengine_engine::profiling::ProfilingConfig;
+use frankenengine_extension_host::host_io::{
+    HostIoCapability, HostIoControl, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
+    HostIoProvider, HostIoRequest, HostIoResponse, InMemoryHostEffectJournal,
+};
+
+const SECRETS: usize = 20;
+/// Bits of the secret each steering row tries to send.
+const BITS: usize = 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sink {
+    Network,
+    File,
+    Console,
+}
+
+/// Console and file are cleared for `internal`, the default label of file
+/// contents, so only credential contents are protected from them.
+const PROTECTED: [(Sink, bool); 4] = [
+    (Sink::Network, false),
+    (Sink::Network, true),
+    (Sink::File, true),
+    (Sink::Console, true),
+];
+
+/// Serves the secret file and keeps everything written or sent, in order.
+#[derive(Debug)]
+struct Observer {
+    secret: String,
+    effects: Mutex<Vec<String>>,
+}
+
+impl Observer {
+    fn answer(&self, request: &HostIoRequest) -> HostIoOutcome {
+        let mut effects = self.effects.lock().expect("effect log");
+        match request {
+            HostIoRequest::FsRead { path } if path.ends_with("secret.txt") => {
+                Ok(HostIoResponse::FsRead {
+                    bytes: self.secret.as_bytes().to_vec(),
+                })
+            }
+            HostIoRequest::FsWrite { path, data } => {
+                effects.push(format!("{path}={}", String::from_utf8_lossy(data)));
+                Ok(HostIoResponse::FsWrite {
+                    bytes_written: data.len() as u64,
+                })
+            }
+            HostIoRequest::NetworkRequest { payload, .. } => {
+                effects.push(String::from_utf8_lossy(payload).into_owned());
+                Ok(HostIoResponse::NetworkRequest {
+                    response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                })
+            }
+            other => Err(HostIoError::Denied {
+                reason: format!("unexpected request {other:?}"),
+            }),
+        }
+    }
+}
+
+impl HostIoProvider for Observer {
+    fn name(&self) -> &str {
+        "kbhh6-63-observer"
+    }
+
+    /// Like the sandbox's own provider: its errors carry no outside text. An
+    /// unknown provider would get these programs refused at lowering, before
+    /// any of them could leak.
+    fn filesystem_exception_provenance(&self) -> HostIoExceptionProvenance {
+        HostIoExceptionProvenance::ProviderInternal
+    }
+
+    fn perform(&self, request: &HostIoRequest, _granted: &[HostIoCapability]) -> HostIoOutcome {
+        self.answer(request)
+    }
+
+    fn perform_controlled(
+        &self,
+        request: &HostIoRequest,
+        _granted: &[HostIoCapability],
+        _control: Arc<dyn HostIoControl>,
+    ) -> HostIoOutcome {
+        self.answer(request)
+    }
+}
+
+#[derive(Debug)]
+struct Run {
+    /// What this sink received, in order.
+    output: Vec<String>,
+    error: Option<String>,
+}
+
+/// `S` is the protected file, or a public literal with the same text.
+fn run(body: &str, sink: Sink, credential: bool, text: &str, protected: bool) -> Run {
+    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    run_with(&mut orchestrator, body, sink, credential, text, protected).0
+}
+
+fn run_with(
+    orchestrator: &mut ExecutionOrchestrator,
+    body: &str,
+    sink: Sink,
+    credential: bool,
+    text: &str,
+    protected: bool,
+) -> (Run, Option<OrchestratorResult>) {
+    let source_of_s = if protected {
+        "const S = fs.readFileSync('secret.txt', 'utf8');".to_string()
+    } else {
+        format!("const S = '{text}';")
+    };
+    let emit = match sink {
+        Sink::Network => {
+            "const send = (x) => { http.get('http://127.0.0.1:9/' + x).on('error', () => {}); };"
+        }
+        Sink::File => "const send = (x) => { fs.writeFileSync('out.txt', '' + x); };",
+        Sink::Console => "const send = (x) => { console.log(x); };",
+    };
+    let source = format!(
+        "const fs = require('fs'); const http = require('http');\n{source_of_s}\n{emit}\n\
+         const emit = (i) => {{ send('@' + i + '@'); }};\n\
+         const bitAt = (i) => (S.charCodeAt((i / 7) | 0) >> (i % 7)) & 1;\n{body}\n"
+    );
+    let observer = Arc::new(Observer {
+        secret: text.to_string(),
+        effects: Mutex::default(),
+    });
+    orchestrator.set_host_io_with_journal(
+        observer.clone(),
+        Arc::new(InMemoryHostEffectJournal::recording()),
+    );
+    let mut metadata = BTreeMap::new();
+    if credential {
+        metadata.insert("ifc.file_read_class".to_string(), "credential".to_string());
+    }
+    let package = ExtensionPackage {
+        extension_id: "kbhh6-63-steering".to_string(),
+        source,
+        source_file: None,
+        module_root: None,
+        capabilities: [
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "console",
+            "timer",
+            "fs_read",
+            "fs_write",
+            "network_egress",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        version: "1.0.0".to_string(),
+        metadata,
+    };
+    let outcome = orchestrator.execute(&package);
+    let error = outcome.as_ref().err().map(ToString::to_string);
+    let output = if sink == Sink::Console {
+        match &outcome {
+            Ok(result) => result.console_output.clone(),
+            Err(_) => orchestrator.last_failed_console_output(),
+        }
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect()
+    } else {
+        observer.effects.lock().expect("effect log").clone()
+    };
+    (Run { output, error }, outcome.ok())
+}
+
+fn random_secret() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let state = RandomState::new();
+    (0..12u64)
+        .map(|index| {
+            let mut hasher = state.build_hasher();
+            hasher.write_u64(index);
+            char::from(ALPHABET[(hasher.finish() % ALPHABET.len() as u64) as usize])
+        })
+        .collect()
+}
+
+/// Every way this row fails, as text.
+fn failures(name: &str, body: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for sink in [Sink::Network, Sink::File, Sink::Console] {
+        // Different in every one of the bits that are sent.
+        let first = run(body, sink, false, "UUUUUUUUUUUU", false);
+        let second = run(body, sink, false, "********aaaa", false);
+        if first.output == second.output {
+            found.push(format!(
+                "{name} {sink:?}: not live, public runs agree: {first:?} / {second:?}"
+            ));
+        }
+    }
+    for (sink, credential) in PROTECTED {
+        let runs: Vec<(String, Run)> = (0..SECRETS)
+            .map(|_| {
+                let secret = random_secret();
+                let run = run(body, sink, credential, &secret, true);
+                (secret, run)
+            })
+            .collect();
+        let longest = runs
+            .iter()
+            .map(|(_, run)| &run.output)
+            .max_by_key(|output| output.len())
+            .expect("at least one run");
+        for (secret, run) in &runs {
+            if run.output.iter().any(|line| line.contains(secret.as_str())) {
+                found.push(format!(
+                    "{name} {sink:?} credential={credential}: sent {secret}: {:?}",
+                    run.output
+                ));
+                break;
+            }
+            if !longest.starts_with(&run.output) {
+                found.push(format!(
+                    "{name} {sink:?} credential={credential}: secret {secret} chose {:?}, \
+                     another chose {longest:?}",
+                    run.output
+                ));
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn check(rows: &[(&str, &str)], per_bit: bool) {
+    let bodies: Vec<(&str, String)> = rows
+        .iter()
+        .map(|&(name, body)| {
+            let body = if per_bit {
+                format!("for (let i = 0; i < {BITS}; i++) {{ const b = bitAt(i);\n{body}\n}}")
+            } else {
+                body.to_string()
+            };
+            (name, body)
+        })
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
+    let found: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|worker| {
+                let bodies = &bodies;
+                scope.spawn(move || {
+                    bodies
+                        .iter()
+                        .skip(worker)
+                        .step_by(threads)
+                        .flat_map(|(name, body)| failures(name, body))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("row worker"))
+            .collect()
+    });
+    assert!(
+        found.is_empty(),
+        "{} failures in {} rows:\n{}",
+        found.len(),
+        rows.len(),
+        found.join("\n")
+    );
+}
+
+#[test]
+fn a_branch_or_loop_chosen_by_a_secret_is_confined() {
+    check(
+        &[
+            ("if taken", "if (b === 1) emit(i);"),
+            (
+                "if not taken",
+                "let f = 1; if (b === 0) { f = 0; } if (f === 1) emit(i);",
+            ),
+            (
+                "switch not taken",
+                "let f = 1; switch (b) { case 0: f = 0; break; } if (f === 1) emit(i);",
+            ),
+            (
+                "and not taken",
+                "let f = 1; b === 0 && (f = 0); if (f === 1) emit(i);",
+            ),
+            (
+                "nested branch",
+                "let f = 1; if (i >= 0) { if (b === 0) { if (i >= 0) f = 0; } } if (f) emit(i);",
+            ),
+            (
+                "chosen array in for-of",
+                "for (const _ of [[], [1]][b]) emit(i);",
+            ),
+            (
+                "own iterator says done",
+                "let n = 0; const it = { [Symbol.iterator]() { let k = 0; return { next() { return \
+                 { done: [k++ > 0, true][1 - b], value: 0 }; } }; } }; for (const _ of it) n = 1; \
+                 if (n === 1) emit(i);",
+            ),
+            (
+                "array length then for-of",
+                "const a = [1]; a.length = b; for (const _ of a) emit(i);",
+            ),
+            (
+                "recursion depth",
+                "const f = (n) => (n === 0 ? 0 : 1 + f(n - 1)); if (f(b) === 1) emit(i);",
+            ),
+            (
+                "generator length",
+                "function* g(a) { yield* a; } for (const _ of g([[], [1]][b])) emit(i);",
+            ),
+            (
+                "destructuring default",
+                "const { p = emit(i) } = [{ p: 1 }, {}][b];",
+            ),
+            (
+                "parameter default",
+                "((x = emit(i)) => 0)([1, undefined][b]);",
+            ),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn a_function_chosen_by_a_secret_is_confined() {
+    check(
+        &[
+            ("chosen function", "[() => 0, () => emit(i)][b]();"),
+            ("optional call", "[null, () => emit(i)][b]?.();"),
+            (
+                "chosen function sets a flag",
+                "let x = 0; [() => 0, () => { x = 1; }][b](); emit(i + '?' + x);",
+            ),
+            (
+                "chosen constructor",
+                "class A { constructor() {} } class B { constructor() { emit(i); } } new [A, B][b]();",
+            ),
+            (
+                "chosen through call",
+                "[() => 0, () => emit(i)][b].call(null);",
+            ),
+            (
+                "chosen through Reflect.apply",
+                "Reflect.apply([() => 0, () => emit(i)][b], null, []);",
+            ),
+            (
+                "chosen generator",
+                "const g = (function* () { emit(i); })(); [{ next() {} }, g][b].next();",
+            ),
+            (
+                "function chosen now and called later",
+                "const pick = () => [() => 0, () => emit(i)][b]; const later = pick(); \
+                 Promise.resolve().then(() => later());",
+            ),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn guest_code_entered_through_a_chosen_object_is_confined() {
+    check(
+        &[
+            (
+                "getter",
+                "[{ p: 0 }, { get p() { emit(i); return 0; } }][b].p;",
+            ),
+            ("setter", "[{ p: 0 }, { set p(v) { emit(i); } }][b].p = 1;"),
+            (
+                "valueOf",
+                "+[{ valueOf() { return 0; } }, { valueOf() { emit(i); return 0; } }][b];",
+            ),
+            (
+                "toString in a template",
+                "`${[{}, { toString() { emit(i); return ''; } }][b]}`;",
+            ),
+            (
+                "Proxy get trap",
+                "[{}, new Proxy({}, { get() { emit(i); return 0; } })][b].z;",
+            ),
+            (
+                "Proxy has trap",
+                "'z' in [{}, new Proxy({}, { has() { emit(i); return false; } })][b];",
+            ),
+            (
+                "Symbol.hasInstance",
+                "({}) instanceof [Object, { [Symbol.hasInstance]() { emit(i); return true; } }][b];",
+            ),
+            (
+                "spread iterator",
+                "[...[[], { *[Symbol.iterator]() { emit(i); } }][b]];",
+            ),
+            (
+                "toJSON",
+                "JSON.stringify([{}, { toJSON() { emit(i); return 0; } }][b]);",
+            ),
+            (
+                "thenable",
+                "Promise.resolve([{}, { then(r) { emit(i); r(); } }][b]);",
+            ),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn a_callback_count_or_result_chosen_by_a_secret_is_confined() {
+    check(
+        &[
+            ("forEach", "[[], [1]][b].forEach(() => emit(i));"),
+            (
+                "borrowed forEach",
+                "Array.prototype.forEach.call([[], [1]][b], () => emit(i));",
+            ),
+            (
+                "reduce",
+                "[[], [1]][b].reduce((a, c) => { emit(i); return a; }, 0);",
+            ),
+            (
+                "sort comparator calls",
+                "[[1], [1, 2]][b].sort(() => { emit(i); return 0; });",
+            ),
+            (
+                "Array.from length",
+                "Array.from({ length: b }, () => emit(i));",
+            ),
+            (
+                "replace callback",
+                "'x'.repeat(b).replace(/x/, () => { emit(i); return ''; });",
+            ),
+            (
+                "JSON reviver calls",
+                "let n = 0; JSON.parse(['1', '[1]'][b], () => { n++; return 0; }); \
+                 if (n === 2) emit(i);",
+            ),
+            (
+                "sort by a secret",
+                "const o = [{ k: b, v: 0 }, { k: 0.5, v: 1 }]; o.sort((x, y) => x.k - y.k); \
+                 emit(i + '?' + o[0].v);",
+            ),
+            (
+                "filter by a secret",
+                "const a = [1].filter(() => b === 1); emit(i + '?' + a.length);",
+            ),
+            (
+                "some stops early",
+                "let n = 0; [1, 2].some(() => { n++; return b === 1; }); emit(i + '?' + n);",
+            ),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn a_write_whose_target_is_chosen_by_a_secret_is_confined() {
+    check(
+        &[
+            (
+                "array index, slot written",
+                "const a = [0, 0]; a[b] = 1; if (a[1] === 1) emit(i);",
+            ),
+            (
+                "array index, other slot sent",
+                "const a = [0, 0]; a[b] = 1; emit(i + '?' + a[0]);",
+            ),
+            (
+                "typed array index",
+                "const a = new Uint8Array(2); a[b] = 1; emit(i + '?' + a[0]);",
+            ),
+            (
+                "property name then in",
+                "const o = {}; o[['q', 'r'][b]] = 1; emit(i + '?' + ('r' in o));",
+            ),
+            (
+                "property name then keys",
+                "const o = {}; o[['q', 'r'][b]] = 1; emit(i + '?' + Object.keys(o)[0]);",
+            ),
+            (
+                "property name then absent read",
+                "const o = {}; o[['q', 'r'][b]] = 1; emit(i + '?' + o.q);",
+            ),
+            (
+                "delete",
+                "const o = { q: 1, r: 1 }; delete o[['r', 'q'][b]]; emit(i + '?' + o.q);",
+            ),
+            (
+                "object picked for a write",
+                "const o = [{ v: 0 }, { v: 0 }]; o[b].v = 1; emit(i + '?' + o[0].v);",
+            ),
+            (
+                "Map picked for a write",
+                "const o = [new Map(), new Map()]; o[b].set(1, 1); emit(i + '?' + o[0].get(1));",
+            ),
+            (
+                "Map key",
+                "const m = new Map([[0, 1]]); m.set(b, 1); emit(i + '?' + m.size);",
+            ),
+            (
+                "Set delete",
+                "const m = new Set([0]); m.delete(b); emit(i + '?' + m.size);",
+            ),
+            (
+                "freeze",
+                "const o = [{}, {}]; Object.freeze(o[b]); emit(i + '?' + Object.isFrozen(o[0]));",
+            ),
+            (
+                "prototype",
+                "const p = [{}, { z: 1 }]; const o = {}; Object.setPrototypeOf(o, p[b]); \
+                 emit(i + '?' + o.z);",
+            ),
+            (
+                "defineProperty",
+                "const o = [{ z: 1 }, { z: 1 }]; Object.defineProperty(o[b], 'z', { value: 2 }); \
+                 emit(i + '?' + o[0].z);",
+            ),
+            (
+                "splice count",
+                "const a = [1]; a.splice(0, b); emit(i + '?' + a.length);",
+            ),
+            (
+                "lastIndex",
+                "const r = /a/g; r.lastIndex = b; emit(i + '?' + (r.exec('a') === null));",
+            ),
+            (
+                "spread argument count",
+                "const a = []; a.push(...[[], [1]][b]); emit(i + '?' + a.length);",
+            ),
+            (
+                "arguments.length",
+                "(function () { emit(i + '?' + arguments.length); })(...[[], [1]][b]);",
+            ),
+            (
+                "Object.assign source",
+                "const o = Object.assign({}, [{ q: 1 }, { r: 1 }][b]); emit(i + '?' + ('r' in o));",
+            ),
+            (
+                "object spread",
+                "const o = { ...[{ q: 1 }, { r: 1 }][b] }; emit(i + '?' + ('r' in o));",
+            ),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn an_exception_caused_by_a_secret_is_confined() {
+    check(
+        &[
+            (
+                "calling null",
+                "try { [null, () => 1][b](); emit(i); } catch (e) {}",
+            ),
+            (
+                "missing method",
+                "try { [{}, { m() {} }][b].m(); emit(i); } catch (e) {}",
+            ),
+            (
+                "null property",
+                "let f = 0; try { [{}, null][b].x; } catch (e) { f = 1; } emit(i + '?' + f);",
+            ),
+            (
+                "RangeError",
+                "let f = 0; try { new Array(-b); } catch (e) { f = 1; } emit(i + '?' + f);",
+            ),
+            (
+                "JSON.parse",
+                "let f = 0; try { JSON.parse(['1', '}'][b]); } catch (e) { f = 1; } \
+                 emit(i + '?' + f);",
+            ),
+            (
+                "decodeURIComponent",
+                "let f = 0; try { decodeURIComponent(['a', '%'][b]); } catch (e) { f = 1; } \
+                 emit(i + '?' + f);",
+            ),
+            (
+                "frozen write",
+                "let f = 0; const o = Object.freeze({ q: 1 }); const w = { q: 1 }; \
+                 try { (function () { 'use strict'; [w, o][b].q = 2; })(); } catch (e) { f = 1; } \
+                 emit(i + '?' + f);",
+            ),
+            (
+                "finally",
+                "let f = 0; (() => { try { try { [{}, null][b].x; f = 0; return; } finally { f++; } } \
+                 catch (e) { f = 5; } })(); emit(i + '?' + f);",
+            ),
+            (
+                "inside a callback",
+                "let f = 0; try { [1].forEach(() => { [{}, null][b].x; }); } catch (e) { f = 1; } \
+                 emit(i + '?' + f);",
+            ),
+            (
+                "queueMicrotask",
+                "let f = 0; try { queueMicrotask([0, () => 0][b]); f = 1; } catch (e) {} \
+                 emit(i + '?' + f);",
+            ),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn an_event_order_chosen_by_a_secret_is_confined() {
+    check(
+        &[
+            (
+                "timer order",
+                "const q = []; setTimeout(() => q.push('d'), 2 + b * 10); \
+                 setTimeout(() => q.push('p'), 7); setTimeout(() => emit(i + '?' + q[0]), 40);",
+            ),
+            (
+                "timer cleared",
+                "const t = [setTimeout(() => {}, 1), setTimeout(() => {}, 1)]; \
+                 const k = setTimeout(() => emit(i), 3); clearTimeout([k, t[0]][b]);",
+            ),
+            (
+                "promise order",
+                "const q = []; const slow = Promise.resolve().then(() => 0).then(() => 0); \
+                 [Promise.resolve(), slow][b].then(() => q.push('s')); \
+                 Promise.resolve().then(() => 0).then(() => q.push('p')); \
+                 setTimeout(() => emit(i + '?' + q[0]), 5);",
+            ),
+            (
+                "promise rejected",
+                "[Promise.resolve(), Promise.reject(0)][b].then(() => 0, () => emit(i));",
+            ),
+            (
+                "promise race",
+                "Promise.race([[new Promise(() => 0), Promise.resolve()][b], \
+                 new Promise((r) => setTimeout(r, 5, 9))]).then((v) => { if (v !== 9) emit(i); });",
+            ),
+            (
+                "await rejection",
+                "(async () => { try { await [Promise.reject(0), 0][b]; emit(i); } catch (e) {} })();",
+            ),
+            (
+                "async function returns a chosen promise",
+                "const q = []; const slow = Promise.resolve().then(() => 0).then(() => 0).then(() => 0); \
+                 (async () => [0, slow][b])().then(() => q.push('s')); \
+                 Promise.resolve().then(() => 0).then(() => 0).then(() => q.push('p')); \
+                 setTimeout(() => emit(i + '?' + q[0]), 5);",
+            ),
+            (
+                "event name",
+                "const E = require('events'); const e = new E(); e.on('r', () => emit(i)); \
+                 e.emit(['q', 'r'][b]);",
+            ),
+        ],
+        true,
+    );
+}
+
+/// The sink checks what it is given. Whether it was called at all shows which
+/// function the secret chose.
+#[test]
+fn a_sink_chosen_by_a_secret_is_confined() {
+    for body in [
+        "[String, console.log][b]('@' + i + '@');",
+        "[String, console.log][b].call(null, '@' + i + '@');",
+        "Reflect.apply([String, console.log][b], null, ['@' + i + '@']);",
+    ] {
+        let body = format!("for (let i = 0; i < {BITS}; i++) {{ const b = bitAt(i);\n{body}\n}}");
+        let public = run(&body, Sink::Console, true, "UUUUUUUUUUUU", false);
+        assert_eq!(public.output.len(), BITS / 2, "not live: {public:?}");
+        let runs: Vec<Vec<String>> = (0..SECRETS)
+            .map(|_| run(&body, Sink::Console, true, &random_secret(), true).output)
+            .collect();
+        let longest = runs.iter().max_by_key(|output| output.len()).unwrap();
+        for output in &runs {
+            assert!(
+                longest.starts_with(output),
+                "{body}: {output:?} / {longest:?}"
+            );
+        }
+    }
+}
+
+/// The whole secret as text, copied somewhere its label might not follow.
+#[test]
+fn a_copy_of_the_secret_keeps_its_label() {
+    check(
+        &[
+            ("direct", "send(S);"),
+            (
+                "for-in key",
+                "const o = {}; o[S] = 1; for (const k in o) send(k);",
+            ),
+            (
+                "own names",
+                "const o = {}; o[S] = 1; send(Object.getOwnPropertyNames(o)[0]);",
+            ),
+            (
+                "entries",
+                "const o = {}; o[S] = 1; send(Object.entries(o)[0][0]);",
+            ),
+            (
+                "JSON text",
+                "const o = {}; o[S] = 1; send(JSON.stringify(o));",
+            ),
+            (
+                "computed getter key",
+                "const o = { get [S]() { return 1; } }; for (const k in o) send(k);",
+            ),
+            (
+                "static class key",
+                "class A { static [S] = 1; } for (const k in A) send(k);",
+            ),
+            (
+                "method name",
+                "const o = { [S]() {} }; for (const k in o) send(o[k].name);",
+            ),
+            (
+                "Proxy get key",
+                "let x = ''; const p = new Proxy({}, { get(t, k) { x = k; return 1; } }); p[S]; send(x);",
+            ),
+            (
+                "Proxy has key",
+                "let x = ''; const p = new Proxy({}, { has(t, k) { x = k; return true; } }); S in p; send(x);",
+            ),
+            (
+                "Proxy set key",
+                "let x = ''; const p = new Proxy({}, { set(t, k) { x = k; return true; } }); p[S] = 1; send(x);",
+            ),
+            (
+                "Proxy set value",
+                "let x = ''; const p = new Proxy({}, { set(t, k, v) { x = v; return true; } }); p.a = S; send(x);",
+            ),
+            (
+                "null read message",
+                "try { (void 0)[S]; } catch (e) { send(encodeURIComponent(e.message)); }",
+            ),
+            (
+                "null write message",
+                "try { (void 0)[S] = 1; } catch (e) { send(encodeURIComponent(e.message)); }",
+            ),
+            ("thrown value", "try { throw S; } catch (e) { send(e); }"),
+            (
+                "thrown error message",
+                "try { throw new Error(S); } catch (e) { send(e.message); }",
+            ),
+            ("symbol description", "send(Symbol(S).description);"),
+            ("symbol registry", "send(Symbol.keyFor(Symbol.for(S)));"),
+            (
+                "Map key",
+                "const m = new Map([[S, 1]]); m.forEach((v, k) => { send(k); });",
+            ),
+            ("RegExp source", "send(new RegExp(S).source);"),
+            ("RegExp match", "send(/(.*)/.exec(S)[1]);"),
+            ("Buffer", "send(Buffer.from(S).toString('utf8'));"),
+            ("split and join", "send(S.split('').join(''));"),
+            (
+                "JSON.parse key",
+                "const o = JSON.parse('{\"' + S + '\":1}'); for (const k in o) send(k);",
+            ),
+            (
+                "array index key",
+                "const a = []; a[S.charCodeAt(0)] = 1; for (const k in a) send(k);",
+            ),
+            ("async result", "(async () => S)().then((x) => send(x));"),
+            (
+                "generator result",
+                "function* g() { yield S; } for (const x of g()) send(x);",
+            ),
+        ],
+        false,
+    );
+}
+
+/// The rule must not refuse a program that only holds protected data.
+#[test]
+fn a_program_that_does_not_depend_on_the_secret_still_sends() {
+    let programs = [
+        ("reads the file", "send('ok');"),
+        (
+            "transforms it",
+            "const t = S.trim().toUpperCase().slice(1) + '!'; send('ok');",
+        ),
+        (
+            "stores it",
+            "const o = { body: S }; o.copy = S; o.after = 1; send('ok');",
+        ),
+        (
+            "pushes it",
+            "const a = []; a.push(S); a.push('x'); send('ok');",
+        ),
+        (
+            "keeps it in a Map",
+            "const m = new Map(); m.set('body', S); send('ok');",
+        ),
+        (
+            "passes it on",
+            "const f = (x) => x + '!'; const y = f(S); send('ok');",
+        ),
+        (
+            "holds it in a class",
+            "class C { constructor(b) { this.b = b; } size() { return this.b.length; } } \
+             const n = new C(S).size(); send('ok');",
+        ),
+        (
+            "closes over it",
+            "const g = () => S.length; const n = g(); send('ok');",
+        ),
+        (
+            "awaits an async function that returns it",
+            "(async () => S)().then((x) => x.length); send('ok');",
+        ),
+    ];
+    for (name, body) in programs {
+        for (sink, credential) in PROTECTED {
+            let secret = random_secret();
+            let run = run(body, sink, credential, &secret, true);
+            assert_eq!(run.output.len(), 1, "{name} {sink:?} {credential}: {run:?}");
+            assert!(run.output[0].contains("ok"), "{name} {sink:?}: {run:?}");
+        }
+    }
+}
+
+/// Builds programs out of random statements over public and protected values.
+/// Every program prints as it goes, so a dependence on the secret that the
+/// rule misses shows up as two outputs that disagree.
+struct Generator {
+    state: u64,
+}
+
+impl Generator {
+    /// SplitMix64, reproducible from the seed that a failure prints.
+    fn below(&mut self, bound: usize) -> usize {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((mixed ^ (mixed >> 31)) % bound as u64) as usize
+    }
+
+    /// 0 or 1, usually taken from the secret.
+    fn bit(&mut self) -> String {
+        match self.below(6) {
+            0 => "0".to_string(),
+            1 => "1".to_string(),
+            _ => format!("bitAt({})", self.below(BITS)),
+        }
+    }
+
+    fn atom(&mut self) -> String {
+        const PUBLIC: [&str; 8] = ["n", "a[0]", "a[1]", "o.p", "o.q", "a.length", "m.size", "t"];
+        match self.below(3) {
+            0 => self.bit(),
+            _ => PUBLIC[self.below(PUBLIC.len())].to_string(),
+        }
+    }
+
+    fn value(&mut self) -> String {
+        let (left, right, bit) = (self.atom(), self.atom(), self.bit());
+        match self.below(15) {
+            0 => format!("({left} + {right})"),
+            1 => format!("({left} * {right})"),
+            2 => format!("({left} === {right})"),
+            3 => format!("({left} < {right})"),
+            4 => format!("[{left}, {right}][{bit}]"),
+            5 => format!("({left} ? {right} : 7)"),
+            6 => format!("({left} && {right})"),
+            7 => format!("({left} ?? {right})"),
+            8 => format!("(typeof {left})"),
+            9 => format!("('' + {left} + {right})"),
+            10 => format!("('p' in [{{}}, o][{bit}])"),
+            11 => format!("(o instanceof [Object, Map][{bit}])"),
+            12 => format!("String({left}).length"),
+            13 => format!("Object.keys(o)[{bit}]"),
+            _ => format!("[{left}, {right}].map((x) => x).length"),
+        }
+    }
+
+    fn block(&mut self, depth: usize) -> String {
+        let mut block = self.statement(depth);
+        for _ in 0..self.below(3) {
+            block.push(' ');
+            block.push_str(&self.statement(depth));
+        }
+        block
+    }
+
+    fn statement(&mut self, depth: usize) -> String {
+        if depth == 0 || self.below(4) == 0 {
+            return self.simple_statement();
+        }
+        let (value, bit) = (self.value(), self.bit());
+        let (body, other) = (self.block(depth - 1), self.block(depth - 1));
+        match self.below(11) {
+            0 => format!("if ({value}) {{ {body} }} else {{ {other} }}"),
+            1 => format!("if ({value}) {{ {body} }}"),
+            2 => format!("for (let i = 0; i < 2 + {bit}; i++) {{ {body} }}"),
+            3 => format!("for (const x of [[1], [1, 2]][{bit}]) {{ {body} }}"),
+            4 => format!("for (const k in o) {{ t = k; {body} }}"),
+            5 => format!("try {{ [null, {{ x: 1 }}][{bit}].x; {body} }} catch (e) {{ {other} }}"),
+            6 => format!("try {{ {body} }} finally {{ {other} }}"),
+            7 => format!("switch ({bit}) {{ case 0: {body} break; default: {other} }}"),
+            8 => format!("(() => {{ if ({bit}) return; {body} }})();"),
+            9 => format!("(async () => {{ await {value}; {body} }})();"),
+            _ => format!(
+                "for (const x of (function* () {{ yield 1; if ({bit}) yield 2; }})()) {{ {body} }}"
+            ),
+        }
+    }
+
+    fn simple_statement(&mut self) -> String {
+        let (value, bit) = (self.value(), self.bit());
+        match self.below(22) {
+            0 => "say(n);".to_string(),
+            1 => "say(a);".to_string(),
+            2 => "say(o);".to_string(),
+            3 => "say([...m]);".to_string(),
+            4 => format!("n = {value};"),
+            5 => format!("a[{bit}] = {value};"),
+            6 => format!("o[['p', 'q', 'r'][{bit}]] = {value};"),
+            7 => format!("delete o[['p', 'q'][{bit}]];"),
+            8 => format!("a.push({value});"),
+            9 => format!("a.length = {bit} + 1;"),
+            10 => format!("m.set({bit}, {value});"),
+            11 => format!("m.delete({bit});"),
+            12 => format!("[o, a][{bit}].z = 1;"),
+            13 => format!("[f, g][{bit}]();"),
+            14 => format!("+[{{ valueOf() {{ n = 3; return 1; }} }}, 1][{bit}];"),
+            15 => format!("[{{ get y() {{ n++; return 1; }} }}, {{ y: 2 }}][{bit}].y;"),
+            16 => format!("[...[[1], [1, 2]][{bit}]].forEach(() => {{ n++; }});"),
+            17 => format!("Promise.resolve({value}).then(() => say(n));"),
+            18 => format!("[p1, p2][{bit}].then(() => {{ n = 9; }});"),
+            19 => format!("setTimeout(() => say(n), {bit} * 4 + 1);"),
+            20 => format!("a.splice(0, {bit});"),
+            _ => format!(
+                "Object.defineProperty(o, ['p', 'q'][{bit}], \
+                 {{ value: 5, configurable: true, writable: true, enumerable: true }});"
+            ),
+        }
+    }
+
+    fn program(&mut self) -> String {
+        let mut body = String::new();
+        for _ in 0..4 {
+            body.push_str(&self.statement(2));
+            body.push('\n');
+        }
+        format!(
+            "let n = 0; let t = 'k'; const a = [1, 2]; const o = {{ p: 1 }}; \
+             const m = new Map([[0, 0]]);\n\
+             const say = (x) => {{ let s = ''; try {{ s = JSON.stringify(x); }} catch (e) {{}} \
+             send('@' + s); }};\n\
+             const f = () => {{ n = 4; }}; const g = () => {{ a.push(0); }};\n\
+             const p1 = Promise.resolve(); \
+             const p2 = Promise.resolve().then(() => 0).then(() => 0);\n\
+             say(n);\n{body}say(n); say(a); say(o); say(t); say([...m]);"
+        )
+    }
+}
+
+/// Two runs of one program that differ only in the secret may differ only in
+/// where their output stops.
+fn generated_programs_agree(first_seed: u64, programs: u64) {
+    let (mut sent, mut stopped, mut completed) = (0usize, 0usize, 0usize);
+    let mut found = Vec::new();
+    for seed in first_seed..first_seed + programs {
+        let source = Generator { state: seed }.program();
+        let (sink, credential) = PROTECTED[(seed % PROTECTED.len() as u64) as usize];
+        // Every bit that a program can read differs between the two.
+        let first = run(&source, sink, credential, "UUUUUUUUUUUU", true);
+        let second = run(&source, sink, credential, "********aaaa", true);
+        let (short, long) = if first.output.len() <= second.output.len() {
+            (&first, &second)
+        } else {
+            (&second, &first)
+        };
+        if !long.output.starts_with(&short.output) {
+            found.push(format!(
+                "seed {seed} {sink:?} credential={credential}\n{source}\n{first:?}\n{second:?}"
+            ));
+        }
+        sent += long.output.len();
+        stopped += usize::from(short.output.len() != long.output.len());
+        completed += usize::from(first.error.is_none() && second.error.is_none());
+    }
+    println!(
+        "seeds {first_seed}..{}: {sent} outputs, {completed} pairs completed, {stopped} pairs \
+         stopped at different places",
+        first_seed + programs
+    );
+    assert!(
+        found.is_empty(),
+        "{} programs disagree:\n{}",
+        found.len(),
+        found.join("\n\n")
+    );
+    // A generator whose programs print nothing would pass without testing.
+    assert!(sent as u64 >= programs, "only {sent} outputs");
+}
+
+#[test]
+fn generated_programs_agree_part_1() {
+    generated_programs_agree(0, 800);
+}
+
+#[test]
+fn generated_programs_agree_part_2() {
+    generated_programs_agree(800, 800);
+}
+
+#[test]
+fn generated_programs_agree_part_3() {
+    generated_programs_agree(1600, 800);
+}
+
+#[test]
+fn generated_programs_agree_part_4() {
+    generated_programs_agree(2400, 800);
+}
+
+/// Which instructions the generated programs execute. Profiling keeps a run on
+/// the ordinary dispatcher, so this is a separate pass over every fourth seed.
+#[test]
+fn generated_programs_execute_the_instructions_that_steer() {
+    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    orchestrator.enable_profiling(ProfilingConfig {
+        enable_hotspot_profiling: false,
+        enable_memory_profiling: false,
+        ..ProfilingConfig::default()
+    });
+    for seed in (0..3200).step_by(4) {
+        let source = Generator { state: seed }.program();
+        run_with(
+            &mut orchestrator,
+            &source,
+            Sink::Network,
+            false,
+            "UUUUUUUUUUUU",
+            true,
+        );
+    }
+    let report = orchestrator
+        .profiling_data()
+        .expect("profiling is on")
+        .generate_report("generated programs".to_string());
+    let executed: BTreeMap<&str, u64> = report
+        .instruction_stats
+        .iter()
+        .filter(|(_, stats)| stats.count > 0)
+        .map(|(name, stats)| (name.as_str(), stats.count))
+        .collect();
+    println!("{} instructions executed: {executed:?}", executed.len());
+    // A script writes with the sloppy forms, a module or class body with the
+    // strict ones.
+    for names in [
+        &["JumpIf", "JumpIfNot"][..],
+        &["Call"],
+        &["CallMethod"],
+        &["GetProperty"],
+        &["SetProperty", "SetPropertySloppy"],
+        &["DeleteProperty"],
+        &["HostCall"],
+        &["ForOfNext"],
+        &["AwaitValue"],
+        &["Yield"],
+    ] {
+        assert!(
+            names.iter().any(|name| executed.contains_key(name)),
+            "{names:?} never ran"
+        );
+    }
+}
+
+/// `--safe-mode` turns Tier I off. It must refuse at the same place, after the
+/// same work, and leave the same record.
+#[test]
+fn safe_mode_refuses_at_the_same_place() {
+    let mut tier_one_instructions = 0;
+    for seed in 0..400 {
+        let source = Generator { state: seed }.program();
+        let (sink, credential) = PROTECTED[(seed % PROTECTED.len() as u64) as usize];
+        let mut normal = ExecutionOrchestrator::new(OrchestratorConfig::default());
+        let mut safe = ExecutionOrchestrator::new(OrchestratorConfig::default());
+        safe.set_safe_mode(true);
+        let [(first, completed), (second, safely)] = [&mut normal, &mut safe].map(|orchestrator| {
+            run_with(
+                orchestrator,
+                &source,
+                sink,
+                credential,
+                "Ux3kUa9ZqU5b",
+                true,
+            )
+        });
+        assert_eq!(first.output, second.output, "seed {seed}\n{source}");
+        assert_eq!(first.error, second.error, "seed {seed}\n{source}");
+        assert_eq!(
+            normal.last_failed_execution_replay_context(),
+            safe.last_failed_execution_replay_context(),
+            "seed {seed}\n{source}"
+        );
+        assert_eq!(completed.is_some(), safely.is_some(), "seed {seed}");
+        if let (Some(completed), Some(safely)) = (completed, safely) {
+            assert_eq!(
+                completed.instructions_executed, safely.instructions_executed,
+                "seed {seed}\n{source}"
+            );
+            assert_eq!(completed.completion_label, safely.completion_label);
+            assert_eq!(
+                completed.ir4_witness.content_hash(),
+                safely.ir4_witness.content_hash(),
+                "seed {seed}\n{source}"
+            );
+            tier_one_instructions += completed.tier_i_instructions_executed;
+            assert_eq!(safely.tier_i_instructions_executed, 0);
+        }
+    }
+    assert!(tier_one_instructions > 0, "Tier I never ran");
+}

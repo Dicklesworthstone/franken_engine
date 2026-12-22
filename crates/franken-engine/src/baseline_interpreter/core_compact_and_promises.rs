@@ -2978,9 +2978,17 @@ impl InterpreterCore {
         module: &Ir3Module,
         result: &Value,
     ) -> Result<bool, InterpreterError> {
-        Ok(self
-            .iterator_result_property(module, result, "done")?
-            .is_truthy())
+        // `done` decides whether the loop goes on, and no result records
+        // that. Take its own label apart from what was observed before.
+        let before = self.take_pending_hostcall_result_label();
+        let done = self.iterator_result_property(module, result, "done");
+        let observed = self.take_pending_hostcall_result_label();
+        if let Some(label) = &observed {
+            self.raise_run_label(label)?;
+        }
+        self.join_into_pending_hostcall_result_label(before)?;
+        self.join_into_pending_hostcall_result_label(observed)?;
+        Ok(done?.is_truthy())
     }
 
     pub(super) fn iterator_result_value(

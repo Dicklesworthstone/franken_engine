@@ -646,6 +646,7 @@ impl InterpreterCore {
         if let Some(pending) = self.take_pending_hostcall_result_label() {
             done_label = done_label.join(&pending);
         }
+        self.raise_run_label(&done_label)?;
         if is_done {
             return Ok((None, done_label));
         }

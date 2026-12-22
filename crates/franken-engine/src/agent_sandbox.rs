@@ -51,10 +51,10 @@ use serde::{Deserialize, Serialize};
 use crate::capability::RuntimeCapability;
 use crate::evidence_ledger::{EvidenceEntry, EvidenceVerificationIdentity};
 use crate::execution_orchestrator::{ExtensionPackage, OrchestratorResult};
-use crate::ifc_artifacts::ProtectedFileClass;
+use crate::ifc_artifacts::{Label, ProtectedFileClass};
 
 pub const AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-manifest.v1";
-pub const AGENT_SANDBOX_REPORT_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-report.v2";
+pub const AGENT_SANDBOX_REPORT_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-report.v3";
 /// Trust level assigned to agent code when the manifest does not override it.
 /// `provisional` keeps the guardplane's instruction hooks armed.
 pub const DEFAULT_AGENT_TRUST_LEVEL: &str = "provisional";
@@ -564,12 +564,25 @@ pub struct AgentSandboxReport {
     /// capabilities), matching the certificate's runtime_granted set.
     pub effective_capabilities: Vec<RuntimeCapability>,
     pub guardplane: AgentGuardplaneSummary,
+    /// IFC label of the program's completion value.
+    pub completion_label: Label,
+    /// The completion value, or [`withheld_text`] when its label is above what
+    /// console output accepts.
     pub execution_value: String,
     pub instructions_executed: u64,
     pub console_entries: u64,
     /// Host effects the run performed or was denied (tool calls through the
     /// membrane).
     pub host_effects: u64,
+}
+
+/// What the agent-facing report prints in place of text labelled above what
+/// console output accepts; `None` when the text may be shown. It gives no
+/// digest, because a short secret can be guessed from one. The operator's
+/// replay record keeps the text itself, and strict replay compares it.
+#[must_use]
+pub fn withheld_text(label: &Label) -> Option<String> {
+    (!label.can_flow_to(&Label::Internal)).then(|| format!("[withheld: labeled {label}]"))
 }
 
 const ESCALATION_LADDER: [&str; 6] = [
@@ -646,7 +659,9 @@ impl AgentSandboxReport {
                 expected_loss_millionths: result.expected_loss_millionths,
                 risk_state: format!("{:?}", result.risk_state),
             },
-            execution_value: result.execution_value.clone(),
+            completion_label: result.completion_label.clone(),
+            execution_value: withheld_text(&result.completion_label)
+                .unwrap_or_else(|| result.execution_value.clone()),
             instructions_executed: result.instructions_executed,
             console_entries: result.console_output.len() as u64,
             host_effects: result.host_effect_transcript.len() as u64,
@@ -693,8 +708,6 @@ mod tests {
 
     #[test]
     fn file_read_class_can_only_raise_the_floor_and_never_grants_reads() {
-        use crate::ifc_artifacts::Label;
-
         let mut policy = manifest();
         policy.tool_grants.clear();
         for (class, expected) in [

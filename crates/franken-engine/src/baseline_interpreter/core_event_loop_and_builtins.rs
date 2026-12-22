@@ -16903,6 +16903,32 @@ impl InterpreterCore {
         argument_label: Option<Label>,
         call_labels: Option<IsolatedCallLabels>,
     ) -> Result<(Value, Label), InterpreterError> {
+        if let Some(module) = module {
+            self.raise_for_guest_entry(module, &callee)?;
+        }
+        let (value, label) = self.run_inline_method_call(
+            module,
+            callee,
+            receiver,
+            arguments,
+            argument_label,
+            call_labels,
+        )?;
+        if let Some(module) = module {
+            self.raise_for_callback_result(module, &value, &label)?;
+        }
+        Ok((value, label))
+    }
+
+    fn run_inline_method_call(
+        &mut self,
+        module: Option<&Ir3Module>,
+        callee: Value,
+        receiver: Value,
+        arguments: Vec<Value>,
+        argument_label: Option<Label>,
+        call_labels: Option<IsolatedCallLabels>,
+    ) -> Result<(Value, Label), InterpreterError> {
         // A request applies to this call only, whatever path it takes.
         let gc_request = self.gc_nested_request.take();
         let caller_module = module.ok_or_else(|| InterpreterError::TypeError {
@@ -17646,6 +17672,30 @@ impl InterpreterCore {
     }
 
     pub(super) fn invoke_inline_construct_with_labels(
+        &mut self,
+        module: Option<&Ir3Module>,
+        constructor: Value,
+        arguments: Vec<Value>,
+        call_labels: Option<IsolatedCallLabels>,
+        explicit_new_target: Option<(Value, Label)>,
+    ) -> Result<(Value, Label), InterpreterError> {
+        if let Some(module) = module {
+            self.raise_for_guest_entry(module, &constructor)?;
+        }
+        let (value, label) = self.run_inline_construct(
+            module,
+            constructor,
+            arguments,
+            call_labels,
+            explicit_new_target,
+        )?;
+        if let Some(module) = module {
+            self.raise_for_callback_result(module, &value, &label)?;
+        }
+        Ok((value, label))
+    }
+
+    fn run_inline_construct(
         &mut self,
         module: Option<&Ir3Module>,
         constructor: Value,

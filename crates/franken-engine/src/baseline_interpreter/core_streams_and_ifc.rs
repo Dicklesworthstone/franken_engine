@@ -9172,14 +9172,7 @@ impl InterpreterCore {
         // Reconvergence ends control dependence for ordinary values. It
         // cannot undo the work selected by this condition. Keep the join
         // even on the fall-through path and across returns to a caller.
-        if joined > self.network_timing_label {
-            let old = Self::estimate_label_bytes(&self.network_timing_label);
-            let new = Self::estimate_label_bytes(&joined);
-            if old != 0 || new != 0 {
-                self.apply_memory_component_delta(old, new)?;
-            }
-            self.network_timing_label = joined.clone();
-        }
+        self.raise_run_label(&joined)?;
         let reconvergence_ip = self.ipdom_for(flow, self.ip);
         let call_depth = self.call_stack.len();
         if self.pc_label_stack.last().is_some_and(|top| {
@@ -10846,12 +10839,12 @@ impl InterpreterCore {
         // program at instruction 0 before its first real instruction
         // (bd-gug3l). The flag is cleared on every exit path below.
         self.preparing_execution = true;
-        // Only a new top-level run starts a new timing history. In particular,
+        // Only a new top-level run starts a new history. In particular,
         // a nested module or an async resumption shares the caller's history.
         self.estimated_memory_bytes = self
             .estimated_memory_bytes
-            .saturating_sub(Self::estimate_label_bytes(&self.network_timing_label));
-        self.network_timing_label = Label::Public;
+            .saturating_sub(Self::estimate_label_bytes(&self.run_label));
+        self.run_label = Label::Public;
         let result = self.prepare_execution_inner(module, owner);
         self.preparing_execution = false;
         result

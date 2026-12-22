@@ -2045,6 +2045,7 @@ struct EvidenceRecordInput<'a> {
     guardplane_report: Option<&'a GuardplaneHookReport>,
     aara_enforced_budgets: Option<&'a AaraEnforcedBudgets>,
     capability_summary: EvidenceCapabilitySummary,
+    instruction_budget: u64,
 }
 
 struct StagedAdaptiveRouterUpdate {
@@ -4539,6 +4540,13 @@ impl ExecutionOrchestrator {
         self.last_failed_execution_replay_context.as_ref()
     }
 
+    /// IFC label of the last attempt's interpreter error text. Missing if the
+    /// interpreter did not run or did not fail.
+    #[must_use]
+    pub fn last_failure_text_label(&self) -> Option<&crate::ifc_artifacts::Label> {
+        self.execution_capture.failure_text_label.get()
+    }
+
     /// Include public lattice approvals alongside other sink decisions in
     /// subsequent attempts. This changes neither labels nor permissions.
     pub fn set_capture_ifc_audit(&mut self, enabled: bool) {
@@ -5699,7 +5707,6 @@ impl ExecutionOrchestrator {
                 &exec_result,
                 evidence_capability_summary,
                 self.config.epoch,
-                instruction_budget,
             );
             let epoch = self.config.epoch;
             let updater = self.posterior_updaters.get_or_create(&package.extension_id);
@@ -5766,6 +5773,7 @@ impl ExecutionOrchestrator {
                     guardplane_report: guardplane_report.as_ref(),
                     aara_enforced_budgets: aara_enforced_budgets.as_ref(),
                     capability_summary: evidence_capability_summary,
+                    instruction_budget,
                 })?;
             // Step 10: Execute any selected containment action and attach a saga
             // only for the actions that require follow-up orchestration.
@@ -7773,6 +7781,7 @@ impl ExecutionOrchestrator {
             guardplane_report,
             aara_enforced_budgets,
             capability_summary,
+            instruction_budget,
         } = input;
         let guardplane_summary = guardplane_report.map(|report| &report.summary);
         let mut builder = EvidenceEntryBuilder::new_with_authority(
@@ -7861,6 +7870,15 @@ impl ExecutionOrchestrator {
             MAX_CONCURRENT_SAGAS_LIMIT.to_string(),
         );
 
+        builder = builder.meta(
+            "instruction_budget".to_string(),
+            instruction_budget.to_string(),
+        );
+        builder = builder.meta(
+            "instruction_budget_used_millionths".to_string(),
+            instruction_budget_used_millionths(exec.instructions_executed, instruction_budget)
+                .to_string(),
+        );
         if let Some(cost) = ir3_schedule_cost {
             builder = builder.meta("ir3_schedule_cost".to_string(), cost.0.to_string());
         }
@@ -9191,32 +9209,21 @@ impl ExecutionOrchestrator {
         )
     }
 
+    /// What a completed run shows about risk: how often its host calls were
+    /// denied, and how broad its grants are.
+    ///
+    /// The other three channels stay at zero because a completed run does not
+    /// observe them. Host calls per second needs a duration, and a wall-clock
+    /// duration would differ on replay. Resource use is only known as a share
+    /// of the budget the caller chose; scoring it contained honest programs
+    /// for running under a small budget (bd-rc-2026-12-14-bridge-kbhh6.60).
+    /// The live guardplane hooks still feed all channels.
     fn build_evidence(
         package: &ExtensionPackage,
         exec: &ExecutionResult,
         capability_summary: EvidenceCapabilitySummary,
         epoch: SecurityEpoch,
-        instruction_budget: u64,
     ) -> Evidence {
-        let hostcall_count = exec.hostcall_decision_count();
-        let hostcall_rate_millionths = hostcall_count
-            .saturating_mul(1_000_000)
-            .checked_div(exec.instructions_executed)
-            .unwrap_or(0);
-
-        // Share of this run's instruction budget the run consumed, so the
-        // likelihood model's "resource usage above 70%" means what it says.
-        // The previous `instructions * 5` scale saturated at 200k
-        // instructions: every ordinary program crossed it once budgets moved
-        // to the hundreds of millions, and a benign run read as resource
-        // abuse (bd-pgzo7). A zero budget counts as fully consumed.
-        // Widen before multiplication: saturating u64 multiplication would
-        // underreport usage when both the budget and consumption are large.
-        let resource_score_millionths = (u128::from(exec.instructions_executed) * 1_000_000)
-            .checked_div(u128::from(instruction_budget))
-            .unwrap_or(1_000_000)
-            .min(1_000_000) as i64;
-
         let denied = exec
             .hostcall_decisions
             .iter()
@@ -9224,14 +9231,14 @@ impl ExecutionOrchestrator {
             .count() as u64;
         let denial_rate_millionths = denied
             .saturating_mul(1_000_000)
-            .checked_div(hostcall_count)
+            .checked_div(exec.hostcall_decision_count())
             .unwrap_or(0);
 
         Evidence {
             extension_id: package.extension_id.clone(),
-            hostcall_rate_millionths: i64::try_from(hostcall_rate_millionths).unwrap_or(i64::MAX),
+            hostcall_rate_millionths: 0,
             distinct_capabilities: capability_summary.canonical_distinct,
-            resource_score_millionths,
+            resource_score_millionths: 0,
             timing_anomaly_millionths: 0,
             denial_rate_millionths: i64::try_from(denial_rate_millionths).unwrap_or(i64::MAX),
             epoch,
@@ -9246,6 +9253,19 @@ impl ExecutionOrchestrator {
             _ => None,
         }
     }
+}
+
+/// Share of a run's instruction budget that the run consumed, in millionths.
+/// A zero budget counts as fully consumed. The signed record reports this and
+/// nothing scores it: the caller chooses the budget, so the share says nothing
+/// about what the program did. The interpreter enforces the budget itself.
+fn instruction_budget_used_millionths(executed: u64, budget: u64) -> u64 {
+    // Widen before multiplication: saturating u64 multiplication would
+    // underreport usage when both the budget and consumption are large.
+    (u128::from(executed) * 1_000_000)
+        .checked_div(u128::from(budget))
+        .unwrap_or(1_000_000)
+        .min(1_000_000) as u64
 }
 
 fn format_guardplane_hook_action(action: &crate::baseline_interpreter::HookAction) -> String {
@@ -16536,7 +16556,6 @@ mod tests {
             &exec,
             capability_summary,
             SecurityEpoch::from_raw(1),
-            1_000_000,
         );
         assert_eq!(ev.extension_id, "test-ext-1");
         assert_eq!(ev.hostcall_rate_millionths, 0);
@@ -16545,30 +16564,7 @@ mod tests {
     }
 
     #[test]
-    fn build_evidence_resource_score_uses_exact_budget_fraction() {
-        let pkg = simple_package();
-        let mut exec = ExecutionResult {
-            value: crate::baseline_interpreter::Value::Null,
-            completion_label: crate::ifc_artifacts::Label::Public,
-            hostcall_decisions: Vec::new(),
-            folded_hostcall_decisions: 0,
-            instructions_executed: u64::MAX,
-            tier_i_instructions_executed: 0,
-            tier_i_specialized_instructions_executed: 0,
-            requested_hook_action: None,
-            witness_events: Vec::new(),
-            events: Vec::new(),
-            console_output: Vec::new(),
-            dropped_console_entries: 0,
-            iteration_traces: Vec::new(),
-            nondeterminism_trace: crate::deterministic_replay::NondeterminismTrace::new(
-                "orchestrator-test-stub",
-            ),
-            generated_code_audit: Vec::new(),
-            exit_code: None,
-        };
-        let capability_summary =
-            ExecutionOrchestrator::capability_multiset_summary(&pkg.capabilities);
+    fn reported_budget_share_is_exact_at_the_extremes() {
         for (executed, budget, expected) in [
             (0, 0, 1_000_000),
             (0, u64::MAX, 0),
@@ -16578,16 +16574,9 @@ mod tests {
             (u64::MAX / 2, u64::MAX, 499_999),
             (u64::MAX, u64::MAX / 2, 1_000_000),
         ] {
-            exec.instructions_executed = executed;
-            let ev = ExecutionOrchestrator::build_evidence(
-                &pkg,
-                &exec,
-                capability_summary,
-                SecurityEpoch::from_raw(1),
-                budget,
-            );
             assert_eq!(
-                ev.resource_score_millionths, expected,
+                instruction_budget_used_millionths(executed, budget),
+                expected,
                 "{executed}/{budget}"
             );
         }
@@ -16639,7 +16628,6 @@ mod tests {
             &exec,
             capability_summary,
             SecurityEpoch::from_raw(2),
-            1_000_000,
         );
         assert_eq!(ev.distinct_capabilities, 2);
         assert_eq!(ev.epoch, SecurityEpoch::from_raw(2));
@@ -16892,9 +16880,8 @@ mod tests {
             &exec,
             capability_summary,
             SecurityEpoch::from_raw(1),
-            1_000_000,
         );
-        // Division by zero for hostcall_rate should be handled (returns 0).
+        // No host calls and no instructions: every channel is quiet.
         assert_eq!(ev.hostcall_rate_millionths, 0);
         assert_eq!(ev.resource_score_millionths, 0);
     }
@@ -17031,13 +17018,11 @@ mod tests {
                 exec,
                 ExecutionOrchestrator::capability_multiset_summary(&pkg.capabilities),
                 SecurityEpoch::from_raw(1),
-                1_000_000,
             )
         };
         let from_folded = evidence(&folded);
         assert_eq!(from_folded, evidence(&recorded));
-        // 10 decisions over 400 instructions; 1 of 10 denied.
-        assert_eq!(from_folded.hostcall_rate_millionths, 25_000);
+        // 1 of 10 denied, counting the folded grants.
         assert_eq!(from_folded.denial_rate_millionths, 100_000);
     }
 
@@ -17214,7 +17199,6 @@ mod tests {
                 &exec,
                 capability_summary,
                 epoch,
-                1_000_000,
             );
             assert_eq!(ev.epoch, epoch);
         }

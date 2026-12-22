@@ -18184,7 +18184,10 @@ impl InterpreterCore {
             "builtin:ProcessExit" => {
                 // process.exit([code]) — end the program now (bd-my9hk).
                 // Slot-0 convention. Without a code, the exit status is
-                // `process.exitCode`, else 0, as in Node.
+                // `process.exitCode`, else 0, as in Node. The status goes
+                // where console output goes, so it needs the same clearance.
+                let label = self.join_arg_range_label(args)?;
+                self.evaluate_sink_flow_decision("process:exit", &label, &Label::Internal)?;
                 let requested = if args.count == 0 {
                     None
                 } else {
@@ -18205,6 +18208,8 @@ impl InterpreterCore {
                         got: "no argument".to_string(),
                     });
                 }
+                let label = self.join_arg_range_label(args)?;
+                self.evaluate_sink_flow_decision("process:exit", &label, &Label::Internal)?;
                 let value = self.read_reg(args.start)?;
                 self.process_exit_code = Self::process_exit_code_from_value(&value)?;
                 Ok(value)

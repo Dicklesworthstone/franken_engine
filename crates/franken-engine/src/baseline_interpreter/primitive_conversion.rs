@@ -344,6 +344,20 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         use crate::ifc_artifacts::{DeclassificationDecision, FlowCheckResult};
 
+        // Reaching the sink at all shows what steered the run, so the
+        // decision covers the run's label together with the value's.
+        let steered;
+        let label = if self.run_label <= *label {
+            label
+        } else {
+            self.check_temporary_memory_budget(
+                Self::estimate_label_bytes(label)
+                    .saturating_add(Self::estimate_label_bytes(&self.run_label)),
+            )?;
+            steered = label.join(&self.run_label);
+            &steered
+        };
+
         if let Some(policy) = self.config.ifc_flow_policy.clone() {
             match policy.is_flow_allowed(label, clearance) {
                 FlowCheckResult::Allowed => {

@@ -247,7 +247,7 @@ The orchestrated extension path composes capability, security-epoch, evidence, a
 
 | Surface | Count / size (tracked HEAD, verified 2026-12-18) |
 |---|---|
-| Source modules in `crates/franken-engine/src/` | 648 top-level `.rs` files / 634 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 21,405 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
+| Source modules in `crates/franken-engine/src/` | 648 top-level `.rs` files / 634 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 21,407 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
 | Internal operator binaries in `crates/franken-engine/src/bin/` | 74 `.rs` files in total (the 6 binary targets listed above and 68 other operator tools) |
 | Integration tests in `crates/franken-engine/tests/` | 2,311 top-level `.rs` files (41 are RGC gate tests) |
 | Operator gate scripts in `scripts/run_*.sh` | 300 (RGC, parser, and FRX families plus claim/evidence/build plumbing) |
@@ -480,7 +480,7 @@ The shipped invariant tests (`cargo test -p frankenengine-engine --lib ifc_latti
 4. Only explicitly selected `FlowPolicyEnforcement::LatticeOpen` permits otherwise lattice-legal flows (`s <= k`).
 5. Everything else denies; `AllowlistOnly` is the default, including when the serialized enforcement mode is absent.
 
-Declassification is mediated by signed receipts (`bd-dpfvh`, demo: `examples/live_ifc_declassification_example.rs`); the runtime records each declassification with its authorizing capability witness, source/sink labels, content binding, and timestamp bounds (added Apr 2026 via `feat(ifc): Add timestamp bounds to declassification receipts`).
+Declassification is mediated by signed receipts (`bd-dpfvh`, demo: `examples/live_ifc_declassification_example.rs`); the runtime records each declassification with its authorizing capability witness, source/sink labels, content binding, and timestamp bounds (added Apr 2026 via `feat(ifc): Add timestamp bounds to declassification receipts`).<br><br>Labels follow data, and a label on the run follows control. When labelled data decides what a program does (a branch, a loop count, which function or object is used, whether something throws), the run takes that label and keeps it, and every later network, file, console, process or exit-code sink checks it. This closes the direct routes, not the channel: the point where output stops is still visible, so a run that makes `n` public sends first can reveal up to `log2(n + 1)` bits, and repeated runs add up. Instruction budgets, the virtual clock and real time are not covered (`bd-rc-2026-12-14-bridge-kbhh6.63`; check an installed binary with `scripts/e2e/ifc_implicit_flow_smoke.py`).
 
 ---
 
@@ -1806,7 +1806,7 @@ Without an allowlist, the existing `acknowledge_unfiltered_network: true` opt-in
 uses the public-Internet-only destination filter. An allowlist takes precedence
 over that legacy flag, so approving a local service does not approve other
 private destinations or the public Internet. The manifest, including its
-allowlist, remains part of the signed replay input; replay uses recorded I/O.
+allowlist, remains part of the signed replay input; replay uses recorded I/O.<br><br>The `report` section and the error text are what an agent framework reads. If the program's result or uncaught error is labelled above `internal`, they show the label in place of the text, without a digest. The `replay` and `replay_input` sections are the operator's record and hold the exact values, including the bytes of every file read, because strict replay compares them; do not forward them to the agent.
 
 Sandbox manifests can also bound cumulative host work for one execution:
 

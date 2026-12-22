@@ -386,10 +386,12 @@ impl InterpreterCore {
                     got: step.type_name().to_string(),
                 });
             }
-            if self
+            let done = self
                 .set_algebra_get(module, &step, &keys.done_key)?
-                .is_truthy()
-            {
+                .is_truthy();
+            let observed = self.json_parse_context_label()?;
+            self.raise_run_label(&observed)?;
+            if done {
                 return Ok(());
             }
             let value = self.set_algebra_get(module, &step, &keys.value_key)?;

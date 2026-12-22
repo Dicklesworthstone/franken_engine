@@ -2561,7 +2561,7 @@ impl InterpreterCore {
             seeded_register_labels: _,
             active_inline_callback_context_label: _,
             pc_label_stack: _,
-            network_timing_label: _,
+            run_label: _,
             ipdom_cache: _,
             ifc_runtime_flow_audit: _,
             audit_public_flows: _,

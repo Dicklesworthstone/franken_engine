@@ -89,6 +89,33 @@ shared exact-rule behavior construct the engine fixture with explicit
 `AllowlistOnly`; they do not assert blanket policy equivalence or weaken the
 engine default to match the core.
 
+## Control Decided by Labelled Data
+
+`baseline_interpreter/implicit_flow.rs` keeps one label per run, `run_label`,
+which only rises. The rule gives every operation with a labelled operand one
+default outcome that does not depend on the operand, and joins the operand's
+label into `run_label` on any other outcome:
+
+- Default "completes normally": the label rises if the operation throws.
+- Default "runs no guest code": it rises if a getter, trap, coercion hook,
+  iterator method, callback or thenable runs.
+- No default: a branch, the choice of a callee or of the object or key of a
+  write, a length, an iteration count, and any builtin that changes state or is
+  not on the reviewed list. The label always rises.
+
+Every other operation labels its result with the join of its operands. Each
+network, file, console, process and exit-code sink checks
+`join(value label, run_label)` against its clearance.
+
+If the rule is complete, two runs whose `run_label` stays within a sink's
+clearance have taken the same defaults and differ only inside labelled values,
+so what that sink has received in either run is a prefix of one fixed sequence.
+An observer then learns at most where the sequence stops: `log2(n + 1)` bits for
+`n` outputs, and more over repeated runs. This is an argument about the rule,
+checked by generated pairs of runs and by hand-written programs. It is not a
+machine-checked proof, and completeness of the reviewed builtin list is assumed.
+Budget exhaustion, the virtual clock and real time are outside it.
+
 ## Flow-Envelope Sealed-Sink Authorization
 
 `FlowEnvelope::assess_flow_authorization` is a separate authorization boundary

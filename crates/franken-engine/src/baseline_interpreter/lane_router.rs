@@ -36,6 +36,41 @@ impl InterpreterCore {
         };
         Some(GuestExceptionClass::Intrinsic(intrinsic.to_owned()))
     }
+
+    /// The label of the text `error` prints. A thrown value brings its own
+    /// label and those of the objects its message may come from; any other
+    /// error may name an operand, whose label the run already carries.
+    fn failure_text_label(&self, error: &InterpreterError) -> Label {
+        if matches!(
+            error,
+            InterpreterError::CapabilityDenied { .. }
+                | InterpreterError::BudgetExhausted { .. }
+                | InterpreterError::MemoryBudgetExceeded { .. }
+                | InterpreterError::Cancelled
+        ) {
+            // These print engine constants and counts.
+            return Label::Public;
+        }
+        let mut label = self.run_label.clone();
+        if matches!(error, InterpreterError::UncaughtException { .. }) {
+            label = label.join(&self.pending_exception_label);
+            let mut current = match &self.pending_exception {
+                Some(Value::Object(id)) => Some(*id),
+                _ => None,
+            };
+            for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+                let Some(id) = current else { break };
+                if let Some(contents) = self.object_mutation_labels.get(&id) {
+                    label = label.join(contents);
+                }
+                current = self
+                    .heap
+                    .get(id.0 as usize)
+                    .and_then(|object| self.observable_prototype_link(object, id));
+            }
+        }
+        label
+    }
 }
 
 struct StackSegmentView<'a> {
@@ -2417,6 +2452,9 @@ pub(super) fn execute_lane_with_provisioned_stack(
                 if let Some(name) = name {
                     let _ = observation.exception_name.set(name);
                 }
+            }
+            if let Some(ExecutionObservation::Replay(sink)) = &execution_observation {
+                let _ = sink.failure_text_label.set(core.failure_text_label(error));
             }
             if let Some(ExecutionObservation::Replay(sink)) = &execution_observation
                 && let Ok(mut captured) = sink.failure.lock()

@@ -37,7 +37,7 @@ use frankenengine_engine::benchmark_e2e::{
 use std::sync::Arc;
 
 use frankenengine_engine::agent_sandbox::{
-    AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION, AgentSandboxManifest, AgentSandboxReport,
+    AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION, AgentSandboxManifest, AgentSandboxReport, withheld_text,
 };
 use frankenengine_engine::capability::{CapabilityProfile, RuntimeCapability};
 use frankenengine_engine::capability_witness::native_observation::{
@@ -7408,6 +7408,74 @@ mod configured_evidence_tests {
         }
     }
 
+    /// An agent framework reads `report` and the error text, so neither may
+    /// carry a credential file. The operator's replay record keeps the exact
+    /// values, and strict replay compares them (kbhh6.63).
+    #[test]
+    fn sandbox_report_withholds_labeled_results_that_strict_replay_compares() {
+        const CONTENTS: &str = "k3y-m4terial";
+        const READ: &str = "require('fs').readFileSync('input','utf8')";
+        let dir = directory();
+        let (_, authority) = initialize(&dir);
+        let mut args = sandbox_fixture(&dir, authority.clone());
+        args.emit_evidence_trust = None;
+        let mut policy: serde_json::Value = load_json_file(&args.manifest).unwrap();
+        policy["tool_grants"] = serde_json::json!([
+            {"tool_name": "js", "capability_tag": "builtin"},
+            {"tool_name": "read", "capability_tag": "fs_read"}
+        ]);
+        fs::write(dir.join("root/input"), CONTENTS).unwrap();
+        let trace = args.out.clone().unwrap();
+        let replay = ReplayArgs {
+            trace: trace.clone(),
+            compare_trace: None,
+            mode: ReplayMode::Strict,
+            out: Some(dir.join("withheld-replay.json")),
+            fleet_trace: None,
+            evidence_trust: Some(authority.trust),
+            witness_trust: None,
+            tui_snapshot: None,
+        };
+        for (class, label, shown) in [
+            (None, "Internal", CONTENTS),
+            (Some("credential"), "Secret", "[withheld: labeled secret]"),
+        ] {
+            if let Some(class) = class {
+                policy["metadata"] = serde_json::json!({"ifc.file_read_class": class});
+            }
+            write_json_file(&args.manifest, &policy).unwrap();
+
+            fs::write(&args.input, format!("{READ};")).unwrap();
+            assert_eq!(execute_agent_sandbox(args.clone()).unwrap(), 0);
+            let mut success: serde_json::Value = load_json_file(&trace).unwrap();
+            assert_eq!(success["report"]["completion_label"], label);
+            assert_eq!(success["report"]["execution_value"], shown);
+            assert_eq!(success["replay"]["execution_value"], CONTENTS);
+            assert_eq!(execute_replay(replay.clone()).unwrap(), 0);
+            success["report"]["execution_value"] = "something else".into();
+            write_json_file(&trace, &success).unwrap();
+            assert!(execute_replay(replay.clone()).is_err());
+
+            fs::write(&args.input, format!("throw new Error({READ});")).unwrap();
+            assert_eq!(execute_agent_sandbox(args.clone()).unwrap(), 2);
+            let mut failure: serde_json::Value = load_json_file(&trace).unwrap();
+            let text = failure["error"].as_str().unwrap();
+            assert!(text.contains(shown), "{text}");
+            assert_eq!(text.contains(CONTENTS), class.is_none(), "{text}");
+            assert_eq!(failure["classification"], "execution_failed");
+            assert!(
+                failure["replay_input"]["execution"]["error"]
+                    .to_string()
+                    .contains(CONTENTS)
+            );
+            assert_eq!(execute_replay(replay.clone()).unwrap(), 0);
+            failure["error"] = "something else".into();
+            write_json_file(&trace, &failure).unwrap();
+            let error = execute_replay(replay.clone()).unwrap_err();
+            assert!(error.contains("error text differs"), "{error}");
+        }
+    }
+
     #[test]
     fn sandbox_replays_actual_ifc_checks_and_rejects_an_edited_denial() {
         let dir = directory();
@@ -12271,9 +12339,14 @@ fn emit_orchestration_failure(
     error: &OrchestratorError,
     run_ctx: Option<&FailedRunEmitContext<'_>>,
 ) -> Result<i32, String> {
+    let error_message = if run_ctx.is_some_and(|ctx| ctx.agent_sandbox_manifest.is_some()) {
+        format_sandbox_error(input, error, orchestrator.last_failure_text_label())
+    } else {
+        format_orchestration_error(command, input, error)
+    };
     let lifecycle = error
         .post_cell_failure()
-        .ok_or_else(|| format_orchestration_error(command, input, error))?;
+        .ok_or_else(|| error_message.clone())?;
     let trusted_identity = orchestrator.evidence_verification_identity();
     let evidence_chain_instance_id = orchestrator.evidence_chain_instance_id().to_string();
     let evidence_ledger_id = orchestrator.evidence_ledger_id().to_string();
@@ -12294,15 +12367,14 @@ fn emit_orchestration_failure(
                 )
                 .map_err(|verification_error| {
                     format!(
-                        "{}; refusing to emit unverified committed failure evidence: {verification_error}",
-                        format_orchestration_error(command, input, error)
+                        "{error_message}; refusing to emit unverified committed failure evidence: {verification_error}"
                     )
                 })?;
         (Some(committed.clone()), None)
     } else {
         let uncommitted = error
             .uncommitted_evidence_chain()
-            .ok_or_else(|| format_orchestration_error(command, input, error))?;
+            .ok_or_else(|| error_message.clone())?;
         uncommitted
             .verify_with_context(
                 &trusted_identity,
@@ -12314,8 +12386,7 @@ fn emit_orchestration_failure(
             )
             .map_err(|verification_error| {
                 format!(
-                    "{}; refusing to emit unverified failure evidence: {verification_error}",
-                    format_orchestration_error(command, input, error)
+                    "{error_message}; refusing to emit unverified failure evidence: {verification_error}"
                 )
             })?;
         (None, Some(uncommitted.clone()))
@@ -12407,7 +12478,6 @@ fn emit_orchestration_failure(
             (None, None, None)
         };
 
-    let error_message = format_orchestration_error(command, input, error);
     let mut output = OrchestrationFailureOutput {
         schema_version: ORCHESTRATION_FAILURE_SCHEMA_VERSION.to_string(),
         command: command.to_string(),
@@ -12442,6 +12512,23 @@ fn emit_orchestration_failure(
         eprintln!("failure report file was not written: {write_error}");
     }
     Ok(output.exit_code)
+}
+
+/// The failure text an agent framework reads. A program can put a protected
+/// file in an uncaught error, so labelled text is withheld here; the signed
+/// replay input keeps the exact error.
+fn format_sandbox_error(
+    input: &Path,
+    error: &OrchestratorError,
+    label: Option<&frankenengine_engine::ifc_artifacts::Label>,
+) -> String {
+    match label.and_then(withheld_text) {
+        Some(withheld) => format!(
+            "agent-sandbox failed for `{}`: interpreter: {withheld}",
+            input.display()
+        ),
+        None => format_orchestration_error("agent-sandbox", input, error),
+    }
 }
 
 fn format_orchestration_error(command: &str, input: &Path, error: &OrchestratorError) -> String {
@@ -16060,10 +16147,10 @@ fn execute_failed_run_report_replay(
                 if input.agent_sandbox_manifest.is_some()
                     && evidence_trust_snapshot_digest.is_some()
                 {
-                    let message = format_orchestration_error(
-                        input.command(),
+                    let message = format_sandbox_error(
                         Path::new(&input.source_label),
                         &replayed_error,
+                        orchestrator.last_failure_text_label(),
                     );
                     if report.error.as_deref() != Some(message.as_str()) {
                         divergences.push(

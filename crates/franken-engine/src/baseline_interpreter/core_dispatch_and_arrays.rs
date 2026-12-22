@@ -13564,6 +13564,9 @@ impl InterpreterCore {
                     .map(|()| None),
                 Err(error) => Err(error),
             };
+            if let Err(error) = &result {
+                self.raise_for_fault(module, error)?;
+            }
             match result {
                 Ok(None) => continue,
                 Ok(Some(completion)) => return Ok(completion),
@@ -14154,6 +14157,12 @@ impl InterpreterCore {
                 && let Some(recorder) = &entry.exit_recorder
             {
                 recorder.record(instr_ref, self.tier_i_instructions_executed);
+            }
+
+            // Before any effect or handoff: a labelled operand may be about
+            // to decide more than its own result.
+            if self.may_have_labeled_operands() {
+                self.raise_for_steering_operands(module, instr_ref)?;
             }
 
             // Count dispatch once, before any terminal, throwing or reentrant

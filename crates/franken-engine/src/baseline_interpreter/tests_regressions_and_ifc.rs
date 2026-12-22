@@ -7700,15 +7700,14 @@ mod ifc_taint_closures_rc_c1 {
     }
 
     #[test]
-    fn network_timing_survives_reconvergence_and_return_in_both_lanes() {
-        let branch = module_for(
-            "function work(n) { for (let i=0; i<n; ++i) {} }
+    fn run_label_survives_reconvergence_and_return_in_both_lanes() {
+        const CHOOSE: &str = "function work(n) { for (let i=0; i<n; ++i) {} }
              function choose() { work(__secretPayload === 'selected' ? 3 : 7); }
-             choose();
-             console.log('public');
-             42;",
-        );
+             choose();";
+        let branch = module_for(&format!("{CHOOSE} 42;"));
         let compact = CompactTier1Program::compile(&branch).expect("compile branch");
+        let printing = module_for(&format!("{CHOOSE} console.log('public'); 42;"));
+        let printing_compact = CompactTier1Program::compile(&printing).expect("compile printing");
         let public = module_for("for (let i=0; i<3; ++i) {} 42;");
         for value in ["selected", "other"] {
             for use_compact in [false, true] {
@@ -7718,10 +7717,23 @@ mod ifc_taint_closures_rc_c1 {
                 } else {
                     core.execute(&branch)
                 }
-                .expect("public console output after the join");
+                .expect("a branch without output completes");
                 assert_eq!(result.completion_label, Label::Public);
-                assert_eq!(result.console_output.len(), 1);
-                assert_eq!(core.network_timing_label, Label::Secret);
+                assert_eq!(core.run_label, Label::Secret);
+
+                // The message is public, but that it is printed here, and
+                // when, follows the branch (kbhh6.63).
+                let mut printer = core_with_secret_box(value);
+                let printed = if use_compact {
+                    printer.execute_ephemeral_with_compact_tier1(&printing, &printing_compact)
+                } else {
+                    printer.execute(&printing)
+                };
+                assert!(matches!(
+                    printed,
+                    Err(InterpreterError::CapabilityDenied { capability })
+                        if capability == "console:log:confidentiality"
+                ));
 
                 // Use the same public request on each side of a top-level
                 // execution boundary. No provider is installed in this test.
@@ -7743,7 +7755,7 @@ mod ifc_taint_closures_rc_c1 {
                 assert_eq!(denial.decision, IfcRuntimeFlowDecision::Denied);
                 assert_eq!(denial.sink_clearance, Label::Public);
                 core.execute(&public).expect("fresh execution");
-                assert_eq!(core.network_timing_label, Label::Public);
+                assert_eq!(core.run_label, Label::Public);
                 assert!(matches!(
                     request(&mut core),
                     Ok(fetch::NetworkRequestOutcome::Unavailable)
@@ -7752,8 +7764,83 @@ mod ifc_taint_closures_rc_c1 {
         }
     }
 
+    /// kbhh6.63: a builtin nobody has classified counts as changing state.
     #[test]
-    fn network_timing_joins_custom_labels_and_accounts_for_retained_names() {
+    fn unlisted_builtin_with_a_labeled_operand_raises_the_run_label() {
+        for (tag, raised) in [
+            ("builtin:StringFromCharCode", false),
+            ("builtin:JsonParse", false),
+            ("builtin:ArrayPrototypeFill", true),
+            ("builtin:NobodyHasClassifiedThis", true),
+            ("nobody.has.classified.this", true),
+        ] {
+            let mut core = core_with_secret_box("other");
+            let mut module = Ir3Module::new(ContentHash::compute(b"unlisted"), "unlisted.js");
+            module.instructions = vec![Ir3Instruction::HostCall {
+                capability: CapabilityTag(tag.to_string()),
+                args: RegRange { start: 0, count: 1 },
+                dst: 1,
+            }];
+            let instruction = module.instructions[0].clone();
+            core.write_reg_with_label(0, Value::str("1"), Label::Public)
+                .unwrap();
+            core.raise_for_steering_operands(&module, &instruction)
+                .unwrap();
+            assert_eq!(core.run_label, Label::Public, "{tag} with public operands");
+            core.write_reg_with_label(0, Value::str("1"), Label::Secret)
+                .unwrap();
+            core.raise_for_steering_operands(&module, &instruction)
+                .unwrap();
+            let expected = if raised { Label::Secret } else { Label::Public };
+            assert_eq!(core.run_label, expected, "{tag} with a secret operand");
+        }
+    }
+
+    /// kbhh6.63: Tier I and the ordinary dispatcher must refuse at the same
+    /// place, after the same work, with the same label.
+    #[test]
+    fn steering_refusals_agree_between_the_lanes() {
+        const BIT: &str = "const b = __secretPayload.charCodeAt(0) & 1; let n = 0;";
+        for body in [
+            "if (b) { n = 1; }",
+            "for (let i = 0; i < 3 + b; i++) { n += i; }",
+            "[() => 0, () => { n = 1; }][b]();",
+            "[{ p: 0 }, { get p() { n = 1; return 0; } }][b].p;",
+            "const a = [0, 0]; a[b] = 1; n = a[0];",
+            "try { [{}, null][b].x; } catch (e) { n = 1; }",
+            "+[{ valueOf() { return 0; } }, { valueOf() { n = 1; return 0; } }][b];",
+            "for (const x of [[], [1]][b]) { n = 1; }",
+            "n = [1, 2].filter(() => b === 1).length;",
+            "const o = { b }; n = 2;",
+        ] {
+            for payload in ["a", "b"] {
+                let module = module_for(&format!("{BIT} {body} console.log(n);"));
+                let compact = CompactTier1Program::compile(&module).expect("compile");
+                let mut ordinary = core_with_secret_box(payload);
+                let mut tier_one = core_with_secret_box(payload);
+                let expected = ordinary.execute(&module);
+                let actual = tier_one.execute_ephemeral_with_compact_tier1(&module, &compact);
+                assert_eq!(
+                    actual.as_ref().map(|result| &result.console_output),
+                    expected.as_ref().map(|result| &result.console_output),
+                    "{body} {payload}"
+                );
+                assert_eq!(
+                    tier_one.instructions_executed, ordinary.instructions_executed,
+                    "{body} {payload}"
+                );
+                assert_eq!(tier_one.run_label, ordinary.run_label, "{body} {payload}");
+                assert_eq!(
+                    ordinary.estimated_memory_bytes(),
+                    ordinary.recompute_estimated_memory_bytes(),
+                    "{body} {payload}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_label_joins_custom_labels_and_accounts_for_retained_names() {
         let mut core = core_with_secret_box("other");
         let mut module = Ir3Module::new(ContentHash::compute(b"timing"), "timing.js");
         module.instructions = vec![
@@ -7776,9 +7863,9 @@ mod ifc_taint_closures_rc_c1 {
                 core.recompute_estimated_memory_bytes()
             );
         }
-        assert_eq!(core.network_timing_label, high);
+        assert_eq!(core.run_label, high);
         core.execute(&module_for("42;")).expect("fresh execution");
-        assert_eq!(core.network_timing_label, Label::Public);
+        assert_eq!(core.run_label, Label::Public);
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()

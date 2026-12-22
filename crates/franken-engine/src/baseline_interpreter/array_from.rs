@@ -1352,6 +1352,7 @@ impl InterpreterCore {
                     .unwrap_or(Label::Public);
                 let step_control =
                     self.array_from_async_join_control_label(holder, &label.join(&done_obs))?;
+                self.raise_run_label(&step_control)?;
                 if done {
                     return self.array_from_async_finish(module, holder, &step_control);
                 }

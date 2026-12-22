@@ -24,7 +24,7 @@ returns, exception values, and capability-gated host-boundary crossings.
 |---|---|
 | Covert channels (resource usage, cache state, allocation patterns) | Not observable in the explicit-flow label algebra. Refusal code: `out_of_scope_covert_channel`. |
 | Timing channels (wall-clock-dependent signalling) | The runtime is deterministic-first, but timing observability sits below the label algebra. Refusal code: `out_of_scope_timing_channel`. |
-| Control-flow implicit channels (`if (secret) { publicSink(1) }`) | Explicit-flow IFC joins labels on *data* derivation, not on branch decisions. A branch on Secret data does not taint values assigned inside the branch arms. |
+| Control-flow implicit channels (`if (secret) { publicSink(1) }`) | A certificate asserts nothing about what a secret decides. The runtime does label values written inside such a branch, and refuses later output from a run that a secret steered (`baseline_interpreter/implicit_flow.rs`), but where that output stops is itself visible: a run with `n` earlier public outputs can reveal up to `log2(n + 1)` bits, and repeated runs add up. |
 | CPU side channels (Spectre/Meltdown class) | Hardware-side; see the repository-wide threat model in `README.md`. |
 
 Out-of-scope guarantees are unexpressible by construction: the

@@ -100,7 +100,7 @@ fn prepared_entry_and_owned_worker_have_equal_heap_admission() {
     );
     let worker = output.ir3.clone();
     let label = &worker.header.source_label;
-    let charge = |m| InterpreterCore::retained_module_program_bytes(m, label);
+    let charge = |m: &Ir3Module| InterpreterCore::retained_module_program_bytes(m, label);
     // Force slack independent of the lowerer's current growth strategy.
     output.ir3.instructions.reserve(1024);
     let before = charge(&output.ir3);

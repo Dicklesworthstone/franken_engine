@@ -328,13 +328,13 @@ fn loss_matrix_different_matrices_different_hashes() {
 #[test]
 fn loss_matrix_balanced_matrix_id() {
     let m = LossMatrix::balanced();
-    assert_eq!(m.matrix_id, "balanced-v1");
+    assert_eq!(m.matrix_id, "balanced-v2");
 }
 
 #[test]
 fn loss_matrix_conservative_matrix_id() {
     let m = LossMatrix::conservative();
-    assert_eq!(m.matrix_id, "conservative-v1");
+    assert_eq!(m.matrix_id, "conservative-v2");
 }
 
 #[test]

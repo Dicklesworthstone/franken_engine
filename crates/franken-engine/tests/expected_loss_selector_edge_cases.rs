@@ -271,8 +271,8 @@ fn uniform_loss_matrix_complete() {
 
 #[test]
 fn matrix_id_preserved() {
-    assert_eq!(LossMatrix::balanced().matrix_id, "balanced-v1");
-    assert_eq!(LossMatrix::conservative().matrix_id, "conservative-v1");
+    assert_eq!(LossMatrix::balanced().matrix_id, "balanced-v2");
+    assert_eq!(LossMatrix::conservative().matrix_id, "conservative-v2");
     assert_eq!(LossMatrix::permissive().matrix_id, "permissive-v1");
 }
 
@@ -284,7 +284,7 @@ fn matrix_id_preserved() {
 fn selector_balanced_constructor() {
     let s = ExpectedLossSelector::balanced();
     assert_eq!(s.decisions_made(), 0);
-    assert_eq!(s.loss_matrix().matrix_id, "balanced-v1");
+    assert_eq!(s.loss_matrix().matrix_id, "balanced-v2");
 }
 
 #[test]
@@ -402,7 +402,7 @@ fn select_epoch_stamped() {
 fn select_explanation_loss_matrix_id() {
     let mut s = ExpectedLossSelector::balanced();
     let d = s.select(&uniform());
-    assert_eq!(d.explanation.loss_matrix_id, "balanced-v1");
+    assert_eq!(d.explanation.loss_matrix_id, "balanced-v2");
 }
 
 #[test]
@@ -601,7 +601,7 @@ fn runtime_scoring_valid_benign() {
     assert_eq!(score.decision_id, "decision-001");
     assert_eq!(score.selected_action, ContainmentAction::Allow);
     assert_eq!(score.epoch, SecurityEpoch::from_raw(5));
-    assert_eq!(score.loss_matrix_version, "balanced-v1");
+    assert_eq!(score.loss_matrix_version, "balanced-v2");
     assert_eq!(score.candidate_actions.len(), 6);
 }
 

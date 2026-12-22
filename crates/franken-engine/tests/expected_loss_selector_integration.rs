@@ -1439,7 +1439,7 @@ fn loss_matrix_version_in_score() {
     let mut sel = ExpectedLossSelector::balanced();
     let input = test_scoring_input(certain_benign());
     let score = sel.score_runtime_decision(&input).unwrap();
-    assert_eq!(score.loss_matrix_version, "balanced-v1");
+    assert_eq!(score.loss_matrix_version, "balanced-v2");
 }
 
 #[test]
@@ -1727,7 +1727,7 @@ fn enrichment_loss_matrix_clone_eq() {
 fn enrichment_loss_matrix_debug_format_contains_matrix_id() {
     let m = LossMatrix::balanced();
     let d = format!("{m:?}");
-    assert!(d.contains("balanced-v1"));
+    assert!(d.contains("balanced-v2"));
 }
 
 #[test]
@@ -1807,7 +1807,7 @@ fn enrichment_loss_matrix_json_has_matrix_id_field() {
     let v: serde_json::Value = serde_json::to_value(&m).unwrap();
     let obj = v.as_object().unwrap();
     assert!(obj.contains_key("matrix_id"));
-    assert_eq!(obj["matrix_id"].as_str().unwrap(), "balanced-v1");
+    assert_eq!(obj["matrix_id"].as_str().unwrap(), "balanced-v2");
 }
 
 // ---------------------------------------------------------------------------
@@ -2128,7 +2128,7 @@ fn enrichment_selector_serde_preserves_loss_matrix() {
     let sel = ExpectedLossSelector::new(LossMatrix::conservative());
     let json = serde_json::to_string(&sel).unwrap();
     let back: ExpectedLossSelector = serde_json::from_str(&json).unwrap();
-    assert_eq!(back.loss_matrix().matrix_id, "conservative-v1");
+    assert_eq!(back.loss_matrix().matrix_id, "conservative-v2");
 }
 
 #[test]

@@ -886,7 +886,7 @@ mod tests {
                 capability: "cap".to_string(),
                 requested_capability: "cap".to_string(),
                 scope: "scope".to_string(),
-                loss_matrix_id: "balanced-v1".to_string(),
+                loss_matrix_id: "balanced-v2".to_string(),
                 loss_matrix_hash: LossMatrix::balanced().content_hash(),
                 pricing_algorithm: CAPABILITY_LEASE_PRICING_ALGORITHM.to_string(),
                 tick: 0,
@@ -918,7 +918,7 @@ mod tests {
             capability: "network_egress".to_string(),
             requested_capability: "network_egress".to_string(),
             scope: "egress:api.example".to_string(),
-            loss_matrix_id: "balanced-v1".to_string(),
+            loss_matrix_id: "balanced-v2".to_string(),
             loss_matrix_hash: LossMatrix::balanced().content_hash(),
             pricing_algorithm: CAPABILITY_LEASE_PRICING_ALGORITHM.to_string(),
             tick: 7,
@@ -1883,7 +1883,7 @@ mod tests {
         assert_eq!(receipts[1].receipt_id, "l1#2");
         for receipt in receipts {
             assert_eq!(receipt.schema_version, CAPABILITY_LEASE_SCHEMA_VERSION);
-            assert_eq!(receipt.loss_matrix_id, "balanced-v1");
+            assert_eq!(receipt.loss_matrix_id, "balanced-v2");
             assert_eq!(
                 receipt.loss_matrix_hash,
                 LossMatrix::balanced().content_hash()
@@ -2003,7 +2003,7 @@ mod tests {
         assert_eq!(report.summaries[1].lease_id, "l2");
         assert!(report.total_spend_millionths > 0);
         assert_eq!(report.total_receipts, 1);
-        assert_eq!(report.loss_matrix_id, "balanced-v1".to_string());
+        assert_eq!(report.loss_matrix_id, "balanced-v2".to_string());
         assert_eq!(
             report.loss_matrix_hash,
             LossMatrix::balanced().content_hash()

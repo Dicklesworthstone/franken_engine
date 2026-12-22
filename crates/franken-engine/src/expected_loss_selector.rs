@@ -183,10 +183,44 @@ impl LossMatrix {
 
     /// Compute the expected loss for a single action under `posterior` (millionths).
     pub fn expected_loss(&self, action: ContainmentAction, posterior: &Posterior) -> i64 {
-        let weighted_loss_numerator = RiskState::ALL.iter().fold(0i128, |acc, state| {
-            acc + i128::from(posterior.probability(*state)) * i128::from(self.loss(action, *state))
-        });
-        saturating_i128_to_i64(weighted_loss_numerator / i128::from(MILLION))
+        saturating_i128_to_i64(self.weighted_loss(action, posterior) / i128::from(MILLION))
+    }
+
+    /// Expected loss of `action` times one million, exact. Rounding happens once,
+    /// after summing, and never before a comparison.
+    fn weighted_loss(&self, action: ContainmentAction, posterior: &Posterior) -> i128 {
+        RiskState::ALL
+            .iter()
+            .map(|state| {
+                i128::from(posterior.probability(*state)) * i128::from(self.loss(action, *state))
+            })
+            .sum()
+    }
+
+    /// The first pair of neighbouring actions, and of risk states, that could
+    /// let a riskier posterior select a weaker action.
+    ///
+    /// Compare two posteriors with the same `Unknown` mass, the second moved
+    /// towards `Malicious`. The second never selects a weaker action if, for
+    /// neighbouring actions, `loss(weaker) - loss(stronger)` never falls from
+    /// `Benign` to `Anomalous` to `Malicious` (Topkis 1978). For actions further
+    /// apart the difference is a sum of these, so blocked actions do not matter.
+    /// `policy_theorem_engine` has Z3 prove the consequence for each table.
+    pub fn monotonicity_gap(&self) -> Option<([ContainmentAction; 2], [RiskState; 2])> {
+        let states = [
+            RiskState::Benign,
+            RiskState::Anomalous,
+            RiskState::Malicious,
+        ];
+        ContainmentAction::ALL.windows(2).find_map(|actions| {
+            let advantage = |state| {
+                i128::from(self.loss(actions[0], state)) - i128::from(self.loss(actions[1], state))
+            };
+            states
+                .windows(2)
+                .find(|pair| advantage(pair[0]) > advantage(pair[1]))
+                .map(|pair| ([actions[0], actions[1]], [pair[0], pair[1]]))
+        })
     }
 
     /// Whether `ContainmentAction::Allow` is strictly expected-loss optimal at `prior`.
@@ -212,7 +246,7 @@ impl LossMatrix {
     /// or anomalous/malicious posteriors still escalate to `Challenge`/`Sandbox`/`Suspend`/`Quarantine`.
     pub fn balanced() -> Self {
         Self::new(
-            "balanced-v1",
+            "balanced-v2",
             vec![
                 // Allow
                 le(ContainmentAction::Allow, RiskState::Benign, 0),
@@ -256,8 +290,8 @@ impl LossMatrix {
                 le(
                     ContainmentAction::Quarantine,
                     RiskState::Anomalous,
-                    2_000_000,
-                ), // 2.0
+                    2_700_000,
+                ), // 2.7
                 le(ContainmentAction::Quarantine, RiskState::Malicious, 200_000), // 0.2
                 le(ContainmentAction::Quarantine, RiskState::Unknown, 7_000_000), // 7.0
             ],
@@ -271,7 +305,7 @@ impl LossMatrix {
     /// rapidly to `Challenge`/`Sandbox`/`Suspend`/`Terminate` on observed risk.
     pub fn conservative() -> Self {
         Self::new(
-            "conservative-v1",
+            "conservative-v2",
             vec![
                 // Allow: costly under anomalous/malicious states, Allow-optimal at prior
                 le(ContainmentAction::Allow, RiskState::Benign, 0),
@@ -315,7 +349,7 @@ impl LossMatrix {
                 le(
                     ContainmentAction::Quarantine,
                     RiskState::Anomalous,
-                    1_800_000,
+                    2_300_000,
                 ),
                 le(ContainmentAction::Quarantine, RiskState::Malicious, 100_000),
                 le(ContainmentAction::Quarantine, RiskState::Unknown, 6_500_000),
@@ -712,23 +746,25 @@ impl ExpectedLossSelector {
                 .collect();
         }
 
-        let mut losses = BTreeMap::new();
-        for action in &ContainmentAction::ALL {
-            let mut weighted_loss_numerator = 0i128;
-            for state in &RiskState::ALL {
-                let weighted_loss = i128::from(posterior.probability(*state))
-                    * i128::from(self.loss_matrix.loss(*action, *state));
-                weighted_loss_numerator = weighted_loss_numerator.saturating_add(weighted_loss);
-            }
-            // Divide once after summing. Dividing each state independently
-            // discards up to one micro-unit per state and systematically
-            // underprices small positive losses.
-            losses.insert(
-                *action,
-                saturating_i128_to_i64(weighted_loss_numerator / i128::from(MILLION)),
-            );
-        }
-        losses
+        self.ranked_actions(posterior).into_iter().collect()
+    }
+
+    /// Every action with its expected loss, best first; ties go to the weaker
+    /// action. The comparison uses the exact sums. Comparing the rounded losses
+    /// could turn a strict order into a tie, and a riskier posterior would then
+    /// select a weaker action.
+    fn ranked_actions(&self, posterior: &Posterior) -> Vec<(ContainmentAction, i64)> {
+        let mut ranked = ContainmentAction::ALL
+            .map(|action| (self.loss_matrix.weighted_loss(action, posterior), action));
+        ranked.sort_by_key(|(weighted, action)| (*weighted, action.severity()));
+        ranked
+            .map(|(weighted, action)| {
+                (
+                    action,
+                    saturating_i128_to_i64(weighted / i128::from(MILLION)),
+                )
+            })
+            .to_vec()
     }
 
     /// Select the optimal action (minimum expected loss).
@@ -757,21 +793,12 @@ impl ExpectedLossSelector {
             };
         }
 
-        let losses = self.expected_losses(posterior);
-
-        // Sort by (expected_loss, severity) for deterministic tie-breaking.
-        let mut ranked: Vec<(ContainmentAction, i64)> =
-            losses.iter().map(|(a, l)| (*a, *l)).collect();
-        ranked.sort_by(|a, b| {
-            a.1.cmp(&b.1)
-                .then_with(|| a.0.severity().cmp(&b.0.severity()))
-        });
-
+        let ranked = self.ranked_actions(posterior);
         let (best_action, best_loss) = ranked[0];
         let (runner_up_action, runner_up_loss) = ranked[1];
 
         let all_expected_losses: BTreeMap<String, i64> =
-            losses.iter().map(|(a, l)| (a.to_string(), *l)).collect();
+            ranked.iter().map(|(a, l)| (a.to_string(), *l)).collect();
 
         self.decisions_made = self.decisions_made.saturating_add(1);
 
@@ -809,15 +836,7 @@ impl ExpectedLossSelector {
             .expected_roi()
             .ok_or(RuntimeDecisionScoringError::ZeroAttackerCost)?;
 
-        let losses = self.expected_losses(&input.posterior);
-        let mut ranked: Vec<(ContainmentAction, i64)> = losses
-            .iter()
-            .map(|(action, loss)| (*action, *loss))
-            .collect();
-        ranked.sort_by(|a, b| {
-            a.1.cmp(&b.1)
-                .then_with(|| a.0.severity().cmp(&b.0.severity()))
-        });
+        let ranked = self.ranked_actions(&input.posterior);
 
         let candidate_actions: Vec<CandidateActionScore> = ranked
             .iter()
@@ -1920,7 +1939,7 @@ mod tests {
     fn explanation_loss_matrix_id() {
         let mut selector = ExpectedLossSelector::balanced();
         let decision = selector.select(&uncertain_posterior());
-        assert_eq!(decision.explanation.loss_matrix_id, "balanced-v1");
+        assert_eq!(decision.explanation.loss_matrix_id, "balanced-v2");
     }
 
     // -----------------------------------------------------------------------
@@ -2159,7 +2178,7 @@ mod tests {
             artifact.schema_version,
             RUNTIME_DECISION_SCORE_SCHEMA_VERSION
         );
-        assert_eq!(artifact.loss_matrix_version, "balanced-v1");
+        assert_eq!(artifact.loss_matrix_version, "balanced-v2");
         assert_eq!(
             artifact.loss_matrix_hash,
             LossMatrix::balanced().content_hash()
@@ -2532,6 +2551,93 @@ mod tests {
     // Monotonicity: higher P(malicious) never selects less-restrictive action
     // -----------------------------------------------------------------------
 
+    fn severity_at(selector: &mut ExpectedLossSelector, masses: [i64; 4]) -> u32 {
+        let [benign, anomalous, malicious, unknown] = masses;
+        selector
+            .select(&Posterior::from_millionths(
+                benign, anomalous, malicious, unknown,
+            ))
+            .action
+            .severity()
+    }
+
+    /// Both posteriors were real violations: the table made the first one
+    /// weaker, and rounding the losses before comparing them the second.
+    #[test]
+    fn a_riskier_posterior_never_gets_a_weaker_action_regressions_kbhh6_61() {
+        for (lower, higher) in [
+            ([0, 145_833, 554_167, 300_000], [0, 0, 700_000, 300_000]),
+            ([130_372, 1, 869_516, 111], [130_372, 0, 869_517, 111]),
+        ] {
+            let mut selector = ExpectedLossSelector::balanced();
+            let before = severity_at(&mut selector, lower);
+            let after = severity_at(&mut selector, higher);
+            assert!(
+                after >= before,
+                "{lower:?} -> {before}, {higher:?} -> {after}"
+            );
+        }
+    }
+
+    /// The finite condition holds for every shipped table, and the real
+    /// selector agrees on every ordered pair of a grid over all four states.
+    #[test]
+    fn every_shipped_table_is_monotone_on_an_exhaustive_grid_kbhh6_61() {
+        const STEPS: i64 = 20;
+        for matrix in [
+            LossMatrix::balanced(),
+            LossMatrix::conservative(),
+            LossMatrix::permissive(),
+        ] {
+            assert_eq!(matrix.monotonicity_gap(), None, "{}", matrix.matrix_id);
+            let mut selector = ExpectedLossSelector::new(matrix);
+            let mut pairs = 0_u32;
+            for unknown in 0..=STEPS {
+                let known = STEPS - unknown;
+                // One row per split of the known mass: (benign, malicious, severity).
+                let mut points = Vec::new();
+                for benign in 0..=known {
+                    for malicious in 0..=known - benign {
+                        let masses = [benign, known - benign - malicious, malicious, unknown]
+                            .map(|share| share * (MILLION / STEPS));
+                        points.push((benign, malicious, severity_at(&mut selector, masses)));
+                    }
+                }
+                for lower in &points {
+                    for higher in &points {
+                        if higher.0 <= lower.0 && higher.1 >= lower.1 {
+                            pairs += 1;
+                            assert!(
+                                higher.2 >= lower.2,
+                                "{}: unknown {unknown}, {lower:?} then {higher:?}",
+                                selector.loss_matrix().matrix_id
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(pairs > 50_000, "the grid compared only {pairs} pairs");
+        }
+    }
+
+    #[test]
+    fn a_table_that_breaks_the_condition_is_reported_kbhh6_61() {
+        let mut matrix = LossMatrix::balanced();
+        for entry in &mut matrix.entries {
+            if entry.action == ContainmentAction::Quarantine && entry.state == RiskState::Anomalous
+            {
+                entry.loss_millionths = 2_000_000; // the value shipped in balanced-v2
+            }
+        }
+        assert_eq!(
+            matrix.monotonicity_gap(),
+            Some((
+                [ContainmentAction::Terminate, ContainmentAction::Quarantine],
+                [RiskState::Anomalous, RiskState::Malicious],
+            ))
+        );
+    }
+
     #[test]
     fn monotonicity_increasing_malicious_never_relaxes() {
         let mut selector = ExpectedLossSelector::balanced();
@@ -2891,7 +2997,7 @@ mod tests {
         losses.insert("Quarantine".to_string(), 50_000_000);
         let explanation = DecisionExplanation {
             posterior_snapshot: certain_benign(),
-            loss_matrix_id: "balanced-v1".to_string(),
+            loss_matrix_id: "balanced-v2".to_string(),
             all_expected_losses: losses,
             margin_millionths: 50_000_000,
         };
@@ -3445,9 +3551,9 @@ mod tests {
     #[test]
     fn loss_matrix_accessor_returns_current_matrix() {
         let mut selector = ExpectedLossSelector::new(LossMatrix::balanced());
-        assert_eq!(selector.loss_matrix().matrix_id, "balanced-v1");
+        assert_eq!(selector.loss_matrix().matrix_id, "balanced-v2");
         selector.set_loss_matrix(LossMatrix::conservative());
-        assert_eq!(selector.loss_matrix().matrix_id, "conservative-v1");
+        assert_eq!(selector.loss_matrix().matrix_id, "conservative-v2");
         selector.set_loss_matrix(LossMatrix::permissive());
         assert_eq!(selector.loss_matrix().matrix_id, "permissive-v1");
     }
@@ -3927,7 +4033,7 @@ mod tests {
             };
 
             // The former breadth-only update reproduced the reported
-            // balanced-v1 Challenge at loss 3_158_477 for a benign run with
+            // balanced-v2 Challenge at loss 3_158_477 for a benign run with
             // six grants. More runs or grants must not manufacture evidence.
             for breadth in [6, 11, u32::MAX, 6] {
                 evidence.distinct_capabilities = breadth;

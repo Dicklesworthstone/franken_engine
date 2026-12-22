@@ -120,7 +120,7 @@ fn empty_trace() -> IncidentTrace {
             start_timestamp_ns: 0,
             end_timestamp_ns: 0,
             initial_prior: Posterior::default_prior(),
-            loss_matrix_id: "balanced-v1".to_string(),
+            loss_matrix_id: "balanced-v2".to_string(),
             annotations: BTreeMap::new(),
         },
         telemetry_log: Vec::new(),

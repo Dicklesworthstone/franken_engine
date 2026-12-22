@@ -1481,7 +1481,7 @@ mod tests {
                 start_timestamp_ns: 0,
                 end_timestamp_ns: 0,
                 initial_prior: Posterior::default_prior(),
-                loss_matrix_id: "balanced-v1".to_string(),
+                loss_matrix_id: "balanced-v2".to_string(),
                 annotations: BTreeMap::new(),
             },
             telemetry_log: Vec::new(),
@@ -1771,7 +1771,7 @@ mod tests {
         let mut trace = build_trace(vec![benign_evidence()]);
         trace.metadata.trace_id = " \t ".to_string();
         trace.metadata.extension_id = "\n".to_string();
-        trace.metadata.loss_matrix_id = "conservative-v1".to_string();
+        trace.metadata.loss_matrix_id = "conservative-v2".to_string();
         trace.metadata.start_timestamp_ns = 20;
         trace.metadata.end_timestamp_ns = 10;
 
@@ -1780,8 +1780,8 @@ mod tests {
         assert!(errors.contains(&TraceValidationError::InvalidExtensionId));
         assert!(
             errors.contains(&TraceValidationError::LossMatrixIdMismatch {
-                declared: "conservative-v1".to_string(),
-                actual: "balanced-v1".to_string(),
+                declared: "conservative-v2".to_string(),
+                actual: "balanced-v2".to_string(),
             })
         );
         assert!(errors.contains(&TraceValidationError::InvalidTimeRange {
@@ -2476,7 +2476,7 @@ mod tests {
                 start_timestamp_ns: 0,
                 end_timestamp_ns: 0,
                 initial_prior: Posterior::default_prior(),
-                loss_matrix_id: "balanced-v1".to_string(),
+                loss_matrix_id: "balanced-v2".to_string(),
                 annotations: BTreeMap::new(),
             },
             telemetry_log: Vec::new(),

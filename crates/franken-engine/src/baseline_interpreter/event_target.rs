@@ -1428,12 +1428,13 @@ impl InterpreterCore {
         }
         self.start_event_dispatch(event, &target)?;
         let pins = self.gc_pin_network_values([Value::Object(event)]);
-        let result = self.invoke_inline_method_call_with_argument_label(
+        let result = self.invoke_callback(
             module,
             callback,
             Value::Undefined,
             [Value::Object(event)],
             (label != Label::Public).then_some(label),
+            CallbackResult::Unused,
         );
         self.gc_unpin_network_values(pins);
         self.end_event_dispatch(event)?;
@@ -1620,12 +1621,13 @@ impl InterpreterCore {
                     .cloned()
                     .unwrap_or(Label::Public)
                     .join(&dispatch_label);
-                let outcome = self.invoke_inline_method_call_with_argument_label(
+                let outcome = self.invoke_callback(
                     Some(module),
                     handler,
                     target_value.clone(),
                     vec![event_value.clone()],
                     (listener_label != Label::Public).then_some(listener_label),
+                    CallbackResult::Unused,
                 );
                 self.event_listener_outcome(outcome, &mut first_error)?;
             }
@@ -1676,12 +1678,13 @@ impl InterpreterCore {
                 .join(&dispatch_label);
             let callback = self.record_slot(record, "callback");
             let outcome = if callback.is_callable() {
-                self.invoke_inline_method_call_with_argument_label(
+                self.invoke_callback(
                     Some(module),
                     callback,
                     target_value.clone(),
                     vec![event_value.clone()],
                     (listener_label != Label::Public).then_some(listener_label),
+                    CallbackResult::Unused,
                 )
             } else {
                 let handle_key = RuntimePropertyKey::String(JsString::from("handleEvent"));
@@ -1695,14 +1698,14 @@ impl InterpreterCore {
                     cb_label = cb_label.join(&get_label);
                 }
                 match handle_event {
-                    Ok(handle_event) if handle_event.is_callable() => self
-                        .invoke_inline_method_call_with_argument_label(
-                            Some(module),
-                            handle_event,
-                            callback,
-                            vec![event_value.clone()],
-                            (cb_label != Label::Public).then_some(cb_label),
-                        ),
+                    Ok(handle_event) if handle_event.is_callable() => self.invoke_callback(
+                        Some(module),
+                        handle_event,
+                        callback,
+                        vec![event_value.clone()],
+                        (cb_label != Label::Public).then_some(cb_label),
+                        CallbackResult::Unused,
+                    ),
                     Ok(_) => Ok((Value::Undefined, Label::Public)),
                     Err(error) => Err(error),
                 }

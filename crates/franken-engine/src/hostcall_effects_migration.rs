@@ -1673,6 +1673,34 @@ pub fn create_handler_stack_for_granted_capabilities(
     stack
 }
 
+fn split_request_url(url: &str) -> (&str, &str, bool) {
+    let (rest, use_tls) = match url.strip_prefix("https://") {
+        Some(rest) => (rest, true),
+        None => (url.strip_prefix("http://").unwrap_or(url), false),
+    };
+    match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..], use_tls),
+        None => (rest, "/", use_tls),
+    }
+}
+
+fn authority_endpoint(authority: &str, use_tls: bool) -> String {
+    if authority.contains(':') {
+        authority.to_string()
+    } else if use_tls {
+        format!("{authority}:443")
+    } else {
+        format!("{authority}:80")
+    }
+}
+
+/// Where a request for `url` connects, and whether it uses TLS.
+#[must_use]
+pub(crate) fn network_destination(url: &str) -> (String, bool) {
+    let (authority, _, use_tls) = split_request_url(url);
+    (authority_endpoint(authority, use_tls), use_tls)
+}
+
 /// Convert a legacy hostcall tag to an appropriate Effect.
 ///
 /// This function provides compatibility with the existing hostcall dispatch system
@@ -1699,21 +1727,8 @@ fn http_request_to_wire(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> (String, Vec<u8>, bool) {
-    let (rest, use_tls) = match url.strip_prefix("https://") {
-        Some(rest) => (rest, true),
-        None => (url.strip_prefix("http://").unwrap_or(url), false),
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let endpoint = if authority.contains(':') {
-        authority.to_string()
-    } else if use_tls {
-        format!("{authority}:443")
-    } else {
-        format!("{authority}:80")
-    };
+    let (authority, path, use_tls) = split_request_url(url);
+    let endpoint = authority_endpoint(authority, use_tls);
     let request_target = if path.is_empty() { "/" } else { path };
     let mut request = format!("{method} {request_target} HTTP/1.1\r\nHost: {authority}\r\n");
     for (name, value) in headers {

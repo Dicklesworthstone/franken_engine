@@ -11,7 +11,8 @@
 //!
 //! - No default: a branch, choosing a callee, choosing the object or key of a
 //!   write, a loop count, and a builtin that changes state. These always raise.
-//! - Default "no fault": raise when the instruction throws.
+//! - Default "no fault": raise when the instruction throws, when a promise is
+//!   rejected and when a request gets no answer.
 //! - Default "no guest code": raise when native code enters a getter, trap,
 //!   conversion method, iterator method or callback.
 //! - Everything else labels its result with the join of its inputs.
@@ -518,6 +519,14 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         // The key decides the size and order of the collection, and the event
         // name decides which listeners run.
         K::MapSet | K::EmitterEmit => BuiltinUse::Stores(1),
+        // The event name and the function decide what runs later. What the
+        // emitter has received so far decides nothing.
+        K::EmitterOn
+        | K::EmitterOnce
+        | K::EmitterPrependListener
+        | K::EmitterPrependOnceListener
+        | K::EmitterOff
+        | K::EmitterRemoveAllListeners => BuiltinUse::Stores(2),
         K::StringCharAt
         | K::StringCharCodeAt
         | K::StringAt
@@ -695,6 +704,19 @@ fn hostcall_keeps_callback_result(tag: &str) -> bool {
     )
 }
 
+/// What native code does with the value a callback returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallbackResult {
+    /// The builtin or operator that is running says. Outside of one, the value
+    /// decides something.
+    ByInstruction,
+    /// Nothing, or it hands the value on with its label.
+    Unused,
+    /// It settles a promise, which keeps the label. Only another promise or a
+    /// thenable changes when that happens.
+    Settles,
+}
+
 /// What the current instruction runs.
 enum Running<'a> {
     Guest,
@@ -732,6 +754,18 @@ fn operator_decides_on_callback(instruction: &Ir3Instruction) -> bool {
             | I::ImportModule { .. }
             | I::Yield { .. }
     )
+}
+
+/// A host call that answers through a promise returns the promise whatever the
+/// host says. The answer labels the settlement, so the promise itself carries
+/// only the labels of the request.
+pub(super) fn answers_through_promise(tag: &str, result: &Value) -> bool {
+    let tag = tag
+        .strip_prefix(APPLY_HOSTCALL_TARGET_PREFIX)
+        .unwrap_or(tag);
+    matches!(result, Value::Promise(_))
+        && hostcall_registry_row(tag)
+            .is_some_and(|row| row.dispatch == HostcallDispatchBinding::HostIo)
 }
 
 fn higher<'a>(current: Option<&'a Label>, next: &'a Label) -> Option<&'a Label> {
@@ -1101,10 +1135,60 @@ impl InterpreterCore {
         true
     }
 
-    fn raise_for_operands(&mut self, module: &Ir3Module) -> Result<(), InterpreterError> {
+    /// The highest label anywhere inside the operands of the current
+    /// instruction. A builtin that walks them (`JSON.stringify`, `join`) can
+    /// throw or enter guest code because of what it finds there.
+    fn active_contents_label(
+        &self,
+        module: &Ir3Module,
+    ) -> Result<Option<&Label>, InterpreterError> {
+        let Some(instruction) = module.instructions.get(self.ip) else {
+            return Ok(None);
+        };
+        let none = RegRange { start: 0, count: 0 };
+        let (single, args) = match operand_use(instruction) {
+            OperandUse::Registers {
+                steers: [a, b],
+                feeds: [c, d, e],
+            } => ([a, b, c, d, e], none),
+            OperandUse::Arguments(args)
+            | OperandUse::HostCall { args, .. }
+            | OperandUse::Construct { args, .. } => ([None; 5], args),
+            OperandUse::Settle(object) | OperandUse::Store { object, .. } => {
+                ([Some(object), None, None, None, None], none)
+            }
+            OperandUse::Call { receiver, args, .. } => ([receiver, None, None, None, None], args),
+        };
+        let mut label = None;
+        let mut visited = BTreeSet::new();
+        for register in single
+            .into_iter()
+            .flatten()
+            .chain((0..args.count).filter_map(|offset| args.start.checked_add(offset)))
+        {
+            if let Some(found) =
+                self.process_dynamic_value_label_ref(self.read_reg_ref(register)?, &mut visited)
+            {
+                label = higher(label, found);
+            }
+        }
+        Ok(label)
+    }
+
+    fn raise_for_operands(
+        &mut self,
+        module: &Ir3Module,
+        contents: bool,
+    ) -> Result<(), InterpreterError> {
         let mut label = self.active_operand_label(module)?;
         if let Some(pending) = &self.pending_hostcall_result_label {
             label = higher(label, pending);
+        }
+        if contents
+            && self.dynamic_labels_may_exceed(&self.run_label)
+            && let Some(inside) = self.active_contents_label(module)?
+        {
+            label = higher(label, inside);
         }
         match label.cloned() {
             Some(label) => self.raise_run_label(&label),
@@ -1136,7 +1220,14 @@ impl InterpreterCore {
             // The guest cannot observe it: the run ends here.
             return Ok(());
         }
-        self.raise_for_operands(module)
+        // Reading or calling a public member of an object says nothing about
+        // the labelled values next to it. Builtins and conversions look inside.
+        let looks_inside = match self.running(module)? {
+            Running::Guest | Running::Unknown => false,
+            Running::Builtin(_) | Running::HostCall(_) => true,
+            Running::Operator(instruction) => self.operator_looks_inside(instruction)?,
+        };
+        self.raise_for_operands(module, looks_inside)
     }
 
     /// Native code is about to run a function while it works on labelled
@@ -1155,10 +1246,69 @@ impl InterpreterCore {
         {
             return Ok(());
         }
-        if matches!(self.running(module)?, Running::Guest) {
-            return Ok(());
+        // A callback the program handed over runs whatever the operands hold.
+        // A `toJSON`, conversion or iterator method was found inside them. An
+        // emitter's listeners were counted when they were added.
+        let found_inside = match self.running(module)? {
+            Running::Guest => return Ok(()),
+            Running::Unknown => false,
+            Running::Builtin(builtin) => {
+                builtin.kind != BuiltinFunctionKind::EmitterEmit
+                    && !self.is_direct_argument(module, entered)?
+            }
+            Running::HostCall(_) => !self.is_direct_argument(module, entered)?,
+            Running::Operator(instruction) => self.operator_looks_inside(instruction)?,
+        };
+        self.raise_for_operands(module, found_inside)
+    }
+
+    /// Converting or iterating an object runs or fails on what it holds, and
+    /// so does any use of a Proxy, through its handler. Another property
+    /// access uses the object and the key alone: a getter was counted when it
+    /// was defined.
+    fn operator_looks_inside(
+        &self,
+        instruction: &Ir3Instruction,
+    ) -> Result<bool, InterpreterError> {
+        use Ir3Instruction as I;
+        let object = match *instruction {
+            I::GetProperty { obj, .. }
+            | I::GetPropertyStatic { obj, .. }
+            | I::SetProperty { obj, .. }
+            | I::SetPropertySloppy { obj, .. }
+            | I::SetPropertyStatic { obj, .. }
+            | I::SetPropertySloppyStatic { obj, .. }
+            | I::DeleteProperty { obj, .. }
+            | I::InOp { rhs: obj, .. } => obj,
+            _ => return Ok(true),
+        };
+        match self.read_reg_ref(object)? {
+            Value::Object(id) => Ok(self.proxy_record(*id)?.is_some()),
+            _ => Ok(false),
         }
-        self.raise_for_operands(module)
+    }
+
+    /// Whether the current call passes this function itself as an argument.
+    fn is_direct_argument(
+        &self,
+        module: &Ir3Module,
+        entered: &Value,
+    ) -> Result<bool, InterpreterError> {
+        let Some(instruction) = module.instructions.get(self.ip) else {
+            return Ok(false);
+        };
+        let args = match operand_use(instruction) {
+            OperandUse::HostCall { args, .. }
+            | OperandUse::Call { args, .. }
+            | OperandUse::Construct { args, .. } => args,
+            _ => return Ok(false),
+        };
+        for register in (0..args.count).filter_map(|offset| args.start.checked_add(offset)) {
+            if self.read_reg_ref(register)? == entered {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Guest code returned a labelled value to native code that decides
@@ -1168,17 +1318,19 @@ impl InterpreterCore {
         module: &Ir3Module,
         value: &Value,
         label: &Label,
+        result: CallbackResult,
     ) -> Result<(), InterpreterError> {
-        if *label <= self.run_label {
+        if *label <= self.run_label || result == CallbackResult::Unused {
             return Ok(());
         }
-        let decides = match self.running(module)? {
-            Running::Guest => false,
-            Running::Builtin(builtin) => !builtin_keeps_callback_result(&builtin),
-            Running::HostCall(tag) => !hostcall_keeps_callback_result(tag),
-            Running::Operator(instruction) => operator_decides_on_callback(instruction),
-            Running::Unknown => true,
-        };
+        let decides = result != CallbackResult::Settles
+            && match self.running(module)? {
+                Running::Guest => false,
+                Running::Builtin(builtin) => !builtin_keeps_callback_result(&builtin),
+                Running::HostCall(tag) => !hostcall_keeps_callback_result(tag),
+                Running::Operator(instruction) => operator_decides_on_callback(instruction),
+                Running::Unknown => true,
+            };
         if decides || self.may_settle_later(value) {
             self.raise_run_label(label)?;
         }

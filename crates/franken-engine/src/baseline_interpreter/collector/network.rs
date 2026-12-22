@@ -62,7 +62,11 @@ impl PendingHttpTask {
                 visit(Value::Object(*request));
                 visit(Value::Object(*message));
             }
-            Self::DeliverExternalResponse { request, response } => {
+            Self::DeliverExternalResponse {
+                request,
+                response,
+                label: _,
+            } => {
                 visit(Value::Object(*request));
                 if let Some(response) = response {
                     visit(Value::Object(*response));

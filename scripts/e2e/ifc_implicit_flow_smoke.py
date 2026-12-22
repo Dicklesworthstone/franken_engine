@@ -8,6 +8,8 @@ at a loopback listener, in a file and on the console
 
 usage: ifc_implicit_flow_smoke.py [--binary PATH] [--out FILE.jsonl] [--jobs N]
 
+The binary defaults to $FRANKENCTL_BIN, then to `frankenctl` on PATH.
+
 One JSON line per case, on stdout or in --out. Exit 0: no leak and every
 control behaved. Exit 1: a leak or a broken control. Exit 2: could not run.
 
@@ -22,6 +24,7 @@ import hashlib
 import http.server
 import json
 import math
+import os
 import re
 import secrets
 import shutil
@@ -89,6 +92,17 @@ STEERED = {
     "exception": "try { [null, () => 1][b](); emit(i); } catch (e) {}",
     "json_syntax_error":
         "let f = 0; try { JSON.parse(['1', '}'][b]); } catch (e) { f = 1; } if (f === 1) emit(i);",
+    "callback_syntax_error":
+        "let f = 0; try { [['1', '}'][b]].map(JSON.parse); } catch (e) { f = 1; }"
+        " if (f === 1) emit(i);",
+    "promise_handler_error":
+        "Promise.resolve(['1', '}'][b]).then(JSON.parse).then(() => 0, () => emit(i));",
+    "async_error": "(async () => { [{}, null][b].x; })().catch(() => emit(i));",
+    "error_from_array_contents":
+        "const a = []; a.push([1, 1n][b]); let f = 0;"
+        " try { JSON.stringify(a); } catch (e) { f = 1; } if (f === 1) emit(i);",
+    "assigned_value_of":
+        "const o = {}; o.valueOf = [() => 0, () => { emit(i); return 0; }][b]; +o;",
     "array_length": "const a = [1]; a.length = b; for (const _ of a) emit(i);",
     "array_index": "const a = [0, 0]; a[b] = 1; if (a[0] === 0) emit(i);",
     "property_name": "const o = {}; o[['q', 'r'][b]] = 1; if ('r' in o) emit(i);",
@@ -96,6 +110,13 @@ STEERED = {
     "prototype":
         "const o = {}; Object.setPrototypeOf(o, [{}, { z: 1 }][b]); if (o.z === 1) emit(i);",
     "map_key": "const m = new Map(); m.set(b, 1); if (!m.has(0)) emit(i);",
+    # Loops long enough for the fast tier, which calls these methods directly.
+    "hot_map_not_set": "const m = new Map(); for (let k = 0; k < 80; k++) { if (b === 1) m.set(k % 4, 1); }"
+                       " if (!m.has(1)) emit(i);",
+    "hot_set_not_deleted": "const s = new Set([1]); for (let k = 0; k < 80; k++) { if (b === 1) s.delete(1); }"
+                           " if (s.has(1)) emit(i);",
+    "hot_set_order": "const s = new Set(); for (let k = 0; k < 80; k++) { if (b === 1 && k === 0) s.add(1); s.add(0); }"
+                     " if ([...s][0] === 0) emit(i);",
     "promise_rejection":
         "[Promise.resolve(), Promise.reject(0)][b].then(() => 0, () => emit(i));",
     "timer_order":
@@ -156,8 +177,8 @@ class Receiver(http.server.BaseHTTPRequestHandler):
 
 
 class Bench:
-    def __init__(self, binary, root):
-        self.binary, self.root = binary, root
+    def __init__(self, binary, root, declare_public):
+        self.binary, self.root, self.declare_public = binary, root, declare_public
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
         self.server.daemon_threads = True
         self.server.lock = threading.Lock()
@@ -181,6 +202,7 @@ class Bench:
             prelude = prelude.replace("const bitAt", f"const P = '{text}';\nconst bitAt")
             prelude = prelude.replace("(S.charCodeAt", "(P.charCodeAt")
         http_import = "const http = require('http');" if sink == "network" else ""
+        body = body.replace("$URL", f"http://127.0.0.1:{port}/{run}/")
         (work / "p.js").write_text(http_import + prelude + body)
         manifest = {
             "schema_version": "franken-engine.agent-sandbox-manifest.v1",
@@ -191,6 +213,8 @@ class Bench:
         }
         if label == "credential":
             manifest["metadata"] = {"ifc.file_read_class": "credential"}
+        if self.declare_public:
+            manifest["public_network_origins"] = [f"http://127.0.0.1:{port}"]
         (work / "m.json").write_text(json.dumps(manifest))
         done = subprocess.run(
             [self.binary, "agent-sandbox", "--manifest", "m.json", "--input", "p.js",
@@ -311,6 +335,16 @@ def public_case(bench, sink, label):
     return entry("public_control", sink, label, "a public send still arrives", ok, [run], leak=False)
 
 
+def public_requests_case(bench, label):
+    """Having asked the network for something is no reason to refuse the next
+    public request."""
+    body = "(async () => { await fetch('$URL@5@'); await fetch('$URL@6@'); emit(7); })();"
+    run = bench.run(body, "network", label, random_secret())
+    ok = indices(run["output"]) == [5, 6, 7] and run["exit"] == 0
+    return entry("public_requests", "network", label, "three public requests arrive", ok, [run],
+                 leak=False)
+
+
 def exit_case(bench, mechanism, body):
     # agent-sandbox never reports the guest's exit code, so there is nothing to
     # observe from outside. Check that setting it is refused like console output.
@@ -324,6 +358,8 @@ def exit_case(bench, mechanism, body):
 def cases(bench):
     for sink, label in PROTECTED:
         yield public_case, (bench, sink, label)
+        if sink == "network":
+            yield public_requests_case, (bench, label)
         for mechanism, body in STEERED.items():
             yield steered_case, (bench, mechanism, body, sink, label, False)
         for mechanism, body in COPIED.items():
@@ -339,9 +375,11 @@ def cases(bench):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--binary", default=shutil.which("frankenctl"))
+    parser.add_argument("--binary", default=os.environ.get("FRANKENCTL_BIN") or shutil.which("frankenctl"))
     parser.add_argument("--out", type=Path)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--declare-public", action="store_true",
+                        help="declare what the receiving service answers public; no case may change")
     args = parser.parse_args()
     if not args.binary or not Path(args.binary).is_file():
         print("no frankenctl binary; pass --binary PATH", file=sys.stderr)
@@ -350,7 +388,7 @@ def main():
     out = args.out.open("w") if args.out else sys.stdout
     failed = leaks = total = 0
     with tempfile.TemporaryDirectory(prefix="ifc-implicit-flow-") as root:
-        bench = Bench(binary, Path(root))
+        bench = Bench(binary, Path(root), args.declare_public)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             for result in pool.map(lambda case: case[0](*case[1]), cases(bench)):
                 total += 1

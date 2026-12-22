@@ -390,6 +390,87 @@ impl ProtectedFileClass {
     }
 }
 
+/// Origins whose answers the operator declared public, so that a program may let
+/// one answer decide its next request (kbhh6.71). Anything else the network
+/// answers stays `Internal`.
+///
+/// A name counts only over `https`, where the certificate proves who answered.
+/// Over `http` only a numeric address counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PublicNetworkOrigins(std::collections::BTreeSet<String>);
+
+impl PublicNetworkOrigins {
+    const METADATA_KEY: &'static str = "ifc.public_network_origins";
+
+    pub(crate) fn new(origins: &[String]) -> Result<Self, String> {
+        for origin in origins {
+            Self::check(origin)
+                .map_err(|detail| format!("public_network_origins: `{origin}` {detail}"))?;
+        }
+        Ok(Self(origins.iter().cloned().collect()))
+    }
+
+    fn check(origin: &str) -> Result<(), String> {
+        let url = url::Url::parse(origin).map_err(|error| format!("is not a URL: {error}"))?;
+        let canonical = url.origin().ascii_serialization();
+        if canonical != origin {
+            return Err(format!("must be written as an origin: `{canonical}`"));
+        }
+        match (url.scheme(), url.host()) {
+            ("https", Some(_)) | ("http", Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) => Ok(()),
+            ("http", _) => Err(
+                "is a name over http, and nothing proves who answers for it. Use https or the \
+                 numeric address"
+                    .to_string(),
+            ),
+            _ => Err("must be an https or http origin".to_string()),
+        }
+    }
+
+    /// Numeric destinations, which an allowlist can be checked against.
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = (&str, std::net::SocketAddr)> {
+        self.0.iter().filter_map(|origin| {
+            let (endpoint, _) = crate::hostcall_effects_migration::network_destination(origin);
+            Some((origin.as_str(), endpoint.parse().ok()?))
+        })
+    }
+
+    /// Whether a request for `url` connects to a declared origin.
+    pub(crate) fn covers(&self, url: &str) -> bool {
+        use crate::hostcall_effects_migration::network_destination;
+        let destination = network_destination(url);
+        self.0
+            .iter()
+            .any(|origin| network_destination(origin) == destination)
+    }
+
+    /// Replace whatever `metadata` says with the operator's declaration.
+    pub(crate) fn publish(
+        origins: Option<&Self>,
+        metadata: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        metadata.remove(Self::METADATA_KEY);
+        if let Some(origins) = origins {
+            let joined = origins.0.iter().cloned().collect::<Vec<_>>().join(",");
+            metadata.insert(Self::METADATA_KEY.to_string(), joined);
+        }
+    }
+
+    /// Read the declaration back from signed package metadata.
+    pub(crate) fn from_metadata(
+        metadata: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Option<Self>, String> {
+        metadata
+            .get(Self::METADATA_KEY)
+            .map(|joined| {
+                let origins: Vec<String> = joined.split(',').map(str::to_string).collect();
+                Self::new(&origins)
+            })
+            .transpose()
+    }
+}
+
 /// Source classification for IR2 label assignment.
 ///
 /// Each IR2 node's data label is determined by its source:

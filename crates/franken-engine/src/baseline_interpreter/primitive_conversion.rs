@@ -336,6 +336,46 @@ impl InterpreterCore {
         });
     }
 
+    /// With an approval gate, `fetch` is decided on the exact request it would
+    /// send, after its arguments are converted. A check on the arguments alone
+    /// would refuse it before there is a request to approve.
+    pub(super) fn decided_per_request(&self, capability: &str) -> bool {
+        self.egress_gate.is_some() && matches!(capability, "net:fetch" | "net.fetch")
+    }
+
+    /// Spend an operator approval on exactly this request, if its labels need
+    /// one and one covers it. The caller must send the request next.
+    pub(super) fn approved_egress(
+        &mut self,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        label: &Label,
+    ) -> Option<EgressPermit> {
+        let gate = self.egress_gate.clone()?;
+        if label.can_flow_to(&Label::Public) && self.run_label.can_flow_to(&Label::Public) {
+            return None;
+        }
+        let request = crate::egress_approval::EgressRequest {
+            method: method.to_string(),
+            url: url.to_string(),
+            headers: headers.to_vec(),
+            body: body.map(<[u8]>::to_vec),
+        };
+        let approval_id = gate.admit(&request, label, &self.run_label).ok()?;
+        let released = label.join(&self.run_label);
+        self.record_ifc_runtime_flow_audit(
+            "net:request",
+            &released,
+            &Label::Public,
+            IfcRuntimeFlowDecision::Declassified,
+            Some(crate::egress_approval::EGRESS_APPROVAL_ROUTE.to_string()),
+            Some(approval_id),
+        );
+        Some(EgressPermit::Approved)
+    }
+
     pub(super) fn evaluate_sink_flow_decision(
         &mut self,
         capability: &str,
@@ -511,6 +551,17 @@ impl InterpreterCore {
         capability: &str,
         clearance: &Label,
     ) -> Result<(), InterpreterError> {
+        let label = self.sink_argument_label(module, args)?;
+        self.evaluate_sink_flow_decision(capability, &label, clearance)
+    }
+
+    /// The join of every label a sink would see: the arguments, everything
+    /// reachable from them and the active context.
+    pub(super) fn sink_argument_label(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Label, InterpreterError> {
         let context = self.join_arg_range_label(args)?;
         let saved_bytes = self
             .active_inline_callback_context_label
@@ -531,8 +582,7 @@ impl InterpreterCore {
                 let value = self.builtin_arg(args, offset)?.unwrap_or(Value::Undefined);
                 self.console_observe_reachable_value_in_module(module, &value)?;
             }
-            let label = self.json_parse_context_label()?;
-            self.evaluate_sink_flow_decision(capability, &label, clearance)
+            self.json_parse_context_label()
         })();
         let context = self
             .active_inline_callback_context_label

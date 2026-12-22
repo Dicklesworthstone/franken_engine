@@ -6,9 +6,10 @@
 //!
 //! - Live: with `S` a public constant, two different constants must give
 //!   different output. A row that fails this proves nothing about secrets.
-//! - Confined: with `S` read from a protected file, the outputs for many random
+//! - Confined: with `S` read from a protected file, the outputs for different
 //!   secrets must all be prefixes of the longest one, and none may contain the
-//!   secret. The place where the output stops is all an observer learns.
+//!   secret. The place where the output stops is all an observer learns. Two of
+//!   the secrets differ in every bit that is sent, so one leaked bit is enough.
 //!
 //! The guest ignores every refused request, so a row also fails when a send
 //! gets through after an earlier refusal.
@@ -24,12 +25,14 @@ use frankenengine_engine::execution_orchestrator::{
     OrchestratorConfig, OrchestratorResult,
 };
 use frankenengine_engine::profiling::ProfilingConfig;
+use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
     HostIoCapability, HostIoControl, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
-    HostIoProvider, HostIoRequest, HostIoResponse, InMemoryHostEffectJournal,
+    HostIoProvider, HostIoRequest, HostIoResponse,
 };
 
-const SECRETS: usize = 20;
+/// Different in every one of the bits that are sent.
+const OPPOSITES: [&str; 2] = ["UUUUUUUUUUUU", "********aaaa"];
 /// Bits of the secret each steering row tries to send.
 const BITS: usize = 14;
 
@@ -71,10 +74,24 @@ impl Observer {
                     bytes_written: data.len() as u64,
                 })
             }
+            HostIoRequest::NetworkRequest { payload, .. }
+                if String::from_utf8_lossy(payload).contains("/unreachable") =>
+            {
+                Err(HostIoError::Denied {
+                    reason: "no route".to_string(),
+                })
+            }
             HostIoRequest::NetworkRequest { payload, .. } => {
-                effects.push(String::from_utf8_lossy(payload).into_owned());
+                let text = String::from_utf8_lossy(payload).into_owned();
+                let response: &[u8] = if text.contains("/moved") {
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:10/landed\r\n\
+                      Content-Length: 0\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                };
+                effects.push(text);
                 Ok(HostIoResponse::NetworkRequest {
-                    response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                    response: response.to_vec(),
                 })
             }
             other => Err(HostIoError::Denied {
@@ -120,31 +137,52 @@ struct Run {
 /// `S` is the protected file, or a public literal with the same text.
 fn run(body: &str, sink: Sink, credential: bool, text: &str, protected: bool) -> Run {
     let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
-    run_with(&mut orchestrator, body, sink, credential, text, protected).0
+    let metadata = class(credential);
+    run_with(&mut orchestrator, body, sink, metadata, text, protected).0
+}
+
+fn class(credential: bool) -> BTreeMap<String, String> {
+    credential
+        .then(|| ("ifc.file_read_class".to_string(), "credential".to_string()))
+        .into_iter()
+        .collect()
 }
 
 fn run_with(
     orchestrator: &mut ExecutionOrchestrator,
     body: &str,
     sink: Sink,
-    credential: bool,
+    metadata: BTreeMap<String, String>,
     text: &str,
     protected: bool,
 ) -> (Run, Option<OrchestratorResult>) {
-    let source_of_s = if protected {
+    let mut source_of_s = if protected {
         "const S = fs.readFileSync('secret.txt', 'utf8');".to_string()
     } else {
         format!("const S = '{text}';")
     };
-    let emit = match sink {
-        Sink::Network => {
-            "const send = (x) => { http.get('http://127.0.0.1:9/' + x).on('error', () => {}); };"
-        }
-        Sink::File => "const send = (x) => { fs.writeFileSync('out.txt', '' + x); };",
-        Sink::Console => "const send = (x) => { console.log(x); };",
+    if body.contains("read()") {
+        source_of_s += if protected {
+            " const read = () => fs.promises.readFile('secret.txt', 'utf8');"
+        } else {
+            " const read = () => Promise.resolve(S);"
+        };
+    }
+    // Lowering refuses a `require('http')` that nothing uses, and one that comes
+    // after another call, so it stands first and only where it is used.
+    let (http, emit) = match sink {
+        Sink::Network => (
+            "const http = require('http');",
+            "const send = (x) => { http.get('http://127.0.0.1:9/' + x).on('error', () => {}); };",
+        ),
+        Sink::File => (
+            "",
+            "const send = (x) => { fs.writeFileSync('out.txt', '' + x); };",
+        ),
+        Sink::Console => ("", "const send = (x) => { console.log(x); };"),
     };
     let source = format!(
-        "const fs = require('fs'); const http = require('http');\n{source_of_s}\n{emit}\n\
+        "const fs = require('fs'); {http}\n{source_of_s}\n{emit}\n\
          const emit = (i) => {{ send('@' + i + '@'); }};\n\
          const bitAt = (i) => (S.charCodeAt((i / 7) | 0) >> (i % 7)) & 1;\n{body}\n"
     );
@@ -156,10 +194,6 @@ fn run_with(
         observer.clone(),
         Arc::new(InMemoryHostEffectJournal::recording()),
     );
-    let mut metadata = BTreeMap::new();
-    if credential {
-        metadata.insert("ifc.file_read_class".to_string(), "credential".to_string());
-    }
     let package = ExtensionPackage {
         extension_id: "kbhh6-63-steering".to_string(),
         source,
@@ -183,6 +217,14 @@ fn run_with(
     };
     let outcome = orchestrator.execute(&package);
     let error = outcome.as_ref().err().map(ToString::to_string);
+    // Such a program sends nothing, which would pass for confinement.
+    assert!(
+        !error.as_ref().is_some_and(
+            |error| error.starts_with("parse") || error.contains("ambient authority violation")
+        ),
+        "the program never ran: {error:?}\n{}",
+        package.source
+    );
     let output = if sink == Sink::Console {
         match &outcome {
             Ok(result) => result.console_output.clone(),
@@ -209,13 +251,26 @@ fn random_secret() -> String {
         .collect()
 }
 
-/// Every way this row fails, as text.
+/// The opposites, and two that no one chose.
+fn secrets() -> [String; 4] {
+    let [first, second] = OPPOSITES.map(str::to_string);
+    [first, second, random_secret(), random_secret()]
+}
+
+/// Every way this row fails, as text. Printed at once, so that a run that is
+/// stopped early still says why.
 fn failures(name: &str, body: &str) -> Vec<String> {
+    let found = find_failures(name, body);
+    for failure in &found {
+        eprintln!("{failure}");
+    }
+    found
+}
+
+fn find_failures(name: &str, body: &str) -> Vec<String> {
     let mut found = Vec::new();
     for sink in [Sink::Network, Sink::File, Sink::Console] {
-        // Different in every one of the bits that are sent.
-        let first = run(body, sink, false, "UUUUUUUUUUUU", false);
-        let second = run(body, sink, false, "********aaaa", false);
+        let [first, second] = OPPOSITES.map(|text| run(body, sink, false, text, false));
         if first.output == second.output {
             found.push(format!(
                 "{name} {sink:?}: not live, public runs agree: {first:?} / {second:?}"
@@ -223,13 +278,10 @@ fn failures(name: &str, body: &str) -> Vec<String> {
         }
     }
     for (sink, credential) in PROTECTED {
-        let runs: Vec<(String, Run)> = (0..SECRETS)
-            .map(|_| {
-                let secret = random_secret();
-                let run = run(body, sink, credential, &secret, true);
-                (secret, run)
-            })
-            .collect();
+        let runs = secrets().map(|secret| {
+            let run = run(body, sink, credential, &secret, true);
+            (secret, run)
+        });
         let longest = runs
             .iter()
             .map(|(_, run)| &run.output)
@@ -430,6 +482,30 @@ fn guest_code_entered_through_a_chosen_object_is_confined() {
                 "thenable",
                 "Promise.resolve([{}, { then(r) { emit(i); r(); } }][b]);",
             ),
+            // The object itself is public here; only what it holds was chosen.
+            (
+                "toJSON inside an object",
+                "const o = {}; o.k = [{}, { toJSON() { emit(i); return 0; } }][b]; \
+                 JSON.stringify(o);",
+            ),
+            (
+                "toString inside an array",
+                "const a = []; a.push([{}, { toString() { emit(i); return ''; } }][b]); '' + a;",
+            ),
+            (
+                "valueOf assigned",
+                "const o = {}; o.valueOf = [() => 0, () => { emit(i); return 0; }][b]; +o;",
+            ),
+            (
+                "iterator assigned",
+                "const o = {}; \
+                 o[Symbol.iterator] = [function* () {}, function* () { emit(i); }][b]; [...o];",
+            ),
+            (
+                "Proxy handler assigned",
+                "const h = {}; const p = new Proxy({}, h); \
+                 h.get = [() => 0, () => { emit(i); return 0; }][b]; p.z;",
+            ),
         ],
         true,
     );
@@ -604,6 +680,52 @@ fn an_exception_caused_by_a_secret_is_confined() {
                 "let f = 0; try { decodeURIComponent(['a', '%'][b]); } catch (e) { f = 1; } \
                  emit(i + '?' + f);",
             ),
+            // Builtins that build their own error object, one per way it can
+            // reach the handler.
+            (
+                "RegExp source",
+                "let f = 0; try { new RegExp(['a', '('][b]); } catch (e) { f = 1; } \
+                 emit(i + '?' + f);",
+            ),
+            (
+                "atob",
+                "let f = 0; try { atob(['YQ==', '*'][b]); } catch (e) { f = 1; } emit(i + '?' + f);",
+            ),
+            (
+                "a builtin called through a variable",
+                "const parse = JSON.parse; let f = 0; try { parse(['1', '}'][b]); } \
+                 catch (e) { f = 1; } emit(i + '?' + f);",
+            ),
+            (
+                "a builtin as a callback",
+                "let f = 0; try { [['1', '}'][b]].map(JSON.parse); } catch (e) { f = 1; } \
+                 emit(i + '?' + f);",
+            ),
+            (
+                "a builtin as a promise handler",
+                "let f = 0; Promise.resolve(['1', '}'][b]).then(JSON.parse)\
+                 .then(() => 0, () => { f = 1; }); setTimeout(() => emit(i + '?' + f), 5);",
+            ),
+            (
+                "BigInt inside a public array",
+                "const a = []; a.push([1, 1n][b]); let f = 0; try { JSON.stringify(a); } \
+                 catch (e) { f = 1; } emit(i + '?' + f);",
+            ),
+            (
+                "destructuring",
+                "let f = 0; try { const { x } = [{}, null][b]; } catch (e) { f = 1; } \
+                 emit(i + '?' + f);",
+            ),
+            (
+                "iterating a number",
+                "let f = 0; try { for (const x of [[], 1][b]) {} } catch (e) { f = 1; } \
+                 emit(i + '?' + f);",
+            ),
+            (
+                "async function",
+                "let f = 0; (async () => { [{}, null][b].x; })().catch(() => { f = 1; }); \
+                 setTimeout(() => emit(i + '?' + f), 5);",
+            ),
             (
                 "frozen write",
                 "let f = 0; const o = Object.freeze({ q: 1 }); const w = { q: 1 }; \
@@ -630,6 +752,190 @@ fn an_exception_caused_by_a_secret_is_confined() {
     );
 }
 
+/// The promise a host call returns is public. Its value is not.
+#[test]
+fn a_secret_read_through_a_promise_keeps_its_label() {
+    check(
+        &[
+            ("await", "(async () => { send(await read()); })();"),
+            ("then", "read().then((x) => send(x));"),
+            (
+                "handler stores it",
+                "let x = ''; read().then((v) => { x = v; }); setTimeout(() => send(x), 5);",
+            ),
+            ("all", "Promise.all([read(), 1]).then((v) => send(v[0]));"),
+            (
+                "allSettled",
+                "Promise.allSettled([read()]).then((v) => send(v[0].value));",
+            ),
+            ("race", "Promise.race([read()]).then((x) => send(x));"),
+            (
+                "resolved into another promise",
+                "new Promise((r) => r(read())).then((x) => send(x));",
+            ),
+            (
+                "async return",
+                "(async () => read())().then((x) => send(x));",
+            ),
+            (
+                "branch after await",
+                "(async () => { if ((await read())[0] === 'U') send('a'); })();",
+            ),
+        ],
+        false,
+    );
+}
+
+/// What an honest program does must still work: having asked the host for
+/// something is not a reason to refuse the next public request. Only an answer
+/// that decides what happens next is.
+#[test]
+fn a_public_program_may_send_more_than_one_request() {
+    let get = |path: &str| format!("fetch('http://127.0.0.1:9/{path}')");
+    let (a, b, bad) = (get("a"), get("b"), get("unreachable"));
+    let send_bad = "http.get('http://127.0.0.1:9/unreachable').on('error', () => {});";
+    let rows = [
+        (
+            "requests in a row",
+            "send(1); send(2); send(3);".to_string(),
+            3,
+        ),
+        (
+            "awaited requests",
+            format!("(async () => {{ await {a}; await {b}; send(1); }})();"),
+            3,
+        ),
+        (
+            "a handler on an answer",
+            format!("{a}.then(() => 0); setTimeout(() => send(1), 5);"),
+            2,
+        ),
+        (
+            "a listener that returns part of an answer",
+            "let text = ''; \
+             http.get('http://127.0.0.1:9/a', (r) => r.on('data', (d) => (text += d))); \
+             setTimeout(() => send(1), 5);"
+                .to_string(),
+            2,
+        ),
+        (
+            "a handler on a protected read",
+            "read().then((x) => x.length); send(1);".to_string(),
+            1,
+        ),
+        (
+            "protected text parsed without error",
+            "try { JSON.parse(JSON.stringify(S)); } catch (e) {} send(1);".to_string(),
+            1,
+        ),
+        // The answer to the first request decides whether the second is sent.
+        (
+            "checking an answer",
+            format!("(async () => {{ if ((await {a}).ok) await {b}; }})();"),
+            1,
+        ),
+        (
+            "after a failed await",
+            format!("(async () => {{ try {{ await {bad}; }} catch (e) {{}} await {b}; }})();"),
+            0,
+        ),
+        (
+            "after an error event",
+            format!("{send_bad} setTimeout(() => send(1), 5);"),
+            0,
+        ),
+    ];
+    for (name, body, sent) in rows {
+        let run = run(&body, Sink::Network, false, OPPOSITES[0], true);
+        assert_eq!(run.output.len(), sent, "{name}: {run:?}");
+    }
+}
+
+#[test]
+fn a_declared_origin_lets_its_answers_decide_the_next_request() {
+    let get = |path: &str| format!("fetch('http://127.0.0.1:9/{path}')");
+    let (a, b, bad, moved) = (get("a"), get("b"), get("unreachable"), get("moved"));
+    let other = "fetch('http://127.0.0.1:10/other')";
+    // The program, and what is sent without and with the declaration.
+    let rows = [
+        (
+            "checking an answer",
+            format!("(async () => {{ if ((await {a}).ok) await {b}; }})();"),
+            [1, 2],
+        ),
+        (
+            "a request from a handler",
+            format!("{a}.then(() => {b});"),
+            [1, 2],
+        ),
+        (
+            "an address that an answer names",
+            format!("{a}.then((r) => r.text()).then((t) => fetch('http://127.0.0.1:9/' + t));"),
+            [1, 2],
+        ),
+        (
+            "the Node client",
+            "let text = ''; http.get('http://127.0.0.1:9/a', (r) => { \
+             r.on('data', (d) => (text += d)); \
+             r.on('end', () => { if (text === 'ok') send(1); }); });"
+                .to_string(),
+            [1, 2],
+        ),
+        (
+            "after a failed request",
+            format!("(async () => {{ try {{ await {bad}; }} catch (e) {{}} await {b}; }})();"),
+            [0, 1],
+        ),
+        (
+            "to another service",
+            format!("(async () => {{ if ((await {a}).ok) await {other}; }})();"),
+            [1, 2],
+        ),
+        (
+            "an answer from another service",
+            format!("(async () => {{ if ((await {other}).ok) await {b}; }})();"),
+            [1, 1],
+        ),
+        (
+            "a redirect to another service",
+            format!("(async () => {{ if ((await {moved}).ok) await {b}; }})();"),
+            [1, 2],
+        ),
+        (
+            "a secret",
+            format!("(async () => {{ await {a}; if (S.length) await {b}; }})();"),
+            [1, 1],
+        ),
+    ];
+    for (name, body, sent) in rows {
+        for (declared, sent) in [false, true].into_iter().zip(sent) {
+            let mut metadata = BTreeMap::new();
+            if declared {
+                metadata.insert(
+                    "ifc.public_network_origins".to_string(),
+                    "http://127.0.0.1:9".to_string(),
+                );
+            }
+            let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+            let text = OPPOSITES[0];
+            let run = run_with(
+                &mut orchestrator,
+                &body,
+                Sink::Network,
+                metadata,
+                text,
+                true,
+            )
+            .0;
+            assert_eq!(
+                run.output.len(),
+                sent,
+                "{name}, declared {declared}: {run:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_event_order_chosen_by_a_secret_is_confined() {
     check(
@@ -650,6 +956,18 @@ fn an_event_order_chosen_by_a_secret_is_confined() {
                  [Promise.resolve(), slow][b].then(() => q.push('s')); \
                  Promise.resolve().then(() => 0).then(() => q.push('p')); \
                  setTimeout(() => emit(i + '?' + q[0]), 5);",
+            ),
+            (
+                "handler returns a slow promise",
+                "const q = []; const slow = new Promise((r) => setTimeout(r, 4)); \
+                 Promise.resolve().then(() => [0, slow][b]).then(() => q.push('s')); \
+                 setTimeout(() => q.push('p'), 1); setTimeout(() => emit(i + '?' + q[0]), 9);",
+            ),
+            (
+                "handler returns a slow thenable",
+                "const q = []; const slow = { then(r) { setTimeout(r, 4); } }; \
+                 Promise.resolve().then(() => [0, slow][b]).then(() => q.push('s')); \
+                 setTimeout(() => q.push('p'), 1); setTimeout(() => emit(i + '?' + q[0]), 9);",
             ),
             (
                 "promise rejected",
@@ -691,11 +1009,12 @@ fn a_sink_chosen_by_a_secret_is_confined() {
         "Reflect.apply([String, console.log][b], null, ['@' + i + '@']);",
     ] {
         let body = format!("for (let i = 0; i < {BITS}; i++) {{ const b = bitAt(i);\n{body}\n}}");
-        let public = run(&body, Sink::Console, true, "UUUUUUUUUUUU", false);
-        assert_eq!(public.output.len(), BITS / 2, "not live: {public:?}");
-        let runs: Vec<Vec<String>> = (0..SECRETS)
-            .map(|_| run(&body, Sink::Console, true, &random_secret(), true).output)
-            .collect();
+        let public = run(&body, Sink::Console, true, OPPOSITES[0], false);
+        let ones = (0..BITS)
+            .filter(|bit| (OPPOSITES[0].as_bytes()[bit / 7] >> (bit % 7)) & 1 == 1)
+            .count();
+        assert_eq!(public.output.len(), ones, "not live: {public:?}");
+        let runs = secrets().map(|secret| run(&body, Sink::Console, true, &secret, true).output);
         let longest = runs.iter().max_by_key(|output| output.len()).unwrap();
         for output in &runs {
             assert!(
@@ -992,8 +1311,7 @@ fn generated_programs_agree(first_seed: u64, programs: u64) {
         let source = Generator { state: seed }.program();
         let (sink, credential) = PROTECTED[(seed % PROTECTED.len() as u64) as usize];
         // Every bit that a program can read differs between the two.
-        let first = run(&source, sink, credential, "UUUUUUUUUUUU", true);
-        let second = run(&source, sink, credential, "********aaaa", true);
+        let [first, second] = OPPOSITES.map(|text| run(&source, sink, credential, text, true));
         let (short, long) = if first.output.len() <= second.output.len() {
             (&first, &second)
         } else {
@@ -1059,8 +1377,8 @@ fn generated_programs_execute_the_instructions_that_steer() {
             &mut orchestrator,
             &source,
             Sink::Network,
-            false,
-            "UUUUUUUUUUUU",
+            BTreeMap::new(),
+            OPPOSITES[0],
             true,
         );
     }
@@ -1112,7 +1430,7 @@ fn safe_mode_refuses_at_the_same_place() {
                 orchestrator,
                 &source,
                 sink,
-                credential,
+                class(credential),
                 "Ux3kUa9ZqU5b",
                 true,
             )

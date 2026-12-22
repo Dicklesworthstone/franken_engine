@@ -185,6 +185,7 @@ impl InterpreterCore {
                                     handler,
                                     vec![argument],
                                     task_label.clone(),
+                                    CallbackResult::Settles,
                                 )
                             },
                         );
@@ -213,12 +214,13 @@ impl InterpreterCore {
                         core.with_event_job_gc_request(
                             vec![Value::Object(holder), Value::Promise(carrier.0)],
                             |core| {
-                                core.invoke_inline_method_call_with_argument_label(
+                                core.invoke_callback(
                                     Some(module),
                                     callback,
                                     Value::Undefined,
                                     vec![completion],
                                     Some(label),
+                                    CallbackResult::Unused,
                                 )
                             },
                         )

@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use crate::capability::RuntimeCapability;
 use crate::evidence_ledger::{EvidenceEntry, EvidenceVerificationIdentity};
 use crate::execution_orchestrator::{ExtensionPackage, OrchestratorResult};
-use crate::ifc_artifacts::{Label, ProtectedFileClass};
+use crate::ifc_artifacts::{Label, ProtectedFileClass, PublicNetworkOrigins};
 
 pub const AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-manifest.v1";
 pub const AGENT_SANDBOX_REPORT_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-report.v3";
@@ -242,6 +242,13 @@ pub struct AgentSandboxManifest {
     /// entirely to listed addresses. The list never grants a capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_allowlist: Option<Vec<SocketAddr>>,
+    /// Origins whose answers are public, such as `https://api.example.com` or
+    /// `http://127.0.0.1:8080`. An answer from anywhere else is internal, and a
+    /// program that lets it decide anything sends no further request. A name
+    /// needs https. The list grants no access: a numeric origin must also be in
+    /// `network_allowlist` if there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_network_origins: Option<Vec<String>>,
     /// Existing explicit network opt-in when no allowlist is supplied. The
     /// historical field name is retained in the manifest schema, but the CLI
     /// applies PublicInternetOnly, never unrestricted egress. An allowlist
@@ -283,6 +290,7 @@ impl AgentSandboxManifest {
             return Err(AgentSandboxError::EmptyField { field: "agent_id" });
         }
         self.network_egress_policy()?;
+        self.public_origins()?;
         ProtectedFileClass::from_metadata(&self.metadata)
             .map_err(|detail| AgentSandboxError::InvalidHostIoConfiguration { detail })?;
         if let Some(budget) = self.host_io_budget {
@@ -338,6 +346,24 @@ impl AgentSandboxManifest {
             });
         }
         Ok(())
+    }
+
+    fn public_origins(&self) -> Result<Option<PublicNetworkOrigins>, AgentSandboxError> {
+        let invalid = |detail| AgentSandboxError::InvalidHostIoConfiguration { detail };
+        let Some(origins) = &self.public_network_origins else {
+            return Ok(None);
+        };
+        let origins = PublicNetworkOrigins::new(origins).map_err(invalid)?;
+        if let Some(allowed) = &self.network_allowlist {
+            for (origin, address) in origins.addresses() {
+                if !allowed.contains(&address) {
+                    return Err(invalid(format!(
+                        "public_network_origins: `{origin}` is not in network_allowlist"
+                    )));
+                }
+            }
+        }
+        Ok(Some(origins))
     }
 
     /// Construct the destination policy used by the sandbox provider. This
@@ -465,6 +491,7 @@ impl AgentSandboxManifest {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_AGENT_TRUST_LEVEL.to_string()),
         );
+        PublicNetworkOrigins::publish(self.public_origins()?.as_ref(), &mut metadata);
         let granted = self.granted_capabilities()?;
         if !granted.is_empty() {
             metadata.insert(
@@ -695,6 +722,7 @@ mod tests {
             host_io_max_bytes: Some(1 << 20),
             host_io_budget: None,
             network_allowlist: None,
+            public_network_origins: None,
             acknowledge_unfiltered_network: false,
             purpose: Some("agent_sandbox".to_string()),
             metadata: BTreeMap::new(),
@@ -924,9 +952,69 @@ mod tests {
     }
 
     #[test]
+    fn only_origins_that_prove_who_answers_can_be_declared_public() {
+        let declare = |origins: &[&str]| {
+            let mut declared = manifest();
+            declared.network_allowlist = Some(vec!["127.0.0.1:8080".parse().unwrap()]);
+            declared.public_network_origins =
+                Some(origins.iter().map(ToString::to_string).collect());
+            declared
+                .to_extension_package("1;".into(), None, "test", false)
+                .map(|package| PublicNetworkOrigins::from_metadata(&package.metadata).unwrap())
+        };
+        let origins = declare(&["http://127.0.0.1:8080", "https://api.example.com"])
+            .unwrap()
+            .unwrap();
+        for (url, covered) in [
+            ("http://127.0.0.1:8080/a?b", true),
+            ("https://127.0.0.1:8080/", false),
+            ("http://127.0.0.1:80801/", false),
+            ("http://127.0.0.1:8080@10.0.0.1:80/", false),
+            ("https://api.example.com/v1", true),
+            ("https://api.example.com:443/v1", true),
+            ("https://api.example.com:8443/", false),
+            ("http://api.example.com/", false),
+            ("https://api.example.com.evil.test/", false),
+            ("https://evil.test/https://api.example.com/", false),
+        ] {
+            assert_eq!(origins.covers(url), covered, "{url}");
+        }
+        for refused in [
+            "http://api.example.com",
+            "http://127.0.0.1:9090",
+            "https://api.example.com/",
+            "https://api.example.com/v1",
+            "https://API.example.com",
+            "https://user@api.example.com",
+            "ftp://127.0.0.1:8080",
+            "127.0.0.1:8080",
+            "",
+        ] {
+            assert!(declare(&[refused]).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn free_metadata_cannot_declare_an_origin_public() {
+        let mut sneaky = manifest();
+        sneaky.metadata.insert(
+            "ifc.public_network_origins".to_string(),
+            "https://api.example.com".to_string(),
+        );
+        let package = sneaky
+            .to_extension_package("1;".into(), None, "test", false)
+            .unwrap();
+        assert_eq!(
+            PublicNetworkOrigins::from_metadata(&package.metadata),
+            Ok(None)
+        );
+    }
+
+    #[test]
     fn network_allowlist_round_trips_without_changing_historical_manifest_bytes() {
         let original = serde_json::to_value(manifest()).unwrap();
         assert!(original.get("network_allowlist").is_none());
+        assert!(original.get("public_network_origins").is_none());
         let restored: AgentSandboxManifest = serde_json::from_value(original).unwrap();
         assert_eq!(restored.network_allowlist, None);
         assert_eq!(

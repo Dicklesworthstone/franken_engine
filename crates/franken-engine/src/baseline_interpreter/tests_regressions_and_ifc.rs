@@ -62,6 +62,7 @@ mod host_effect_authority_tests {
                 "GET".into(),
                 Vec::new(),
                 None,
+                EgressPermit::Labels,
             )
             .unwrap(),
             fetch::NetworkRequestOutcome::Denied
@@ -82,6 +83,7 @@ mod host_effect_authority_tests {
                 "GET".into(),
                 Vec::new(),
                 None,
+                EgressPermit::Labels,
             )
             .unwrap(),
             fetch::NetworkRequestOutcome::Response(_)
@@ -98,6 +100,7 @@ mod host_effect_authority_tests {
                 "GET".into(),
                 Vec::new(),
                 None,
+                EgressPermit::Labels,
             )
             .unwrap(),
             fetch::NetworkRequestOutcome::Denied
@@ -134,6 +137,7 @@ mod host_effect_authority_tests {
                     "GET".into(),
                     Vec::new(),
                     None,
+                    EgressPermit::Labels,
                 )
                 .unwrap(),
                 fetch::NetworkRequestOutcome::Denied
@@ -7743,6 +7747,7 @@ mod ifc_taint_closures_rc_c1 {
                         "GET".to_string(),
                         Vec::new(),
                         None,
+                        EgressPermit::Labels,
                     )
                 };
                 assert!(matches!(

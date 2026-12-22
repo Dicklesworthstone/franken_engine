@@ -488,8 +488,13 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        self.check_host_io_confidentiality("net:request", args)?;
-        let inputs = self.join_arg_range_label(args)?;
+        let inputs = if self.decided_per_request("net:fetch") {
+            // Every label stays on the request until it is approved or refused.
+            self.sink_argument_label(None, args)?
+        } else {
+            self.check_host_io_confidentiality("net:request", args)?;
+            self.join_arg_range_label(args)?
+        };
         self.gc_enter_builtin();
         let mut owned_promise = None;
         let mut resolution_committed = false;
@@ -820,11 +825,20 @@ impl InterpreterCore {
                     self.fetch_reserve(&mut scratch, request_bytes)?;
                     self.fetch_charge_bytes(usize::try_from(request_bytes).unwrap_or(usize::MAX))?;
                     let request_label = self.json_parse_context_label()?;
-                    if let Err(error) = self.evaluate_sink_flow_decision(
-                        "net:request",
+                    let permit = self.approved_egress(
+                        url.as_str(),
+                        &method,
+                        &headers,
+                        body.as_deref(),
                         &request_label,
-                        &Label::Public,
-                    ) {
+                    );
+                    if permit.is_none()
+                        && let Err(error) = self.evaluate_sink_flow_decision(
+                            "net:request",
+                            &request_label,
+                            &Label::Public,
+                        )
+                    {
                         // Conversion hooks can introduce private data after
                         // the outer argument check, including on the first hop.
                         // Bind every concrete refusal to the exact request.
@@ -838,13 +852,13 @@ impl InterpreterCore {
                         }
                         return Err(error);
                     }
-                    let response_label =
-                        hostcall_result_contract("net:fetch").result_label(&request_label, None);
+                    let response_label = self.network_answer_label(url.as_str(), &request_label);
                     let outcome = self.perform_net_request_bytes(
                         url.as_str().to_string(),
                         method.clone(),
                         headers.clone(),
                         body.clone(),
+                        permit.unwrap_or(EgressPermit::Labels),
                     )?;
                     self.json_observe_label(response_label.clone())?;
                     let bytes = match outcome {

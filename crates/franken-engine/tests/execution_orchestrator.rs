@@ -2102,47 +2102,104 @@ fn conservative_benign_completion_reports_allow_not_sandbox_bd_pgzo7() {
     );
 }
 
-#[test]
-fn conservative_allowed_anomaly_preserves_selector_containment_rc_c2() {
-    // When an execution consumes >70% of its instruction budget with zero denied
-    // hostcalls, MAP remains Benign (p_benign = 65.6%) while expected-loss
-    // selection escalates to Sandbox. Without benign_completion_downgrade, that
-    // Bayesian containment decision is honored instead of silently forced to Allow.
+/// An orchestrator whose lanes both allow exactly `budget` instructions.
+fn orchestrator_with_budget(budget: u64, preset: LossMatrixPreset) -> ExecutionOrchestrator {
     let mut runtime_config = frankenengine_engine::runtime_config::RuntimeConfig::default();
-    runtime_config.execution.deterministic_budget = 100;
-    runtime_config.execution.throughput_budget = 100;
-    let mut orch = ExecutionOrchestrator::new_with_runtime_config(
+    runtime_config.execution.deterministic_budget = budget;
+    runtime_config.execution.throughput_budget = budget;
+    ExecutionOrchestrator::new_with_runtime_config(
         OrchestratorConfig {
-            loss_matrix_preset: LossMatrixPreset::Conservative,
+            loss_matrix_preset: preset,
             ..OrchestratorConfig::default()
         },
         runtime_config,
-    );
-    let pkg = simple_package(
-        "ext-conservative-anomaly",
+    )
+}
+
+/// The caller chooses the budget, so for one program it may decide whether the
+/// run finishes and nothing else. Using over 70% of it used to select Sandbox.
+#[test]
+fn the_instruction_budget_never_changes_the_verdict_bd_kbhh6_60() {
+    for source in [
         "let acc = 0; for (let i = 0; i < 18; i++) { acc += i; } acc;",
+        "let s = ''; for (let i = 0; i < 40; i++) { s += i; } s.length;",
+        "const f = (x) => (x * 7 + 1) % 101; let s = 0; for (let i = 0; i < 30; i++) s = f(s); s;",
+        "const a = []; for (let i = 0; i < 25; i++) a.push({ i }); JSON.stringify(a).length;",
+    ] {
+        let package = simple_package("ext-budget-sweep", source);
+        for preset in [
+            LossMatrixPreset::Balanced,
+            LossMatrixPreset::Conservative,
+            LossMatrixPreset::Permissive,
+        ] {
+            let roomy = orchestrator_with_budget(1_000_000, preset)
+                .execute(&package)
+                .expect("ample budget");
+            let needed = roomy.instructions_executed;
+            assert_eq!(roomy.containment_action, ContainmentAction::Allow);
+            assert!(
+                orchestrator_with_budget(needed / 2, preset)
+                    .execute(&package)
+                    .is_err(),
+                "half the instructions must stop the run: {source}"
+            );
+            for budget in [
+                needed + 1,
+                needed * 100 / 90,
+                needed * 100 / 71,
+                needed * 100 / 69,
+                needed * 2,
+            ] {
+                let result = orchestrator_with_budget(budget, preset)
+                    .execute(&package)
+                    .unwrap_or_else(|error| panic!("{needed} of {budget}: {error}"));
+                assert_eq!(result.instructions_executed, needed);
+                assert_eq!(
+                    result.containment_action, roomy.containment_action,
+                    "{needed} of {budget}: {source}"
+                );
+                assert_eq!(result.posterior, roomy.posterior, "{needed} of {budget}");
+                // The share is still on the signed record.
+                let metadata = &result.evidence_entries[0].metadata;
+                assert_eq!(metadata["instruction_budget"], budget.to_string());
+                assert_eq!(
+                    metadata["instruction_budget_used_millionths"],
+                    (needed * 1_000_000 / budget).to_string()
+                );
+            }
+        }
+    }
+}
+
+/// A Sandbox verdict moves the extension out of Running, so the next run of
+/// the same extension was refused.
+#[test]
+fn an_extension_near_its_budget_can_run_again_bd_kbhh6_60() {
+    let mut orchestrator = orchestrator_with_budget(100_000, LossMatrixPreset::Balanced);
+    let package = simple_package(
+        "ext-near-budget",
+        "let s = 0; for (let i = 0; i < 19000; i++) s += i; s;",
     );
-    let result = orch.execute(&pkg).expect("execute within budget");
-    assert!(
-        result.instructions_executed > 70 && result.instructions_executed <= 100,
-        "expected >70% of 100-instruction budget, got {}",
-        result.instructions_executed
-    );
-    assert_eq!(
-        result.risk_state,
-        frankenengine_engine::bayesian_posterior::RiskState::Benign
-    );
-    assert_eq!(result.action_decision.action, ContainmentAction::Sandbox);
-    assert_eq!(result.containment_action, ContainmentAction::Sandbox);
+    for attempt in 0..3 {
+        let result = orchestrator
+            .execute(&package)
+            .unwrap_or_else(|error| panic!("run {attempt} was refused: {error}"));
+        assert_eq!(result.containment_action, ContainmentAction::Allow);
+        assert!(
+            result.instructions_executed > 70_000,
+            "the loop must be near its budget: {}",
+            result.instructions_executed
+        );
+    }
 }
 
 #[test]
 fn long_benign_run_is_not_read_as_resource_abuse_bd_pgzo7() {
     // The resource signal used `instructions * 5`, saturating at 200k
     // instructions; a plain loop past that read as ">70% resource usage" and
-    // shifted the posterior toward malicious. It is now the share of the
-    // run's instruction budget, which this loop barely touches under the
-    // 200M budget franken-node's strict profile configures.
+    // shifted the posterior toward malicious. A completed run no longer scores
+    // resource use at all. 200M is the budget franken-node's strict profile
+    // configures.
     let mut runtime_config = frankenengine_engine::runtime_config::RuntimeConfig::default();
     runtime_config.execution.deterministic_budget = 200_000_000;
     runtime_config.execution.throughput_budget = 200_000_000;

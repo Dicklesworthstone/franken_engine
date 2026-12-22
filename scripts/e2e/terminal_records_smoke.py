@@ -9,6 +9,7 @@ that older release must still replay.
 
 An auditor with a key of their own then asks what other loss tables would have
 made of an allowed, a contained and a denied run. Every step is a new process.
+The actions both tables choose are worked out here again, from the signed risk.
 
 Endings that need an embedder (cancellation, a process spawn, a revoked witness,
 an extension that is already quarantined) are covered by
@@ -80,7 +81,24 @@ OTHER_POLICIES = {
         "require('fs').readFileSync('key.txt');", ["builtin", "fs_write"], 2, "lenient", "same",
         "capability_denied", "capability_denied",
     ),
+    "one write, then denied": (
+        "const fs = require('fs'); fs.writeFileSync('effect', 'ran'); fs.readFileSync('key.txt');",
+        ["builtin", "fs_write"], 2, "lenient", "same", "capability_denied", "capability_denied",
+    ),
+    "one write, stricter table": (
+        "require('fs').writeFileSync('effect', 'ran');",
+        ["builtin", "fs_write"], 0, "strict", "different", "completed", None,
+    ),
 }
+ACTIONS = ["Allow", "Challenge", "Sandbox", "Suspend", "Terminate", "Quarantine"]
+
+
+def cheapest(table, risk):
+    """The action a loss table picks at a risk. The weaker action wins a tie."""
+    cost = dict.fromkeys(ACTIONS, 0)
+    for entry in table["entries"]:
+        cost[entry["action"]] += risk["p_" + entry["state"].lower()] * entry["loss_millionths"]
+    return min(ACTIONS, key=lambda action: (cost[action], ACTIONS.index(action))).lower()
 
 
 def entries(report):
@@ -215,18 +233,32 @@ class Bench:
 
         for number, (case, (program, grants, want_exit, policy, *want)) in enumerate(OTHER_POLICIES.items()):
             name = f"asked{number}"
-            done = record(name, program, grants)
+            effect = self.work / f"root/{name}"
+            done = record(name, program.replace("'effect'", f"'{name}'"), grants)
+            effects = effect.read_text() if effect.exists() else None
+            if effects:
+                effect.write_text("written after the run")
             report = (self.work / f"{name}.report.json").read_bytes()
-            asked = ask(name, policy if policy == "balanced" else f"{policy}.json", f"{name}.answer.json")
+            table = policy if policy == "balanced" else f"{policy}.json"
+            asked = ask(name, table, f"{name}.answer.json")
+            again = ask(name, table, f"{name}.again.json")
             signed = json.loads(asked.stdout) if asked.stdout else {"counterfactual": {}}
             answer = signed["counterfactual"]
+            difference = answer.get("first_difference")
+            chosen = difference and [
+                (difference[f"{side}_action"], cheapest(answer[f"{side}_policy"]["loss_matrix"], difference["risk"]))
+                for side in ("recorded", "alternative")
+            ]
             checked = check(name, f"{name}.answer.json")
             facts = json.loads(checked.stdout) if checked.returncode == 0 else {}
             (self.work / f"{name}.forged.json").write_text(
                 json.dumps({**signed, "counterfactual": {**answer, "reason": "It was harmless."}})
             )
+            (self.work / f"{name}.cut.json").write_text(asked.stdout[: len(asked.stdout) // 2])
             refused = {
                 "changed answer": check(name, f"{name}.forged.json"),
+                "truncated answer": check(name, f"{name}.cut.json"),
+                "answer about another run": check(name, "tables.json"),
                 "signer pinned to the recorded run's registry": check(name, f"{name}.answer.json", []),
                 "answer used as a run report": self.cli(
                     "replay", "run", "--trace", f"{name}.answer.json", "--mode", "strict", *original
@@ -241,6 +273,10 @@ class Bench:
                 "recorded": (answer.get("recorded") or {}).get("outcome"),
                 "alternative": ending,
                 "reason": answer.get("reason"),
+                "chosen_and_expected": chosen,
+                "effects_of_the_run": int(effects is not None),
+                "effects_of_the_replays": int(effect.exists() and effect.read_text() != "written after the run"),
+                "same_after_restart": asked.stdout == again.stdout,
                 "verified": facts.get("recomputed") is True and facts.get("signer_producer_id") == "auditor",
                 "accepted_but_wrong": [what for what, result in refused.items() if result.returncode == 0],
                 "stderr": (done.stderr + asked.stderr + checked.stderr)[-600:],
@@ -256,7 +292,11 @@ class Bench:
                 and row["verified"]
                 and not row["accepted_but_wrong"]
                 and (self.work / f"{name}.report.json").read_bytes() == report
-                and not (self.work / "root/effect").exists()
+                and effects == ("ran" if case.startswith("one write") else None)
+                and row["effects_of_the_replays"] == 0
+                and row["same_after_restart"]
+                and (difference is None) == (verdict == "same")
+                and all(action == expected for action, expected in chosen or [])
             )
             self.add(row)
 

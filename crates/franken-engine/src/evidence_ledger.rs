@@ -5627,7 +5627,7 @@ mod tests {
     /// defined.
     #[test]
     fn incompatible_future_schema_rejected_at_admission_bd_ui8di() {
-        for future in [SchemaVersion::new(3, 0, 0), SchemaVersion::new(2, 1, 0)] {
+        for future in [SchemaVersion::new(3, 0, 0), SchemaVersion::new(2, 2, 0)] {
             let mut entry = sample_entry();
             entry.schema_version = future;
             let mut ledger = InMemoryLedger::new();
@@ -6216,7 +6216,7 @@ mod tests {
         };
         assert_eq!(
             err.to_string(),
-            "incompatible schema: entry 3.0.0, reader 2.0.0"
+            "incompatible schema: entry 3.0.0, reader 2.1.0"
         );
     }
 

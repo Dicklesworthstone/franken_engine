@@ -11982,12 +11982,19 @@ mod tests {
             .expect_err("the ledger must reject the orchestrator policy");
         let failure = assert_successful_post_cell_cleanup(&error);
 
-        assert!(failure.additional_errors.is_empty());
-        assert!(matches!(
-            failure.primary_error.as_ref(),
-            OrchestratorError::Ledger(LedgerError::SchemaValidationFailed { reason })
-                if reason.contains("unauthorized policy id")
-        ));
+        // The ledger refuses the terminal record of the failed run for the same
+        // reason (kbhh6.64). The failure says so, after the original error.
+        let [terminal_record_error] = failure.additional_errors.as_slice() else {
+            panic!("{:?}", failure.additional_errors);
+        };
+        for error in [failure.primary_error.as_ref(), terminal_record_error] {
+            assert!(matches!(
+                error,
+                OrchestratorError::Ledger(LedgerError::SchemaValidationFailed { reason })
+                    if reason.contains("unauthorized policy id")
+            ));
+        }
+        assert!(orchestrator.ledger().is_empty());
     }
 
     #[test]
@@ -12073,9 +12080,16 @@ mod tests {
             failure.primary_error.as_ref(),
             OrchestratorError::Ledger(LedgerError::MissingChosenAction)
         ));
+        // The failed run leaves its one terminal record (kbhh6.64). Neither the
+        // primary entry nor a guardplane entry is emitted before all are built.
+        let entries = orchestrator.ledger().entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].decision_type, DecisionType::ExtensionLifecycle);
+        assert_eq!(entries[0].metadata["outcome"], "runtime_failed");
         assert!(
-            orchestrator.ledger().is_empty(),
-            "the primary entry must not be emitted before all guardplane entries build"
+            !entries[0]
+                .metadata
+                .contains_key("guardplane_decision_index")
         );
     }
 
@@ -13710,31 +13724,38 @@ mod tests {
 
     #[test]
     fn bayesian_posterior_state_isolated_per_extension() {
-        let mut broad = broad_risk_package("ext-broad");
-        broad.source =
-            "let total = 0; for (let i = 0; i < 32; i++) { total += i; } total;".to_string();
-        let target = package_with_id("ext-target");
-        let config = OrchestratorConfig {
-            force_lane: Some(LaneChoice::QuickJs),
-            ..OrchestratorConfig::default()
+        // Only a refused host call moves the posterior of a run that finishes
+        // (kbhh6.60). At this prior the live guardplane sandboxes the first
+        // host call, and the sandbox policy does not include `console`. The
+        // posteriors compared below start from the default prior.
+        let refusing_orch = || {
+            let mut runtime = RuntimeConfig::default();
+            runtime.guardplane.priors.benign_millionths = 399_800;
+            runtime.guardplane.priors.anomalous_millionths = 600_000;
+            runtime.guardplane.priors.malicious_millionths = 100;
+            runtime.guardplane.priors.unknown_millionths = 100;
+            ExecutionOrchestrator::new_with_runtime_config(
+                OrchestratorConfig {
+                    sandbox_policy: crate::containment_executor::SandboxPolicy {
+                        allowed_capabilities: vec!["heap_allocate".into(), "builtin".into()],
+                        max_memory_bytes: 32 * 1024 * 1024,
+                        ..Default::default()
+                    },
+                    ..OrchestratorConfig::default()
+                },
+                runtime,
+            )
         };
-        // Grant breadth alone is neutral. Make this fixture consume nearly
-        // its entire real instruction budget so isolation compares an actual
-        // resource anomaly against the small target's neutral completion.
-        let measured = ExecutionOrchestrator::new(config.clone())
-            .execute(&broad)
-            .expect("measure the resource-heavy fixture");
-        let budget = measured.instructions_executed + 1;
-        let mut runtime = RuntimeConfig::default();
-        runtime.execution.deterministic_budget = budget;
-        let mut interleaved =
-            ExecutionOrchestrator::new_with_runtime_config(config.clone(), runtime.clone());
+        let mut broad = broad_risk_package("ext-broad");
+        broad.capabilities.push("console".to_string());
+        broad.source = "console.log('refused'); 42;".to_string();
+        let target = package_with_id("ext-target");
+        let mut interleaved = refusing_orch();
         let broad_result = interleaved.execute(&broad).expect("execute broad");
+        assert!(broad_result.console_output.is_empty());
         let target_after_broad = interleaved.execute(&target).expect("execute target");
-        assert!(broad_result.instructions_executed * 10 > budget * 7);
-        assert!(target_after_broad.instructions_executed * 10 <= budget * 7);
 
-        let mut fresh = ExecutionOrchestrator::new_with_runtime_config(config, runtime);
+        let mut fresh = refusing_orch();
         let fresh_target = fresh.execute(&target).expect("execute fresh target");
 
         assert_ne!(broad_result.posterior, fresh_target.posterior);

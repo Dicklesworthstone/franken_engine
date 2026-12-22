@@ -1259,35 +1259,32 @@ mod tests {
         let incident = Incident::of(&format!("Math.random(); {RISKY}"));
         let report: serde_json::Value = load_json_file(&incident.run.trace).unwrap();
         let empty = serde_json::json!([]);
-        for field in [
-            "randomness_transcript",
-            "host_effect_transcript",
-            "source",
-            "clock_epoch_ms",
-        ] {
+        let effects: Vec<(HostIoRequest, HostIoOutcome)> = vec![(
+            HostIoRequest::FsRead {
+                path: "input".to_string(),
+            },
+            Ok(HostIoResponse::FsRead { bytes: vec![1] }),
+        )];
+        for (number, (field, value)) in [
+            ("randomness_transcript/events", empty.clone()),
+            (
+                "host_effect_transcript",
+                serde_json::to_value(effects).unwrap(),
+            ),
+            ("source", "1;".into()),
+            ("ir3_hash", "0".repeat(64).into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut changed = report.clone();
-            let value = &mut changed["replay"]["replay_input"][field];
-            assert!(!value.is_null(), "{field} is recorded");
-            *value = match field {
-                "host_effect_transcript" => {
-                    assert_eq!(*value, empty);
-                    let effects: Vec<(HostIoRequest, HostIoOutcome)> = vec![(
-                        HostIoRequest::FsRead {
-                            path: "input".to_string(),
-                        },
-                        Ok(HostIoResponse::FsRead { bytes: vec![1] }),
-                    )];
-                    serde_json::to_value(effects).unwrap()
-                }
-                "randomness_transcript" => {
-                    assert_ne!(*value, empty, "the draw is recorded");
-                    empty.clone()
-                }
-                "source" => "1;".into(),
-                _ => 1.into(),
-            };
+            let recorded = changed
+                .pointer_mut(&format!("/replay/replay_input/{field}"))
+                .unwrap_or_else(|| panic!("{field} is recorded"));
+            assert_ne!(*recorded, value, "{field}");
+            *recorded = value;
             let mut args = incident.command("balanced");
-            args.run.trace = incident.dir.join(format!("changed-{field}.json"));
+            args.run.trace = incident.dir.join(format!("changed-{number}.json"));
             args.out = None;
             write_json_file(&args.run.trace, &changed).unwrap();
             let error = execute(&args).unwrap_err();

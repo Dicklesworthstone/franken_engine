@@ -841,7 +841,10 @@ pub(crate) struct EntryLowering {
 impl From<LoweringPipelineOutput> for EntryLowering {
     fn from(output: LoweringPipelineOutput) -> Self {
         Self {
-            ir3: std::sync::Arc::new(output.ir3),
+            // A prepared worker shares this allocation. A safe-mode worker
+            // owns a clone with no spare vector slots. Release the lowering
+            // scratch space before either realm is charged, as eval does.
+            ir3: crate::retain_prepared_eval_program(output.ir3),
             ir2_flow_proof_artifact: output.ir2_flow_proof_artifact,
             witnesses: output.witnesses,
             events: output.events,

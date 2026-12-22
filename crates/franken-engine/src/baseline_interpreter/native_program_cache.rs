@@ -1584,9 +1584,17 @@ mod tests {
                 restored.ir2_flow_proof_artifact,
                 fresh.ir2_flow_proof_artifact
             );
+            // Compare the restored entry with both paths into a fresh
+            // worker. The unprepared lowering still owns temporary capacity.
+            let owned = fresh.ir3.clone();
+            let fresh = EntryLowering::from(fresh);
             assert_eq!(
                 InterpreterCore::retained_module_program_bytes(&restored.ir3, label),
                 InterpreterCore::retained_module_program_bytes(&fresh.ir3, label)
+            );
+            assert_eq!(
+                InterpreterCore::retained_module_program_bytes(&restored.ir3, label),
+                InterpreterCore::retained_module_program_bytes(&owned, label)
             );
 
             let mut tight = parser.clone();

@@ -1,6 +1,14 @@
 use super::*;
 
 fn lower_entry(source: &str, goal: ParseGoal, commonjs: bool) -> Ir3Module {
+    lower_entry_output(source, goal, commonjs).ir3
+}
+
+fn lower_entry_output(
+    source: &str,
+    goal: ParseGoal,
+    commonjs: bool,
+) -> crate::lowering_pipeline::LoweringPipelineOutput {
     let label = "/compact/entry.js";
     let tree = CanonicalEs2020Parser
         .parse_with_options(
@@ -18,7 +26,6 @@ fn lower_entry(source: &str, goal: ParseGoal, commonjs: bool) -> Ir3Module {
     }
     lower_ir0_to_ir3(&Ir0Module::from_syntax_tree(tree, label), &context)
         .expect("resumption fixture lowers")
-        .ir3
 }
 
 fn assert_scope_restored(core: &InterpreterCore) {
@@ -80,6 +87,54 @@ fn borrowed_dispatch_keeps_spread_and_profiled_operands_across_returns() {
             }
             assert_scope_restored(&compact);
         }
+    }
+}
+
+#[test]
+fn prepared_entry_and_owned_worker_have_equal_heap_admission() {
+    let mut output = lower_entry_output(
+        "const m = new Map(); for (let i=0; i<128; ++i) m.set(i%4, i);
+         console.log(m.get(3), m.size);",
+        ParseGoal::Script,
+        false,
+    );
+    let worker = output.ir3.clone();
+    let label = &worker.header.source_label;
+    let charge = |m| InterpreterCore::retained_module_program_bytes(m, label);
+    // Force slack independent of the lowerer's current growth strategy.
+    output.ir3.instructions.reserve(1024);
+    let before = charge(&output.ir3);
+    let owner = crate::lowering_pipeline::EntryLowering::from(output).ir3;
+    assert!(before > charge(&worker));
+    assert_eq!(owner.as_ref(), &worker);
+    assert_eq!(owner.instruction_locations, worker.instruction_locations);
+    assert_eq!(charge(&owner), charge(&worker));
+    let plan = CompactTier1Program::compile_with_source_hash(&owner, worker.content_hash())
+        .unwrap()
+        .expect("compact map loop");
+    for mut config in [test_quickjs_config(), test_v8_config()] {
+        let run = |config: InterpreterConfig, shared: bool| {
+            let mut core = InterpreterCore::new(config, "entry-budget");
+            if shared {
+                core.execute_ephemeral_with_compact_tier1(&owner, &plan)
+            } else {
+                core.execute_ephemeral(&worker)
+            }
+        };
+        config.max_total_memory_bytes = charge(&worker) - 1;
+        let refusal = run(config.clone(), false).unwrap_err();
+        assert!(matches!(
+            refusal,
+            InterpreterError::MemoryBudgetExceeded { .. }
+        ));
+        assert_eq!(run(config.clone(), true).unwrap_err(), refusal);
+        // A limit that cannot fit the oversized IR alone must now allow
+        // both complete runs, including the collection and console output.
+        config.max_total_memory_bytes = before - 1;
+        let expected = run(config.clone(), false).unwrap();
+        let actual = run(config, true).unwrap();
+        assert_eq!(expected.console_output[0].message, "127 4");
+        assert_execution_semantics_equal(&actual, &expected);
     }
 }
 

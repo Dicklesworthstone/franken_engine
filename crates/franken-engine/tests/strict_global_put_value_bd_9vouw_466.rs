@@ -104,6 +104,8 @@ fn strict_global_assignments_throw_as_node_does() {
             entry.to_str().expect("utf8 path"),
             "--extension-id",
             "strict-global-put-value",
+            "--goal",
+            "script",
             "--out",
             report.to_str().expect("utf8 path"),
         ])

@@ -115,7 +115,7 @@ console.log(Object.getPrototypeOf(first) === null, typeof WebAssembly);
         let result = engine(lane)
             .execute(&package)
             .unwrap_or_else(|error| panic!("{lane:?}: {error}"));
-        assert_eq!(lines(&result), ["130", "133 true true", "true undefined"]);
+        assert_eq!(lines(&result), ["130", "133 true true", "true object"]);
         assert_eq!(
             result.imported_module_hashes.get("counter.wasm"),
             Some(&ContentHash::compute(&bytes).to_hex())

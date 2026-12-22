@@ -131,6 +131,8 @@ fn parse_run_report_current_contract(actual: &str) -> Value {
         ("evidence_chain_instance_id", "[FRESH_AUTHORITY_ID]"),
         ("evidence_ledger_id", "[FRESH_AUTHORITY_ID]"),
         ("evidence_chain_head", "[FRESH_AUTHORITY_HASH]"),
+        ("replay_input_signature", "[FRESH_AUTHORITY_REPLAY_SIG]"),
+        ("build", "[THIS_BUILD]"),
     ] {
         assert!(
             obj.contains_key(field),

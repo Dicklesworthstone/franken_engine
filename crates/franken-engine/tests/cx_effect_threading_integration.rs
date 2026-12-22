@@ -168,8 +168,7 @@ fn single_cx_budget_exhaustion_threads_from_orchestrator_to_sandboxed_host_io_an
         .expect_err("3rd host effect exhausting Cx budget must fail closed and be uncatchable");
     let err_text = err.to_string();
     assert!(
-        err_text.contains("host effect dispatch failed for fs:read")
-            && err_text.contains("Capability denied"),
+        err_text.contains("capability denied: fs_read"),
         "expected uncatchable host-effect capability denial without leaking private diagnostics, got: {err_text}"
     );
     assert_eq!(

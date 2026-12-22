@@ -327,7 +327,8 @@ fn authenticated_replay_rejects_exact_artifact_tampering_before_source_execution
             v["replay_input"]["max_heap_bytes"] = 999_999_999.into();
         }),
         ("module authority", |v| {
-            v["replay_input"]["commonjs_entry"] = true.into();
+            let recorded = v["replay_input"]["commonjs_entry"] == true;
+            v["replay_input"]["commonjs_entry"] = (!recorded).into();
         }),
         ("chain sequence", |v| {
             v["evidence_chain_artifact"]["receipt"]["links"][0]["sequence"] = 9.into();

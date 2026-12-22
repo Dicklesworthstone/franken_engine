@@ -133,8 +133,9 @@ fn virtual_time_is_deterministic_modulo_signing_and_strictly_replayable() {
     let dir = scratch_dir("replay");
     let source = "const s = Date.now(); let x = 0; for (let i = 0; i < 20000; i++) x += i;\n\
         setTimeout(() => console.log(Date.now() - s), 30); console.log(Date.now() - s);\n";
+    // One file, run twice: a CommonJS program can read its own file name.
     let (first_lines, first_report) = run_with_extra(&dir, "first", source, &[]);
-    let (second_lines, second_report) = run_with_extra(&dir, "second", source, &[]);
+    let (second_lines, second_report) = run_with_extra(&dir, "first", source, &[]);
     assert_eq!(
         first_lines, second_lines,
         "virtual time must not depend on wall time"

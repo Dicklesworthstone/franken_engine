@@ -272,8 +272,7 @@ fn ac1_single_cx_budget_cancellation_and_no_standalone_control_plane_fork_g2vrp_
         .expect_err("2nd host effect exhausting Cx budget must fail closed and be uncatchable");
     let err_text = err.to_string();
     assert!(
-        err_text.contains("host effect dispatch failed for fs:read")
-            && err_text.contains("Capability denied"),
+        err_text.contains("capability denied: fs_read"),
         "expected uncatchable host-effect capability refusal, got: {err_text}"
     );
     assert_eq!(
@@ -1043,6 +1042,8 @@ fn ac2_mock_free_frankensqlite_cli_witness_crash_recovery_anti_entropy_and_self_
         entry_path.to_str().unwrap(),
         "--extension-id",
         "g2vrp23-pkg",
+        "--goal",
+        "script",
         "--witness",
         promoted_path.to_str().unwrap(),
         "--witness-trust-root",
@@ -1086,6 +1087,8 @@ fn ac2_mock_free_frankensqlite_cli_witness_crash_recovery_anti_entropy_and_self_
         entry_path.to_str().unwrap(),
         "--extension-id",
         "g2vrp23-pkg",
+        "--goal",
+        "script",
         "--witness",
         active_path.to_str().unwrap(),
         "--witness-trust-root",

@@ -216,6 +216,8 @@ fn frankenctl_compile_and_run_do_not_rewrite_literals() {
             source_path.to_str().expect("utf8"),
             "--extension-id",
             "ext-issue1",
+            "--goal",
+            "script",
         ])
         .output()
         .expect("run executes");

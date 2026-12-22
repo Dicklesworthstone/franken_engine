@@ -64,7 +64,7 @@ console.log(viaThis, typeof this.Math);
     )
     .expect("write sloppy.js");
     assert_eq!(
-        run(root.path(), "sloppy.js", None),
+        run(root.path(), "sloppy.js", Some("script")),
         ["true true true", "true true", "true true", "5 object"]
     );
 }
@@ -86,7 +86,7 @@ console.log(viaThis);
     )
     .expect("write strict.js");
     assert_eq!(
-        run(root.path(), "strict.js", None),
+        run(root.path(), "strict.js", Some("script")),
         ["true true", "true true", "true true true true", "6"]
     );
 }

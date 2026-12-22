@@ -594,10 +594,12 @@ def paired_estimates(blocks, bootstrap):
     """Resample whole paired rounds, never loop iterations within one guest."""
     import numpy as np
     result = {}
-    engine = blocks["frankenengine"]
+    # Each launch has one log duration, shared by all resampled pairs.
+    engine = np.log(np.asarray(blocks["frankenengine"], dtype=float))
     for name in ("node", "bun"):
+        peer = np.log(np.asarray(blocks[name], dtype=float))
         estimate, lower, upper = bootstrap(
-            engine, blocks[name], lambda a, b: np.mean(np.log(b) - np.log(a)))
+            engine, peer, lambda a, b: np.mean(b - a, axis=-1), vectorized=True)
         result[name] = {"throughput_ratio": math.exp(estimate),
                         "bca_95": [math.exp(lower), math.exp(upper)],
                         "independent_pairs": len(engine)}

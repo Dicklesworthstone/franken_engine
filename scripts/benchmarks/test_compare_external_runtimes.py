@@ -670,6 +670,26 @@ class PairedColdTests(unittest.TestCase):
                 bench.cold_blocks(samples[:-1] + [dict(samples[-1], **change)], 3, 2)
 
     @unittest.skipUnless(importlib.util.find_spec("scipy"), "cold bootstrap requires SciPy")
+    def test_paired_estimates_match_scalar_log_ratios_exactly(self):
+        import math
+        import numpy as np
+
+        bootstrap = bench.load_bootstrap()
+        rng = np.random.default_rng(413)
+        for n in (2, 31, 60):
+            blocks = {name: rng.integers(1, 10**10, n).tolist() for name in bench.COLD_NAMES}
+            if n == 2:
+                blocks["bun"] = blocks["frankenengine"].copy()
+            actual = bench.paired_estimates(blocks, bootstrap)
+            for name in ("node", "bun"):
+                with self.subTest(peer=name, pairs=n):
+                    mid, lo, hi = bootstrap(blocks["frankenengine"], blocks[name],
+                                            lambda a, b: np.mean(np.log(b) - np.log(a)))
+                    self.assertEqual(actual[name], {
+                        "throughput_ratio": math.exp(mid), "bca_95": [math.exp(lo), math.exp(hi)],
+                        "independent_pairs": n})
+
+    @unittest.skipUnless(importlib.util.find_spec("scipy"), "cold bootstrap requires SciPy")
     def test_cv_boundary_and_matched_intervals_ignore_preparation_and_log_order(self):
         bca_ci = bench.load_bootstrap()
 

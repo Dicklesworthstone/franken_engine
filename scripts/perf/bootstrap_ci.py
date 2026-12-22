@@ -59,7 +59,7 @@ DEFAULT_SEED = 42
 DEFAULT_RESAMPLES = 10_000
 DEFAULT_CONF = 0.95
 
-StatisticFn = Callable[[np.ndarray, np.ndarray], float]
+StatisticFn = Callable[[np.ndarray, np.ndarray], float | np.ndarray]
 
 
 # --------------------------------------------------------------------------- #
@@ -72,6 +72,8 @@ def bca_ci(
     n_resamples: int = DEFAULT_RESAMPLES,
     conf: float = DEFAULT_CONF,
     seed: int = DEFAULT_SEED,
+    *,
+    vectorized: bool = False,
 ) -> tuple[float, float, float]:
     """Paired BCa confidence interval on ``statistic_fn(a, b)``.
 
@@ -85,6 +87,9 @@ def bca_ci(
         n_resamples: number of bootstrap resamples (B).
         conf: two-sided confidence level, e.g. 0.95.
         seed: fixed RNG seed for reproducibility.
+        vectorized: the statistic also accepts two matrices of paired rows
+            and returns one estimate per row. Point and jackknife estimates
+            still use one-dimensional inputs.
 
     Returns:
         ``(point_estimate, ci_low, ci_high)``.
@@ -114,9 +119,21 @@ def bca_ci(
     # --- Bootstrap distribution (jointly resampled index, fixed seed) -------- #
     rng = np.random.default_rng(seed)
     boot = np.empty(n_resamples, dtype=float)
-    for i in range(n_resamples):
-        idx = rng.integers(0, n, n)
-        boot[i] = statistic_fn(a_arr[idx], b_arr[idx])
+    if vectorized:
+        # Row-major draws consume the same seeded indices in the same order
+        # as the scalar loop. Bound scratch space to 64K pairs or one long row.
+        batch = max(1, 65536 // n)
+        for start in range(0, n_resamples, batch):
+            target = boot[start:start + batch]
+            idx = rng.integers(0, n, (len(target), n))
+            values = statistic_fn(a_arr[idx], b_arr[idx])
+            if np.shape(values) != target.shape:
+                raise ValueError("vectorized statistic must return one value per resample")
+            target[:] = values
+    else:
+        for i in range(n_resamples):
+            idx = rng.integers(0, n, n)
+            boot[i] = statistic_fn(a_arr[idx], b_arr[idx])
 
     # --- Bias-correction z0 -------------------------------------------------- #
     # Proportion of bootstrap replicates below the observed statistic. Clamp away
@@ -416,6 +433,33 @@ class BcaSelfTest(unittest.TestCase):
     def test_rejects_mismatched_lengths(self) -> None:
         with self.assertRaises(ValueError):
             bca_ci([1.0, 2.0, 3.0], [1.0, 2.0], mean_difference)
+
+    def test_batched_resampling_preserves_every_draw_including_partial_batches(self) -> None:
+        # Each pair has a distinct index. Check the actual draws as well as
+        # the endpoints, since permuting replicates preserves quantiles.
+        a = np.arange(37, dtype=float)
+        b = a**2 + 5
+        for seed in (0, 91):
+            draws = []
+
+            def statistic(x, y):
+                if x.ndim == 2:
+                    self.assertLessEqual(x.size, 65536)
+                    np.testing.assert_array_equal(y, x**2 + 5)
+                    draws.append(x)
+                return np.mean(y - x, axis=-1)
+
+            count = 2003
+            scalar = bca_ci(a, b, statistic, n_resamples=count, seed=seed)
+            batched = bca_ci(a, b, statistic, n_resamples=count, seed=seed, vectorized=True)
+            self.assertEqual(batched, scalar)
+            rng = np.random.default_rng(seed)
+            expected = [rng.integers(0, len(a), len(a)) for _ in range(count)]
+            np.testing.assert_array_equal(np.concatenate(draws), expected)
+
+    def test_vectorized_statistic_cannot_broadcast_a_scalar(self) -> None:
+        with self.assertRaisesRegex(ValueError, "one value per resample"):
+            bca_ci(self.LSAT, self.GPA, mean_difference, n_resamples=17, vectorized=True)
 
 
 if __name__ == "__main__":

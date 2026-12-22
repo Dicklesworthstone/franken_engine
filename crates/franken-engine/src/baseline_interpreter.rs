@@ -17997,6 +17997,9 @@ impl LoopGraph {
 #[derive(Debug, Clone)]
 pub(crate) struct CompactTier1Program {
     source_module_hash: ContentHash,
+    /// Only the tier-control runner installs this on its private plan.
+    #[cfg(feature = "tier-exit-profile")]
+    pub(crate) exit_recorder: Option<Arc<crate::profiling::TierExitRecorder>>,
     /// Only a plan built directly from the final immutable eval module can
     /// share it. The weak handle pins allocation identity without keeping
     /// guest code alive when the last owner goes away.
@@ -18290,6 +18293,8 @@ impl CompactTier1Program {
         let source_module_hash = source_hash.unwrap_or_else(|| module.content_hash());
         Some(Self {
             source_module_hash,
+            #[cfg(feature = "tier-exit-profile")]
+            exit_recorder: None,
             prepared_source: None,
             witness_folds: shape_ic::WitnessFolds::default(),
             source_rest_param_indices: module

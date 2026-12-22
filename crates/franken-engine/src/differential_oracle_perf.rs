@@ -376,6 +376,11 @@ pub struct TierControlIterationEvent {
     pub order_in_pair: u8,
     pub duration_ns: u64,
     pub counters: TierExecutionCounters,
+    /// Available for the instrumented production arm only. Scalar dispatch
+    /// counts exclude any synthetic charges made outside the dispatch loop.
+    #[cfg(feature = "tier-exit-profile")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_exits: Option<crate::profiling::TierExitProfile>,
     pub execution_artifact_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deterministic_witness: Option<DeterministicEventWitness>,
@@ -2033,6 +2038,17 @@ fn run_tier_control_case(
         }
     };
 
+    #[cfg(feature = "tier-exit-profile")]
+    let (prepared, exit_recorder) = {
+        let mut prepared = prepared;
+        let recorder = prepared.compact_tier1.as_mut().map(|plan| {
+            let recorder = std::sync::Arc::new(crate::profiling::TierExitRecorder::default());
+            plan.exit_recorder = Some(recorder.clone());
+            recorder
+        });
+        (prepared, recorder)
+    };
+
     let mut pair_sequence = 0usize;
     let mut events = Vec::new();
     'phases: for (phase, count) in [
@@ -2157,6 +2173,10 @@ fn run_tier_control_case(
                 order_in_pair: if production_first { 0 } else { 1 },
                 duration_ns: production_ns,
                 counters: production_counters,
+                #[cfg(feature = "tier-exit-profile")]
+                tier_exits: exit_recorder.as_ref().map(|recorder| {
+                    recorder.finish(production_counters.tier_i_instructions_executed)
+                }),
                 execution_artifact_sha256: production_artifact_sha256.clone(),
                 deterministic_witness: Some(production_observation.deterministic_witness),
             };
@@ -2170,6 +2190,8 @@ fn run_tier_control_case(
                 order_in_pair: if production_first { 1 } else { 0 },
                 duration_ns: control_ns,
                 counters: control_counters,
+                #[cfg(feature = "tier-exit-profile")]
+                tier_exits: None,
                 execution_artifact_sha256: control_artifact_sha256.clone(),
                 deterministic_witness: Some(control_observation.deterministic_witness),
             };
@@ -2508,6 +2530,8 @@ pub fn run_tier_control_perf_with_witness(
         .collect::<Vec<_>>();
     let paired_speedup = aggregate_tier_control_paired_speedup(&cases);
     let mut degraded_reasons = Vec::new();
+    #[cfg(feature = "tier-exit-profile")]
+    degraded_reasons.push("tier-exit-profile instruments scalar dispatch timings".to_string());
     if ratios.is_empty() {
         degraded_reasons.push("no case satisfied the matched-control admission rules".to_string());
     }
@@ -3800,6 +3824,51 @@ mod tests {
         assert_eq!(first.event_count, second.event_count);
         assert_ne!(first.digest, second.digest);
         assert_ne!(first_artifact, second_artifact);
+    }
+
+    #[cfg(feature = "tier-exit-profile")]
+    #[test]
+    fn tier_control_exits_follow_each_execution_across_worker_reuse() {
+        let corpus = [PerfCorpusCase::new(
+            "map-get",
+            "const m = new Map(); m.set('x', 42); m.get('x');",
+        )];
+        let config = TierControlConfig {
+            warmup_iterations: 1,
+            measured_iterations: 2,
+            max_cv_millionths: u32::MAX,
+            engine_instruction_budget: 1_000_000,
+        };
+        let (report, events) = run_tier_control_perf(&corpus, &config);
+        assert!(report.cases[0].equivalent);
+        assert_eq!(events.len(), 6);
+        assert!(
+            report
+                .summary
+                .degraded_reasons
+                .iter()
+                .any(|reason| reason.contains("tier-exit-profile"))
+        );
+        assert_eq!(report.summary.decision, TierControlDecision::Degraded);
+        for event in events {
+            if event.arm == TierControlArm::ForcedTierR {
+                assert!(event.tier_exits.is_none());
+                continue;
+            }
+            let profile = event.tier_exits.unwrap();
+            let counts = event.counters;
+            let mut compact = profile.trailing_tier_i_instructions;
+            let mut scalar = 0;
+            for row in profile.by_opcode.values() {
+                assert!(row.tier_i_exits <= row.tier_r_dispatches);
+                assert!(row.tier_i_exits <= row.preceding_tier_i_instructions);
+                compact += row.preceding_tier_i_instructions;
+                scalar += row.tier_r_dispatches;
+            }
+            assert!(scalar > 0 && compact > 0);
+            assert_eq!(compact, counts.tier_i_instructions_executed);
+            assert_eq!(scalar + compact, counts.instructions_executed);
+        }
     }
 
     #[test]

@@ -5023,6 +5023,9 @@ __moved_to_frankenengine_control_plane_integration_tests = []
 # Adds #[inline(never)] sentinels around encode phases for perf attribution.
 # NEVER enable in production builds - measurement-only.
 _h4_profile = []
+# Count dispatch transitions in differential-oracle perf --tier-control.
+# The instrumented binary cannot produce a timing verdict.
+tier-exit-profile = []
 # Test-only: exposes `MockTeeProvider`/`MockAttestationQuote` (the TEE
 # attestation *simulator*) to cross-crate integration tests. The mock signs
 # with a fixed, publicly-known HMAC-SHA256 key and attests NOTHING about a real

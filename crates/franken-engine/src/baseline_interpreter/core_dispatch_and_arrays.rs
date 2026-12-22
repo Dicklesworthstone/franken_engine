@@ -14147,6 +14147,15 @@ impl InterpreterCore {
             let reentrant_only = self.tier_r_always_reentrant(instr_ref);
             self.charge_dispatch_step(checkpoint_guard)?;
 
+            // Count the charged fallback, not failed probes. A compact block
+            // and scalar dispatch can both decline the same instruction.
+            #[cfg(feature = "tier-exit-profile")]
+            if let Some((_, entry)) = &self.top_level_compact_tier1
+                && let Some(recorder) = &entry.exit_recorder
+            {
+                recorder.record(instr_ref, self.tier_i_instructions_executed);
+            }
+
             // Count dispatch once, before any terminal, throwing or reentrant
             // handoff. Tail-only recording missed Halt, terminal Return and
             // builtin calls, and erased the faulting opcode on failed runs.

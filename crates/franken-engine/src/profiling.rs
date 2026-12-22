@@ -13,6 +13,67 @@ use crate::ir_contract::Ir3Instruction;
 
 mod opcode;
 
+/// One opcode's share of charged scalar dispatches and transitions out of Tier I.
+#[cfg(feature = "tier-exit-profile")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierExitCounts {
+    pub tier_r_dispatches: u64,
+    pub tier_i_exits: u64,
+    pub preceding_tier_i_instructions: u64,
+}
+
+/// One execution, with a run defined by consecutive compact instructions.
+/// A run ending at completion has no scalar opcode to attribute it to.
+#[cfg(feature = "tier-exit-profile")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierExitProfile {
+    pub by_opcode: BTreeMap<String, TierExitCounts>,
+    pub trailing_tier_i_instructions: u64,
+}
+
+// Each prepared case owns a recorder. Plan clones carry it to the worker
+// and callbacks. No worker-local or process-global state survives the case.
+#[cfg(feature = "tier-exit-profile")]
+#[derive(Debug, Default)]
+pub(crate) struct TierExitRecorder {
+    state: Mutex<TierExitState>,
+}
+
+#[cfg(feature = "tier-exit-profile")]
+#[derive(Debug, Default)]
+struct TierExitState {
+    last_compact_count: u64,
+    by_opcode: BTreeMap<&'static str, TierExitCounts>,
+}
+
+#[cfg(feature = "tier-exit-profile")]
+impl TierExitRecorder {
+    pub(crate) fn record(&self, instruction: &Ir3Instruction, compact_count: u64) {
+        let mut state = self.state.lock().expect("tier exit recorder poisoned");
+        let length = compact_count - state.last_compact_count;
+        state.last_compact_count = compact_count;
+        let name = opcode::NAMES[opcode::index(instruction)];
+        let counts = state.by_opcode.entry(name).or_default();
+        counts.tier_r_dispatches += 1;
+        if length != 0 {
+            counts.tier_i_exits += 1;
+            counts.preceding_tier_i_instructions += length;
+        }
+    }
+
+    pub(crate) fn finish(&self, compact_count: u64) -> TierExitProfile {
+        let state = std::mem::take(&mut *self.state.lock().expect("tier exit recorder poisoned"));
+        TierExitProfile {
+            by_opcode: state
+                .by_opcode
+                .into_iter()
+                .map(|(name, counts)| (name.to_owned(), counts))
+                .collect(),
+            trailing_tier_i_instructions: compact_count - state.last_compact_count,
+        }
+    }
+}
+
 /// Profiling configuration options.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfilingConfig {
@@ -485,6 +546,34 @@ pub fn instruction_name(instruction: &Ir3Instruction) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tier-exit-profile")]
+    #[test]
+    fn tier_exits_count_runs_once_and_keep_the_final_compact_tail() {
+        let recorder = TierExitRecorder::default();
+        let add = Ir3Instruction::Add {
+            dst: 1,
+            lhs: 1,
+            rhs: 0,
+        };
+        let load = Ir3Instruction::LoadInt { dst: 0, value: 42 };
+        recorder.record(&load, 0);
+        recorder.record(&add, 4);
+        recorder.record(&add, 4);
+        recorder.record(&add, 11);
+        let profile = recorder.finish(13);
+        assert_eq!(profile.by_opcode["LoadInt"].tier_i_exits, 0);
+        assert_eq!(
+            profile.by_opcode["Add"],
+            TierExitCounts {
+                tier_r_dispatches: 3,
+                tier_i_exits: 2,
+                preceding_tier_i_instructions: 11,
+            }
+        );
+        assert_eq!(profile.trailing_tier_i_instructions, 2);
+        assert_eq!(recorder.finish(0), TierExitProfile::default());
+    }
 
     #[test]
     fn test_profiler_instruction_counting() {

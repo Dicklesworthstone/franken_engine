@@ -450,7 +450,8 @@ fn judge(args: &RecordedRunArgs, policy: &LossMatrix) -> Result<Counterfactual, 
     let not_again = |error: String| format!("the recorded run cannot be judged again: {error}");
     let ((replayed, recorded), mut original, inputs, mut prepared) = match &report {
         ReplayableReport::Run(report, summary) => {
-            let first = replay_run_report(&replay, report, summary.as_ref()).map_err(not_again)?;
+            let first =
+                replay_run_report(&replay, report, summary.as_deref()).map_err(not_again)?;
             let input = &report.replay_input;
             let root = load_pinned_capability_witness_trust(
                 input.capability_witness.as_ref(),
@@ -1481,7 +1482,7 @@ mod tests {
         else {
             panic!("a contained run has a run report");
         };
-        let (_, run) = replay_run_report(&replay, &report, summary.as_ref()).unwrap();
+        let (_, run) = replay_run_report(&replay, &report, summary.as_deref()).unwrap();
         assert_eq!(first_difference(&run, &run).unwrap(), None);
         let mut other = run.clone();
         other.guard[0].hook_context.instruction_count += 1;

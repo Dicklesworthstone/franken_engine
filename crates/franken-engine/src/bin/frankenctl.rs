@@ -16554,14 +16554,14 @@ fn validate_authenticated_sandbox_shape(raw: &serde_json::Value) -> Result<(), S
 
 /// A report whose program can be run again.
 enum ReplayableReport {
-    Run(Box<ReplayableRunReport>, Option<AgentSandboxReport>),
+    Run(Box<ReplayableRunReport>, Option<Box<AgentSandboxReport>>),
     Failed(Box<ReplayableFailedRunReport>),
 }
 
 fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
     let (mut output, _) = match load_replayable_report(&args)? {
         ReplayableReport::Run(report, summary) => {
-            replay_run_report(&args, &report, summary.as_ref())?
+            replay_run_report(&args, &report, summary.as_deref())?
         }
         ReplayableReport::Failed(report) => replay_failed_run_report(&args, &report)?,
     };
@@ -16634,7 +16634,7 @@ fn load_replayable_report(args: &ReplayArgs) -> Result<ReplayableReport, String>
         {
             return Err("agent-sandbox summary signer differs from its evidence chain".to_string());
         }
-        (sandbox.replay, Some(sandbox.report))
+        (sandbox.replay, Some(Box::new(sandbox.report)))
     } else {
         let report: ReplayableRunReport = serde_json::from_value(raw_value).map_err(|error| {
             format!(

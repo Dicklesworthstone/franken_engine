@@ -705,7 +705,29 @@ pub enum NativeBuiltinModule {
     Tls,
 }
 
+/// Where what a module load returns came from. It decides the label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadedFrom {
+    /// Module bytes that the host delivered.
+    Host,
+    /// The engine. Whatever a program stores on the module object keeps its
+    /// own property label.
+    Engine,
+    /// The engine, for a module that starts host effects. The label also covers
+    /// everything reachable from the module object.
+    EngineEffects,
+}
+
 impl NativeBuiltinModule {
+    pub(crate) fn loaded_from(self) -> LoadedFrom {
+        match self {
+            Self::Http | Self::Https | Self::ChildProcess | Self::Net | Self::Tls => {
+                LoadedFrom::EngineEffects
+            }
+            _ => LoadedFrom::Engine,
+        }
+    }
+
     pub fn from_specifier(specifier: &str) -> Option<Self> {
         match specifier {
             "buffer" | "node:buffer" => Some(Self::Buffer),

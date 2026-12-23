@@ -212,10 +212,10 @@ use crate::module_compatibility_matrix::CompatibilityMode;
 #[cfg(test)]
 use crate::module_resolver::ResolutionOutcome;
 use crate::module_resolver::{
-    ExecutionModuleResolver, ImportStyle, MetadataResolutionOutcome, ModuleMetadataTarget,
-    ModuleRequest, ModuleSourceKind, ModuleSyntax, NativeBuiltinModule, ResolutionContext,
-    ResolutionErrorCode, ResolvedModule, SharedResolutionOutcome, SharedResolvedModule,
-    node_builtin_specifier, validate_import_attributes,
+    ExecutionModuleResolver, ImportStyle, LoadedFrom, MetadataResolutionOutcome,
+    ModuleMetadataTarget, ModuleRequest, ModuleSourceKind, ModuleSyntax, NativeBuiltinModule,
+    ResolutionContext, ResolutionErrorCode, ResolvedModule, SharedResolutionOutcome,
+    SharedResolvedModule, node_builtin_specifier, validate_import_attributes,
 };
 use crate::object_model::{SymbolId, WellKnownSymbol};
 use crate::parser::{

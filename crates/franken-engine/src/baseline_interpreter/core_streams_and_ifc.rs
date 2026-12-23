@@ -15277,22 +15277,23 @@ impl InterpreterCore {
         module: &Ir3Module,
         specifier: &JsString,
     ) -> Result<Value, InterpreterError> {
-        self.import_module_with_native_effect_provenance(
+        self.import_module_from(
             module,
             specifier,
             &ImportAttributes::default(),
-            &mut false,
+            &mut LoadedFrom::Host,
         )
     }
 
-    pub(super) fn import_module_with_native_effect_provenance(
+    /// `import_module` that also says where the module came from.
+    pub(super) fn import_module_from(
         &mut self,
         module: &Ir3Module,
         specifier: &JsString,
         import_attributes: &ImportAttributes,
-        native_effect: &mut bool,
+        loaded_from: &mut LoadedFrom,
     ) -> Result<Value, InterpreterError> {
-        *native_effect = false;
+        *loaded_from = LoadedFrom::Host;
         let specifier = Self::utf8_module_specifier(specifier)?;
         self.run_module_import_hook(module, specifier)?;
         let prelinked = self.static_import_is_prelinked(module, Some(specifier));
@@ -15325,14 +15326,7 @@ impl InterpreterCore {
         {
             let namespace =
                 self.load_native_builtin_namespace(module, source, native, import_bound.as_ref())?;
-            *native_effect = matches!(
-                native,
-                NativeBuiltinModule::Http
-                    | NativeBuiltinModule::Https
-                    | NativeBuiltinModule::ChildProcess
-                    | NativeBuiltinModule::Net
-                    | NativeBuiltinModule::Tls
-            );
+            *loaded_from = native.loaded_from();
             return Ok(namespace);
         }
         let resolved = match &delivered {
@@ -15354,14 +15348,7 @@ impl InterpreterCore {
                         native,
                         import_bound.as_ref(),
                     )?;
-                    *native_effect = matches!(
-                        native,
-                        NativeBuiltinModule::Http
-                            | NativeBuiltinModule::Https
-                            | NativeBuiltinModule::ChildProcess
-                            | NativeBuiltinModule::Net
-                            | NativeBuiltinModule::Tls
-                    );
+                    *loaded_from = native.loaded_from();
                     return Ok(namespace);
                 }
             },
@@ -16437,30 +16424,24 @@ impl InterpreterCore {
         module: &Ir3Module,
         specifier: &JsString,
     ) -> Result<Value, InterpreterError> {
-        self.require_module_with_native_effect_provenance(module, specifier, &mut false)
+        self.require_module_from(module, specifier, &mut LoadedFrom::Host)
     }
 
-    pub(super) fn require_module_with_native_effect_provenance(
+    /// `require_module` that also says where the module came from.
+    pub(super) fn require_module_from(
         &mut self,
         module: &Ir3Module,
         specifier: &JsString,
-        native_effect: &mut bool,
+        loaded_from: &mut LoadedFrom,
     ) -> Result<Value, InterpreterError> {
-        *native_effect = false;
+        *loaded_from = LoadedFrom::Host;
         let specifier = Self::utf8_module_specifier(specifier)?;
         self.run_pre_import_hook(module, specifier)?;
         if self.module_resolver.is_none()
             && let Some(native) = NativeBuiltinModule::from_specifier(specifier)
         {
             let value = self.native_builtin_module(module, native, None)?;
-            *native_effect = matches!(
-                native,
-                NativeBuiltinModule::Http
-                    | NativeBuiltinModule::Https
-                    | NativeBuiltinModule::ChildProcess
-                    | NativeBuiltinModule::Net
-                    | NativeBuiltinModule::Tls
-            );
+            *loaded_from = native.loaded_from();
             return Ok(value);
         }
         let delivered = self
@@ -16482,14 +16463,7 @@ impl InterpreterCore {
             && let Some(native) = NativeBuiltinModule::from_record(&source.module.record)
         {
             let value = self.load_native_builtin_resolved(module, source, native, None)?;
-            *native_effect = matches!(
-                native,
-                NativeBuiltinModule::Http
-                    | NativeBuiltinModule::Https
-                    | NativeBuiltinModule::ChildProcess
-                    | NativeBuiltinModule::Net
-                    | NativeBuiltinModule::Tls
-            );
+            *loaded_from = native.loaded_from();
             return Ok(value);
         }
         let is_json = match delivered.as_ref() {

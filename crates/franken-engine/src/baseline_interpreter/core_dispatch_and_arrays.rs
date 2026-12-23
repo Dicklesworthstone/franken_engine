@@ -927,11 +927,11 @@ impl InterpreterCore {
                     WitnessEventKind::HostcallDispatched,
                     Some("cap:module_load"),
                 );
-                let mut native_effect = false;
-                let result = self.dispatch_require_hostcall_with_native_effect_provenance(
+                let mut loaded_from = LoadedFrom::Host;
+                let result = self.dispatch_require_hostcall_from(
                     args,
                     Some(module),
-                    &mut native_effect,
+                    &mut loaded_from,
                 );
                 self.current_module_specifier = previous_module_specifier;
                 if let Ok(value) = &result {
@@ -940,7 +940,7 @@ impl InterpreterCore {
                     // a cached load must retain all guest-written state and
                     // opaque accessors. Ordinary source loads keep their
                     // existing Internal floor, including source re-exports.
-                    let result_label = if native_effect {
+                    let result_label = if loaded_from == LoadedFrom::EngineEffects {
                         let Value::Object(object) = value else {
                             return Err(InterpreterError::InternalError {
                                 details: "native effect provider returned a non-object".to_string(),
@@ -952,13 +952,11 @@ impl InterpreterCore {
                             Label::Public,
                         )?)
                     } else {
-                        hostcall_result_contract("module_load")
-                            .result_label(&args_label, None)
-                            .join(
-                                self.pending_hostcall_result_label
-                                    .as_ref()
-                                    .unwrap_or(&Label::Public),
-                            )
+                        Self::module_load_label("module_load", loaded_from, &args_label).join(
+                            self.pending_hostcall_result_label
+                                .as_ref()
+                                .unwrap_or(&Label::Public),
+                        )
                     };
                     self.replace_pending_hostcall_result_label(Some(result_label))?;
                 }
@@ -15860,9 +15858,9 @@ impl InterpreterCore {
                         WitnessEventKind::HostcallDispatched,
                         Some("cap:module_load"),
                     );
-                    let mut native_effect = false;
+                    let mut loaded_from = LoadedFrom::Host;
                     self.clear_pending_hostcall_result_label();
-                    let namespace = self.dispatch_import_hostcall_with_native_effect_provenance(
+                    let namespace = self.dispatch_import_hostcall_from(
                         "module_load",
                         RegRange {
                             start: specifier,
@@ -15870,9 +15868,11 @@ impl InterpreterCore {
                         },
                         Some(module),
                         import_attributes,
-                        &mut native_effect,
+                        &mut loaded_from,
                     )?;
-                    let result_label = if native_effect && let Value::Object(object) = &namespace {
+                    let result_label = if loaded_from == LoadedFrom::EngineEffects
+                        && let Value::Object(object) = &namespace
+                    {
                         // Authentication and the import-bound checks already
                         // completed. A pure engine-owned effect namespace is
                         // not a source read, but its cached export graph and
@@ -15892,8 +15892,7 @@ impl InterpreterCore {
                         let observed = self
                             .take_pending_hostcall_result_label()
                             .unwrap_or(Label::Public);
-                        hostcall_result_contract("module_load")
-                            .result_label(&specifier_label, None)
+                        Self::module_load_label("module_load", loaded_from, &specifier_label)
                             .join(&observed)
                     };
                     self.write_reg_with_label(dst, namespace, result_label)?;

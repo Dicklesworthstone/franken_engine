@@ -242,16 +242,18 @@ impl InterpreterCore {
         // and execution context are retained by the task, independently of a
         // preceding job's temporary hostcall-result publication.
         self.clear_pending_hostcall_result_label();
-        let mut native_effect = false;
+        let mut loaded_from = LoadedFrom::Host;
         let outcome = self
             .dynamic_import_namespace(
                 module,
                 &task.specifier,
                 &task.import_attributes,
-                &mut native_effect,
+                &mut loaded_from,
             )
             .and_then(|namespace| {
-                let label = if native_effect && let Value::Object(object) = &namespace {
+                let label = if loaded_from == LoadedFrom::EngineEffects
+                    && let Value::Object(object) = &namespace
+                {
                     // As for static imports and require, authenticated native
                     // factories read no host source bytes. Keep selection,
                     // cached mutations and accessor observations; source
@@ -264,8 +266,11 @@ impl InterpreterCore {
                         .unwrap_or(Label::Public);
                     self.join_owned_label_with_temporary_budget(label, &observed)?
                 } else {
-                    hostcall_result_contract(crate::capability::DYNAMIC_IMPORT_CAPABILITY)
-                        .result_label(&task.label, None)
+                    Self::module_load_label(
+                        crate::capability::DYNAMIC_IMPORT_CAPABILITY,
+                        loaded_from,
+                        &task.label,
+                    )
                 };
                 Ok((namespace, label))
             });
@@ -320,9 +325,9 @@ impl InterpreterCore {
         module: &Ir3Module,
         specifier: &str,
         import_attributes: &ImportAttributes,
-        native_effect: &mut bool,
+        loaded_from: &mut LoadedFrom,
     ) -> Result<Value, InterpreterError> {
-        *native_effect = false;
+        *loaded_from = LoadedFrom::Host;
         self.run_pre_import_hook(module, specifier)?;
         // bd-j8f7q: a unit lowered under the bounded-imports contract assumed
         // every ImportCall yields at most IFC_BOUNDED_IMPORT_LABEL, whatever
@@ -345,14 +350,7 @@ impl InterpreterCore {
                     native,
                     import_bound.as_ref(),
                 )?;
-                *native_effect = matches!(
-                    native,
-                    NativeBuiltinModule::Http
-                        | NativeBuiltinModule::Https
-                        | NativeBuiltinModule::ChildProcess
-                        | NativeBuiltinModule::Net
-                        | NativeBuiltinModule::Tls
-                );
+                *loaded_from = native.loaded_from();
                 return Ok(namespace);
             }
             return self.load_module_resolved(
@@ -387,14 +385,7 @@ impl InterpreterCore {
                 native,
                 import_bound.as_ref(),
             )?;
-            *native_effect = matches!(
-                native,
-                NativeBuiltinModule::Http
-                    | NativeBuiltinModule::Https
-                    | NativeBuiltinModule::ChildProcess
-                    | NativeBuiltinModule::Net
-                    | NativeBuiltinModule::Tls
-            );
+            *loaded_from = native.loaded_from();
             return Ok(namespace);
         }
         let package_resolution::ModuleResolutionTarget::File(path) = target else {

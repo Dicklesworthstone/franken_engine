@@ -838,6 +838,7 @@ impl InterpreterCore {
     /// A host call that answers through a promise or a child process returns
     /// that object whatever the host says. The answer labels the settlement and
     /// the events, so the object itself carries only the labels of the request.
+    /// The same holds for `import()` and the module it loads.
     pub(super) fn answers_later(&self, tag: &str, result: &Value) -> bool {
         let tag = tag
             .strip_prefix(APPLY_HOSTCALL_TARGET_PREFIX)
@@ -848,6 +849,10 @@ impl InterpreterCore {
         match row.dispatch {
             HostcallDispatchBinding::HostIo => matches!(result, Value::Promise(_)),
             HostcallDispatchBinding::ProcessSpawn => self.is_child_process(result),
+            HostcallDispatchBinding::ModuleImport => {
+                tag == crate::capability::DYNAMIC_IMPORT_CAPABILITY
+                    && matches!(result, Value::Promise(_))
+            }
             _ => false,
         }
     }
@@ -1203,6 +1208,18 @@ impl InterpreterCore {
         match self.read_reg(object)? {
             Value::Object(id) => Ok(self.proxy_record(id)?.is_some()),
             _ => Ok(false),
+        }
+    }
+
+    /// The label of a loaded module object. `selected` is what chose it.
+    pub(super) fn module_load_label(
+        capability: &str,
+        loaded_from: LoadedFrom,
+        selected: &Label,
+    ) -> Label {
+        match loaded_from {
+            LoadedFrom::Host => hostcall_result_contract(capability).result_label(selected, None),
+            LoadedFrom::Engine | LoadedFrom::EngineEffects => selected.clone(),
         }
     }
 

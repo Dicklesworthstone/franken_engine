@@ -31,6 +31,8 @@ use frankenengine_extension_host::host_io::{
     HostIoExceptionProvenance, HostIoOutcome, HostIoProvider, HostIoRequest, HostIoResponse,
 };
 
+/// A program with this in it is a CommonJS module that may load others.
+const COMMONJS: &str = "/* commonjs */";
 /// Different in every one of the bits that are sent.
 const OPPOSITES: [&str; 2] = ["UUUUUUUUUUUU", "********aaaa"];
 /// Bits of the secret each steering row tries to send.
@@ -152,7 +154,10 @@ struct Run {
 
 /// `S` is the protected file, or a public literal with the same text.
 fn run(body: &str, sink: Sink, credential: bool, text: &str, protected: bool) -> Run {
-    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+        commonjs_entry: body.contains(COMMONJS),
+        ..OrchestratorConfig::default()
+    });
     let metadata = class(credential);
     run_with(&mut orchestrator, body, sink, metadata, text, protected).0
 }
@@ -231,6 +236,7 @@ fn run_with(
             "network_egress",
         ]
         .into_iter()
+        .chain(body.contains(COMMONJS).then_some("module_load"))
         .map(str::to_string)
         .collect(),
         version: "1.0.0".to_string(),
@@ -1494,6 +1500,82 @@ fn a_program_that_does_not_depend_on_the_secret_still_sends() {
         }
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// A core module is part of the engine. Loading one reads nothing protected,
+/// so calling what it exports decides nothing either.
+#[test]
+fn a_program_that_uses_core_modules_still_sends() {
+    let programs = [
+        "const { join } = require('path'); join('a', S);",
+        "const util = require('util'); util.format('%s', S);",
+        "require('util').promisify((done) => done(null, S))();",
+        "const E = require('events'); class A extends E {} new A().emit('x', S);",
+        "require('assert').strictEqual(1, 1);",
+        "const { StringDecoder } = require('string_decoder'); new StringDecoder('utf8');",
+        "require('crypto').createHash('sha256').update(S).digest('hex');",
+        "require('timers').setTimeout(() => {}, 1);",
+        "const { Readable } = require('stream'); Readable.from([1]);",
+        "require('fs').existsSync('secret.txt');",
+        "require('node:url').parse('http://a/');",
+        "import('node:util').then((util) => util.format('%s', S));",
+        "import('path').then(({ join }) => { join('a', S); send('ok'); });",
+        "(async () => { const { format } = await import('util'); format(S); send('ok'); })();",
+    ];
+    let mut refused = Vec::new();
+    for body in programs {
+        let body = if body.contains("send(") {
+            format!("{COMMONJS} {body}")
+        } else {
+            format!("{COMMONJS} {body} send('ok');")
+        };
+        for (sink, credential) in PROTECTED {
+            let run = run(&body, sink, credential, &random_secret(), true);
+            if run.output.len() != 1 || !run.output[0].contains("ok") {
+                refused.push(format!("{body} {sink:?} {credential}: {run:?}"));
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// What a program keeps on a core module has its own label.
+#[test]
+fn a_secret_kept_on_a_core_module_is_confined() {
+    let rows = [
+        (
+            "kept as a value",
+            "require('util').mark = S; send(require('util').mark);",
+        ),
+        (
+            "kept as a value and imported",
+            "require('util').mark = S; import('util').then((m) => send(m.default.mark));",
+        ),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &rows.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let rows = [
+        (
+            "chosen function kept on a module",
+            "require('util').pick = [() => 0, () => emit(i)][b]; require('util').pick();",
+        ),
+        (
+            "chosen module",
+            "if (require(['util', 'path'][b]).sep) emit(i);",
+        ),
+        (
+            "chosen imported module",
+            "import(['util', 'path'][b]).then((m) => { if (m.sep) emit(i); });",
+        ),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &rows.each_ref().map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
 }
 
 /// Builds programs out of random statements over public and protected values.

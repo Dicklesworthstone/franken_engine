@@ -15175,17 +15175,17 @@ impl InterpreterCore {
         args: RegRange,
         module: Option<&Ir3Module>,
     ) -> Result<Value, InterpreterError> {
-        self.dispatch_require_hostcall_with_native_effect_provenance(args, module, &mut false)
+        self.dispatch_require_hostcall_from(args, module, &mut LoadedFrom::Host)
     }
 
-    pub(super) fn dispatch_require_hostcall_with_native_effect_provenance(
+    pub(super) fn dispatch_require_hostcall_from(
         &mut self,
         args: RegRange,
         module: Option<&Ir3Module>,
-        native_effect: &mut bool,
+        loaded_from: &mut LoadedFrom,
     ) -> Result<Value, InterpreterError> {
         let args_hash = self.hostcall_arguments_hash(args);
-        let outcome = self.dispatch_require_hostcall_inner(args, module, native_effect);
+        let outcome = self.dispatch_require_hostcall_inner(args, module, loaded_from);
         // Module evaluation can recursively complete another module hostcall.
         // Record in completion order so nested records remain timestamp-
         // monotonic while retaining deterministic instruction-clock time.
@@ -15794,7 +15794,7 @@ impl InterpreterCore {
         &mut self,
         args: RegRange,
         module: Option<&Ir3Module>,
-        native_effect: &mut bool,
+        loaded_from: &mut LoadedFrom,
     ) -> Result<Value, InterpreterError> {
         let spec_val = if args.count > 0 {
             self.read_reg(args.start)?
@@ -15812,7 +15812,7 @@ impl InterpreterCore {
         let module = module.ok_or_else(|| InterpreterError::InternalError {
             details: "module:require apply hostcall missing module context".to_string(),
         })?;
-        match self.require_module_with_native_effect_provenance(module, &specifier, native_effect) {
+        match self.require_module_from(module, &specifier, loaded_from) {
             // Node names the request as written, not the resolved path.
             Err(InterpreterError::ModuleResolutionFailed { reason, .. }) => Err(self
                 .throw_module_resolution_failure(
@@ -15890,24 +15890,24 @@ impl InterpreterCore {
         args: RegRange,
         module: Option<&Ir3Module>,
     ) -> Result<Value, InterpreterError> {
-        self.dispatch_import_hostcall_with_native_effect_provenance(
+        self.dispatch_import_hostcall_from(
             capability,
             args,
             module,
             &ImportAttributes::default(),
-            &mut false,
+            &mut LoadedFrom::Host,
         )
     }
 
-    pub(super) fn dispatch_import_hostcall_with_native_effect_provenance(
+    pub(super) fn dispatch_import_hostcall_from(
         &mut self,
         capability: &str,
         args: RegRange,
         module: Option<&Ir3Module>,
         import_attributes: &ImportAttributes,
-        native_effect: &mut bool,
+        loaded_from: &mut LoadedFrom,
     ) -> Result<Value, InterpreterError> {
-        *native_effect = false;
+        *loaded_from = LoadedFrom::Host;
         // Telemetry's arguments_hash identifies register operands, as for other
         // instructions. Static attributes are authenticated by the enclosing
         // IR hash and checked on every request; this hash is not a route grant.
@@ -15915,7 +15915,7 @@ impl InterpreterCore {
         let outcome = if capability == crate::capability::DYNAMIC_IMPORT_CAPABILITY {
             self.dynamic_import(args, module)
         } else {
-            self.dispatch_import_hostcall_inner(args, module, import_attributes, native_effect)
+            self.dispatch_import_hostcall_inner(args, module, import_attributes, loaded_from)
         };
         // See `dispatch_require_hostcall`: nested module evaluation records
         // inner completions first, so the outer record takes its timestamp at
@@ -15930,7 +15930,7 @@ impl InterpreterCore {
         args: RegRange,
         module: Option<&Ir3Module>,
         import_attributes: &ImportAttributes,
-        native_effect: &mut bool,
+        loaded_from: &mut LoadedFrom,
     ) -> Result<Value, InterpreterError> {
         let specifier_value = if args.count > 0 {
             self.read_reg(args.start)?
@@ -15948,12 +15948,7 @@ impl InterpreterCore {
         let module = module.ok_or_else(|| InterpreterError::InternalError {
             details: "module import hostcall missing module context".to_string(),
         })?;
-        self.import_module_with_native_effect_provenance(
-            module,
-            &specifier,
-            import_attributes,
-            native_effect,
-        )
+        self.import_module_from(module, &specifier, import_attributes, loaded_from)
     }
 
     /// Read ImportCall's options using ordinary Get and own-property

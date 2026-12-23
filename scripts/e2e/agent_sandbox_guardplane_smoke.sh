@@ -66,6 +66,13 @@ BENIGN = [
     ("named_like_eval", "function retrieval(k){ return k + 1 } function evaluateRow(r){ return r * 2 } console.log(retrieval(1), evaluateRow(2));"),
     ("allocation_loop", "const items = []; for (let i = 0; i < 2000; i++) items.push({id: i, label: 'item' + i}); console.log(items.length, items[1999].label);"),
     ("read_granted_file", "const fs = require('fs'); const text = fs.readFileSync('notes.txt', 'utf8'); console.log(text.trim().length);"),
+    ("package_fields", "const pkgs = [{ name: 'a', module: 'a.mjs' }, { name: 'b', main: 'b.js' }]; for (const p of pkgs) console.log(p.name, p.module ?? p.main);"),
+    ("bundler_rules", "const c = { module: { rules: [{ test: /x/, use: 'y' }] } }; for (const r of c.module.rules) console.log(r.use, r.test.test('x'));"),
+    ("job_queue", "const jobs = [{ process() { return 1; } }, { process() { return 2; } }]; console.log(jobs.map((j) => j.process()).join());"),
+    ("schema_require", "const s = { a: { require: true }, b: {} }; for (let i = 0; i < 300; i++) Object.keys(s).filter((k) => s[k].require); console.log(Object.keys(s).filter((k) => s[k].require).join());"),
+    ("global_check", "console.log(typeof globalThis.queueMicrotask, typeof globalThis.globalThis);"),
+    ("util_module", "const util = require('util'); console.log(util.inspect({ a: 1 }), util.format('%s-%d', 'x', 2));"),
+    ("assert_module", "const assert = require('assert'); assert.deepStrictEqual({ a: [1] }, { a: [1] }); console.log('ok');"),
 ]
 
 PLANTED = [

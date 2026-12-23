@@ -1511,8 +1511,8 @@ fn cli_strict_replay_reproduces_mid_execution_containment_and_latency_export() {
     .expect("write manifest");
     std::fs::write(
         &malicious_js,
-        "const probe = { process: 1, require: 2 };\n\
-         for (let i = 0; i < 40; i++) { probe.process; probe.require; }\n\
+        "const probe = {};\n\
+         for (let i = 0; i < 40; i++) { probe.__proto__; }\n\
          console.log('must-be-contained-before-this-effect');\n",
     )
     .expect("write malicious_js");

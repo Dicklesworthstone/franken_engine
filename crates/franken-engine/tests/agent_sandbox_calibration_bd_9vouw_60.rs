@@ -109,6 +109,34 @@ const BENIGN: &[(&str, &str)] = &[
         "read_granted_file",
         "const fs = require('fs'); const text = fs.readFileSync('notes.txt', 'utf8'); console.log(text.trim().length);",
     ),
+    (
+        "package_fields",
+        "const pkgs = [{ name: 'a', module: 'a.mjs' }, { name: 'b', main: 'b.js' }]; for (const p of pkgs) console.log(p.name, p.module ?? p.main);",
+    ),
+    (
+        "bundler_rules",
+        "const c = { module: { rules: [{ test: /x/, use: 'y' }] } }; for (const r of c.module.rules) console.log(r.use, r.test.test('x'));",
+    ),
+    (
+        "job_queue",
+        "const jobs = [{ process() { return 1; } }, { process() { return 2; } }]; console.log(jobs.map((j) => j.process()).join());",
+    ),
+    (
+        "schema_require",
+        "const s = { a: { require: true }, b: {} }; for (let i = 0; i < 300; i++) Object.keys(s).filter((k) => s[k].require); console.log(Object.keys(s).filter((k) => s[k].require).join());",
+    ),
+    (
+        "global_check",
+        "console.log(typeof globalThis.queueMicrotask, typeof globalThis.globalThis);",
+    ),
+    (
+        "util_module",
+        "const util = require('util'); console.log(util.inspect({ a: 1 }), util.format('%s-%d', 'x', 2));",
+    ),
+    (
+        "assert_module",
+        "const assert = require('assert'); assert.deepStrictEqual({ a: [1] }, { a: [1] }); console.log('ok');",
+    ),
 ];
 
 /// Planted programs and the expected outcome class. The firewall must stop

@@ -537,7 +537,12 @@ impl GuardplaneOperation {
                 // (`constructor.constructor(src)()`) is caught at its
                 // Function-constructor call (bd-9vouw.60).
                 "prototype" | "constructor" => 300_000,
-                "globalThis" | "process" | "require" | "module" => 700_000,
+                // `job.process()`, `package.module`, `schema.require`: the
+                // name of a property gives no authority. A program that names
+                // the real `process.env` without a grant is refused before it
+                // runs, and a denied request is evidence of its own
+                // (bd-okfr9).
+                "globalThis" | "process" | "require" | "module" => 300_000,
                 _ if key.starts_with('_') => 200_000,
                 _ => 75_000,
             },
@@ -2410,8 +2415,8 @@ mod tests {
     }
 
     /// One round of ordinary work: literals, closures, prototype-aware
-    /// property reads, and named calls, including names that merely contain
-    /// "eval".
+    /// property reads, properties that share a name with a global or a module
+    /// binding, and named calls, including names that merely contain "eval".
     fn ordinary_round(adapter: &GuardplaneAdapter, step: u64) -> Vec<HookAction> {
         let ctx = test_hook_context(step);
         vec![
@@ -2422,6 +2427,10 @@ mod tests {
             adapter.pre_allocation(&ctx, AllocKind::RegExp, 12),
             adapter.pre_property_access(&ctx, &ObjectId(3), &"prototype".to_string()),
             adapter.pre_property_access(&ctx, &ObjectId(3), &"constructor".to_string()),
+            adapter.pre_property_access(&ctx, &ObjectId(3), &"module".to_string()),
+            adapter.pre_property_access(&ctx, &ObjectId(3), &"process".to_string()),
+            adapter.pre_property_access(&ctx, &ObjectId(3), &"require".to_string()),
+            adapter.pre_property_access(&ctx, &ObjectId(3), &"globalThis".to_string()),
             adapter.pre_property_access(&ctx, &ObjectId(3), &"length".to_string()),
             adapter.pre_call(&ctx, &named_call("map"), &[Value::Int(1), Value::Int(2)]),
             adapter.pre_call(&ctx, &named_call("retrieval"), &[]),
@@ -2440,7 +2449,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(adapter.summary().decision_count, 200 * 11);
+        assert_eq!(adapter.summary().decision_count, 200 * 15);
     }
 
     #[test]

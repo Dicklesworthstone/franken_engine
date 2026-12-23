@@ -25,6 +25,7 @@ mod shape_loop;
 #[cfg(test)]
 thread_local! {
     static PROJECTED_ROW_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PROJECTED_CALL_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 use std::collections::VecDeque;
@@ -5389,6 +5390,20 @@ impl InterpreterCore {
                     {
                         break;
                     }
+                    // Leaf batches need a warm call window and the committed
+                    // counters at quantum entry. Retry after the first trip
+                    // and after the scalar trip that emitted a promotion.
+                    // Several calls can straddle the threshold in one trip.
+                    if tracked_call_delta != 0
+                        && ((tracked_backedge_base == 0 && tracked_backedge_delta == 1)
+                            || (tracked_backedge_base < jit_hot_threshold
+                                && tracked_backedge_delta
+                                    >= jit_hot_threshold - tracked_backedge_base)
+                            || (tracked_call_base < jit_hot_threshold
+                                && tracked_call_delta >= jit_hot_threshold - tracked_call_base))
+                    {
+                        break;
+                    }
                 } else if !linear
                     && ip == header_ip
                     && (!gc_safe_at_depth || self.heap.value.live_len() < gc_trigger_objects)
@@ -5517,6 +5532,9 @@ impl InterpreterCore {
                                 // but only a bare Call heats the direct-call site.
                                 let calls = match calls {
                                     shape_loop::Calls::Direct(function, calls) => {
+                                        #[cfg(test)]
+                                        PROJECTED_CALL_TRIPS
+                                            .set(PROJECTED_CALL_TRIPS.get() + batch.iterations);
                                         debug_assert!(
                                             tracked_call_delta == 0
                                                 || tracked_call_fn_idx == function
@@ -15117,6 +15135,72 @@ mod tests {
             ),
         ] {
             assert_fast_matches_tier_r(src, Value::Int(expected), 100_000);
+        }
+    }
+
+    #[test]
+    fn global_call_batches_resume_after_warmup_and_promotion() {
+        // All loops fit in a single ordinary quantum. With two calls
+        // per trip, call 157 promotes midway through trip 79, well before
+        // the backedge promotion on trip 157.
+        for (src, answer) in [
+            (
+                "function plus(x,y){return x+y;}var i=0,s=0;
+                 while(i<400){s=s+plus(i,3);i=i+1;}s;",
+                81_000,
+            ),
+            (
+                "function make(a){return function(x){return x+a;};}
+                 var plus=make(5),i=0,s=0;
+                 while(i<400){s=s+plus(i);i=i+1;}s;",
+                81_800,
+            ),
+            (
+                "function plus(x,y){return x+y;}var i=0,s=0;
+                 while(i<400){s=s+plus(i,3)+plus(i,7);i=i+1;}s;",
+                163_600,
+            ),
+        ] {
+            let module = lower_script(src);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.instruction_budget = 1_000_000;
+                let mut core = InterpreterCore::new(config, "call-reentry");
+                core.jit_hot_threshold = 157;
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .expect("integer calls");
+                assert_eq!(result.value, Value::Int(answer));
+                core
+            };
+            let reference = run(None);
+            super::PROJECTED_CALL_TRIPS.set(0);
+            let fast = run(Some(&program));
+            let trips = super::PROJECTED_CALL_TRIPS.get();
+            assert!(trips >= 397, "only {trips} of 400 trips batched in {src}");
+            assert_eq!(fast.instructions_executed, reference.instructions_executed);
+            assert_eq!(fast.seed_epoch, reference.seed_epoch);
+            assert_eq!(fast.events, reference.events);
+            assert_eq!(fast.nondeterminism_trace, reference.nondeterminism_trace);
+            assert_eq!(fast.registers.value, reference.registers.value);
+            assert_eq!(fast.register_labels, reference.register_labels);
+            assert_eq!(fast.register_dirty_end, reference.register_dirty_end);
+            assert_eq!(
+                fast.estimated_memory_bytes,
+                reference.estimated_memory_bytes
+            );
+            assert_eq!(
+                fast.jit_function_call_counts,
+                reference.jit_function_call_counts
+            );
+            for ip in 0..module.instructions.len() {
+                assert_eq!(
+                    fast.jit_loop_iteration_counts.get(ip),
+                    reference.jit_loop_iteration_counts.get(ip)
+                );
+            }
         }
     }
 

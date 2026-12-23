@@ -1831,6 +1831,31 @@ fn sandboxed_fs_meta_operations_are_typed_and_path_jailed() {
         })
     );
 
+    provider
+        .perform(
+            &HostIoRequest::FsMeta {
+                operation: FsOperation::Mkdir,
+                path: "kept".to_string(),
+                arguments: Vec::new(),
+                data: Vec::new(),
+            },
+            &write,
+        )
+        .expect("directory");
+    let directory = provider.perform(
+        &HostIoRequest::FsMeta {
+            operation: FsOperation::Remove,
+            path: "kept".to_string(),
+            arguments: vec!["force=true".to_string()],
+            data: Vec::new(),
+        },
+        &write,
+    );
+    assert!(matches!(
+        directory,
+        Err(HostIoError::Fs { ref code, .. }) if code == "ERR_FS_EISDIR"
+    ));
+
     let missing_parent = provider.perform(
         &HostIoRequest::FsWrite {
             path: "missing-parent/data.txt".to_string(),

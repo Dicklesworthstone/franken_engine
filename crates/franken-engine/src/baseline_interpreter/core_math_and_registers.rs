@@ -5087,8 +5087,22 @@ impl InterpreterCore {
             InterpreterError::ModuleEvaluationFailed { specifier, reason } => {
                 string(specifier).saturating_add(string(reason))
             }
-            InterpreterError::HostFilesystem { code, message }
-            | InterpreterError::DynamicImportAttributeRejected { code, message } => {
+            InterpreterError::HostFilesystem {
+                code,
+                message,
+                call,
+            } => call
+                .iter()
+                .flat_map(|call| {
+                    std::iter::once(&call.syscall)
+                        .chain(&call.path)
+                        .chain(&call.dest)
+                })
+                .fold(
+                    string(code).saturating_add(string(message)),
+                    |bytes, text| bytes.saturating_add(string(text)),
+                ),
+            InterpreterError::DynamicImportAttributeRejected { code, message } => {
                 string(code).saturating_add(string(message))
             }
             InterpreterError::HostProcess {

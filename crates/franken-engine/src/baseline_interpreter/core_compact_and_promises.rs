@@ -3488,9 +3488,10 @@ impl InterpreterCore {
             InterpreterError::RangeError { .. } | InterpreterError::StackOverflow { .. } => {
                 Some("RangeError")
             }
-            InterpreterError::HostFilesystem { .. } | InterpreterError::HostProcess { .. } => {
-                Some("Error")
+            InterpreterError::HostFilesystem { code, .. } => {
+                Some(fs_error::FailedFsCall::error_name(code))
             }
+            InterpreterError::HostProcess { .. } => Some("Error"),
             // Temporal-dead-zone access of a `let`/`const` binding is a
             // `ReferenceError` per ES semantics.
             InterpreterError::UninitializedBinding { .. }
@@ -3601,7 +3602,12 @@ impl InterpreterCore {
             // The message already is the JavaScript text ("Invalid time
             // value"); the Display prefix is for host diagnostics.
             InterpreterError::RangeError { message }
-            | InterpreterError::DynamicImportAttributeRejected { message, .. } => message.clone(),
+            | InterpreterError::DynamicImportAttributeRejected { message, .. }
+            | InterpreterError::HostFilesystem {
+                message,
+                call: Some(_),
+                ..
+            } => message.clone(),
             InterpreterError::UninitializedBinding { name } => format!(
                 "Cannot access '{}' before initialization",
                 crate::lowering_pipeline::binding_diagnostic_name(name)
@@ -3613,13 +3619,38 @@ impl InterpreterCore {
                 .javascript_type_error()
                 .unwrap_or_else(|| err.to_string()),
         };
-        let prototype = self.ensure_builtin_prototype(name)?;
+        // Only the name of a `SystemError` is special; its class is `Error`.
+        let class = if name == "SystemError" { "Error" } else { name };
+        let prototype = self.ensure_builtin_prototype(class)?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;
         self.initialize_error_like_object(error_id, name, message)?;
+        let failed_call = match err {
+            InterpreterError::HostFilesystem { call, .. } => call.as_deref(),
+            _ => None,
+        };
+        if let Some(call) = failed_call {
+            self.set_object_property(error_id, "errno".to_string(), Value::Int(call.errno))?;
+        }
         if let InterpreterError::HostFilesystem { code, .. }
         | InterpreterError::DynamicImportAttributeRejected { code, .. } = err
         {
             self.set_object_property(error_id, "code".to_string(), Value::str(code.as_str()))?;
+        }
+        if let Some(call) = failed_call {
+            let fields = [
+                ("syscall", Some(&call.syscall)),
+                ("path", call.path.as_ref()),
+                ("dest", call.dest.as_ref()),
+            ];
+            for (field, text) in fields {
+                if let Some(text) = text {
+                    self.set_object_property(
+                        error_id,
+                        field.to_string(),
+                        Value::str(text.as_str()),
+                    )?;
+                }
+            }
         }
         if let InterpreterError::HostProcess {
             code,

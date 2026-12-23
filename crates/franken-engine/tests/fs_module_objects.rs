@@ -809,3 +809,223 @@ fn constants_are_unfrozen_data_shared_with_fs_promises() {
     .expect("constants are plain data");
     assert_eq!(output, ["false 0 4 2 1 true"]);
 }
+
+/// The expected lines are what Node prints for the same program.
+#[test]
+fn failed_operations_describe_themselves_as_in_node() {
+    let rows = [
+        (
+            "fs.readFileSync('missing.txt', 'utf8')",
+            "ENOENT: no such file or directory, open 'missing.txt'|-2,ENOENT,open,missing.txt",
+        ),
+        (
+            "fs.readFileSync('dir')",
+            "EISDIR: illegal operation on a directory, read|-21,EISDIR,read",
+        ),
+        (
+            "fs.readFileSync('file.txt/x')",
+            "ENOTDIR: not a directory, open 'file.txt/x'|-20,ENOTDIR,open,file.txt/x",
+        ),
+        (
+            "fs.writeFileSync('no/such.txt', 'x')",
+            "ENOENT: no such file or directory, open 'no/such.txt'|-2,ENOENT,open,no/such.txt",
+        ),
+        (
+            "fs.writeFileSync('dir', 'x')",
+            "EISDIR: illegal operation on a directory, open 'dir'|-21,EISDIR,open,dir",
+        ),
+        (
+            "fs.appendFileSync('no/such.txt', 'x')",
+            "ENOENT: no such file or directory, open 'no/such.txt'|-2,ENOENT,open,no/such.txt",
+        ),
+        (
+            "fs.openSync('missing.txt', 'r')",
+            "ENOENT: no such file or directory, open 'missing.txt'|-2,ENOENT,open,missing.txt",
+        ),
+        (
+            "fs.openSync('file.txt', 'wx')",
+            "EEXIST: file already exists, open 'file.txt'|-17,EEXIST,open,file.txt",
+        ),
+        (
+            "fs.truncateSync('missing.txt', 1)",
+            "ENOENT: no such file or directory, open 'missing.txt'|-2,ENOENT,open,missing.txt",
+        ),
+        (
+            "fs.statSync('missing.txt')",
+            "ENOENT: no such file or directory, stat 'missing.txt'|-2,ENOENT,stat,missing.txt",
+        ),
+        (
+            "fs.lstatSync('missing.txt')",
+            "ENOENT: no such file or directory, lstat 'missing.txt'|-2,ENOENT,lstat,missing.txt",
+        ),
+        (
+            "fs.accessSync('missing.txt')",
+            "ENOENT: no such file or directory, access 'missing.txt'|-2,ENOENT,access,missing.txt",
+        ),
+        (
+            "fs.readdirSync('missing')",
+            "ENOENT: no such file or directory, scandir 'missing'|-2,ENOENT,scandir,missing",
+        ),
+        (
+            "fs.readdirSync('file.txt')",
+            "ENOTDIR: not a directory, scandir 'file.txt'|-20,ENOTDIR,scandir,file.txt",
+        ),
+        (
+            "fs.mkdirSync('dir')",
+            "EEXIST: file already exists, mkdir 'dir'|-17,EEXIST,mkdir,dir",
+        ),
+        (
+            "fs.mkdirSync('file.txt', { recursive: true })",
+            "EEXIST: file already exists, mkdir 'file.txt'|-17,EEXIST,mkdir,file.txt",
+        ),
+        (
+            "fs.mkdtempSync('no/such')",
+            "ENOENT: no such file or directory, mkdtemp 'no/suchXXXXXX'\
+             |-2,ENOENT,mkdtemp,no/suchXXXXXX",
+        ),
+        (
+            "fs.unlinkSync('missing.txt')",
+            "ENOENT: no such file or directory, unlink 'missing.txt'|-2,ENOENT,unlink,missing.txt",
+        ),
+        (
+            "fs.unlinkSync('dir')",
+            "EISDIR: illegal operation on a directory, unlink 'dir'|-21,EISDIR,unlink,dir",
+        ),
+        (
+            "fs.rmSync('missing.txt')",
+            "ENOENT: no such file or directory, lstat 'missing.txt'|-2,ENOENT,lstat,missing.txt",
+        ),
+        (
+            "fs.rmdirSync('full')",
+            "ENOTEMPTY: directory not empty, rmdir 'full'|-39,ENOTEMPTY,rmdir,full",
+        ),
+        (
+            "fs.renameSync('missing.txt', 'other.txt')",
+            "ENOENT: no such file or directory, rename 'missing.txt' -> 'other.txt'\
+             |-2,ENOENT,rename,missing.txt,other.txt",
+        ),
+        (
+            "fs.copyFileSync('missing.txt', 'other.txt')",
+            "ENOENT: no such file or directory, copyfile 'missing.txt' -> 'other.txt'\
+             |-2,ENOENT,copyfile,missing.txt,other.txt",
+        ),
+        (
+            "fs.symlinkSync('file.txt', 'dir')",
+            "EEXIST: file already exists, symlink 'file.txt' -> 'dir'\
+             |-17,EEXIST,symlink,file.txt,dir",
+        ),
+        (
+            "fs.readlinkSync('missing.txt')",
+            "ENOENT: no such file or directory, readlink 'missing.txt'\
+             |-2,ENOENT,readlink,missing.txt",
+        ),
+        (
+            "fs.chmodSync('missing.txt', 0o600)",
+            "ENOENT: no such file or directory, chmod 'missing.txt'|-2,ENOENT,chmod,missing.txt",
+        ),
+        (
+            "fs.utimesSync('missing.txt', 1, 1)",
+            "ENOENT: no such file or directory, utime 'missing.txt'|-2,ENOENT,utime,missing.txt",
+        ),
+        (
+            "fs.closeSync(9999)",
+            "EBADF: bad file descriptor, close|-9,EBADF,close",
+        ),
+        (
+            "fs.fstatSync(9999)",
+            "EBADF: bad file descriptor, fstat|-9,EBADF,fstat",
+        ),
+        (
+            "fs.readSync(9999, Buffer.alloc(4))",
+            "EBADF: bad file descriptor, read|-9,EBADF,read",
+        ),
+        (
+            "fs.writeSync(9999, 'x')",
+            "EBADF: bad file descriptor, write|-9,EBADF,write",
+        ),
+    ];
+    for (call, expected) in rows {
+        let root = tempfile::tempdir().expect("sandbox");
+        std::fs::write(root.path().join("file.txt"), "x").expect("file");
+        std::fs::create_dir(root.path().join("dir")).expect("empty directory");
+        std::fs::create_dir(root.path().join("full")).expect("full directory");
+        std::fs::write(root.path().join("full/a.txt"), "a").expect("entry");
+        let output = run(
+            &format!(
+                "const fs = require('fs'); \
+                 try {{ {call}; console.log('no error'); }} catch (e) {{ \
+                 const f = [e.errno, e.code, e.syscall, e.path, e.dest]; \
+                 console.log(e.message + '|' + f.filter((x) => x !== undefined).join()); \
+                 console.log(e instanceof Error, e.name, String(e) === 'Error: ' + e.message); }}"
+            ),
+            root.path(),
+            &["fs_read", "fs_write"],
+        )
+        .unwrap_or_else(|error| panic!("{call}: {error}"));
+        assert_eq!(output, [expected, "true Error true"], "{call}");
+    }
+}
+
+/// The same object reaches a callback and a rejected promise.
+#[test]
+fn a_failed_operation_describes_itself_to_callbacks_and_promises() {
+    let root = tempfile::tempdir().expect("sandbox");
+    let output = run_granting(
+        "const fs = require('fs'); \
+         const show = (e) => console.log(e.message, Object.keys(e).join(), e.errno, e.path); \
+         fs.stat('a.txt', (e) => { show(e); fs.promises.unlink('b.txt').catch((e) => { \
+         show(e); fs.promises.rename('c.txt', 'd.txt').catch(show); }); });",
+        root.path(),
+        &[
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "console",
+            "timer",
+            "fs_read",
+            "fs_write",
+        ],
+    )
+    .expect("failures are delivered");
+    assert_eq!(
+        output,
+        [
+            "ENOENT: no such file or directory, stat 'a.txt' errno,code,syscall,path -2 a.txt",
+            "ENOENT: no such file or directory, unlink 'b.txt' errno,code,syscall,path -2 b.txt",
+            "ENOENT: no such file or directory, rename 'c.txt' -> 'd.txt' \
+             errno,code,syscall,path,dest -2 c.txt",
+        ]
+    );
+}
+
+#[test]
+fn a_directory_is_removed_only_when_asked_to() {
+    let root = tempfile::tempdir().expect("sandbox");
+    for directory in ["empty", "full"] {
+        std::fs::create_dir(root.path().join(directory)).expect("directory");
+    }
+    std::fs::write(root.path().join("full/a.txt"), "a").expect("entry");
+    let output = run(
+        "const fs = require('fs'); \
+         for (const name of ['empty', 'full']) { \
+         for (const options of [undefined, { force: true }]) { \
+         try { fs.rmSync(name, options); console.log('removed'); } \
+         catch (e) { console.log(e.name, e.code, e.message, e.path, e instanceof Error); } } \
+         console.log(fs.existsSync(name)); fs.rmSync(name, { recursive: true }); \
+         console.log(fs.existsSync(name)); }",
+        root.path(),
+        &["fs_read", "fs_write"],
+    )
+    .expect("a refused removal can be caught");
+    let refused = |name: &str| {
+        format!(
+            "SystemError ERR_FS_EISDIR Path is a directory: rm returned EISDIR \
+             (is a directory) {name} {name} true"
+        )
+    };
+    let expected: Vec<_> = ["empty", "full"]
+        .into_iter()
+        .flat_map(|name| [refused(name), refused(name), "true".into(), "false".into()])
+        .collect();
+    assert_eq!(output, expected);
+}

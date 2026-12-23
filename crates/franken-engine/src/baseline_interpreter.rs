@@ -94,6 +94,7 @@ mod event_target;
 mod export_calls;
 mod fetch;
 mod form_data_intrinsics;
+mod fs_error;
 mod implicit_flow;
 use implicit_flow::CallbackResult;
 mod inspect;
@@ -2397,16 +2398,21 @@ const NODE_OS_ERRNO: &[(&str, i64)] = &[
     ("EFAULT", 14),
     ("EBUSY", 16),
     ("EEXIST", 17),
+    ("EXDEV", 18),
     ("ENOTDIR", 20),
     ("EISDIR", 21),
     ("EINVAL", 22),
     ("ENFILE", 23),
     ("EMFILE", 24),
+    ("EFBIG", 27),
     ("ENOSPC", 28),
     ("ESPIPE", 29),
     ("EROFS", 30),
     ("EPIPE", 32),
     ("ERANGE", 34),
+    ("ENAMETOOLONG", 36),
+    ("ENOTEMPTY", 39),
+    ("ELOOP", 40),
 ];
 
 /// `os.constants.priority` values (Node's uv priority constants).
@@ -17073,8 +17079,14 @@ pub enum InterpreterError {
     ExportOutsideModule { name: String },
     /// Capability check failed for hostcall.
     CapabilityDenied { capability: String },
-    /// Guest-visible filesystem error preserving a stable Node-style code.
-    HostFilesystem { code: String, message: String },
+    /// Guest-visible filesystem error with a stable Node-style code. With
+    /// `call`, `message` is the whole text a program sees.
+    HostFilesystem {
+        code: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<Box<fs_error::FailedFsCall>>,
+    },
     /// Guest-visible child-process failure with Node-style structured output.
     HostProcess {
         code: String,
@@ -17208,7 +17220,12 @@ impl fmt::Display for InterpreterError {
             Self::CapabilityDenied { capability } => {
                 write!(f, "capability denied: {capability}")
             }
-            Self::HostFilesystem { code, message } => {
+            Self::HostFilesystem {
+                message,
+                call: Some(_),
+                ..
+            } => write!(f, "filesystem error {message}"),
+            Self::HostFilesystem { code, message, .. } => {
                 write!(f, "filesystem error {code}: {message}")
             }
             Self::HostProcess { code, message, .. } => {

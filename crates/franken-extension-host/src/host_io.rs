@@ -1743,7 +1743,14 @@ impl SandboxedHostIo {
                 rustix::fs::Mode::empty(),
             )
             .map(|_| ())
-            .map_err(|err| Self::rustix_fs_error("mkdir", raw, err)),
+            // What is there is not a directory, so the name is taken.
+            .map_err(|open_error| {
+                let error = match open_error {
+                    rustix::io::Errno::NOTDIR => err,
+                    other => other,
+                };
+                Self::rustix_fs_error("mkdir", raw, error)
+            }),
             Err(err) => Err(Self::rustix_fs_error("mkdir", raw, err)),
         }
     }
@@ -1836,19 +1843,24 @@ impl SandboxedHostIo {
             Err(err) => return Err(Self::rustix_fs_error("stat before remove", raw, err)),
         };
         let outcome = if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir() {
-            if recursive {
-                let directory = rustix::fs::openat(
-                    &target.parent,
-                    &target.name,
-                    rustix::fs::OFlags::RDONLY
-                        | rustix::fs::OFlags::DIRECTORY
-                        | rustix::fs::OFlags::NOFOLLOW
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                )
-                .map_err(|err| Self::rustix_fs_error("open directory for remove", raw, err))?;
-                Self::remove_directory_contents(&directory, raw, control)?;
+            // Node removes a directory, also an empty one, only when asked to.
+            if !recursive {
+                return Err(HostIoError::Fs {
+                    code: "ERR_FS_EISDIR".to_string(),
+                    detail: format!("remove {raw}: it is a directory"),
+                });
             }
+            let directory = rustix::fs::openat(
+                &target.parent,
+                &target.name,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|err| Self::rustix_fs_error("open directory for remove", raw, err))?;
+            Self::remove_directory_contents(&directory, raw, control)?;
             control.check_host()?;
             rustix::fs::unlinkat(&target.parent, &target.name, rustix::fs::AtFlags::REMOVEDIR)
         } else {

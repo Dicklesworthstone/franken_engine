@@ -4359,6 +4359,13 @@ impl InterpreterCore {
         if let Some(floor) = &content_floor {
             filesystem_exception_label = filesystem_exception_label.join(floor);
         }
+        let failed_path = path.clone();
+        let failed_dest = match operation {
+            FsOperation::Rename | FsOperation::CopyFile | FsOperation::Symlink => {
+                operation_arguments.first().cloned()
+            }
+            _ => None,
+        };
         let effect = create_fs_effect(operation, path, operation_arguments, content);
         // A host boundary is also a cancellation checkpoint. Check before
         // replay/recording or provider entry, so revocation preserves exactly
@@ -4403,7 +4410,23 @@ impl InterpreterCore {
                 code: Some(code),
                 ..
             }) => {
-                let error = InterpreterError::HostFilesystem { code, message };
+                let error = match fs_error::FailedFsCall::describe(
+                    operation,
+                    &code,
+                    failed_path,
+                    failed_dest,
+                ) {
+                    Some((message, call)) => InterpreterError::HostFilesystem {
+                        code,
+                        message,
+                        call: Some(Box::new(call)),
+                    },
+                    None => InterpreterError::HostFilesystem {
+                        code,
+                        message,
+                        call: None,
+                    },
+                };
                 if let Some(closure_id) = callback_closure {
                     let thrown = self.native_error_to_thrown_value(&error)?;
                     self.schedule_io_callback_with_label(

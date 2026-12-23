@@ -473,13 +473,21 @@ fn unused_resolution_tail_also_refuses_an_otherwise_successful_execution() {
             "{error}"
         );
         assert!(replayed.last_failed_execution_replay_context().is_none());
-        assert!(
-            error
-                .post_cell_failure()
-                .unwrap()
-                .committed_evidence_chain
-                .is_none()
-        );
+        // Like every failed run, this one has a signed record. It says that the
+        // run failed and commits to no execution.
+        let failure = error.post_cell_failure().unwrap();
+        let record = failure
+            .committed_evidence_chain
+            .as_ref()
+            .expect("a failed run keeps its record");
+        for entry in &record.entries {
+            assert!(
+                !entry.metadata.contains_key("failed_execution_context_hash"),
+                "{entry:?}"
+            );
+            assert_eq!(entry.metadata["outcome"], "execution_failed", "{entry:?}");
+        }
+        assert_eq!(record.entries.len(), 1);
     }
 }
 

@@ -161,7 +161,8 @@ fn frankenctl_run_evidence_stable_besides_runtime_authority_under_lazy_seed() {
         "frankenctl run output must be stable apart from fresh runtime authority"
     );
 
-    assert_eq!(normalized["evidence_entries"], 1);
+    // The decision and the record of how the run ended.
+    assert_eq!(normalized["evidence_entries"], 2);
     assert_eq!(normalized["execution_value"], "60");
     assert!(
         start.elapsed().as_secs() < 60,

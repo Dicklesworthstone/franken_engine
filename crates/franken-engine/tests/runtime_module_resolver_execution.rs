@@ -3992,13 +3992,7 @@ console.log(explicit instanceof Socket, explicit instanceof ExplicitChild, expli
 
 #[test]
 fn delivered_net_constructor_retains_classified_new_target_getter_results() {
-    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        let resolver = Arc::new(
-            OpaqueResolver::new(vec![(
-                "entry.cjs",
-                definition(
-                    ModuleSyntax::CommonJs,
-                    r#"
+    let program = r#"
 const load = require;
 const net = load('net');
 const crypto = load('crypto');
@@ -4016,10 +4010,31 @@ const target = new Proxy(Target, {
     }
 });
 net.retained = Reflect.construct(net.Socket, [], target);
-console.log('constructed');
-import('node:net').then(() => console.log('must not run'));
-"#,
-                ),
+"#;
+    // The getter branches on a secret, so a public log line after it is refused
+    // (kbhh6.63). The module keeps the observation even when nothing is logged.
+    for (lane, ending, refusal) in
+        [LaneChoice::QuickJs, LaneChoice::V8]
+            .into_iter()
+            .flat_map(|lane| {
+                [
+                    (
+                        lane,
+                        "import('node:net').then(() => console.log('must not run'));",
+                        "bounded-import contract",
+                    ),
+                    (
+                        lane,
+                        "console.log('constructed');",
+                        "console:log:confidentiality",
+                    ),
+                ]
+            })
+    {
+        let resolver = Arc::new(
+            OpaqueResolver::new(vec![(
+                "entry.cjs",
+                definition(ModuleSyntax::CommonJs, &format!("{program}{ending}")),
             )])
             .with_native_builtins(),
         );
@@ -4042,17 +4057,14 @@ import('node:net').then(() => console.log('must not run'));
             .expect_err(
                 "constructor getter observations survive native dispatch and cached import",
             );
-        assert!(
-            error.to_string().contains("bounded-import contract"),
-            "{lane:?}: {error}"
-        );
+        assert!(error.to_string().contains(refusal), "{lane:?}: {error}");
         assert_eq!(
             engine
                 .last_failed_console_output()
                 .iter()
                 .map(|entry| entry.message.as_str())
                 .collect::<Vec<_>>(),
-            ["getter", "constructed"]
+            ["getter"]
         );
     }
 }
@@ -6428,7 +6440,7 @@ fn delivered_filesystem_methods_cannot_acquire_read_or_write_authority() {
 }
 
 #[test]
-fn delivered_full_filesystem_esm_remains_refused_before_namespace_getters() {
+fn delivered_filesystem_esm_refuses_a_changed_module_before_its_getters_run() {
     assert!(!module_declares_bounded_imports(
         "import './mutator.cjs'; import fs from 'node:fs'; console.log(typeof fs.readFileSync);",
         "entry.mjs",
@@ -6438,8 +6450,9 @@ fn delivered_full_filesystem_esm_remains_refused_before_namespace_getters() {
         consumer_source,
         "consumer.mjs",
     ));
+    // An untouched module has no getter, so the import runs as in Node.
     for mutation in [
-        "0;",
+        "",
         "Object.defineProperty(fs, 'ReadStream', { get: function ReadStream() { console.log('guest getter ran'); return function() {}; } });",
         "Object.defineProperty(fs, 'readFileSync', { get: function() { console.log('guest getter ran'); return function() {}; } });",
     ] {
@@ -6488,8 +6501,15 @@ fn delivered_full_filesystem_esm_remains_refused_before_namespace_getters() {
             Arc::new(SandboxedHostIo::with_root(root.path()).unwrap()),
             None,
         );
-        let error = engine
-            .execute_resolved_entry_with_resolver(&package(), &source, installed)
+        let outcome = engine.execute_resolved_entry_with_resolver(&package(), &source, installed);
+        if mutation.is_empty() {
+            assert_eq!(
+                lines(&outcome.expect("an untouched module")),
+                ["7 function"]
+            );
+            continue;
+        }
+        let error = outcome
             .expect_err("filesystem ESM snapshot getters retain the existing opaque-state refusal");
         assert!(
             error.to_string().contains("bounded-import contract"),

@@ -146,7 +146,7 @@ fn named_environment_reads_require_authority_across_transitive_intake_bd_omckp()
     );
     pkg.write(
         "lib/config.js",
-        "const marker = 'config';\nexport const value = process.env.NODE_ENV;\n",
+        "const marker = 'config';\nexport const value = process.env.API_HOST;\n",
     );
 
     let report = onboard_package(pkg.root(), "index.js", "environment-pkg", ParseGoal::Module);
@@ -171,7 +171,7 @@ fn named_environment_reads_require_authority_across_transitive_intake_bd_omckp()
     assert_eq!(requirement.sites.len(), 1);
     assert_eq!(requirement.sites[0].module, "lib/config.js");
     // Named exports strip `export ` from the declaration span, while Member
-    // initializers retain that declaration's range (through NODE_ENV).
+    // initializers retain that declaration's range (through API_HOST).
     assert_eq!(
         requirement.sites[0].location,
         Some(frankenengine_engine::authority_footprint::SourceLocation {

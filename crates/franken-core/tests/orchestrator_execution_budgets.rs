@@ -136,7 +136,7 @@ fn stopping_boundary_long_computation_uses_selected_profile_budget() {
 }
 
 #[test]
-fn stopping_boundary_preserves_selected_resource_containment() {
+fn stopping_boundary_ignores_the_share_of_the_budget_a_run_used() {
     use runtime::bayesian_posterior::RiskState;
     use runtime::execution_orchestrator::LossMatrixPreset;
     use runtime::expected_loss_selector::ContainmentAction;
@@ -168,11 +168,16 @@ fn stopping_boundary_preserves_selected_resource_containment() {
             .expect("computation completes just within allowance");
         assert_eq!(result.execution_value, "45");
         assert_eq!(result.instructions_executed, baseline.instructions_executed);
+        // The caller chose the budget, so using nearly all of it says nothing
+        // about the program. The share is recorded and does not contain it.
+        let used = &result.evidence_entries[0].metadata["instruction_budget_used_millionths"];
+        assert!(used.parse::<u64>().unwrap() > 900_000, "{used}");
+        assert_eq!(result.posterior, baseline.posterior);
         assert_eq!(result.risk_state, RiskState::Benign);
-        assert_eq!(result.action_decision.action, ContainmentAction::Sandbox);
-        assert_eq!(result.containment_action, ContainmentAction::Sandbox);
-        assert!(result.containment_receipt.is_some());
-        let expected = result.action_decision.explanation.all_expected_losses["sandbox"];
+        assert_eq!(result.action_decision.action, ContainmentAction::Allow);
+        assert_eq!(result.containment_action, ContainmentAction::Allow);
+        assert!(result.containment_receipt.is_none());
+        let expected = result.action_decision.explanation.all_expected_losses["allow"];
         assert_eq!(result.expected_loss_millionths, expected);
         assert_eq!(
             result.evidence_entries[0]
@@ -183,7 +188,7 @@ fn stopping_boundary_preserves_selected_resource_containment() {
         let candidate = result.evidence_entries[0]
             .candidates
             .iter()
-            .find(|candidate| candidate.action_name == "Sandbox")
+            .find(|candidate| candidate.action_name == "Allow")
             .unwrap();
         assert_eq!(candidate.expected_loss_millionths, expected);
     }

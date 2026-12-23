@@ -17381,6 +17381,46 @@ fn required_effect_for_ambient_authority(
     }
 }
 
+/// `process.argv` and the other members the shape grant covers, on the
+/// engine's own `process`. Such a member is read and written through the
+/// injected receiver, which the program never holds.
+fn is_process_shape_member(
+    object: &Expression,
+    property: &Expression,
+    computed: bool,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> bool {
+    !computed
+        && matches!(object, Expression::Identifier(name) if name == "process")
+        && !has_source_lexical_binding(binding_lookup, "process")
+        && matches!(property, Expression::Identifier(name) if is_benign_process_shape_member(name))
+}
+
+/// The caller has checked the authority for the member it uses.
+fn load_process_receiver_ir1(
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut LoweringBindings,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    root_scope_id: ScopeId,
+) {
+    let binding_id = if let Some(existing) = binding_lookup.get("process") {
+        *existing
+    } else {
+        let id = *binding_index;
+        *binding_index = binding_index.saturating_add(1);
+        bindings.push(ResolvedBinding {
+            name: "process".to_string(),
+            binding_id: id,
+            scope: root_scope_id,
+            kind: BindingKind::Let,
+        });
+        binding_lookup.insert("process".to_string(), id);
+        id
+    };
+    ops.push(Ir1Op::LoadBinding { binding_id });
+}
+
 /// Whether `member` names a benign, side-effect-free descriptor of the ambient
 /// `process` object's *shape* (as opposed to an env-value read like `env` or an
 /// authority-exercising surface like `exit`/`kill`/`chdir`).
@@ -21157,16 +21197,35 @@ fn lower_expression_to_ir1_inner(
                     return Ok(());
                 }
 
-                lower_expression_to_ir1(
-                    object,
-                    ops,
-                    bindings,
-                    binding_lookup,
-                    binding_index,
-                    root_scope_id,
-                    label_counter,
-                    span_table,
-                )?;
+                if is_process_shape_member(object, property, *computed, binding_lookup) {
+                    check_member_ambient_authority_violation(
+                        object,
+                        property,
+                        *computed,
+                        false,
+                        None,
+                        root_scope_id,
+                        binding_lookup,
+                    )?;
+                    load_process_receiver_ir1(
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                    );
+                } else {
+                    lower_expression_to_ir1(
+                        object,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                        span_table,
+                    )?;
+                }
                 let key = lower_member_property_key_to_ir1(
                     property,
                     *computed,
@@ -23052,30 +23111,16 @@ fn lower_expression_to_ir1_inner(
             // lowering a bare `process`: possession of the raw object would let
             // aliases or computed keys escape the allowlist. Source bindings
             // named `process` bypass this path and remain ordinary user data.
-            if let Expression::Identifier(object_name) = object.as_ref()
-                && object_name == "process"
-                && !has_source_lexical_binding(binding_lookup, object_name)
-                && !*computed
+            if is_process_shape_member(object, property, *computed, binding_lookup)
                 && let Expression::Identifier(prop_name) = property.as_ref()
-                && is_benign_process_shape_member(prop_name)
             {
-                let process_binding = if let Some(existing) = binding_lookup.get(object_name) {
-                    *existing
-                } else {
-                    let id = *binding_index;
-                    *binding_index = binding_index.saturating_add(1);
-                    bindings.push(ResolvedBinding {
-                        name: object_name.clone(),
-                        binding_id: id,
-                        scope: root_scope_id,
-                        kind: BindingKind::Let,
-                    });
-                    binding_lookup.insert(object_name.clone(), id);
-                    id
-                };
-                ops.push(Ir1Op::LoadBinding {
-                    binding_id: process_binding,
-                });
+                load_process_receiver_ir1(
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                );
                 ops.push(Ir1Op::GetProperty {
                     key: Ir1PropertyKey::Static(prop_name.clone().into()),
                 });

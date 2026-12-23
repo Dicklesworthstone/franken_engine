@@ -2313,14 +2313,20 @@ fn tls_roots_stay_private_across_extensions_and_provider_clones() {
     );
     assert_eq!(server_a.join().unwrap(), payload);
     // Only the extended provider trusts B. Even the clone it came from must
-    // abort this handshake before sending any application data.
-    assert!(matches!(
-        request(&first, b),
-        Err(HostIoError::TlsTrust {
-            reason: TlsTrustFailure::UnknownIssuer,
-            ..
-        })
-    ));
+    // abort this handshake before sending any application data. Both test
+    // certificates carry the same issuer name, so the verifier finds A's
+    // anchor for B and reports that its key did not sign B.
+    let refused = request(&first, b);
+    assert!(
+        matches!(
+            refused,
+            Err(HostIoError::TlsTrust {
+                reason: TlsTrustFailure::InvalidSignature,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
     assert!(server_b.join().unwrap().is_empty());
     assert_eq!(initial.tls_roots().len(), default_count);
     assert_eq!(first.tls_roots().len(), initial.tls_roots().len() + 1);

@@ -545,7 +545,7 @@ fn vector_corpus() -> Vec<CorpusVector> {
 #[test]
 fn m1_vector_static_runtime_soundness_and_precision_invariant() {
     let corpus = vector_corpus();
-    assert_eq!(corpus.len(), 66, "corpus must maintain its vectors");
+    assert_eq!(corpus.len(), 69, "corpus must maintain its vectors");
 
     let default_caps = default_run_capabilities();
 

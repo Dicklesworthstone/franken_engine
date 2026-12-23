@@ -732,29 +732,45 @@ fn track_c_ac1_rc_c1_all_five_ifc_and_ambient_authority_vectors_with_positive_co
         receipt_verified: true,
     });
 
-    // IPDOM reconvergence positive control: code after the Secret branch stays Public
-    let (reconv_res, _) = execute_with_secret_sentinel(
-        &format!(
-            "const secret = \"{SENTINEL}\";\n\
-             let bit = 0;\n\
-             if (secret === '{SECRET_STR}') {{ bit = 1; }}\n\
-             const publicAfter = 42;\n\
-             console.log(publicAfter);\n\
-             publicAfter;"
-        ),
-        SENTINEL,
-        Value::str(SECRET_STR),
-        Label::Secret,
-        ifc_config(),
-    );
-    let (after_val, after_label, after_console) =
-        reconv_res.expect("IPDOM reconvergence must keep post-branch Public code Public");
-    assert_eq!(after_val, Value::Int(42));
-    assert_eq!(after_label, Label::Public);
-    assert_eq!(after_console, vec!["42".to_string()]);
+    // Code after the Secret branch computes Public values, but a sink there is
+    // refused: whether the run reaches it can depend on the branch, and nothing
+    // proves that it does not (kbhh6.63). The same program logs when the value it
+    // branches on is Public.
+    let after_the_branch = |sink: &str, label: Label| {
+        execute_with_secret_sentinel(
+            &format!(
+                "const secret = \"{SENTINEL}\";\n\
+                 let bit = 0;\n\
+                 if (secret === '{SECRET_STR}') {{ bit = 1; }}\n\
+                 const publicAfter = 42;\n\
+                 {sink}\n\
+                 publicAfter;"
+            ),
+            SENTINEL,
+            Value::str(SECRET_STR),
+            label,
+            ifc_config(),
+        )
+    };
+    let (after_val, after_label, _) = after_the_branch("", Label::Secret)
+        .0
+        .expect("IPDOM reconvergence must keep post-branch Public code Public");
+    assert_eq!((after_val, after_label), (Value::Int(42), Label::Public));
+    let (refused, refused_core) = after_the_branch("console.log(publicAfter);", Label::Secret);
+    assert!(matches!(
+        refused,
+        Err(InterpreterError::CapabilityDenied { ref capability })
+            if capability == "console:log:confidentiality"
+    ));
+    assert!(refused_core.console_output().is_empty());
+    let (_, _, public_console) = after_the_branch("console.log(publicAfter);", Label::Public)
+        .0
+        .expect("a Public branch leaves the sink open");
+    assert_eq!(public_console, vec!["42".to_string()]);
     logs.push(TrackCSecurityLogRecord {
         scenario_id: "rc_c1_v5_ipdom_reconvergence_public_after".to_string(),
-        attack_vector: "post-dominator code after Secret branch remains Label::Public".to_string(),
+        attack_vector: "post-dominator code after Secret branch computes Label::Public values"
+            .to_string(),
         expected_verdict: "allowed".to_string(),
         observed_verdict: "allowed".to_string(),
         error_code: "none".to_string(),

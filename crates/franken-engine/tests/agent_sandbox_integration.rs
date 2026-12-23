@@ -201,6 +201,7 @@ fn agent_framework_receives_certificate_bundle_on_exit() {
         instructions_executed: run.result.instructions_executed,
         console_entry_count: run.result.console_output.len() as u64,
         execution_value: &run.result.execution_value,
+        exit_code: run.result.exit_code,
         replay_trace_content_hash_hex: &replay_hash,
     };
     let certificate_authority = LabEvidenceAuthority::deterministic_fixture(

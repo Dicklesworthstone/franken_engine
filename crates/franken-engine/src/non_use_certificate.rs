@@ -20,7 +20,9 @@
 //! 5. `repro.lock` — house-canonical reproducibility lock binding every other
 //!    file's digest plus the replay pointer (there is no separate
 //!    `replay.lock` artifact in this repository; the `replay` section of the
-//!    lock carries the trace linkage).
+//!    lock carries the trace linkage). It is not signed: a verifier rebuilds it
+//!    and `audit.md` from the certificates, which also sign the digests of the
+//!    receipts and the capability trace.
 //! 6. `audit.md` — the deterministic human summary with the explicit scope
 //!    statement and threat-model boundary.
 //!
@@ -40,13 +42,15 @@
 //! channels, timing channels, and control-flow implicit channels are out of
 //! scope (see `docs/E8_NON_USE_CERTIFICATE_THREAT_MODEL_V1.md`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
-use frankenengine_extension_host::host_io::{HostIoCapability, HostIoOutcome, HostIoRequest};
+use frankenengine_extension_host::host_io::{
+    HostIoCapability, HostIoError, HostIoOutcome, HostIoRequest,
+};
 
 use crate::capability::RuntimeCapability;
 use crate::data_contract::{
@@ -65,7 +69,7 @@ use crate::ifc_provenance_index::{FlowDecision, FlowEventRecord};
 use crate::signature_preimage::{SIGNATURE_SENTINEL, Signature, SignaturePreimage};
 
 pub const NON_USE_CERTIFICATE_SCHEMA_VERSION: &str = "franken-engine.non-use-certificate.v2";
-pub const USE_CERTIFICATE_SCHEMA_VERSION: &str = "franken-engine.use-certificate.v2";
+pub const USE_CERTIFICATE_SCHEMA_VERSION: &str = "franken-engine.use-certificate.v3";
 pub const E8_CERTIFICATE_BUNDLE_SCHEMA_VERSION: &str = "franken-engine.e8-certificate-bundle.v2";
 pub const E8_CERTIFICATE_REPRO_LOCK_SCHEMA_VERSION: &str = "franken-engine.repro-lock.v2";
 pub const E8_CERTIFIER_PRODUCER_ID: &str = "franken-engine.e8-certifier";
@@ -84,6 +88,14 @@ pub const DECLASSIFICATION_RECEIPTS_FILE: &str = "declassification_receipts.json
 pub const CAPABILITY_TRACE_FILE: &str = "capability_trace.jsonl";
 pub const REPRO_LOCK_FILE: &str = "repro.lock";
 pub const AUDIT_FILE: &str = "audit.md";
+/// What `repro.lock` lists, in this order.
+pub(crate) const LOCKED_FILES: [&str; 5] = [
+    NON_USE_CERTIFICATE_FILE,
+    USE_CERTIFICATE_FILE,
+    DECLASSIFICATION_RECEIPTS_FILE,
+    CAPABILITY_TRACE_FILE,
+    AUDIT_FILE,
+];
 
 fn non_use_certificate_schema() -> &'static SchemaHash {
     static HASH: LazyLock<SchemaHash> =
@@ -93,7 +105,7 @@ fn non_use_certificate_schema() -> &'static SchemaHash {
 
 fn use_certificate_schema() -> &'static SchemaHash {
     static HASH: LazyLock<SchemaHash> =
-        LazyLock::new(|| SchemaHash::from_definition(b"e8_use_certificate_v2"));
+        LazyLock::new(|| SchemaHash::from_definition(b"e8_use_certificate_v3"));
     &HASH
 }
 
@@ -544,6 +556,9 @@ pub struct UseCertificate {
     pub console_entry_count: u64,
     pub instructions_executed: u64,
     pub execution_value_content_hash_hex: String,
+    /// The digests of the two evidence files that no certificate repeats.
+    pub declassification_receipts_sha256_hex: String,
+    pub capability_trace_sha256_hex: String,
     pub signature_envelope: EvidenceSignatureEnvelope,
 }
 
@@ -728,6 +743,8 @@ pub struct CertifierInputs<'a> {
     pub instructions_executed: u64,
     pub console_entry_count: u64,
     pub execution_value: &'a str,
+    /// What the program passed to `process.exit` or set as `process.exitCode`.
+    pub exit_code: Option<i32>,
     /// Content hash of the run's finalized nondeterminism trace.
     pub replay_trace_content_hash_hex: &'a str,
 }
@@ -871,48 +888,130 @@ fn capability_use_evidence(
     None
 }
 
+/// How data at or above `level` could have entered this run, if it could.
+/// The contract labels the program and the inputs it names by path. Anything
+/// else the program read has no label here, so it could be at any level.
+fn ingress_at_or_above(
+    level: &Label,
+    ingress: &DataContractIfcIngress,
+    inputs: &CertifierInputs<'_>,
+) -> Option<(String, String)> {
+    if ingress.source_label.level() >= level.level() {
+        return Some((
+            format!("ingress:run_input:{}", ingress.run_input_binding_id),
+            format!("the run input is labelled {:?}", ingress.source_label),
+        ));
+    }
+    inputs
+        .host_effects
+        .iter()
+        .enumerate()
+        .find_map(|(index, (request, outcome))| {
+            let target = match request {
+                HostIoRequest::FsRead { path } | HostIoRequest::FsMeta { path, .. } => path,
+                HostIoRequest::NetworkRecv { endpoint, .. }
+                | HostIoRequest::NetworkRequest { endpoint, .. } => endpoint,
+                HostIoRequest::EnvRead { name } => name,
+                HostIoRequest::FsWrite { .. }
+                | HostIoRequest::NetworkSend { .. }
+                | HostIoRequest::RandomRead { .. } => return None,
+            };
+            if outcome.is_err() {
+                return None;
+            }
+            let declared = inputs
+                .contract
+                .input_bindings
+                .iter()
+                .find(|binding| binding.path.as_deref() == Some(target.as_str()));
+            let source = match declared {
+                Some(binding) if binding.label.level() < level.level() => return None,
+                Some(binding) => format!("labelled {:?}", binding.label),
+                None => "which the contract does not label".to_string(),
+            };
+            Some((
+                format!("ingress:host_effect:{index}"),
+                format!("the program read `{target}`, {source}"),
+            ))
+        })
+}
+
+/// What this run put out through channels that no declared sink names.
+fn undeclared_output(
+    ingress: &DataContractIfcIngress,
+    inputs: &CertifierInputs<'_>,
+) -> Vec<(String, String)> {
+    let declared = |target: &str| ingress.sinks.iter().any(|sink| sink.location == target);
+    let mut output = Vec::new();
+    if inputs.console_entry_count > 0 && !declared("console") {
+        output.push(("console".to_string(), "it wrote to the console".to_string()));
+    }
+    if inputs.execution_value != "undefined" {
+        output.push((
+            "completion_value".to_string(),
+            "it returned a completion value".to_string(),
+        ));
+    }
+    if inputs.exit_code.is_some_and(|code| code != 0) {
+        output.push(("exit_code".to_string(), "it chose an exit code".to_string()));
+    }
+    for (index, (request, outcome)) in inputs.host_effects.iter().enumerate() {
+        let target = match request {
+            HostIoRequest::FsWrite { path, .. } => path,
+            HostIoRequest::FsMeta { path, .. }
+                if request.required_capability() == HostIoCapability::FsWrite =>
+            {
+                path
+            }
+            HostIoRequest::NetworkSend { endpoint, .. }
+            | HostIoRequest::NetworkRequest { endpoint, .. } => endpoint,
+            _ => continue,
+        };
+        // A request that failed on the way can still have carried data out.
+        let refused = matches!(
+            outcome,
+            Err(HostIoError::Denied { .. }
+                | HostIoError::CapabilityMissing { .. }
+                | HostIoError::NotImplemented { .. }
+                | HostIoError::SandboxViolation { .. })
+        );
+        if !refused && !declared(target) {
+            output.push((
+                format!("host_effect:{index}"),
+                format!("it sent data to `{target}`"),
+            ));
+        }
+    }
+    output
+}
+
 fn evaluate_no_flow(
     claim_id: &str,
     claim_source_label: &Label,
     claim_sink_clearance: ClearanceClass,
     ingress: &DataContractIfcIngress,
-    flow_events: &[FlowEventRecord],
+    inputs: &CertifierInputs<'_>,
 ) -> (ClaimEvaluation, Vec<String>, String) {
-    let matching_sinks: Vec<_> = ingress
+    let mut evidence = Vec::new();
+    let mut open_edge = false;
+    let mut incomplete_evidence = false;
+    for sink in ingress
         .sinks
         .iter()
         .filter(|sink| sink.clearance == claim_sink_clearance)
-        .collect();
-    if matching_sinks.is_empty() {
-        return (
-            ClaimEvaluation::HoldsWithinAnalyzedScope,
-            vec!["host_boundary:no_matching_sink".to_string()],
-            format!(
-                "no declared sink of clearance {claim_sink_clearance:?} exists in the host \
-                 boundary; undeclared sinks are fail-closed by the membrane"
-            ),
-        );
-    }
-
-    let mut evidence = Vec::new();
-    let mut potential_flow = false;
-    let mut incomplete_evidence = false;
-    for sink in &matching_sinks {
+    {
         let event_id = format!(
             "dc-ingress-{}-{}-{}",
             ingress.contract_id, ingress.run_input_binding_id, sink.sink_id
         );
-        match flow_events.iter().find(|event| event.event_id == event_id) {
+        match inputs
+            .flow_events
+            .iter()
+            .find(|event| event.event_id == event_id)
+        {
             Some(event) => {
                 evidence.push(format!("flow_event:{}", event.event_id));
-                match event.decision {
-                    FlowDecision::Blocked => {}
-                    FlowDecision::Allowed | FlowDecision::Declassified => {
-                        if ingress.source_label.level() >= claim_source_label.level() {
-                            potential_flow = true;
-                        }
-                    }
-                }
+                open_edge |= event.decision != FlowDecision::Blocked;
             }
             None => {
                 evidence.push(format!("missing_flow_event:{event_id}"));
@@ -920,7 +1019,6 @@ fn evaluate_no_flow(
             }
         }
     }
-
     if incomplete_evidence {
         return (
             ClaimEvaluation::NotAssertableConservative,
@@ -931,32 +1029,57 @@ fn evaluate_no_flow(
             ),
         );
     }
-    if potential_flow {
+    let sinks = if evidence.is_empty() {
+        evidence.push("host_boundary:no_matching_sink".to_string());
+        format!("no declared sink has clearance {claim_sink_clearance:?}")
+    } else {
+        format!("every declared sink edge of clearance {claim_sink_clearance:?} is accounted for")
+    };
+
+    let Some((source, how)) = ingress_at_or_above(claim_source_label, ingress, inputs) else {
         return (
-            ClaimEvaluation::NotAssertableConservative,
+            ClaimEvaluation::HoldsWithinAnalyzedScope,
             evidence,
             format!(
-                "ingress label {:?} (level {}) may have reached a declared sink of clearance \
-                 {claim_sink_clearance:?} via an allowed edge; under the v1 conservative \
-                 over-approximation absence cannot be asserted",
+                "no data at or above label {claim_source_label:?} (level {}) entered the run \
+                 (ingress label {:?}, level {}); {sinks}",
+                claim_source_label.level(),
                 ingress.source_label,
                 ingress.source_label.level()
             ),
         );
+    };
+    evidence.push(source);
+    if open_edge {
+        return (
+            ClaimEvaluation::NotAssertableConservative,
+            evidence,
+            format!(
+                "{how}, and it may have reached a declared sink of clearance \
+                 {claim_sink_clearance:?} via an allowed edge; under the v1 conservative \
+                 over-approximation absence cannot be asserted"
+            ),
+        );
     }
-    (
-        ClaimEvaluation::HoldsWithinAnalyzedScope,
-        evidence,
-        format!(
-            "no data at or above label {:?} (level {}) entered the run (ingress label {:?}, \
-             level {}); every declared sink edge of clearance {claim_sink_clearance:?} is \
-             accounted for",
-            claim_source_label,
-            claim_source_label.level(),
-            ingress.source_label,
-            ingress.source_label.level()
-        ),
-    )
+    let undeclared = undeclared_output(ingress, inputs);
+    if undeclared.is_empty() {
+        return (
+            ClaimEvaluation::HoldsWithinAnalyzedScope,
+            evidence,
+            format!("{how}, but {sinks} and the run put nothing out through an undeclared channel"),
+        );
+    }
+    let channels: Vec<_> = undeclared.iter().map(|(_, what)| what.as_str()).collect();
+    let detail = format!(
+        "{how}, and the run put data out where the contract declares no sink: {}",
+        channels.join("; ")
+    );
+    evidence.extend(
+        undeclared
+            .into_iter()
+            .map(|(channel, _)| format!("undeclared_output:{channel}")),
+    );
+    (ClaimEvaluation::NotAssertableConservative, evidence, detail)
 }
 
 /// Capabilities whose *use* is completely witnessed by the recorded run
@@ -1096,13 +1219,7 @@ fn evaluate_claim(
             claim_id,
             source_label,
             sink_clearance,
-        } => evaluate_no_flow(
-            claim_id,
-            source_label,
-            *sink_clearance,
-            ingress,
-            inputs.flow_events,
-        ),
+        } => evaluate_no_flow(claim_id, source_label, *sink_clearance, ingress, inputs),
         RequestedOutputClaim::CapabilityNotUsed { capability, .. } => {
             evaluate_capability_not_used(*capability, inputs)
         }
@@ -1338,6 +1455,111 @@ fn render_audit_markdown(
     out
 }
 
+/// The lock for a bundle whose other files, in the order of
+/// [`LOCKED_FILES`], have these bytes.
+pub(crate) fn certificate_repro_lock(
+    scope: &CertificateScope,
+    files: [&[u8]; 5],
+) -> CertificateReproLock {
+    let files: Vec<CertificateBundleFileDigest> = LOCKED_FILES
+        .into_iter()
+        .zip(files)
+        .map(|(name, bytes)| CertificateBundleFileDigest {
+            name: name.to_string(),
+            sha256_hex: ContentHash::compute(bytes).to_hex(),
+            bytes: bytes.len() as u64,
+        })
+        .collect();
+    let mut lock_seed = Vec::new();
+    lock_seed.extend_from_slice(b"e8-cert-lock-v2");
+    for digest in &files {
+        append_seed_field(&mut lock_seed, &digest.name, &digest.sha256_hex);
+    }
+    CertificateReproLock {
+        schema_version: E8_CERTIFICATE_REPRO_LOCK_SCHEMA_VERSION.to_string(),
+        schema_hash: format!(
+            "sha256:{}",
+            ContentHash::compute(E8_CERTIFICATE_BUNDLE_SCHEMA_VERSION.as_bytes()).to_hex()
+        ),
+        lock_id: format!("e8-cert-lock-{}", ContentHash::compute(&lock_seed).to_hex()),
+        bundle_schema_version: E8_CERTIFICATE_BUNDLE_SCHEMA_VERSION.to_string(),
+        determinism: CertificateReproDeterminism {
+            allow_network: false,
+            allow_wall_clock: false,
+            allow_randomness: false,
+        },
+        replay: CertificateReproReplay {
+            trace_id: scope.trace_id.clone(),
+            decision_id: scope.decision_id.clone(),
+            policy_id: scope.policy_id.clone(),
+            replay_pointer: scope.replay_trace_content_hash_hex.clone(),
+        },
+        files,
+        commands: vec![
+            format!(
+                "frankenctl run --input {} --extension-id {} --goal {} --data-contract \
+                 <contract.json> --purpose {} --certificate-out <bundle-dir>",
+                scope.run_input_path, scope.extension_id, scope.parse_goal, scope.purpose,
+            ),
+            "frankenctl replay run --trace <nondeterminism-trace.json> --mode strict".to_string(),
+        ],
+    }
+}
+
+/// The files of a bundle that differ from what the signer of these two
+/// certificates wrote. The certificates must have been authenticated.
+///
+/// Whoever edits a file can also write a lock that matches it. So each file
+/// has to follow from the certificates or have its digest in one.
+pub(crate) fn files_changed_after_signing(
+    non_use: &NonUseCertificate,
+    use_certificate: &UseCertificate,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<&'static str>, CertifierError> {
+    let actual = |name: &str| files.get(name).map(Vec::as_slice).unwrap_or_default();
+    let lines = |bytes: &[u8]| bytes.iter().filter(|byte| **byte == b'\n').count();
+    let receipts = actual(DECLASSIFICATION_RECEIPTS_FILE);
+    let trace = actual(CAPABILITY_TRACE_FILE);
+    let non_use_bytes = json_pretty_bytes(non_use, NON_USE_CERTIFICATE_FILE)?;
+    let use_bytes = json_pretty_bytes(use_certificate, USE_CERTIFICATE_FILE)?;
+    let audit =
+        render_audit_markdown(non_use, use_certificate, lines(receipts), lines(trace)).into_bytes();
+    let lock = json_pretty_bytes(
+        &certificate_repro_lock(
+            &non_use.scope,
+            [&non_use_bytes, &use_bytes, receipts, trace, &audit],
+        ),
+        REPRO_LOCK_FILE,
+    )?;
+    let signed_digest = |bytes: &[u8], signed: &str| ContentHash::compute(bytes).to_hex() == signed;
+    Ok([
+        (
+            NON_USE_CERTIFICATE_FILE,
+            actual(NON_USE_CERTIFICATE_FILE) == non_use_bytes,
+        ),
+        (
+            USE_CERTIFICATE_FILE,
+            actual(USE_CERTIFICATE_FILE) == use_bytes,
+        ),
+        (
+            DECLASSIFICATION_RECEIPTS_FILE,
+            signed_digest(
+                receipts,
+                &use_certificate.declassification_receipts_sha256_hex,
+            ),
+        ),
+        (
+            CAPABILITY_TRACE_FILE,
+            signed_digest(trace, &use_certificate.capability_trace_sha256_hex),
+        ),
+        (AUDIT_FILE, actual(AUDIT_FILE) == audit),
+        (REPRO_LOCK_FILE, actual(REPRO_LOCK_FILE) == lock),
+    ]
+    .into_iter()
+    .filter_map(|(name, as_signed)| (!as_signed).then_some(name))
+    .collect())
+}
+
 /// Assemble, sign, and serialize the certificate bundle from a completed
 /// data-contract run. Pure function of its inputs: identical inputs yield
 /// byte-identical files.
@@ -1548,6 +1770,12 @@ fn emit_certificate_bundle_with_authority(
     route_ids_exercised.sort();
     route_ids_exercised.dedup();
 
+    let mut sorted_receipts = inputs.declassification_receipts.to_vec();
+    sorted_receipts.sort_by(|a, b| a.receipt_id.cmp(&b.receipt_id));
+    let trace_records = build_capability_trace(inputs);
+    let receipts_bytes = jsonl_bytes(&sorted_receipts, DECLASSIFICATION_RECEIPTS_FILE)?;
+    let trace_bytes = jsonl_bytes(&trace_records, CAPABILITY_TRACE_FILE)?;
+
     let mut use_certificate = UseCertificate {
         schema_version: USE_CERTIFICATE_SCHEMA_VERSION.to_string(),
         certificate_id: format!("e8-uc-{certificate_seed_hash}"),
@@ -1579,18 +1807,14 @@ fn emit_certificate_bundle_with_authority(
         instructions_executed: inputs.instructions_executed,
         execution_value_content_hash_hex: ContentHash::compute(inputs.execution_value.as_bytes())
             .to_hex(),
+        declassification_receipts_sha256_hex: ContentHash::compute(&receipts_bytes).to_hex(),
+        capability_trace_sha256_hex: ContentHash::compute(&trace_bytes).to_hex(),
         signature_envelope: signature_placeholder,
     };
     use_certificate.sign_with_identity(evidence_signing_authority)?;
 
-    let mut sorted_receipts = inputs.declassification_receipts.to_vec();
-    sorted_receipts.sort_by(|a, b| a.receipt_id.cmp(&b.receipt_id));
-    let trace_records = build_capability_trace(inputs);
-
     let non_use_bytes = json_pretty_bytes(&non_use, NON_USE_CERTIFICATE_FILE)?;
     let use_bytes = json_pretty_bytes(&use_certificate, USE_CERTIFICATE_FILE)?;
-    let receipts_bytes = jsonl_bytes(&sorted_receipts, DECLASSIFICATION_RECEIPTS_FILE)?;
-    let trace_bytes = jsonl_bytes(&trace_records, CAPABILITY_TRACE_FILE)?;
     let audit_markdown = render_audit_markdown(
         &non_use,
         &use_certificate,
@@ -1599,59 +1823,16 @@ fn emit_certificate_bundle_with_authority(
     );
     let audit_bytes = audit_markdown.into_bytes();
 
-    let digest_sources = [
-        (NON_USE_CERTIFICATE_FILE, &non_use_bytes),
-        (USE_CERTIFICATE_FILE, &use_bytes),
-        (DECLASSIFICATION_RECEIPTS_FILE, &receipts_bytes),
-        (CAPABILITY_TRACE_FILE, &trace_bytes),
-        (AUDIT_FILE, &audit_bytes),
-    ];
-    let files_digests: Vec<CertificateBundleFileDigest> = digest_sources
-        .iter()
-        .map(|(name, bytes)| CertificateBundleFileDigest {
-            name: (*name).to_string(),
-            sha256_hex: ContentHash::compute(bytes).to_hex(),
-            bytes: bytes.len() as u64,
-        })
-        .collect();
-
-    let mut lock_seed = Vec::new();
-    lock_seed.extend_from_slice(b"e8-cert-lock-v2");
-    for digest in &files_digests {
-        append_seed_field(&mut lock_seed, &digest.name, &digest.sha256_hex);
-    }
-    let repro_lock = CertificateReproLock {
-        schema_version: E8_CERTIFICATE_REPRO_LOCK_SCHEMA_VERSION.to_string(),
-        schema_hash: format!(
-            "sha256:{}",
-            ContentHash::compute(E8_CERTIFICATE_BUNDLE_SCHEMA_VERSION.as_bytes()).to_hex()
-        ),
-        lock_id: format!("e8-cert-lock-{}", ContentHash::compute(&lock_seed).to_hex()),
-        bundle_schema_version: E8_CERTIFICATE_BUNDLE_SCHEMA_VERSION.to_string(),
-        determinism: CertificateReproDeterminism {
-            allow_network: false,
-            allow_wall_clock: false,
-            allow_randomness: false,
-        },
-        replay: CertificateReproReplay {
-            trace_id: inputs.trace_id.to_string(),
-            decision_id: inputs.decision_id.to_string(),
-            policy_id: inputs.policy_id.to_string(),
-            replay_pointer: inputs.replay_trace_content_hash_hex.to_string(),
-        },
-        files: files_digests,
-        commands: vec![
-            format!(
-                "frankenctl run --input {} --extension-id {} --goal {} --data-contract \
-                 <contract.json> --purpose {} --certificate-out <bundle-dir>",
-                non_use.scope.run_input_path,
-                non_use.scope.extension_id,
-                non_use.scope.parse_goal,
-                non_use.scope.purpose,
-            ),
-            "frankenctl replay run --trace <nondeterminism-trace.json> --mode strict".to_string(),
+    let repro_lock = certificate_repro_lock(
+        &non_use.scope,
+        [
+            &non_use_bytes,
+            &use_bytes,
+            &receipts_bytes,
+            &trace_bytes,
+            &audit_bytes,
         ],
-    };
+    );
     let lock_bytes = json_pretty_bytes(&repro_lock, REPRO_LOCK_FILE)?;
 
     let files = vec![
@@ -1874,7 +2055,8 @@ mod tests {
             containment_action: "allow",
             instructions_executed: 42,
             console_entry_count: 1,
-            execution_value: "\"ok\"",
+            execution_value: "undefined",
+            exit_code: None,
             replay_trace_content_hash_hex: "0000000000000000000000000000000000000000000000000000000000000042",
         }
     }
@@ -1989,6 +2171,123 @@ mod tests {
         assert_eq!(
             verdict.evaluation,
             ClaimEvaluation::HoldsWithinAnalyzedScope
+        );
+    }
+
+    /// One claim about `level` data and an open sink, evaluated for a run
+    /// whose input is labelled `input`.
+    fn open_sink_claim(
+        input: Label,
+        level: Label,
+        host_effects: &[(HostIoRequest, HostIoOutcome)],
+        change: impl FnOnce(&mut CertifierInputs<'_>),
+    ) -> NonUseClaimVerdict {
+        let mut contract = contract();
+        contract.input_bindings[0].label = input;
+        contract.input_bindings[1].path = Some("customers.csv".to_string());
+        contract.requested_output_claims = vec![RequestedOutputClaim::NoFlow {
+            claim_id: "no-open-sink".to_string(),
+            source_label: level,
+            sink_clearance: ClearanceClass::OpenSink,
+        }];
+        let fixture = fixture_with_contract(contract);
+        let mut inputs = inputs(&fixture, host_effects, &[]);
+        inputs.console_entry_count = 0;
+        change(&mut inputs);
+        let bundle = emit_certificate_bundle(&inputs).expect("bundle emits");
+        bundle.non_use_certificate.claims[0].clone()
+    }
+
+    #[test]
+    fn a_no_flow_claim_does_not_hold_when_the_run_put_data_out_undeclared() {
+        use ClaimEvaluation::{
+            HoldsWithinAnalyzedScope as Holds, NotAssertableConservative as Open,
+        };
+        let secret = || open_sink_claim(Label::Secret, Label::Secret, &[], |_| {});
+        assert_eq!(secret().evaluation, Holds, "a silent run");
+
+        let sent = [(
+            HostIoRequest::NetworkSend {
+                endpoint: "example.test:443".to_string(),
+                payload: b"x".to_vec(),
+            },
+            Err(HostIoError::Io {
+                detail: "connection reset".to_string(),
+            }),
+        )];
+        let refused = [(
+            sent[0].0.clone(),
+            Err(HostIoError::CapabilityMissing {
+                capability: HostIoCapability::NetworkSend,
+            }),
+        )];
+        let verdict = open_sink_claim(Label::Secret, Label::Secret, &sent, |_| {});
+        assert_eq!(verdict.evaluation, Open, "{}", verdict.detail);
+        assert!(
+            verdict.detail.contains("example.test:443"),
+            "{}",
+            verdict.detail
+        );
+        let verdict = open_sink_claim(Label::Secret, Label::Secret, &refused, |_| {});
+        assert_eq!(verdict.evaluation, Holds, "{}", verdict.detail);
+
+        let verdict = open_sink_claim(Label::Secret, Label::Secret, &[], |inputs| {
+            inputs.execution_value = "\"sk-live\"";
+        });
+        assert_eq!(verdict.evaluation, Open, "{}", verdict.detail);
+        assert!(
+            verdict
+                .evidence_refs
+                .contains(&"undeclared_output:completion_value".to_string())
+        );
+        let verdict = open_sink_claim(Label::Secret, Label::Secret, &[], |inputs| {
+            inputs.exit_code = Some(42);
+        });
+        assert_eq!(verdict.evaluation, Open, "{}", verdict.detail);
+        // The contract in this fixture names the console as a restricted sink.
+        let verdict = open_sink_claim(Label::Secret, Label::Secret, &[], |inputs| {
+            inputs.console_entry_count = 1;
+        });
+        assert_eq!(verdict.evaluation, Holds, "{}", verdict.detail);
+    }
+
+    #[test]
+    fn a_no_flow_claim_counts_data_the_program_read_itself() {
+        use ClaimEvaluation::{
+            HoldsWithinAnalyzedScope as Holds, NotAssertableConservative as Open,
+        };
+        let read = |path: &str| {
+            [(
+                HostIoRequest::FsRead {
+                    path: path.to_string(),
+                },
+                Ok(
+                    frankenengine_extension_host::host_io::HostIoResponse::FsRead {
+                        bytes: vec![1],
+                    },
+                ),
+            )]
+        };
+        let claim = |level: Label, path: &str, output: bool| {
+            let effects = read(path);
+            // The verdict owns its text, so the effects may end here.
+            open_sink_claim(Label::Public, level, &effects, |inputs| {
+                inputs.execution_value = if output { "1" } else { "undefined" };
+            })
+        };
+        // Named in the contract as Secret, and not named at all.
+        for path in ["customers.csv", "notes.txt"] {
+            assert_eq!(claim(Label::Secret, path, true).evaluation, Open, "{path}");
+            assert_eq!(
+                claim(Label::Secret, path, false).evaluation,
+                Holds,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            claim(Label::TopSecret, "customers.csv", true).evaluation,
+            Holds,
+            "the contract says this file is below the claim's level"
         );
     }
 

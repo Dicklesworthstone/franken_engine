@@ -22,11 +22,11 @@ use crate::ifc_artifacts::DeclassificationReceipt;
 use crate::ifc_provenance_index::FlowDecision;
 use crate::incident_replay_bundle::{BundleVerifier, CheckOutcome, IncidentReplayBundle};
 use crate::non_use_certificate::{
-    AUDIT_FILE, CAPABILITY_TRACE_FILE, CapabilityTraceRecord, CertificateReproLock,
-    CertificateStatus, ClaimEvaluation, DECLASSIFICATION_RECEIPTS_FILE,
-    E8_CERTIFICATE_BUNDLE_SCHEMA_VERSION, E8_CERTIFICATE_REPRO_LOCK_SCHEMA_VERSION,
-    NON_USE_CERTIFICATE_FILE, NonUseCertificate, REPRO_LOCK_FILE, USE_CERTIFICATE_FILE,
-    UseCertificate,
+    CAPABILITY_TRACE_FILE, CapabilityTraceRecord, CertificateReproLock, CertificateStatus,
+    ClaimEvaluation, DECLASSIFICATION_RECEIPTS_FILE, E8_CERTIFICATE_BUNDLE_SCHEMA_VERSION,
+    E8_CERTIFICATE_REPRO_LOCK_SCHEMA_VERSION, LOCKED_FILES, NON_USE_CERTIFICATE_FILE,
+    NonUseCertificate, REPRO_LOCK_FILE, USE_CERTIFICATE_FILE, UseCertificate,
+    files_changed_after_signing,
 };
 use crate::quarantine_mesh_gate::GateValidationResult;
 use crate::security_epoch::SecurityEpoch;
@@ -1105,14 +1105,6 @@ pub fn verify_attestation(attestation: &VerificationAttestation) -> ThirdPartyVe
 pub fn verify_non_use_certificate_claim(
     bundle: &NonUseCertificateClaimBundle,
 ) -> ThirdPartyVerificationReport {
-    const EXPECTED_SIBLINGS: [&str; 5] = [
-        NON_USE_CERTIFICATE_FILE,
-        USE_CERTIFICATE_FILE,
-        DECLASSIFICATION_RECEIPTS_FILE,
-        CAPABILITY_TRACE_FILE,
-        AUDIT_FILE,
-    ];
-
     let mut checks = Vec::new();
     let mut events = vec![event(
         bundle,
@@ -1285,20 +1277,20 @@ pub fn verify_non_use_certificate_claim(
             .iter()
             .map(|entry| (entry.name.as_str(), entry))
             .collect();
-        let expected_set: BTreeSet<&str> = EXPECTED_SIBLINGS.into_iter().collect();
+        let expected_set: BTreeSet<&str> = LOCKED_FILES.into_iter().collect();
         let actual_set: BTreeSet<&str> = lock_map.keys().copied().collect();
         let mut digest_mismatches = Vec::new();
-        if actual_set != expected_set || lock.files.len() != EXPECTED_SIBLINGS.len() {
+        if actual_set != expected_set || lock.files.len() != LOCKED_FILES.len() {
             digest_mismatches.push(format!(
                 "repro.lock file inventory {:?} differs from expected {:?}",
                 lock.files
                     .iter()
                     .map(|f| f.name.as_str())
                     .collect::<Vec<_>>(),
-                EXPECTED_SIBLINGS
+                LOCKED_FILES
             ));
         }
-        for name in EXPECTED_SIBLINGS {
+        for name in LOCKED_FILES {
             match (bundle.bundle_files.get(name), lock_map.get(name)) {
                 (Some(bytes), Some(entry)) => {
                     let sha256_hex = ContentHash::compute(bytes).to_hex();
@@ -1327,7 +1319,7 @@ pub fn verify_non_use_certificate_claim(
                 "repro_lock_file_digests_match",
                 format!(
                     "all {} sibling files match repro.lock SHA-256 and byte counts",
-                    EXPECTED_SIBLINGS.len()
+                    LOCKED_FILES.len()
                 ),
             );
         } else {
@@ -1350,15 +1342,7 @@ pub fn verify_non_use_certificate_claim(
             && lock.replay.policy_id == bundle.policy_id
             && lock.replay.replay_pointer == non_use.scope.replay_trace_content_hash_hex
             && non_use.scope.threat_model_scope == E8_REFUSAL_THREAT_MODEL_SCOPE;
-        let audit_ok = bundle
-            .bundle_files
-            .get(AUDIT_FILE)
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .is_some_and(|audit| {
-                audit.contains("EXPLICIT-FLOW ONLY")
-                    && audit.contains(&non_use.scope.replay_trace_content_hash_hex)
-            });
-        if context_matches && audit_ok {
+        if context_matches {
             pass_check(
                 &mut checks,
                 "scope_and_explicit_flow_disclosure_valid",
@@ -1372,8 +1356,30 @@ pub fn verify_non_use_certificate_claim(
                 &mut checks,
                 "scope_and_explicit_flow_disclosure_valid",
                 CODE_NUC_SCOPE,
-                "scope mismatch across certificates/repro.lock/claim context or missing explicit-flow audit disclosure".to_string(),
+                "scope mismatch across certificates/repro.lock/claim context".to_string(),
             );
+        }
+
+        // This also covers the explicit-flow disclosure in `audit.md`.
+        match files_changed_after_signing(non_use, use_cert, &bundle.bundle_files) {
+            Ok(changed) if changed.is_empty() => pass_check(
+                &mut checks,
+                "bundle_files_as_signed",
+                "every file follows from the signed certificates or has its digest in one"
+                    .to_string(),
+            ),
+            Ok(changed) => fail_check(
+                &mut checks,
+                "bundle_files_as_signed",
+                CODE_NUC_LOCK,
+                format!("changed after signing: {}", changed.join(", ")),
+            ),
+            Err(error) => fail_check(
+                &mut checks,
+                "bundle_files_as_signed",
+                CODE_NUC_LOCK,
+                error.to_string(),
+            ),
         }
 
         match bundle.recorded_trace_bytes.as_deref() {
@@ -3485,7 +3491,8 @@ mod tests {
         };
         use crate::ifc_provenance_index::FlowEventRecord;
         use crate::non_use_certificate::{
-            CertifierInputs, E8_CERTIFIER_PRODUCER_ID, emit_certificate_bundle_lab,
+            AUDIT_FILE, CertifierInputs, E8_CERTIFIER_PRODUCER_ID, certificate_repro_lock,
+            emit_certificate_bundle_lab,
         };
 
         fn sample_claim_bundle(with_declassified_receipt: bool) -> NonUseCertificateClaimBundle {
@@ -3619,6 +3626,7 @@ mod tests {
                 instructions_executed: 12,
                 console_entry_count: 0,
                 execution_value: "undefined",
+                exit_code: None,
                 replay_trace_content_hash_hex: &replay_hash,
             };
             let cert_bundle =
@@ -3672,6 +3680,87 @@ mod tests {
                     .iter()
                     .any(|c| c.name == "non_use_certificate_signature_valid" && !c.passed)
             );
+        }
+
+        /// Nobody signs the lock, so whoever edits a file can make it match.
+        #[test]
+        fn rejects_a_changed_file_when_the_lock_was_rewritten_to_match() {
+            let lock = |claim: &mut NonUseCertificateClaimBundle, command: Option<&str>| {
+                let certificate: NonUseCertificate =
+                    serde_json::from_slice(&claim.bundle_files[NON_USE_CERTIFICATE_FILE])
+                        .expect("certificate");
+                let mut lock = certificate_repro_lock(
+                    &certificate.scope,
+                    LOCKED_FILES.map(|name| claim.bundle_files[name].as_slice()),
+                );
+                if let Some(command) = command {
+                    lock.commands[0] = command.to_string();
+                }
+                let bytes = serde_json::to_vec_pretty(&lock).expect("lock");
+                claim.bundle_files.insert(
+                    REPRO_LOCK_FILE.to_string(),
+                    [bytes, b"\n".to_vec()].concat(),
+                );
+            };
+            let refused = |claim: &NonUseCertificateClaimBundle, name: &str| {
+                let report = verify_non_use_certificate_claim(claim);
+                assert_eq!(report.verdict, VerificationVerdict::Failed, "{name}");
+                assert!(
+                    report
+                        .checks
+                        .iter()
+                        .any(|check| check.name == "bundle_files_as_signed"
+                            && !check.passed
+                            && check.detail.contains(name)),
+                    "{name}: {:?}",
+                    report.checks
+                );
+                report
+            };
+
+            let mut honest = sample_claim_bundle(true);
+            let written = honest.bundle_files[REPRO_LOCK_FILE].clone();
+            lock(&mut honest, None);
+            assert_eq!(honest.bundle_files[REPRO_LOCK_FILE], written);
+
+            for (name, from, to) in [
+                (
+                    NON_USE_CERTIFICATE_FILE,
+                    "{\n",
+                    "{\n  \"note\": \"certified\",\n",
+                ),
+                (
+                    USE_CERTIFICATE_FILE,
+                    "{\n",
+                    "{\n  \"note\": \"no output\",\n",
+                ),
+                (DECLASSIFICATION_RECEIPTS_FILE, "\n", "\n\n"),
+                (CAPABILITY_TRACE_FILE, "Builtin", "Console"),
+                (
+                    AUDIT_FILE,
+                    "Certificate status: ",
+                    "Certificate status: not ",
+                ),
+            ] {
+                let mut claim = sample_claim_bundle(true);
+                let text = String::from_utf8(claim.bundle_files[name].clone()).expect("text");
+                assert!(text.contains(from), "{name}: {text}");
+                let changed = text.replacen(from, to, 1).into_bytes();
+                claim.bundle_files.insert(name.to_string(), changed);
+                lock(&mut claim, None);
+                let report = refused(&claim, name);
+                assert!(
+                    report
+                        .checks
+                        .iter()
+                        .any(|check| check.name == "repro_lock_file_digests_match" && check.passed),
+                    "{name}: the rewritten lock must match"
+                );
+            }
+
+            let mut claim = sample_claim_bundle(true);
+            lock(&mut claim, Some("frankenctl run --input other.js"));
+            refused(&claim, REPRO_LOCK_FILE);
         }
 
         #[test]

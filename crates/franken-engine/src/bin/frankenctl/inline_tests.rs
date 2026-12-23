@@ -4874,6 +4874,60 @@ fn compile_artifact_verifier_links_stages_even_when_their_own_hashes_match() {
 }
 
 #[test]
+fn parse_verify_certificate_command_needs_a_pinned_signer() {
+    let digest = "ab".repeat(32);
+    let full = [
+        "verify",
+        "certificate",
+        "--bundle",
+        "bundle",
+        "--report",
+        "run.json",
+        "--trust-snapshot",
+        "trust.json",
+        "--expected-trust-digest",
+        digest.as_str(),
+    ];
+    let parse =
+        |args: &[&str]| parse_command(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+    assert!(matches!(
+        parse(&full),
+        Ok(CommandSpec::VerifyCertificate(_))
+    ));
+    for flag in [
+        "--bundle",
+        "--report",
+        "--trust-snapshot",
+        "--expected-trust-digest",
+    ] {
+        let at = full.iter().position(|arg| *arg == flag).expect("flag");
+        let without = [&full[..at], &full[at + 2..]].concat();
+        assert_eq!(
+            parse(&without).expect_err(flag),
+            format!("verify certificate requires {flag}")
+        );
+        let twice = [&full[..], &full[at..at + 2]].concat();
+        assert_eq!(
+            parse(&twice).expect_err(flag),
+            format!("{flag} may be specified only once")
+        );
+    }
+    assert_eq!(
+        parse(&["verify", "certificate", "--signer", "x"]).expect_err("unknown"),
+        "unknown verify certificate flag `--signer`"
+    );
+    for help in [
+        ["verify", "certificate", "--help"],
+        ["help", "verify", "certificate"],
+    ] {
+        assert_eq!(
+            parse(&help).expect("help"),
+            CommandSpec::HelpTopic(HelpTopic::VerifyCertificate)
+        );
+    }
+}
+
+#[test]
 fn parse_verify_receipt_command() {
     let args = vec![
         "verify".to_string(),

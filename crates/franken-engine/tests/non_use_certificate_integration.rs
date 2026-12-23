@@ -185,6 +185,7 @@ fn emit(run: &CompletedRun) -> TrustedCertificateBundle {
         instructions_executed: run.result.instructions_executed,
         console_entry_count: run.result.console_output.len() as u64,
         execution_value: &run.result.execution_value,
+        exit_code: run.result.exit_code,
         replay_trace_content_hash_hex: &replay_hash,
     };
     let authority = LabEvidenceAuthority::deterministic_fixture(
@@ -797,6 +798,7 @@ fn declassified_flow_receipt_and_host_effect_trace_verify_via_third_party_verifi
         instructions_executed: run.result.instructions_executed,
         console_entry_count: run.result.console_output.len() as u64,
         execution_value: &run.result.execution_value,
+        exit_code: run.result.exit_code,
         replay_trace_content_hash_hex: &replay_hash,
     };
     let cert_bundle = emit_certificate_bundle_lab(&inputs, &authority).expect("emit bundle");
@@ -1182,4 +1184,284 @@ fn frankenctl_cli_two_pass_bundle_is_byte_identical_replayable_and_third_party_v
         verify_non_use_certificate_claim(&tampered_trace).verdict,
         VerificationVerdict::Failed
     );
+}
+
+/// One directory with contracts and keys, driven through the command line.
+struct CertificateDesk {
+    temp: tempfile::TempDir,
+}
+
+/// Where one certified run left its report and bundle.
+struct CertifiedRun {
+    exit: Option<i32>,
+    report: std::path::PathBuf,
+    bundle: std::path::PathBuf,
+}
+
+impl CertificateDesk {
+    fn new() -> Self {
+        Self {
+            temp: tempfile::tempdir().expect("tempdir"),
+        }
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.temp.path().join(name)
+    }
+
+    fn cli(&self, args: &[&str]) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .current_dir(self.temp.path())
+            .args(args)
+            .output()
+            .expect("frankenctl runs")
+    }
+
+    /// Make a key and return the digest an auditor would pin.
+    fn key(&self, name: &str, producer: &str) -> String {
+        let made = self.cli(&[
+            "evidence",
+            "init",
+            "--producer-id",
+            producer,
+            "--key-out",
+            &format!("{name}.seed"),
+            "--trust-out",
+            &format!("{name}.trust.json"),
+            "--epoch",
+            "1",
+        ]);
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let made: serde_json::Value = serde_json::from_slice(&made.stdout).expect("json");
+        made["evidence_trust_snapshot_digest"]
+            .as_str()
+            .expect("digest")
+            .to_string()
+    }
+
+    /// Run `source`, labelled `label`, and ask for a certificate that no such
+    /// data reached an open sink. `signer` is a key name, its producer id and
+    /// the digest of its snapshot.
+    fn certify(&self, name: &str, source: &str, label: Label, signer: [&str; 3]) -> CertifiedRun {
+        let input = self.path(&format!("{name}.js"));
+        std::fs::write(&input, source).expect("write source");
+        let mut contract = certifiable_contract();
+        contract.input_bindings[0].path = Some(input.display().to_string());
+        contract.input_bindings[0].content_hash_hex =
+            Some(ContentHash::compute(source.as_bytes()).to_hex());
+        contract.input_bindings[0].label = label.clone();
+        contract.allowed_sinks[0]
+            .allowed_labels
+            .insert(label.clone());
+        contract.requested_output_claims[0] = RequestedOutputClaim::NoFlow {
+            claim_id: "no-open-sink".to_string(),
+            source_label: label,
+            sink_clearance: ClearanceClass::OpenSink,
+        };
+        let contract_file = format!("{name}.contract.json");
+        std::fs::write(
+            self.path(&contract_file),
+            serde_json::to_vec(&contract).expect("contract json"),
+        )
+        .expect("write contract");
+        let [key, producer, digest] = signer;
+        let (report, bundle) = (format!("{name}.report.json"), format!("{name}.bundle"));
+        let done = self.cli(&[
+            "run",
+            "--goal",
+            "script",
+            "--extension-id",
+            EXTENSION_ID,
+            "--input",
+            &input.display().to_string(),
+            "--data-contract",
+            &contract_file,
+            "--evidence-key-file",
+            &format!("{key}.seed"),
+            "--evidence-producer-id",
+            producer,
+            "--trust-snapshot",
+            &format!("{key}.trust.json"),
+            "--expected-trust-digest",
+            digest,
+            "--explain",
+            "--explain-out",
+            &format!("{name}.explain.json"),
+            "--certificate-out",
+            &bundle,
+            "--out",
+            &report,
+        ]);
+        assert!(
+            self.path(&bundle).is_dir(),
+            "{name}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+        CertifiedRun {
+            exit: done.status.code(),
+            report: self.path(&report),
+            bundle: self.path(&bundle),
+        }
+    }
+
+    /// Check a certificate as an auditor who pinned `trust` with `digest`.
+    fn verify(
+        &self,
+        bundle: &std::path::Path,
+        report: &std::path::Path,
+        trust: &str,
+        digest: &str,
+    ) -> (Option<i32>, String) {
+        let done = self.cli(&[
+            "verify",
+            "certificate",
+            "--summary",
+            "--bundle",
+            &bundle.display().to_string(),
+            "--report",
+            &report.display().to_string(),
+            "--trust-snapshot",
+            &format!("{trust}.trust.json"),
+            "--expected-trust-digest",
+            digest,
+        ]);
+        let text = [done.stdout, done.stderr].concat();
+        (
+            done.status.code(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    }
+}
+
+fn read_report(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).expect("read report")).expect("report json")
+}
+
+/// bd-834nr: someone who has only the bundle, the report and a snapshot pinned
+/// through another channel can check a certificate, and nothing else passes.
+#[test]
+fn an_outside_auditor_can_check_a_certificate_and_a_changed_or_foreign_one_is_refused() {
+    let desk = CertificateDesk::new();
+    let named = format!("{E8_CERTIFIER_PRODUCER_ID}:data-office");
+    let digest = desk.key("office", &named);
+    let office = ["office", named.as_str(), digest.as_str()];
+    let run = desk.certify("honest", SOURCE, Label::Confidential, office);
+    assert_eq!(run.exit, Some(0));
+    let check = |bundle: &std::path::Path, report: &std::path::Path| {
+        desk.verify(bundle, report, "office", &digest)
+    };
+    let (exit, text) = check(&run.bundle, &run.report);
+    assert_eq!(exit, Some(0), "{text}");
+    assert!(text.contains(&named), "{text}");
+
+    // One changed byte in any file, and one file too many.
+    let copy = |name: &str| {
+        let to = desk.path(name);
+        std::fs::create_dir(&to).expect("mkdir");
+        for entry in std::fs::read_dir(&run.bundle).expect("bundle") {
+            let entry = entry.expect("entry");
+            std::fs::copy(entry.path(), to.join(entry.file_name())).expect("copy");
+        }
+        to
+    };
+    for file in [
+        NON_USE_CERTIFICATE_FILE,
+        USE_CERTIFICATE_FILE,
+        DECLASSIFICATION_RECEIPTS_FILE,
+        CAPABILITY_TRACE_FILE,
+        REPRO_LOCK_FILE,
+        AUDIT_FILE,
+    ] {
+        let changed = copy(&format!("changed-{file}"));
+        let mut bytes = std::fs::read(changed.join(file)).expect("read");
+        match bytes.iter().rposition(u8::is_ascii_digit) {
+            Some(at) => bytes[at] = if bytes[at] == b'1' { b'2' } else { b'1' },
+            None => bytes.push(b'\n'),
+        }
+        std::fs::write(changed.join(file), bytes).expect("write");
+        let (exit, text) = check(&changed, &run.report);
+        assert!(matches!(exit, Some(2 | 25)), "{file}: {exit:?} {text}");
+        assert!(!text.starts_with("authentic"), "{file}: {text}");
+    }
+    let extra = copy("extra");
+    std::fs::write(extra.join("note.txt"), "certified").expect("write");
+    let (exit, text) = check(&extra, &run.report);
+    assert_eq!(exit, Some(25), "{text}");
+    assert!(
+        text.contains("failed repro_lock_file_digests_match"),
+        "{text}"
+    );
+
+    // Another run's report, and this run's report with another trace in it.
+    let other = desk.certify("other", "const other = 1 + 1;", Label::Confidential, office);
+    let (exit, text) = check(&run.bundle, &other.report);
+    assert_eq!(exit, Some(25), "{text}");
+    assert!(
+        text.contains("failed refusal_ledger_and_status_soundness"),
+        "{text}"
+    );
+    let mut report = read_report(&run.report);
+    let trace = &mut report["replay_input"]["randomness_transcript"];
+    assert!(trace["session_id"].is_string(), "{trace}");
+    trace["session_id"] = "another-session".into();
+    let edited = desk.path("edited.report.json");
+    std::fs::write(&edited, report.to_string()).expect("write");
+    let (exit, text) = check(&run.bundle, &edited);
+    assert_eq!(exit, Some(25), "{text}");
+    assert!(text.contains("failed replay_trace_hash_matches"), "{text}");
+
+    // An attacker's own key under the same name. Their bundle is consistent in
+    // itself, so only the pinned snapshot tells the two apart.
+    let forged_digest = desk.key("attacker", &named);
+    let attacker = ["attacker", named.as_str(), forged_digest.as_str()];
+    let forged = desk.certify("forged", SOURCE, Label::Confidential, attacker);
+    let (exit, text) = desk.verify(&forged.bundle, &forged.report, "attacker", &forged_digest);
+    assert_eq!(exit, Some(0), "the control: {text}");
+    let (exit, text) = check(&forged.bundle, &forged.report);
+    assert_eq!(exit, Some(2), "{text}");
+    assert!(text.contains("certificate_signer_registered"), "{text}");
+    let (exit, text) = desk.verify(&forged.bundle, &forged.report, "attacker", &digest);
+    assert_eq!(exit, Some(2), "{text}");
+    assert!(text.contains("independent pin"), "{text}");
+}
+
+/// The certificate of a run that printed the data it is about is authentic,
+/// but must not read as proof, and a one-time signer must not look checkable.
+#[test]
+fn a_certificate_never_vouches_for_printed_data_or_hides_a_one_time_signer() {
+    let desk = CertificateDesk::new();
+    let digest = desk.key("office", E8_CERTIFIER_PRODUCER_ID);
+    let office = ["office", E8_CERTIFIER_PRODUCER_ID, digest.as_str()];
+    let silent = "const key = 'sk-live-0000'; const n = key.length;";
+    let printed = "const key = 'sk-live-0000'; console.log(key);";
+    for (name, source, expected) in [("silent", silent, 0), ("printed", printed, 3)] {
+        let run = desk.certify(name, source, Label::Confidential, office);
+        let (exit, text) = desk.verify(&run.bundle, &run.report, "office", &digest);
+        assert_eq!(exit, Some(expected), "{name}: {text}");
+        assert!(text.starts_with("authentic"), "{name}: {text}");
+        assert_eq!(
+            text.contains("no-open-sink: holds_within_analyzed_scope"),
+            expected == 0,
+            "{name}: {text}"
+        );
+        assert_eq!(
+            read_report(&run.report)["certificate_bundle"]["signed_by"],
+            "configured_identity"
+        );
+    }
+
+    let other = desk.key("operator", "operator-runtime");
+    let operator = ["operator", "operator-runtime", other.as_str()];
+    let run = desk.certify("one-time", silent, Label::Confidential, operator);
+    assert_eq!(
+        read_report(&run.report)["certificate_bundle"]["signed_by"],
+        "one_time_key"
+    );
+    let (exit, text) = desk.verify(&run.bundle, &run.report, "operator", &other);
+    assert_eq!(exit, Some(2), "{text}");
+    assert!(text.contains("one-time key"), "{text}");
 }

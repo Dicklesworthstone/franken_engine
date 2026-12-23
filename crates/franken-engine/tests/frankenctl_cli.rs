@@ -3030,7 +3030,7 @@ fn frankenctl_dash_h_shows_help() {
 
 #[test]
 fn frankenctl_subcommand_help_paths_show_usage() {
-    let cases: [(&[&str], &str); 18] = [
+    let cases: [(&[&str], &str); 20] = [
         (&["compile", "--help"], "compile usage:"),
         (&["help", "compile"], "compile usage:"),
         (&["run", "--help"], "run usage:"),
@@ -3045,6 +3045,14 @@ fn frankenctl_subcommand_help_paths_show_usage() {
             "verify compile-artifact usage:",
         ),
         (&["verify", "receipt", "--help"], "verify receipt usage:"),
+        (
+            &["verify", "certificate", "--help"],
+            "verify certificate usage:",
+        ),
+        (
+            &["help", "verify", "certificate"],
+            "verify certificate usage:",
+        ),
         (&["benchmark", "--help"], "benchmark usage:"),
         (&["benchmark", "run", "--help"], "benchmark run usage:"),
         (&["benchmark", "score", "--help"], "benchmark score usage:"),

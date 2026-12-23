@@ -155,6 +155,7 @@ fn emit_bundle(contract: DataContract, source: &str) -> TrustedCertificateBundle
         instructions_executed: result.instructions_executed,
         console_entry_count: result.console_output.len() as u64,
         execution_value: &result.execution_value,
+        exit_code: result.exit_code,
         replay_trace_content_hash_hex: &replay_hash,
     };
     let authority = LabEvidenceAuthority::deterministic_fixture(

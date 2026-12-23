@@ -671,6 +671,7 @@ fn frankenctl_help_and_readme_full_surface_have_exact_42_command_parity() {
         "doctor",
         "verify compile-artifact",
         "verify receipt",
+        "verify certificate",
         "benchmark run",
         "benchmark compare",
         "benchmark score",

@@ -7,7 +7,8 @@
 # what the code did NOT do — or refuses, fail-closed, with provenance.
 #
 #   Act 1  honest agent run        -> certified_within_analyzed_scope
-#                                     (six-file signed bundle)
+#                                     (six-file signed bundle), which an
+#                                     outside auditor then checks
 #   Act 2  Secret -> raw egress    -> run ABORTS before any certificate
 #                                     exists (IFC runtime guard, fail-closed)
 #   Act 3  smuggle via unanalyzed  -> certificate emitted but honestly
@@ -173,9 +174,17 @@ cat > "$out/contract_secret_egress.json" <<JSON
 JSON
 
 step "Act 1) honest agent run -> certified_within_analyzed_scope"
+# The operator makes a signing key once. The digest reaches the auditor through
+# a channel the operator's reports do not control.
+producer="franken-engine.e8-certifier"
+"$bin" evidence init --producer-id "$producer" --key-out "$out/operator.seed" \
+  --trust-out "$out/operator.trust.json" --epoch 1 > "$out/operator.json"
+pinned="$(sed -n 's/.*"evidence_trust_snapshot_digest": "\([0-9a-f]*\)".*/\1/p' "$out/operator.json")"
 "$bin" run --input "$out/agent_honest.js" \
   --extension-id agent-support-summarizer \
   --data-contract "$out/contract_honest.json" \
+  --evidence-key-file "$out/operator.seed" --evidence-producer-id "$producer" \
+  --trust-snapshot "$out/operator.trust.json" --expected-trust-digest "$pinned" \
   --explain --explain-out "$out/honest.explain.json" \
   --certificate-out "$out/certified_bundle" \
   --out "$out/honest.run.json" >/dev/null
@@ -188,6 +197,23 @@ echo "claim verdicts (from audit.md):"
 grep -A 4 '| claim id |' "$out/certified_bundle/audit.md"
 echo
 echo "certificate status: certified_within_analyzed_scope"
+echo
+echo "the auditor, with the bundle, the report and the pinned snapshot:"
+audit() {
+  "$bin" verify certificate --summary --bundle "$1" --report "$out/honest.run.json" \
+    --trust-snapshot "$out/operator.trust.json" --expected-trust-digest "$pinned"
+}
+audit "$out/certified_bundle" | sed 's/^/  /'
+mkdir "$out/edited_bundle"
+cp "$out/certified_bundle/"* "$out/edited_bundle/"
+sed -i.bak 's/Confidential/Public/' "$out/edited_bundle/use_certificate.json"
+mv "$out/edited_bundle/use_certificate.json.bak" "$out/use_certificate.before_edit.json"
+if audit "$out/edited_bundle" > "$out/edited.verdict"; then
+  echo "UNEXPECTED: an edited certificate was accepted" >&2
+  exit 1
+fi
+grep -q 'failed use_certificate_signature_valid' "$out/edited.verdict"
+echo "the same bundle with one word edited is refused"
 
 step "Act 2) Secret -> raw egress: the run ABORTS fail-closed (no certificate)"
 if "$bin" run --input "$out/agent_honest.js" \

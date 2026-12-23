@@ -27,6 +27,7 @@ SUPPORTED_NON_USE_CERT_SCHEMAS = {
 SUPPORTED_USE_CERT_SCHEMAS = {
     "franken-engine.use-certificate.v1",
     "franken-engine.use-certificate.v2",
+    "franken-engine.use-certificate.v3",
 }
 SUPPORTED_REPRO_LOCK_SCHEMAS = {
     "franken-engine.repro-lock.v1",
@@ -854,7 +855,7 @@ def build_report(
             elif use_cert.get("schema_version") not in SUPPORTED_USE_CERT_SCHEMAS:
                 add_reason(
                     "unsupported_schema",
-                    "Use a supported E8 use certificate schema (`franken-engine.use-certificate.v2`).",
+                    "Use a supported E8 use certificate schema (`franken-engine.use-certificate.v3`).",
                     f"Unsupported use certificate schema `{use_cert.get('schema_version')}`.",
                 )
 

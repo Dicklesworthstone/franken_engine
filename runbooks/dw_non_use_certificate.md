@@ -56,7 +56,7 @@ A contract declares five sections:
    `DeclassificationReceipt` in `declassification_receipts.jsonl`.
 5. **`requested_output_claims`**: closed enum of negative claims:
    - `{"claim_type": "no_flow", "claim_id": "...", "source_label": "Secret", "sink_clearance": "OpenSink"}`
-   - `{"claim_type": "output_independent_of", "claim_id": "...", "source_label": "Secret"}`
+   - `{"claim_type": "output_independent_of", "claim_id": "...", "binding_id": "customer-pii"}`
    - `{"claim_type": "capability_not_used", "claim_id": "...", "capability": "NetworkEgress"}`
 
 ## Preflight & Normal Use
@@ -96,7 +96,20 @@ frankenctl replay run \
   --trust-snapshot ./artifacts/e8.trust.json \
   --expected-trust-digest "$TRUST_DIGEST" \
   --out ./artifacts/replay_report.json
+
+# 4) As an outside auditor: check the certificate with only public files
+frankenctl verify certificate \
+  --bundle ./artifacts/certificate_bundle \
+  --report ./artifacts/run_report.json \
+  --trust-snapshot ./artifacts/e8.trust.json \
+  --expected-trust-digest "$TRUST_DIGEST" \
+  --summary
 ```
+
+Only the producer id `franken-engine.e8-certifier`, alone or followed by
+`:<name>`, can sign certificates. Any other run signs with a one-time key. Its
+report then says `"signed_by": "one_time_key"`, and nobody else can check who
+signed the certificate.
 
 ### 2. Agent-sandbox & MCP / tool-runner shim (`frankenctl agent-sandbox`)
 
@@ -140,16 +153,19 @@ DW_RUN_LOCAL=1 ./scripts/run_dw_non_use_certificate.sh ci   # local fallback
 | File | Answers |
 |---|---|
 | `non_use_certificate.json` | Schema `franken-engine.non-use-certificate.v2`: `certificate_status` (`certified_within_analyzed_scope` vs `uncertified`), `scope` (`explicit_flow_ifc_v1`, `replay_trace_content_hash_hex`), `refusal_ledger_content_hash_hex`, per-claim verdicts (`holds_within_analyzed_scope`, `contradicted`, `not_assertable_conservative`, `unanalyzed_fail_closed`), and `signature_envelope` (`EvidenceSignatureEnvelope`). |
-| `use_certificate.json` | Schema `franken-engine.use-certificate.v2`: conservative over-approximation of labels bound, capabilities granted/invoked, sinks reached, and declassifications applied, signed under the same `EvidenceSignatureEnvelope`. |
+| `use_certificate.json` | Schema `franken-engine.use-certificate.v3`: conservative over-approximation of labels bound, capabilities granted/invoked, sinks reached, and declassifications applied, plus the SHA-256 of `declassification_receipts.jsonl` and `capability_trace.jsonl`, signed under the same `EvidenceSignatureEnvelope`. |
 | `declassification_receipts.jsonl` | One signed `DeclassificationReceipt` JSON object per line (`verify()` checked during third-party verification) for every cross-label flow authorized during the run. |
 | `capability_trace.jsonl` | Ordered `CapabilityTraceRecord` entries (`grant`, `host_effect` with length + SHA-256 rather than raw payload bytes, and `console_summary`). |
-| `repro.lock` | Schema `franken-engine.repro-lock.v2`: exact SHA-256 + byte lengths of all five sibling bundle files plus `replay_pointer` matching `sha256sum` of the `--emit-trace` JSON file (`allow_randomness = false`). |
+| `repro.lock` | Schema `franken-engine.repro-lock.v2`: exact SHA-256 + byte lengths of all five sibling bundle files plus `replay_pointer` matching `sha256sum` of the `--emit-trace` JSON file (`allow_randomness = false`). Not signed: the verifier rebuilds it and `audit.md` from the signed certificates. |
 | `audit.md` | Human-readable summary table including the explicit-flow scope boundary, claim verdicts, refusal codes/spans, and replay pointer. |
 
-External verifiers construct `third_party_verifier::NonUseCertificateClaimBundle`
-with their pinned `EvidenceVerificationIdentity`, the six bundle files, the
-`E8RefusalLedgerReceipt` from the run report, and the emitted trace bytes, then
-call `verify_non_use_certificate_claim(&claim_bundle)`. Any claimant-key
+`frankenctl verify certificate` takes the bundle, the run or agent-sandbox report
+and a trust snapshot that the auditor got through another channel. The report
+already holds the recorded trace. Exit 0 means authentic, with every claim
+holding; exit 3 means authentic but `uncertified`; exit 25 names the failed
+check; exit 2 means an input or the signer was refused. Rust callers can build
+`third_party_verifier::NonUseCertificateClaimBundle` themselves and call
+`verify_non_use_certificate_claim(&claim_bundle)`. Any claimant-key
 substitution, payload edit, `repro.lock` mismatch, tampered trace byte, broken
 declassification receipt signature, or certification status contradicting
 `refusal_receipt.must_block_certificate` returns `VerificationVerdict::Failed`.
@@ -158,11 +174,12 @@ declassification receipt signature, or certification status contradicting
 
 | Symptom / Exit | Meaning | Recovery |
 |---|---|---|
-| `frankenctl run` exits `0`, `certificate_status == "certified_within_analyzed_scope"` | Source stayed inside the analyzed explicit-flow subset, refusal ledger is empty, and every requested claim held. | Attach the six-file bundle + `--emit-trace` file + `trust.json` for downstream verification. |
+| `frankenctl run` exits `0`, `certificate_status == "certified_within_analyzed_scope"` | Source stayed inside the analyzed explicit-flow subset, refusal ledger is empty, and every requested claim held. | Hand over the six-file bundle and the run report. Give `trust.json` and its digest through another channel. |
 | `frankenctl run` exits `0`, `certificate_status == "uncertified"` | Run completed safely, but an unproven JS construct (`unproven_ifc_propagation` at `<file>:<line>:<col>`) or missing explain/provenance evidence blocked certification. | Inspect `refusal_codes` in `audit.md` or the preflight receipt in `run_report.json`; rewrite the unanalyzed construct (`for..of` -> indexed `for`, remove dynamic `require` / async generator) if positive certification is required. |
 | `frankenctl run` exits non-zero with `ifc runtime guard blocked execution` | Disallowed explicit flow (e.g., `Secret -> NeverSink / OpenSink`) or contract purpose/hash mismatch was caught before leak. | No certificate bundle is written; fix the illegal flow or declare an authorized `AuditedSink` / verified declassification route. |
 | `frankenctl agent-sandbox` exits non-zero with `unknown capability tag` | Manifest requested a tool capability tag outside the closed `RuntimeCapability` vocabulary. | Map the tool grant to a valid capability tag (`console`, `fs_read`, `fs_write`, `network`, `process_spawn`, `timer`, `crypto`, etc.). |
-| `verify_non_use_certificate_claim` returns `Failed` on `non_use_certificate_signature` or `trace_digest_parity` | Signer identity does not match the pinned `EvidenceVerificationIdentity`, or the `--emit-trace` file does not match `scope.replay_trace_content_hash_hex`. | Verify `--evidence-key-file` / `trust.json` pairing and ensure the unmodified `--emit-trace` file from the same run is supplied. |
+| `frankenctl verify certificate` exits `2` with `certificate_signer_registered` | The signer is not in the pinned snapshot: a one-time key, or someone else's key under the same name. | Sign the run with a registered `franken-engine.e8-certifier` identity (`--evidence-key-file`), or get the right snapshot. |
+| `frankenctl verify certificate` exits `25` with `replay_trace_hash_matches` or `scope_and_explicit_flow_disclosure_valid` | The report is from another run, or was edited. | Use the unmodified report of the run that wrote the bundle. |
 
 ## Claim-State Disclosure (Binding)
 

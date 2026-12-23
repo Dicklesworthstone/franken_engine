@@ -1682,7 +1682,7 @@ These seven cover binary checks, compile/run artifacts, strict replay, and diagn
 | `frankenctl claims explain <FE-CLAIM-NNN> [--format human\|json] [--out <path>]` | Inspect a claim-to-proof matrix entry's posture, evidence links, and freshness tier without mutating evidence. |
 | `frankenctl doctor --input <runtime_input.json> [--summary] [--out-dir …] [--workload-id …] [--package-name …] [--target-platform …] [--signals …] [--advisories …] [--redact-key …] …` | Analyze runtime diagnostics input and emit operator artifacts. |
 | `frankenctl verify compile-artifact --input <path> [--output <path>]` | Validate compile artifact integrity and schema invariants. |
-| `frankenctl verify receipt --input <path> --receipt-id <id> [--output <path>] [--summary]` | Verify a receipt bundle against a specific receipt id. |
+| `frankenctl verify receipt --input <path> --receipt-id <id> [--output <path>] [--summary]` | Verify a receipt bundle against a specific receipt id. `frankenctl verify certificate --bundle <dir> --report <report.json> --trust-snapshot <public.json> --expected-trust-digest <sha256>` checks a non-use certificate the way an outside auditor would: exit 0 if it is authentic and every claim holds, 3 if it is authentic but `uncertified`. |
 | `frankenctl benchmark run [--run-id …] [--run-date YYYY-MM-DD] [--seed …] [--out-dir …] [--profile small\|medium\|large] [--family <name> …]` | Run synthetic extension-lifecycle control-plane benchmark families (`measured_surface = "extension_lifecycle_control_plane"`, `js_runtime_execution_included = false`) and emit evidence artifacts. |
 | `frankenctl benchmark compare --manifest <path> [--out-dir …] [--run-id …] [--run-date …]` | Compare live runtime benchmark commands declared in a comparison manifest. |
 | `frankenctl benchmark score --input <path> [--output …] [--trace-id …] [--decision-id …] [--policy-id …]` | Score a publication-gate input against Node/Bun comparisons. |
@@ -1777,18 +1777,18 @@ frankenctl run \
   --evidence-producer-id franken-engine.e8-certifier \
   --trust-snapshot ./artifacts/e8.trust.json \
   --expected-trust-digest "$TRUST_DIGEST" \
-  --emit-trace ./artifacts/nondeterminism_trace.json \
   --explain --explain-out ./artifacts/explain.json \
   --certificate-out ./artifacts/certificate_bundle \
   --out ./artifacts/run_report.json
 
 # 3) Or run model-generated code under manifest-declared tool grants
-frankenctl agent-sandbox \
-  --manifest ./sandbox_manifest.json \
-  --input ./agent_step.js \
-  --data-contract ./contract.json \
-  --certificate-out ./artifacts/sandbox_bundle \
+frankenctl agent-sandbox --manifest ./sandbox_manifest.json --input ./agent_step.js \
+  --data-contract ./contract.json --certificate-out ./artifacts/sandbox_bundle \
   --out ./artifacts/sandbox_report.json
+
+# 4) As an outside auditor, check a certificate against a snapshot pinned through another channel
+frankenctl verify certificate --bundle ./artifacts/certificate_bundle --report ./artifacts/run_report.json \
+  --trust-snapshot ./artifacts/e8.trust.json --expected-trust-digest "$TRUST_DIGEST" --summary
 ```
 
 Run the four-act live walkthrough via `./examples/26_non_exfiltration_certificate/demo.sh`.

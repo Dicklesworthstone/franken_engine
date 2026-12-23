@@ -58,7 +58,7 @@ for token in "non_use_certificate.json" "use_certificate.json" \
              "declassification_receipts.jsonl" "capability_trace.jsonl" \
              "repro.lock" "audit.md" \
              "franken-engine.non-use-certificate.v2" \
-             "franken-engine.use-certificate.v2" \
+             "franken-engine.use-certificate.v3" \
              "franken-engine.repro-lock.v2" \
              "certified_within_analyzed_scope" "uncertified" \
              "holds_within_analyzed_scope" "unanalyzed_fail_closed"; do

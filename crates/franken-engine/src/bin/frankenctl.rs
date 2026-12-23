@@ -188,10 +188,13 @@ use sha2::{Digest, Sha256};
 
 #[path = "frankenctl/calls.rs"]
 mod calls;
+#[path = "frankenctl/certificate.rs"]
+mod certificate;
 #[path = "frankenctl/counterfactual.rs"]
 mod counterfactual;
 #[path = "frankenctl/package.rs"]
 mod package;
+use certificate::VerifyCertificateArgs;
 use counterfactual::{CounterfactualArgs, JudgedRun, VerifyCounterfactualArgs};
 use package::{PackageArgs, PackageCommand, PackageDecision, PackageStatus, QuarantineArgs};
 
@@ -270,6 +273,7 @@ enum CommandSpec {
     ReplayDebug(ReplayDebugArgs),
     Counterfactual(Box<CounterfactualArgs>),
     VerifyCounterfactual(Box<VerifyCounterfactualArgs>),
+    VerifyCertificate(Box<VerifyCertificateArgs>),
     DifferentialOracle(DifferentialOracleArgs),
     Oracle(OracleArgs),
     React(ReactArgs),
@@ -301,6 +305,7 @@ enum HelpTopic {
     Verify,
     VerifyCompileArtifact,
     VerifyReceipt,
+    VerifyCertificate,
     Benchmark,
     BenchmarkRun,
     BenchmarkCompare,
@@ -350,6 +355,7 @@ impl HelpTopic {
             Self::Verify => verify_usage(),
             Self::VerifyCompileArtifact => verify_compile_artifact_usage(),
             Self::VerifyReceipt => verify_receipt_usage(),
+            Self::VerifyCertificate => certificate::usage(),
             Self::Benchmark => benchmark_usage(),
             Self::BenchmarkRun => benchmark_run_usage(),
             Self::BenchmarkCompare => benchmark_compare_usage(),
@@ -1747,7 +1753,17 @@ struct CertificateBundleSummary {
     certificate_status: CertificateStatus,
     bundle_content_hash_hex: String,
     evidence_verification_identity: EvidenceVerificationIdentity,
+    signed_by: CertificateSigner,
     files: Vec<CertificateBundleFileSummary>,
+}
+
+/// Whether anyone else can check who signed the certificate.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CertificateSigner {
+    ConfiguredIdentity,
+    /// Made for this run and gone after it. No trust snapshot can hold it.
+    OneTimeKey,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2565,6 +2581,7 @@ fn run(raw_args: Vec<String>) -> Result<i32, String> {
         CommandSpec::ReplayDebug(args) => execute_replay_debug(args),
         CommandSpec::Counterfactual(args) => counterfactual::execute(&args),
         CommandSpec::VerifyCounterfactual(args) => counterfactual::execute_verify(&args),
+        CommandSpec::VerifyCertificate(args) => certificate::execute(&args),
         CommandSpec::DifferentialOracle(args) => execute_differential_oracle(args),
         CommandSpec::Oracle(args) => execute_oracle(args),
         CommandSpec::React(args) => execute_react(args),
@@ -2755,8 +2772,13 @@ fn parse_verify_help_command(args: &[String]) -> Result<CommandSpec, String> {
             &args[1..],
         ),
         "receipt" => parse_leaf_help_topic("verify receipt", HelpTopic::VerifyReceipt, &args[1..]),
+        "certificate" => parse_leaf_help_topic(
+            "verify certificate",
+            HelpTopic::VerifyCertificate,
+            &args[1..],
+        ),
         other => Err(format!(
-            "unknown verify help topic `{other}` (expected compile-artifact|receipt)"
+            "unknown verify help topic `{other}` (expected compile-artifact|receipt|certificate)"
         )),
     }
 }
@@ -4314,16 +4336,18 @@ fn parse_doctor_command(args: &[String]) -> Result<CommandSpec, String> {
 fn parse_verify_command(args: &[String]) -> Result<CommandSpec, String> {
     if args.is_empty() {
         return Err(
-            "verify requires a subcommand: compile-artifact | receipt | counterfactual".to_string(),
+            "verify requires a subcommand: compile-artifact | receipt | certificate | counterfactual"
+                .to_string(),
         );
     }
     match args[0].as_str() {
         "help" | "--help" | "-h" => Ok(CommandSpec::HelpTopic(HelpTopic::Verify)),
         "compile-artifact" => parse_verify_compile_artifact_command(&args[1..]),
         "receipt" => parse_verify_receipt_command(&args[1..]),
+        "certificate" => certificate::parse(&args[1..]),
         "counterfactual" => counterfactual::parse_verify_command(&args[1..]),
         other => Err(format!(
-            "unknown verify subcommand `{other}` (expected compile-artifact | receipt | counterfactual)"
+            "unknown verify subcommand `{other}` (expected compile-artifact | receipt | certificate | counterfactual)"
         )),
     }
 }
@@ -10450,6 +10474,7 @@ fn write_certificate_bundle(
         instructions_executed: result.instructions_executed,
         console_entry_count: result.console_output.len() as u64,
         execution_value: &result.execution_value,
+        exit_code: result.exit_code,
         replay_trace_content_hash_hex: &replay_trace_hash,
     };
     let certificate_authority = match explicit_certificate_authority {
@@ -10473,6 +10498,11 @@ fn write_certificate_bundle(
         certificate_status: bundle.non_use_certificate.certificate_status,
         bundle_content_hash_hex: bundle.bundle_content_hash_hex.clone(),
         evidence_verification_identity: certificate_verification_identity,
+        signed_by: if explicit_certificate_authority.is_some() {
+            CertificateSigner::ConfiguredIdentity
+        } else {
+            CertificateSigner::OneTimeKey
+        },
         files: bundle
             .files
             .iter()
@@ -22762,6 +22792,9 @@ fn usage() -> String {
         "      [--redact-key <key_fragment>]...",
         "  frankenctl verify compile-artifact --input <artifact.json> [--output <report.json>]",
         "  frankenctl verify receipt --input <verifier_input.json> --receipt-id <id> [--summary] [--output <report.json>]",
+        "  frankenctl verify certificate --bundle <dir> --report <report.json>",
+        "      --trust-snapshot <public-trust.json> --expected-trust-digest <sha256>",
+        "      [--summary] [--output <verification.json>]",
         "  frankenctl benchmark run [--seed <u64>] [--run-id <id>] [--run-date <YYYY-MM-DD>]",
         "      [--profile small|medium|large]... [--family <name>]... [--out-dir <path>]",
         "      # synthetic control-plane lifecycle suite (js_runtime_execution_included=false)",
@@ -22840,6 +22873,7 @@ fn command_label(command: &CommandSpec) -> &'static str {
         CommandSpec::ReplayDebug(_) => "replay-debug",
         CommandSpec::Counterfactual(_) => "replay-counterfactual",
         CommandSpec::VerifyCounterfactual(_) => "verify-counterfactual",
+        CommandSpec::VerifyCertificate(_) => "verify-certificate",
         CommandSpec::DifferentialOracle(_) => "differential-oracle",
         CommandSpec::Oracle(OracleArgs {
             mode: OracleMode::Run(_),
@@ -23236,6 +23270,10 @@ fn run_usage() -> String {
         "  and audit.md. Negative claims are evaluated fail-closed within the",
         "  explicit-flow analyzed scope; the certificate status stays",
         "  `uncertified` while the E8 refusal ledger blocks certification.",
+        "  Someone else can check the certificate only if --evidence-producer-id",
+        "  is `franken-engine.e8-certifier` or starts with that and a colon. Any",
+        "  other run signs with a one-time key, and its report says so. See",
+        "  `frankenctl verify certificate --help`.",
         "",
         "  A post-evidence lifecycle failure exits 2 and emits a structured",
         "  orchestration-failure report containing the verified exact batch",
@@ -23407,6 +23445,7 @@ fn verify_usage() -> String {
         "verify usage:",
         "  frankenctl verify compile-artifact --input <artifact.json> [--output <report.json>]",
         "  frankenctl verify receipt --input <verifier_input.json> --receipt-id <id> [--summary] [--output <report.json>]",
+        "  frankenctl verify certificate --bundle <dir> --report <report.json> ...",
         "  frankenctl verify counterfactual --input <counterfactual.json> --trace <report.json> ...",
     ]
     .join("\n")

@@ -1718,7 +1718,7 @@ information-flow algebra onto static source *without running it*, so an operator
 can see what authority a file or package would need before granting any. They
 share the runtime's lowering pipeline, so each emitted finding is one the runtime
 enforcer makes identically (`confidence = "definite"`), and anything the pipeline
-cannot lower is surfaced fail-closed rather than silently passed. Not reported: code generation reached through a variable or a property name computed at run time; the runtime checks those calls.
+cannot lower is surfaced fail-closed rather than silently passed. Not reported: code generation reached through a variable, `call` or `apply`, or a property name computed at run time; the runtime checks those calls.
 
 **When to use it.** Reviewing a single extension file (`check`) or intaking a whole
 package before granting it authority (`onboard`).

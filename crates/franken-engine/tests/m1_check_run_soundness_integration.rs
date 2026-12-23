@@ -505,6 +505,27 @@ fn vector_corpus() -> Vec<CorpusVector> {
             expect_error_code: Some("FE-CAP-0001"),
         },
         CorpusVector {
+            id: "optional_constructor_call",
+            goal: ParseGoal::Script,
+            source: r#"(() => {}).constructor?.("return 42")();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0001"),
+        },
+        CorpusVector {
+            id: "constructor_behind_optional_member",
+            goal: ParseGoal::Script,
+            source: r#"[].map?.constructor("return 42")();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0001"),
+        },
+        CorpusVector {
+            id: "optional_own_constructor_method_benign",
+            goal: ParseGoal::Script,
+            source: r#"const o = { constructor(x) { return x; } }; console.log(o?.constructor(1));"#,
+            expect_check_outcome: CheckOutcome::Clean,
+            expect_error_code: None,
+        },
+        CorpusVector {
             id: "fetch_feature_test_benign",
             goal: ParseGoal::Script,
             source: r#"console.log(typeof fetch === "function");"#,
@@ -545,7 +566,7 @@ fn vector_corpus() -> Vec<CorpusVector> {
 #[test]
 fn m1_vector_static_runtime_soundness_and_precision_invariant() {
     let corpus = vector_corpus();
-    assert_eq!(corpus.len(), 69, "corpus must maintain its vectors");
+    assert_eq!(corpus.len(), 72, "corpus must maintain its vectors");
 
     let default_caps = default_run_capabilities();
 

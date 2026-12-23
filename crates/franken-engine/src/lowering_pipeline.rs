@@ -17906,6 +17906,32 @@ fn is_constructor_call_of_possible_function(callee: &Expression) -> bool {
         )
 }
 
+/// Refuse `callee(...)` where the context forbids code made from text and this
+/// call may make some. Every path that lowers a call needs this check.
+fn check_dynamic_codegen_call(
+    callee: &Expression,
+    span: Option<crate::ast::SourceSpan>,
+    root_scope_id: ScopeId,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Result<(), LoweringPipelineError> {
+    if binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
+        && let Some(accessor) = is_unshadowed_dynamic_function_callee(callee, binding_lookup)
+            .or_else(|| {
+                is_constructor_call_of_possible_function(callee).then_some(".constructor()")
+            })
+        && let Err(caller_profile) =
+            check_ambient_authority_allowed(EffectKind::Eval, root_scope_id, binding_lookup)
+    {
+        return Err(LoweringPipelineError::AmbientAuthorityViolation {
+            required_effect: EffectKind::Eval,
+            caller_profile,
+            accessor: accessor.to_string(),
+            span,
+        });
+    }
+    Ok(())
+}
+
 fn check_member_ambient_authority_violation(
     object: &Expression,
     property: &Expression,
@@ -18862,6 +18888,7 @@ enum OptionalChainLink<'a> {
         callee: &'a Expression,
         arguments: &'a [Expression],
         optional: bool,
+        span: Option<crate::ast::SourceSpan>,
         diagnostic_site: DiagnosticPosition,
     },
 }
@@ -18943,13 +18970,14 @@ fn try_lower_optional_chain_to_ir1(
             Expression::Call {
                 callee,
                 arguments,
+                span,
                 diagnostic_site,
-                ..
             } => {
                 links.push(OptionalChainLink::Call {
                     callee,
                     arguments,
                     optional: false,
+                    span: *span,
                     diagnostic_site: *diagnostic_site,
                 });
                 node = callee.as_ref();
@@ -18957,13 +18985,14 @@ fn try_lower_optional_chain_to_ir1(
             Expression::OptionalCall {
                 callee,
                 arguments,
+                span,
                 diagnostic_site,
-                ..
             } => {
                 links.push(OptionalChainLink::Call {
                     callee,
                     arguments,
                     optional: true,
+                    span: *span,
                     diagnostic_site: *diagnostic_site,
                 });
                 node = callee.as_ref();
@@ -19107,9 +19136,11 @@ fn try_lower_optional_chain_to_ir1(
             OptionalChainLink::Call {
                 callee,
                 arguments,
+                span,
                 diagnostic_site,
                 ..
             } => {
+                check_dynamic_codegen_call(callee, span, root_scope_id, binding_lookup)?;
                 let call_op_start = ops.len();
                 let method_receiver = receiver.take();
                 if let Some(receiver_binding) = method_receiver {
@@ -19354,6 +19385,7 @@ fn try_lower_postfix_chain_to_ir1(
                     diagnostic_site: call_diagnostic_site,
                 }),
             ) => {
+                check_dynamic_codegen_call(callee_expr, *call_span, root_scope_id, binding_lookup)?;
                 let call_op_start = ops.len();
                 let auth_hostcall = if is_prefix_buffer_object {
                     is_prefix_buffer_object = false;
@@ -21529,21 +21561,7 @@ fn lower_expression_to_ir1_inner(
                     span: *span,
                 });
             }
-            if binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
-                && let Some(accessor) =
-                    is_unshadowed_dynamic_function_callee(callee, binding_lookup).or_else(|| {
-                        is_constructor_call_of_possible_function(callee).then_some(".constructor()")
-                    })
-                && let Err(caller_profile) =
-                    check_ambient_authority_allowed(EffectKind::Eval, root_scope_id, binding_lookup)
-            {
-                return Err(LoweringPipelineError::AmbientAuthorityViolation {
-                    required_effect: EffectKind::Eval,
-                    caller_profile,
-                    accessor: accessor.to_string(),
-                    span: *span,
-                });
-            }
+            check_dynamic_codegen_call(callee, *span, root_scope_id, binding_lookup)?;
             // Language-level iteration invokes the cached method with its
             // iterator receiver and no arguments, independently of mutable
             // guest Reflect/Function helpers. Only parser-created ASTs can

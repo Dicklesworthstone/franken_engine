@@ -2385,8 +2385,15 @@ impl fmt::Display for StateStepError {
 #[cfg(feature = "sibling-persistence")]
 impl From<sqlmodel_core::Error> for StateStepError {
     fn from(error: sqlmodel_core::Error) -> Self {
+        // While it opens a file, the driver reports each failure as a failed
+        // connection, which it never calls retryable. Only the text is left.
+        let busy_while_opening = matches!(
+            &error,
+            sqlmodel_core::Error::Connection(failure)
+                if failure.message.starts_with("database is busy")
+        );
         Self {
-            busy: error.is_retryable(),
+            busy: busy_while_opening || error.is_retryable(),
             detail: error.to_string(),
         }
     }
@@ -6422,9 +6429,11 @@ mod tests {
             for user in 0..8 {
                 let path = &path;
                 scope.spawn(move || {
-                    let mut adapter =
-                        DurableFrankensqliteStorageAdapter::open_durable_file(path).expect("open");
+                    // Each run of `frankenctl` opens the file, writes and closes it.
                     for _ in 0..3 {
+                        let mut adapter =
+                            DurableFrankensqliteStorageAdapter::open_durable_file(path)
+                                .expect("open");
                         adapter
                             .put(
                                 StoreKind::PolicyCache,

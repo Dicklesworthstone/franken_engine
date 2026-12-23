@@ -57,7 +57,15 @@ fn set_timeout_callback_can_resolve_console_global() {
 
 #[test]
 fn set_interval_is_callable() {
-    eval_ok("setInterval(function () {}, 0);");
+    // An interval that nobody clears keeps the program running, as in Node.
+    let source = "let n = 0; const id = setInterval(function () { \
+                  console.log(++n); if (n === 3) clearInterval(id); }, 0);";
+    let printed: Vec<_> = eval_outcome(source)
+        .console_output
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect();
+    assert_eq!(printed, ["1", "2", "3"]);
 }
 
 #[test]

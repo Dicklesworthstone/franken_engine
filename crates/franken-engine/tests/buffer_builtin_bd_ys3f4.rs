@@ -825,9 +825,10 @@ fn buffer_iterator_spread_obeys_the_public_memory_budget() {
     assert_eq!(allocated_output, ONE_MIB.to_string());
 
     let mut spreading_router = HybridRouter::default();
+    // Each element costs an instruction. The default budget would run out first.
     let spread = spreading_router.eval_with_budgets(
         &format!("const b = Buffer.alloc({ONE_MIB}); console.log([...b].length);"),
-        None,
+        Some(100_000_000),
         Some(budget),
     );
     let error = spread

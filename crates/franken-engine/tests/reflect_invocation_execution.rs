@@ -451,13 +451,18 @@ fn oversized_proxy_key_list_refuses_before_indexed_getters() {
 }
 
 #[test]
-fn reflected_calls_keep_secret_argument_shape_even_when_target_returns_a_literal() {
+fn reflected_calls_keep_a_secret_argument_count_but_not_an_unused_secret_argument() {
     use frankenengine_engine::baseline_interpreter::Value;
     use frankenengine_engine::ifc_artifacts::Label;
     use frankenengine_engine::ir_contract::{
         CapabilityTag, Ir3FunctionDesc, Ir3Instruction, RegRange,
     };
-    for mut core in cores() {
+    // The function returns a literal. As after a direct call, that says nothing
+    // about an argument. How many there are shows in the call itself.
+    for (mut core, secret_count) in cores()
+        .map(|core| (core, false))
+        .chain(cores().map(|core| (core, true)))
+    {
         let list = core.alloc_object_with_prototype(None).unwrap();
         for (register, value) in [
             (0, Value::Function(0)),
@@ -471,7 +476,8 @@ fn reflected_calls_keep_secret_argument_shape_even_when_target_returns_a_literal
         ] {
             core.seed_register(register, value).unwrap();
         }
-        core.set_register_label(6, Label::Secret).unwrap();
+        core.set_register_label(if secret_count { 9 } else { 6 }, Label::Secret)
+            .unwrap();
         let mut module = lower("0;");
         module.instructions = vec![
             Ir3Instruction::SetProperty {
@@ -490,21 +496,37 @@ fn reflected_calls_keep_secret_argument_shape_even_when_target_returns_a_literal
                 args: RegRange { start: 0, count: 3 },
                 dst: 4,
             },
+            Ir3Instruction::HostCall {
+                capability: CapabilityTag("builtin:ConsoleLog".into()),
+                args: RegRange { start: 4, count: 1 },
+                dst: 3,
+            },
             Ir3Instruction::Return { value: 4 },
             Ir3Instruction::LoadInt { dst: 0, value: 99 },
             Ir3Instruction::Return { value: 0 },
         ];
         module.function_table = vec![Ir3FunctionDesc {
-            entry: 5,
+            entry: 6,
             arity: 1,
             frame_size: 1,
             name: Some("literal_target".into()),
             is_generator: false,
             rest_param_index: None,
         }];
-        let result = core.execute(&module).unwrap();
-        assert_eq!(result.value, Value::Int(99));
-        assert_eq!(result.completion_label, Label::Secret);
+        let result = core.execute(&module);
+        if secret_count {
+            assert!(matches!(
+                result,
+                Err(InterpreterError::CapabilityDenied { capability })
+                    if capability == "console:log:confidentiality"
+            ));
+            assert!(core.console_output().is_empty());
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result.value, Value::Int(99));
+            assert_eq!(result.completion_label, Label::Public);
+            assert_eq!(result.console_output.len(), 1);
+        }
         assert_eq!(core.get_register_label(2).unwrap(), &Label::Public);
         assert_eq!(
             core.estimated_memory_bytes(),

@@ -26,7 +26,10 @@ fn run(root: &Path, entry: &str, goal: ParseGoal, lane: LaneChoice) -> Result<Ve
         source: std::fs::read_to_string(&entry).expect("entry source"),
         source_file: Some(entry.display().to_string()),
         module_root: Some(root.display().to_string()),
-        capabilities: vec!["module_load".to_string(), "builtin".to_string()],
+        // `process.nextTick` and `queueMicrotask` need the timer grant.
+        capabilities: ["module_load", "builtin", "timer"]
+            .map(str::to_string)
+            .to_vec(),
         version: "1.0.0".to_string(),
         metadata: Default::default(),
     };

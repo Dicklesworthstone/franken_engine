@@ -396,7 +396,9 @@ fn implicit_prototype_reflect_set_retains_descriptor_confidentiality_bd_9vouw_28
                 } else {
                     definition_label.clone()
                 };
-                if leak && expected_label == Label::Secret {
+                // A key chosen by protected data shows in the shape of a public
+                // object, so nothing may be sent after such a definition.
+                if leak && definition_label == Label::Secret {
                     assert_sink_denied(core, &module);
                     continue;
                 }
@@ -495,7 +497,9 @@ fn implicit_prototype_strict_set_retains_caught_type_error_confidentiality_bd_9v
                 } else {
                     definition_label.clone()
                 };
-                if leak && expected_label == Label::Secret {
+                // A key chosen by protected data shows in the shape of a public
+                // object, so nothing may be sent after such a definition.
+                if leak && definition_label == Label::Secret {
                     assert_sink_denied(core, &module);
                     continue;
                 }
@@ -619,7 +623,9 @@ fn nested_setter_native_type_error_keeps_implicit_descriptor_confidentiality_bd_
                 } else {
                     definition_label.clone()
                 };
-                if leak && expected_label == Label::Secret {
+                // A key chosen by protected data shows in the shape of a public
+                // object, so nothing may be sent after such a definition.
+                if leak && definition_label == Label::Secret {
                     assert_sink_denied(core, &module);
                     continue;
                 }
@@ -659,7 +665,7 @@ fn nested_setter_native_type_error_keeps_implicit_descriptor_confidentiality_bd_
 }
 
 #[test]
-fn caught_secret_write_fault_does_not_taint_later_public_work_bd_9vouw_280() {
+fn a_caught_secret_write_fault_labels_the_run_but_not_later_public_values_bd_9vouw_280() {
     for nested in [false, true] {
         for config in configs() {
             let (mut core, mut module) = if nested {
@@ -688,14 +694,17 @@ fn caught_secret_write_fault_does_not_taint_later_public_work_bd_9vouw_280() {
                 call("builtin:ConsoleLog", 12, 1, 13),
                 Ir3Instruction::Return { value: 12 },
             ]);
-            let result = core
-                .execute(&module)
-                .expect("the write's observation scope must end after its catch");
+            // Which path ran depends on the secret, so even a constant may not
+            // be sent. The write's observation scope still ends at its catch:
+            // the constant itself carries no label.
+            assert!(matches!(
+                core.execute(&module),
+                Err(InterpreterError::CapabilityDenied { capability })
+                    if capability == "console:log:confidentiality"
+            ));
+            assert!(core.console_output().is_empty());
             assert_eq!(core.get_register_label(7).unwrap(), &Label::Secret);
-            assert_eq!(result.value, Value::str("after"));
-            assert_eq!(result.completion_label, Label::Public);
-            assert_eq!(result.console_output.len(), 1);
-            assert_eq!(result.console_output[0].message, "after");
+            assert_eq!(core.get_register_label(12).unwrap(), &Label::Public);
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes(),

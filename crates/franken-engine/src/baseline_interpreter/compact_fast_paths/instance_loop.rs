@@ -8,10 +8,7 @@ use super::{
     FastOp, InterpreterCore, IpIcSlot, Ir3Module, ObjectId, Op, Projection, Series,
     ShapeDescriptor, Value,
 };
-use crate::baseline_interpreter::{
-    MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES, MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
-    register_file_slot_limit, shape_ic::PropertyWitnessWords,
-};
+use crate::baseline_interpreter::{register_file_slot_limit, shape_ic::PropertyWitnessWords};
 
 const WIDTH: usize = 8;
 
@@ -51,11 +48,6 @@ impl<'a> Activation<'a> {
         {
             return None;
         }
-        let frames = if meta.scope_inert_leaf {
-            1
-        } else {
-            1 + depth as u64 + core.scope_chain.depth() as u64
-        };
         let entry = meta.entry as usize;
         let ops = input.program.fast_ops_slice();
         let end = module
@@ -67,8 +59,7 @@ impl<'a> Activation<'a> {
             entry,
             width,
             code: ops.get(entry..end)?,
-            stack: MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES
-                + frames * MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
+            stack: core.fast_frame_bytes(core.scope_chain.depth(), depth, 0),
         })
     }
 

@@ -203,7 +203,7 @@ fn warm_frame(
     meta: super::FastCallFnMeta,
     depth: usize,
     dirty_end: usize,
-) -> Option<(std::ops::Range<usize>, u64)> {
+) -> Option<std::ops::Range<usize>> {
     let width = usize::from(meta.frame_size);
     let max_regs = core.config.max_registers as usize;
     if meta.starts_with_sloppy_this
@@ -223,15 +223,7 @@ fn warm_frame(
     {
         return None;
     }
-    let frames = if meta.scope_inert_leaf {
-        1
-    } else {
-        1 + depth as u64 + core.scope_chain.depth() as u64
-    };
-    Some((
-        next..end,
-        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES + frames * MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
-    ))
+    Some(next..end)
 }
 
 /// A nullary arithmetic call may advance a numeric binding that the
@@ -272,8 +264,10 @@ impl Producer {
         {
             return None;
         }
-        let (window, frame_bytes) =
-            warm_frame(core, meta, callee.captured_env.len(), limits.dirty_end)?;
+        let depth = callee.captured_env.len();
+        let window = warm_frame(core, meta, depth, limits.dirty_end)?;
+        // The array grows between calls. Reserve the peak even on the last trip.
+        let frame_bytes = core.fast_frame_bytes(core.scope_chain.depth(), depth, 0);
         let pending = match limits.pending_calls {
             Some((other, _)) if other != function => return None,
             Some((_, count)) => count,
@@ -500,8 +494,8 @@ pub(super) fn execute(
         len: registers.len(),
     };
     let function_reg = caller.slot(call.lhs)?;
-    let (function, depth) = match registers[function_reg] {
-        Value::Function(f) => (f, core.scope_chain.depth()),
+    let (function, depth, captured) = match registers[function_reg] {
+        Value::Function(f) => (f, core.scope_chain.depth(), 0),
         Value::Closure(id) => {
             if limits.special_closures != 0
                 && core.closure_has_special_call_meta(module, id, limits.special_closures)
@@ -509,7 +503,15 @@ pub(super) fn execute(
                 return None;
             }
             let closure = core.closures.get(id as usize)?;
-            (closure.function_index, closure.captured_env.len())
+            // This scalar loop cannot grow the heap. Check the temporary
+            // snapshot against the actual budget once. Only the activation
+            // remains live at the next collection point.
+            core.preflight_scope_chain_snapshot_with_temporary_budget(
+                InterpreterCore::estimate_scope_chain_bytes(&closure.captured_env),
+            )
+            .ok()?;
+            let depth = closure.captured_env.len();
+            (closure.function_index, depth, depth)
         }
         _ => return None,
     };
@@ -521,7 +523,17 @@ pub(super) fn execute(
     if !meta.scope_inert_leaf && !meta.uses_scoped_ops {
         return None;
     }
-    let (window, frame_bytes) = warm_frame(core, meta, depth, core.register_dirty_end)?;
+    let window = warm_frame(core, meta, depth, core.register_dirty_end)?;
+    // Keep the batch's existing margin for scoped calls. An inert closure
+    // still needs all captured slots and the home-object slot.
+    let frames = if meta.scope_inert_leaf {
+        1
+    } else {
+        1 + depth as u64 + core.scope_chain.depth() as u64
+    };
+    let frame_bytes = (MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES
+        + frames * MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES)
+        .max(InterpreterCore::fast_live_frame_bytes(captured));
     if core.estimated_memory_bytes.checked_add(frame_bytes)? > limits.bytes {
         return None;
     }

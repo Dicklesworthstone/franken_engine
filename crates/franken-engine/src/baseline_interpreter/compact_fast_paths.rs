@@ -1261,6 +1261,7 @@ struct FastMethodBinding {
 /// fast-callable functions inside `execute_hoisted_fast_tarjan_quantum`.
 #[derive(Debug, Clone, Copy)]
 struct FastFrame {
+    caller_mem_limit: u64,
     return_ip: usize,
     return_reg: u16,
     caller_base: usize,
@@ -3194,9 +3195,13 @@ impl InterpreterCore {
         object_id: ObjectId,
         key: &JsString,
         val: Value,
-        est_mem: &mut u64,
+        mem: FastMemState<'_>,
         exec_ticks: u64,
     ) -> Option<u32> {
+        let FastMemState {
+            est_mem,
+            max_base_mem,
+        } = mem;
         let key_str = key.as_str()?;
         if key_str == "__proto__" || Self::canonical_array_index_key(key_str).is_some() {
             return None;
@@ -3282,7 +3287,7 @@ impl InterpreterCore {
         {
             let predicted_bytes = super::dense_elems::shaped_entry_bytes(&val);
             let check_mem = est_mem.saturating_add(predicted_bytes);
-            if self.memory_request_exceeds_budget(check_mem, self.config.max_total_memory_bytes) {
+            if check_mem > max_base_mem {
                 return None;
             }
             if let Ok(added) = self.heap.value.insert_plain_property_shaped_with_delta(
@@ -3316,7 +3321,7 @@ impl InterpreterCore {
         }
         let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
         let next_mem = est_mem.saturating_add(new_bytes);
-        if self.memory_request_exceeds_budget(next_mem, self.config.max_total_memory_bytes) {
+        if next_mem > max_base_mem {
             return None;
         }
         let to_slot = {
@@ -4424,7 +4429,7 @@ impl InterpreterCore {
         oid: ObjectId,
         key_owned: JsString,
         val_phys: usize,
-        est_mem: &mut u64,
+        mem: FastMemState<'_>,
         exec_ticks: u64,
     ) -> Option<u64> {
         if let Some(prop_slot) = self.populate_prop_write_ic(ic_slot, oid, &key_owned) {
@@ -4433,14 +4438,12 @@ impl InterpreterCore {
                 prop_slot,
                 &self.registers.value[val_phys],
             ) {
-                let max_base_mem =
-                    self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)?;
                 if !self.fast_set_prop_dynamic_write(
                     oid,
                     prop_slot,
                     val_phys,
-                    est_mem,
-                    max_base_mem,
+                    mem.est_mem,
+                    mem.max_base_mem,
                 ) {
                     return None;
                 }
@@ -4449,10 +4452,44 @@ impl InterpreterCore {
         } else {
             let val = copy_fast_property_value(&self.registers.value[val_phys])?;
             let steps = self.try_populate_and_apply_prop_add_ic(
-                ic_slot, oid, &key_owned, val, est_mem, exec_ticks,
+                ic_slot, oid, &key_owned, val, mem, exec_ticks,
             )?;
             Some(1 + u64::from(steps) + 3)
         }
+    }
+
+    // A materialized call contributes the fixed header, the home-object
+    // slot, a fresh scope and one slot per captured frame. Saving the caller
+    // moves its slots between components. Inert leaves charge the same
+    // slots virtually. Keep this reservation until the matching return.
+    #[inline]
+    fn fast_live_frame_bytes(captured: usize) -> u64 {
+        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES
+            + std::mem::size_of::<Option<ObjectId>>() as u64
+            + (1 + captured as u64) * MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES
+    }
+
+    #[inline]
+    fn fast_frame_bytes(&self, caller_depth: usize, captured: usize, room: u64) -> u64 {
+        let live = Self::fast_live_frame_bytes(captured);
+        // Closure entry also preflights two shallow snapshots. Each chain
+        // fits in the live state. Allow for the entire remaining recursion
+        // even when a batch skips the individual entry checks.
+        if captured == 0
+            || room
+                >= self
+                    .estimated_memory_bytes
+                    .saturating_mul(2)
+                    .saturating_add(live.saturating_mul(self.config.max_call_depth as u64))
+        {
+            return live;
+        }
+        // Virtual callers have only captured maps and empty local scopes.
+        // Include the outer caller's keys as well for the initial snapshot.
+        let snapshots = ((caller_depth + captured) as u64 * MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES)
+            .saturating_add(self.closures.cold_cells.map_key_bytes.saturating_mul(2))
+            .saturating_add(Self::scope_chain_key_bytes(&self.scope_chain.frames));
+        live.max(snapshots)
     }
 
     /// A public [[HomeObject]] contributes the identity to every label join.
@@ -4778,9 +4815,9 @@ impl InterpreterCore {
         else {
             return false;
         };
-        // Straight-line runs have no backedge at which to check GC pressure.
-        // Leave growth that reaches either trigger to ordinary dispatch.
-        let max_base_mem = if linear && gc_safe_at_depth {
+        // Leave the instruction reaching a trigger to ordinary dispatch.
+        // Even a single instruction past it can change which roots survive.
+        let mut max_base_mem = if gc_safe_at_depth {
             max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
         } else {
             max_base_mem
@@ -4839,7 +4876,10 @@ impl InterpreterCore {
         let dense_array_shape_id = self.shape_table.dense_array_with_length_shape_id();
         let mut regexp_fast_cache = super::core_dispatch_and_arrays::RegExpTestFastCache::default();
         let mut cached_array_proto_tail: Option<(Option<u32>, Option<u32>, u32)> = None;
-        let max_heap_objects = self.config.max_heap_objects as usize;
+        let mut max_heap_objects = self.config.max_heap_objects as usize;
+        if gc_safe_at_depth {
+            max_heap_objects = max_heap_objects.min(gc_trigger_objects.saturating_sub(1));
+        }
         let jit_hot_threshold = self.jit_hot_threshold;
 
         let ic_key = ModuleIcKey::for_module(module, self.config.witness_mode);
@@ -5297,11 +5337,7 @@ impl InterpreterCore {
             ticks: budget_limit
                 .saturating_sub(initial_exec_ticks)
                 .saturating_sub(max_iter_cost.max(8)),
-            bytes: if gc_safe_at_depth {
-                max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
-            } else {
-                max_base_mem
-            },
+            bytes: max_base_mem,
             special_closures: special_closure_meta_mask,
         };
         // The first push can turn an empty array into PackedSmi and a
@@ -5409,13 +5445,8 @@ impl InterpreterCore {
                         self.jit_loop_iteration_counts.get(backedge_ip)
                     };
                     let new_objects = if heap_alloc_allowed {
-                        let limit = if gc_safe_at_depth {
-                            max_heap_objects.min(gc_trigger_objects.saturating_sub(1))
-                        } else {
-                            max_heap_objects
-                        };
                         unsampled_allocs_remaining
-                            .min(limit.saturating_sub(self.heap.value.live_len()) as u64)
+                            .min(max_heap_objects.saturating_sub(self.heap.value.live_len()) as u64)
                             .min(u64::from(u32::MAX).saturating_sub(self.heap.value.len() as u64))
                     } else {
                         0
@@ -5434,12 +5465,7 @@ impl InterpreterCore {
                             pending_calls: (tracked_call_delta != 0)
                                 .then_some((tracked_call_fn_idx, tracked_call_delta)),
                             dirty_end: max_reg_written_end,
-                            heap_headroom: if gc_safe_at_depth {
-                                max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
-                            } else {
-                                max_base_mem
-                            }
-                            .saturating_sub(est_mem),
+                            heap_headroom: max_base_mem.saturating_sub(est_mem),
                             leaf: (exec_ticks == initial_exec_ticks).then_some(leaf_limits),
                             checkpoint: checkpoint_guard.as_ref(),
                             ticks: budget_limit.saturating_sub(exec_ticks),
@@ -6030,18 +6056,12 @@ impl InterpreterCore {
                     if callee_base_scope_depth >= max_scope_depth {
                         break;
                     }
-                    let scope_clone_frames = if meta.scope_inert_leaf {
-                        1u64
-                    } else {
-                        1u64.saturating_add(captured_env_len as u64)
-                            .saturating_add(cur_scope_depth as u64)
-                    };
-                    let virtual_frame_bytes = MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
-                        scope_clone_frames.saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
+                    let virtual_frame_bytes = self.fast_frame_bytes(
+                        cur_scope_depth,
+                        captured_env_len,
+                        max_base_mem.saturating_sub(est_mem),
                     );
-                    let virtual_stack_bytes =
-                        ((fast_frames.len() + 1) as u64).saturating_mul(virtual_frame_bytes);
-                    if est_mem.saturating_add(virtual_stack_bytes) > max_base_mem {
+                    if est_mem.saturating_add(virtual_frame_bytes) > max_base_mem {
                         break;
                     }
                     let copy_count = args_count.min(usize::from(meta.arity));
@@ -6086,8 +6106,8 @@ impl InterpreterCore {
                     {
                         let depth = max_call_depth
                             .saturating_sub(base_call_depth)
-                            .min(((max_base_mem - est_mem) / virtual_frame_bytes) as usize)
-                            .saturating_sub(fast_frames.len());
+                            .saturating_sub(fast_frames.len())
+                            .min(((max_base_mem - est_mem) / virtual_frame_bytes) as usize);
                         let request = recursive_call::Call {
                             closure,
                             argument,
@@ -6211,6 +6231,7 @@ impl InterpreterCore {
                     }
 
                     fast_frames.push(FastFrame {
+                        caller_mem_limit: max_base_mem,
                         return_ip: ip + 1,
                         return_reg: dst,
                         caller_base: base,
@@ -6226,6 +6247,7 @@ impl InterpreterCore {
                         construct_this: None,
                         super_home_object: None,
                     });
+                    max_base_mem -= virtual_frame_bytes;
                     base = next_base;
                     cur_width = callee_width;
                     frame_limit = callee_width;
@@ -6256,11 +6278,7 @@ impl InterpreterCore {
                     {
                         break;
                     }
-                    if self.heap.value.live_len() >= max_heap_objects
-                        || (gc_safe_at_depth
-                            && (self.heap.value.live_len() >= gc_trigger_objects
-                                || est_mem >= gc_trigger_bytes))
-                    {
+                    if self.heap.value.live_len() >= max_heap_objects {
                         break;
                     }
                     let (
@@ -6355,21 +6373,14 @@ impl InterpreterCore {
                     };
 
                     let obj_bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
-                    let scope_clone_frames = if meta.scope_inert_leaf {
-                        1u64
-                    } else {
-                        1u64.saturating_add(captured_env_len as u64)
-                            .saturating_add(cur_scope_depth as u64)
-                    };
-                    let virtual_stack_bytes = ((fast_frames.len() + 1) as u64).saturating_mul(
-                        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
-                            scope_clone_frames
-                                .saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
-                        ),
+                    let virtual_frame_bytes = self.fast_frame_bytes(
+                        cur_scope_depth,
+                        captured_env_len,
+                        max_base_mem.saturating_sub(est_mem),
                     );
                     if est_mem
                         .saturating_add(obj_bytes)
-                        .saturating_add(virtual_stack_bytes)
+                        .saturating_add(virtual_frame_bytes)
                         > max_base_mem
                     {
                         break;
@@ -6449,6 +6460,7 @@ impl InterpreterCore {
                     total_writes += copy_count as u64;
 
                     fast_frames.push(FastFrame {
+                        caller_mem_limit: max_base_mem,
                         return_ip: ip + 1,
                         return_reg: dst,
                         caller_base: base,
@@ -6464,6 +6476,7 @@ impl InterpreterCore {
                         construct_this: Some(this_id),
                         super_home_object: None,
                     });
+                    max_base_mem -= virtual_frame_bytes;
                     base = next_base;
                     cur_width = callee_width;
                     frame_limit = callee_width;
@@ -6546,6 +6559,7 @@ impl InterpreterCore {
                     };
                     if let Some(raw_sc) = fast_scalar {
                         let frame = fast_frames.pop().expect("fast_frames checked non-empty");
+                        max_base_mem = frame.caller_mem_limit;
                         let ret_sc = match frame.construct_this {
                             Some(this_id) if !raw_sc.is_object_like() => {
                                 FastScalar::Object(this_id)
@@ -6597,6 +6611,7 @@ impl InterpreterCore {
                         }
                     }
                     let frame = fast_frames.pop().expect("fast_frames checked non-empty");
+                    max_base_mem = frame.caller_mem_limit;
                     base = frame.caller_base;
                     cur_width = frame.caller_width;
                     frame_limit = frame.caller_frame_limit;
@@ -7531,7 +7546,10 @@ impl InterpreterCore {
                                     oid,
                                     key_owned,
                                     base + val_reg,
-                                    &mut est_mem,
+                                    FastMemState {
+                                        est_mem: &mut est_mem,
+                                        max_base_mem,
+                                    },
                                     exec_ticks,
                                 ) else {
                                     break;
@@ -7642,12 +7660,7 @@ impl InterpreterCore {
                     if dst >= frame_limit || !heap_alloc_allowed {
                         break;
                     }
-                    let live = self.heap.value.live_len();
-                    if live >= max_heap_objects
-                        || (gc_safe_at_depth
-                            && (live + usize::from(linear) >= gc_trigger_objects
-                                || est_mem >= gc_trigger_bytes))
-                    {
+                    if self.heap.value.live_len() >= max_heap_objects {
                         break;
                     }
                     let Ok(id_u32) = u32::try_from(self.heap.value.len()) else {
@@ -7673,9 +7686,6 @@ impl InterpreterCore {
                         && exec_ticks.saturating_add(1 + op.payload)
                             <= budget_limit.min(next_checkpoint_tick)
                         && next_mem.saturating_add(bytes) <= max_base_mem
-                        && (!gc_safe_at_depth
-                            || (self.heap.value.live_len() + 1 < gc_trigger_objects
-                                && next_mem.saturating_add(bytes) < gc_trigger_bytes))
                         && !(start..end).contains(&header_ip)
                         && (if linear {
                             end <= scc_lo + scc_contiguous_len
@@ -7728,11 +7738,7 @@ impl InterpreterCore {
                     if dst >= frame_limit || !heap_alloc_allowed {
                         break;
                     }
-                    if self.heap.value.live_len() >= max_heap_objects
-                        || (gc_safe_at_depth
-                            && (self.heap.value.live_len() >= gc_trigger_objects
-                                || est_mem >= gc_trigger_bytes))
-                    {
+                    if self.heap.value.live_len() >= max_heap_objects {
                         break;
                     }
                     let Ok(id_u32) = u32::try_from(self.heap.value.len()) else {
@@ -7864,20 +7870,12 @@ impl InterpreterCore {
                             if callee_base_scope_depth >= max_scope_depth {
                                 break;
                             }
-                            let scope_clone_frames = if meta.scope_inert_leaf {
-                                1u64
-                            } else {
-                                1u64.saturating_add(captured_env_len as u64)
-                                    .saturating_add(cur_scope_depth as u64)
-                            };
-                            let virtual_stack_bytes = ((fast_frames.len() + 1) as u64)
-                                .saturating_mul(
-                                    MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES
-                                        .saturating_add(scope_clone_frames.saturating_mul(
-                                            MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
-                                        )),
-                                );
-                            if est_mem.saturating_add(virtual_stack_bytes) > max_base_mem {
+                            let virtual_frame_bytes = self.fast_frame_bytes(
+                                cur_scope_depth,
+                                captured_env_len,
+                                max_base_mem.saturating_sub(est_mem),
+                            );
+                            if est_mem.saturating_add(virtual_frame_bytes) > max_base_mem {
                                 break;
                             }
                             let copy_count = args_count.min(usize::from(meta.arity));
@@ -7956,6 +7954,7 @@ impl InterpreterCore {
                                 unsampled_calls_consumed += 1;
                             }
                             fast_frames.push(FastFrame {
+                                caller_mem_limit: max_base_mem,
                                 return_ip: ip + 1,
                                 return_reg: dst as u16,
                                 caller_base: base,
@@ -7971,6 +7970,7 @@ impl InterpreterCore {
                                 construct_this: None,
                                 super_home_object,
                             });
+                            max_base_mem -= virtual_frame_bytes;
                             base = next_base;
                             cur_width = callee_width;
                             frame_limit = callee_width;
@@ -9168,8 +9168,7 @@ impl InterpreterCore {
         program: &CompactTier1Program,
         checkpoint_guard: &mut Option<crate::checkpoint::CheckpointGuard>,
     ) -> bool {
-        let (gc_no_stress, _gc_safe_at_depth, _gc_trigger_objects, _gc_trigger_bytes) =
-            self.fast_quantum_gc_params();
+        let (gc_no_stress, gc_safe_at_depth, _, gc_trigger_bytes) = self.fast_quantum_gc_params();
         let checkpoint_density = self.config.checkpoint_density;
         if checkpoint_guard
             .as_ref()
@@ -9211,10 +9210,14 @@ impl InterpreterCore {
         if call_hooks_enabled && unsampled_calls_remaining == 0 {
             return false;
         }
-        let Some(max_base_mem) = self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)
+        let Some(mut max_base_mem) =
+            self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)
         else {
             return false;
         };
+        if gc_safe_at_depth {
+            max_base_mem = max_base_mem.min(gc_trigger_bytes.saturating_sub(1));
+        }
         if self.estimated_memory_bytes > max_base_mem {
             return false;
         }
@@ -9295,16 +9298,12 @@ impl InterpreterCore {
         {
             return false;
         }
-        let entry_scope_clone_frames = if entry_meta.scope_inert_leaf {
-            1u64
-        } else {
-            1u64.saturating_add(entry_captured_env_len as u64)
-                .saturating_add(base_scope_depth as u64)
-        };
-        let entry_virtual_stack_bytes = MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
-            entry_scope_clone_frames.saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
-        );
         let mut est_mem = self.estimated_memory_bytes;
+        let entry_virtual_stack_bytes = self.fast_frame_bytes(
+            base_scope_depth,
+            entry_captured_env_len,
+            max_base_mem - est_mem,
+        );
         if est_mem.saturating_add(entry_virtual_stack_bytes) > max_base_mem {
             return false;
         }
@@ -9392,6 +9391,7 @@ impl InterpreterCore {
 
         let mut frames = Vec::with_capacity(64);
         frames.push(FastFrame {
+            caller_mem_limit: max_base_mem,
             return_ip: entry_ip + 1,
             return_reg: entry_dst,
             caller_base: root_base,
@@ -9408,6 +9408,7 @@ impl InterpreterCore {
             super_home_object: None,
         });
 
+        max_base_mem -= entry_virtual_stack_bytes;
         let mut sp = 0usize;
         let mut phys_base = first_phys_base;
         let mut cur_width = first_width;
@@ -10197,18 +10198,12 @@ impl InterpreterCore {
                     {
                         break;
                     }
-                    let scope_clone_frames = if meta.scope_inert_leaf {
-                        1u64
-                    } else {
-                        1u64.saturating_add(captured_env_len as u64)
-                            .saturating_add(cur_scope_depth as u64)
-                    };
-                    let virtual_frame_bytes = MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
-                        scope_clone_frames.saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
+                    let virtual_frame_bytes = self.fast_frame_bytes(
+                        cur_scope_depth,
+                        captured_env_len,
+                        max_base_mem.saturating_sub(est_mem),
                     );
-                    let virtual_stack_bytes =
-                        ((frames.len() + 1) as u64).saturating_mul(virtual_frame_bytes);
-                    if est_mem.saturating_add(virtual_stack_bytes) > max_base_mem {
+                    if est_mem.saturating_add(virtual_frame_bytes) > max_base_mem {
                         break;
                     }
                     let copy_count = args_count.min(usize::from(meta.arity));
@@ -10238,8 +10233,8 @@ impl InterpreterCore {
                     {
                         let depth = max_call_depth
                             .saturating_sub(base_call_depth)
-                            .min(((max_base_mem - est_mem) / virtual_frame_bytes) as usize)
-                            .saturating_sub(frames.len());
+                            .saturating_sub(frames.len())
+                            .min(((max_base_mem - est_mem) / virtual_frame_bytes) as usize);
                         let request = recursive_call::Call {
                             closure,
                             argument: i64::from(argument),
@@ -10327,6 +10322,7 @@ impl InterpreterCore {
                     }
 
                     frames.push(FastFrame {
+                        caller_mem_limit: max_base_mem,
                         return_ip: ip + 1,
                         return_reg: dst,
                         caller_base: phys_base,
@@ -10342,6 +10338,7 @@ impl InterpreterCore {
                         construct_this: None,
                         super_home_object: None,
                     });
+                    max_base_mem -= virtual_frame_bytes;
                     sp = next_sp;
                     phys_base = next_phys_base;
                     cur_width = callee_width;
@@ -10368,6 +10365,7 @@ impl InterpreterCore {
                     let Some(tframe) = frames.pop() else {
                         break;
                     };
+                    max_base_mem = tframe.caller_mem_limit;
                     exec_ticks += 1;
                     total_writes += 1;
                     ip = tframe.return_ip;
@@ -19614,6 +19612,81 @@ mod tests {
              } total;",
             128 * 127 / 2 + 128 * 2 + 6,
         );
+    }
+
+    #[test]
+    fn linear_literal_retains_ordinary_heap_cutoffs_across_calls() {
+        use super::InterpreterError::MemoryBudgetExceeded;
+        // Derive the adjacent refusal and success from the ordinary executor.
+        // Slot counts, register widths and string sizes can vary by target.
+        for (source, answer) in [
+            (
+                "let last=null; function make(n){return {index:n,prev:last}}
+                 for(let i=0;i<81;i++) last=make(i); let s=0;
+                 while(last){s+=last.index;last=last.prev} s;",
+                3240,
+            ),
+            (
+                "function box(x){return {v:x,y:1}} const o={key:3}; let a=0,last;
+                 for(let i=0;i<100;i++){const r=box(o);if(last!==r&&r.v===o)a++;last=r;} a;",
+                100,
+            ),
+            (
+                "class Point{constructor(x){this.x=x;} read(){return this.x;}}
+                 var i=80,s=0;while(i>0){var c=new Point(i);s=s+c.read();i=i-1;}s+c.x;",
+                3241,
+            ),
+            (
+                "function tree(d){if(!d)return {n:1};return {n:tree(d-1).n+tree(d-1).n}}
+                 tree(5).n;",
+                32,
+            ),
+        ] {
+            let module = lower_script(source);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            for bytes in [true, false] {
+                let run = |limit: u32, plan| {
+                    let mut cfg = InterpreterConfig::quickjs_defaults();
+                    cfg.granted_capabilities = test_capabilities();
+                    if bytes {
+                        cfg.max_total_memory_bytes = u64::from(limit);
+                    } else {
+                        cfg.max_heap_objects = limit;
+                    }
+                    let mut core = InterpreterCore::new(cfg, "literal-pressure");
+                    let result = core
+                        .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                        .map(|r| r.value);
+                    (result, core)
+                };
+                let (mut low, mut high) = (1, if bytes { 1 << 22 } else { 1024 });
+                assert!(matches!(run(low, None).0, Err(MemoryBudgetExceeded { .. })));
+                assert_eq!(run(high, None).0, Ok(Value::Int(answer)));
+                while high - low > 1 {
+                    let mid = low + (high - low) / 2;
+                    match run(mid, None).0 {
+                        Ok(value) => {
+                            assert_eq!(value, Value::Int(answer));
+                            high = mid;
+                        }
+                        Err(MemoryBudgetExceeded { .. }) => low = mid,
+                        Err(err) => panic!("unexpected failure at {mid}: {err}"),
+                    }
+                }
+                for limit in [low - 1, low, high, high + 1] {
+                    let (expected, reference) = run(limit, None);
+                    let (actual, fast) = run(limit, Some(&program));
+                    assert_eq!(actual, expected, "bytes={bytes} limit={limit} {source}");
+                    assert_eq!(fast.instructions_executed, reference.instructions_executed);
+                    assert_eq!(
+                        fast.estimated_memory_bytes,
+                        reference.estimated_memory_bytes
+                    );
+                    assert_eq!(fast.heap.value.live_len(), reference.heap.value.live_len());
+                    assert_eq!(fast.nondeterminism_trace, reference.nondeterminism_trace);
+                }
+            }
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 /// Execution-derived, bounded native observations for fresh PLAS drafts.
 pub mod native_observation;
 
+use crate::ast::ParseGoal;
 use crate::engine_object_id::{self, EngineObjectId, ObjectDomain, SchemaId};
 use crate::evidence_ledger::{
     CandidateAction, ChosenAction, DecisionType, EvidenceEmitter, EvidenceEntry,
@@ -58,6 +59,16 @@ use crate::storage_adapter::{
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+/// The name a witness binds a goal by (its `parse_goal`), which is also the one
+/// `frankenctl run --goal` takes. [`CapabilityWitness::bound_goal`] reads it.
+pub const fn witness_goal_name(parse_goal: ParseGoal, commonjs: bool) -> &'static str {
+    match (parse_goal, commonjs) {
+        (ParseGoal::Module, _) => "module",
+        (ParseGoal::Script, true) => "commonjs",
+        (ParseGoal::Script, false) => "script",
+    }
+}
 
 const WITNESS_SCHEMA_DEF: &[u8] = b"CapabilityWitness.v1";
 const WITNESS_THEOREM_SCHEMA_DEF: &[u8] = b"CapabilityWitnessPromotionTheorem.v1";
@@ -964,6 +975,17 @@ impl CapabilityWitness {
             self.promotion_signatures.sort();
         }
         Ok(())
+    }
+
+    /// How the source this witness was derived from was read: its parse goal,
+    /// and whether it is a CommonJS module. None if the witness does not say.
+    pub fn bound_goal(&self) -> Option<(ParseGoal, bool)> {
+        match self.metadata.get("parse_goal")?.as_str() {
+            "script" => Some((ParseGoal::Script, false)),
+            "module" => Some((ParseGoal::Module, false)),
+            "commonjs" => Some((ParseGoal::Script, true)),
+            _ => None,
+        }
     }
 
     /// Transition to a new lifecycle state.

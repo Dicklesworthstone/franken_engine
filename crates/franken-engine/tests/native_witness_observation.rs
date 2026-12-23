@@ -48,6 +48,10 @@ fn caps(names: &[&str]) -> BTreeSet<Capability> {
 }
 
 fn draft(source: &str, names: &[&str]) -> CapabilityWitness {
+    draft_for("script", source, names)
+}
+
+fn draft_for(goal: &str, source: &str, names: &[&str]) -> CapabilityWitness {
     let schema = SchemaId::from_definition(b"NativeObservationTestInput.v1");
     let extension = derive_id(
         ObjectDomain::Attestation,
@@ -74,7 +78,7 @@ fn draft(source: &str, names: &[&str]) -> CapabilityWitness {
     let mut builder = WitnessBuilder::new(extension, policy, SecurityEpoch::from_raw(7), 1, key())
         .confidence(ConfidenceInterval::from_trials(0, 0))
         .meta("source_sha256", source_hash.to_hex())
-        .meta("parse_goal", "script")
+        .meta("parse_goal", goal)
         .meta(
             "trusted_synthesizer_verification_key",
             key().verification_key().to_hex(),
@@ -174,6 +178,78 @@ fn native_clock_cases_produce_signed_draft_from_actual_final_envelope_trials() {
         .transcript
         .verify_witness(witness, &root(), SecurityEpoch::from_raw(7))
         .unwrap();
+}
+
+/// bd-4yyhl: the witness says how its source was read, and the observation
+/// reads it that way. `module` and `require` exist only in a CommonJS module.
+#[test]
+fn a_draft_for_a_commonjs_module_is_observed_as_one() {
+    const SOURCE: &str = "const path = require('path');\n\
+         module.exports = path;\n\
+         console.log(typeof exports, path.join('a', 'b'), Date.now());";
+    const CAPS: &[&str] = &[
+        "vm_dispatch",
+        "heap_allocate",
+        "builtin",
+        "console",
+        "module_load",
+    ];
+    let observe = |goal: &str| {
+        observe_native_witness(
+            &draft_for(goal, SOURCE, CAPS),
+            SOURCE,
+            &corpus(2),
+            &config(CAPS),
+            &root(),
+            &key(),
+        )
+    };
+
+    let result = observe("commonjs").unwrap();
+    let body = &result.transcript.body;
+    assert_eq!(body.parse_goal, "commonjs");
+    assert_eq!(body.failure, None);
+    assert_eq!(
+        body.records[0].baseline.console_output[0].message,
+        "object a/b 1800000000000"
+    );
+    // Every capability is needed, the one to load modules too.
+    assert_eq!(
+        (body.ablation_executions, body.ablation_breakages),
+        (10, 10)
+    );
+    let witness = result.witness.expect("the candidate behaves alike");
+    assert_eq!(witness.metadata["parse_goal"], "commonjs");
+    result
+        .transcript
+        .verify_witness(&witness, &root(), SecurityEpoch::from_raw(7))
+        .unwrap();
+
+    let script = observe("script").unwrap();
+    assert!(script.witness.is_none());
+    assert!(script.transcript.body.failure.is_some());
+    let unknown = observe("wasm").unwrap_err().to_string();
+    assert!(unknown.contains("supported parse_goal"), "{unknown}");
+}
+
+/// The observation reads no file, so a program of several files has no
+/// baseline to compare with, whatever lies beside it on this machine.
+#[test]
+fn a_program_that_loads_another_file_gets_no_witness() {
+    const CAPS: &[&str] = &["vm_dispatch", "heap_allocate", "builtin", "module_load"];
+    for source in ["require('./Cargo.toml');", "require('some-package');"] {
+        let result = observe_native_witness(
+            &draft_for("commonjs", source, CAPS),
+            source,
+            &corpus(2),
+            &config(CAPS),
+            &root(),
+            &key(),
+        )
+        .unwrap();
+        assert!(result.witness.is_none(), "{source}");
+        assert!(result.transcript.body.failure.is_some(), "{source}");
+    }
 }
 
 #[test]

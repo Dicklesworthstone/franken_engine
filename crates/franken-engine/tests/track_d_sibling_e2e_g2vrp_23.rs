@@ -830,7 +830,10 @@ fn ac2_mock_free_frankensqlite_cli_witness_crash_recovery_anti_entropy_and_self_
     let pkg_dir = dir.path().join("pkg");
     fs::create_dir_all(&pkg_dir).expect("create pkg dir");
     let entry_path = pkg_dir.join("index.js");
-    let entry_source = "console.log(Date.now());";
+    // No command below names a goal: a plain index.js is a CommonJS module for
+    // all of them (bd-4yyhl).
+    let entry_source =
+        "const path = require('path');\nconsole.log(path.join('a', 'b'), Date.now());";
     fs::write(&entry_path, entry_source).expect("write pkg/index.js");
 
     let synth_key_path = dir.path().join("synth.seed");
@@ -870,8 +873,6 @@ fn ac2_mock_free_frankensqlite_cli_witness_crash_recovery_anti_entropy_and_self_
     let onboard_out = run_cli(&[
         "onboard",
         pkg_dir.to_str().unwrap(),
-        "--goal",
-        "script",
         "--format",
         "json",
         "--emit-witness",
@@ -937,6 +938,8 @@ fn ac2_mock_free_frankensqlite_cli_witness_crash_recovery_anti_entropy_and_self_
         "builtin",
         "--candidate-capability",
         "console",
+        "--candidate-capability",
+        "module_load",
         "--signing-key",
         synth_key_path.to_str().unwrap(),
         "--witness-trust-root",
@@ -959,9 +962,10 @@ fn ac2_mock_free_frankensqlite_cli_witness_crash_recovery_anti_entropy_and_self_
     let observed_witness: CapabilityWitness =
         serde_json::from_slice(&fs::read(&observed_path).expect("read observed witness"))
             .expect("parse observed witness");
-    // 40 corpus cases × 4 ablated candidate capabilities = 160 empirical trials.
-    assert_eq!(observed_witness.confidence.n_trials, 160);
-    assert_eq!(observed_witness.confidence.n_successes, 160);
+    // 40 corpus cases × 5 ablated candidate capabilities = 200 empirical trials.
+    assert_eq!(observed_witness.confidence.n_trials, 200);
+    assert_eq!(observed_witness.confidence.n_successes, 200);
+    assert_eq!(observed_witness.metadata["parse_goal"], "commonjs");
 
     // Step 3: `frankenctl witness evaluate` -> `frankenctl witness approve`.
     let theorem_input_path = dir.path().join("theorem_input.json");
@@ -1042,8 +1046,6 @@ fn ac2_mock_free_frankensqlite_cli_witness_crash_recovery_anti_entropy_and_self_
         entry_path.to_str().unwrap(),
         "--extension-id",
         "g2vrp23-pkg",
-        "--goal",
-        "script",
         "--witness",
         promoted_path.to_str().unwrap(),
         "--witness-trust-root",
@@ -1059,6 +1061,26 @@ fn ac2_mock_free_frankensqlite_cli_witness_crash_recovery_anti_entropy_and_self_
         !rejected_run.status.success(),
         "Promoted (non-Active) witness must fail closed on frankenctl run"
     );
+
+    // A witness for a CommonJS module does not cover the same file as a script.
+    let as_script = run_cli(&[
+        "run",
+        "--input",
+        entry_path.to_str().unwrap(),
+        "--extension-id",
+        "g2vrp23-pkg",
+        "--goal",
+        "script",
+        "--witness",
+        promoted_path.to_str().unwrap(),
+        "--witness-trust-root",
+        trust_root_path.to_str().unwrap(),
+        "--expected-witness-trust-digest",
+        &trust_digest,
+        "--witness-epoch",
+        "7",
+    ]);
+    assert!(!as_script.status.success());
 
     // Explicitly activate the quorum-promoted witness against the pinned trust root.
     let trust_root: CapabilityWitnessTrustRoot =
@@ -1087,8 +1109,6 @@ fn ac2_mock_free_frankensqlite_cli_witness_crash_recovery_anti_entropy_and_self_
         entry_path.to_str().unwrap(),
         "--extension-id",
         "g2vrp23-pkg",
-        "--goal",
-        "script",
         "--witness",
         active_path.to_str().unwrap(),
         "--witness-trust-root",

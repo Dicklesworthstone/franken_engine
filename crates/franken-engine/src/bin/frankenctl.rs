@@ -47,7 +47,7 @@ use frankenengine_engine::capability_witness::native_observation::{
 use frankenengine_engine::capability_witness::{
     CapabilityWitness, CapabilityWitnessTrustRoot, ConfidenceInterval, LifecycleState,
     PromotionTheoremInput, PromotionTheoremReport, ProofKind, ProofObligation, WitnessBuilder,
-    WitnessSchemaVersion, WitnessValidator,
+    WitnessSchemaVersion, WitnessValidator, witness_goal_name,
 };
 use frankenengine_engine::conformal_calibration_operator::{
     ConformalDriftSnapshot, assess_conformal_drift,
@@ -102,7 +102,7 @@ use frankenengine_engine::non_use_certificate::{
     emit_certificate_bundle_with_runtime_authority,
 };
 use frankenengine_engine::package_intake::{
-    PackageIntakeOutcome, PackageIntakeReport, onboard_package,
+    PackageIntakeOutcome, PackageIntakeReport, goal_of_file, goal_of_package_file, onboard_package,
 };
 use frankenengine_engine::parser::{
     CanonicalEs2020Parser, ParseBudgetKind, ParseEventIr, ParserOptions,
@@ -474,7 +474,8 @@ struct OnboardArgs {
     /// Optional package root override (defaults: dir target → itself; file
     /// target → the file's parent directory).
     root: Option<PathBuf>,
-    parse_goal: ParseGoal,
+    /// Without one, each file is read as `run` reads it.
+    parse_goal: Option<ParseGoal>,
     format: CheckOutputFormat,
     /// Optional bundle directory for `run_manifest.json` + `events.jsonl`.
     out: Option<PathBuf>,
@@ -492,7 +493,8 @@ struct DiffBehaviorArgs {
     after_root: Option<PathBuf>,
     before_label: Option<String>,
     after_label: Option<String>,
-    parse_goal: ParseGoal,
+    /// Without one, each file is read as `run` reads it.
+    parse_goal: Option<ParseGoal>,
     format: CheckOutputFormat,
     /// Optional bundle directory for diff + per-side intake reports.
     out: Option<PathBuf>,
@@ -917,7 +919,7 @@ struct ReplayDebugArgs {
     /// without a pre-supplied snapshot replay the real interpreter.
     input: Option<PathBuf>,
     /// Parse goal for `--input` (default `script`).
-    input_goal: ParseGoal,
+    input_goal: Option<ParseGoal>,
     checkpoint_interval: u64,
     mode: ReplayMode,
     out: Option<PathBuf>,
@@ -3121,65 +3123,6 @@ fn parse_witness_command(args: &[String]) -> Result<CommandSpec, String> {
     Ok(CommandSpec::Witness(command))
 }
 
-/// The goal of a file given without --goal, and whether it is a CommonJS
-/// module, as Node decides them. `.mjs` / `.mts` is an ES module and `.cjs` /
-/// `.cts` a CommonJS module (bd-9vouw.415). A `.js` / `.ts` file is what its
-/// package's `"type"` says (bd-9vouw.419); without one it is a CommonJS
-/// module unless its syntax makes it an ES module (bd-9vouw.541). Anything
-/// else is a script.
-fn goal_of_file(input: &Path, parser_options: &ParserOptions) -> (ParseGoal, bool) {
-    let module = match input.extension().and_then(|extension| extension.to_str()) {
-        Some("mjs" | "mts") => true,
-        Some("cjs" | "cts") => false,
-        Some("js" | "ts") => match package_type(input).as_deref() {
-            Some("module") => true,
-            Some("commonjs") => false,
-            _ => has_module_syntax(input, parser_options),
-        },
-        _ => return (ParseGoal::Script, false),
-    };
-    if module {
-        (ParseGoal::Module, false)
-    } else {
-        (ParseGoal::Script, true)
-    }
-}
-
-/// Whether a file is an ES module by its syntax alone: it does not parse as a
-/// script, and as a module it does or gets further. The module loader applies
-/// the same test to a dependency. Only a file with one of the words that can
-/// make the difference is parsed for it.
-fn has_module_syntax(input: &Path, parser_options: &ParserOptions) -> bool {
-    let Ok(source) = fs::read_to_string(input) else {
-        return false;
-    };
-    if !["import", "export", "await"]
-        .iter()
-        .any(|word| source.contains(word))
-    {
-        return false;
-    }
-    let Ok(prepared) = prepare_source_entry_for_public_entrypoints(
-        &source,
-        &input.display().to_string(),
-        "module-syntax",
-        "module-syntax",
-        "frankenctl",
-    ) else {
-        return false;
-    };
-    let reach = |goal| {
-        CanonicalEs2020Parser
-            .parse_with_options(prepared.prepared_source.as_str(), goal, parser_options)
-            .map_or_else(
-                |error| error.span.map_or(0, |span| span.start_offset),
-                |_| u64::MAX,
-            )
-    };
-    let script = reach(ParseGoal::Script);
-    script != u64::MAX && reach(ParseGoal::Module) > script
-}
-
 fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
     if has_help_flag(args) {
         return Ok(CommandSpec::HelpTopic(HelpTopic::Check));
@@ -3275,8 +3218,7 @@ fn parse_onboard_command(args: &[String]) -> Result<CommandSpec, String> {
 
     let mut target: Option<PathBuf> = None;
     let mut root: Option<PathBuf> = None;
-    // Packages are ES-module graphs; default the analysis goal to `module`.
-    let mut goal = ParseGoal::Module;
+    let mut goal: Option<ParseGoal> = None;
     let mut format = CheckOutputFormat::Human;
     let mut out: Option<PathBuf> = None;
     let mut emit_witness: Option<PathBuf> = None;
@@ -3288,7 +3230,7 @@ fn parse_onboard_command(args: &[String]) -> Result<CommandSpec, String> {
         match args[index].as_str() {
             "--target" => target = Some(PathBuf::from(next_arg(args, &mut index, "--target")?)),
             "--root" => root = Some(PathBuf::from(next_arg(args, &mut index, "--root")?)),
-            "--goal" => goal = parse_goal(&next_arg(args, &mut index, "--goal")?)?,
+            "--goal" => goal = Some(parse_goal(&next_arg(args, &mut index, "--goal")?)?),
             "--format" => {
                 format = parse_check_output_format(&next_arg(args, &mut index, "--format")?)?
             }
@@ -3348,7 +3290,7 @@ fn parse_diff_behavior_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut after_root: Option<PathBuf> = None;
     let mut before_label: Option<String> = None;
     let mut after_label: Option<String> = None;
-    let mut goal = ParseGoal::Module;
+    let mut goal: Option<ParseGoal> = None;
     let mut format = CheckOutputFormat::Human;
     let mut out: Option<PathBuf> = None;
     let mut positionals: Vec<PathBuf> = Vec::new();
@@ -3366,7 +3308,7 @@ fn parse_diff_behavior_command(args: &[String]) -> Result<CommandSpec, String> {
             }
             "--before-label" => before_label = Some(next_arg(args, &mut index, "--before-label")?),
             "--after-label" => after_label = Some(next_arg(args, &mut index, "--after-label")?),
-            "--goal" => goal = parse_goal(&next_arg(args, &mut index, "--goal")?)?,
+            "--goal" => goal = Some(parse_goal(&next_arg(args, &mut index, "--goal")?)?),
             "--format" => {
                 format = parse_check_output_format(&next_arg(args, &mut index, "--format")?)?
             }
@@ -3414,7 +3356,10 @@ fn onboard_usage() -> String {
         "      [--emit-witness <draft.json> --witness-signing-key <private.seed> --witness-epoch <n>]",
         "  frankenctl onboard --target <pkg-dir|entry.js> [--root <dir>] [--format json]",
         "",
-        "  Walks the static ES-module graph reachable from the entry and reports,",
+        "  Without --goal, each file is read as frankenctl run reads it: an ES",
+        "  module, a CommonJS module, or a script. --goal reads every file alike.",
+        "",
+        "  Walks the static module graph reachable from the entry and reports,",
         "  with module + source-span citations:",
         "    - a normalized manifest proposal (entry, local modules, external deps),",
         "    - a capability-profile proposal (each capability + the exact span(s)",
@@ -3448,6 +3393,8 @@ fn diff_behavior_usage() -> String {
         "      [--before-root <dir>] [--after-root <dir>] [--before-label <label>] [--after-label <label>]",
         "      [--format human|json] [--out <bundle-dir>]",
         "  frankenctl diff-behavior --before <pkg> --after <pkg> [--format json]",
+        "",
+        "  Without --goal, each file is read as frankenctl run reads it.",
         "",
         "  Reuses `frankenctl onboard` package intake for both versions, then emits",
         "  a content-addressed behavioral delta over the supported analyzable subset:",
@@ -3851,7 +3798,13 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
         if let Some(tokens) = parser_max_token_count {
             parser_options.budget.max_token_count = tokens;
         }
-        let (file_goal, commonjs) = goal_of_file(&input, &parser_options);
+        // A witness says how its source was read, and is good for nothing else.
+        // It is authenticated, and compared with the goal, before anything runs.
+        let (file_goal, commonjs) = witness
+            .as_deref()
+            .and_then(|path| load_json_file::<CapabilityWitness>(path).ok())
+            .and_then(|witness| witness.bound_goal())
+            .unwrap_or_else(|| goal_of_file(&input, &parser_options));
         goal = file_goal;
         commonjs_entry |= commonjs;
     }
@@ -3925,7 +3878,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut manifest: Option<PathBuf> = None;
     let mut ifc_audit = false;
     let mut input: Option<PathBuf> = None;
-    let mut goal = ParseGoal::Script;
+    let mut goal: Option<ParseGoal> = None;
     let mut out: Option<PathBuf> = None;
     let mut emit_evidence_trust: Option<PathBuf> = None;
     let mut signing = EvidenceSigningFlags::default();
@@ -3952,7 +3905,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
                 manifest = Some(PathBuf::from(next_arg(args, &mut index, "--manifest")?));
             }
             "--input" => input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?)),
-            "--goal" => goal = parse_goal(&next_arg(args, &mut index, "--goal")?)?,
+            "--goal" => goal = Some(parse_goal(&next_arg(args, &mut index, "--goal")?)?),
             "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
             "--emit-evidence-trust" => {
                 emit_evidence_trust = Some(PathBuf::from(next_arg(
@@ -4002,6 +3955,9 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     let manifest =
         manifest.ok_or_else(|| "agent-sandbox requires --manifest <manifest.json>".to_string())?;
     let input = input.ok_or_else(|| "agent-sandbox requires --input <generated.js>".to_string())?;
+    // The report returns the value of a script's last expression. A CommonJS
+    // module has none, so only an ES module is not read as a script here.
+    let goal = goal.unwrap_or_else(|| goal_of_file(&input, &overrides.parser_options()).0);
     if certificate_out.is_some() && data_contract.is_none() {
         return Err("--certificate-out requires --data-contract <contract.json>".to_string());
     }
@@ -4789,7 +4745,7 @@ fn parse_replay_debug_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut events: Option<PathBuf> = None;
     let mut state_snapshots: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
-    let mut input_goal = ParseGoal::Script;
+    let mut input_goal: Option<ParseGoal> = None;
     let mut checkpoint_interval: u64 = 64;
     let mut mode = ReplayMode::Strict;
     let mut out: Option<PathBuf> = None;
@@ -4809,7 +4765,7 @@ fn parse_replay_debug_command(args: &[String]) -> Result<CommandSpec, String> {
             }
             "--input" => input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?)),
             "--input-goal" => {
-                input_goal = parse_goal(&next_arg(args, &mut index, "--input-goal")?)?
+                input_goal = Some(parse_goal(&next_arg(args, &mut index, "--input-goal")?)?)
             }
             "--checkpoint-interval" => {
                 let raw = next_arg(args, &mut index, "--checkpoint-interval")?;
@@ -6528,6 +6484,7 @@ fn execute_check(args: CheckArgs) -> Result<i32, String> {
         })?;
         let witness = synthesize_check_capability_witness(
             &report,
+            witness_goal_name(args.parse_goal, args.commonjs_entry),
             run_cli_capability_set(args.parse_goal, args.commonjs_entry),
             signing_key,
             SecurityEpoch::from_raw(epoch),
@@ -6555,6 +6512,7 @@ fn execute_check(args: CheckArgs) -> Result<i32, String> {
 
 fn synthesize_check_capability_witness(
     report: &AuthorityFootprintReport,
+    goal: &str,
     granted: BTreeSet<RuntimeCapability>,
     signing_key: SigningKey,
     epoch: SecurityEpoch,
@@ -6594,7 +6552,7 @@ fn synthesize_check_capability_witness(
         .meta("source_path", report.source_path.clone())
         .meta("source_sha256", report.source_sha256.clone())
         .meta("report_sha256", report.report_sha256.clone())
-        .meta("parse_goal", report.parse_goal.clone());
+        .meta("parse_goal", goal);
 
     for tag in &required_tags {
         let cap = PolicyCapability::new(tag.as_str());
@@ -6720,7 +6678,8 @@ fn execute_onboard(args: OnboardArgs) -> Result<i32, String> {
             &report,
             &entry_path,
             &entry_source,
-            args.parse_goal,
+            args.parse_goal
+                .map_or_else(|| goal_of_package_file(&entry_path), |goal| (goal, false)),
             signing_key,
             SecurityEpoch::from_raw(epoch),
         )?;
@@ -6750,7 +6709,7 @@ fn synthesize_onboard_capability_witness(
     report: &PackageIntakeReport,
     entry_path: &Path,
     entry_source: &str,
-    parse_goal: ParseGoal,
+    (parse_goal, commonjs): (ParseGoal, bool),
     signing_key: SigningKey,
     epoch: SecurityEpoch,
 ) -> Result<CapabilityWitness, String> {
@@ -6771,7 +6730,7 @@ fn synthesize_onboard_capability_witness(
     )
     .map_err(|error| format!("failed to derive onboard witness policy id: {error}"))?;
 
-    let mut required_tags: BTreeSet<String> = run_cli_capability_set(parse_goal, false)
+    let mut required_tags: BTreeSet<String> = run_cli_capability_set(parse_goal, commonjs)
         .into_iter()
         .map(|cap| cap.to_string())
         .collect();
@@ -6794,7 +6753,7 @@ fn synthesize_onboard_capability_witness(
         .meta("entry", report.entry.clone())
         .meta("source_sha256", source_sha256)
         .meta("report_sha256", report.report_sha256.clone())
-        .meta("parse_goal", report.parse_goal.clone());
+        .meta("parse_goal", witness_goal_name(parse_goal, commonjs));
 
     for tag in &required_tags {
         let cap = PolicyCapability::new(tag.as_str());
@@ -17829,9 +17788,13 @@ fn authenticate_failed_run_report_evidence(
 /// time rather than serving state from the wrong program.
 fn build_replay_debug_state_producer(
     input: &Path,
-    goal: ParseGoal,
+    goal: Option<ParseGoal>,
     trace_path: &Path,
 ) -> Result<ReplayStateProducer, String> {
+    let (goal, commonjs) = goal.map_or_else(
+        || goal_of_file(input, &ParserOptions::default()),
+        |goal| (goal, false),
+    );
     let source = fs::read_to_string(input)
         .map_err(|error| format!("failed to read --input `{}`: {error}", input.display()))?;
     let source_label = input.display().to_string();
@@ -17860,16 +17823,17 @@ fn build_replay_debug_state_producer(
         .normalization_output
         .as_ref()
         .map(|out| out.typed_hostcall_annotations.clone());
-    let lowering = lower_ir0_to_ir3(
-        &ir0,
-        &LoweringContext::new(
-            "replay-debug".to_string(),
-            "replay-debug".to_string(),
-            "replay-debug".to_string(),
-        )
-        .with_typed_hostcall_annotations(typed_hostcall_annotations),
+    let mut context = LoweringContext::new(
+        "replay-debug".to_string(),
+        "replay-debug".to_string(),
+        "replay-debug".to_string(),
     )
-    .map_err(|error| format!("lowering failed for `{source_label}`: {error}"))?;
+    .with_typed_hostcall_annotations(typed_hostcall_annotations);
+    if commonjs {
+        context = context.with_authenticated_commonjs_runtime_bindings();
+    }
+    let lowering = lower_ir0_to_ir3(&ir0, &context)
+        .map_err(|error| format!("lowering failed for `{source_label}`: {error}"))?;
 
     let expected_trace = load_json_file::<NondeterminismTrace>(trace_path)?;
     let mut config = InterpreterConfig::quickjs_defaults();
@@ -17883,6 +17847,12 @@ fn build_replay_debug_state_producer(
         RuntimeCapability::HeapAllocate,
         RuntimeCapability::Console,
     ]);
+    if commonjs {
+        config.commonjs_entry = true;
+        config
+            .granted_capabilities
+            .insert(RuntimeCapability::ModuleLoad);
+    }
     Ok(ReplayStateProducer::new(
         lowering.ir3,
         config,
@@ -23184,6 +23154,7 @@ fn run_usage() -> String {
         "  top-level var is a property of the global object.",
         "  In CommonJS require, module, exports, __filename and __dirname are defined.",
         "  Module loads stay inside --module-root (default: the entry's directory).",
+        "  With --witness, a run without --goal uses the goal the witness was made for.",
         "",
         "  --instruction-budget overrides the interpreter instruction budget (default",
         "  100000, at most 10000000000). Exhaustion still fails closed; the value is",
@@ -23294,6 +23265,10 @@ fn agent_sandbox_usage() -> String {
         "       --egress-key <egress.key>]",
         "      [--package <signed-extension.json> --package-trust <trust.json>",
         "       --expected-package-trust-digest <hex> --package-revocations <list.json>]",
+        "",
+        "  Without --goal, a file that frankenctl run reads as an ES module is one",
+        "  here too, and any other is a script: the report gives the value of its",
+        "  last expression, which a CommonJS module does not have.",
         "",
         "  --package runs only a signed, unchanged and unrevoked program, and",
         "  refuses a tool grant that the package does not declare. See",
@@ -23555,8 +23530,8 @@ fn replay_debug_usage() -> String {
         "  tick) and serve registers, heap values, and IFC labels from that",
         "  run. The re-execution's nondeterminism trace must match the loaded",
         "  --trace event-for-event or the inspect fails closed (the module",
-        "  does not correspond to the trace). --input-goal sets its parse",
-        "  goal (default script).",
+        "  does not correspond to the trace). Without --input-goal, it is read",
+        "  as frankenctl run reads it.",
     ]
     .join("\n")
 }
@@ -24047,21 +24022,6 @@ fn runtime_usage() -> String {
         "  runtime diagnostic and Track GG conformal calibration drift analysis tools.",
     ]
     .join("\n")
-}
-
-/// The `"type"` of the package a file belongs to (bd-9vouw.419): the nearest
-/// package.json at or above the file's directory decides, and the lookup stops
-/// there whatever it says. None for a file that does not exist and for a
-/// package.json that names no type or is not a JSON object.
-fn package_type(input: &Path) -> Option<String> {
-    let file = std::fs::canonicalize(input).ok()?;
-    file.ancestors()
-        .skip(1)
-        .find_map(|directory| std::fs::read_to_string(directory.join("package.json")).ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())?
-        .get("type")?
-        .as_str()
-        .map(str::to_string)
 }
 
 #[cfg(test)]

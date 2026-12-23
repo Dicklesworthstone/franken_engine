@@ -54,7 +54,7 @@ use sha2::{Digest, Sha256};
 use crate::ast::{ExportKind, Expression, ParseGoal, Statement};
 use crate::authority_footprint::{
     AnalysisCompleteness, AuthorityFootprintReport, CheckFindingKind, SourceLocation,
-    analyze_authority_footprint,
+    analyze_entry_authority_footprint,
 };
 use crate::capability::RuntimeCapability;
 use crate::import_attributes::ImportAttributes;
@@ -577,8 +577,10 @@ fn collect_top_level_require(
 /// Parse a source file (after TS normalization) and extract its ES `import`
 /// declarations + detected syntax. Never panics: a parse/normalization failure
 /// yields an empty edge set with `CommonJs` syntax (the file will still be
-/// analyzed and fail-closed by [`analyze_authority_footprint`] downstream).
-fn extract_es_module(source: &str, label: &str) -> ExtractedModule {
+/// analyzed and fail-closed by [`analyze_entry_authority_footprint`] downstream).
+/// A file that does not parse for its goal is tried for the other one, so that
+/// its edges are still followed.
+fn extract_module(source: &str, label: &str, goal: ParseGoal) -> ExtractedModule {
     let empty = || ExtractedModule {
         syntax: ModuleSyntax::CommonJs,
         imports: Vec::new(),
@@ -594,15 +596,20 @@ fn extract_es_module(source: &str, label: &str) -> ExtractedModule {
         Ok(prepared) => prepared,
         Err(_) => return empty(),
     };
-    let parser = CanonicalEs2020Parser;
-    let (parse_result, _event_ir) = parser.parse_with_event_ir(
-        prepared.prepared_source.as_str(),
-        ParseGoal::Module,
-        &ParserOptions::default(),
-    );
-    let tree = match parse_result {
-        Ok(tree) => tree,
-        Err(_) => return empty(),
+    let other = match goal {
+        ParseGoal::Script => ParseGoal::Module,
+        ParseGoal::Module => ParseGoal::Script,
+    };
+    let Some(tree) = [goal, other].into_iter().find_map(|goal| {
+        CanonicalEs2020Parser
+            .parse_with_options(
+                prepared.prepared_source.as_str(),
+                goal,
+                &ParserOptions::default(),
+            )
+            .ok()
+    }) else {
+        return empty();
     };
 
     let mut imports = Vec::new();
@@ -684,6 +691,93 @@ fn syntax_str(syntax: ModuleSyntax) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// How a file is read
+// ---------------------------------------------------------------------------
+
+/// The goal of a file given without --goal, and whether it is a CommonJS
+/// module, as Node decides them. `.mjs` / `.mts` is an ES module and `.cjs` /
+/// `.cts` a CommonJS module (bd-9vouw.415). A `.js` / `.ts` file is what its
+/// package's `"type"` says (bd-9vouw.419); without one it is a CommonJS
+/// module unless its syntax makes it an ES module (bd-9vouw.541). Anything
+/// else is a script.
+pub fn goal_of_file(input: &Path, parser_options: &ParserOptions) -> (ParseGoal, bool) {
+    let module = match input.extension().and_then(|extension| extension.to_str()) {
+        Some("mjs" | "mts") => true,
+        Some("cjs" | "cts") => false,
+        Some("js" | "ts") => match package_type(input).as_deref() {
+            Some("module") => true,
+            Some("commonjs") => false,
+            _ => has_module_syntax(input, parser_options),
+        },
+        _ => return (ParseGoal::Script, false),
+    };
+    if module {
+        (ParseGoal::Module, false)
+    } else {
+        (ParseGoal::Script, true)
+    }
+}
+
+/// Whether a file is an ES module by its syntax alone: it does not parse as a
+/// script, and as a module it does or gets further. The module loader applies
+/// the same test to a dependency. Only a file with one of the words that can
+/// make the difference is parsed for it.
+fn has_module_syntax(input: &Path, parser_options: &ParserOptions) -> bool {
+    let Ok(source) = std::fs::read_to_string(input) else {
+        return false;
+    };
+    if !["import", "export", "await"]
+        .iter()
+        .any(|word| source.contains(word))
+    {
+        return false;
+    }
+    let Ok(prepared) = prepare_source_entry_for_public_entrypoints(
+        &source,
+        &input.display().to_string(),
+        "module-syntax",
+        "module-syntax",
+        "frankenctl",
+    ) else {
+        return false;
+    };
+    let reach = |goal| {
+        CanonicalEs2020Parser
+            .parse_with_options(prepared.prepared_source.as_str(), goal, parser_options)
+            .map_or_else(
+                |error| error.span.map_or(0, |span| span.start_offset),
+                |_| u64::MAX,
+            )
+    };
+    let script = reach(ParseGoal::Script);
+    script != u64::MAX && reach(ParseGoal::Module) > script
+}
+
+/// The `"type"` of the package a file belongs to (bd-9vouw.419): the nearest
+/// package.json at or above the file's directory decides, and the lookup stops
+/// there whatever it says. None for a file that does not exist and for a
+/// package.json that names no type or is not a JSON object.
+fn package_type(input: &Path) -> Option<String> {
+    let file = std::fs::canonicalize(input).ok()?;
+    file.ancestors()
+        .skip(1)
+        .find_map(|directory| std::fs::read_to_string(directory.join("package.json")).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())?
+        .get("type")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// [`goal_of_file`] for a file of a package. A `.jsx` or `.tsx` file is
+/// compiled to an ES module.
+pub fn goal_of_package_file(file: &Path) -> (ParseGoal, bool) {
+    match file.extension().and_then(|extension| extension.to_str()) {
+        Some("jsx" | "tsx") => (ParseGoal::Module, false),
+        _ => goal_of_file(file, &ParserOptions::default()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Filesystem discovery
 // ---------------------------------------------------------------------------
 
@@ -761,7 +855,8 @@ fn discover_source_files(root: &Path) -> (Vec<String>, bool) {
 ///   (forward-slash).
 /// * `root_label` — operator-facing display label for the root (the path the
 ///   operator passed); recorded but never used for resolution.
-/// * `parse_goal` — analysis goal for each module (modules use [`ParseGoal::Module`]).
+/// * `parse_goal` — analysis goal for every module, or `None` to read each one as
+///   `frankenctl run` does ([`goal_of_package_file`]).
 ///
 /// Never panics on malformed input: an unreadable entry yields a fail-closed
 /// (`analyzable = false`) report.
@@ -769,8 +864,16 @@ pub fn onboard_package(
     root_dir: &Path,
     entry_relative: &str,
     root_label: &str,
-    parse_goal: ParseGoal,
+    parse_goal: impl Into<Option<ParseGoal>>,
 ) -> PackageIntakeReport {
+    let parse_goal = parse_goal.into();
+    // With an explicit goal, a script may be a CommonJS module.
+    let goal_of = |module: &str| {
+        parse_goal.map_or_else(
+            || goal_of_package_file(&root_dir.join(module)),
+            |goal| (goal, true),
+        )
+    };
     let resolver = DeterministicModuleResolver::new(root_dir.to_string_lossy().to_string());
     let resolver_root = resolver.root_dir().to_string();
 
@@ -779,7 +882,7 @@ pub fn onboard_package(
             schema_version: PACKAGE_INTAKE_SCHEMA_VERSION.to_string(),
             package_root: root_label.to_string(),
             entry: entry_relative.to_string(),
-            parse_goal: parse_goal.as_str().to_string(),
+            parse_goal: goal_of(entry_relative).0.as_str().to_string(),
             disclaimer: PACKAGE_INTAKE_DISCLAIMER.to_string(),
             completeness: PackageIntakeCompleteness::Unanalyzable,
             completeness_notes: vec![reason.clone()],
@@ -832,13 +935,15 @@ pub fn onboard_package(
 
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
     let mut extracted: BTreeMap<String, ExtractedModule> = BTreeMap::new();
+    let mut goals: BTreeMap<String, (ParseGoal, bool)> = BTreeMap::new();
     let mut resolver = resolver;
     for rel in &discovered {
         let source = match std::fs::read_to_string(root_dir.join(rel)) {
             Ok(source) => source,
             Err(_) => continue,
         };
-        let module = extract_es_module(&source, rel);
+        let goal = goal_of(rel);
+        let module = extract_module(&source, rel, goal.0);
         let mut definition = ModuleDefinition::new(module.syntax, source.clone())
             .with_provenance("frankenctl-onboard");
         for edge in &module.imports {
@@ -854,6 +959,7 @@ pub fn onboard_package(
         {
             sources.insert(rel.clone(), source);
             extracted.insert(rel.clone(), module);
+            goals.insert(rel.clone(), goal);
         }
     }
 
@@ -947,10 +1053,10 @@ pub fn onboard_package(
     // 3. Analyze every reached local module via the reused E5.T1 analyzer.
     let mut modules: Vec<ModuleIntake> = Vec::new();
     for rel in &reached {
-        let Some(source) = sources.get(rel) else {
+        let (Some(source), Some(&(goal, commonjs))) = (sources.get(rel), goals.get(rel)) else {
             continue;
         };
-        let analysis = analyze_authority_footprint(source, rel, parse_goal);
+        let analysis = analyze_entry_authority_footprint(source, rel, goal, commonjs);
         let syntax = extracted
             .get(rel)
             .map(|m| m.syntax)
@@ -1194,7 +1300,7 @@ pub fn onboard_package(
         schema_version: PACKAGE_INTAKE_SCHEMA_VERSION.to_string(),
         package_root: root_label.to_string(),
         entry: entry_relative.to_string(),
-        parse_goal: parse_goal.as_str().to_string(),
+        parse_goal: goal_of(entry_relative).0.as_str().to_string(),
         disclaimer: PACKAGE_INTAKE_DISCLAIMER.to_string(),
         completeness,
         completeness_notes,
@@ -1229,7 +1335,8 @@ mod tests {
     #[test]
     fn exact_import_and_reexport_sources_keep_the_pre_v4_unusable_outcome_bd_lfq44() {
         for source in [r#"import "\uD800";"#, r#"export { value } from "\uD800";"#] {
-            let extracted = extract_es_module(source, "bd-lfq44-exact-module-source.js");
+            let extracted =
+                extract_module(source, "bd-lfq44-exact-module-source.js", ParseGoal::Module);
             assert_eq!(extracted.syntax, ModuleSyntax::CommonJs, "{source}");
             assert!(extracted.imports.is_empty(), "{source}");
         }
@@ -1237,9 +1344,10 @@ mod tests {
 
     #[test]
     fn static_import_and_reexport_edges_preserve_exact_attributes() {
-        let module = extract_es_module(
+        let module = extract_module(
             "import data from './data' with { type: 'json' };\nexport { default as forwarded } from './data' with { type: 'json' };\nexport * as ns from './data' with { type: 'json', integrity: 'opaque' };",
             "typed-json-edges.mjs",
+            ParseGoal::Module,
         );
         assert_eq!(module.syntax, ModuleSyntax::EsModule);
         assert_eq!(module.imports.len(), 3);
@@ -1398,6 +1506,54 @@ mod tests {
                 .iter()
                 .any(|note| { note.contains("top-level require()") && note.contains("index.cjs") })
         );
+    }
+
+    /// bd-4yyhl: without a goal each file is read as `run` reads it, so one
+    /// package can hold both kinds of module.
+    #[test]
+    fn without_a_goal_each_module_is_read_as_node_reads_it() {
+        let pkg = TempPackage::new("goal_per_module");
+        pkg.write("package.json", "{}");
+        pkg.write(
+            "index.js",
+            "const path = require('path');\nvar await = path.join('a', 'b');\nwith ({ a: await }) console.log(a);\nreturn;\n",
+        );
+        pkg.write(
+            "main.js",
+            "import { value } from './dep.js';\nconsole.log(value);\n",
+        );
+        pkg.write("dep.js", "export const value = 42;\n");
+        pkg.write("typed/package.json", "{\"type\": \"module\"}");
+        pkg.write("typed/index.js", "console.log(await 1);\n");
+        let onboard = |entry: &str, goal: Option<ParseGoal>| {
+            onboard_package(&pkg.root, entry, "goal-pkg", goal)
+        };
+
+        let commonjs = onboard("index.js", None);
+        assert_eq!(commonjs.parse_goal, "script");
+        assert_eq!(
+            commonjs.outcome(),
+            PackageIntakeOutcome::Clean,
+            "{}",
+            commonjs.render_human()
+        );
+        assert_eq!(commonjs.external_dependencies[0].specifier, "path");
+        // The same file is not an ES module, but its dependency is still named.
+        let as_module = onboard("index.js", Some(ParseGoal::Module));
+        assert_eq!(as_module.ifc_flow_inventory.unanalyzable_modules.len(), 1);
+        assert_eq!(as_module.external_dependencies[0].specifier, "path");
+
+        for (entry, modules) in [("main.js", 2), ("typed/index.js", 1)] {
+            let report = onboard(entry, None);
+            assert_eq!(report.parse_goal, "module", "{entry}");
+            assert_eq!(report.manifest_proposal.module_count, modules, "{entry}");
+            assert_eq!(
+                report.outcome(),
+                PackageIntakeOutcome::Clean,
+                "{}",
+                report.render_human()
+            );
+        }
     }
 
     #[test]

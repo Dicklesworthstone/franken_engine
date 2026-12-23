@@ -41,6 +41,7 @@ use crate::bayesian_posterior::{
 use crate::capability::RuntimeCapability;
 use crate::capability_witness::{
     CapabilityWitness, CapabilityWitnessTrustRoot, WitnessSchemaVersion, WitnessValidator,
+    witness_goal_name,
 };
 use crate::checkpoint::CancellationToken;
 use crate::containment_executor::{
@@ -7926,11 +7927,14 @@ impl ExecutionOrchestrator {
                 detail: "witness source binding does not match the execution source".to_string(),
             });
         }
+        let goal = witness_goal_name(self.config.parse_goal, self.commonjs_entry());
         if let Some(parse_goal) = witness.metadata.get("parse_goal")
-            && parse_goal != self.config.parse_goal.as_str()
+            && parse_goal != goal
         {
             return Err(OrchestratorError::CapabilityWitnessRejected {
-                detail: "witness parse goal does not match the execution parse goal".to_string(),
+                detail: format!(
+                    "witness parse goal does not match the execution parse goal: the witness is for {parse_goal:?} and this run is {goal:?}"
+                ),
             });
         }
 

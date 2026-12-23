@@ -8,9 +8,11 @@
 //! elapsed burn-in, or permission to activate an artifact.
 //!
 //! Host effects replay an exact input tape with no live provider fallback. The
-//! initial profile excludes module loading, process spawning, declassification,
-//! dynamic code generation and reference-valued completions; those require
-//! additional authority or a semantic snapshot this producer cannot yet attest.
+//! initial profile excludes process spawning, declassification, dynamic code
+//! generation and reference-valued completions; those require additional
+//! authority or a semantic snapshot this producer cannot yet attest. A program
+//! may load the modules that are part of the engine. No module root is set, so
+//! one that loads another file fails its baseline and gets no witness.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -26,7 +28,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     CapabilityWitness, CapabilityWitnessTrustRoot, ConfidenceInterval, LifecycleState, ProofKind,
-    ProofObligation, WitnessBuilder, WitnessSchemaVersion,
+    ProofObligation, WitnessBuilder, WitnessSchemaVersion, witness_goal_name,
 };
 use crate::ast::ParseGoal;
 use crate::baseline_interpreter::{
@@ -442,9 +444,7 @@ fn runtime_capabilities(
             .ok_or_else(|| error(format!("unsupported native capability `{cap}`")))?;
         if matches!(
             authority,
-            RuntimeCapability::ModuleLoad
-                | RuntimeCapability::ProcessSpawn
-                | RuntimeCapability::Declassify
+            RuntimeCapability::ProcessSpawn | RuntimeCapability::Declassify
         ) {
             return Err(error(format!(
                 "native observation profile does not support `{authority}` authority"
@@ -672,15 +672,9 @@ pub fn observe_native_witness(
             "source SHA256 does not match the authenticated Draft",
         ));
     }
-    let parse_goal = match draft.metadata.get("parse_goal").map(String::as_str) {
-        Some("script") => ParseGoal::Script,
-        Some("module") => ParseGoal::Module,
-        _ => {
-            return Err(error(
-                "authenticated Draft must bind a supported parse_goal",
-            ));
-        }
-    };
+    let goal = draft
+        .bound_goal()
+        .ok_or_else(|| error("authenticated Draft must bind a supported parse_goal"))?;
     if corpus.schema_version != NATIVE_OBSERVATION_CORPUS_SCHEMA
         || corpus.cases.is_empty()
         || corpus.cases.len() > MAX_CASES
@@ -763,7 +757,7 @@ pub fn observe_native_witness(
         epoch: draft.epoch,
         trust_root_hash: trust_root.canonical_digest().map_err(error)?,
         source_sha256,
-        parse_goal: parse_goal.as_str().to_string(),
+        parse_goal: witness_goal_name(goal.0, goal.1).to_string(),
         corpus_hash,
         corpus: corpus.clone(),
         config: config.clone(),
@@ -796,12 +790,12 @@ pub fn observe_native_witness(
             "native observation corpus and execution count exceed the aggregate transcript byte budget",
         ));
     }
-    let (module, label_ceiling) = prepare_source(source, parse_goal, config)?;
+    let (module, label_ceiling) = prepare_source(source, goal, config)?;
     let baseline_grants = baseline_groups.keys().copied().collect::<BTreeSet<_>>();
     let candidate_grants = candidate_groups.keys().copied().collect::<BTreeSet<_>>();
     for case in &corpus.cases {
         let baseline = execute_case(
-            &module,
+            (&module, goal.1),
             &label_ceiling,
             case,
             config,
@@ -826,7 +820,7 @@ pub fn observe_native_witness(
             return finish(draft, body, signing_key);
         }
         let observed = execute_case(
-            &module,
+            (&module, goal.1),
             &label_ceiling,
             case,
             config,
@@ -853,7 +847,7 @@ pub fn observe_native_witness(
             let mut grants = candidate_grants.clone();
             grants.remove(authority);
             let observed = execute_case(
-                &module,
+                (&module, goal.1),
                 &label_ceiling,
                 case,
                 config,
@@ -887,7 +881,7 @@ pub fn observe_native_witness(
 
 fn prepare_source(
     source: &str,
-    goal: ParseGoal,
+    (goal, commonjs): (ParseGoal, bool),
     config: &NativeObservationConfig,
 ) -> Result<(Ir3Module, Label), NativeObservationError> {
     let tree = CanonicalEs2020Parser
@@ -910,6 +904,9 @@ fn prepare_source(
         "native-observation",
     );
     context.forbid_dynamic_codegen = true;
+    if commonjs {
+        context = context.with_authenticated_commonjs_runtime_bindings();
+    }
     if config.allow_process_shape_reads {
         context.ambient_authority_grant = AmbientAuthorityGrant::TrustedProcessShape;
     }
@@ -1000,7 +997,7 @@ impl HostIoRecorder for ObservedReplay {
 }
 
 fn execute_case(
-    module: &Ir3Module,
+    (module, commonjs): (&Ir3Module, bool),
     label_ceiling: &Label,
     case: &NativeObservationCase,
     policy: &NativeObservationConfig,
@@ -1019,6 +1016,7 @@ fn execute_case(
     config.process_argv = case.process_argv.clone();
     config.process_shape_read_allowed = policy.allow_process_shape_reads;
     config.disallow_dynamic_codegen = true;
+    config.commonjs_entry = commonjs;
     config.module_source_integrity = Some(ModuleSourceIntegrity::replaying(BTreeMap::new()));
     let replay = Arc::new(ObservedReplay {
         replay: InMemoryHostIoTranscript::replaying(case.host_effects.clone()),

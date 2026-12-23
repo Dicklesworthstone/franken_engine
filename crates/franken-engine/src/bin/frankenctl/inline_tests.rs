@@ -2128,7 +2128,7 @@ fn parse_replay_debug_command_accepts_all_flags() {
             events: Some(PathBuf::from("events.json")),
             state_snapshots: Some(PathBuf::from("state.json")),
             input: Some(PathBuf::from("program.js")),
-            input_goal: ParseGoal::Module,
+            input_goal: Some(ParseGoal::Module),
             checkpoint_interval: 8,
             mode: ReplayMode::BestEffort,
             out: Some(PathBuf::from("transcript.jsonl")),
@@ -2153,7 +2153,7 @@ fn parse_replay_debug_command_applies_defaults() {
             events: None,
             state_snapshots: None,
             input: None,
-            input_goal: ParseGoal::Script,
+            input_goal: None,
             checkpoint_interval: 64,
             mode: ReplayMode::Strict,
             out: None,
@@ -2271,7 +2271,7 @@ fn execute_replay_debug_script_round_trip_is_deterministic() {
             events: None,
             state_snapshots: Some(state_snapshot_path.clone()),
             input: None,
-            input_goal: ParseGoal::Script,
+            input_goal: None,
             checkpoint_interval: 2,
             mode: ReplayMode::Strict,
             out: Some(out_path.clone()),
@@ -3392,6 +3392,7 @@ fn witness_approval_fixture_with_theorem_authority(
     let report = analyze_authority_footprint("1 + 2;", "approval-fixture.js", ParseGoal::Script);
     let draft = synthesize_check_capability_witness(
         &report,
+        "script",
         run_cli_capability_set(ParseGoal::Script, false),
         signer.clone(),
         SecurityEpoch::from_raw(3),
@@ -4153,6 +4154,7 @@ fn witness_synthesis_uses_private_key_and_reports_no_unperformed_trials() {
     let build = |key| {
         synthesize_check_capability_witness(
             &report,
+            "script",
             run_cli_capability_set(ParseGoal::Script, false),
             key,
             SecurityEpoch::from_raw(3),
@@ -4200,6 +4202,7 @@ fn witness_trust_loader_rejects_report_supplied_authority_and_wrong_pin() {
     let key = SigningKey::from_bytes([0x45; 32]).unwrap();
     let witness = synthesize_check_capability_witness(
         &report,
+        "script",
         run_cli_capability_set(ParseGoal::Script, false),
         key.clone(),
         SecurityEpoch::from_raw(3),

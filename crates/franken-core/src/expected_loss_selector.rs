@@ -227,7 +227,7 @@ impl LossMatrix {
                 le(ContainmentAction::Allow, RiskState::Benign, 0),
                 le(ContainmentAction::Allow, RiskState::Anomalous, 20_000_000), // 20.0
                 le(ContainmentAction::Allow, RiskState::Malicious, 100_000_000), // 100.0
-                le(ContainmentAction::Allow, RiskState::Unknown, 10_000_000),   // 10.0
+                le(ContainmentAction::Allow, RiskState::Unknown, 4_000_000),    // 4.0
                 // Challenge
                 le(ContainmentAction::Challenge, RiskState::Benign, 2_000_000), // 2.0
                 le(

@@ -3262,6 +3262,23 @@ mod tests {
     }
 
     /// Swapping in the conservative table can only tighten a decision.
+    /// `frankenengine-core` has a copy of the tables under the same ids.
+    #[test]
+    fn both_crates_ship_the_same_tables() {
+        use frankenengine_core::expected_loss_selector::LossMatrix as CoreMatrix;
+
+        for (here, core) in [
+            (LossMatrix::balanced(), CoreMatrix::balanced()),
+            (LossMatrix::conservative(), CoreMatrix::conservative()),
+            (LossMatrix::permissive(), CoreMatrix::permissive()),
+        ] {
+            assert_eq!(
+                serde_json::to_value(here).expect("serialize"),
+                serde_json::to_value(core).expect("serialize")
+            );
+        }
+    }
+
     #[test]
     fn conservative_never_selects_a_weaker_action_than_balanced() {
         let (balanced, conservative) = (LossMatrix::balanced(), LossMatrix::conservative());

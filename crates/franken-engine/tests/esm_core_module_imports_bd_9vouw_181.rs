@@ -18,6 +18,9 @@ use frankenengine_engine::execution_orchestrator::LabFixtureExecutionOrchestrato
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
 };
+use frankenengine_extension_host::host_io::{
+    HostIoCapability, HostIoError, HostIoOutcome, HostIoProvider, HostIoRequest, HostIoResponse,
+};
 
 /// Runs `app.mjs` as an ES module, or `app.cjs` as Node runs a CommonJS
 /// entry.
@@ -102,6 +105,31 @@ fn assert_refused(files: &[(&str, &str)], diagnostic: &str) {
 }
 
 /// Run a standalone entry with neither filesystem nor loader capabilities.
+/// Answers every request for random bytes, which the host would.
+#[derive(Debug)]
+struct FixedEntropy;
+
+impl HostIoProvider for FixedEntropy {
+    fn name(&self) -> &str {
+        "fixed-entropy"
+    }
+
+    fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
+        match request {
+            HostIoRequest::RandomRead { byte_len }
+                if granted.contains(&HostIoCapability::RandomRead) =>
+            {
+                Ok(HostIoResponse::RandomRead {
+                    bytes: vec![0xA5; *byte_len as usize],
+                })
+            }
+            other => Err(HostIoError::Denied {
+                reason: format!("unexpected request {other:?}"),
+            }),
+        }
+    }
+}
+
 fn standalone(source: &str, lane: LaneChoice) -> Result<Vec<String>, String> {
     standalone_with(source, lane, &[])
 }
@@ -126,20 +154,24 @@ fn standalone_with(source: &str, lane: LaneChoice, extra: &[&str]) -> Result<Vec
         version: "1.0.0".to_string(),
         metadata: Default::default(),
     };
-    ExecutionOrchestrator::new(OrchestratorConfig {
+    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
         force_lane: Some(lane),
         parse_goal: ParseGoal::Module,
         ..OrchestratorConfig::default()
-    })
-    .execute(&package)
-    .map(|result| {
-        result
-            .console_output
-            .into_iter()
-            .map(|line| line.message)
-            .collect()
-    })
-    .map_err(|error| error.to_string())
+    });
+    if extra.contains(&"random_read") {
+        orchestrator.set_host_io(std::sync::Arc::new(FixedEntropy), None);
+    }
+    orchestrator
+        .execute(&package)
+        .map(|result| {
+            result
+                .console_output
+                .into_iter()
+                .map(|line| line.message)
+                .collect()
+        })
+        .map_err(|error| error.to_string())
 }
 
 #[test]
@@ -418,6 +450,70 @@ console.log(new url.URL('http://a.b/c').host, os.EOL === '\n', typeof os.platfor
         &["a.b true string"],
     );
     Ok(())
+}
+
+/// A named import of crypto, os or url may be used as any other binding: as a
+/// value, for an export whose call lowering does not know, or exported again.
+/// Each program was refused with "access to 'require' requires effect
+/// 'fs.read'". The last one has only calls that lowering recognizes. The
+/// expected lines are Node v26.15.1's.
+#[test]
+fn named_imports_work_as_values_bd_9vouw_540() -> Result<(), String> {
+    for (source, expected) in [
+        (
+            "import { createHash } from 'node:crypto'; console.log(typeof createHash, createHash('sha256').update('a').digest('hex').slice(0, 8));",
+            "function ca978112",
+        ),
+        (
+            "import { createHash as sha, timingSafeEqual } from 'crypto'; const f = (g) => g('sha256').update('a').digest(); console.log(timingSafeEqual(f(sha), f(sha)), [sha].length);",
+            "true 1",
+        ),
+        (
+            "import crypto, { createHash } from 'crypto'; const own = createHash; crypto.createHash = null; console.log(own === createHash, typeof createHash);",
+            "true function",
+        ),
+        (
+            "import { platform, constants, EOL } from 'os'; console.log([platform].map((f) => typeof f()).join(), constants.signals.SIGINT, EOL === '\\n');",
+            "string 2 true",
+        ),
+        (
+            "import { pathToFileURL, fileURLToPath } from 'url'; console.log(pathToFileURL('/a b').href, ['file:///a'].map((u) => fileURLToPath(u)).join());",
+            "file:///a%20b /a",
+        ),
+        (
+            "import { URL, parse, format } from 'node:url'; console.log(new URL('http://a/b').pathname, parse('http://a/b?c').query, format({ protocol: 'http', host: 'x' }));",
+            "/b c http://x",
+        ),
+        (
+            "import { createHash } from 'crypto'; const f = (createHash) => createHash + 1; console.log(f(1), createHash('sha256').update('a').digest('hex').slice(0, 8));",
+            "2 ca978112",
+        ),
+    ] {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            assert_eq!(standalone(source, lane)?, [expected], "{lane:?}: {source}");
+        }
+        assert_output(&[("app.mjs", source)], &[expected]);
+    }
+    let exported = "import { createHash } from 'crypto'; export { createHash }; export { platform } from 'os'; console.log(createHash('sha256').update('a').digest('hex').length);";
+    assert_eq!(standalone(exported, LaneChoice::QuickJs)?, ["64"]);
+    Ok(())
+}
+
+/// The module object gives no authority: a random value still needs its grant.
+#[test]
+fn a_named_entropy_import_used_as_a_value_needs_its_grant_bd_9vouw_540() {
+    for source in [
+        "import { randomUUID } from 'crypto'; const f = randomUUID; f(); console.log('made');",
+        "import { randomBytes } from 'crypto'; [randomBytes].forEach((make) => make(8)); console.log('made');",
+    ] {
+        let refused = standalone(source, LaneChoice::QuickJs).expect_err(source);
+        assert!(refused.contains("random_read"), "{refused}");
+        assert_eq!(
+            standalone_with(source, LaneChoice::QuickJs, &["random_read"]),
+            Ok(vec!["made".to_string()]),
+            "{source}"
+        );
+    }
 }
 
 /// A side-effect-only import of a core module runs the program.

@@ -32,10 +32,11 @@
 //! timers/promises). A named export that is a realm global (Buffer,
 //! URL, performance, the timers) is that global. A binding the program never
 //! names is dropped, so an unused import does not keep a facade from
-//! recognizing the others. A default import of crypto, os, perf_hooks or url
-//! that the program uses in a form lowering does not recognize is the realm's
-//! module object (bd-9vouw.540), as for a namespace import:
-//! `const url = %CoreFacade('url')`.
+//! recognizing the others. When the program uses a default or named import of
+//! crypto, os, perf_hooks or url in a form lowering does not recognize, the
+//! module is the realm's module object (bd-9vouw.540), as for a namespace
+//! import: `const url = %CoreFacade('url')`, and a named import is a snapshot
+//! of its property.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -339,7 +340,7 @@ pub(super) fn rewrite_core_module_imports_with_fs(
     }
     let (aliased_modules, mut module_objects) =
         imported_modules(&tree.body, include_fs, &referenced);
-    module_objects.extend(default_imports_used_as_objects(&tree.body, &exported));
+    module_objects.extend(imports_used_as_objects(&tree.body, &exported));
     let direct_call_only = direct_call_only_locals(&tree.body, &referenced);
     let mut rewrite = Rewrite {
         referenced,
@@ -461,7 +462,10 @@ fn imported_modules(
                 namespaces.insert(module.to_string());
             } else if super::parse_named_export_clause_bindings(head)
                 .iter()
-                .any(|(name, _)| name == "default")
+                .any(|(name, _)| {
+                    name == "default"
+                        || (has_core_facade(module) && !is_global_export(module, name))
+                })
             {
                 namespaces.insert(module.to_string());
             }
@@ -582,15 +586,33 @@ fn has_core_facade(module: &str) -> bool {
     matches!(module, "crypto" | "os" | "perf_hooks" | "url")
 }
 
-/// The modules whose default import is used in some form that lowering does
-/// not recognize: as a value (`sign(crypto)`), for a member that is not
-/// called (`const f = url.parse`), or for a member it does not know
-/// (`new url.URL(...)`).
-fn default_imports_used_as_objects(
+/// Whether lowering recognizes this use of a named import of `module`: a
+/// call (`createHash('md5')`, with its arguments) or a read (`EOL`).
+fn recognizes_named_use(module: &str, name: &str, call: Option<&[Expression]>) -> bool {
+    match (module, call) {
+        ("crypto", Some(arguments)) => {
+            super::crypto_method_call_capability(name, arguments).is_some()
+        }
+        ("crypto", None) => name == "constants",
+        ("os", Some(_)) => super::os_method_capability(name).is_some(),
+        ("os", None) => super::os_property_read_lowering(name).is_some(),
+        // The only destructured binding of the url facade.
+        ("url", Some(_)) => name == "fileURLToPath",
+        _ => false,
+    }
+}
+
+/// The modules with an import that is used in some form that lowering does
+/// not recognize: as a value (`sign(crypto)`, `typeof createHash`), for a
+/// member that is not called (`const f = url.parse`), or for a member it does
+/// not know (`new url.URL(...)`).
+fn imports_used_as_objects(
     statements: &[Statement],
     exported: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    let mut locals = BTreeMap::new();
+    // Each import: its module, and the export it names unless that is the
+    // module itself.
+    let mut locals = BTreeMap::<String, (&str, Option<&str>)>::new();
     for statement in statements {
         let (Statement::Import(import), Some(module)) =
             (statement, rewritten_module(statement, false, None))
@@ -604,7 +626,7 @@ fn default_imports_used_as_objects(
             ImportClause::Default { local: default }
             | ImportClause::DefaultAndNamed { default, .. }
             | ImportClause::DefaultAndNamespace { default, .. } => {
-                locals.insert(default.clone(), module.to_string());
+                locals.insert(default.clone(), (module, None));
             }
             _ => {}
         }
@@ -612,8 +634,10 @@ fn default_imports_used_as_objects(
         | ImportClause::DefaultAndNamed { specifiers, .. } = &import.clause
         {
             for specifier in specifiers {
-                if specifier.import_name == "default" {
-                    locals.insert(specifier.local_name.clone(), module.to_string());
+                let name = specifier.import_name.as_str();
+                if !is_global_export(module, name) {
+                    let export = (name != "default").then_some(name);
+                    locals.insert(specifier.local_name.clone(), (module, export));
                 }
             }
         }
@@ -622,10 +646,17 @@ fn default_imports_used_as_objects(
         return BTreeSet::new();
     }
     let escaped = escaped_names(statements, &|expression| {
-        let (member, called) = match expression {
-            Expression::Call { callee, .. } => (callee.as_ref(), true),
-            _ => (expression, false),
+        let (member, call) = match expression {
+            Expression::Call {
+                callee, arguments, ..
+            } => (callee.as_ref(), Some(arguments.as_slice())),
+            _ => (expression, None),
         };
+        if let Expression::Identifier(local) = member {
+            let (module, export) = locals.get(local)?;
+            return recognizes_named_use(module, (*export)?, call).then_some(local.as_str());
+        }
+        let called = call.is_some();
         let Expression::Member { object, .. } = member else {
             return None;
         };
@@ -633,7 +664,13 @@ fn default_imports_used_as_objects(
             return None;
         };
         let name = super::module_alias_member_name(member, local)?;
-        let recognized = match locals.get(local)?.as_str() {
+        let (module, export) = locals.get(local)?;
+        if let Some(export) = export {
+            // `constants.signals`: a read of the import, then of the result.
+            return (!called && recognizes_named_use(module, export, None))
+                .then_some(local.as_str());
+        }
+        let recognized = match *module {
             "crypto" => super::is_crypto_alias_usage(expression, local),
             "os" if called => super::os_method_capability(name).is_some(),
             "os" => super::os_property_read_lowering(name).is_some(),
@@ -645,7 +682,7 @@ fn default_imports_used_as_objects(
     locals
         .into_iter()
         .filter(|(local, _)| escaped.contains(local) || exported.contains(local))
-        .map(|(_, module)| module)
+        .map(|(_, (module, _))| module.to_string())
         .collect()
 }
 

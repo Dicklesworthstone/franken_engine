@@ -42,6 +42,53 @@ fn elisions_are_not_own_properties() {
     );
 }
 
+/// A literal with a spread is built one element at a time. Its holes were
+/// `undefined` elements. Node v26.15.1 and Bun give these values.
+#[test]
+fn holes_next_to_a_spread_are_not_own_properties() {
+    check(
+        "var k = function (a) { return Object.keys(a).join('.') + '/' + a.length; }; var x = [7, 8]; \
+         [k([, 1, ...x]), k([...x, , 2]), k([...x, ,]), k([, ...[]]), k([, , ...x, , , 3, , ...x, ,]), \
+         k([...[1, , 3]]), k([[, ...x], , ...[[, 1]]][0])].join(' ')",
+        "1.2.3/4 0.1.3/4 0.1/3 /1 2.3.6.8.9/11 0.1.2/3 1.2/3",
+    );
+    // The holes belong to one evaluation of the literal, also when an element
+    // evaluates the same literal again or throws on the way.
+    check(
+        "var f = function (n) { return n ? [n, , f(n - 1), ...'a', ,] : [, ...'b']; }; \
+         var a = f(2), s = []; while (a) { s.push(Object.keys(a).join('.') + '/' + a.length); a = a[2]; } \
+         var g = function* () { return [, yield 1, , ...(yield 2), ,]; }; \
+         var i = g(), j = g(); i.next(); j.next(); i.next(5); j.next(6); \
+         var p = i.next('xy').value, q = j.next('').value; \
+         s.push(Object.keys(p).join('.') + '/' + p.length + p[1], Object.keys(q).join('.') + '/' + q.length + q[1]); \
+         s.join(' ')",
+        "0.2.3/5 0.2.3/5 1/2 1.3.4/65 1/46",
+    );
+    // `length` is the literal's own, whatever the prototype says.
+    check(
+        "Object.defineProperty(Array.prototype, '1', { set: function () { throw 1; }, configurable: true }); \
+         var r = [0, , ...[2]]; delete Array.prototype[1]; Object.keys(r).join('.') + '/' + r.length",
+        "0.2/3",
+    );
+}
+
+/// Past 64 entries a literal is built one element at a time. One with a hole
+/// kept a register per element, so 5,000 of them passed the memory limit.
+#[test]
+fn a_large_literal_may_have_holes() {
+    let entries = (0..5_000)
+        .map(|n| format!("i+{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    check(
+        &format!(
+            "var f = function (i) {{ return [{entries}, , 1, , ,]; }}; var a = f(1); \
+             [a.length, a[4999], 5000 in a, a[5001], 5002 in a, 5003 in a].join()"
+        ),
+        "5004,5000,false,1,false,false",
+    );
+}
+
 #[test]
 fn callbacks_skip_holes_and_reads_see_the_prototype() {
     check(

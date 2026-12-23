@@ -17912,6 +17912,7 @@ fn check_global_object_assignment_pattern(
 /// Append each expression to the array already on the stack. A staged
 /// argument list can start with a receiver, while an array literal starts
 /// empty. Neither form needs to copy the syntax tree or replay an iterator.
+/// An elision is a hole: it moves `length` and defines no property.
 fn lower_incremental_array_elements_to_ir1<'a>(
     elements: impl Iterator<Item = Option<&'a Expression>>,
     ctx: ExpressionLowerCtx<'_>,
@@ -17925,15 +17926,51 @@ fn lower_incremental_array_elements_to_ir1<'a>(
         label_counter,
         span_table,
     } = ctx;
-    for element in elements {
+    let mut elements = elements.peekable();
+    let mut array_with_holes = None;
+    while let Some(element) = elements.next() {
         let (expr, append) = match element {
             Some(Expression::SpreadElement(inner)) => (inner.as_ref(), Ir1Op::SpreadIntoArray),
             Some(expr) => (expr, Ir1Op::ArrayPush),
             None => {
-                ops.push(Ir1Op::LoadLiteral {
-                    value: Ir1Literal::Undefined,
+                let mut holes = 1_i64;
+                while elements.next_if(Option::is_none).is_some() {
+                    holes += 1;
+                }
+                // The array has to stay on the stack, so its `length` is
+                // reached through one temporary for the whole literal.
+                let binding_id = if let Some(binding_id) = array_with_holes {
+                    binding_id
+                } else {
+                    let binding_id = alloc_internal_binding(
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        "array_holes",
+                    )?;
+                    ops.push(Ir1Op::InitializeBinding { binding_id });
+                    ops.push(Ir1Op::Discard);
+                    ops.push(Ir1Op::LoadBinding { binding_id });
+                    array_with_holes = Some(binding_id);
+                    binding_id
+                };
+                ops.push(Ir1Op::LoadBinding { binding_id });
+                ops.push(Ir1Op::LoadBinding { binding_id });
+                ops.push(Ir1Op::GetProperty {
+                    key: Ir1PropertyKey::Static("length".into()),
                 });
-                ops.push(Ir1Op::ArrayPush);
+                ops.push(Ir1Op::LoadLiteral {
+                    value: Ir1Literal::Integer(holes),
+                });
+                ops.push(Ir1Op::BinaryOp {
+                    operator: BinaryOperator::Add,
+                });
+                ops.push(Ir1Op::SetProperty {
+                    key: Ir1PropertyKey::Static("length".into()),
+                    strict: true,
+                });
+                ops.push(Ir1Op::Discard);
                 continue;
             }
         };
@@ -23408,15 +23445,14 @@ fn lower_expression_to_ir1_inner(
             // register until NewArray, so a data-table literal with hundreds
             // of elements overflowed the frame. Past a size, build it
             // incrementally; ArrayPush lowering reuses each element's
-            // registers. Literals with holes keep the batch path, which makes
-            // them holes.
-            let large_without_holes =
-                elements.len() > MAX_BATCH_LITERAL_ENTRIES && elements.iter().all(Option::is_some);
+            // registers.
+            let large = elements.len() > MAX_BATCH_LITERAL_ENTRIES;
 
-            if has_spread || large_without_holes {
-                // With spreads, use incremental approach:
+            if has_spread || large {
+                // Incremental approach:
                 // 1. Create empty array
-                // 2. For each element: ArrayPush or SpreadIntoArray
+                // 2. For each element: ArrayPush or SpreadIntoArray, or a
+                //    longer `length` for holes
                 ops.push(Ir1Op::NewArray { count: 0 });
                 lower_incremental_array_elements_to_ir1(
                     elements.iter().map(Option::as_ref),

@@ -313,15 +313,86 @@ impl Plan {
 
 // Prefix offsets make every intermediate string in a surviving register
 // reconstructible from the last input, even when the argument is a copy.
-struct Subject {
+struct Subject<'a> {
+    pieces: &'a [Input],
     bytes: [u8; TEXT_BYTES],
-    ends: [u8; MAX_STEPS],
+    offsets: [u8; MAX_STEPS + 1],
+    counters: u32,
+    residues: u32,
 }
 
-impl Subject {
-    fn render(&mut self, frame: &[Value], pieces: &[Input], i: i64, size: usize) -> Option<&str> {
-        let mut len = 0;
+impl<'a> Subject<'a> {
+    fn new(pieces: &'a [Input]) -> Self {
+        let mut counters = 0;
+        let mut residues = 0;
         for (index, piece) in pieces.iter().enumerate() {
+            match piece {
+                Input::Counter => counters |= 1 << index,
+                Input::Residue(_) => residues |= 1 << index,
+                _ => {}
+            }
+        }
+        Self {
+            pieces,
+            bytes: [0; TEXT_BYTES],
+            offsets: [0; MAX_STEPS + 1],
+            counters,
+            residues,
+        }
+    }
+
+    fn replace(&mut self, index: usize, digits: &[u8]) -> Option<()> {
+        let start = usize::from(self.offsets[index]);
+        let end = usize::from(self.offsets[index + 1]);
+        let field = &mut self.bytes[start..end];
+        if field.len() != digits.len() {
+            return None;
+        }
+        field.copy_from_slice(digits);
+        Some(())
+    }
+
+    // One subject belongs to one plan. Its text and fixed numbers come
+    // from unwritten registers. Reuse those bytes while every changing
+    // field still fits its original span, including on a descending loop
+    // or when restoring the last input before a change in match outcome.
+    fn refresh(&mut self, i: i64) -> Option<usize> {
+        let len = self.offsets[self.pieces.len()];
+        if len == 0 {
+            return None;
+        }
+        let mut counters = self.counters;
+        if counters != 0 {
+            let mut decimal = [0; 24];
+            let digits = format_i64_bytes(i, &mut decimal);
+            while counters != 0 {
+                self.replace(counters.trailing_zeros() as usize, digits)?;
+                counters &= counters - 1;
+            }
+        }
+        let mut residues = self.residues;
+        while residues != 0 {
+            let index = residues.trailing_zeros() as usize;
+            let n = self.pieces[index].number(i)?;
+            self.replace(index, format_i64_bytes(n, &mut [0; 24]))?;
+            residues &= residues - 1;
+        }
+        Some(usize::from(len))
+    }
+
+    fn render(&mut self, frame: &[Value], i: i64, size: usize) -> Option<&str> {
+        let len = self.refresh(i).or_else(|| self.rebuild(frame, i))?;
+        if len > size {
+            return None;
+        }
+        std::str::from_utf8(&self.bytes[..len]).ok()
+    }
+
+    // A width change shifts all later fields. Rebuild the entire subject
+    // so no partial refresh can reach either the matcher or a live register.
+    fn rebuild(&mut self, frame: &[Value], i: i64) -> Option<usize> {
+        let mut len = 0;
+        for (index, piece) in self.pieces.iter().enumerate() {
             let mut decimal = [0; 24];
             let bytes = if let Input::Text(src) = piece {
                 let Value::Str(s) = &frame[usize::from(*src)] else {
@@ -334,16 +405,16 @@ impl Subject {
             let next = len + bytes.len();
             self.bytes.get_mut(len..next)?.copy_from_slice(bytes);
             len = next;
-            self.ends[index] = len as u8;
+            self.offsets[index + 1] = len as u8;
         }
-        if len > size {
-            return None;
-        }
-        std::str::from_utf8(&self.bytes[..len]).ok()
+        Some(len)
     }
 
     fn string(&self, end: usize) -> Option<JsString> {
-        let size = usize::from(*self.ends.get(end.checked_sub(1)?)?);
+        if end == 0 {
+            return None;
+        }
+        let size = usize::from(*self.offsets.get(end)?);
         Some(JsString::from_well_formed_ascii(
             std::str::from_utf8(&self.bytes[..size]).ok()?,
         ))
@@ -499,11 +570,7 @@ fn run(
     if limit < MIN_TRIPS || start < 0 || start + stride * (limit as i64 - 1) < 0 {
         return None;
     }
-    let mut subject = Subject {
-        bytes: [0; TEXT_BYTES],
-        ends: [0; MAX_STEPS],
-    };
-    let pieces = &plan.pieces[..plan.count];
+    let mut subject = Subject::new(&plan.pieces[..plan.count]);
     let mut span = None;
     let mut poll = window.first_interval;
     let mut count = limit;
@@ -518,7 +585,7 @@ fn run(
             poll = poll.saturating_add(window.interval);
         }
         let i = start + stride * trip as i64;
-        let text = subject.render(p.frame, pieces, i, core.config.max_string_size)?;
+        let text = subject.render(p.frame, i, core.config.max_string_size)?;
         if text_slot.is_some() && text.len() <= 6 {
             return None;
         }
@@ -528,7 +595,7 @@ fn run(
                 return None;
             }
             count = trip;
-            subject.render(p.frame, pieces, i - stride, core.config.max_string_size)?;
+            subject.render(p.frame, i - stride, core.config.max_string_size)?;
             break;
         }
         span = current;
@@ -686,4 +753,61 @@ fn run(
         written_oids,
         written_oid_len: usize::from(named.is_some()),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Input, JsString, Subject, TEXT_BYTES, Value};
+
+    #[test]
+    fn regexp_subject_rebuilds_every_prefix_when_a_decimal_span_changes() {
+        let frame = [Value::Str(JsString::from("item"))];
+        let pieces = [
+            Input::Counter,
+            Input::Text(0),
+            Input::Counter,
+            Input::Residue(13),
+            Input::Fixed(-42),
+            Input::Residue(101),
+        ];
+        let mut subject = Subject::new(&pieces);
+        for i in (0..=1025).chain((0..1025).rev()) {
+            let parts = [
+                i.to_string(),
+                "item".to_owned(),
+                i.to_string(),
+                (i % 13).to_string(),
+                "-42".to_owned(),
+                (i % 101).to_string(),
+            ];
+            let text = parts.concat();
+            assert_eq!(subject.render(&frame, i, text.len()), Some(text.as_str()));
+            for end in 1..=parts.len() {
+                let expected = parts[..end].concat();
+                assert_eq!(
+                    subject.string(end).unwrap().as_str(),
+                    Some(expected.as_str())
+                );
+            }
+            assert_eq!(subject.render(&frame, i, text.len() - 1), None);
+        }
+    }
+
+    #[test]
+    fn regexp_subject_refreshes_the_last_field_and_declines_overflow() {
+        let mut pieces = [Input::Fixed(10); super::MAX_STEPS];
+        *pieces.last_mut().unwrap() = Input::Counter;
+        let mut subject = Subject::new(&pieces);
+        let prefix = "10".repeat(pieces.len() - 1);
+        assert_eq!(
+            subject.render(&[], 98, TEXT_BYTES),
+            Some(format!("{prefix}98").as_str())
+        );
+        assert_eq!(subject.refresh(99), Some(TEXT_BYTES));
+        assert_eq!(
+            subject.string(pieces.len()).unwrap().as_str(),
+            Some(format!("{prefix}99").as_str())
+        );
+        assert_eq!(subject.render(&[], 100, usize::MAX), None);
+    }
 }

@@ -117,6 +117,35 @@ fn node22_does_not_link_the_modern_consumer_export() {
 }
 
 #[test]
+fn an_export_that_only_newer_releases_have_is_linked_by_release() {
+    for (program, name) in [
+        (
+            "import {text, bytes} from 'stream/consumers'; console.log(typeof text, typeof bytes);",
+            "bytes",
+        ),
+        (
+            "import {isDate, isFloat16Array} from 'util/types'; \
+             console.log(typeof isDate, typeof isFloat16Array);",
+            "isFloat16Array",
+        ),
+        (
+            "export {isFloat16Array as x} from 'util/types'; console.log('function function');",
+            "isFloat16Array",
+        ),
+    ] {
+        assert_execution(
+            program.into(),
+            true,
+            NodeBuiltinTarget::Node22,
+            Err(&format!("does not provide an export named '{name}'")),
+        );
+        for release in [NodeBuiltinTarget::Node24, NodeBuiltinTarget::Node26] {
+            assert_execution(program.into(), true, release, Ok("function function"));
+        }
+    }
+}
+
+#[test]
 fn consumer_bytes_selects_the_recorded_surface_and_keeps_view_bounds() {
     for (esm, header) in [
         (

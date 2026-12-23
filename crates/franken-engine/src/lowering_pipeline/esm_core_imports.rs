@@ -106,14 +106,78 @@ fn is_fs_or_promises_module(module: &str) -> bool {
     matches!(module, "fs" | "fs/promises")
 }
 
-/// The module a core module specifier names, without `node:`, when the
-/// rewrite handles it.
-fn handled_module(specifier: &str, include_fs: bool) -> Option<&str> {
-    let module = specifier.strip_prefix("node:").unwrap_or(specifier);
-    (FACADE_MODULES.contains(&module)
-        || GLOBAL_EXPORTS.iter().any(|(name, _)| *name == module)
-        || (include_fs && is_fs_or_promises_module(module)))
-    .then_some(module)
+/// Which core modules the rewrite handles in one program.
+struct Handled {
+    fs: bool,
+    /// The modules that some import leaves to the linker. The linker has a
+    /// copy of its own, so all imports of such a module stay with it, and the
+    /// program sees one module and not two.
+    linked: BTreeSet<String>,
+}
+
+impl Handled {
+    fn of(body: &[Statement], fs: bool) -> Self {
+        let mut handled = Self {
+            fs,
+            linked: BTreeSet::new(),
+        };
+        let linked = body
+            .iter()
+            .filter_map(|statement| handled.left_to_linker(statement))
+            .map(str::to_string)
+            .collect();
+        handled.linked = linked;
+        handled
+    }
+
+    /// The module a core module specifier names, without `node:`, when the
+    /// rewrite handles it.
+    fn module<'a>(&self, specifier: &'a str) -> Option<&'a str> {
+        let module = specifier.strip_prefix("node:").unwrap_or(specifier);
+        ((FACADE_MODULES.contains(&module)
+            || GLOBAL_EXPORTS.iter().any(|(name, _)| *name == module)
+            || (self.fs && is_fs_or_promises_module(module)))
+            && !self.linked.contains(module))
+        .then_some(module)
+    }
+
+    /// The module from which `statement` takes a name that only the linker
+    /// can judge.
+    fn left_to_linker<'a>(&self, statement: &'a Statement) -> Option<&'a str> {
+        let (source, names) = match statement {
+            Statement::Import(import) => {
+                let names = match &import.clause {
+                    ImportClause::Named { specifiers }
+                    | ImportClause::DefaultAndNamed { specifiers, .. } => specifiers
+                        .iter()
+                        .map(|specifier| specifier.import_name.clone())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (import.source.as_str()?, names)
+            }
+            Statement::Export(export) => {
+                let ExportKind::NamedClause(clause) = &export.kind else {
+                    return None;
+                };
+                let head = clause.canonical_head();
+                if !head.starts_with('{') {
+                    return None;
+                }
+                let names = super::parse_named_export_clause_bindings(head)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
+                (clause.source()?.as_str()?, names)
+            }
+            _ => return None,
+        };
+        let module = self.module(source)?;
+        names
+            .iter()
+            .any(|name| !is_published_export(module, name))
+            .then_some(module)
+    }
 }
 
 fn import_has_referenced_binding(
@@ -155,7 +219,7 @@ fn has_fs_require_call(body: &[Statement]) -> bool {
 /// The module an import of a core module names, when the rewrite handles it.
 fn rewritten_module<'a>(
     statement: &'a Statement,
-    include_fs: bool,
+    handled: &Handled,
     referenced: Option<&BTreeSet<String>>,
 ) -> Option<&'a str> {
     let Statement::Import(import) = statement else {
@@ -166,7 +230,7 @@ fn rewritten_module<'a>(
     if !import.import_attributes.is_empty() {
         return None;
     }
-    let module = handled_module(import.source.as_str()?, include_fs)?;
+    let module = handled.module(import.source.as_str()?)?;
     if is_fs_or_promises_module(module) {
         if matches!(import.clause, ImportClause::SideEffect) {
             return None;
@@ -177,27 +241,16 @@ fn rewritten_module<'a>(
             return None;
         }
     }
-    let all_published = match &import.clause {
-        ImportClause::SideEffect
-        | ImportClause::Default { .. }
-        | ImportClause::Namespace { .. }
-        | ImportClause::DefaultAndNamespace { .. } => true,
-        ImportClause::Named { specifiers } | ImportClause::DefaultAndNamed { specifiers, .. } => {
-            specifiers
-                .iter()
-                .all(|specifier| is_published_export(module, &specifier.import_name))
-        }
-    };
-    all_published.then_some(module)
+    Some(module)
 }
 
 /// `export { ... } from '<module>'` or `export * as ns from '<module>'` of a
 /// core module the rewrite handles, with that module. `export * from` is
 /// left as it is.
-fn reexported_module(
-    statement: &Statement,
-    include_fs: bool,
-) -> Option<(&ExportDeclaration, &NamedExportClause, &str)> {
+fn reexported_module<'a>(
+    statement: &'a Statement,
+    handled: &Handled,
+) -> Option<(&'a ExportDeclaration, &'a NamedExportClause, &'a str)> {
     let Statement::Export(export) = statement else {
         return None;
     };
@@ -211,27 +264,24 @@ fn reexported_module(
     if !(head.starts_with('{') || head.starts_with("* as ")) {
         return None;
     }
-    let module = handled_module(clause.source()?.as_str()?, include_fs)?;
-    if !head.starts_with("* as ")
-        && !super::parse_named_export_clause_bindings(head)
-            .into_iter()
-            .all(|(name, _)| is_published_export(module, &name))
-    {
-        return None;
-    }
+    let module = handled.module(clause.source()?.as_str()?)?;
     Some((export, clause, module))
 }
 
-fn should_rewrite_fs_imports(body: &[Statement], referenced: &BTreeSet<String>) -> bool {
+fn should_rewrite_fs_imports(
+    body: &[Statement],
+    handled: &Handled,
+    referenced: &BTreeSet<String>,
+) -> bool {
     let mut candidate_imports = Vec::new();
     let mut has_fs_reexport = false;
     for statement in body {
         if let Statement::Import(import) = statement
-            && rewritten_module(statement, true, Some(referenced))
+            && rewritten_module(statement, handled, Some(referenced))
                 .is_some_and(is_fs_or_promises_module)
         {
             candidate_imports.push(import);
-        } else if reexported_module(statement, true)
+        } else if reexported_module(statement, handled)
             .is_some_and(|(_, _, module)| is_fs_or_promises_module(module))
         {
             has_fs_reexport = true;
@@ -257,13 +307,21 @@ fn is_global_export(module: &str, name: &str) -> bool {
         .any(|(owner, names)| *owner == module && names.contains(&name))
 }
 
+/// Whether every supported release of Node exports `name`. The release is not
+/// known here, so an import of a newer name stays for the linker, which knows
+/// it and refuses the program as Node does.
 fn is_published_export(module: &str, name: &str) -> bool {
+    use crate::baseline_interpreter::InterpreterCore;
+    use crate::runtime_config::NodeBuiltinTarget::{Node22, Node24, Node26};
+
     if name == "default" || is_global_export(module, name) {
         return true;
     }
     crate::module_resolver::NativeBuiltinModule::from_specifier(module).is_some_and(|native| {
-        crate::baseline_interpreter::InterpreterCore::native_builtin_export_names(native)
-            .contains(&name)
+        InterpreterCore::native_builtin_export_names(native).contains(&name)
+            && [Node22, Node24, Node26]
+                .into_iter()
+                .all(|release| InterpreterCore::release_exports(release, native, name))
     })
 }
 
@@ -305,9 +363,10 @@ pub(super) fn rewrite_core_module_imports_with_fs(
     if tree.body.iter().any(has_private_package_import) {
         return None;
     }
+    let mut handled = Handled::of(&tree.body, allow_fs_module_object);
     if !tree.body.iter().any(|statement| {
-        rewritten_module(statement, allow_fs_module_object, None).is_some()
-            || reexported_module(statement, allow_fs_module_object).is_some()
+        rewritten_module(statement, &handled, None).is_some()
+            || reexported_module(statement, &handled).is_some()
     }) {
         return None;
     }
@@ -329,18 +388,17 @@ pub(super) fn rewrite_core_module_imports_with_fs(
         return None;
     }
     let (referenced, exported) = referenced_names(&tree.body);
-    let include_fs = allow_fs_module_object
+    handled.fs = allow_fs_module_object
         && !super::util_module::mutates_global_require(tree)
-        && should_rewrite_fs_imports(&tree.body, &referenced);
+        && should_rewrite_fs_imports(&tree.body, &handled, &referenced);
     if !tree.body.iter().any(|statement| {
-        rewritten_module(statement, include_fs, Some(&referenced)).is_some()
-            || reexported_module(statement, include_fs).is_some()
+        rewritten_module(statement, &handled, Some(&referenced)).is_some()
+            || reexported_module(statement, &handled).is_some()
     }) {
         return None;
     }
-    let (aliased_modules, mut module_objects) =
-        imported_modules(&tree.body, include_fs, &referenced);
-    module_objects.extend(imports_used_as_objects(&tree.body, &exported));
+    let (aliased_modules, mut module_objects) = imported_modules(&tree.body, &handled, &referenced);
+    module_objects.extend(imports_used_as_objects(&tree.body, &handled, &exported));
     let direct_call_only = direct_call_only_locals(&tree.body, &referenced);
     let mut rewrite = Rewrite {
         referenced,
@@ -355,10 +413,10 @@ pub(super) fn rewrite_core_module_imports_with_fs(
     };
     let mut rest = Vec::with_capacity(tree.body.len());
     for statement in &tree.body {
-        let matched = rewritten_module(statement, include_fs, Some(&rewrite.referenced));
+        let matched = rewritten_module(statement, &handled, Some(&rewrite.referenced));
         if let (Statement::Import(import), Some(module)) = (statement, matched) {
             rewrite.import(import, module);
-        } else if let Some((export, clause, module)) = reexported_module(statement, include_fs) {
+        } else if let Some((export, clause, module)) = reexported_module(statement, &handled) {
             rest.push(rewrite.reexport(export, clause, module));
         } else {
             rest.push(statement.clone());
@@ -421,7 +479,7 @@ fn referenced_names(statements: &[Statement]) -> (BTreeSet<String>, BTreeSet<Str
 
 fn imported_modules(
     statements: &[Statement],
-    include_fs: bool,
+    handled: &Handled,
     referenced: &BTreeSet<String>,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut modules = BTreeSet::new();
@@ -429,7 +487,7 @@ fn imported_modules(
     for statement in statements {
         if let (Statement::Import(import), Some(module)) = (
             statement,
-            rewritten_module(statement, include_fs, Some(referenced)),
+            rewritten_module(statement, handled, Some(referenced)),
         ) {
             if let ImportClause::Namespace { local }
             | ImportClause::DefaultAndNamespace {
@@ -455,7 +513,7 @@ fn imported_modules(
                 }
                 _ => {}
             }
-        } else if let Some((_, clause, module)) = reexported_module(statement, include_fs) {
+        } else if let Some((_, clause, module)) = reexported_module(statement, handled) {
             let head = clause.canonical_head();
             if head.starts_with("* as ") {
                 modules.insert(module.to_string());
@@ -608,6 +666,7 @@ fn recognizes_named_use(module: &str, name: &str, call: Option<&[Expression]>) -
 /// not know (`new url.URL(...)`).
 fn imports_used_as_objects(
     statements: &[Statement],
+    handled: &Handled,
     exported: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     // Each import: its module, and the export it names unless that is the
@@ -615,7 +674,7 @@ fn imports_used_as_objects(
     let mut locals = BTreeMap::<String, (&str, Option<&str>)>::new();
     for statement in statements {
         let (Statement::Import(import), Some(module)) =
-            (statement, rewritten_module(statement, false, None))
+            (statement, rewritten_module(statement, handled, None))
         else {
             continue;
         };

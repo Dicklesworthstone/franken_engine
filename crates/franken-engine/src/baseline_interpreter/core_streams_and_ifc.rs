@@ -16730,14 +16730,21 @@ impl InterpreterCore {
         native: NativeBuiltinModule,
     ) -> Vec<&'static str> {
         let mut names = Self::native_builtin_export_names(native);
-        if native == NativeBuiltinModule::UtilTypes && !self.config.node_builtins.has_binary16() {
-            names.retain(|name| *name != "isFloat16Array");
-        }
-        if native == NativeBuiltinModule::StreamConsumers && self.config.node_builtins.major() < 24
-        {
-            names.retain(|name| *name != "bytes");
-        }
+        names.retain(|name| Self::release_exports(self.config.node_builtins, native, name));
         names
+    }
+
+    /// Whether this release of Node has an export that a newer one has.
+    pub(crate) fn release_exports(
+        release: NodeBuiltinTarget,
+        native: NativeBuiltinModule,
+        name: &str,
+    ) -> bool {
+        match (native, name) {
+            (NativeBuiltinModule::UtilTypes, "isFloat16Array") => release.has_binary16(),
+            (NativeBuiltinModule::StreamConsumers, "bytes") => release.major() >= 24,
+            _ => true,
+        }
     }
 
     /// Keep named exports tied to the engine's supported provider surface.

@@ -200,6 +200,8 @@ fn frankenctl_run_executes_optional_member_and_computed_member_sources() {
                     .expect("source path should be valid utf8"),
                 "--extension-id",
                 &format!("ext-{specimen_id}"),
+                "--goal",
+                "script",
                 "--out",
                 report_path
                     .to_str()

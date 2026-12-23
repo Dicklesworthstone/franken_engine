@@ -1434,6 +1434,8 @@ fn cli_strict_replay_reproduces_mid_execution_containment_and_latency_export() {
             run_js.to_str().unwrap(),
             "--extension-id",
             "cli-latency-check",
+            "--goal",
+            "script",
             "--emit-guardplane-latency",
             latency_json.to_str().unwrap(),
             "--out",

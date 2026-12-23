@@ -1769,6 +1769,8 @@ fn bd_8yhg4_frankenctl_run_writes_exact_evidence_chain_report() {
                 .expect("source path should be valid utf8"),
             "--extension-id",
             "ext-cli-run",
+            "--goal",
+            "script",
             "--out",
             report_path
                 .to_str()
@@ -2420,6 +2422,8 @@ fn frankenctl_run_preserves_exception_completion_values() {
                     .expect("source path should be valid utf8"),
                 "--extension-id",
                 &format!("ext-cli-{specimen_id}"),
+                "--goal",
+                "script",
                 "--out",
                 report_path
                     .to_str()

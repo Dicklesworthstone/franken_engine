@@ -2231,6 +2231,8 @@ impl BuiltinRewriter {
                     | PureModule::Stream
                     | PureModule::StreamConsumers
                     | PureModule::WebStreams
+                    | PureModule::Tty
+                    | PureModule::Punycode
             )
         {
             return None;

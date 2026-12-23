@@ -133,8 +133,8 @@ fn commonjs_entry_requires_sibling_files_and_replays_strictly_bd_rff5g() {
     );
 }
 
-/// Without `--goal commonjs` the entry stays a script: `require` is an
-/// ambient identifier and a relative require is refused at lowering.
+/// Under `--goal script`, `require` is an ambient identifier and a relative
+/// require is refused at lowering.
 #[test]
 fn script_goal_still_refuses_relative_require_bd_rff5g() {
     let root = temp_dir("fe_run_cjs_script");
@@ -145,6 +145,8 @@ fn script_goal_still_refuses_relative_require_bd_rff5g() {
         utf8(&root.join("app.js")),
         "--extension-id",
         "cjs-ext",
+        "--goal",
+        "script",
     ]);
     assert!(
         !output.status.success(),

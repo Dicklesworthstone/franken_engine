@@ -232,8 +232,14 @@ pub fn diagnostic_corpus() -> Vec<CorpusSpecimen> {
             ts_source: "namespace Util {\n  export const VERSION = \"1.0\";\n}".to_string(),
             expected_outcome: ExpectedOutcome::LoweredToEs2020,
             expected_absent_patterns: vec!["namespace Util".to_string()],
-            expected_present_patterns: vec!["const Util".to_string(), "ns.VERSION".to_string()],
-            description: "Namespace declaration lowered to IIFE with member exports".to_string(),
+            expected_present_patterns: vec![
+                "var Util;".to_string(),
+                "(function (__franken_namespace_0) {".to_string(),
+                "__franken_namespace_0.VERSION = \"1.0\";".to_string(),
+                "(Util || (Util = {}));".to_string(),
+            ],
+            description: "Namespace declaration lowered to TypeScript's namespace object form"
+                .to_string(),
         },
         CorpusSpecimen {
             specimen_id: "parameter_property".to_string(),

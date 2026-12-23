@@ -531,16 +531,13 @@ pub fn hostcall_registry_row(tag: &str) -> Option<HostcallRegistryRow<'_>> {
             HostcallDispatchBinding::ClientRequest,
         ),
         // `get` ends the request at once but returns the same local handle.
-        // What the network answers is labelled where it is delivered.
+        // What the network answers is labelled where it is delivered. A server
+        // listens inside the program only: what reaches it is labelled as the
+        // program sent it.
         "builtin:HttpRequest" | "builtin:HttpsRequest" | "builtin:HttpGet"
-        | "builtin:HttpsGet" => (
+        | "builtin:HttpsGet" | "builtin:HttpCreateServer" => (
             Some(RuntimeCapability::NetworkEgress),
             HostcallResultContract::JoinInputs,
-            HostcallDispatchBinding::Builtin,
-        ),
-        "builtin:HttpCreateServer" => (
-            Some(RuntimeCapability::NetworkEgress),
-            result_contract_for_authority(RuntimeCapability::NetworkEgress),
             HostcallDispatchBinding::Builtin,
         ),
         "fs:read"
@@ -2559,6 +2556,7 @@ mod tests {
             "builtin:HttpsRequest",
             "builtin:HttpGet",
             "builtin:HttpsGet",
+            "builtin:HttpCreateServer",
         ] {
             assert_eq!(
                 RuntimeCapability::from_tag_str(tag),

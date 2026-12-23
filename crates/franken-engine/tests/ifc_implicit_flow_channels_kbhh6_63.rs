@@ -836,13 +836,25 @@ fn a_public_program_may_send_more_than_one_request() {
             format!("{a}.then(() => 0); setTimeout(() => send(1), 5);"),
             2,
         ),
+        // The handler gets the answer as an object with its label, so adding a
+        // listener to it still counts as steered. Two requests are the aim.
         (
             "a listener that returns part of an answer",
             "let text = ''; \
              http.get('http://127.0.0.1:9/a', (r) => r.on('data', (d) => (text += d))); \
              setTimeout(() => send(1), 5);"
                 .to_string(),
-            2,
+            1,
+        ),
+        (
+            "a request after a server in the program has answered",
+            "const s = http.createServer((q, r) => { r.end('hi'); }); \
+             s.listen(0, '127.0.0.1', () => { \
+             http.get({ host: '127.0.0.1', port: s.address().port }, (r) => { \
+             let text = ''; r.on('data', (d) => { text += d; }); \
+             r.on('end', () => { s.close(); if (text === 'hi') send(1); }); }); });"
+                .to_string(),
+            1,
         ),
         (
             "a handler on a protected read",

@@ -9647,6 +9647,10 @@ pub(super) enum FlowValueShape {
     /// Only while the global surface is pristine. The Error constructor's
     /// finite exception contract also requires primitive arguments.
     NativeErrorConstructor,
+    /// Only while the global surface is pristine. `new ArrayBuffer(4)` or
+    /// `new Uint8Array(view)` over closed data runs no guest code, so it can
+    /// throw only the engine's own errors and returns closed bytes.
+    NativeBinaryConstructor,
     /// A pristine String, Number, Boolean or Symbol called as a function
     /// produces a primitive. Its argument can still run coercion hooks.
     PrimitiveConversion,
@@ -9748,6 +9752,7 @@ pub(super) fn invalidate_nonprimitive_flow_shapes(values: &mut [FlowValue]) {
                 | FlowValueShape::ArrayIsArrayFunction
                 | FlowValueShape::FunctionConstructor
                 | FlowValueShape::NativeErrorConstructor
+                | FlowValueShape::NativeBinaryConstructor
                 | FlowValueShape::PrimitiveConversion
                 | FlowValueShape::BufferConstructor
                 | FlowValueShape::BufferStaticFactoryMethod(_)
@@ -9778,6 +9783,25 @@ pub(super) fn invalidate_nonprimitive_flow_shapes(values: &mut [FlowValue]) {
     }
 }
 
+fn is_native_binary_constructor(name: &str) -> bool {
+    matches!(
+        name,
+        "ArrayBuffer"
+            | "DataView"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "Int8Array"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+    )
+}
+
 /// Whether the nonprimitive sweep resets a binding holding `shape` to
 /// `Unknown` (an `Unknown` shape stays as it is).
 pub(super) fn nonprimitive_binding_sweep_resets(shape: FlowValueShape) -> bool {
@@ -9789,6 +9813,7 @@ pub(super) fn nonprimitive_binding_sweep_resets(shape: FlowValueShape) -> bool {
             | FlowValueShape::ArrayIsArrayFunction
             | FlowValueShape::FunctionConstructor
             | FlowValueShape::NativeErrorConstructor
+            | FlowValueShape::NativeBinaryConstructor
             | FlowValueShape::PrimitiveConversion
             | FlowValueShape::BufferConstructor
             | FlowValueShape::BufferStaticFactoryMethod(_)
@@ -12232,7 +12257,41 @@ pub(super) fn ir1_exception_flow_label(
         | Ir1Op::ResolveNameStatus { .. }
         | Ir1Op::PutName { .. }
         | Ir1Op::PutNameWithStatus { .. } => Some(Label::Internal.join(inferred_label)),
-        _ => None,
+        // What a program's own constructor throws is not counted. If it were,
+        // `throw new Error("text")` with a later `out.m = error.message` would
+        // be refused in any program that also holds a secret. The labels at
+        // run time cover it.
+        Ir1Op::Construct { .. } => None,
+        // These throw nothing a catch could learn from. No wildcard here: an
+        // operation missing above would silently leave the catch public.
+        Ir1Op::DeclareFunction { .. }
+        | Ir1Op::CreateFunction { .. }
+        | Ir1Op::LoadLiteral { .. }
+        | Ir1Op::LoadBinding { .. }
+        | Ir1Op::DeleteName { .. }
+        | Ir1Op::StoreBinding { .. }
+        | Ir1Op::InitializeBinding { .. }
+        | Ir1Op::CreatePerIterationBinding { .. }
+        | Ir1Op::Return
+        | Ir1Op::ExportBinding { .. }
+        | Ir1Op::Nop
+        | Ir1Op::Label { .. }
+        | Ir1Op::Jump { .. }
+        | Ir1Op::JumpIfFalsy { .. }
+        | Ir1Op::JumpIfFalsyConsume { .. }
+        | Ir1Op::JumpIfTruthy { .. }
+        | Ir1Op::JumpIfNullish { .. }
+        | Ir1Op::ArrayPush
+        | Ir1Op::LoadThis
+        | Ir1Op::LoadNewTarget
+        | Ir1Op::LoadSuper
+        | Ir1Op::BeginTry { .. }
+        | Ir1Op::EndTry
+        | Ir1Op::EnterFinally
+        | Ir1Op::EndFinally
+        | Ir1Op::DiscardAbruptCompletion
+        | Ir1Op::Pop
+        | Ir1Op::Discard => None,
     }
 }
 
@@ -12770,6 +12829,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     )
                 {
                     FlowValueShape::NativeErrorConstructor
+                } else if !*env.global_surface_mutated && is_native_binary_constructor(name) {
+                    FlowValueShape::NativeBinaryConstructor
                 } else if !*env.global_surface_mutated
                     && matches!(name.as_str(), "String" | "Number" | "Boolean" | "Symbol")
                 {
@@ -14337,12 +14398,17 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         all_arg_cells.extend(cells);
                     }
                 }
-                let finite_error = matches!(callee_shape, FlowValueShape::NativeErrorConstructor)
-                    && !callee_opaque
+                let finite_construction = !callee_opaque
                     && !*env.global_surface_mutated
-                    && primitive_arguments(arguments);
+                    && match callee_shape {
+                        FlowValueShape::NativeErrorConstructor => primitive_arguments(arguments),
+                        FlowValueShape::NativeBinaryConstructor => {
+                            arguments.iter().all(|value| value.shape.is_closed())
+                        }
+                        _ => false,
+                    };
                 if callee_opaque
-                    || (!finite_error
+                    || (!finite_construction
                         && !matches!(
                             callee_shape,
                             FlowValueShape::ArrayIsArrayFunction
@@ -14363,15 +14429,22 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     // Callable-only native construction rejects with an
                     // engine-owned TypeError before invoking the builtin.
                     FlowValueShape::ArrayIsArrayFunction => true,
-                    FlowValueShape::NativeErrorConstructor => finite_error,
+                    FlowValueShape::NativeErrorConstructor
+                    | FlowValueShape::NativeBinaryConstructor => finite_construction,
                     // Function source fragments cannot invoke guest coercion
-                    // when every direct argument is already primitive.
-                    FlowValueShape::FunctionConstructor => primitive_arguments(arguments),
-                    _ => false,
+                    // when every direct argument is already primitive, and an
+                    // emitter reads no option then.
+                    FlowValueShape::FunctionConstructor
+                    | FlowValueShape::EventEmitterConstructor => primitive_arguments(arguments),
+                    // A literal or an engine result is no constructor.
+                    shape => shape.is_closed(),
                 };
                 let result_shape = match callee_shape {
                     FlowValueShape::EventEmitterConstructor => FlowValueShape::EventEmitterObject,
                     FlowValueShape::FunctionConstructor => FlowValueShape::Callable,
+                    FlowValueShape::NativeBinaryConstructor if finite_construction => {
+                        FlowValueShape::ClosedResult
+                    }
                     _ => FlowValueShape::Unknown,
                 };
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);

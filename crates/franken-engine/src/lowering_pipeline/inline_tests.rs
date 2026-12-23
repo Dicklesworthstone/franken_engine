@@ -959,8 +959,8 @@ fn realm_value_authority_matches_runtime_without_claiming_lexical_shadows() {
 fn nested_projection_keeps_proof_indices_and_sibling_guards_bd_gl81a() {
     let sink = |input| {
         nested_function_with_body(vec![
-            Ir1Op::Nop,
             input,
+            Ir1Op::Nop,
             Ir1Op::HostCall {
                 capability: "net.write".to_owned(),
                 arg_count: 1,
@@ -7384,6 +7384,44 @@ fn native_binary_constructors_retain_closed_catch_provenance_bd_1by6p() {
         .expect("native binary constructor catch console flow annotation");
     assert_eq!(console_flow.data_label, Label::Internal);
     assert!(!console_flow.declassification_required);
+}
+
+#[test]
+fn constructing_binary_data_is_finite_while_nothing_can_run_guest_code() {
+    let label_of_caught = |setup: &str, construct: &str| {
+        let source = format!(
+            "const crypto = require('crypto'); const id = crypto.randomUUID(); \
+             {setup}try {{ {construct}; }} catch (error) {{ console.log(error); }}"
+        );
+        let tree = crate::parser_api_stability::parse_script(&source).expect("parse");
+        let ir1 = lower_ir0_to_ir1(&Ir0Module::from_syntax_tree(tree, "binary_catch.js"))
+            .expect("lower")
+            .module;
+        let ir2 = lower_ir1_to_ir2(&ir1).expect("flow").module;
+        ir2.ops
+            .iter()
+            .find(|op| {
+                matches!(
+                    &op.inner,
+                    Ir1Op::HostCall { capability, .. } if capability == "console:log"
+                )
+            })
+            .and_then(|op| op.flow.as_ref())
+            .expect("console flow annotation")
+            .data_label
+            .clone()
+    };
+    for (setup, construct, expected) in [
+        ("", "new ArrayBuffer(4)", Label::Internal),
+        // An object literal is no constructor: the engine says so itself.
+        ("const made = {}; ", "new made()", Label::Internal),
+    ] {
+        assert_eq!(
+            label_of_caught(setup, construct),
+            expected,
+            "{setup} {construct}"
+        );
+    }
 }
 
 #[test]

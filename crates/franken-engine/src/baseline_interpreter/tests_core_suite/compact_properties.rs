@@ -1216,6 +1216,19 @@ fn compact_array_index_loops_keep_budget_and_cancellation_boundaries() {
 
 #[test]
 fn compact_array_indices_match_real_source_effects_in_both_lanes() {
+    let specialized = |source: &str| {
+        let module = lower_symbol_source_bd_n8eta_4_2(source);
+        let plan = CompactTier1Program::compile(&module).expect("indexed source plan");
+        InterpreterCore::new(test_quickjs_config(), "compact-indexed-source")
+            .execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
+            .expect("compact indexed source")
+            .tier_i_specialized_instructions_executed
+    };
+    assert_eq!(
+        specialized("const a = [2, 3, 5]; console.log(a[2]);"),
+        specialized("const a = [2, 3, 5]; console.log(5);") + 1,
+        "the lowered numeric element read must actually use Tier I"
+    );
     let cases = [
         ("const a = [2, 3, 5]; console.log(a[2]);", "5"),
         (
@@ -1247,7 +1260,7 @@ fn compact_array_indices_match_real_source_effects_in_both_lanes() {
             "20 undefined",
         ),
     ];
-    for (case, (source, output)) in cases.into_iter().enumerate() {
+    for (source, output) in cases {
         let module = lower_symbol_source_bd_n8eta_4_2(source);
         let plan = CompactTier1Program::compile(&module).expect("indexed source plan");
         for config in [test_quickjs_config(), test_v8_config()] {
@@ -1263,12 +1276,6 @@ fn compact_array_indices_match_real_source_effects_in_both_lanes() {
                 .map(|entry| entry.message.as_str())
                 .collect();
             assert_eq!(actual_messages, vec![output], "{source}");
-            if case == 0 {
-                assert_eq!(
-                    actual.tier_i_specialized_instructions_executed, 1,
-                    "the lowered numeric element read must actually use Tier I"
-                );
-            }
             assert_execution_semantics_equal(&actual, &expected);
             assert_property_state_matches(&compact, &baseline);
         }

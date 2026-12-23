@@ -191,11 +191,12 @@ mod tests {
             "const z=require('zlib'); z['gzipSync']('x');",
             "const a=require('zlib'); const b=require('node:zlib'); b.gzipSync=f; a.gzipSync('x');",
             "const z=require('node:zlib'); console.log(z.constants===z.constants);",
-            "const z=require('zlib'); z.crc32('package');",
             "const {crc32}=require('node:zlib'); const check=crc32; check('package');",
         ] {
             let tree = parse(source);
-            let rewritten = rewrite_util_requires(&tree).unwrap().expect("zlib module");
+            let rewritten = rewrite_util_requires(&tree)
+                .unwrap()
+                .unwrap_or_else(|| panic!("no zlib module for {source}"));
             assert_eq!(
                 rewritten
                     .body
@@ -216,6 +217,7 @@ mod tests {
     fn proven_direct_calls_keep_existing_fast_path_and_dynamic_requires_keep_authority() {
         for source in [
             "const z=require('zlib'); z.gunzipSync(z.gzipSync('x'));",
+            "const z=require('zlib'); z.crc32('package');",
             "function f(require){return require('zlib');}",
             "{const require=custom;require('node:zlib');}",
             "const name='zlib'; require(name);",

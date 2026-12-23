@@ -1086,6 +1086,21 @@ mod tests {
         let buffer = core.array_buffer_id_for_object(id).unwrap();
         assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
         assert_eq!(core.binary_storage_label(id), Label::Secret);
+        core.clear_pending_hostcall_result_label();
+        let read_label = |core: &mut InterpreterCore, object, key: &str| {
+            let observation = core.begin_property_observation([]).unwrap();
+            let read = core.get_v(
+                &module,
+                &Value::Object(object),
+                &RuntimePropertyKey::String(key.into()),
+            );
+            core.finish_property_read_observation(observation, read)
+                .unwrap();
+            core.take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public)
+        };
+        let open = core.alloc_uint8_array_from_bytes(&[1, 2]).unwrap();
+        assert_eq!(read_label(&mut core, open, "length"), Label::Public);
         for (object, key) in [
             (buffer, "byteLength"),
             (id, "length"),
@@ -1096,15 +1111,8 @@ mod tests {
                 core.object_mutation_labels.get(&object),
                 Some(&Label::Secret)
             );
-            assert_eq!(
-                core.heap[object.0 as usize]
-                    .property_labels()
-                    .unwrap()
-                    .get(key),
-                Some(&Label::Secret)
-            );
+            assert_eq!(read_label(&mut core, object, key), Label::Secret, "{key}");
         }
-        core.clear_pending_hostcall_result_label();
         let dest = core.alloc_uint8_array_from_bytes(&[99; 4]).unwrap();
         let buffer = core.array_buffer_id_for_object(dest).unwrap();
         let alias = core.alloc_buffer_view_object(buffer, 1, 2).unwrap();

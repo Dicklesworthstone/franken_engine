@@ -413,7 +413,17 @@ mod tests {
         let (mut core, object, binding) = fixture();
         let before = core.estimated_memory_bytes();
         let value = Value::str("mapped strings have both a cell and an ordinary property carrier");
-        let growth = 2 * InterpreterCore::estimate_value_bytes(&value);
+        // The full walk over another core says what the write costs: the text
+        // in the cell, the text in the element, and wider element storage.
+        let growth = {
+            let (mut other, object, _) = fixture();
+            assert_eq!(other.recompute_estimated_memory_bytes(), before);
+            other
+                .set_object_property(object, "0".into(), value.clone())
+                .unwrap();
+            other.recompute_estimated_memory_bytes() - before
+        };
+        assert!(growth >= 2 * InterpreterCore::estimate_value_bytes(&value));
         core.config.max_total_memory_bytes = before + growth - 1;
         assert!(matches!(
             core.set_object_property(object, "0".into(), value.clone()),

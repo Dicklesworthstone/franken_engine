@@ -1591,19 +1591,51 @@ mod shared_binding_cell_accounting_tests_bd_sblaq {
             );
         }
 
-        let array = core
-            .alloc_array_from_values(&[Value::Int(1)])
+        let accessor = || Value::Accessor {
+            get: None,
+            set: None,
+        };
+        // Packed storage has no room for an accessor. The items come back,
+        // the array is as it was, and so is its proof.
+        let packed = core
+            .alloc_array_from_values(&[Value::Int(1), Value::Int(2)])
             .expect("array allocation");
+        let before = core.heap[packed.0 as usize].properties.clone();
         assert_eq!(
-            core.unshift_dense_array_in_place(
-                array,
-                1,
-                vec![Value::Accessor {
-                    get: None,
-                    set: None
-                }],
-            )
-            .expect("accessor unshift"),
+            core.unshift_dense_array_in_place(packed, 2, vec![accessor()])
+                .expect("accessor unshift"),
+            Err(vec![accessor()])
+        );
+        for delete_count in 0..=2 {
+            assert_eq!(
+                core.splice_dense_array_in_place(packed, 2, 0, delete_count, vec![accessor()])
+                    .expect("accessor splice"),
+                Err(vec![accessor()])
+            );
+        }
+        assert_eq!(core.heap[packed.0 as usize].properties, before);
+        assert!(
+            core.dense_array_moves_are_plain(packed, 2)
+                .expect("packed guard")
+        );
+
+        // Ordered storage holds one, so the proof must not survive it.
+        let ordered = |core: &mut InterpreterCore, values: &[Value]| {
+            let array = core
+                .alloc_array_from_values(values)
+                .expect("array allocation");
+            // A gap leaves packed storage for good.
+            for (key, value) in [("9", 0), ("length", values.len() as i64)] {
+                core.set_object_property(array, key.into(), Value::Int(value))
+                    .expect("gap and truncation");
+            }
+            assert!(core.heap[array.0 as usize].properties.is_dense_sparse());
+            array
+        };
+        let array = ordered(&mut core, &[Value::Int(1)]);
+        assert_eq!(
+            core.unshift_dense_array_in_place(array, 1, vec![accessor()])
+                .expect("accessor unshift"),
             Ok(2)
         );
         assert_eq!(
@@ -1623,22 +1655,11 @@ mod shared_binding_cell_accounting_tests_bd_sblaq {
         // Splice can introduce an accessor while growing, shrinking, or
         // replacing at equal length. None may cache the original plain proof.
         for delete_count in 0..=2 {
-            let array = core
-                .alloc_array_from_values(&[Value::Int(1), Value::Int(2)])
-                .expect("array allocation");
+            let array = ordered(&mut core, &[Value::Int(1), Value::Int(2)]);
             assert!(
-                core.splice_dense_array_in_place(
-                    array,
-                    2,
-                    0,
-                    delete_count,
-                    vec![Value::Accessor {
-                        get: None,
-                        set: None
-                    }],
-                )
-                .expect("accessor splice")
-                .is_ok()
+                core.splice_dense_array_in_place(array, 2, 0, delete_count, vec![accessor()])
+                    .expect("accessor splice")
+                    .is_ok()
             );
             let new_len = 3 - delete_count;
             assert_eq!(

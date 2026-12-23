@@ -1407,8 +1407,21 @@ impl InterpreterCore {
                 self.readable_unshift(receiver.unwrap_or(Value::Undefined), args)
             }
             BuiltinFunctionKind::StreamReadablePipe => {
-                self.readable_pipe(module, receiver.unwrap_or(Value::Undefined), args)
+                let source = receiver.unwrap_or(Value::Undefined);
+                if self.pipes_with_stream_module(&source, args)? {
+                    let arguments = self.builtin_argument_values(args)?;
+                    self.call_stream_method(module, "Stream", "pipe".into(), source, arguments)
+                } else {
+                    self.readable_pipe(module, source, args)
+                }
             }
+            BuiltinFunctionKind::StreamReadableAsyncIterator => self.call_stream_method(
+                module,
+                "Readable",
+                RuntimePropertyKey::Symbol(WellKnownSymbol::AsyncIterator.id()),
+                receiver.unwrap_or(Value::Undefined),
+                Vec::new(),
+            ),
             BuiltinFunctionKind::StreamReadableUnpipe => {
                 self.readable_unpipe(module, receiver.unwrap_or(Value::Undefined), args)
             }

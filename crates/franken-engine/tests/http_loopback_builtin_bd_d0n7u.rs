@@ -37,15 +37,18 @@ fn http_package(source: &str) -> ExtensionPackage {
 }
 
 fn eval_console(source: &str) -> String {
-    let source = source.to_string();
+    eval_package(http_package(source))
+}
+
+fn eval_package(package: ExtensionPackage) -> String {
     std::thread::Builder::new()
         .name("http-product-stack".to_string())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
             let outcome = orchestrator
-                .execute(&http_package(&source))
-                .unwrap_or_else(|error| panic!("eval failed for {source:?}: {error}"));
+                .execute(&package)
+                .unwrap_or_else(|error| panic!("eval failed for {:?}: {error}", package.source));
             outcome
                 .console_output
                 .iter()
@@ -666,4 +669,51 @@ fn http_module_provenance_and_unknown_surfaces_fail_closed() {
         "local",
         "a lexically shadowed `require` name must call the local binding without acquiring HTTP builtin provenance"
     );
+}
+
+/// The request of a loopback server is read with the functions of the `stream`
+/// module. Node prints the same lines for each program.
+#[test]
+fn a_server_can_iterate_and_pipe_its_requests() {
+    let program = |handler: &str| {
+        format!(
+            "const http = require('http');
+             const server = http.createServer({handler});
+             server.listen(0, '127.0.0.1', () => {{
+               const options = {{ host: '127.0.0.1', port: server.address().port, path: '/', method: 'POST' }};
+               const request = http.request(options, async (answer) => {{
+                 let text = '';
+                 for await (const chunk of answer) text += chunk;
+                 console.log(answer.statusCode, text);
+                 server.close();
+               }});
+               request.end('some text');
+             }});"
+        )
+    };
+    for (handler, expected) in [
+        (
+            "async (req, res) => { let n = 0; for await (const chunk of req) n += chunk.length; \
+             res.end('got ' + n); }",
+            "200 got 9",
+        ),
+        (
+            "async (req, res) => { req.setEncoding('utf8'); let t = ''; \
+             for await (const chunk of req) { await new Promise((ok) => setTimeout(ok, 5)); \
+             t += chunk.toUpperCase(); } res.end(t); }",
+            "200 SOME TEXT",
+        ),
+        ("(req, res) => { req.pipe(res); }", "200 some text"),
+        (
+            "(req, res) => { const { PassThrough } = require('stream'); \
+             req.pipe(new PassThrough()).pipe(res); }",
+            "200 some text",
+        ),
+    ] {
+        // These functions belong to the `stream` module, which calls
+        // `process.nextTick`.
+        let mut package = http_package(&program(handler));
+        package.capabilities.push("timer".to_string());
+        assert_eq!(eval_package(package), expected, "{handler}");
+    }
 }

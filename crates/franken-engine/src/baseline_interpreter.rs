@@ -110,6 +110,7 @@ mod legacy_url;
 mod module_integrity;
 mod module_linking;
 mod native_program_cache;
+mod native_readable;
 #[cfg(target_os = "linux")]
 pub(crate) use native_program_cache::PreparedModuleStore;
 mod wasm_filesystem;
@@ -4503,6 +4504,8 @@ pub enum BuiltinFunctionKind {
     PromiseTry,
     /// A shared Buffer view. Append only to preserve existing register hashes.
     BufferSubarray,
+    /// `Readable.prototype[Symbol.asyncIterator]` of a native stream.
+    StreamReadableAsyncIterator,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6103,7 +6106,8 @@ impl BuiltinFunction {
             BuiltinFunctionKind::GeneratorThrow | BuiltinFunctionKind::AsyncGeneratorThrow => {
                 "throw"
             }
-            BuiltinFunctionKind::AsyncGeneratorIteratorSelf => "@@asyncIterator",
+            BuiltinFunctionKind::AsyncGeneratorIteratorSelf
+            | BuiltinFunctionKind::StreamReadableAsyncIterator => "@@asyncIterator",
             BuiltinFunctionKind::IteratorDispose => "[Symbol.dispose]",
             BuiltinFunctionKind::AsyncIteratorDispose => "[Symbol.asyncDispose]",
             BuiltinFunctionKind::DisposableStackMethod
@@ -7101,6 +7105,7 @@ impl BuiltinFunction {
             | K::AsyncIteratorDispose
             | K::IteratorSelf
             | K::AsyncGeneratorIteratorSelf
+            | K::StreamReadableAsyncIterator
             | K::GeneratorIteratorSelf
             | K::StringIterator
             | K::PromiseFinallyValueThunk

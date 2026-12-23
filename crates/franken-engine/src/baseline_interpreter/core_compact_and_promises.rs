@@ -7278,6 +7278,16 @@ impl InterpreterCore {
                 BuiltinFunctionKind::UrlSearchParamsEntries,
             )));
         }
+        if matches!(
+            key,
+            RuntimePropertyKey::Symbol(symbol)
+                if *symbol == WellKnownSymbol::AsyncIterator.id()
+        ) && self.is_native_readable(object_id)
+        {
+            return Ok(Value::BuiltinFunction(BuiltinFunction::new_kind(
+                BuiltinFunctionKind::StreamReadableAsyncIterator,
+            )));
+        }
         // RegExp.prototype's symbol-keyed methods (ES2020 21.2.5.6-11), once
         // own and inherited properties have had their chance to shadow them.
         if let RuntimePropertyKey::Symbol(symbol) = key
@@ -8225,6 +8235,9 @@ impl InterpreterCore {
                 )),
                 ("HttpIncomingMessage", "resume") => Some(BuiltinFunction::new_kind(
                     BuiltinFunctionKind::HttpIncomingMessageResume,
+                )),
+                ("HttpIncomingMessage", "pipe") => Some(BuiltinFunction::new_kind(
+                    BuiltinFunctionKind::StreamReadablePipe,
                 )),
                 ("HttpServerResponse", "setHeader") => Some(BuiltinFunction::new_kind(
                     BuiltinFunctionKind::HttpServerResponseSetHeader,

@@ -389,7 +389,10 @@
   }
   function destroyer(stream, error) {
     if (!stream || isDestroyed(stream)) return;
-    if (!error && !isFinished(stream)) error = makeAbortError();
+    if (!stream._readableState && Array.isArray(stream.rawHeaders)) {
+      // Node aborts the request of an HTTP answer. The answer closes without an error.
+      error = undefined;
+    } else if (!error && !isFinished(stream)) error = makeAbortError();
     if (typeof stream.destroy === 'function') {
       stream.destroy(error);
     } else if (typeof stream.close === 'function') {
@@ -1316,7 +1319,11 @@
     return this;
   };
   Readable.prototype[Symbol.asyncIterator] = function () {
-    return createAsyncIterator(this);
+    if (typeof this.read === 'function') return createAsyncIterator(this);
+    // A request that a loopback server delivers only emits its chunks. The
+    // server may close it before the program has read them all.
+    const chunks = new PassThrough({ objectMode: true });
+    return createAsyncIterator(Stream.prototype.pipe.call(this, chunks));
   };
   Readable.prototype.iterator = function (options) {
     return createAsyncIterator(this, options);
@@ -1355,8 +1362,10 @@
       error = aggregateTwoErrors(error, thrown);
       throw error;
     } finally {
+      // A native stream has no `_readableState`.
+      const state = stream._readableState;
       if ((error || !options || options.destroyOnReturn !== false)
-        && (error === undefined || stream._readableState.autoDestroy)) {
+        && (error === undefined || !state || state.autoDestroy)) {
         destroyer(stream, null);
       } else {
         stream.off('readable', next);

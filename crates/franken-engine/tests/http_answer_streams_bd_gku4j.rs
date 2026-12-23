@@ -396,3 +396,94 @@ fn https_returns_a_request_and_keeps_tls() {
     assert_eq!(lines, Ok(Vec::new()));
     assert!(requests.is_empty(), "{requests:?}");
 }
+
+/// These run the functions of the `stream` module on the native answer.
+#[test]
+fn an_answer_can_be_iterated_and_piped() {
+    check(&[
+        (
+            "for await",
+            "http.get(U + '/json', async (r) => { const c = []; for await (const d of r) c.push(d); \
+             log(Buffer.isBuffer(c[0]), Buffer.concat(c).toString()); });",
+            &["true {\"a\":[1,2,{\"b\":\"c\"}],\"n\":null}"],
+        ),
+        (
+            "for await, later and as text",
+            "http.get(U + '/euro', async (r) => { await new Promise((ok) => setTimeout(ok, 5)); \
+             r.setEncoding('utf8'); let t = ''; for await (const d of r) t += d; \
+             log(t.length, r.destroyed); });",
+            &["1000 true"],
+        ),
+        (
+            "for await over an empty body",
+            "http.get(U + '/empty', async (r) => { for await (const d of r) log('data'); \
+             log('end'); });",
+            &["end"],
+        ),
+        (
+            "leaving the loop",
+            "http.get(U + '/json', async (r) => { r.on('error', () => log('error')); \
+             for await (const d of r) { log(d.length); break; } \
+             await new Promise((ok) => setTimeout(ok, 5)); log(r.destroyed); });",
+            &["30", "true"],
+        ),
+        (
+            "throwing in the loop",
+            "http.get(U + '/json', async (r) => { \
+             r.on('error', () => log('error')); \
+             try { for await (const d of r) throw new Error('mine'); } catch (e) { log(e.message); } \
+             await new Promise((ok) => setTimeout(ok, 5)); log(r.destroyed); });",
+            &["mine", "true"],
+        ),
+        (
+            "one request after another",
+            "const get = (p) => new Promise((ok, no) => http.get(U + p, ok).on('error', no)); \
+             (async () => { for (const p of ['/json', '/missing', '/json']) { let t = ''; \
+             for await (const d of await get(p)) t += d; log(p, t.length); } })();",
+            &["/json 30", "/missing 2", "/json 30"],
+        ),
+        (
+            "stream/consumers",
+            "const { json } = require('stream/consumers'); \
+             http.get(U + '/json', async (r) => log((await json(r)).a[2].b));",
+            &["c"],
+        ),
+        (
+            "pipe",
+            "const { PassThrough } = require('stream'); http.get(U + '/json', (r) => { let t = ''; \
+             const p = new PassThrough(); log(r.pipe(p) === p); p.on('data', (d) => { t += d; }); \
+             p.on('end', () => log(t.length)); });",
+            &["true", "30"],
+        ),
+        (
+            "pipe to a slow stream that stays open",
+            "const { Writable } = require('stream'); http.get(U + '/bin', (r) => { let n = 0; \
+             const w = new Writable({ highWaterMark: 1, \
+             write(d, _, next) { n += d.length; setTimeout(next, 1); } }); \
+             r.pipe(w, { end: false }); w.on('finish', () => log('finish')); \
+             r.on('end', () => setTimeout(() => log(n, w.writableEnded), 5)); });",
+            &["1024 false"],
+        ),
+        (
+            "pipeline",
+            "const { PassThrough, pipeline } = require('stream'); http.get(U + '/json', (r) => { \
+             const p = new PassThrough(); let n = 0; p.on('data', (d) => { n += d.length; }); \
+             pipeline(r, p, (e) => log('done', e == null, n)); });",
+            &["done true 30"],
+        ),
+        (
+            "pipeline into a function",
+            "const { pipeline } = require('stream/promises'); http.get(U + '/json', async (r) => { \
+             log(await pipeline(r, async (s) => { let n = 0; for await (const d of s) n += d.length; \
+             return n; })); });",
+            &["30"],
+        ),
+        (
+            "a failing pipeline",
+            "const { Writable, pipeline } = require('stream'); http.get(U + '/json', (r) => { \
+             const w = new Writable({ write(d, _, next) { next(new Error('full')); } }); \
+             pipeline(r, w, (e) => log(e.message, r.destroyed, w.destroyed)); });",
+            &["full true true"],
+        ),
+    ]);
+}

@@ -1014,6 +1014,31 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
             [1, 2],
         ),
         (
+            "an answer read in a loop",
+            "http.get('http://127.0.0.1:9/a', async (r) => { let t = ''; \
+             for await (const d of r) t += d; if (t === 'ok') send(1); });"
+                .to_string(),
+            [1, 2],
+        ),
+        (
+            "an answer piped into another stream",
+            "const { PassThrough } = require('stream'); \
+             http.get('http://127.0.0.1:9/a', (r) => { let t = ''; const p = new PassThrough(); \
+             p.on('data', (d) => { t += d; }); p.on('end', () => { if (t === 'ok') send(1); }); \
+             r.pipe(p); });"
+                .to_string(),
+            [1, 2],
+        ),
+        (
+            "an answer at the end of a pipeline",
+            "const { PassThrough, pipeline } = require('stream'); \
+             http.get('http://127.0.0.1:9/a', (r) => { let t = ''; const p = new PassThrough(); \
+             p.on('data', (d) => { t += d; }); \
+             pipeline(r, p, () => { if (t === 'ok') send(1); }); });"
+                .to_string(),
+            [1, 2],
+        ),
+        (
             "an answer that settles a promise",
             "new Promise((ok) => { http.get('http://127.0.0.1:9/a', ok); }) \
              .then((r) => { if (r.statusCode === 200) send(1); });"

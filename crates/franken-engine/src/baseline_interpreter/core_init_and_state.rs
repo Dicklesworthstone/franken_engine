@@ -2636,11 +2636,39 @@ impl InterpreterCore {
         }
     }
 
+    /// A `ChildProcess` this run started, or tried to.
+    pub(super) fn is_child_process(&self, value: &Value) -> bool {
+        matches!(value, Value::Object(id) if self.completed_child_processes.contains_key(id))
+    }
+
+    /// The label of what the host says about a child process.
+    fn child_process_label(&self) -> Label {
+        hostcall_result_contract("process_spawn").result_label(&Label::Public, None)
+    }
+
+    /// The label of a failure to run one, whose text an unknown provider may
+    /// have taken from anywhere.
+    fn child_process_failure_label(&self) -> Label {
+        let provenance = self
+            .process_spawn
+            .as_ref()
+            .map(|provider| provider.exception_provenance());
+        match provenance {
+            Some(HostIoExceptionProvenance::ProviderInternal) => self.child_process_label(),
+            _ => Label::TopSecret,
+        }
+    }
+
     pub(super) fn settle_child_process(
         &mut self,
         child: ObjectId,
         outcome: Result<(ProcessExit, Vec<u8>, Vec<u8>), InterpreterError>,
     ) -> Result<(), InterpreterError> {
+        if outcome.is_err() {
+            // An `error` event and no `exit`, whether or not anyone listens.
+            let label = self.child_process_failure_label();
+            self.raise_run_label(&label)?;
+        }
         let (exit_code, signal, stdout, stdout_has_data, stderr, stderr_has_data, error) =
             match outcome {
                 Ok((exit, stdout, stderr)) => {
@@ -2745,12 +2773,19 @@ impl InterpreterCore {
             return Ok(None);
         };
         state.scheduled_events.insert(event_key.clone());
+        // `spawn` says only that the program started a child. A child that
+        // could not be started raised the run label.
+        let label = if event == "spawn" {
+            Label::Public
+        } else {
+            self.child_process_label()
+        };
         match self.schedule_child_process_event_task(PendingHttpTask::EmitLegacyEvent {
             target,
             event: event.to_string(),
             arguments,
             leading_callback: None,
-            label: hostcall_result_contract("process_spawn").result_label(&Label::Public, None),
+            label,
         }) {
             Ok(sequence) => Ok(Some(sequence)),
             Err(error) => {
@@ -2846,6 +2881,8 @@ impl InterpreterCore {
             }
         };
         self.settle_child_process(task.child, settlement)?;
+        // Which function runs now, if any, was chosen at the launch.
+        self.raise_run_label(&task.callback_label)?;
         // bd-m42c2: the native lifecycle is over; drop the opaque handle so
         // later kill()/stdin.write from guest code fail closed.
         if let Some(handle) = self.child_process_handles.remove(&task.child) {
@@ -2967,8 +3004,9 @@ impl InterpreterCore {
                 });
             }
         };
+        let request_label = self.writable_invocation_label(args)?;
         let killed = self
-            .perform_process_request(ProcessSpawnRequest::Kill { handle, signal }, &Label::Public);
+            .perform_process_request(ProcessSpawnRequest::Kill { handle, signal }, &request_label);
         // bd-m42c2: denials stay typed refusals; a dead or unknown lifecycle
         // reports `false` like Node's kill-after-exit.
         let denial = matches!(
@@ -2983,12 +3021,21 @@ impl InterpreterCore {
         if denial {
             return Err(killed.unwrap_err());
         }
-        if killed.is_ok()
-            && let Value::Object(child) = receiver
+        // Whether the child was still there is the host's answer.
+        let label = self.child_process_label();
+        if let Value::Object(child) = receiver
             && self.completed_child_processes.contains_key(&child)
         {
-            self.set_object_property(child, "killed".to_string(), Value::Bool(true))?;
+            if killed.is_ok() {
+                self.set_object_property(child, "killed".to_string(), Value::Bool(true))?;
+            }
+            self.set_own_runtime_property_label(
+                child,
+                &RuntimePropertyKey::String(JsString::from("killed")),
+                &label,
+            )?;
         }
+        self.join_into_pending_hostcall_result_label(Some(label))?;
         Ok(Value::Bool(killed.is_ok()))
     }
 
@@ -3018,23 +3065,39 @@ impl InterpreterCore {
             &request_label,
         ) {
             Ok(_) => Ok(Value::Bool(true)),
-            Err(error) => Err(error),
+            Err(error) => self.child_process_failure(error),
         }
     }
 
-    /// `child.stdin.end()` (bd-m42c2): closes the pipe through the writer
-    /// thread, delivering EOF to the child.
+    /// A failed request for a child process: the program sees the host's answer.
+    fn child_process_failure<T>(&mut self, error: InterpreterError) -> Result<T, InterpreterError> {
+        if matches!(error, InterpreterError::HostProcess { .. }) {
+            let label = self.child_process_failure_label();
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+        }
+        Err(error)
+    }
+
+    /// `child.stdin.end([chunk])` (bd-m42c2): writes the chunk, if any, then
+    /// closes the pipe through the writer thread, delivering EOF to the child.
     pub(super) fn child_process_stdin_end(
         &mut self,
         receiver: Value,
+        args: RegRange,
     ) -> Result<Value, InterpreterError> {
+        if let Some(chunk) = self.builtin_arg(args, 0)?
+            && !matches!(chunk, Value::Undefined | Value::Null)
+            && !chunk.is_callable()
+        {
+            self.child_process_stdin_write(receiver.clone(), args)?;
+        }
         let (_child, handle) = self.child_process_receiver(&receiver)?;
         check_hostcall_capability_gate(self, "process_spawn", self.ip as u32)?;
         match self
             .perform_process_request(ProcessSpawnRequest::CloseStdin { handle }, &Label::Public)
         {
             Ok(_) => Ok(Value::Undefined),
-            Err(error) => Err(error),
+            Err(error) => self.child_process_failure(error),
         }
     }
 
@@ -3062,6 +3125,17 @@ impl InterpreterCore {
     /// Arguments keep their original registers and labels; no synthetic
     /// prefix can clobber a caller register or relabel a callback.
     pub(super) fn dispatch_process_spawn_operation(
+        &mut self,
+        discriminator: &str,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        match self.run_process_spawn_operation(discriminator, args) {
+            Ok(value) => Ok(value),
+            Err(error) => self.child_process_failure(error),
+        }
+    }
+
+    fn run_process_spawn_operation(
         &mut self,
         discriminator: &str,
         args: RegRange,
@@ -3190,8 +3264,8 @@ impl InterpreterCore {
                 });
             }
         };
-        let callback_label = callback_id
-            .and(callback_argument_index)
+        // Also when there is none: that was a choice too.
+        let callback_label = callback_argument_index
             .and_then(|index| labels.get(index))
             .cloned()
             .unwrap_or(Label::Public);
@@ -3272,6 +3346,7 @@ impl InterpreterCore {
                 }
                 Err(error) => {
                     self.settle_child_process(child, Err(error.clone()))?;
+                    self.raise_run_label(&callback_label)?;
                     if let Some(callback) = callback_id {
                         let thrown = self.native_error_to_thrown_value(&error)?;
                         self.schedule_child_process_callback(
@@ -10613,6 +10688,12 @@ impl InterpreterCore {
             } => {
                 if let Some(module) = module {
                     let records = self.event_listener_records_for(target, &event);
+                    // A child that wrote nothing emits no `data`.
+                    if self.child_process_streams.contains_key(&target)
+                        && (!records.is_empty() || self.event_promise_waiters.contains_key(&target))
+                    {
+                        self.raise_run_label(&label)?;
+                    }
                     // A leading callback may remove listeners before their
                     // captured snapshot runs. Keep that snapshot alive even
                     // when no live EventEmitter registration names it.
@@ -12030,7 +12111,10 @@ impl InterpreterCore {
             return Ok(settled_waiter || readable_consumer);
         }
 
-        let guest_is_emitting = self.guest_is_emitting(module)?;
+        // Every child that was started ends (`implicit_flow`).
+        let emitted_anyway = self.guest_is_emitting(module)?
+            || (self.completed_child_processes.contains_key(&target_id)
+                && matches!(event.as_str(), Some("exit" | "close")));
         for record in records {
             if let Some(property_object) =
                 Self::event_once_wrapper_property_object(&record.listener)
@@ -12052,7 +12136,7 @@ impl InterpreterCore {
                 let _ = self.remove_once_event_listener(target_id, &event, &record.listener);
             }
             let invoke = |core: &mut Self| {
-                if guest_is_emitting && emission_label != Label::Public {
+                if emitted_anyway && emission_label != Label::Public {
                     return core.invoke_callback_with_labels(
                         Some(module),
                         record.listener,

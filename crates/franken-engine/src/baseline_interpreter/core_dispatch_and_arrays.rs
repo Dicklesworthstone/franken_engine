@@ -1517,7 +1517,7 @@ impl InterpreterCore {
                 self.child_process_stdin_write(receiver.unwrap_or(Value::Undefined), args)
             }
             BuiltinFunctionKind::ChildProcessStdinEnd => {
-                self.child_process_stdin_end(receiver.unwrap_or(Value::Undefined))
+                self.child_process_stdin_end(receiver.unwrap_or(Value::Undefined), args)
             }
             BuiltinFunctionKind::NetSocketEnd => self.loopback_socket_end(
                 module,
@@ -3339,7 +3339,15 @@ impl InterpreterCore {
                 self.apply_memory_component_delta(0, input_bytes)?;
                 let result = self.dispatch_process_spawn_operation(operation, args);
                 let result = result.and_then(|value| {
-                    self.publish_delegated_hostcall_result_label("process_spawn", &inputs)?;
+                    if self.is_child_process(&value) {
+                        // The host's answers label the events, not the child.
+                        self.replace_pending_hostcall_result_label(Some(inputs.clone()))?;
+                    } else {
+                        self.publish_delegated_hostcall_result_label(
+                            "process_spawn",
+                            &inputs,
+                        )?;
+                    }
                     Ok(value)
                 });
                 drop(inputs);
@@ -12770,7 +12778,7 @@ impl InterpreterCore {
         let result_label = if let Some(label) = made {
             label
         } else if builtin.kind == BuiltinFunctionKind::StaticHostcall
-            && implicit_flow::answers_through_promise(&builtin.module_specifier, &result)
+            && self.answers_later(&builtin.module_specifier, &result)
         {
             args_label
         } else {
@@ -13259,8 +13267,7 @@ impl InterpreterCore {
                     }
                 };
                 let runtime_result_label = self.take_pending_hostcall_result_label();
-                let result_label = if implicit_flow::answers_through_promise(&capability.0, &result)
-                {
+                let result_label = if self.answers_later(&capability.0, &result) {
                     args_label
                 } else {
                     hostcall_result_contract(&capability.0)

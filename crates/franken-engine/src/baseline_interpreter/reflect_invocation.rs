@@ -985,7 +985,11 @@ impl InterpreterCore {
             self.json_charge_work()?;
             // A guest function's parameters keep the labels of the list's
             // elements. What chose the function and the list counts for the run.
-            let to_guest = !construct && !matches!(target, Value::BuiltinFunction(_));
+            let to_guest = if construct {
+                matches!(target, Value::Closure(_) | Value::Function(_))
+            } else {
+                !matches!(target, Value::BuiltinFunction(_))
+            };
             let entry_label = self.json_parse_context_label()?;
             let source_label = if to_guest {
                 self.raise_run_label(&entry_label)?;
@@ -1026,17 +1030,24 @@ impl InterpreterCore {
                     context,
                 )?
             } else if construct {
-                // bd-9vouw.77: past argument collection this frame holds
-                // nothing the call does not pin, so the callee may collect.
-                self.with_gc_nested_request(Vec::new(), |core| {
-                    core.invoke_inline_construct_with_labels(
-                        module,
-                        target,
-                        arguments,
-                        Some(labels),
-                        explicit_new_target,
-                    )
-                })?
+                let construct = |core: &mut Self| {
+                    // bd-9vouw.77: past argument collection this frame holds
+                    // nothing the call does not pin, so the callee may collect.
+                    core.with_gc_nested_request(Vec::new(), |core| {
+                        core.forward_inline_construct(
+                            module,
+                            target,
+                            arguments,
+                            Some(labels),
+                            explicit_new_target,
+                        )
+                    })
+                };
+                if to_guest {
+                    self.outside_observation(construct)?
+                } else {
+                    construct(self)?
+                }
             } else if to_guest {
                 self.outside_observation(|core| {
                     core.with_gc_nested_request(Vec::new(), |core| {
@@ -1053,7 +1064,7 @@ impl InterpreterCore {
             } else {
                 let context = self.json_parse_context_label()?;
                 self.with_gc_nested_request(Vec::new(), |core| {
-                    core.invoke_inline_method_call_with_labels(
+                    core.forward_inline_method_call(
                         module,
                         target,
                         this_arg,

@@ -14962,7 +14962,7 @@ impl InterpreterCore {
         if let Some(state_label) = self.object_mutation_labels.get(&state) {
             label = label.join(state_label);
         }
-        let (value, result_label) = self.invoke_inline_construct_with_labels(
+        let (value, result_label) = self.forward_inline_construct(
             Some(module),
             target,
             arguments,
@@ -15047,14 +15047,14 @@ impl InterpreterCore {
             arguments.len(),
             Some(&label),
         )?;
-        let (result, result_label) = self
-            .invoke_inline_method_call_with_argument_label_preflighted(
-                Some(module),
-                target,
-                bound_this,
-                arguments,
-                Some(label),
-            )?;
+        let (result, result_label) = self.invoke_callback_preflighted(
+            Some(module),
+            target,
+            bound_this,
+            arguments,
+            Some(label),
+            CallbackResult::Forwarded,
+        )?;
         self.replace_pending_hostcall_result_label(Some(result_label))?;
         Ok(result)
     }
@@ -15181,7 +15181,7 @@ impl InterpreterCore {
                 // bd-9vouw.77: this frame holds nothing the call does not pin
                 // (callee, receiver, arguments), so the callee may collect.
                 self.with_gc_nested_request(Vec::new(), |core| {
-                    core.invoke_inline_method_call_with_labels(
+                    core.forward_inline_method_call(
                         module,
                         function,
                         this_arg,
@@ -16923,6 +16923,36 @@ impl InterpreterCore {
         )
     }
 
+    /// `invoke_inline_method_call_with_labels` for the target of the current
+    /// instruction itself (`CallbackResult::Forwarded`).
+    pub(super) fn forward_inline_method_call(
+        &mut self,
+        module: Option<&Ir3Module>,
+        callee: Value,
+        receiver: Value,
+        arguments: Vec<Value>,
+        argument_label: Option<Label>,
+        call_labels: IsolatedCallLabels,
+    ) -> Result<(Value, Label), InterpreterError> {
+        self.preflight_inline_method_call_with_labels(
+            module,
+            &callee,
+            arguments.len(),
+            argument_label.as_ref(),
+            Some(&call_labels),
+            0,
+        )?;
+        self.run_labeled_callback(
+            module,
+            callee,
+            receiver,
+            arguments,
+            argument_label,
+            Some(call_labels),
+            CallbackResult::Forwarded,
+        )
+    }
+
     /// Run a callback whose result the caller treats as `result` says. Without
     /// it, the current instruction decides, and an event-loop job has none.
     pub(super) fn invoke_callback(
@@ -17108,7 +17138,7 @@ impl InterpreterCore {
         result: CallbackResult,
     ) -> Result<(Value, Label), InterpreterError> {
         if let Some(module) = module {
-            self.raise_for_guest_entry(module, &callee)?;
+            self.raise_for_guest_entry(module, &callee, result)?;
         }
         let (value, label) = self.run_inline_method_call(
             module,
@@ -17884,7 +17914,7 @@ impl InterpreterCore {
         explicit_new_target: Option<(Value, Label)>,
     ) -> Result<(Value, Label), InterpreterError> {
         if let Some(module) = module {
-            self.raise_for_guest_entry(module, &constructor)?;
+            self.raise_for_guest_entry(module, &constructor, CallbackResult::ByInstruction)?;
         }
         let (value, label) = self.run_inline_construct(
             module,
@@ -17897,6 +17927,25 @@ impl InterpreterCore {
             self.raise_for_callback_result(module, &value, &label, CallbackResult::ByInstruction)?;
         }
         Ok((value, label))
+    }
+
+    /// `invoke_inline_construct_with_labels` for the target of the current
+    /// instruction itself (`CallbackResult::Forwarded`).
+    pub(super) fn forward_inline_construct(
+        &mut self,
+        module: Option<&Ir3Module>,
+        constructor: Value,
+        arguments: Vec<Value>,
+        call_labels: Option<IsolatedCallLabels>,
+        explicit_new_target: Option<(Value, Label)>,
+    ) -> Result<(Value, Label), InterpreterError> {
+        self.run_inline_construct(
+            module,
+            constructor,
+            arguments,
+            call_labels,
+            explicit_new_target,
+        )
     }
 
     fn run_inline_construct(

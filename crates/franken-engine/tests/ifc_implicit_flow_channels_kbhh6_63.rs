@@ -91,8 +91,10 @@ impl Observer {
             HostIoRequest::NetworkRequest { payload, .. }
                 if String::from_utf8_lossy(payload).contains("/unreachable") =>
             {
-                Err(HostIoError::Denied {
-                    reason: "no route".to_string(),
+                // As the sandbox's provider for a closed port. A denial would
+                // end the run.
+                Err(HostIoError::Io {
+                    detail: "no route".to_string(),
                 })
             }
             HostIoRequest::NetworkRequest { payload, .. } => {
@@ -447,6 +449,53 @@ fn a_function_chosen_by_a_secret_is_confined() {
                 "Reflect.apply([() => 0, () => emit(i)][b], null, []);",
             ),
             (
+                "chosen through apply",
+                "[() => 0, () => emit(i)][b].apply(null, []);",
+            ),
+            (
+                "chosen through bind",
+                "[() => 0, () => emit(i)][b].bind(null)();",
+            ),
+            (
+                "chosen for a bound call",
+                "Function.prototype.call.bind([() => 0, () => emit(i)][b])();",
+            ),
+            (
+                "chosen for a bound Reflect.apply",
+                "Reflect.apply.bind(null, [() => 0, () => emit(i)][b], null, [])();",
+            ),
+            (
+                "chosen constructor through Reflect",
+                "class A {} class B { constructor() { emit(i); } } \
+                 Reflect.construct([A, B][b], []);",
+            ),
+            (
+                "chosen parent of super",
+                "class A {} class B { constructor() { emit(i); } } \
+                 class D extends [A, B][b] { constructor(...a) { super(...a); } } new D();",
+            ),
+            (
+                "chosen new.target",
+                "class A { constructor() { if (new.target === B) emit(i); } } \
+                 class B extends A {} Reflect.construct(A, [], [A, B][b]);",
+            ),
+            (
+                "chosen list for a constructor",
+                "function A() { if (arguments.length) emit(i); } new A(...[[], [1]][b]);",
+            ),
+            (
+                "a branch in a constructor",
+                "class A { constructor(x) { if (x) emit(i); } } new A(...[b]);",
+            ),
+            (
+                "applied by a callback",
+                "[[() => 0, () => emit(i)][b]].map((f) => Reflect.apply(f, null, []));",
+            ),
+            (
+                "applied as a callback",
+                "[[() => 0, () => emit(i)][b]].map(Reflect.apply);",
+            ),
+            (
                 "chosen generator",
                 "const g = (function* () { emit(i); })(); [{ next() {} }, g][b].next();",
             ),
@@ -580,6 +629,20 @@ fn a_callback_count_or_result_chosen_by_a_secret_is_confined() {
             (
                 "filter by a secret",
                 "const a = [1].filter(() => b === 1); emit(i + '?' + a.length);",
+            ),
+            (
+                "filter through call",
+                "const a = Array.prototype.filter.call([1], () => b === 1); \
+                 emit(i + '?' + a.length);",
+            ),
+            (
+                "filter through bind",
+                "const a = [].filter.bind([1], () => b === 1)(); emit(i + '?' + a.length);",
+            ),
+            (
+                "some through apply",
+                "let n = 0; [].some.apply([1, 2], [() => { n++; return b === 1; }]); \
+                 emit(i + '?' + n);",
             ),
             (
                 "some stops early",
@@ -1243,6 +1306,22 @@ fn a_copy_of_the_secret_keeps_its_label() {
             ),
             ("spread characters", "send([...S].join(''));"),
             (
+                "member set by a constructor",
+                "class C { constructor(...a) { [, this.b] = a; } } \
+                 class D extends C { constructor(...a) { super(1, ...a); } } \
+                 send(new D(...[S]).b);",
+            ),
+            (
+                "object a constructor returns",
+                "class C { constructor(b) { return { b }; } } \
+                 send(Reflect.construct(C, [S]).b);",
+            ),
+            (
+                "message of an error subclass",
+                "class E extends Error { constructor(...a) { super(...a); } } \
+                 send(new E(S).message);",
+            ),
+            (
                 "JSON.parse key",
                 "const o = JSON.parse('{\"' + S + '\":1}'); for (const k in o) send(k);",
             ),
@@ -1314,6 +1393,22 @@ fn a_program_that_does_not_depend_on_the_secret_still_sends() {
             "applies a function to it through Reflect",
             "const f = function (v) { return v; }; Reflect.apply(f, null, [S]); send('ok');",
         ),
+        (
+            "calls a function with it",
+            "const f = function (v) { return v; }; f.call(null, S); send('ok');",
+        ),
+        (
+            "applies a built-in to it",
+            "''.trim.apply(S); [].map.call([S], (v) => v + '.'); send('ok');",
+        ),
+        (
+            "binds a built-in to it",
+            "const f = S.slice.bind(S, 1); f(); send('ok');",
+        ),
+        (
+            "constructs an object from it through Reflect",
+            "class C { constructor(b) { this.b = b; } } Reflect.construct(C, [S]); send('ok');",
+        ),
         ("spreads it", "const f = (v) => v; f(...[S]); send('ok');"),
         (
             "spreads it into an array",
@@ -1363,14 +1458,17 @@ fn a_program_that_does_not_depend_on_the_secret_still_sends() {
             "fs.readFile('secret.txt', 'utf8', (e, d) => { if (e) throw e; send('ok'); });",
         ),
     ];
+    let mut refused = Vec::new();
     for (name, body) in programs {
         for (sink, credential) in PROTECTED {
             let secret = random_secret();
             let run = run(body, sink, credential, &secret, true);
-            assert_eq!(run.output.len(), 1, "{name} {sink:?} {credential}: {run:?}");
-            assert!(run.output[0].contains("ok"), "{name} {sink:?}: {run:?}");
+            if run.output.len() != 1 || !run.output[0].contains("ok") {
+                refused.push(format!("{name} {sink:?} {credential}: {run:?}"));
+            }
         }
     }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
 
 /// Builds programs out of random statements over public and protected values.

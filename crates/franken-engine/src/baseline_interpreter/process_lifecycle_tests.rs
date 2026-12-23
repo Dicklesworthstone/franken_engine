@@ -153,9 +153,9 @@ impl Fixture {
             self.stdin
         };
         self.core.write_reg(1, Value::Object(receiver))?;
-        // A process handle has the source floor of the process result. It is
-        // lifecycle identity, not the bytes sent through stdin.
-        self.core.set_register_label(1, Label::Internal)?;
+        // A process handle carries the labels of its launch, here none. What
+        // the host says about the child labels the events.
+        self.core.set_register_label(1, Label::Public)?;
         let module = Ir3Module::new(
             ContentHash::compute(b"process-lifecycle-membrane"),
             "process-lifecycle-membrane",

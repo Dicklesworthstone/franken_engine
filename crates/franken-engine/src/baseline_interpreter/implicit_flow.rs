@@ -18,6 +18,9 @@
 //! - Default "a new promise, settled in one step": raise when the value is
 //!   another promise or a thenable. The settlement keeps the value's label, and
 //!   the promise itself is public.
+//! - Default "a started child process that ends, says nothing and does not
+//!   fail": raise when it writes to a stream someone listens to, when it cannot
+//!   be started or waited for, and when its callback was chosen by a label.
 //! - Default "no error": raise when an I/O callback receives one.
 //! - Everything else labels its result with the join of its inputs.
 //!
@@ -86,6 +89,9 @@ enum BuiltinUse {
     /// A sink: it checks its arguments' labels before any effect, and leaves
     /// nothing behind that the guest can read back as public.
     Checked,
+    /// Starts a child process. As `Checked`, but the function it is given
+    /// counts when the child has ended and that function runs.
+    Launches,
     /// Changes the receiver's shape in a way that does not depend on
     /// arguments from this index on; those keep their label in storage.
     Stores(u32),
@@ -98,6 +104,10 @@ enum BuiltinUse {
     Calls,
     /// Calls its receiver with a list (`apply`): the list's length counts.
     Applies,
+    /// Constructs a target with a list (`Reflect.construct`, `new C(...list)`,
+    /// `super(...list)`). What is in the list reaches the constructor with its
+    /// own labels.
+    Constructs,
     /// Moves `lastIndex` on a global or sticky expression.
     Matches,
     /// Changes state, order or identity using its operands. The answer for
@@ -472,7 +482,8 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
     };
     match row.dispatch {
         // These see every operand's label at the boundary, before the effect.
-        Binding::Console | Binding::HostIo | Binding::ProcessSpawn => BuiltinUse::Checked,
+        Binding::Console | Binding::HostIo => BuiltinUse::Checked,
+        Binding::ProcessSpawn => BuiltinUse::Launches,
         Binding::Internal | Binding::DeterministicNoop => BuiltinUse::Checked,
         Binding::Number => BuiltinUse::Derives,
         Binding::Promise => match tag {
@@ -491,6 +502,7 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
             | "builtin:ProcessExit" => BuiltinUse::Checked,
             "builtin:PromiseResolve" | "builtin:PromiseReject" => BuiltinUse::Settles,
             "builtin:ReflectApply" => BuiltinUse::Applies,
+            "builtin:ReflectConstruct" | "builtin:ConstructSuperSpread" => BuiltinUse::Constructs,
             "builtin:RegExpPrototypeTest" => BuiltinUse::Matches,
             // Argument 0 is the receiver; Map.set also has a key.
             "builtin:ArrayPrototypePush" | "builtin:ArrayPrototypeUnshift" => BuiltinUse::Stores(1),
@@ -521,6 +533,12 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         }
         K::FunctionPrototypeCall => BuiltinUse::Calls,
         K::FunctionPrototypeApply => BuiltinUse::Applies,
+        // The new function keeps the label of everything bound to it.
+        K::FunctionPrototypeBind => BuiltinUse::Derives,
+        K::NativeChildProcessFunction => BuiltinUse::Launches,
+        K::ChildProcessKill | K::ChildProcessStdinWrite | K::ChildProcessStdinEnd => {
+            BuiltinUse::Checked
+        }
         K::ConsoleLog | K::ConsoleError | K::ConsoleWarn | K::ConsoleInfo | K::ConsoleMethod => {
             BuiltinUse::Checked
         }
@@ -729,6 +747,10 @@ pub(super) enum CallbackResult {
     /// It settles a promise, which keeps the label. Only another promise or a
     /// thenable changes when that happens.
     Settles,
+    /// It is the result of the current instruction, which only calls its
+    /// target through `call`, `apply`, `bind` or `Reflect`. The instruction's
+    /// own operands covered the choice of the target.
+    Forwarded,
 }
 
 /// What the current instruction runs.
@@ -768,18 +790,6 @@ fn operator_decides_on_callback(instruction: &Ir3Instruction) -> bool {
             | I::ImportModule { .. }
             | I::Yield { .. }
     )
-}
-
-/// A host call that answers through a promise returns the promise whatever the
-/// host says. The answer labels the settlement, so the promise itself carries
-/// only the labels of the request.
-pub(super) fn answers_through_promise(tag: &str, result: &Value) -> bool {
-    let tag = tag
-        .strip_prefix(APPLY_HOSTCALL_TARGET_PREFIX)
-        .unwrap_or(tag);
-    matches!(result, Value::Promise(_))
-        && hostcall_registry_row(tag)
-            .is_some_and(|row| row.dispatch == HostcallDispatchBinding::HostIo)
 }
 
 /// Builtins that return a promise they have just made. Which promise it is says
@@ -823,6 +833,23 @@ impl InterpreterCore {
         }
         self.run_label = label.clone();
         Ok(())
+    }
+
+    /// A host call that answers through a promise or a child process returns
+    /// that object whatever the host says. The answer labels the settlement and
+    /// the events, so the object itself carries only the labels of the request.
+    pub(super) fn answers_later(&self, tag: &str, result: &Value) -> bool {
+        let tag = tag
+            .strip_prefix(APPLY_HOSTCALL_TARGET_PREFIX)
+            .unwrap_or(tag);
+        let Some(row) = hostcall_registry_row(tag) else {
+            return false;
+        };
+        match row.dispatch {
+            HostcallDispatchBinding::HostIo => matches!(result, Value::Promise(_)),
+            HostcallDispatchBinding::ProcessSpawn => self.is_child_process(result),
+            _ => false,
+        }
     }
 
     /// False only when no operand can carry a label. Registers past the frame
@@ -924,6 +951,16 @@ impl InterpreterCore {
                 if let Value::BuiltinFunction(builtin) = self.read_reg(callee)? {
                     return match builtin_use(&builtin) {
                         BuiltinUse::Derives => Ok(None),
+                        BuiltinUse::Launches => {
+                            self.higher_registers(None, [Some(callee), new_target])
+                        }
+                        BuiltinUse::Acts if builtin.kind == BuiltinFunctionKind::BoundFunction => {
+                            self.bound_label(
+                                &builtin,
+                                self.higher_registers(None, [Some(callee), new_target])?,
+                                args,
+                            )
+                        }
                         _ => self.higher_range(
                             self.higher_registers(None, [Some(callee), new_target])?,
                             args,
@@ -975,12 +1012,53 @@ impl InterpreterCore {
                             applies,
                         );
                     }
+                    if builtin.kind == BuiltinFunctionKind::BoundFunction {
+                        let chosen = self.higher_registers(None, [Some(callee)])?;
+                        return self.bound_label(&builtin, chosen, args);
+                    }
                     self.builtin_steering_label(usage, Some(callee), receiver, args)
                 }
                 // The choice of function is the only thing a guest call adds:
                 // its parameters keep their labels.
                 _ => self.higher_registers(None, [Some(callee)]),
             },
+        }
+    }
+
+    /// A call or construction through a bound function. `this` and the bound
+    /// arguments share one label with the choice of the target.
+    fn bound_label<'a>(
+        &'a self,
+        bound: &BuiltinFunction,
+        chosen: Option<&'a Label>,
+        args: RegRange,
+    ) -> Result<Option<&'a Label>, InterpreterError> {
+        let (mut target, mut this, _, state) = self.bound_function_parts(bound)?;
+        // `Function.prototype.call.bind(f)` calls `f`.
+        if matches!(&target, Value::BuiltinFunction(call)
+            if call.kind == BuiltinFunctionKind::FunctionPrototypeCall)
+        {
+            target = std::mem::replace(&mut this, Value::Undefined);
+        }
+        let chosen = match self.object_mutation_labels.get(&state) {
+            Some(label) => higher(chosen, label),
+            None => chosen,
+        };
+        match &target {
+            Value::BuiltinFunction(builtin) => match builtin_use(builtin) {
+                BuiltinUse::Derives => Ok(None),
+                BuiltinUse::Checked | BuiltinUse::Launches => Ok(chosen),
+                _ => {
+                    let mut label = self.higher_range(chosen, args)?;
+                    for register in
+                        (0..args.count).filter_map(|offset| args.start.checked_add(offset))
+                    {
+                        label = self.higher_contents(label, register)?;
+                    }
+                    Ok(label)
+                }
+            },
+            _ => Ok(chosen),
         }
     }
 
@@ -996,7 +1074,9 @@ impl InterpreterCore {
         match target {
             Value::BuiltinFunction(builtin) => match builtin_use(builtin) {
                 BuiltinUse::Derives => Ok(None),
-                BuiltinUse::Checked => self.higher_registers(None, [Some(target_register)]),
+                BuiltinUse::Checked | BuiltinUse::Launches => {
+                    self.higher_registers(None, [Some(target_register)])
+                }
                 _ => self.higher_range(
                     self.higher_registers(None, [Some(target_register), this_argument])?,
                     rest,
@@ -1023,6 +1103,7 @@ impl InterpreterCore {
     ) -> Result<Option<&Label>, InterpreterError> {
         match usage {
             BuiltinUse::Derives => Ok(None),
+            BuiltinUse::Launches => self.higher_registers(None, [callee, receiver]),
             // The check covers the arguments, not the choice of this sink or
             // of the callback it will run.
             BuiltinUse::Checked => {
@@ -1062,6 +1143,9 @@ impl InterpreterCore {
                         count: args.count - skipped,
                     },
                 )
+            }
+            BuiltinUse::Constructs => {
+                self.higher_range(self.higher_registers(None, [callee, receiver])?, args)
             }
             BuiltinUse::Matches => {
                 let expression = receiver.or((args.count > 0).then_some(args.start));
@@ -1299,8 +1383,11 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         entered: &Value,
+        result: CallbackResult,
     ) -> Result<(), InterpreterError> {
-        if self.pending_hostcall_result_label.is_none() && !self.may_have_labeled_operands() {
+        if result == CallbackResult::Forwarded
+            || (self.pending_hostcall_result_label.is_none() && !self.may_have_labeled_operands())
+        {
             return Ok(());
         }
         if let Value::BuiltinFunction(builtin) = entered
@@ -1394,7 +1481,9 @@ impl InterpreterCore {
         label: &Label,
         result: CallbackResult,
     ) -> Result<(), InterpreterError> {
-        if *label <= self.run_label || result == CallbackResult::Unused {
+        if *label <= self.run_label
+            || matches!(result, CallbackResult::Unused | CallbackResult::Forwarded)
+        {
             return Ok(());
         }
         let decides = result != CallbackResult::Settles
@@ -1477,7 +1566,13 @@ impl InterpreterCore {
             I::HostCall {
                 capability, args, ..
             } => {
-                return if args.count == 3 && hostcall_use(&capability.0) == BuiltinUse::Applies {
+                let calls_first = match hostcall_use(&capability.0) {
+                    BuiltinUse::Applies => args.count == 3,
+                    // `super(...list)` has no other argument.
+                    BuiltinUse::Constructs => args.count > 1,
+                    _ => false,
+                };
+                return if calls_first {
                     forwarded(args.start)
                 } else {
                     Ok(Running::HostCall(&capability.0))

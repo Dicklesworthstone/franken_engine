@@ -600,9 +600,8 @@ fn first_class_process_callbacks_keep_selection_labels_out_of_request_data() {
             r#"
 const cp = require('node:child_process');
 const crypto = require('crypto');
-const callbacks = { done: () => cp.execFileSync('tool', ['callback']) };
-callbacks.privateState = crypto.randomUUID();
-const callback = callbacks.done;
+const launch = () => cp.execFileSync('tool', ['callback']);
+const callback = [undefined, launch][crypto.randomUUID().length - 35];
 const execFile = cp.execFile;
 execFile('tool', ['alpha'], callback);
 "#,
@@ -644,6 +643,156 @@ execFile('tool', ['alpha'], callback);
             ),
             "the callback's attempted request must retain the classified context"
         );
+    }
+}
+
+/// Runs `source` with `cp` and a `secret` and returns the programs it asked
+/// the host to start, and how the run ended.
+fn requested_launches(
+    lane: LaneChoice,
+    provider: RecordingProcessSpawn,
+    source: &str,
+) -> (Vec<String>, Result<(), String>) {
+    let provider = Arc::new(provider);
+    let mut engine = first_class_process_engine(lane);
+    engine.set_host_io(Arc::new(RandomOnlyHostIo), None);
+    engine.set_process_spawn(
+        provider.clone(),
+        Arc::new(InMemoryHostEffectJournal::recording()),
+        test_process_authority(),
+    );
+    let mut package = first_class_process_package(&format!(
+        "const cp = require('child_process'); const crypto = require('crypto'); \
+         const {{ spawn, spawnSync, execFile, execFileSync }} = cp; {source}"
+    ));
+    package
+        .capabilities
+        .extend(["random_read".into(), "timer".into()]);
+    let ended = engine
+        .execute(&package)
+        .map(drop)
+        .map_err(|error| error.to_string());
+    let launches = provider
+        .seen
+        .lock()
+        .expect("provider log")
+        .iter()
+        .filter_map(|request| match request {
+            ProcessSpawnRequest::Run { launch, .. } | ProcessSpawnRequest::Spawn { launch } => {
+                Some(launch.executable.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    (launches, ended)
+}
+
+/// A started child ends whatever it says, so the end of one child alone does
+/// not keep the program from starting the next (kbhh6.63).
+#[test]
+fn a_program_starts_another_child_after_one_has_ended() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for source in [
+            "execFileSync('one', []); execFileSync('two', []);",
+            "const out = execFileSync('one', [], { encoding: 'utf8' }); console.log(out); \
+             spawnSync('two', []);",
+            "spawn('one', []); spawn('two', []);",
+            "spawn('one', []).on('spawn', () => { spawn('two', []); });",
+            "spawn('one', []).on('exit', () => { spawn('two', []); });",
+            "spawn('one', []).on('close', (code) => { console.log(code); spawn('two', []); });",
+            "execFileSync.apply(null, ['one', []]); execFileSync.call(null, 'two', []);",
+            "const child = spawn('one', []); child.stdin.end('input'); spawn('two', []);",
+        ] {
+            let (launches, ended) = requested_launches(
+                lane,
+                RecordingProcessSpawn::successful(b"said by one"),
+                source,
+            );
+            assert_eq!(ended, Ok(()), "{lane:?}: {source}");
+            assert_eq!(launches, ["one", "two"], "{lane:?}: {source}");
+        }
+    }
+}
+
+/// What a child or the host says is not public. A launch that it is part of,
+/// or that depends on it, is refused.
+#[test]
+fn what_a_child_says_does_not_choose_the_next_launch() {
+    type Provider = fn() -> RecordingProcessSpawn;
+    let said = || RecordingProcessSpawn::successful(b"said by one");
+    let failed = RecordingProcessSpawn::denying;
+    let cases: [(Provider, &str); 14] = [
+        (
+            said,
+            "execFileSync('two', [execFileSync('one', [], { encoding: 'utf8' })]);",
+        ),
+        (
+            said,
+            "if (execFileSync('one', []).length) {} execFileSync('two', []);",
+        ),
+        (
+            said,
+            "if (spawnSync('one', []).status === 0) {} \
+             const refused = spawnSync('two', []).error; if (refused) throw refused;",
+        ),
+        (
+            said,
+            "spawn('one', []).on('exit', (code) => { if (code === 0) {} spawn('two', []); });",
+        ),
+        (
+            said,
+            "spawn('one', []).stdout.on('data', () => { spawn('two', []); });",
+        ),
+        (
+            said,
+            "let n = 0; const child = spawn('one', []); child.stdout.on('data', () => { n++; }); \
+             child.on('close', () => { spawn(['two', 'two'][n && 1], []); });",
+        ),
+        (
+            said,
+            "const child = spawn('one', []); if (child.kill()) {} spawn('two', []);",
+        ),
+        (
+            said,
+            "const child = spawn('one', []); child.kill(); if (child.killed) {} spawn('two', []);",
+        ),
+        (
+            said,
+            "const done = [() => {}, undefined][crypto.randomUUID().length - 35]; \
+             execFile('one', [], {}, done).on('close', () => { spawn('two', []); });",
+        ),
+        (
+            failed,
+            "try { execFileSync('one', []); } catch (error) {} execFileSync('two', []);",
+        ),
+        (
+            failed,
+            "try { execFileSync('one', []); } \
+             catch (error) { execFileSync('two', [String(error.message)]); }",
+        ),
+        (
+            failed,
+            "spawn('one', []).on('error', () => { spawn('two', []); });",
+        ),
+        (
+            failed,
+            "execFile('one', [], (error) => { spawn('two', []); });",
+        ),
+        (
+            failed,
+            "spawn('one', []).on('error', () => {}); \
+             setImmediate(() => { setImmediate(() => { spawn('two', []); }); });",
+        ),
+    ];
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for (provider, source) in cases {
+            let (launches, ended) = requested_launches(lane, provider(), source);
+            assert_eq!(launches, ["one"], "{lane:?}: {source}: {ended:?}");
+            assert!(
+                matches!(&ended, Err(error) if error.contains("FLOW_POLICY_BLOCKED")),
+                "{lane:?}: {source}: {ended:?}"
+            );
+        }
     }
 }
 
@@ -2263,30 +2412,35 @@ fn child_stdin_write_and_end_round_trip_bd_m42c2() {
     // Mirror of franken_node compat fixture 0029.
     let (provider, _) =
         native_process_provider("native-cat", &["/bin/cat", "/usr/bin/cat"], 30_000);
-    let journal = Arc::new(InMemoryHostEffectJournal::recording());
-    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
-    orchestrator.set_process_spawn(provider, journal, test_process_authority());
-
-    let result = orchestrator
-        .execute(&process_package(
+    for input in [
+        "c.stdin.write('through-stdin'); c.stdin.end();",
+        "c.stdin.write('through-'); c.stdin.end('stdin');",
+        "c.stdin.end(Buffer.from('through-stdin'));",
+    ] {
+        let journal = Arc::new(InMemoryHostEffectJournal::recording());
+        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+        orchestrator.set_process_spawn(provider.clone(), journal, test_process_authority());
+        let mut package = process_package(&format!(
             "const cp = require('child_process'); \
              const c = cp.spawn('native-cat'); \
              let buf = ''; \
-             c.stdout.on('data', (d) => { buf += d.toString(); }); \
-             c.on('close', () => console.log('roundtrip:' + buf.trim())); \
-             c.stdin.write('through-stdin'); \
-             c.stdin.end();",
-        ))
-        .expect("bounded stdin write plus end must round-trip through cat");
-
-    assert_eq!(
-        result
-            .console_output
-            .iter()
-            .map(|entry| entry.message.as_str())
-            .collect::<Vec<_>>(),
-        vec!["roundtrip:through-stdin"]
-    );
+             c.stdout.on('data', (d) => {{ buf += d.toString(); }}); \
+             c.on('close', () => console.log('roundtrip:' + buf.trim())); {input}"
+        ));
+        package.capabilities.push("builtin".to_string());
+        let result = orchestrator
+            .execute(&package)
+            .unwrap_or_else(|error| panic!("stdin must reach cat: {input}: {error}"));
+        assert_eq!(
+            result
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["roundtrip:through-stdin"],
+            "{input}"
+        );
+    }
 }
 
 /// Real native process effects with a heap much smaller than the program's

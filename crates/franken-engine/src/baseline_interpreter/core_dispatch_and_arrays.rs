@@ -9847,11 +9847,9 @@ impl InterpreterCore {
         &self,
         key: &RuntimePropertyKey,
     ) -> Result<(), InterpreterError> {
-        if !self
-            .hook
-            .as_ref()
-            .is_some_and(|hook| hook.instruction_hooks_enabled())
-        {
+        if !self.hook.as_ref().is_some_and(|hook| {
+            hook.instruction_hooks_enabled() && !hook.takes_every_property_key()
+        }) {
             return Ok(());
         }
         let hook_key = match key {

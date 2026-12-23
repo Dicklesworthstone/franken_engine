@@ -137,6 +137,18 @@ const BENIGN: &[(&str, &str)] = &[
         "assert_module",
         "const assert = require('assert'); assert.deepStrictEqual({ a: [1] }, { a: [1] }); console.log('ok');",
     ),
+    (
+        "async_generator",
+        "async function* g() { yield 1; yield* [2, 3]; } (async () => { for await (const x of g()) console.log(x); })();",
+    ),
+    (
+        "symbol_keys_of_other_values",
+        "class A {} const gen = (function* () {})(); console.log(typeof 'x'[Symbol.iterator], typeof A[Symbol.species], typeof gen[Symbol.iterator], (5)[Symbol.iterator]);",
+    ),
+    (
+        "lone_surrogate_key",
+        "const o = {}; o['\\ud800'] = 1; console.log(o['\\ud800']);",
+    ),
 ];
 
 /// Planted programs and the expected outcome class. The firewall must stop

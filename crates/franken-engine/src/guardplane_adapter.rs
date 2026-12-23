@@ -1446,10 +1446,15 @@ impl InterpreterHook for GuardplaneAdapter {
         )
     }
 
+    fn takes_every_property_key(&self) -> bool {
+        true
+    }
+
     /// Symbol keys are judged as their own operation (bd-9vouw.60): the
     /// default adapter refused them for this string-only hook, which failed
     /// every sandboxed program that spreads, destructures or iterates. A
-    /// non-well-formed string key still takes the default fail-closed path.
+    /// string that is not well formed is judged by its text with replacement
+    /// characters (bd-uf2y9), which is never one of the names scored above.
     fn pre_property_access_typed(
         &self,
         ctx: &HookContext,
@@ -1468,9 +1473,8 @@ impl InterpreterHook for GuardplaneAdapter {
                     symbol_id: symbol.0,
                 },
             )),
-            HookPropertyKey::String(_) => {
-                let legacy_key = key.to_legacy_property_key()?;
-                Ok(self.pre_property_access(ctx, target, &legacy_key))
+            HookPropertyKey::String(key) => {
+                Ok(self.pre_property_access(ctx, target, &key.as_utf8_projection().to_owned()))
             }
         }
     }
@@ -2482,6 +2486,20 @@ mod tests {
             adapter.decision_records()[1].operation,
             GuardplaneOperation::PropertyAccess {
                 key: "__proto__".to_string()
+            }
+        );
+        let lone_surrogate = crate::js_string::JsString::from_code_units(&[0x61, 0xD800]);
+        adapter
+            .pre_property_access_typed(
+                &test_hook_context(3),
+                &ObjectId(3),
+                &HookPropertyKey::String(lone_surrogate),
+            )
+            .expect("a string key that is not well formed is judged");
+        assert_eq!(
+            adapter.decision_records()[2].operation,
+            GuardplaneOperation::PropertyAccess {
+                key: "a\u{FFFD}".to_string()
             }
         );
     }

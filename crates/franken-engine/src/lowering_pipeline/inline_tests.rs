@@ -714,6 +714,8 @@ fn hermetic_http_hostcalls_accept_only_closed_or_summarized_inputs() {
         "builtin:HttpCreateServer",
         "builtin:HttpGet",
         "builtin:HttpRequest",
+        "builtin:HttpsGet",
+        "builtin:HttpsRequest",
     ] {
         assert!(hostcall_exception_is_operand_derived(
             capability,
@@ -9724,22 +9726,25 @@ fn http_inline_request_lowers_to_http_builtin_bd_d0n7u() {
     );
 }
 
-/// bd-656a2 / bd-d0n7u: HTTPS remains external and lowers to `net:request`.
+/// bd-656a2 / bd-d0n7u / bd-gku4j: `https.get` and `https.request` have operations of
+/// their own, which return a request object like the plain ones.
 #[test]
-fn https_binding_get_lowers_to_net_request_bd_656a2() {
+fn https_binding_calls_lower_to_the_https_operations_bd_656a2() {
     let ops = lower_script_source_ops(
         "const https = require('https');\n\
-         https.get('https://127.0.0.1:9/');\n",
+         https.get('https://127.0.0.1:9/');\n\
+         https.request('https://127.0.0.1:9/');\n",
         "https_binding_get.js",
     );
-    assert!(
-        ops_have_hostcall(&ops, "net:request"),
-        "const https = require('https'); https.get(url) must lower to a net:request hostcall"
-    );
-    assert!(
-        !ops_have_hostcall(&ops, "builtin:HttpGet"),
-        "HTTPS must never be silently routed through the plaintext HTTP facade"
-    );
+    for capability in ["builtin:HttpsGet", "builtin:HttpsRequest"] {
+        assert_eq!(count_hostcall_deep(&ops, capability), 1, "{capability}");
+    }
+    for capability in ["builtin:HttpGet", "builtin:HttpRequest"] {
+        assert!(
+            !ops_have_hostcall(&ops, capability),
+            "HTTPS must never be silently routed through the plaintext HTTP facade"
+        );
+    }
 }
 
 /// bd-656a2: `http.get(url)` with NO `const http = require('http')` binding
@@ -9850,8 +9855,8 @@ fn esm_named_http_import_mutation_and_escape_fail_closed_bd_d0n7u() {
             "builtin:HttpCreateServer",
             "builtin:HttpGet",
             "builtin:HttpRequest",
-            "net:request",
-            "net:client_request",
+            "builtin:HttpsGet",
+            "builtin:HttpsRequest",
         ] {
             assert!(
                 !ops_have_hostcall(&ops, capability),
@@ -9873,7 +9878,7 @@ fn esm_named_https_import_mutation_and_happy_path_split_bd_d0n7u() {
         ops_have_https_import_module(&rejected),
         "a reassigned HTTPS import must preserve the module load"
     );
-    assert!(!ops_have_hostcall(&rejected, "net:request"));
+    assert!(!ops_have_hostcall(&rejected, "builtin:HttpsGet"));
     assert!(!ops_have_hostcall(&rejected, "builtin:HttpGet"));
 
     let accepted = lower_esm_source_ops(
@@ -9881,7 +9886,7 @@ fn esm_named_https_import_mutation_and_happy_path_split_bd_d0n7u() {
          get('https://127.0.0.1:9/');\n",
         "esm_named_https_happy_bd_d0n7u.mjs",
     );
-    assert!(ops_have_hostcall(&accepted, "net:request"));
+    assert!(ops_have_hostcall(&accepted, "builtin:HttpsGet"));
     assert!(!ops_have_hostcall(&accepted, "builtin:HttpGet"));
     assert!(!ops_have_https_import_module(&accepted));
 }

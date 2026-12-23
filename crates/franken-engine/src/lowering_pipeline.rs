@@ -2501,9 +2501,8 @@ fn lower_ir0_to_ir1_on_current_stack(
                         // the calls are recognized + Promise-wrapped at their sites.
                         // bd-3894s: the http named-import analogue
                         // (`import { get, request } from 'node:http'`) is elided the
-                        // same way when confirmed — every recognized http named
-                        // import maps to the single `net:request` capability, and
-                        // the calls are recognized at their direct-call sites by
+                        // same way when confirmed; the calls are recognized at
+                        // their direct-call sites by
                         // `http_named_import_call_capability`.
                         let complete_stream_named_import =
                             module_source_matches(&import.source, is_stream_module_specifier)
@@ -2594,10 +2593,10 @@ fn lower_ir0_to_ir1_on_current_stack(
                                 && specifiers.iter().any(|spec| {
                                     binding_lookup.contains_key(&http_named_import_sentinel(
                                         &spec.local_name,
-                                        "net:request",
+                                        "builtin:HttpsGet",
                                     )) || binding_lookup.contains_key(&http_named_import_sentinel(
                                         &spec.local_name,
-                                        "net:client_request",
+                                        "builtin:HttpsRequest",
                                     ))
                                 }))
                             || (module_source_matches(&import.source, is_events_module_specifier)
@@ -6599,7 +6598,7 @@ fn lower_statement_to_ir1_with_flow(
                     // the http NUL-sentinel is present), bind it to `undefined` and
                     // skip the ambient-denied `require('http')`. The egress is
                     // recognized + capability-gated at the `http.get/request` call
-                    // sites (lowered to a `net:request` hostcall). A bare/unused
+                    // sites (lowered to a `builtin:Http*` hostcall). A bare/unused
                     // `const http = require('http')` is not recorded, so it keeps the
                     // ambient-authority contract.
                     // bd-tu0c3 extends the same elision to the path require-binding

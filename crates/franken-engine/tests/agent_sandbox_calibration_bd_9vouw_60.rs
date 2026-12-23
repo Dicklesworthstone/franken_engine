@@ -542,6 +542,11 @@ fn sandbox_replay_records_caught_denials_without_a_live_provider_rc_c2() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the manifest has no host_io_root") && stderr.contains("fs_read"),
+        "the refusal must say which setting causes it: {stderr}"
+    );
     let report = report.expect("denied sandbox failure report");
     assert_eq!(report["command"], "agent-sandbox");
     assert_eq!(

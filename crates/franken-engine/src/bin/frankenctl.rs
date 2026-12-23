@@ -10789,6 +10789,28 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         orchestrator
             .set_host_io_with_journal(provider, Arc::new(InMemoryHostEffectJournal::recording()));
     } else {
+        let refused: Vec<&str> = manifest
+            .tool_grants
+            .iter()
+            .map(|grant| grant.capability_tag.as_str())
+            .filter(|tag| {
+                matches!(
+                    RuntimeCapability::from_tag_str(tag),
+                    Some(
+                        RuntimeCapability::FsRead
+                            | RuntimeCapability::FsWrite
+                            | RuntimeCapability::NetworkEgress
+                            | RuntimeCapability::EnvRead
+                    )
+                )
+            })
+            .collect();
+        if !refused.is_empty() {
+            eprintln!(
+                "warning: the manifest has no host_io_root, so every request for {} is refused",
+                refused.join(", ")
+            );
+        }
         // Capture the engine-owned constant denial without changing the
         // no-provider filesystem exception label used by source lowering.
         let denied = Arc::new(ReportHostIo::recording_denials());

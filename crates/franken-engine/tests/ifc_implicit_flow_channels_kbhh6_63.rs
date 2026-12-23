@@ -730,6 +730,30 @@ fn a_write_whose_target_is_chosen_by_a_secret_is_confined() {
                 "const r = /a/g; r.lastIndex = b; emit(i + '?' + (r.exec('a') === null));",
             ),
             (
+                "replace, sticky",
+                "const r = /a/y; 'ba'.slice(b).replace(r, ''); emit(i + '?' + r.lastIndex);",
+            ),
+            (
+                "replace, sticky subclass",
+                "class X extends RegExp {} const r = new X('a', 'y'); \
+                'ba'.slice(b).replace(r, ''); emit(i + '?' + r.lastIndex);",
+            ),
+            (
+                "replace, global that says it is not",
+                "const r = /^a/g; Object.defineProperty(r, 'flags', { value: '' }); \
+                'ba'.slice(b).replace(r, ''); emit(i + '?' + r.lastIndex);",
+            ),
+            (
+                "replace through apply, sticky",
+                "const r = /a/y; ''.replace.apply('ba'.slice(b), [r, '']); \
+                emit(i + '?' + r.lastIndex);",
+            ),
+            (
+                "bound replace, sticky",
+                "const r = /a/y; ''.replace.bind('ba'.slice(b))(r, ''); \
+                emit(i + '?' + ('ab'.replace(r, '') === 'ab'));",
+            ),
+            (
                 "spread argument count",
                 "const a = []; a.push(...[[], [1]][b]); emit(i + '?' + a.length);",
             ),

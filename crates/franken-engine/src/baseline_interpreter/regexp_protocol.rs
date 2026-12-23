@@ -527,13 +527,16 @@ impl InterpreterCore {
             self.observe_pending_protocol_label(observed);
             return Ok(result);
         }
-        if self.regexp_source_flags_from_value(rx).is_none() {
+        let Some((_, flags)) = self.regexp_source_flags_from_value(rx) else {
             return Err(InterpreterError::TypeError {
                 expected: "a RegExp, or an object with a callable exec".to_string(),
                 got: rx.type_name().to_string(),
             });
-        }
+        };
         self.observe_object_protocol_label(rx, observed);
+        if flags.contains(['g', 'y']) {
+            self.raise_for_kept_state(Some(module), observed)?;
+        }
         if let Value::Object(rx_id) = rx {
             let last_index_key = RuntimePropertyKey::String(JsString::from("lastIndex"));
             *observed = observed.join(&self.runtime_property_label(*rx_id, &last_index_key));

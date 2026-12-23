@@ -1433,6 +1433,23 @@ impl InterpreterCore {
         }
     }
 
+    /// Native code is about to change something the program keeps, such as the
+    /// match position of an expression, by what it finds in its operands.
+    /// `observed` is what it has read so far.
+    pub(super) fn raise_for_kept_state(
+        &mut self,
+        module: Option<&Ir3Module>,
+        observed: &Label,
+    ) -> Result<(), InterpreterError> {
+        self.raise_run_label(observed)?;
+        match module {
+            Some(module) if self.may_have_labeled_operands() => {
+                self.raise_for_operands(module, true)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The current instruction threw. If it had a labelled operand, both the
     /// throw and the text of the engine's message can depend on it.
     pub(super) fn raise_for_fault(

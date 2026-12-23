@@ -6241,6 +6241,7 @@ impl InterpreterCore {
             } else if flags.contains('y')
                 && let Some(regexp_id) = regexp_id
             {
+                self.raise_for_kept_state(module, &label)?;
                 self.sticky_regexp_captures(regexp_id, &regex, subject, &prepared)?
                     .into_iter()
                     .collect()

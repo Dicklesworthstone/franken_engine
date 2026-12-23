@@ -1597,6 +1597,169 @@ fn a_secret_kept_on_a_core_module_is_confined() {
     );
 }
 
+/// Hashing, encrypting or assigning protected data decides nothing. The result
+/// and the object that was changed keep the label.
+#[test]
+fn crypto_calls_and_reflect_set_keep_protected_data_in_their_results() {
+    const KEYS: &str = "const crypto = require('crypto'); \
+         const key = Buffer.from((S + 'k'.repeat(32)).slice(0, 32)); const iv = Buffer.alloc(16, 1);";
+    let harmless = [
+        "const h = crypto.createHash('sha256').update('a').update(S); h.copy().digest('hex'); h.digest();",
+        "const make = crypto.createHash; make('sha256').update(S).digest('hex');",
+        "const c = crypto.createCipheriv('aes-256-gcm', key, iv); \
+         const text = Buffer.concat([c.update(S, 'utf8'), c.final()]); \
+         const d = crypto.createDecipheriv('aes-256-gcm', key, iv); \
+         d.setAuthTag(c.getAuthTag()); d.update(text); d.final();",
+        "crypto.scryptSync(S, 'salt', 16, { N: 16 });",
+        "crypto.pbkdf2Sync(S, 'salt', 1, 16, 'sha256');",
+        "crypto.timingSafeEqual(Buffer.from(S), Buffer.from(S));",
+        "const o = {}; Reflect.set(o, 'k', S);",
+        "const o = []; Reflect.set(o, 0, S);",
+        "const set = Reflect.set; set({}, 'k', S);",
+        "new Map().set('k', S).set('b', 1);",
+    ];
+    let mut refused = Vec::new();
+    for body in harmless {
+        for (sink, credential) in PROTECTED {
+            let body = format!("{COMMONJS} {KEYS} {body} send('ok');");
+            let run = run(&body, sink, credential, &random_secret(), true);
+            if run.output.len() != 1 || !run.output[0].contains("ok") {
+                refused.push(format!("{body} {sink:?} {credential}: {run:?}"));
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+
+    let copied = [
+        ("hash", "crypto.createHash('sha256').update(S).digest('hex')"),
+        (
+            "hash fed again",
+            "(() => { const h = crypto.createHash('sha256'); h.update(S); h.update('a'); return h.digest('hex'); })()",
+        ),
+        (
+            "copied hash",
+            "(() => { const h = crypto.createHash('sha256'); h.update(S); return h.copy().digest('hex'); })()",
+        ),
+        (
+            "text under a protected key",
+            "(() => { const c = crypto.createCipheriv('aes-256-cbc', key, iv); return c.update('sixteen bytes...', 'utf8', 'hex'); })()",
+        ),
+        (
+            "text after protected text",
+            "(() => { const c = crypto.createCipheriv('aes-256-cbc', Buffer.alloc(32), iv); c.update(S); return c.update('sixteen bytes...', 'utf8', 'hex'); })()",
+        ),
+        (
+            "authentication tag",
+            "(() => { const c = crypto.createCipheriv('aes-256-gcm', key, iv); c.final(); return c.getAuthTag().toString('hex'); })()",
+        ),
+        (
+            "derived key",
+            "crypto.pbkdf2Sync(S, 'salt', 1, 16, 'sha256').toString('hex')",
+        ),
+        (
+            "value read back",
+            "(() => { const o = {}; Reflect.set(o, 'k', S); return o.k; })()",
+        ),
+        (
+            "value given to a setter",
+            "(() => { let got; Reflect.set({ set k(v) { got = v; } }, 'k', S); return got; })()",
+        ),
+        (
+            "value given to a trap",
+            "(() => { let got; Reflect.set(new Proxy({}, { set(t, k, v) { got = v; return true; } }), 'k', S); return got; })()",
+        ),
+        (
+            "value on another receiver",
+            "(() => { const o = {}; Reflect.set({}, 'k', S, o); return o.k; })()",
+        ),
+        ("value in a chained map", "new Map().set('k', S).set('b', 1).get('k')"),
+    ]
+    .map(|(name, value)| (name, format!("{COMMONJS} {KEYS} send({value});")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+
+    const HASHES: &str = "const crypto = require('crypto'); const [zero, one] = \
+         [0, 1].map(() => crypto.createHash('sha256')); const h = [zero, one]; \
+         const empty = crypto.createHash('sha256').digest('hex');";
+    let steered = [
+        (
+            "which hash is fed",
+            "h[b].update('z'); if (one.digest('hex') !== empty) emit(i);",
+        ),
+        (
+            "which hash is finished",
+            "h[b].digest(); try { one.update('z'); } catch { emit(i); }",
+        ),
+        (
+            "which hash update returns",
+            "if (h[b].update('a') === one) emit(i);",
+        ),
+        (
+            "which hash a list keeps",
+            "const list = []; list.push(h[b]); if (list.at(0) === one) emit(i);",
+        ),
+        (
+            "which map set returns",
+            "const m = [new Map(), new Map()]; if (m[b].set('k', 1) === m[1]) emit(i);",
+        ),
+        (
+            "which algorithm",
+            "if (crypto.createHash(['sha256', 'sha1'][b]).digest().length === 20) emit(i);",
+        ),
+        (
+            "which cipher",
+            "const c = crypto.createCipheriv(['aes-256-cbc', 'aes-256-gcm'][b], Buffer.alloc(32), Buffer.alloc(16)); \
+             if (c.update('abc', 'utf8', 'hex')) emit(i);",
+        ),
+        (
+            "a bad authentication tag",
+            "const d = crypto.createDecipheriv('aes-256-gcm', Buffer.alloc(32), Buffer.alloc(16)); \
+             try { d.setAuthTag(Buffer.alloc([16, 1][b])); } catch { emit(i); }",
+        ),
+        (
+            "a verdict",
+            "if (crypto.timingSafeEqual(Buffer.from([1]), Buffer.from([b]))) emit(i);",
+        ),
+        (
+            "unequal lengths",
+            "try { crypto.timingSafeEqual(Buffer.alloc(1), Buffer.alloc(1 + b)); } catch { emit(i); }",
+        ),
+        (
+            "Reflect.set key",
+            "const o = {}; Reflect.set(o, ['x', 'y'][b], 1); if (o.y) emit(i);",
+        ),
+        (
+            "Reflect.set object",
+            "const o = [{}, {}]; Reflect.set(o[b], 'k', 1); if (o[1].k) emit(i);",
+        ),
+        (
+            "Reflect.set receiver",
+            "const o = [{}, {}]; Reflect.set({}, 'k', 1, o[b]); if (o[1].k) emit(i);",
+        ),
+        (
+            "Reflect.set verdict",
+            "const o = [{}, Object.freeze({})]; if (!Reflect.set(o[b], 'k', 1)) emit(i);",
+        ),
+        (
+            "Reflect.set length",
+            "const o = []; Reflect.set(o, 'length', b); if (o.length) emit(i);",
+        ),
+        (
+            "Reflect.set setter that branches",
+            "Reflect.set({ set k(v) { if (v) emit(i); } }, 'k', b);",
+        ),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {HASHES} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// Builds programs out of random statements over public and protected values.
 /// Every program prints as it goes, so a dependence on the secret that the
 /// rule misses shows up as two outputs that disagree.

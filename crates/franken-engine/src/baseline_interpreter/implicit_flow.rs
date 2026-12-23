@@ -100,6 +100,8 @@ enum BuiltinUse {
     /// Ends a request. Its first argument is the last of the body, or like
     /// the others a function to call once the request is sent.
     EndsRequest,
+    /// Assigns to a property: object, key, value.
+    Assigns,
     /// Calls its receiver with the arguments (`call`).
     Calls,
     /// Calls its receiver with a list (`apply`): the list's length counts.
@@ -472,7 +474,32 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:QuerystringUnescape"
             | "builtin:QuerystringParse"
             | "builtin:QuerystringStringify"
+            | "builtin:CryptoCreateHash"
+            | "builtin:CryptoCreateHmac"
+            | "builtin:CryptoCreateCipheriv"
+            | "builtin:CryptoCreateDecipheriv"
+            | "builtin:CryptoCreateSign"
+            | "builtin:CryptoCreateVerify"
+            | "builtin:CryptoObjectCopy"
+            | "builtin:CryptoSign"
+            | "builtin:CryptoVerify"
+            | "builtin:CryptoTimingSafeEqual"
+            | "builtin:CryptoPbkdf2Sync"
+            | "builtin:CryptoScryptSync"
     )
+}
+
+/// The arguments of a new crypto object that are data: a key and an
+/// initialization vector. The object keeps their label with them, and so does
+/// a copied hash. The others decide which or what kind of object it is. `None`
+/// for any other host call.
+fn crypto_data_arguments(tag: &str) -> Option<std::ops::Range<u32>> {
+    match tag {
+        "builtin:CryptoCreateHmac" => Some(1..2),
+        "builtin:CryptoCreateCipheriv" | "builtin:CryptoCreateDecipheriv" => Some(1..3),
+        "builtin:CryptoObjectCopy" => Some(0..0),
+        _ => None,
+    }
 }
 
 fn hostcall_use(tag: &str) -> BuiltinUse {
@@ -509,6 +536,18 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
             "builtin:MapPrototypeSet"
             | "builtin:ClassDefineField"
             | "builtin:ObjectLiteralNamedEntry" => BuiltinUse::Stores(2),
+            "builtin:ReflectSet" => BuiltinUse::Assigns,
+            // What a crypto object has been fed keeps its label inside it, and
+            // every output joins that label. Whether it is finished depends
+            // only on which calls were made.
+            "builtin:CryptoObjectUpdate"
+            | "builtin:CryptoObjectDigest"
+            | "builtin:CryptoObjectFinal"
+            | "builtin:CryptoObjectGetAuthTag"
+            | "builtin:CryptoObjectSetAuthTag"
+            | "builtin:CryptoObjectSign"
+            | "builtin:CryptoObjectVerify"
+            | "builtin:CryptoObjectEnd" => BuiltinUse::Stores(1),
             _ => match tag.strip_prefix(APPLY_HOSTCALL_TARGET_PREFIX) {
                 Some(target) if hostcall_derives_result(target) => BuiltinUse::Derives,
                 Some(_) => BuiltinUse::Acts,
@@ -548,6 +587,18 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         K::HttpClientRequestWrite | K::ClientRequestWrite => BuiltinUse::Stores(0),
         K::HttpClientRequestEnd | K::ClientRequestEnd => BuiltinUse::EndsRequest,
         K::ArrayPush | K::ArrayUnshift => BuiltinUse::Stores(0),
+        // As the host calls of the same names.
+        K::CryptoUpdate
+        | K::CryptoDigest
+        | K::CryptoCipherUpdate
+        | K::CryptoCipherFinal
+        | K::CryptoGetAuthTag
+        | K::CryptoSetAuthTag
+        | K::CryptoObjectSign
+        | K::CryptoObjectVerify
+        | K::CryptoObjectEnd
+        | K::CryptoSignFinal
+        | K::CryptoVerifyFinal => BuiltinUse::Stores(0),
         // The key decides the size and order of the collection, and the event
         // name decides which listeners run.
         K::MapSet | K::EmitterEmit => BuiltinUse::Stores(1),
@@ -669,6 +720,7 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::BufferReadUInt32Le
         | K::BufferReadUInt32Be
         | K::BufferToJson
+        | K::CryptoCopy
         | K::MathAbs
         | K::MathCeil
         | K::MathFloor
@@ -936,17 +988,7 @@ impl InterpreterCore {
                 }
             }
             OperandUse::Store { object, key, value } => {
-                let key_register = match key {
-                    StoreKey::Register(register) => Some(register),
-                    StoreKey::Pool(_) => None,
-                };
-                let chosen = self.higher_registers(None, [Some(object), key_register])?;
-                if *self.get_register_label(value)? != Label::Public
-                    && self.store_shapes_object(module, object, key)?
-                {
-                    return self.higher_registers(chosen, [Some(value)]);
-                }
-                Ok(chosen)
+                self.store_label(module, None, object, key, value)
             }
             OperandUse::Construct {
                 callee,
@@ -989,7 +1031,7 @@ impl InterpreterCore {
                         true,
                     )
                 }
-                usage => self.builtin_steering_label(usage, None, None, args),
+                usage => self.builtin_steering_label(module, usage, None, None, args),
             },
             OperandUse::Call {
                 callee,
@@ -1021,7 +1063,7 @@ impl InterpreterCore {
                         let chosen = self.higher_registers(None, [Some(callee)])?;
                         return self.bound_label(&builtin, chosen, args);
                     }
-                    self.builtin_steering_label(usage, Some(callee), receiver, args)
+                    self.builtin_steering_label(module, usage, Some(callee), receiver, args)
                 }
                 // The choice of function is the only thing a guest call adds:
                 // its parameters keep their labels.
@@ -1101,6 +1143,7 @@ impl InterpreterCore {
 
     fn builtin_steering_label(
         &self,
+        module: &Ir3Module,
         usage: BuiltinUse,
         callee: Option<Reg>,
         receiver: Option<Reg>,
@@ -1165,7 +1208,15 @@ impl InterpreterCore {
                 }
                 self.higher_range(self.higher_registers(None, [callee, receiver])?, args)
             }
-            BuiltinUse::Calls | BuiltinUse::Applies | BuiltinUse::Acts => {
+            // A fourth argument is another object to write to.
+            BuiltinUse::Assigns if args.count == 3 => self.store_label(
+                module,
+                self.higher_registers(None, [callee, receiver])?,
+                args.start,
+                StoreKey::Register(args.start.saturating_add(1)),
+                args.start.saturating_add(2),
+            ),
+            BuiltinUse::Assigns | BuiltinUse::Calls | BuiltinUse::Applies | BuiltinUse::Acts => {
                 let mut label =
                     self.higher_range(self.higher_registers(None, [callee, receiver])?, args)?;
                 // Sorting or splicing an array of secrets moves public slots
@@ -1179,6 +1230,29 @@ impl InterpreterCore {
                 Ok(label)
             }
         }
+    }
+
+    /// The object and key of an assignment decide which slot changes. The value
+    /// keeps its label in that slot, unless it changes more than that.
+    fn store_label<'a>(
+        &'a self,
+        module: &Ir3Module,
+        chosen: Option<&'a Label>,
+        object: Reg,
+        key: StoreKey,
+        value: Reg,
+    ) -> Result<Option<&'a Label>, InterpreterError> {
+        let key_register = match key {
+            StoreKey::Register(register) => Some(register),
+            StoreKey::Pool(_) => None,
+        };
+        let chosen = self.higher_registers(chosen, [Some(object), key_register])?;
+        if *self.get_register_label(value)? != Label::Public
+            && self.store_shapes_object(module, object, key)?
+        {
+            return self.higher_registers(chosen, [Some(value)]);
+        }
+        Ok(chosen)
     }
 
     /// Whether storing a value changes more than the slot that is written: an
@@ -1515,6 +1589,92 @@ impl InterpreterCore {
             self.raise_run_label(label)?;
         }
         Ok(())
+    }
+
+    /// The label of an object that a builtin has just returned and that keeps
+    /// the label of its data itself, or `None` for any other result. `observed`
+    /// is what the builtin read on the way.
+    pub(super) fn builtin_object_label(
+        &self,
+        builtin: &BuiltinFunction,
+        callee: Reg,
+        receiver: Option<Reg>,
+        args: RegRange,
+        result: &Value,
+        observed: &Label,
+    ) -> Result<Option<Label>, InterpreterError> {
+        if !self.may_label_object(result, observed) {
+            return Ok(None);
+        }
+        let tag = match builtin.kind {
+            BuiltinFunctionKind::StaticHostcall => &*builtin.module_specifier,
+            BuiltinFunctionKind::CryptoCopy => "builtin:CryptoObjectCopy",
+            _ => "",
+        };
+        self.returned_object_label(
+            builtin_use(builtin),
+            tag,
+            [Some(callee), receiver],
+            args,
+            result,
+        )
+    }
+
+    /// The same for a host call.
+    pub(super) fn hostcall_object_label(
+        &self,
+        tag: &str,
+        args: RegRange,
+        result: &Value,
+        observed: &Label,
+    ) -> Result<Option<Label>, InterpreterError> {
+        if !self.may_label_object(result, observed) {
+            return Ok(None);
+        }
+        self.returned_object_label(hostcall_use(tag), tag, NONE, args, result)
+    }
+
+    /// Most calls involve no label at all. Do not look those up.
+    #[inline(always)]
+    fn may_label_object(&self, result: &Value, observed: &Label) -> bool {
+        matches!(result, Value::Object(_))
+            && (*observed != Label::Public || self.may_have_labeled_operands())
+    }
+
+    /// A method that returns its receiver returns it whatever was stored, and
+    /// a new crypto object is one whatever its key is.
+    fn returned_object_label(
+        &self,
+        usage: BuiltinUse,
+        tag: &str,
+        [callee, receiver]: [Option<Reg>; 2],
+        args: RegRange,
+        result: &Value,
+    ) -> Result<Option<Label>, InterpreterError> {
+        let chosen = self.higher_registers(None, [callee, receiver])?;
+        let label = match (usage, crypto_data_arguments(tag)) {
+            (BuiltinUse::Stores(keys), _) => {
+                let target = receiver.or((args.count > 0).then_some(args.start));
+                if !matches!(target, Some(register) if self.read_reg_ref(register)? == result) {
+                    return Ok(None);
+                }
+                self.higher_range(
+                    chosen,
+                    RegRange {
+                        start: args.start,
+                        count: args.count.min(keys),
+                    },
+                )?
+            }
+            (_, Some(data)) => self.higher_registers(
+                chosen,
+                (0..args.count)
+                    .filter(|index| !data.contains(index))
+                    .map(|index| args.start.checked_add(index)),
+            )?,
+            _ => return Ok(None),
+        };
+        Ok(Some(label.cloned().unwrap_or(Label::Public)))
     }
 
     /// The label of the promise a builtin has just returned, or `None` when it

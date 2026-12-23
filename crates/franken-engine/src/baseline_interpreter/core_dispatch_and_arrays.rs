@@ -12693,28 +12693,39 @@ impl InterpreterCore {
             // lanes see only values seeded from these registers,
             // so this join is a sound upper bound for anything
             // they compute).
-            let result_label = match self.made_promise_label(
+            let mut own_label = self.made_promise_label(
                 &builtin,
                 args,
                 Some(receiver),
                 callee,
                 &result,
                 &callback_result_label,
-            )? {
-                Some(label) => label,
-                None => self
-                    .join_arg_range_label(args)?
-                    .join(self.get_register_label(receiver)?)
-                    .join(self.get_register_label(callee)?)
-                    .join(&receiver_state_label(self))
-                    .join(&callback_result_label),
-            };
+            )?;
+            if own_label.is_none() {
+                own_label = self.builtin_object_label(
+                    &builtin,
+                    callee,
+                    Some(receiver),
+                    args,
+                    &result,
+                    &callback_result_label,
+                )?;
+            }
+            // What was stored labels the receiver's state, also when the
+            // reference to it that is returned stays public.
+            let stored_label = self
+                .join_arg_range_label(args)?
+                .join(self.get_register_label(receiver)?)
+                .join(self.get_register_label(callee)?)
+                .join(&receiver_state_label(self))
+                .join(&callback_result_label);
             self.propagate_builtin_binary_mutation_label(
                 &builtin,
                 &receiver_val,
                 args,
-                &result_label,
+                &stored_label,
             )?;
+            let result_label = own_label.unwrap_or(stored_label);
             self.write_reg_with_label(dst, result, result_label)?;
             self.ip += 1;
             return Ok(());
@@ -12778,7 +12789,7 @@ impl InterpreterCore {
         let args_label = self
             .join_arg_range_label(args)?
             .join(self.get_register_label(callee)?);
-        let made = self.made_promise_label(
+        let mut own_label = self.made_promise_label(
             &builtin,
             args,
             None,
@@ -12786,7 +12797,17 @@ impl InterpreterCore {
             &result,
             &callback_result_label,
         )?;
-        let result_label = if let Some(label) = made {
+        if own_label.is_none() {
+            own_label = self.builtin_object_label(
+                &builtin,
+                callee,
+                None,
+                args,
+                &result,
+                &callback_result_label,
+            )?;
+        }
+        let result_label = if let Some(label) = own_label {
             label
         } else if builtin.kind == BuiltinFunctionKind::StaticHostcall
             && self.answers_later(&builtin.module_specifier, &result)
@@ -13278,7 +13299,15 @@ impl InterpreterCore {
                     }
                 };
                 let runtime_result_label = self.take_pending_hostcall_result_label();
-                let result_label = if self.answers_later(&capability.0, &result) {
+                let own_label = self.hostcall_object_label(
+                    &capability.0,
+                    args,
+                    &result,
+                    runtime_result_label.as_ref().unwrap_or(&Label::Public),
+                )?;
+                let result_label = if let Some(label) = own_label {
+                    label
+                } else if self.answers_later(&capability.0, &result) {
                     args_label
                 } else {
                     hostcall_result_contract(&capability.0)

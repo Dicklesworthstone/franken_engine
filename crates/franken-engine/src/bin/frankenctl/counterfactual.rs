@@ -318,6 +318,9 @@ struct Difference {
     instructions_executed: u64,
     recorded_action: String,
     alternative_action: String,
+    /// The weakest action that the fixed containment thresholds leave to any
+    /// policy at this guard decision, whatever its losses say.
+    threshold_action: Option<String>,
     /// The risk both policies saw.
     risk: Posterior,
     losses: Vec<ActionLoss>,
@@ -381,6 +384,7 @@ fn first_difference(
                 instructions_executed: was.hook_context.instruction_count,
                 recorded_action: recorded_action.to_string(),
                 alternative_action: alternative_action.to_string(),
+                threshold_action: Some(was.threshold_action.to_string()),
                 risk: was.posterior.clone(),
                 losses: action_losses(&recorded.policy, &alternative.policy, &was.posterior),
             }));
@@ -410,6 +414,7 @@ fn first_difference(
         instructions_executed: recorded.end.instructions_executed,
         recorded_action: recorded.end.action.clone(),
         alternative_action: alternative.end.action.clone(),
+        threshold_action: None,
         losses: action_losses(&recorded.policy, &alternative.policy, &risk),
         risk,
     }))
@@ -595,8 +600,20 @@ fn answer(
         (None, None) => (
             Verdict::Same,
             format!(
-                "`{would_be}` decides like `{was}`: the run ends as {} with action {}.",
-                recorded.end.outcome, recorded.end.action
+                "`{would_be}` decides like `{was}`: the run ends as {} with action {}.{}",
+                recorded.end.outcome,
+                recorded.end.action,
+                recorded
+                    .guard
+                    .iter()
+                    .map(|decision| {
+                        threshold_note(
+                            &decision.threshold_action.to_string(),
+                            &containment_action_for_hook(&decision.action).to_string(),
+                        )
+                    })
+                    .find(|note| !note.is_empty())
+                    .unwrap_or_default()
             ),
         ),
         (Some(difference), Some(input)) => (
@@ -642,6 +659,16 @@ fn answer(
     })
 }
 
+/// Say so if a fixed threshold, and not the losses, led to `action`.
+fn threshold_note(threshold: &str, action: &str) -> String {
+    if action == ContainmentAction::Allow.to_string() || threshold != action {
+        return String::new();
+    }
+    format!(
+        " A fixed containment threshold requires at least {threshold} at this risk, under any policy."
+    )
+}
+
 impl Difference {
     fn describe(&self, was: &str, would_be: &str) -> String {
         let place = match (self.guard_decision, &self.operation) {
@@ -654,8 +681,11 @@ impl Difference {
                 self.instructions_executed
             ),
         };
+        let note = [&self.recorded_action, &self.alternative_action]
+            .map(|action| threshold_note(self.threshold_action.as_deref().unwrap_or(""), action))
+            .concat();
         format!(
-            "{place}, `{was}` chose {} and `{would_be}` chooses {}.",
+            "{place}, `{was}` chose {} and `{would_be}` chooses {}.{note}",
             self.recorded_action, self.alternative_action
         )
     }
@@ -1049,7 +1079,9 @@ pub(super) fn usage() -> String {
         "  The run or agent-sandbox report is authenticated and replayed exactly",
         "  first. Its program then runs again on the recorded inputs, judged by",
         "  --policy at every guard decision and at the end. Capability checks, flow",
-        "  checks and the fixed containment thresholds stay as they are.",
+        "  checks and the fixed containment thresholds stay as they are. No table",
+        "  can choose less than such a threshold requires, and the answer says when",
+        "  one decided.",
         "  --policy is balanced, conservative, permissive, or a JSON file with a",
         "  matrix_id and one loss for each pair of action and risk state. Every",
         "  answer contains both tables in that format, to copy and edit.",
@@ -1071,6 +1103,7 @@ pub(super) fn usage() -> String {
 mod tests {
     use super::super::configured_evidence_tests::{directory, initialize, sandbox_fixture};
     use super::*;
+    use frankenengine_engine::baseline_interpreter::HookAction;
     use frankenengine_extension_host::host_io::HostIoResponse;
 
     /// The guard suspends this under the balanced table.
@@ -1098,6 +1131,40 @@ mod tests {
             };
             Self {
                 exit: execute_agent_sandbox(args).unwrap(),
+                dir,
+                run,
+                signer,
+            }
+        }
+
+        /// The same under `run`, which starts from a less suspicious prior.
+        fn of_run(source: &str) -> Self {
+            let dir = directory();
+            let (_, signer) = initialize(&dir);
+            let (input, trace) = (dir.join("guest.js"), dir.join("report.json"));
+            fs::write(&input, source).unwrap();
+            let flags = [
+                "--input",
+                input.to_str().unwrap(),
+                "--extension-id",
+                "guest",
+                "--goal",
+                "script",
+                "--out",
+                trace.to_str().unwrap(),
+            ];
+            let CommandSpec::Run(mut args) = parse_run_command(&flags.map(String::from)).unwrap()
+            else {
+                panic!("run flags");
+            };
+            args.evidence_authority = Some(signer.clone());
+            let run = RecordedRunArgs {
+                trace,
+                trust: signer.trust.clone(),
+                witness_trust: None,
+            };
+            Self {
+                exit: execute_run(*args).unwrap(),
                 dir,
                 run,
                 signer,
@@ -1149,7 +1216,26 @@ mod tests {
         fn lenient(&self) -> String {
             self.table(ContainmentAction::Allow, 0)
         }
+
+        fn strict(&self) -> String {
+            self.table(ContainmentAction::Allow, 90_000_000)
+        }
+
+        fn replay(&self) -> ReplayArgs {
+            ReplayArgs {
+                trace: self.run.trace.clone(),
+                compare_trace: None,
+                mode: ReplayMode::Strict,
+                out: None,
+                fleet_trace: None,
+                evidence_trust: Some(self.run.trust.clone()),
+                witness_trust: None,
+                tui_snapshot: None,
+            }
+        }
     }
+
+    const WRITES: &str = "require('fs').writeFileSync('effect', 'ran');";
 
     #[test]
     fn the_same_policy_gives_the_same_answer_for_every_ending() {
@@ -1181,21 +1267,23 @@ mod tests {
     }
 
     #[test]
-    fn a_lenient_policy_lets_the_suspended_program_finish() {
-        let incident = Incident::of(RISKY);
+    fn a_lenient_policy_decides_down_to_the_fixed_threshold() {
+        let incident = Incident::of_run(RISKY);
+        assert_eq!(incident.exit, 3);
         let before = fs::read(&incident.run.trace).unwrap();
         let (exit, signed) = incident.judged_by(&incident.lenient());
         let answer = signed.counterfactual;
         assert_eq!((exit, answer.verdict), (0, Verdict::Different));
         assert_eq!(answer.recorded.outcome, "contained");
-        let alternative = answer.alternative.unwrap();
-        assert_eq!(alternative.outcome, "completed");
-        assert_eq!(alternative.action, "allow");
+        assert_eq!(answer.recorded.action, "suspend");
+        assert_eq!(answer.alternative.unwrap().action, "sandbox");
         let difference = answer.first_difference.unwrap();
         assert!(difference.guard_decision.is_some());
         assert_eq!(difference.recorded_action, "suspend");
-        assert_eq!(difference.alternative_action, "allow");
-        // The losses are the reason: each action is its table's cheapest.
+        assert_eq!(difference.alternative_action, "sandbox");
+        assert_eq!(difference.threshold_action.as_deref(), Some("sandbox"));
+        // The recorded action is its table's cheapest. The other table would
+        // rather allow the call, which the threshold does not permit.
         let cheapest = |loss: fn(&ActionLoss) -> i64| {
             let losses = difference.losses.iter();
             losses
@@ -1206,39 +1294,87 @@ mod tests {
         };
         assert_eq!(cheapest(|entry| entry.recorded_millionths), "suspend");
         assert_eq!(cheapest(|entry| entry.alternative_millionths), "allow");
-        assert!(answer.reason.contains("suspend"), "{}", answer.reason);
+        assert!(
+            answer.reason.contains("requires at least sandbox"),
+            "{}",
+            answer.reason
+        );
         assert_eq!(fs::read(&incident.run.trace).unwrap(), before);
         incident
             .verify(incident.dir.join("counterfactual.json"))
             .unwrap();
+
+        // A sandboxed agent starts with more risk, so there the threshold alone
+        // suspends the call and no table changes that.
+        let agent = Incident::of(RISKY);
+        let (_, signed) = agent.judged_by(&agent.lenient());
+        let answer = signed.counterfactual;
+        assert_eq!(answer.verdict, Verdict::Same);
+        assert_eq!(answer.recorded.action, "suspend");
+        assert!(
+            answer.reason.contains("requires at least suspend"),
+            "{}",
+            answer.reason
+        );
     }
 
+    /// A recording that ends where a stricter table stopped the program does
+    /// not hold what the program would have done next. The commands record under
+    /// one table only, so the recorded side is made here from the other run.
     #[test]
     fn an_effect_after_the_recorded_end_is_unknown_and_not_performed() {
-        let incident = Incident::of(&format!(
-            "{RISKY} require('fs').writeFileSync('effect', 'ran');"
-        ));
-        assert_eq!(incident.exit, 3);
-        let (exit, signed) = incident.judged_by(&incident.lenient());
-        let answer = signed.counterfactual;
-        assert_eq!((exit, answer.verdict), (EXIT_UNKNOWN, Verdict::Unknown));
+        let incident = Incident::of(WRITES);
+        let effect = incident.dir.join("root/effect");
+        fs::write(&effect, "written after the run").unwrap();
+        let (_, signed) = incident.judged_by("balanced");
+        let ReplayableReport::Run(report, _) = load_replayable_report(&incident.replay()).unwrap()
+        else {
+            panic!("a completed run has a run report");
+        };
+        let mut input = report.replay_input.clone();
+        assert_eq!(input.host_effect_transcript.len(), 1);
+        input.host_effect_transcript.clear();
+        let mut prepared = prepare_run_replay(
+            &input,
+            ReplayMode::Strict,
+            None,
+            Some(&LossMatrix::balanced()),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let alternative = match prepared.execute().unwrap().0 {
+            Ok(result) => JudgedRun::completed(&prepared.orchestrator, &result),
+            Err(error) => JudgedRun::failed(&prepared.orchestrator, &error),
+        };
+        let mut recorded = alternative.clone();
+        recorded.policy = load_policy(&incident.strict()).unwrap();
+        recorded.guard.truncate(1);
+        recorded.guard[0].action = HookAction::Suspend;
+        recorded.end.outcome = "contained".to_string();
+        recorded.end.action = "suspend".to_string();
+
+        let unrecorded = unrecorded_input(&prepared, &recorded);
+        let Counterfactual {
+            original, inputs, ..
+        } = signed.counterfactual;
+        let answer = answer(original, inputs, &recorded, &alternative, unrecorded).unwrap();
+        assert_eq!(answer.verdict, Verdict::Unknown);
         assert_eq!(answer.alternative, None);
-        assert!(answer.first_difference.is_some());
+        assert_eq!(answer.first_difference.unwrap().guard_decision, Some(0));
         assert!(answer.reason.contains("fs_write"), "{}", answer.reason);
-        assert!(!incident.dir.join("root/effect").exists());
-        incident
-            .verify(incident.dir.join("counterfactual.json"))
-            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&effect).unwrap(),
+            "written after the run"
+        );
     }
 
     #[test]
     fn a_stricter_policy_answers_for_an_allowed_run_without_repeating_its_effect() {
-        let incident = Incident::of("require('fs').writeFileSync('effect', 'ran');");
+        let incident = Incident::of(WRITES);
         assert_eq!(incident.exit, 0);
         let effect = incident.dir.join("root/effect");
         fs::write(&effect, "written after the run").unwrap();
-        let strict = incident.table(ContainmentAction::Allow, 90_000_000);
-        let (exit, signed) = incident.judged_by(&strict);
+        let (exit, signed) = incident.judged_by(&incident.strict());
         let answer = signed.counterfactual;
         assert_eq!((exit, answer.verdict), (0, Verdict::Different));
         assert_eq!(answer.recorded.action, "allow");
@@ -1256,7 +1392,7 @@ mod tests {
 
     #[test]
     fn a_changed_recording_cannot_be_judged() {
-        let incident = Incident::of(&format!("Math.random(); {RISKY}"));
+        let incident = Incident::of(&format!("performance.now(); {RISKY}"));
         let report: serde_json::Value = load_json_file(&incident.run.trace).unwrap();
         let empty = serde_json::json!([]);
         let effects: Vec<(HostIoRequest, HostIoOutcome)> = vec![(
@@ -1278,9 +1414,12 @@ mod tests {
         .enumerate()
         {
             let mut changed = report.clone();
-            let recorded = changed
-                .pointer_mut(&format!("/replay/replay_input/{field}"))
-                .unwrap_or_else(|| panic!("{field} is recorded"));
+            // The report leaves out an empty list of effects.
+            let recorded = field
+                .split('/')
+                .fold(&mut changed["replay"]["replay_input"], |outer, name| {
+                    &mut outer[name]
+                });
             assert_ne!(*recorded, value, "{field}");
             *recorded = value;
             let mut args = incident.command("balanced");
@@ -1306,7 +1445,7 @@ mod tests {
 
     #[test]
     fn only_a_registered_signer_and_the_exact_answer_verify() {
-        let incident = Incident::of(RISKY);
+        let incident = Incident::of(WRITES);
         // The key must belong to the registry it is named with.
         let other = directory();
         let (_, stranger) = initialize(&other);
@@ -1346,7 +1485,7 @@ mod tests {
         assert!(error.contains("signature rejected"), "{error}");
 
         // Any changed field breaks the signature.
-        let (_, signed) = incident.judged_by(&incident.lenient());
+        let (_, signed) = incident.judged_by(&incident.strict());
         let good = serde_json::to_value(&signed).unwrap();
         let changed = incident.dir.join("changed.json");
         let zeros = "0".repeat(64);
@@ -1408,8 +1547,8 @@ mod tests {
     /// run again, so the signature alone is not believed.
     #[test]
     fn a_correctly_signed_wrong_answer_is_refused() {
-        let incident = Incident::of(RISKY);
-        let (_, mut signed) = incident.judged_by(&incident.lenient());
+        let incident = Incident::of(WRITES);
+        let (_, mut signed) = incident.judged_by(&incident.strict());
         signed.counterfactual.reason = "The program was harmless.".to_string();
         signed.counterfactual.verdict = Verdict::Same;
         let signer = load_configured_run_evidence_authority(&incident.signer).unwrap();
@@ -1465,16 +1604,7 @@ mod tests {
     #[test]
     fn runs_with_different_observations_are_not_compared() {
         let incident = Incident::of(RISKY);
-        let replay = ReplayArgs {
-            trace: incident.run.trace.clone(),
-            compare_trace: None,
-            mode: ReplayMode::Strict,
-            out: None,
-            fleet_trace: None,
-            evidence_trust: Some(incident.run.trust.clone()),
-            witness_trust: None,
-            tui_snapshot: None,
-        };
+        let replay = incident.replay();
         let ReplayableReport::Run(report, summary) = load_replayable_report(&replay).unwrap()
         else {
             panic!("a contained run has a run report");

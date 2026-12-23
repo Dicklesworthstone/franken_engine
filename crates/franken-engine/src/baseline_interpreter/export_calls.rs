@@ -76,7 +76,7 @@ impl InterpreterCore {
             }
             Err(thrown) => Err(thrown),
         };
-        let outcome = match returned {
+        let mut outcome = match returned {
             Ok((value, label)) => {
                 match self.call_json_builtin(module, "builtin:JsonStringify", value, label)? {
                     Ok((text, label)) => ExportOutcome::Returned {
@@ -93,6 +93,12 @@ impl InterpreterCore {
             }
             Err(outcome) => outcome,
         };
+        // An answer is at least as protected as what the host passed in.
+        if let ExportOutcome::Returned { label, .. } | ExportOutcome::Threw { label, .. } =
+            &mut outcome
+        {
+            *label = label.join(&call.label);
+        }
         // A `toJSON` method can queue jobs, and a call that threw has not run
         // the ones it queued.
         self.drain_runtime_checkpoint(Some(module))?;
@@ -124,16 +130,43 @@ impl InterpreterCore {
                 Err(thrown) => return Ok(Err(thrown)),
             };
         // The arguments carry the label from here on. Left pending, it would
-        // say that they decided to call the export.
+        // say that they decided to call the export, and as the label of the
+        // whole call it would say that they chose the function.
         self.replace_pending_hostcall_result_label(None)?;
-        let invoked = self.invoke_callback(
-            Some(module),
-            callee,
-            Value::Undefined,
-            arguments,
-            Some(call.label.clone()),
-            CallbackResult::Settles,
-        );
+        let invoked = if call.label == Label::Public {
+            self.invoke_callback(
+                Some(module),
+                callee,
+                Value::Undefined,
+                arguments,
+                Some(Label::Public),
+                CallbackResult::Unused,
+            )
+        } else {
+            let labels = IsolatedCallLabels {
+                receiver: Label::Public,
+                arguments: IsolatedArgumentLabels::Uniform(call.label.clone()),
+            };
+            self.preflight_inline_method_call_with_labels(
+                Some(module),
+                &callee,
+                arguments.len(),
+                None,
+                Some(&labels),
+                0,
+            )
+            .and_then(|_| {
+                self.run_labeled_callback(
+                    Some(module),
+                    callee,
+                    Value::Undefined,
+                    arguments,
+                    None,
+                    Some(labels),
+                    CallbackResult::Unused,
+                )
+            })
+        };
         match invoked {
             Ok(completion) => Ok(Ok(completion)),
             Err(error) => self.thrown_by_export(error).map(Err),
@@ -230,6 +263,10 @@ impl InterpreterCore {
             .map_err(missing)?;
         self.drain_runtime_checkpoint(Some(module))?;
         self.raise_unhandled_rejection()?;
+        if !self.promise_is_settled(handle) {
+            // How long the host waits now depends on which promise this is.
+            self.raise_run_label(&label)?;
+        }
         self.run_event_loop_until(Some(module), |core| core.promise_is_settled(handle))?;
         let record = self.promise_store.get(handle).map_err(missing)?;
         let label = label.join(&record.label);

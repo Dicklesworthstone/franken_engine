@@ -402,6 +402,9 @@ fn a_labelled_argument_labels_what_comes_back() {
     );
 }
 
+/// Ignoring the argument, passing it on or waiting for something else decides
+/// nothing. A `.then` handler that receives protected data still counts as
+/// steered by it.
 #[test]
 fn a_protected_argument_that_steers_nothing_leaves_later_calls_alone() {
     let protected = ExportCall {
@@ -423,7 +426,6 @@ export function say() { console.log('hi'); return 1; }
         "return x + 1;",
         "return JSON.stringify([x]);",
         "return Promise.resolve(x);",
-        "return Promise.resolve(JSON.stringify([x])).then((text) => text + '.');",
         "return (async () => { const text = JSON.stringify([x]); await null; return text; })();",
         "return new Promise((done) => setTimeout(() => done(x), 1));",
     ];

@@ -1324,6 +1324,16 @@ impl Generator {
     }
 }
 
+/// An optimized build runs all generated programs. A debug build takes about
+/// half a second for each run, so it takes an eighth of them.
+const fn share(programs: u64) -> u64 {
+    if cfg!(debug_assertions) {
+        programs / 8
+    } else {
+        programs
+    }
+}
+
 /// Two runs of one program that differ only in the secret may differ only in
 /// where their output stops.
 fn generated_programs_agree(first_seed: u64, programs: u64) {
@@ -1365,26 +1375,26 @@ fn generated_programs_agree(first_seed: u64, programs: u64) {
 
 #[test]
 fn generated_programs_agree_part_1() {
-    generated_programs_agree(0, 800);
+    generated_programs_agree(0, share(800));
 }
 
 #[test]
 fn generated_programs_agree_part_2() {
-    generated_programs_agree(800, 800);
+    generated_programs_agree(800, share(800));
 }
 
 #[test]
 fn generated_programs_agree_part_3() {
-    generated_programs_agree(1600, 800);
+    generated_programs_agree(1600, share(800));
 }
 
 #[test]
 fn generated_programs_agree_part_4() {
-    generated_programs_agree(2400, 800);
+    generated_programs_agree(2400, share(800));
 }
 
 /// Which instructions the generated programs execute. Profiling keeps a run on
-/// the ordinary dispatcher, so this is a separate pass over every fourth seed.
+/// the ordinary dispatcher, so this is a separate pass over every second seed.
 #[test]
 fn generated_programs_execute_the_instructions_that_steer() {
     let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
@@ -1393,7 +1403,7 @@ fn generated_programs_execute_the_instructions_that_steer() {
         enable_memory_profiling: false,
         ..ProfilingConfig::default()
     });
-    for seed in (0..3200).step_by(4) {
+    for seed in (0..share(3200)).step_by(2) {
         let source = Generator { state: seed }.program();
         run_with(
             &mut orchestrator,
@@ -1441,7 +1451,7 @@ fn generated_programs_execute_the_instructions_that_steer() {
 #[test]
 fn safe_mode_refuses_at_the_same_place() {
     let mut tier_one_instructions = 0;
-    for seed in 0..400 {
+    for seed in 0..share(400) {
         let source = Generator { state: seed }.program();
         let (sink, credential) = PROTECTED[(seed % PROTECTED.len() as u64) as usize];
         let mut normal = ExecutionOrchestrator::new(OrchestratorConfig::default());

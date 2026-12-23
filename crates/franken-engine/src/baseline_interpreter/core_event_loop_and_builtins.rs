@@ -16979,7 +16979,7 @@ impl InterpreterCore {
     /// One callback. The run label is raised by whatever entering it, or using
     /// its result, gives away.
     #[allow(clippy::too_many_arguments)]
-    fn run_labeled_callback(
+    pub(super) fn run_labeled_callback(
         &mut self,
         module: Option<&Ir3Module>,
         callee: Value,

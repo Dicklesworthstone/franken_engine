@@ -103,6 +103,10 @@ fn assert_refused(files: &[(&str, &str)], diagnostic: &str) {
 
 /// Run a standalone entry with neither filesystem nor loader capabilities.
 fn standalone(source: &str, lane: LaneChoice) -> Result<Vec<String>, String> {
+    standalone_with(source, lane, &[])
+}
+
+fn standalone_with(source: &str, lane: LaneChoice, extra: &[&str]) -> Result<Vec<String>, String> {
     let package = ExtensionPackage {
         extension_id: "inline-esm-namespace".to_string(),
         source: source.to_string(),
@@ -115,8 +119,9 @@ fn standalone(source: &str, lane: LaneChoice) -> Result<Vec<String>, String> {
             "console",
             "timer",
         ]
-        .into_iter()
-        .map(str::to_string)
+        .iter()
+        .chain(extra)
+        .map(|tag| (*tag).to_string())
         .collect(),
         version: "1.0.0".to_string(),
         metadata: Default::default(),
@@ -141,6 +146,7 @@ fn standalone(source: &str, lane: LaneChoice) -> Result<Vec<String>, String> {
 fn standalone_namespaces_snapshot_named_exports_without_a_module_loader() -> Result<(), String> {
     // Both lanes run without module_load or filesystem authority. Exercise
     // source facades, callable exports, private builtins, and lazy providers.
+    // Only stream/web is loaded as a module, which takes module_load.
     for (name, member) in [
         ("assert", "ok"),
         ("assert/strict", "ok"),
@@ -181,7 +187,14 @@ console.log(Object.getPrototypeOf(ns)===null,Object.isExtensible(ns),
 "#
         );
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-            let actual = standalone(&source, lane)
+            let extra: &[&str] = if name == "stream/web" {
+                let refused = standalone(&source, lane).expect_err("a load without authority");
+                assert!(refused.contains("module_load"), "{lane:?}: {refused}");
+                &["module_load"]
+            } else {
+                &[]
+            };
+            let actual = standalone_with(&source, lane, extra)
                 .map_err(|error| format!("{name} on {lane:?} failed with {error}"))?;
             let expected = if name == "perf_hooks" {
                 "true false [object Module] false object"

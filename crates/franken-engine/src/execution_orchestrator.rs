@@ -6040,6 +6040,8 @@ impl ExecutionOrchestrator {
                 Ok(execution) => execution,
                 Err(error) => Err(OrchestratorError::Cell(error)),
             };
+            // Until the recorders say otherwise.
+            replay_gap = "host or module inputs were not recorded";
             // Finalize after every interpreter attempt, including failures. Otherwise
             // a valid prefix could be resumed by a later run and falsely certified as
             // one exact replay.
@@ -6157,7 +6159,6 @@ impl ExecutionOrchestrator {
                     executed
                 }
                 Err(primary_error) => {
-                    replay_gap = "the interpreter reported no replayable state";
                     let mut failure = PendingPostCellFailure::from(primary_error);
                     // A matching terminal error is insufficient for replay:
                     // every expected module and host outcome must have been
@@ -6222,8 +6223,8 @@ impl ExecutionOrchestrator {
                         replay_gap = "the run was cancelled";
                     } else if has_process_effect {
                         replay_gap = "the program started a process";
-                    } else if !host_effects_recorded || !module_inputs_recorded {
-                        replay_gap = "host or module inputs were not recorded";
+                    } else if host_effects_recorded && module_inputs_recorded {
+                        replay_gap = "the interpreter reported no replayable state";
                     }
                     if host_effects_recorded
                         && !has_process_effect
@@ -10543,9 +10544,32 @@ mod tests {
             }],
             declassification_routes: Vec::new(),
         });
-        let mut cancelled = ExecutionOrchestrator::with_defaults();
-        cancelled.set_cancellation_token(CancellationToken::new());
-        cancelled.cancel_after_execution_override = true;
+        /// Cancels the run that asks it for something.
+        #[derive(Debug)]
+        struct CancelOnRequest(CancellationToken);
+        impl HostIoProvider for CancelOnRequest {
+            fn name(&self) -> &str {
+                "cancel-on-request"
+            }
+            fn perform(&self, _: &HostIoRequest, _: &[HostIoCapability]) -> HostIoOutcome {
+                self.0.cancel();
+                Err(HostIoError::Denied {
+                    reason: "cancelled".to_string(),
+                })
+            }
+        }
+        let token = CancellationToken::new();
+        let mut cancelled = commonjs();
+        cancelled.set_host_io(
+            Arc::new(CancelOnRequest(token.clone())),
+            Some(Arc::new(
+                frankenengine_extension_host::host_io::InMemoryHostIoTranscript::recording(),
+            )),
+        );
+        cancelled.set_cancellation_token(token);
+        let mut cancelled_late = ExecutionOrchestrator::with_defaults();
+        cancelled_late.set_cancellation_token(CancellationToken::new());
+        cancelled_late.cancel_after_execution_override = true;
         let mut quarantined = ExecutionOrchestrator::with_defaults();
         quarantined
             .containment_executor
@@ -10570,6 +10594,16 @@ mod tests {
             Some(Arc::new(
                 frankenengine_extension_host::host_io::InMemoryHostIoTranscript::recording(),
             )),
+        );
+        let mut effects_unrecorded = ExecutionOrchestrator::with_defaults();
+        effects_unrecorded.set_host_io(
+            Arc::new(
+                frankenengine_extension_host::host_io::SandboxedHostIo::with_root(
+                    entropy_root.path(),
+                )
+                .unwrap(),
+            ),
+            None,
         );
         let mut spawned = commonjs();
         spawned.set_process_spawn(
@@ -10709,10 +10743,21 @@ mod tests {
             (
                 "cancellation",
                 cancelled,
-                simple_package(),
+                script(
+                    "try { require('crypto').randomBytes(4); } catch {} for (;;) {}",
+                    &["module_load", "random_read"],
+                ),
                 (ExtensionLifecycle, "stop"),
                 Some("cancelled"),
                 Some("the run was cancelled"),
+            ),
+            (
+                "cancellation after the program had ended",
+                cancelled_late,
+                simple_package(),
+                (ExtensionLifecycle, "stop"),
+                Some("cancelled"),
+                Some("the program had finished when the run failed"),
             ),
             (
                 "quarantined extension",
@@ -10734,7 +10779,15 @@ mod tests {
                 Some("the program started a process"),
             ),
             (
-                "failure with unrecorded inputs",
+                "failure with unrecorded host effects",
+                effects_unrecorded,
+                package_with_source("throw 'x';"),
+                (GuestFailure, "stop"),
+                Some("execution_failed"),
+                Some("host or module inputs were not recorded"),
+            ),
+            (
+                "failure without an expected module",
                 modules_missing,
                 package_with_source("throw 'x';"),
                 (GuestFailure, "stop"),

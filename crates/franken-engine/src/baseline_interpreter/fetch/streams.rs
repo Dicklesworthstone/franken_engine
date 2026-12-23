@@ -397,10 +397,8 @@ impl InterpreterCore {
             None
         };
         self.join_object_mutation_label(id, label)?;
-        if method != "@fetch" {
-            self.join_pending_promise_label(promise, label)?;
-            self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
-        }
+        self.join_pending_promise_label(promise, label)?;
+        self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
         self.fetch_stream_operation(
             Some(module),
             vec![
@@ -415,11 +413,6 @@ impl InterpreterCore {
                 signal.map_or(Value::Undefined, Value::Object),
             ],
         )?;
-        if method == "@fetch" {
-            let promise_label = label.join(&self.fetch_answer_floor(id));
-            self.join_pending_promise_label(promise, &promise_label)?;
-            self.join_into_pending_hostcall_result_label(Some(promise_label))?;
-        }
         self.mutate_heap(|heap| match heap[id.0 as usize].host_slots_mut() {
             Some(HostObjectSlots::FetchResponse(slots)) => slots.body_used = true,
             Some(HostObjectSlots::FetchRequest(slots)) => slots.body_used = true,
@@ -455,14 +448,9 @@ impl InterpreterCore {
             core.json_observe_reachable_value(&value)?;
             let label = core.json_parse_context_label()?;
             let promise = crate::promise_model::PromiseHandle(promise);
-            let settlement_label = if method == "@fetch" {
-                label.join(&core.fetch_answer_floor(id))
-            } else {
-                label.clone()
-            };
             if !success {
-                let error = core.throw_guest_value(value, label)?;
-                core.complete_fetch_promise(Some(module), promise, Err(error), settlement_label)?;
+                let error = core.throw_guest_value(value, label.clone())?;
+                core.complete_fetch_promise(Some(module), promise, Err(error), label)?;
                 return Ok(Value::Undefined);
             }
             let mut scratch = 0;
@@ -500,12 +488,18 @@ impl InterpreterCore {
                     _ => unreachable!("authenticated Fetch body"),
                 });
                 if method == "@fetch" {
+                    // As for a request without a stream: one that fails before
+                    // it is sent got no answer.
                     let result = core.send_fetch_request_object(id, &mut scratch, true);
+                    let settled = match result {
+                        Ok(_) => label.join(&core.fetch_answer_floor(id)),
+                        Err(_) => label.clone(),
+                    };
                     return core.finish_fetch_request_dispatch(
                         Some(module),
                         promise,
                         result,
-                        settlement_label.clone(),
+                        settled,
                     );
                 }
                 if matches!(method, "blob" | "formData") {
@@ -517,7 +511,7 @@ impl InterpreterCore {
             })();
             core.json_release_temporary(scratch);
             if let Err(error) = completed {
-                core.complete_fetch_promise(Some(module), promise, Err(error), settlement_label)?;
+                core.complete_fetch_promise(Some(module), promise, Err(error), label)?;
             }
             Ok(Value::Undefined)
         })

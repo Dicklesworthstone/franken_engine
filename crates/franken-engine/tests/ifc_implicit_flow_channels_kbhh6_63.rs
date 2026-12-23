@@ -1320,6 +1320,15 @@ fn a_copy_of_the_secret_keeps_its_label() {
             ("RegExp match", "send(/(.*)/.exec(S)[1]);"),
             ("Buffer", "send(Buffer.from(S).toString('utf8'));"),
             ("split and join", "send(S.split('').join(''));"),
+            (
+                "data URL answer",
+                "fetch('data:,' + S).then((r) => r.text()).then((t) => send(t));",
+            ),
+            (
+                "blob URL answer",
+                "fetch(URL.createObjectURL(new Blob([S]))).then((r) => r.text()) \
+                 .then((t) => send(t));",
+            ),
             ("spread element", "const a = [0, ...[S]]; send(a[1]);"),
             ("spread text", "const a = [0, ...[S]]; send(a.join('.'));"),
             ("spread twice", "const a = [...[...[S], 1]]; send(a[0]);"),
@@ -1444,6 +1453,16 @@ fn a_program_that_does_not_depend_on_the_secret_still_sends() {
         (
             "spreads it into an array",
             "const a = [0, ...[S], 1]; if (a.length === 3 && a[2] === 1) send('ok');",
+        ),
+        // Nothing outside the program answers these.
+        (
+            "reads its own data URL",
+            "fetch('data:,x').then((r) => r.text()).then((t) => { if (t === 'x') send('ok'); });",
+        ),
+        (
+            "reads its own blob URL",
+            "fetch(URL.createObjectURL(new Blob(['x']))).then((r) => r.text()) \
+             .then((t) => { if (t === 'x') send('ok'); });",
         ),
         // The last statement leaves the secret in the registers. That decides
         // nothing about the jobs that run afterwards.

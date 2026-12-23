@@ -1,5 +1,7 @@
 //! Buffered local Fetch schemes. These never enter the network provider or
-//! journal; the caller retains Fetch's existing authority and IFC gates.
+//! journal; the caller retains Fetch's existing authority and IFC gates. The
+//! response comes from the URL, the request and the Blob it names, and has the
+//! join of their labels.
 
 use super::local_url_codec::{self as codec, DecodeError};
 use super::*;
@@ -71,7 +73,7 @@ impl InterpreterCore {
                         .to_string(),
                 });
             }
-            let label = self.json_parse_context_label()?.join(&Label::Internal);
+            let label = self.json_parse_context_label()?;
             self.alloc_fetch_response(
                 FetchResponseSlots {
                     status: 200,
@@ -165,7 +167,7 @@ impl InterpreterCore {
                 ));
             }
             self.json_charge_work()?;
-            let label = self.json_parse_context_label()?.join(&Label::Internal);
+            let label = self.json_parse_context_label()?;
             self.alloc_fetch_response(
                 FetchResponseSlots {
                     status: if range.is_some() { 206 } else { 200 },
@@ -260,7 +262,7 @@ impl InterpreterCore {
             core.json_observe_reachable_value(&value)?;
             core.json_charge_work()?;
             let aborted = core.check_fetch_abort_signal(signal);
-            let label = core.json_parse_context_label()?.join(&Label::Internal);
+            let label = core.json_parse_context_label()?;
             if let Err(error) = aborted {
                 core.complete_fetch_promise(Some(module), promise, Err(error), label)?;
             } else if success {

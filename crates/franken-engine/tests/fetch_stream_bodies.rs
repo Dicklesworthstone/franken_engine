@@ -1103,7 +1103,11 @@ fn fetched_response_abort_reaches_lazy_bodies_and_pending_default_and_byob_reade
             requests: Mutex::new(Vec::new()),
             replies: Mutex::new(VecDeque::from(vec![response.clone(); 3])),
         });
-        let mut core = InterpreterCore::new(config(v8, true), "fetch-response-stream-abort");
+        let mut config = config(v8, true);
+        // Each later request depends on how the answer before it ended.
+        config.public_network_origins =
+            serde_json::from_str(r#"["http://example.test"]"#).expect("the origin is valid");
+        let mut core = InterpreterCore::new(config, "fetch-response-stream-abort");
         core.set_gc_stress_interval(Some(7));
         core.set_host_io(provider.clone(), None);
         let result = core

@@ -480,6 +480,17 @@ impl InterpreterCore {
         })
     }
 
+    /// Whether `fetch` is given text that names a `data:` or `blob:` URL. The
+    /// program itself answers it, so nothing is sent.
+    fn fetches_local_url(&self, args: RegRange) -> Result<bool, InterpreterError> {
+        Ok(match self.builtin_arg(args, 0)? {
+            Some(Value::Str(url)) => url
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:") || url.starts_with("blob:")),
+            _ => false,
+        })
+    }
+
     /// IR and first-class calls have already checked the operation gate.
     /// Conversion hooks can introduce new data, so concrete request provenance
     /// is checked again after conversion and immediately before egress.
@@ -488,8 +499,9 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let inputs = if self.decided_per_request("net:fetch") {
-            // Every label stays on the request until it is approved or refused.
+        let inputs = if self.decided_per_request("net:fetch") || self.fetches_local_url(args)? {
+            // Every label stays on the request until it is approved or refused,
+            // or becomes the label of the local answer.
             self.sink_argument_label(None, args)?
         } else {
             self.check_host_io_confidentiality("net:request", args)?;
@@ -536,10 +548,8 @@ impl InterpreterCore {
                         })?;
                         // Keep the outgoing Request labeled with its true input
                         // provenance so public stream uploads pass the
-                        // net:request confidentiality sink; start_fetch_stream_read
-                        // applies the floor of the answer to the
-                        // returned Promise without tainting the Request or its
-                        // upload reader.
+                        // net:request confidentiality sink. The answer adds
+                        // its own label when it settles the returned Promise.
                         let request_label = core.json_parse_context_label()?;
                         // The private protocol can enqueue before a fallible
                         // call epilogue returns. Preserve its Promise target.
@@ -586,11 +596,15 @@ impl InterpreterCore {
     }
 
     /// The least label of what comes back for `request`. A redirect to another
-    /// origin adds the label of that origin when it is followed.
+    /// origin adds the label of that origin when it is followed. A `data:` or
+    /// `blob:` URL is answered by the program itself.
     pub(super) fn fetch_answer_floor(&self, request: ObjectId) -> Label {
         self.heap[request.0 as usize]
             .fetch_request_slots()
             .map_or(Label::Internal, |slots| {
+                if slots.url.starts_with("data:") || slots.url.starts_with("blob:") {
+                    return Label::Public;
+                }
                 self.network_answer_label(slots.url.as_str(), &Label::Public)
             })
     }

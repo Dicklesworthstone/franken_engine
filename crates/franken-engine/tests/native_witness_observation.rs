@@ -631,9 +631,9 @@ fn caught_replay_divergence_cannot_accumulate_unmetered_request_copies() {
         1,
         "retain only the first unexpected request"
     );
-    // Replay exhaustion is a fatal host fault (`HostIoError::Denied` ->
-    // `InterpreterError::InternalError`), so the guest's `try/catch` cannot
-    // swallow it to loop 64 times or return `0`.
+    // The guest cannot catch the refusal of a tape that has ended, so it does
+    // not loop 64 times or return `0`. No capability was missing, although the
+    // interpreter reports the refusal as one.
     assert!(
         baseline
             .replay_error

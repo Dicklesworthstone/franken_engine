@@ -1044,6 +1044,7 @@ fn execute_case(
         .map_err(|_| error("native observation recorder is poisoned"))?;
     let host_effects = state.attempted.clone();
     let recording_error = state.recording_error.clone();
+    let diverged = state.diverged;
     let mut console_output = core.console_output().to_vec();
     let nondeterminism_hash = hash_json(core.nondeterminism_trace_ref())?;
     let (mut completion, instructions_executed) = match result {
@@ -1064,6 +1065,11 @@ fn execute_case(
         }
         Err(native_error) => {
             let class = match &native_error {
+                // The tape refuses a request it does not hold with the same
+                // error. That is no evidence about the program's authority.
+                InterpreterError::CapabilityDenied { .. } if diverged => {
+                    NativeObservationFailureClass::RuntimeFailure
+                }
                 InterpreterError::CapabilityDenied { .. } => {
                     NativeObservationFailureClass::CapabilityDenied
                 }

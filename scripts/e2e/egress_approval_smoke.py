@@ -401,7 +401,7 @@ def declared_public_cases(bench):
     replay = bench.cli("replay", "run", "--trace", saved, "--mode", "strict")
     bench.check("a declared run replays offline", replay.returncode == 0, stderr=replay.stderr[-300:])
     document = json.loads(saved.read_text())
-    del document["replay_input"]["agent_sandbox_manifest"]["public_network_origins"]
+    del document["replay"]["replay_input"]["agent_sandbox_manifest"]["public_network_origins"]
     edited = bench.path("edited.json")
     edited.write_text(json.dumps(document))
     replay = bench.cli("replay", "run", "--trace", edited, "--mode", "strict")

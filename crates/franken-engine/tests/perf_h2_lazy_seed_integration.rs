@@ -200,6 +200,8 @@ fn frankenctl_replay_strict_passes_under_lazy_seed_fixture() {
             "run",
             "--trace",
             trace_path.to_str().expect("trace path must be valid UTF-8"),
+            "--compare-trace",
+            trace_path.to_str().expect("trace path must be valid UTF-8"),
             "--mode",
             "strict",
         ])

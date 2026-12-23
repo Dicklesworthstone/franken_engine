@@ -23,8 +23,8 @@
 //!    drives `frankenctl replay --mode strict` over it. This exercises the
 //!    decode + replay + re-encode round-trip through the actual binary and
 //!    asserts strict replay completes with zero divergences. The replay source
-//!    is property-heavy so the capture is non-empty; replay compares the trace
-//!    against itself in-process.
+//!    reads the clock and properties so the capture is non-empty; replay
+//!    compares the trace against itself.
 //!
 //! Re-bless the snapshot after an intentional encode change with:
 //!   INSTA_UPDATE=always cargo test --test perf_h4_encode_buffer_integration \
@@ -34,7 +34,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use frankenengine_engine::baseline_interpreter::{ExecutionResult, QuickJsLane};
+use frankenengine_engine::baseline_interpreter::{ExecutionResult, InterpreterConfig, QuickJsLane};
+use frankenengine_engine::capability::CapabilityProfile;
 use frankenengine_engine::ir_contract::{Ir0Module, Ir3Module};
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser_api_stability::parse_script;
@@ -57,14 +58,15 @@ total;\n";
 const COMPILE_INPUT_NAME: &str = "h4_encode_fixture.js";
 const COMPILE_OUTPUT_NAME: &str = "h4_encode_artifact.json";
 
-/// Property-heavy source: drives real property-resolution nondeterminism events
-/// so the captured trace is non-empty and finalised before replay.
+/// A clock reading is an event of its own. Property reads are folded into the
+/// trace's witness.
 const TRACE_SOURCE: &str = "const config = { mode: 1, level: 2, name: 3 };\n\
 const nested = { inner: config };\n\
 const mode = config.mode;\n\
 const level = config.level;\n\
 const total = mode + level + config.name;\n\
 const deep = nested.inner;\n\
+performance.now();\n\
 total;\n";
 
 /// Ordered hash fields emitted under `compile_json["hashes"]`.
@@ -109,6 +111,8 @@ fn run_frankenctl_replay_strict(trace_path: &Path) -> Output {
         .arg("replay")
         .arg("run")
         .arg("--trace")
+        .arg(trace_path)
+        .arg("--compare-trace")
         .arg(trace_path)
         .arg("--mode")
         .arg("strict")
@@ -161,7 +165,10 @@ fn execute_trace_fixture(trace_id: &str) -> ExecutionResult {
     let module: Ir3Module = lower_ir0_to_ir3(&ir0, &context)
         .expect("trace source should lower")
         .ir3;
-    QuickJsLane::new()
+    // Reading the clock takes a grant.
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = CapabilityProfile::engine_core().capabilities().clone();
+    QuickJsLane::with_config(config)
         .execute(&module, trace_id)
         .expect("trace source should execute")
 }
@@ -193,6 +200,10 @@ fn frankenctl_run_replay_strict_passes_after_buffer_pool() {
     assert!(
         trace.event_count() > 0,
         "live execution must capture nondeterminism events to replay"
+    );
+    assert!(
+        trace.deterministic_witness.event_count > 0,
+        "property reads must be folded into the witness"
     );
     assert!(
         trace.is_finalised(),

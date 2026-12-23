@@ -94,6 +94,21 @@ fn run_frankenctl() -> String {
     String::from_utf8(output.stdout).expect("frankenctl stdout must be valid UTF-8")
 }
 
+/// Drop what a run derives from the signing key that it makes for itself.
+fn without_runtime_authority(mut report: serde_json::Value) -> serde_json::Value {
+    let fields = report.as_object_mut().expect("the report is an object");
+    for field in [
+        "evidence_chain_artifact",
+        "evidence_chain_instance_id",
+        "evidence_ledger_id",
+        "evidence_chain_head",
+        "replay_input_signature",
+    ] {
+        assert!(fields.remove(field).is_some(), "the report has `{field}`");
+    }
+    report
+}
+
 /// Visit every JSON string scalar, recursively.
 fn for_each_string(value: &serde_json::Value, visit: &mut impl FnMut(&str)) {
     match value {
@@ -155,10 +170,11 @@ fn engine_object_id_display_roundtrips_in_evidence_emission() {
     let report: serde_json::Value =
         serde_json::from_str(&stdout).expect("frankenctl run must emit valid JSON");
 
-    let second = run_frankenctl();
+    let second = serde_json::from_str(&run_frankenctl()).expect("valid JSON");
     assert_eq!(
-        stdout, second,
-        "frankenctl run evidence output must be byte-deterministic"
+        without_runtime_authority(report.clone()),
+        without_runtime_authority(second),
+        "only what the fresh signing key determines may differ between two runs"
     );
 
     let mut surfaced_hex_ids = 0usize;

@@ -281,6 +281,24 @@ enum NumberStep {
     ReverseMod(u16),
 }
 
+impl NumberStep {
+    // Keep exactly one IEEE operation per source operation. In particular,
+    // division stays division and no multiply-add fuses.
+    #[inline(always)]
+    fn apply(self, value: f64, frame: &[f64; WINDOW]) -> f64 {
+        match self {
+            Self::Add(r) => value + frame[slot(r)],
+            Self::Sub(r) => value - frame[slot(r)],
+            Self::ReverseSub(r) => frame[slot(r)] - value,
+            Self::Mul(r) => value * frame[slot(r)],
+            Self::Div(r) => value / frame[slot(r)],
+            Self::ReverseDiv(r) => frame[slot(r)] / value,
+            Self::Mod(r) => value % frame[slot(r)],
+            Self::ReverseMod(r) => frame[slot(r)] % value,
+        }
+    }
+}
+
 struct NumberChain {
     accumulator: usize,
     first: usize,
@@ -347,22 +365,20 @@ impl NumberChain {
     }
 
     fn advance(&self, frame: &mut [f64; WINDOW], induction: Induction, trips: u64) -> Option<()> {
-        let steps = &self.steps[..self.len];
+        // A chain repeats the same sequence of opcodes every trip. Give
+        // adjacent operations separate dispatch sites while keeping the
+        // accumulator dependency and every original rounding point.
+        let (groups, tail) = self.steps[..self.len].as_chunks::<4>();
         for _ in 0..trips {
             let mut value = frame[self.first];
-            for step in steps {
-                // Keep exactly one IEEE operation per source operation.
-                // In particular, division stays division and no mul-add fuses.
-                value = match *step {
-                    NumberStep::Add(r) => value + frame[slot(r)],
-                    NumberStep::Sub(r) => value - frame[slot(r)],
-                    NumberStep::ReverseSub(r) => frame[slot(r)] - value,
-                    NumberStep::Mul(r) => value * frame[slot(r)],
-                    NumberStep::Div(r) => value / frame[slot(r)],
-                    NumberStep::ReverseDiv(r) => frame[slot(r)] / value,
-                    NumberStep::Mod(r) => value % frame[slot(r)],
-                    NumberStep::ReverseMod(r) => frame[slot(r)] % value,
-                };
+            for [a, b, c, d] in groups {
+                value = a.apply(value, frame);
+                value = b.apply(value, frame);
+                value = c.apply(value, frame);
+                value = d.apply(value, frame);
+            }
+            for step in tail {
+                value = step.apply(value, frame);
             }
             // Every allowed operation propagates NaN. No intermediate can
             // escape the chain, so a single test covers the whole trip.
@@ -2173,6 +2189,55 @@ mod tests {
                     assert_eq!((result.number_steps, result.iterations), (4, n));
                     assert_eq!(frame, expected, "{operation:?}, reversed={reversed}, n={n}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_number_chain_matches_scalar_groups_and_tails_bit_for_bit() {
+        let induction = Induction {
+            counter: 1,
+            bound: 2,
+            condition: 3,
+            jump_on_true: true,
+            stride: -1,
+            start: 63,
+            until_exit: 64,
+        };
+        for len in 1..=MAX_BODY {
+            let mut body = Vec::new();
+            for i in 0..len {
+                let (op, lhs, rhs) = match i % 8 {
+                    0 => (Op::Add, 0, 1),
+                    1 => (Op::Mul, 0, 4),
+                    2 => (Op::Sub, 5, 0),
+                    3 => (Op::Div, 0, 6),
+                    4 => (Op::Mod, 0, 7),
+                    5 => (Op::Sub, 0, 5),
+                    6 => (Op::Div, 6, 0),
+                    _ => (Op::Mod, 7, 0),
+                };
+                body.push(instruction(op, 0, lhs, rhs));
+            }
+            // Copies can make the original body longer than the chain.
+            while body.len() < 3 {
+                body.push(instruction(Op::Move, 0, 0, 0));
+            }
+            let chain = NumberChain::prove(&body, 1).unwrap();
+            assert_eq!(chain.len, len);
+            let mut reference = [0.0; WINDOW];
+            reference[..8].copy_from_slice(&[-0.0, 63.0, -1.0, 0.0, 0.25, 100.125, 3.75, 4.5]);
+            let initial = reference;
+            for n in 1..=64 {
+                execute_number_body(&body, &mut reference).unwrap();
+                reference[1] -= 1.0;
+                let mut actual = initial;
+                chain.advance(&mut actual, induction, n).unwrap();
+                assert_eq!(
+                    actual.map(f64::to_bits),
+                    reference.map(f64::to_bits),
+                    "{len} steps, {n} trips"
+                );
             }
         }
     }

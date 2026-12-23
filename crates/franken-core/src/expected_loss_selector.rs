@@ -3117,7 +3117,7 @@ mod tests {
                         malicious * MILLION / steps,
                         unknown * MILLION / steps,
                     );
-                    let mut severity = |table: &mut ExpectedLossSelector| {
+                    let severity = |table: &mut ExpectedLossSelector| {
                         table.select(&posterior).action.severity()
                     };
                     let middle = severity(&mut balanced);

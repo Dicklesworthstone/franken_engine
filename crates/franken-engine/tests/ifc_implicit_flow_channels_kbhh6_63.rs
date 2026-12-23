@@ -195,8 +195,13 @@ fn run_with(
         ),
         Sink::Console => ("", "const send = (x) => { console.log(x); };"),
     };
+    let net = if body.contains("net.createServer") {
+        "const net = require('net');"
+    } else {
+        ""
+    };
     let source = format!(
-        "const fs = require('fs'); {http}\n{source_of_s}\n{emit}\n\
+        "const fs = require('fs'); {http} {net}\n{source_of_s}\n{emit}\n\
          const emit = (i) => {{ send('@' + i + '@'); }};\n\
          const bitAt = (i) => (S.charCodeAt((i / 7) | 0) >> (i % 7)) & 1;\n{body}\n"
     );
@@ -1060,6 +1065,13 @@ fn an_event_order_chosen_by_a_secret_is_confined() {
                  (async () => [0, slow][b])().then(() => q.push('s')); \
                  Promise.resolve().then(() => 0).then(() => 0).then(() => q.push('p')); \
                  setTimeout(() => emit(i + '?' + q[0]), 5);",
+            ),
+            (
+                "empty chunk to a server in the program",
+                "const s = net.createServer((c) => { c.on('data', () => emit(i)); }); \
+                 s.listen(0, '127.0.0.1', () => { \
+                 const c = net.connect(s.address().port, '127.0.0.1'); \
+                 c.on('close', () => s.close()); c.end('x'.slice(0, b)); });",
             ),
             (
                 "event name",

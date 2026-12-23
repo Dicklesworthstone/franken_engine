@@ -6752,7 +6752,14 @@ impl InterpreterCore {
         };
         let data_label = previous_label.join(&invocation_label);
         let next_bytes_written = previous_bytes_written.saturating_add(byte_count);
-        let (task, buffered_record) = if refused {
+        let nothing_to_send = byte_count == 0 && !refused;
+        if nothing_to_send {
+            // The other side gets a `data` event for every chunk but this one.
+            self.raise_run_label(&invocation_label)?;
+        }
+        let (task, buffered_record) = if nothing_to_send {
+            (None, None)
+        } else if refused {
             drop(bytes);
             (
                 Some(PendingLoopbackTask::Error {

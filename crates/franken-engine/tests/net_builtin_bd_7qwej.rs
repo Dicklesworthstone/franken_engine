@@ -134,6 +134,29 @@ fn writes_and_end_before_connect_are_flushed_in_order() {
     assert_eq!(eval_console(source), "preconnect\nserver-close");
 }
 
+/// TCP sends nothing for an empty write, so Node v26.15.1 emits no `data`.
+#[test]
+fn empty_writes_emit_no_data() {
+    let source = r#"
+        const net = require('net');
+        const server = net.createServer((socket) => {
+            socket.write('');
+            socket.on('data', (chunk) => console.log('server', chunk.length));
+            socket.on('end', () => { console.log('end', socket.bytesRead); server.close(); });
+        });
+        server.listen(0, '127.0.0.1', () => {
+            const client = net.connect(server.address().port, '127.0.0.1');
+            client.on('data', (chunk) => console.log('client', chunk.length));
+            client.on('close', () => console.log('close', client.bytesWritten));
+            client.write('');
+            client.write('ab');
+            client.write(Buffer.alloc(0));
+            client.end('');
+        });
+    "#;
+    assert_eq!(eval_console(source), "server 2\nend 2\nclose 2");
+}
+
 #[test]
 fn server_to_client_data_end_close_order_and_encoding() {
     assert_console_cases(&[

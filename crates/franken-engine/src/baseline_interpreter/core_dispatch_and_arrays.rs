@@ -3979,6 +3979,7 @@ impl InterpreterCore {
                     headers,
                     body,
                     permit.unwrap_or(EgressPermit::Labels),
+                    &response_label,
                 )?;
                 match response {
                     Value::Object(rid) => {
@@ -4013,17 +4014,6 @@ impl InterpreterCore {
                             leading_callback: response_cb,
                             label: response_label.clone(),
                         })?;
-                        // Drive the `IncomingMessage` readable stream (`'data'`/`'end'`)
-                        // after those deliveries (higher registration seq => later turn
-                        // => the `res.on('data'|'end', …)` listeners they register
-                        // exist). Scheduled unconditionally for a real response so a
-                        // synchronous `const res = http.request(url).end(); res.on(...)`
-                        // also streams.
-                        self.schedule_stream_emission(
-                            rid,
-                            StreamEventPhase::Data,
-                            response_label.clone(),
-                        )?;
                         // An async consumer (response callback / `'response'` listener /
                         // finish callback) makes `.end()` evaluate to `undefined`; with
                         // none, the response is returned synchronously (slice-4 model).

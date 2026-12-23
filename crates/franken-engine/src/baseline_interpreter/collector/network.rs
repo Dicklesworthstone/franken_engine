@@ -311,7 +311,7 @@ impl InterpreterCore {
                 egress_label: _,
             } = state;
             if let Some(callback) = response_callback {
-                marker.closure(*callback);
+                marker.value(callback);
             }
         }
         if let Some(state) = self.http_incoming_messages.get(&id) {

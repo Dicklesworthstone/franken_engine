@@ -8111,11 +8111,7 @@ impl InterpreterCore {
         }
         if matches!(
             type_tag,
-            "HttpServer"
-                | "HttpClientRequest"
-                | "HttpIncomingMessage"
-                | "IncomingMessage"
-                | "HttpServerResponse"
+            "HttpServer" | "HttpClientRequest" | "HttpIncomingMessage" | "HttpServerResponse"
         ) {
             let method = match (type_tag, key) {
                 ("HttpServer", "listen") => Some(BuiltinFunction::new_kind(
@@ -8136,12 +8132,12 @@ impl InterpreterCore {
                 ("HttpClientRequest", "setHeader") => Some(BuiltinFunction::new_kind(
                     BuiltinFunctionKind::HttpClientRequestSetHeader,
                 )),
-                ("HttpIncomingMessage" | "IncomingMessage", "setEncoding") => Some(
-                    BuiltinFunction::new_kind(BuiltinFunctionKind::HttpIncomingMessageSetEncoding),
-                ),
-                ("HttpIncomingMessage" | "IncomingMessage", "resume") => Some(
-                    BuiltinFunction::new_kind(BuiltinFunctionKind::HttpIncomingMessageResume),
-                ),
+                ("HttpIncomingMessage", "setEncoding") => Some(BuiltinFunction::new_kind(
+                    BuiltinFunctionKind::HttpIncomingMessageSetEncoding,
+                )),
+                ("HttpIncomingMessage", "resume") => Some(BuiltinFunction::new_kind(
+                    BuiltinFunctionKind::HttpIncomingMessageResume,
+                )),
                 ("HttpServerResponse", "setHeader") => Some(BuiltinFunction::new_kind(
                     BuiltinFunctionKind::HttpServerResponseSetHeader,
                 )),
@@ -8389,97 +8385,97 @@ impl InterpreterCore {
             // stream tags resolve against one receiver-aware EventEmitter method
             // surface and one listener side table.
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "on" | "addListener",
             ) => Some(BuiltinFunction::emitter_on()),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "once",
             ) => Some(BuiltinFunction::new_kind(BuiltinFunctionKind::EmitterOnce)),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "off" | "removeListener",
             ) => Some(BuiltinFunction::new_kind(BuiltinFunctionKind::EmitterOff)),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "removeAllListeners",
             ) => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::EmitterRemoveAllListeners,
             )),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "listenerCount",
             ) => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::EmitterListenerCount,
             )),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "eventNames",
             ) => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::EmitterEventNames,
             )),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "prependListener",
             ) => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::EmitterPrependListener,
             )),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "prependOnceListener",
             ) => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::EmitterPrependOnceListener,
             )),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "emit",
             ) => Some(BuiltinFunction::new_kind(BuiltinFunctionKind::EmitterEmit)),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "getMaxListeners",
             ) => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::EmitterGetMaxListeners,
             )),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "setMaxListeners",
             ) => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::EmitterSetMaxListeners,
             )),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "listeners",
             ) => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::EmitterListeners,
             )),
             (
-                "ClientRequest" | "IncomingMessage" | "EventEmitter" | "Readable" | "Writable"
-                | "NetServer" | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster"
-                | "ChildProcess" | "ChildProcessStream",
+                "ClientRequest" | "EventEmitter" | "Readable" | "Writable" | "NetServer"
+                | "NetSocket" | "TlsServer" | "TlsSocket" | "Cluster" | "ChildProcess"
+                | "ChildProcessStream",
                 "rawListeners",
             ) => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::EmitterRawListeners,

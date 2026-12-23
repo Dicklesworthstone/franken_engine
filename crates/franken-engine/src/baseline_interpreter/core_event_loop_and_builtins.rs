@@ -2255,16 +2255,6 @@ impl InterpreterCore {
                 {
                     return self.drive_readable_from_pump(object_id, module);
                 }
-                // bd-3894s slice (2d): a deferred readable-stream emission
-                // (`'data'`/`'end'` on an `IncomingMessage`) carries no real handler
-                // closure — it is identified by its registration sequence and
-                // dispatched here BEFORE the closure-callback path, so the sentinel
-                // `ClosureHandle(0)` it stored is never invoked as a closure.
-                if let Some(emission) =
-                    self.remove_pending_stream_emission(macrotask.registration_seq)
-                {
-                    return self.drive_stream_emission(emission, module, macrotask.label.clone());
-                }
                 // bd-201vt / bd-3894s slice (2c): an async host-I/O callback — a fs
                 // callback (`fs.readFile`/`fs.writeFile`, err-first `cb(err[, data])`)
                 // or an http response callback (`http.get`/`http.request`'s

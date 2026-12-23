@@ -29,6 +29,8 @@ fn capacity_error() -> io::Error {
 /// remains unchanged; only `body_bytes` removes chunk framing for the consumer.
 #[derive(Debug)]
 pub struct ParsedHttpResponse<'a> {
+    /// The minor version: HTTP/1.0 or HTTP/1.1.
+    pub version_minor: u8,
     pub status: u16,
     pub status_text: &'a [u8],
     header_bytes: &'a [u8],
@@ -201,6 +203,7 @@ pub fn parse_http_response<'a>(raw: &'a [u8], method: &str) -> io::Result<Parsed
         framer.body_len
     };
     Ok(ParsedHttpResponse {
+        version_minor: raw[final_head.start + 7] - b'0',
         status: final_head.head.status,
         status_text: &raw[final_head.start + 13..final_head.start + final_head.head.status_end],
         header_bytes: &raw[final_head.start + final_head.head.status_end + 2..final_head.end - 2],
@@ -855,6 +858,10 @@ mod tests {
     #[test]
     fn clean_eof_is_required_for_close_delimited_responses() {
         let message = b"HTTP/1.0 200 OK\r\n\r\nclose-delimited body";
+        assert_eq!(
+            parse_http_response(message, "GET").unwrap().version_minor,
+            0
+        );
         assert_eq!(
             read_response(&mut io::Cursor::new(message), GET, 4096).unwrap(),
             message

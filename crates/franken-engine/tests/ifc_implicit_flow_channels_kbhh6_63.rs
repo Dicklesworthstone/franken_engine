@@ -937,6 +937,27 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
             [1, 2],
         ),
         (
+            "the status of an answer",
+            "http.get('http://127.0.0.1:9/a', (r) => { r.resume(); \
+             if (r.statusCode === 200) send(1); });"
+                .to_string(),
+            [1, 2],
+        ),
+        (
+            "an answer read on demand",
+            "http.get('http://127.0.0.1:9/a', (r) => { r.on('readable', () => { \
+             if (String(r.read()) === 'ok') send(1); }); });"
+                .to_string(),
+            [1, 2],
+        ),
+        (
+            "an answer that settles a promise",
+            "new Promise((ok) => { http.get('http://127.0.0.1:9/a', ok); }) \
+             .then((r) => { if (r.statusCode === 200) send(1); });"
+                .to_string(),
+            [1, 2],
+        ),
+        (
             "after a failed request",
             format!("(async () => {{ try {{ await {bad}; }} catch (e) {{}} await {b}; }})();"),
             [0, 1],
@@ -994,6 +1015,29 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
                 sent,
                 "{name}, declared {declared}: {run:?}"
             );
+        }
+    }
+}
+
+/// The client reads the parts of a URL object itself, not through a property
+/// that would carry their label.
+#[test]
+fn a_url_object_with_a_protected_part_is_not_sent() {
+    for part in [
+        "const u = new URL('http://127.0.0.1:9/' + S);",
+        "const u = new URL('http://127.0.0.1:9/'); u.pathname = S;",
+        "const u = new URL('http://127.0.0.1:9/'); u.searchParams.append('k', S);",
+        "const u = new URL('http://127.0.0.1:9/'); u.searchParams.append(S, 'v');",
+    ] {
+        for call in [
+            "http.get(u, () => {}).on('error', () => {});",
+            "const q = http.request(u, { method: 'POST' }); q.on('error', () => {}); q.end();",
+        ] {
+            let body = format!("{part} {call}");
+            let sent = |protected| run(&body, Sink::Network, false, OPPOSITES[0], protected);
+            assert_eq!(sent(false).output.len(), 1, "not live: {body}");
+            let confined = sent(true);
+            assert!(confined.output.is_empty(), "{body}: {confined:?}");
         }
     }
 }

@@ -7018,12 +7018,15 @@ fn net_request_with_response_callback_schedules_delivery_bd_3894s() {
         .macrotask
         .expect("response callback task");
     assert_eq!(callback_task.label, Label::Internal);
-    let stream_task = core
-        .event_loop
-        .turn()
-        .macrotask
-        .expect("response stream task");
-    assert_eq!(stream_task.label, Label::Internal);
+    assert!(
+        core.event_loop.turn().macrotask.is_none(),
+        "the answer emits nothing before the program reads it"
+    );
+    let stream = &core.readable_from_streams[&resp_id];
+    assert_eq!(stream.lifecycle_label, Label::Internal);
+    assert_eq!(stream.buffer.len(), 1, "the body is one unread chunk");
+    assert_eq!(stream.buffer[0].label, Label::Internal);
+    assert!(stream.eof_requested, "the body is complete");
 
     let _ = server.join().expect("server thread");
     let _ = std::fs::remove_dir_all(&root);
@@ -7187,23 +7190,6 @@ fn client_request_with_response_callback_delivers_after_end_bd_3894s() {
     assert_eq!(event, "response");
     assert_eq!(*leading_callback, Some(0));
     assert_eq!(label, &Label::Internal);
-    let stream_registration = *core
-        .pending_stream_emissions
-        .keys()
-        .next()
-        .expect("a deferred response stream task");
-    let mut saw_internal_stream = false;
-    while let Some(macrotask) = core.event_loop.turn().macrotask {
-        if macrotask.registration_seq == stream_registration {
-            assert_eq!(macrotask.label, Label::Internal);
-            saw_internal_stream = true;
-            break;
-        }
-    }
-    assert!(
-        saw_internal_stream,
-        "response stream task must retain the network source floor"
-    );
     assert_eq!(
         args.len(),
         1,
@@ -7223,6 +7209,11 @@ fn client_request_with_response_callback_delivers_after_end_bd_3894s() {
         Some(Value::Int(200)),
         "cb(res) receives the parsed response status"
     );
+    let stream = &core.readable_from_streams[resp_id];
+    assert_eq!(stream.lifecycle_label, Label::Internal);
+    assert_eq!(stream.buffer.len(), 1, "the body is one unread chunk");
+    assert_eq!(stream.buffer[0].label, Label::Internal);
+    assert!(stream.eof_requested, "the body is complete");
 
     let _ = server.join().expect("server thread");
     let _ = std::fs::remove_dir_all(&root);
@@ -7651,7 +7642,7 @@ fn legacy_client_request_end_rechecks_authority_before_mutation_or_provider() {
             before_label
         );
         assert!(core.pending_http_tasks.is_empty());
-        assert!(core.pending_stream_emissions.is_empty());
+        assert!(core.readable_from_streams.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(recorder.recorded_entries().is_empty());
         assert_eq!(core.hostcall_decisions.len(), before_decisions + 1);
@@ -8329,38 +8320,61 @@ fn hostcall_net_request_io_failure_records_and_continues_bd_3894s() {
     );
 }
 
-/// bd-3894s slice (2d): the parsed response object is tagged `IncomingMessage` so
-/// `res.on('data'|'end'|'error', …)` resolves to the shared
-/// `EventEmitter.prototype.on` via the `__type` member-access path, while the own
-/// data properties (`status`/`body`/`headers`/`ok`) are untouched.
+/// bd-gku4j: the answer to a request is an ordinary `Readable` that holds the raw
+/// body, beside the fields of the response.
 #[test]
-fn build_net_response_value_tags_incoming_message_bd_3894s() {
+fn build_net_response_value_is_a_readable_with_the_raw_body_bd_3894s() {
     let mut core = test_interpreter();
-    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nh\xffllo";
     let Value::Object(id) = core
-        .build_net_response_value(raw, "GET")
+        .build_net_response_value(raw, "GET", &Label::Secret)
         .expect("parse response")
     else {
         panic!("expected a response object");
     };
     let response = core.heap.get(id.0 as usize).expect("response object");
-    assert_eq!(
-        response.brand(),
-        Some("IncomingMessage"),
-        "the response is a readable-stream IncomingMessage"
-    );
-    // The data properties still win property resolution (the tag only adds `.on`).
+    assert_eq!(response.brand(), Some("Readable"));
     assert_eq!(response.properties.get("status"), Some(&Value::Int(200)));
-    assert_eq!(response.properties.get("body"), Some(&Value::str("hello")));
+    assert_eq!(
+        response.properties.get("body"),
+        Some(&Value::str("h\u{fffd}llo"))
+    );
     assert_eq!(response.properties.get("ok"), Some(&Value::Bool(true)));
+    assert_eq!(
+        response.properties.get("httpVersion"),
+        Some(&Value::str("1.1"))
+    );
+    assert_eq!(
+        response.properties.get("readableLength"),
+        Some(&Value::Int(5)),
+        "the length counts bytes, not decoded characters"
+    );
+    let stream = &core.readable_from_streams[&id];
+    assert_eq!(stream.lifecycle_label, Label::Secret);
+    assert_eq!(stream.buffer.len(), 1, "the body is one unread chunk");
+    assert_eq!(stream.buffer[0].label, Label::Secret);
+    assert!(stream.eof_requested, "the body is complete");
+    let Value::Object(chunk) = stream.buffer[0].value else {
+        panic!("the chunk must be a Buffer");
+    };
+    assert_eq!(
+        core.bytes_for_buffer_like(&Value::Object(chunk))
+            .expect("the chunk's bytes"),
+        b"h\xffllo"
+    );
+    assert_eq!(core.object_mutation_labels.get(&id), Some(&Label::Secret));
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
 }
 
-/// bd-3894s slice (2d): both the readable `IncomingMessage` and the writable
+/// bd-3894s slice (2d): both the readable answer and the writable
 /// `ClientRequest` resolve `.on` to the shared `EmitterOn` builtin via their
 /// `__type` tag; an unrelated tag does not gain an `.on` method.
 #[test]
 fn incoming_message_and_client_request_resolve_on_method_bd_3894s() {
-    for tag in ["IncomingMessage", "ClientRequest"] {
+    for tag in ["Readable", "ClientRequest"] {
         let resolved = InterpreterCore::collection_prototype_method(tag, "on")
             .unwrap_or_else(|| panic!("{tag}.on must resolve to a builtin"));
         assert!(
@@ -8374,63 +8388,34 @@ fn incoming_message_and_client_request_resolve_on_method_bd_3894s() {
     );
 }
 
+/// An object that only names itself a stream has no body to read.
 #[test]
-fn external_incoming_message_supports_set_encoding_and_resume() {
+fn a_forged_answer_is_not_a_readable() {
     let mut core = test_interpreter();
-    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-    let Value::Object(id) = core
-        .build_net_response_value(raw, "GET")
-        .expect("parse external HTTP response")
-    else {
-        panic!("expected IncomingMessage object");
-    };
-    let set_encoding =
-        InterpreterCore::collection_prototype_method("IncomingMessage", "setEncoding")
-            .expect("IncomingMessage.setEncoding must resolve");
-    assert!(matches!(
-        set_encoding.kind,
-        BuiltinFunctionKind::HttpIncomingMessageSetEncoding
-    ));
-    let resume = InterpreterCore::collection_prototype_method("IncomingMessage", "resume")
-        .expect("IncomingMessage.resume must resolve");
-    assert!(matches!(
-        resume.kind,
-        BuiltinFunctionKind::HttpIncomingMessageResume
-    ));
-    core.write_reg_with_label(0, Value::str("utf8"), Label::Public)
-        .expect("utf8 encoding arg");
-    assert_eq!(
-        core.http_incoming_set_encoding(Some(Value::Object(id)), RegRange { start: 0, count: 1 }),
-        Ok(Value::Object(id)),
-        "setEncoding('utf8') must return the IncomingMessage receiver for chaining"
-    );
-    assert_eq!(
-        core.http_incoming_resume(Some(Value::Object(id))),
-        Ok(Value::Object(id)),
-        "resume() must return the IncomingMessage receiver for chaining"
-    );
-    core.write_reg_with_label(0, Value::str("latin1"), Label::Public)
-        .expect("unsupported encoding arg");
-    assert!(
-        matches!(
-            core.http_incoming_set_encoding(
-                Some(Value::Object(id)),
-                RegRange { start: 0, count: 1 }
-            ),
-            Err(InterpreterError::TypeError { .. })
-        ),
-        "unsupported encodings remain rejected"
-    );
-    let plain = core
-        .alloc_object_with_properties(&[("__type", Value::str("IncomingMessage"))])
-        .expect("forged plain object");
-    assert!(
-        matches!(
-            core.http_incoming_resume(Some(Value::Object(plain))),
-            Err(InterpreterError::TypeError { .. })
-        ),
-        "unbranded objects cannot forge IncomingMessage receivers"
-    );
+    let module = test_module_with_functions(vec![], vec![]);
+    for tag in ["Readable", "IncomingMessage", "HttpIncomingMessage"] {
+        let forged = core
+            .alloc_object_with_properties(&[("__type", Value::str(tag))])
+            .expect("forged plain object");
+        for kind in [
+            BuiltinFunctionKind::StreamReadableResume,
+            BuiltinFunctionKind::HttpIncomingMessageResume,
+        ] {
+            assert!(
+                matches!(
+                    core.dispatch_builtin_function(
+                        &module,
+                        &BuiltinFunction::new_kind(kind),
+                        RegRange { start: 0, count: 0 },
+                        Some(Value::Object(forged)),
+                        None,
+                    ),
+                    Err(InterpreterError::TypeError { .. })
+                ),
+                "{tag}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -8692,7 +8677,7 @@ fn emitter_on_registers_listeners_in_order_and_returns_receiver_bd_3894s() {
     let target_id = core.mutate_heap(|h| {
         let id = ObjectId(h.len() as u32);
         let mut obj = HeapObject::new();
-        obj.set_brand(JsString::from("IncomingMessage"));
+        obj.set_brand(JsString::from("EventEmitter"));
         h.push(obj);
         id
     });

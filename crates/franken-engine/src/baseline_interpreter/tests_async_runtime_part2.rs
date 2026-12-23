@@ -9879,182 +9879,39 @@ fn event_snapshot_ignores_listener_mutations_after_emit_start_bd_asw4m_2() {
     );
 }
 
-/// bd-3894s slice (2d): scheduling the readable-stream `'data'` phase drives a
-/// `'data'` turn that then schedules the `'end'` turn; after `'end'` the object's
-/// listener table is released. Exercised on the module-less event-loop path (the
-/// listener closures are not invoked there — that is proven by the node mock-free
-/// e2e); this asserts the data→end chaining and the cleanup are mechanism-correct.
+/// bd-gku4j: an answer nobody reads is charged in full, runs no task, and goes away
+/// with the run. Delivery is tested with whole programs in
+/// `tests/http_answer_streams_bd_gku4j.rs`.
 #[test]
-fn stream_emission_side_table_charge_is_atomic_exact_and_scales_bd_rgx1b() {
-    let mut core = test_interpreter();
-    let first = core
-        .alloc_object_with_properties(&[("body", Value::str("first"))])
-        .expect("first response object");
-    let second = core
-        .alloc_object_with_properties(&[("body", Value::str("second"))])
-        .expect("second response object");
-    let baseline_bytes = core.estimated_memory_bytes();
-    let baseline_event_loop_bytes = core.event_loop.estimated_memory_bytes();
-    let registration_bytes = core
-        .event_loop
-        .projected_io_completion_memory_bytes(&Label::Public)
-        .saturating_sub(baseline_event_loop_bytes);
-    let retained_bytes = registration_bytes.saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES);
-
-    core.config.max_total_memory_bytes = baseline_bytes
-        .saturating_add(retained_bytes)
-        .saturating_sub(1);
-    assert!(matches!(
-        core.schedule_stream_emission(first, StreamEventPhase::Data, Label::Public),
-        Err(InterpreterError::MemoryBudgetExceeded { .. })
-    ));
-    assert!(core.pending_stream_emissions.is_empty());
-    assert_eq!(
-        core.event_loop.estimated_memory_bytes(),
-        baseline_event_loop_bytes
-    );
-    assert_eq!(core.estimated_memory_bytes(), baseline_bytes);
-
-    core.config.max_total_memory_bytes =
-        baseline_bytes.saturating_add(retained_bytes.saturating_mul(2));
-    core.schedule_stream_emission(first, StreamEventPhase::Data, Label::Public)
-        .expect("first exact stream emission charge");
-    core.schedule_stream_emission(second, StreamEventPhase::Data, Label::Public)
-        .expect("second exact stream emission charge");
-    let registrations: Vec<u64> = core.pending_stream_emissions.keys().copied().collect();
-    assert_eq!(registrations.len(), 2);
-    assert_eq!(
-        core.pending_stream_emissions_memory_bytes(),
-        MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_mul(2)
-    );
-    assert_eq!(
-        core.event_loop.estimated_memory_bytes(),
-        baseline_event_loop_bytes.saturating_add(registration_bytes.saturating_mul(2))
-    );
-    assert_eq!(
-        core.estimated_memory_bytes(),
-        baseline_bytes.saturating_add(retained_bytes.saturating_mul(2))
-    );
-    assert_eq!(
-        core.estimated_memory_bytes(),
-        core.recompute_estimated_memory_bytes()
-    );
-
-    core.clear_http_execution_state();
-    assert!(core.pending_stream_emissions.is_empty());
-    for registration in registrations {
-        assert!(core.event_loop.cancel_registration(registration).is_none());
-    }
-    assert_eq!(
-        core.event_loop.estimated_memory_bytes(),
-        baseline_event_loop_bytes
-    );
-    assert_eq!(core.estimated_memory_bytes(), baseline_bytes);
-    assert_eq!(
-        core.estimated_memory_bytes(),
-        core.recompute_estimated_memory_bytes()
-    );
-}
-
-#[test]
-fn stream_emission_seed_reset_cancels_stale_object_id_task_bd_rgx1b() {
+fn an_unread_http_answer_is_charged_and_cleared_by_a_seed_reset() {
     let mut core = test_interpreter();
     let seed = core
         .capture_execution_seed()
         .expect("test execution-seed capture must fit");
-    let stale_target = core
-        .alloc_object_with_properties(&[("body", Value::str("stale"))])
-        .expect("stale response object");
-    core.insert_event_listener(
-        stale_target,
-        "end",
-        EventListenerRecord {
-            listener: Value::BuiltinFunction(BuiltinFunction::new_kind(
-                BuiltinFunctionKind::ArrayIsArray,
-            )),
-            once: false,
-        },
-        false,
-    )
-    .expect("stale response listener");
-    core.schedule_stream_emission(stale_target, StreamEventPhase::Data, Label::Public)
-        .expect("stale response emission");
-    let registration = *core
-        .pending_stream_emissions
-        .keys()
-        .next()
-        .expect("stale response registration");
+    let baseline_heap = core.heap.len();
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstale";
+    let Value::Object(stale) = core
+        .build_net_response_value(raw, "GET", &Label::Internal)
+        .expect("parse response")
+    else {
+        panic!("expected a response object");
+    };
+    core.register_event_listener(stale, "end", 13);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    assert!(core.pending_readable_from_pumps.is_empty());
 
     core.reset_execution_state_from_seed(&seed)
-        .expect("seed reset cancels stale stream emission");
-    assert!(core.pending_stream_emissions.is_empty());
-    assert!(core.event_loop.cancel_registration(registration).is_none());
-    assert!(!core.event_listeners.contains_key(&stale_target));
+        .expect("seed reset drops the unread answer");
+    assert_eq!(core.heap.len(), baseline_heap);
+    assert!(core.readable_from_streams.is_empty());
+    assert!(!core.event_listeners.contains_key(&stale));
+    assert!(!core.object_mutation_labels.contains_key(&stale));
     assert_eq!(
         core.estimated_memory_bytes(),
         core.recompute_estimated_memory_bytes()
-    );
-
-    let reused = core
-        .alloc_object_with_properties(&[("body", Value::str("replacement"))])
-        .expect("replacement response object");
-    assert_eq!(reused, stale_target, "seed reset must reuse the ObjectId");
-    core.insert_event_listener(
-        reused,
-        "end",
-        EventListenerRecord {
-            listener: Value::BuiltinFunction(BuiltinFunction::new_kind(
-                BuiltinFunctionKind::ArrayIsArray,
-            )),
-            once: false,
-        },
-        false,
-    )
-    .expect("replacement response listener");
-
-    core.run_event_loop_until_idle();
-
-    assert_eq!(core.event_listener_records_for(reused, "end").len(), 1);
-    assert!(core.pending_stream_emissions.is_empty());
-    assert_eq!(
-        core.estimated_memory_bytes(),
-        core.recompute_estimated_memory_bytes()
-    );
-}
-
-#[test]
-fn stream_emission_drives_data_then_end_and_clears_listeners_bd_3894s() {
-    let mut core = test_interpreter();
-    let obj_id = core.mutate_heap(|h| {
-        let id = ObjectId(h.len() as u32);
-        let mut obj = HeapObject::new();
-        obj.set_brand(JsString::from("IncomingMessage"));
-        obj.properties
-            .insert("body".to_string(), Value::str("chunk-bytes"));
-        h.push(obj);
-        id
-    });
-    core.register_event_listener(obj_id, "data", 11);
-    core.register_event_listener(obj_id, "data", 12);
-    core.register_event_listener(obj_id, "end", 13);
-
-    core.schedule_stream_emission(obj_id, StreamEventPhase::Data, Label::Public)
-        .expect("stream emission scheduling fits test budget");
-    assert_eq!(
-        core.pending_stream_emissions.len(),
-        1,
-        "the 'data' emission is scheduled as one IoCompletion macrotask"
-    );
-
-    core.run_event_loop_until_idle();
-
-    assert!(
-        core.pending_stream_emissions.is_empty(),
-        "both the 'data' and the chained 'end' emission drained"
-    );
-    assert!(
-        !core.event_listeners.contains_key(&obj_id),
-        "the 'end' phase released the object's listener table"
     );
 }
 
@@ -10159,15 +10016,15 @@ fn client_request_on_error_fires_on_failed_egress_bd_3894s() {
         "the Error carries a code the listener can branch on"
     );
     assert!(
-        core.pending_stream_emissions.is_empty(),
-        "a failed egress drives no readable-stream 'data'/'end'"
+        core.readable_from_streams.is_empty(),
+        "a failed egress makes no readable stream"
     );
 }
 
 /// bd-3894s slice (2d): `http.request(url)` with a `req.on('response', …)`
 /// listener (and no `http.request(url, opts, cb)` callback) delivers the parsed
 /// response to the listener on the next event-loop turn and `.end()` evaluates to
-/// `undefined`; the readable stream is scheduled to drive afterward.
+/// `undefined`; the answer is a stream that waits to be read.
 #[test]
 fn client_request_on_response_listener_receives_response_bd_3894s() {
     use frankenengine_extension_host::host_io::{
@@ -10362,12 +10219,11 @@ fn client_request_on_response_listener_receives_response_bd_3894s() {
         ),
         "guest header normalization must preserve exact replay bytes"
     );
-    // The readable stream is scheduled to drive 'data'/'end' after the delivery.
-    assert_eq!(
-        core.pending_stream_emissions.len(),
-        1,
-        "the IncomingMessage readable stream is scheduled to emit after delivery"
-    );
+    let stream = &core.readable_from_streams[resp_id];
+    assert_eq!(stream.lifecycle_label, Label::Internal);
+    assert_eq!(stream.buffer.len(), 1, "the body is one unread chunk");
+    assert_eq!(stream.buffer[0].label, Label::Internal);
+    assert!(stream.eof_requested, "the body is complete");
 
     let _ = server.join().expect("server thread");
     let _ = std::fs::remove_dir_all(&root);
@@ -10381,7 +10237,7 @@ fn build_net_response_value_parses_status_headers_body_bd_3894s() {
     let mut core = test_interpreter();
     let raw = b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-Trace: abc\r\n\r\nmissing";
     let Value::Object(id) = core
-        .build_net_response_value(raw, "GET")
+        .build_net_response_value(raw, "GET", &Label::Public)
         .expect("parse response")
     else {
         panic!("expected a response object");
@@ -10431,7 +10287,10 @@ fn build_net_response_value_parses_status_headers_body_bd_3894s() {
 fn build_net_response_value_keeps_single_cookie_arrays_and_raw_latin1_headers() {
     let mut core = test_interpreter();
     let raw = b"HTTP/1.0 200 OK\r\nSet-Cookie: only=one\r\nX-Name: caf\xe9\r\nContent-Type:\r\nCONTENT-TYPE: ignored\r\n\r\n";
-    let Value::Object(response) = core.build_net_response_value(raw, "GET").unwrap() else {
+    let Value::Object(response) = core
+        .build_net_response_value(raw, "GET", &Label::Public)
+        .unwrap()
+    else {
         panic!("valid response must produce an object");
     };
     let response = &core.heap[response.0 as usize];
@@ -10478,7 +10337,7 @@ fn build_net_response_value_admits_header_materialization_before_allocating() {
     let previous_bytes = core.estimated_memory_bytes;
     core.config.max_total_memory_bytes = previous_bytes.saturating_add(1);
     let raw = b"HTTP/1.0 200 OK\r\nSet-Cookie: only=one\r\n\r\n";
-    core.build_net_response_value(raw, "GET")
+    core.build_net_response_value(raw, "GET", &Label::Public)
         .expect_err("response header materialization must honor the memory budget");
     assert_eq!(core.heap.len(), previous_heap_len);
     assert_eq!(core.estimated_memory_bytes, previous_bytes);
@@ -10491,7 +10350,8 @@ fn build_net_response_value_handles_empty_reply_bd_3894s() {
     let mut core = test_interpreter();
     let before = core.heap.len();
     assert_eq!(
-        core.build_net_response_value(b"", "GET").unwrap(),
+        core.build_net_response_value(b"", "GET", &Label::Public)
+            .unwrap(),
         Value::Undefined
     );
     assert_eq!(core.heap.len(), before);
@@ -10501,7 +10361,10 @@ fn build_net_response_value_handles_empty_reply_bd_3894s() {
 fn build_net_response_value_decodes_chunks_after_final_status() {
     let raw = b"HTTP/1.1 103 Early Hints\r\nX-Source: interim\r\n\r\nHTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nX-Source: final\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\nX-Source: trailer\r\n\r\n";
     let mut core = test_interpreter();
-    let Value::Object(id) = core.build_net_response_value(raw, "GET").unwrap() else {
+    let Value::Object(id) = core
+        .build_net_response_value(raw, "GET", &Label::Public)
+        .unwrap()
+    else {
         panic!("complete chunked reply must produce a response");
     };
     let response = &core.heap[id.0 as usize];
@@ -10532,7 +10395,10 @@ fn build_net_response_value_decodes_split_utf8_only_after_dechunking() {
     let raw =
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n\xc3\r\n1\r\n\xa9\r\n0\r\n\r\n";
     let mut core = test_interpreter();
-    let Value::Object(id) = core.build_net_response_value(raw, "GET").unwrap() else {
+    let Value::Object(id) = core
+        .build_net_response_value(raw, "GET", &Label::Public)
+        .unwrap()
+    else {
         panic!("complete reply must produce a response");
     };
     assert_eq!(
@@ -10545,7 +10411,10 @@ fn build_net_response_value_decodes_split_utf8_only_after_dechunking() {
 fn build_net_response_value_preserves_head_method_semantics() {
     let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n";
     let mut core = test_interpreter();
-    let Value::Object(id) = core.build_net_response_value(raw, "HEAD").unwrap() else {
+    let Value::Object(id) = core
+        .build_net_response_value(raw, "HEAD", &Label::Public)
+        .unwrap()
+    else {
         panic!("HEAD reply must produce a bodyless response");
     };
     assert_eq!(
@@ -10554,7 +10423,8 @@ fn build_net_response_value_preserves_head_method_semantics() {
     );
     let before = core.heap.len();
     assert_eq!(
-        core.build_net_response_value(raw, "GET").unwrap(),
+        core.build_net_response_value(raw, "GET", &Label::Public)
+            .unwrap(),
         Value::Undefined
     );
     assert_eq!(core.heap.len(), before);
@@ -10571,7 +10441,8 @@ fn build_net_response_value_rejects_malformed_recorded_outcomes_before_allocatio
     ] {
         let before = core.heap.len();
         assert_eq!(
-            core.build_net_response_value(raw, "GET").unwrap(),
+            core.build_net_response_value(raw, "GET", &Label::Public)
+                .unwrap(),
             Value::Undefined
         );
         assert_eq!(core.heap.len(), before);

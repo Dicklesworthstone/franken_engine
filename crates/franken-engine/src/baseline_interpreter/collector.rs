@@ -2489,7 +2489,6 @@ impl InterpreterCore {
             crypto_objects: _,
             stream_pipelines,
             next_stream_pipeline_token: _,
-            pending_stream_emissions,
             readable_from_streams,
             readable_from_awaits,
             // Labels only; weak, purged after the sweep (bd-9vouw.164).
@@ -2925,13 +2924,6 @@ impl InterpreterCore {
         }
         for state in stream_pipelines.values() {
             m.stream_pipeline(state);
-        }
-        for emission in pending_stream_emissions.values() {
-            let PendingStreamEmission {
-                object_id,
-                phase: _,
-            } = emission;
-            m.object(*object_id);
         }
         for (stream, state) in readable_from_streams {
             m.object(*stream);

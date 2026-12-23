@@ -19741,29 +19741,6 @@ impl ExecutionSeedHandle {
 // InterpreterCore — shared execution engine
 // ---------------------------------------------------------------------------
 
-/// bd-3894s slice (2d): the readable-stream emission phase for an HTTP
-/// `IncomingMessage` response. The single-shot response body is delivered as one
-/// `'data'` chunk (only when non-empty — Node emits no `'data'` for an empty body)
-/// followed by `'end'`, each on its own event-loop turn so a `res.on('data', …);
-/// res.on('end', …)` pair registered inside the response callback observes Node's
-/// data→end ordering.
-#[derive(Debug, Clone, Copy)]
-enum StreamEventPhase {
-    Data,
-    End,
-}
-
-/// bd-3894s slice (2d): a deferred readable-stream emission scheduled as an
-/// `IoCompletion` macrotask. Carries the target `IncomingMessage` object and the
-/// phase to emit; the listener closures are looked up from `event_listeners` when
-/// the macrotask fires, so they reflect every `res.on(...)` registered up to that
-/// turn (the response callback that registers them ran on an earlier turn).
-#[derive(Debug, Clone, Copy)]
-struct PendingStreamEmission {
-    object_id: ObjectId,
-    phase: StreamEventPhase,
-}
-
 /// One interpreter-owned loopback listener. Only listeners created by the
 /// current JS execution can be reached; no OS bind or ambient network
 /// authority is involved (bd-7qwej).
@@ -19923,7 +19900,7 @@ struct HttpClientRequestState {
     headers: HttpHeaders,
     body: Vec<u8>,
     ended: bool,
-    response_callback: Option<u32>,
+    response_callback: Option<Value>,
     lifecycle_label: Label,
     /// bd-9vouw.8: the label of what goes on the wire (URL, options,
     /// headers, body chunks), without the request object's own floor. The
@@ -19940,7 +19917,7 @@ struct ResolvedHttpRequest {
     path: String,
     method: String,
     headers: HttpHeaders,
-    response_callback: Option<u32>,
+    response_callback: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -21109,12 +21086,6 @@ pub struct InterpreterCore {
     crypto_objects: BTreeMap<ObjectId, CryptoObjectState>,
     stream_pipelines: BTreeMap<u32, StreamPipelineState>,
     next_stream_pipeline_token: u32,
-    /// bd-3894s slice (2d): deferred readable-stream emissions (`'data'`/`'end'`),
-    /// keyed by the `IoCompletion` macrotask registration sequence (parallel to
-    /// `pending_io_callbacks`, which carries closure callbacks). Drained by
-    /// `execute_macrotask_callback` when the macrotask fires. Each entry carries
-    /// the ordinary conservative map-entry charge.
-    pending_stream_emissions: BTreeMap<u64, PendingStreamEmission>,
     /// Finite `Readable.from` streams keyed by their JS-visible heap object.
     /// Values and IFC labels remain engine-owned while lifecycle events reuse
     /// the shared EventEmitter tables above.

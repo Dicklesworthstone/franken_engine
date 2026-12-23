@@ -6716,116 +6716,6 @@ impl InterpreterCore {
         Ok(())
     }
 
-    /// bd-3894s slice (2d): schedule a deferred readable-stream emission (`'data'` or
-    /// `'end'`) for `object_id` on the next event-loop turn. It reuses the same
-    /// `IoCompletion` macrotask phase as the response callback (a sentinel
-    /// `ClosureHandle(0)` is stored — `execute_macrotask_callback` recognizes the
-    /// emission by its registration sequence and dispatches it BEFORE the
-    /// closure-callback path, so the sentinel is never invoked). Because it is
-    /// scheduled after the response callback, it orders onto a LATER turn, by which
-    /// point the callback has registered its `res.on('data'|'end', …)` listeners.
-    pub(super) fn schedule_stream_emission(
-        &mut self,
-        object_id: ObjectId,
-        phase: StreamEventPhase,
-        label: Label,
-    ) -> Result<(), InterpreterError> {
-        let previous_promise_bytes = self.promise_runtime_memory_bytes();
-        let seq = self
-            .event_loop
-            .schedule_io_completion(crate::closure_model::ClosureHandle(0), label);
-        let next_component_bytes = self
-            .promise_runtime_memory_bytes()
-            .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES);
-        if let Err(error) =
-            self.apply_memory_component_delta(previous_promise_bytes, next_component_bytes)
-        {
-            self.event_loop.rollback_last_scheduled(seq);
-            return Err(error);
-        }
-        let previous = self
-            .pending_stream_emissions
-            .insert(seq, PendingStreamEmission { object_id, phase });
-        debug_assert!(
-            previous.is_none(),
-            "EventLoop registration sequences are unique"
-        );
-        Ok(())
-    }
-
-    pub(super) fn pending_stream_emissions_memory_bytes(&self) -> u64 {
-        u64::try_from(self.pending_stream_emissions.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
-    }
-
-    pub(super) fn remove_pending_stream_emission(
-        &mut self,
-        registration: u64,
-    ) -> Option<PendingStreamEmission> {
-        let emission = self.pending_stream_emissions.remove(&registration)?;
-        self.estimated_memory_bytes = self
-            .estimated_memory_bytes
-            .saturating_sub(MEMORY_ESTIMATE_MAP_ENTRY_BYTES);
-        Some(emission)
-    }
-
-    /// bd-3894s slice (2d): emit one readable-stream phase for an `IncomingMessage`
-    /// on the current event-loop turn. `'data'` delivers the whole response body as a
-    /// single chunk (only when non-empty — Node emits no `'data'` for an empty body)
-    /// to each `res.on('data', …)` listener, then schedules the `'end'` phase for the
-    /// next turn; `'end'` fires each `res.on('end', …)` listener with no argument and
-    /// releases the object's listener table. The listeners registered during the
-    /// `'response'` callback are present because that callback ran on an earlier turn.
-    pub(super) fn drive_stream_emission(
-        &mut self,
-        emission: PendingStreamEmission,
-        module: Option<&Ir3Module>,
-        label: Label,
-    ) -> Result<(), InterpreterError> {
-        let PendingStreamEmission { object_id, phase } = emission;
-        match phase {
-            StreamEventPhase::Data => {
-                let chunk = self
-                    .heap
-                    .get(object_id.0 as usize)
-                    .and_then(|obj| obj.properties.get("body"))
-                    .cloned()
-                    .unwrap_or(Value::Undefined);
-                let has_body = matches!(&chunk, Value::Str(s) if !s.is_empty());
-                // Admit the terminal phase before exposing data callbacks so a
-                // memory refusal cannot publish a response stream that never
-                // reaches `end`.
-                self.schedule_stream_emission(object_id, StreamEventPhase::End, label.clone())?;
-                if has_body && let Some(module) = module {
-                    let _ = self.emit_event_listener_records(
-                        module,
-                        object_id,
-                        "data",
-                        vec![chunk],
-                        label,
-                    )?;
-                }
-                Ok(())
-            }
-            StreamEventPhase::End => {
-                if let Some(module) = module {
-                    let _ = self.emit_event_listener_records(
-                        module,
-                        object_id,
-                        "end",
-                        Vec::new(),
-                        label,
-                    )?;
-                }
-                // The response stream is fully consumed; drop its listener table so
-                // the side-table stays bounded to in-flight streams.
-                self.clear_event_listeners(object_id, None);
-                Ok(())
-            }
-        }
-    }
-
     /// bd-3894s slice (2d): build the `Error`-shaped value delivered to a
     /// `req.on('error', …)` listener when the deferred egress is denied or fails. Node
     /// passes an `Error`; we model it as an object carrying `message` and `code` so a
@@ -7099,10 +6989,13 @@ impl InterpreterCore {
         Ok(Value::Object(view))
     }
 
-    /// bd-3894s slice (4): parse the raw HTTP/1.1 response bytes a `net:request`
-    /// round trip read back into the JS response object `http.get`/`fetch` returns.
-    /// The shape is a pragmatic blend of Node's `IncomingMessage` and the WHATWG
-    /// `Response`: `{ status, statusText, ok, headers, body }`, where:
+    /// Parse the raw HTTP/1.1 response bytes a request read back into the answer
+    /// a program gets: a `Readable` that already holds the body's bytes
+    /// (bd-gku4j). Everything a program can do with a stream works on it, and
+    /// nothing is emitted until the program reads. `label` is the answer's.
+    ///
+    /// Its own properties are a blend of Node's `IncomingMessage` and the WHATWG
+    /// `Response`:
     /// - `status` is the final numeric status code, after informational replies,
     /// - `statusText` is the reason phrase,
     /// - `ok` is `true` for a 2xx status (WHATWG `Response.ok` semantics),
@@ -7111,6 +7004,8 @@ impl InterpreterCore {
     ///   duplicates, and first values for singleton fields,
     /// - `rawHeaders` preserves every final-response field's name, value and
     ///   order, including duplicate fields discarded from `headers`,
+    /// - `httpVersion` and `complete` are Node's. The whole answer was read
+    ///   before the program sees it, so it is always complete,
     /// - `body` is the transfer-decoded body as a UTF-8 (lossy) string. Chunk
     ///   boundaries are removed before UTF-8 decoding, so a multi-byte scalar
     ///   split between chunks is not replaced by multiple U+FFFD characters.
@@ -7123,6 +7018,7 @@ impl InterpreterCore {
         &mut self,
         raw: &[u8],
         method: &str,
+        label: &Label,
     ) -> Result<Value, InterpreterError> {
         use frankenengine_extension_host::host_io::{
             IncomingHttpHeaderValue, SANDBOXED_HOST_IO_MAX_BYTES, parse_http_response,
@@ -7204,22 +7100,48 @@ impl InterpreterCore {
 
             let body_str = String::from_utf8_lossy(body.as_ref()).into_owned();
             let ok = (200..300).contains(&status);
-            // The legacy IncomingMessage brand supplies the readable event API.
-            // Keep the status/statusText aliases alongside Node's metadata.
-            let response_id = self.alloc_branded_object(
-                "IncomingMessage",
-                &[
-                    ("status", Value::Int(status)),
-                    ("statusCode", Value::Int(status)),
-                    ("statusText", Value::str(status_text.as_str())),
-                    ("statusMessage", Value::str(status_text.as_str())),
-                    ("ok", Value::Bool(ok)),
-                    ("headers", Value::Object(headers_id)),
-                    ("rawHeaders", Value::Object(raw_headers_id)),
-                    ("body", Value::str(body_str.as_str())),
-                ],
-            )?;
-            Ok(Value::Object(response_id))
+            let version_minor = i64::from(parsed.version_minor);
+            let mut state = Self::push_readable_state(false, 65_536, None, label.clone(), true);
+            if !body.is_empty() {
+                let chunk = self.alloc_buffer_from_bytes(body.as_ref())?;
+                self.join_binary_storage_label(chunk, label)?;
+                state.buffer.push_back(ReadableBufferedChunk {
+                    value: Value::Object(chunk),
+                    label: label.clone(),
+                    units: body.len(),
+                });
+                state.buffered_length = body.len();
+                state.data_readable_pending = true;
+            }
+            let mut properties = Self::readable_object_properties(false, 65_536).to_vec();
+            for (name, value) in &mut properties {
+                if *name == "readableLength" {
+                    *value = Value::Int(i64::try_from(body.len()).unwrap_or(i64::MAX));
+                }
+            }
+            // `status`, `statusText`, `ok` and `body` stay beside Node's names.
+            properties.extend([
+                ("status", Value::Int(status)),
+                ("statusCode", Value::Int(status)),
+                ("statusText", Value::str(status_text.as_str())),
+                ("statusMessage", Value::str(status_text.as_str())),
+                ("ok", Value::Bool(ok)),
+                ("headers", Value::Object(headers_id)),
+                ("rawHeaders", Value::Object(raw_headers_id)),
+                ("httpVersion", Value::str(format!("1.{version_minor}"))),
+                ("httpVersionMajor", Value::Int(1)),
+                ("httpVersionMinor", Value::Int(version_minor)),
+                ("complete", Value::Bool(true)),
+                ("body", Value::str(body_str.as_str())),
+            ]);
+            let answer = self.allocate_readable_with_state(state, &properties, false)?;
+            if let Value::Object(id) = answer
+                && let Err(error) = self.join_object_mutation_label(id, label)
+            {
+                self.readable_from_streams.remove(&id);
+                return Err(error);
+            }
+            Ok(answer)
         })();
         if result.is_err() {
             self.rollback_heap_to_len(previous_heap_len);
@@ -11133,7 +11055,6 @@ impl InterpreterCore {
         self.unref_timer_ids.clear();
         self.atomics_async_waiters.clear();
         self.wasm_runtime.clear();
-        self.pending_stream_emissions.clear();
 
         // Weak collection entries and their owner labels were restored with
         // the seeded heap. Clearing them here would invalidate seeded owners.

@@ -1600,7 +1600,6 @@ impl InterpreterCore {
             crypto_objects: BTreeMap::new(),
             stream_pipelines: BTreeMap::new(),
             next_stream_pipeline_token: 0,
-            pending_stream_emissions: BTreeMap::new(),
             readable_from_streams: BTreeMap::new(),
             readable_from_awaits: BTreeMap::new(),
             readable_terminal_states: BTreeMap::new(),
@@ -4167,8 +4166,14 @@ impl InterpreterCore {
                 None
             };
             let (method, headers, body) = self.resolve_net_request_options(options.as_ref());
-            let response =
-                self.perform_net_request_effect(url, method, headers, body, EgressPermit::Labels)?;
+            let response = self.perform_net_request_effect(
+                url,
+                method,
+                headers,
+                body,
+                EgressPermit::Labels,
+                &response_label,
+            )?;
             // The egress produced a real `IncomingMessage` (`Value::Object`) on
             // success, or `Value::Undefined` on a denied/failed egress (the signed
             // DENIED receipt is already recorded).
@@ -4197,15 +4202,6 @@ impl InterpreterCore {
                 }
                 None => response,
             };
-            // bd-3894s slice (2d): when a real response was produced, drive its
-            // readable stream (`'data'` then `'end'`) on later turns so
-            // `res.on('data'|'end', …)` listeners fire — whether registered inside the
-            // response callback above OR after a synchronous `const res =
-            // http.get(url)`. The emission is scheduled after the callback (higher
-            // registration seq), so it lands on a turn where the listeners exist.
-            if let Some(rid) = response_obj {
-                self.schedule_stream_emission(rid, StreamEventPhase::Data, response_label)?;
-            }
             return Ok(result);
         }
         let args_label = self.join_arg_range_label(args)?;
@@ -4604,6 +4600,7 @@ impl InterpreterCore {
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
         permit: EgressPermit,
+        answer_label: &Label,
     ) -> Result<Value, InterpreterError> {
         let response_method = match method.as_str() {
             "HEAD" => "HEAD",
@@ -4612,7 +4609,7 @@ impl InterpreterCore {
         };
         match self.perform_net_request_bytes(url, method, headers, body, permit)? {
             fetch::NetworkRequestOutcome::Response(bytes) => {
-                self.build_net_response_value(&bytes, response_method)
+                self.build_net_response_value(&bytes, response_method, answer_label)
             }
             // Keep the legacy Node HTTP path's completion behavior. Fetch
             // interprets these outcomes separately, without issuing an effect
@@ -5380,6 +5377,12 @@ impl InterpreterCore {
             .saturating_add(state.method.len() as u64)
             .saturating_add(Self::estimate_http_headers_bytes(&state.headers))
             .saturating_add(state.body.len() as u64)
+            .saturating_add(
+                state
+                    .response_callback
+                    .as_ref()
+                    .map_or(0, Self::estimate_value_bytes),
+            )
             .saturating_add(Self::estimate_label_bytes(&state.lifecycle_label))
             .saturating_add(Self::estimate_label_bytes(&state.egress_label))
     }
@@ -5456,7 +5459,6 @@ impl InterpreterCore {
                     .values()
                     .map(Self::estimate_pending_http_task_bytes),
             ))
-            .saturating_add(self.pending_stream_emissions_memory_bytes())
             .saturating_add(self.http_task_in_flight_bytes)
     }
 
@@ -8457,11 +8459,13 @@ impl InterpreterCore {
         force_get: bool,
         use_tls: bool,
     ) -> Result<ResolvedHttpRequest, InterpreterError> {
-        let first = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let response_callback = self.last_callable_arg(args)?.and_then(|value| match value {
-            Value::Closure(closure_id) => Some(closure_id),
-            _ => None,
-        });
+        let mut first = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        if let Value::Object(id) = first
+            && let Some(href) = self.url_object_property_value(id, "href")?
+        {
+            first = href;
+        }
+        let response_callback = self.last_callable_arg(args)?;
         let mut host: String;
         let port: u16;
         let expected_protocol = if use_tls { "https:" } else { "http:" };
@@ -8727,7 +8731,10 @@ impl InterpreterCore {
         } else {
             self.resolve_http_request(args, auto_end)?
         };
-        let lifecycle_label = self.join_arg_range_with_object_mutation_label(args)?;
+        let mut lifecycle_label = self.join_arg_range_with_object_mutation_label(args)?;
+        if let Some(Value::Object(id)) = self.builtin_arg(args, 0)? {
+            lifecycle_label = lifecycle_label.join(&self.url_state_label(id));
+        }
         let state = HttpClientRequestState {
             host: resolved.host,
             port: resolved.port,
@@ -9133,7 +9140,6 @@ impl InterpreterCore {
             .and_then(HeapObject::brand);
         let authenticated = match brand {
             Some("HttpIncomingMessage") => self.http_incoming_messages.contains_key(&object_id),
-            Some("IncomingMessage") => true,
             _ => false,
         };
         if !authenticated {
@@ -9540,6 +9546,7 @@ impl InterpreterCore {
             headers,
             body,
             permit.unwrap_or(EgressPermit::Labels),
+            &label,
         )?;
         if let Value::Object(response_id) = response {
             let Some(PendingHttpTask::DeliverExternalResponse { response, .. }) =
@@ -10335,7 +10342,12 @@ impl InterpreterCore {
                 let (response_callback, request_label) = self
                     .http_client_requests
                     .get(&request)
-                    .map(|state| (state.response_callback, state.lifecycle_label.clone()))
+                    .map(|state| {
+                        (
+                            state.response_callback.clone(),
+                            state.lifecycle_label.clone(),
+                        )
+                    })
                     .ok_or(InterpreterError::ObjectNotFound { id: request.0 })?;
                 let response_label = request_label.join(
                     &self
@@ -10365,7 +10377,7 @@ impl InterpreterCore {
                         self.with_event_job_gc_request(Vec::new(), |core| {
                             core.invoke_callback(
                                 Some(module),
-                                Value::Closure(callback),
+                                callback,
                                 Value::Undefined,
                                 vec![Value::Object(message)],
                                 Some(response_label.clone()),
@@ -10396,7 +10408,12 @@ impl InterpreterCore {
                 let (response_callback, lifecycle_label) = self
                     .http_client_requests
                     .get(&request)
-                    .map(|state| (state.response_callback, state.lifecycle_label.clone()))
+                    .map(|state| {
+                        (
+                            state.response_callback.clone(),
+                            state.lifecycle_label.clone(),
+                        )
+                    })
                     .ok_or(InterpreterError::ObjectNotFound { id: request.0 })?;
                 let response_label = label.join(&lifecycle_label);
                 let Some(response) = response else {
@@ -10410,16 +10427,11 @@ impl InterpreterCore {
                     )?;
                     return Ok(());
                 };
-                self.schedule_stream_emission(
-                    response,
-                    StreamEventPhase::Data,
-                    response_label.clone(),
-                )?;
                 if let (Some(module), Some(callback)) = (module, response_callback) {
                     self.with_event_job_gc_request(Vec::new(), |core| {
                         core.invoke_callback(
                             Some(module),
-                            Value::Closure(callback),
+                            callback,
                             Value::Undefined,
                             vec![Value::Object(response)],
                             Some(response_label.clone()),
@@ -10609,12 +10621,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn clear_http_execution_state(&mut self) {
-        let registrations: Vec<u64> = self
-            .pending_http_tasks
-            .keys()
-            .chain(self.pending_stream_emissions.keys())
-            .copied()
-            .collect();
+        let registrations: Vec<u64> = self.pending_http_tasks.keys().copied().collect();
         let previous_promise_bytes = self.promise_runtime_memory_bytes();
         for registration in registrations {
             self.event_loop.cancel_registration(registration);
@@ -10629,11 +10636,6 @@ impl InterpreterCore {
             .chain(self.http_incoming_messages.keys())
             .chain(self.http_server_responses.keys())
             .copied()
-            .chain(
-                self.pending_stream_emissions
-                    .values()
-                    .map(|emission| emission.object_id),
-            )
             .collect();
         self.http_servers.clear();
         self.http_client_requests.clear();
@@ -10641,7 +10643,6 @@ impl InterpreterCore {
         self.http_server_responses.clear();
         self.http_agents.clear();
         self.pending_http_tasks.clear();
-        self.pending_stream_emissions.clear();
         self.http_task_in_flight_bytes = 0;
         for target in targets {
             self.clear_event_listeners(target, None);
@@ -12295,7 +12296,26 @@ impl InterpreterCore {
         lifecycle_label: Label,
         at_eof: bool,
     ) -> Result<Value, InterpreterError> {
-        let state = ReadableFromState {
+        let state = Self::push_readable_state(
+            object_mode,
+            high_water_mark,
+            read_callback,
+            lifecycle_label,
+            at_eof,
+        );
+        let properties = Self::readable_object_properties(object_mode, high_water_mark);
+        self.allocate_readable_with_state(state, &properties, false)
+    }
+
+    /// A stream that gets its chunks from `push`. With `at_eof` no more follow.
+    pub(super) fn push_readable_state(
+        object_mode: bool,
+        high_water_mark: i64,
+        read_callback: Option<Value>,
+        lifecycle_label: Label,
+        at_eof: bool,
+    ) -> ReadableFromState {
+        ReadableFromState {
             source: Value::Undefined,
             iterator_is_async: false,
             push_only: true,
@@ -12319,9 +12339,7 @@ impl InterpreterCore {
             nonflowing_read_consumed: false,
             lifecycle_label,
             to_array_waiter: None,
-        };
-        let properties = Self::readable_object_properties(object_mode, high_water_mark);
-        self.allocate_readable_with_state(state, &properties, false)
+        }
     }
 
     pub(super) fn construct_stream_writable(

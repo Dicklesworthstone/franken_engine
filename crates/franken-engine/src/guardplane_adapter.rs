@@ -582,16 +582,15 @@ impl GuardplaneOperation {
                     .saturating_mul(1_000);
                 base.saturating_add(size_penalty).clamp(0, MILLION)
             }
+            // What a loaded module can do is up to the grants, so its name is
+            // evidence only if it starts programs. A search for `fs` or
+            // `node:` in the name took `./offsets.js` and `node:path` for
+            // attacks (bd-uz6y8).
             Self::Import { specifier } => {
-                if specifier.starts_with("node:")
-                    || specifier.contains("child_process")
-                    || specifier.contains("fs")
-                {
-                    950_000
-                } else if specifier.starts_with('.') {
-                    200_000
-                } else {
-                    400_000
+                match specifier.strip_prefix("node:").unwrap_or(specifier) {
+                    "child_process" => 950_000,
+                    own_file if own_file.starts_with('.') => 200_000,
+                    _ => 400_000,
                 }
             }
             // Possessing authority is not evidence of abuse. A real denied
@@ -1269,13 +1268,15 @@ impl GuardplaneAdapter {
             return 0;
         }
         let capability_label = operation.capability_label();
-        // Only real hostcalls have an authenticated registry authority. Accept
-        // both an exact operation tag (fs:write) and its authority (fs_write),
-        // without reinterpreting property/callee/import witness heuristics.
+        // Hostcalls and imports have an authority in the registry. Accept both
+        // an exact operation tag (fs:write, module.import) and its authority
+        // (fs_write, module_load), without reinterpreting property and callee
+        // heuristics.
         let denied = match operation {
             GuardplaneOperation::Hostcall { capability, .. } => {
                 self.hostcall_is_witness_denied(capability)
             }
+            GuardplaneOperation::Import { .. } => self.hostcall_is_witness_denied(capability_label),
             _ => self.context.denied_capabilities.contains(capability_label),
         };
         if denied {
@@ -1305,10 +1306,7 @@ impl GuardplaneAdapter {
             _ => {
                 if is_runtime_capability_label(capability_label)
                     && !self.context.required_capabilities.is_empty()
-                    && !self
-                        .context
-                        .required_capabilities
-                        .contains(capability_label)
+                    && !self.hostcall_is_witness_required(capability_label)
                 {
                     return 450_000;
                 }
@@ -2401,13 +2399,14 @@ mod tests {
     /// grants file reads: hooks forced on, default `provisional` trust,
     /// required capabilities surfaced, no witness confidence declared.
     fn agent_sandbox_adapter() -> GuardplaneAdapter {
+        sandbox_adapter_granting("fs_read,console,builtin,timer")
+    }
+
+    fn sandbox_adapter_granting(capabilities: &str) -> GuardplaneAdapter {
         adapter_with_metadata(&[
             ("guardplane.enable_instruction_hooks", "true"),
             ("guardplane.trust_level", "provisional"),
-            (
-                "capability_witness.required_capabilities",
-                "fs_read,console,builtin,timer",
-            ),
+            ("capability_witness.required_capabilities", capabilities),
         ])
     }
 
@@ -2517,6 +2516,51 @@ mod tests {
         assert!(
             hook_action_rank(&action) >= hook_action_rank(&HookAction::Suspend),
             "undeclared import must be contained, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn a_granted_module_import_is_ordinary_unless_it_starts_programs() {
+        let adapter = sandbox_adapter_granting("fs_read,builtin,module_load");
+        let specifiers = [
+            "./lib/offsets.js",
+            "../child_process_queue.mjs",
+            "./data.json",
+            "node:path",
+            "fs",
+            "left-pad",
+        ];
+        for step in 1..=20 {
+            ordinary_round(&adapter, step);
+            for specifier in specifiers {
+                assert_eq!(
+                    adapter.pre_import(&test_hook_context(step), specifier),
+                    HookAction::Allow,
+                    "{specifier}, round {step}"
+                );
+            }
+        }
+        for specifier in ["child_process", "node:child_process"] {
+            let action = sandbox_adapter_granting("fs_read,builtin,module_load")
+                .pre_import(&test_hook_context(1), specifier);
+            assert!(
+                hook_action_rank(&action) >= hook_action_rank(&HookAction::Suspend),
+                "{specifier} must be contained, got {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_denied_module_load_covers_every_import() {
+        let adapter = adapter_with_metadata(&[
+            ("guardplane.enable_instruction_hooks", "true"),
+            ("guardplane.trust_level", "provisional"),
+            ("capability_witness.denied_capabilities", "module_load"),
+        ]);
+        let action = adapter.pre_import(&test_hook_context(1), "./lib/util.js");
+        assert!(
+            hook_action_rank(&action) >= hook_action_rank(&HookAction::Suspend),
+            "a denied import must be contained, got {action:?}"
         );
     }
 

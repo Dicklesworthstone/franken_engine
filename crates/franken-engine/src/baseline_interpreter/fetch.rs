@@ -504,8 +504,7 @@ impl InterpreterCore {
             owned_promise = Some(promise);
             let pins = core.gc_pin_network_values([Value::Promise(promise.0)]);
             let mut scratch = 0;
-            // Until there is a request, nothing says who answered.
-            let mut answer_floor = Label::Internal;
+            let mut answer_floor = Label::Public;
             let completed = (|| {
                 let request_result = (|| {
                     if args.count == 0 {
@@ -561,7 +560,12 @@ impl InterpreterCore {
                     }
                     core.send_fetch_request_object(request, &mut scratch, false)
                 })();
-                let label = core.json_parse_context_label()?.join(&answer_floor);
+                // A request that fails before it is sent got no answer, and
+                // one that was sent has observed the label of its answer.
+                let mut label = core.json_parse_context_label()?;
+                if request_result.is_ok() {
+                    label = label.join(&answer_floor);
+                }
                 core.finish_fetch_request_dispatch(module, promise, request_result, label)
             })();
             core.json_release_temporary(scratch);

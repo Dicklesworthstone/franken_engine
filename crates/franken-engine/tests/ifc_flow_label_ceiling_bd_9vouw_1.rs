@@ -242,6 +242,8 @@ fn secret_entering_a_nested_body_cannot_reach_its_sinks_bd_9vouw_1() {
     // bindings are seeded from the converged whole-program fixpoint (bd-cx8gb),
     // so direct captures of a `Secret` carry their exact `Secret` label while
     // parameters and unsummarized method/closure results remain `TopSecret`.
+    // So does `String(t)`: a captured binding has a label and no shape, and
+    // the `toString` of an object is guest code (f3a275b09).
     // Every shape must remain strictly refused before reaching the console.
     for (name, program, expected_source) in [
         (
@@ -267,7 +269,7 @@ fn secret_entering_a_nested_body_cannot_reach_its_sinks_bd_9vouw_1() {
         (
             "builtin_over_captured_secret",
             "const t = secret; function g(){ console.log(String(t)) } g();",
-            Label::Secret,
+            Label::TopSecret,
         ),
         (
             "method_on_secret_parameter",

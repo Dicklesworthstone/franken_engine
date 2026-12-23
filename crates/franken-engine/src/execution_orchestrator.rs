@@ -10543,6 +10543,19 @@ mod tests {
                 &ContainmentContext::default(),
             )
             .unwrap();
+        let entropy_root = tempfile::tempdir().unwrap();
+        let mut entropy = commonjs();
+        entropy.set_host_io(
+            Arc::new(
+                frankenengine_extension_host::host_io::SandboxedHostIo::with_root(
+                    entropy_root.path(),
+                )
+                .unwrap(),
+            ),
+            Some(Arc::new(
+                frankenengine_extension_host::host_io::InMemoryHostIoTranscript::recording(),
+            )),
+        );
         let mut spawned = commonjs();
         spawned.set_process_spawn(
             Arc::new(DenyAllProcessSpawn),
@@ -10623,7 +10636,7 @@ mod tests {
             ),
             (
                 "confidentiality denial",
-                commonjs(),
+                entropy,
                 script(
                     "const id = require('crypto').randomUUID(); if (id > '8') {} console.log('x');",
                     &["module_load", "random_read"],
@@ -12138,16 +12151,20 @@ mod tests {
             OrchestratorError::Ledger(LedgerError::DuplicateEntryId { entry_id })
                 if entry_id == &duplicate_id
         ));
+        let entries = orchestrator.ledger().entries();
+        let (terminal, before) = entries.split_last().expect("a terminal record");
         assert_eq!(
-            orchestrator
-                .ledger()
-                .entries()
+            before
                 .iter()
                 .map(|entry| entry.entry_id.clone())
                 .collect::<Vec<_>>(),
             before_ids,
             "a later guardplane ledger error must not commit the primary prefix"
         );
+        // The failed run itself is on record (kbhh6.64).
+        assert_eq!(terminal.decision_type, DecisionType::ExtensionLifecycle);
+        assert_eq!(terminal.metadata["outcome"], "runtime_failed");
+        assert!(!terminal.metadata.contains_key("guardplane_decision_index"));
     }
 
     #[test]

@@ -5279,13 +5279,17 @@ fn plas_authenticated_witness_strips_ambient_console_from_dynamic_codegen_bd_11u
         );
     }
 
-    // Case 3: Dynamic codegen in an orchestrated extension without `Timer`
-    // must also never escalate to RuntimeCapability::Timer. With the grant the
-    // same program finishes.
+    // Case 3: Dynamic codegen must also never escalate to
+    // RuntimeCapability::Timer. The same program finishes if the extension
+    // declares timers and the witness grants them.
     let timer_source = "Function(\"setTimeout(() => {}, 0)\")();";
     let mut timer_pkg = simple_package("plas-no-codegen-timer-escalation", timer_source);
-    timer_pkg.capabilities = vec!["vm_dispatch".to_string(), "builtin".to_string()];
-    let run_with_grants = |extra: &[&str]| {
+    let mut run_with = |declared: &[&str], extra: &[&str]| {
+        timer_pkg.capabilities = [&["vm_dispatch", "builtin"], declared]
+            .concat()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let required = [
             &[
                 "vm_dispatch",
@@ -5307,22 +5311,37 @@ fn plas_authenticated_witness_strips_ambient_console_from_dynamic_codegen_bd_11u
         orch.set_capability_witness(witness);
         orch.execute(&timer_pkg)
     };
-    let granted = run_with_grants(&["timer", "builtin:SetTimeout"])
+    let timers = ["timer", "builtin:SetTimeout"];
+    let granted = run_with(&["timer"], &timers)
         .expect("a witness that grants timers lets generated code start one");
     assert_eq!(
         granted.containment_action,
         frankenengine_engine::expected_loss_selector::ContainmentAction::Allow
     );
-    let timer_err =
-        run_with_grants(&[]).expect_err("dynamic setTimeout must fail closed without Timer grant");
+    // Without the declaration the call itself is denied, whatever the witness
+    // grants.
+    for extra in [&[][..], &timers] {
+        let timer_err = run_with(&[], extra)
+            .expect_err("dynamic setTimeout must fail closed without Timer grant");
+        assert!(
+            matches!(
+                timer_err.primary_error(),
+                OrchestratorError::Interpreter(
+                    frankenengine_engine::baseline_interpreter::InterpreterError::CapabilityDenied {
+                        ..
+                    }
+                )
+            ),
+            "expected InterpreterError::CapabilityDenied for timer, got: {timer_err}"
+        );
+    }
+    // A declaration beyond the witness is refused before the run.
+    let beyond = run_with(&["timer"], &[]).expect_err("the witness does not cover timers");
     assert!(
-        matches!(
-            timer_err.primary_error(),
-            OrchestratorError::Interpreter(
-                frankenengine_engine::baseline_interpreter::InterpreterError::CapabilityDenied { .. }
-            )
-        ),
-        "expected InterpreterError::CapabilityDenied for timer, got: {timer_err}"
+        beyond
+            .to_string()
+            .contains("package capability `timer` exceeds capability witness envelope"),
+        "{beyond}"
     );
 }
 

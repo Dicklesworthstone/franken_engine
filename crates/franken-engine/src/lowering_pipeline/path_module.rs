@@ -16,11 +16,11 @@
 //!
 //! first in the program and replaces the call with `%path_module`. No source
 //! text can spell a `%` name. PATH_SOURCE is engine-owned JavaScript over
-//! the facade's own HostCalls, each called with a fixed argument list:
-//! `join` and `resolve` validate and concatenate their arguments as Node's
-//! posix implementation does and leave normalization (and the working
-//! directory) to builtin:PathNormalize / builtin:PathResolve. The calls the
-//! facade claims keep their HostCall lowering unchanged.
+//! the facade's own HostCalls, each called with a fixed argument list. `join`
+//! and `resolve` pass up to eight arguments on; a longer list they validate
+//! and concatenate as Node's posix implementation does and leave normalization
+//! (and the working directory) to builtin:PathNormalize / builtin:PathResolve.
+//! The calls the facade claims keep their HostCall lowering unchanged.
 //!
 //! POSIX and Windows namespace values share this module object. Windows
 //! normalization/basename/absolute tests reuse the existing Win32 HostCalls;
@@ -47,7 +47,8 @@ const MODULE_BINDING: &str = "%path_module";
 
 /// PATH_SOURCE spells the facade's HostCalls with these names, which the
 /// parser accepts, and the rewrite renames them to their `%` forms.
-const INTRINSICS: [(&str, &str, &str); 13] = [
+const INTRINSICS: [(&str, &str, &str); 14] = [
+    ("__franken_path_join", "%PathJoin", "builtin:PathJoin"),
     (
         "__franken_path_normalize",
         "%PathNormalize",
@@ -114,9 +115,8 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         .map(|(_, _, capability)| *capability)
 }
 
-/// The module object, built once per program. Node's posix `join` and
-/// `resolve` with normalization delegated; the rest call the HostCall the
-/// facade lowers the same member call to.
+/// The module object, built once per program. Its functions call the HostCall
+/// the facade lowers the same member call to.
 const PATH_SOURCE: &str = include_str!("path_module.js");
 static PATH_SYNTAX: NativeModuleSource = NativeModuleSource::new("franken:path", PATH_SOURCE);
 

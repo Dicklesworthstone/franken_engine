@@ -1,6 +1,26 @@
 (function () {
   'use strict';
+  // `join` and `resolve` hand their arguments to the HostCall, which reads the
+  // text. A branch on it here would be the program's own decision, and with
+  // protected text it would count for everything the program does afterwards.
+  // Only a longer list than anyone writes takes the loop.
   function join() {
+    switch (arguments.length) {
+      case 0: return '.';
+      case 1: return __franken_path_join(arguments[0]);
+      case 2: return __franken_path_join(arguments[0], arguments[1]);
+      case 3: return __franken_path_join(arguments[0], arguments[1], arguments[2]);
+      case 4: return __franken_path_join(arguments[0], arguments[1], arguments[2],
+        arguments[3]);
+      case 5: return __franken_path_join(arguments[0], arguments[1], arguments[2],
+        arguments[3], arguments[4]);
+      case 6: return __franken_path_join(arguments[0], arguments[1], arguments[2],
+        arguments[3], arguments[4], arguments[5]);
+      case 7: return __franken_path_join(arguments[0], arguments[1], arguments[2],
+        arguments[3], arguments[4], arguments[5], arguments[6]);
+      case 8: return __franken_path_join(arguments[0], arguments[1], arguments[2],
+        arguments[3], arguments[4], arguments[5], arguments[6], arguments[7]);
+    }
     var joined = '';
     for (var i = 0; i < arguments.length; i++) {
       var segment = arguments[i];
@@ -29,6 +49,22 @@
     }
   }
   function resolve() {
+    switch (arguments.length) {
+      case 0: return __franken_path_resolve('');
+      case 1: return __franken_path_resolve(arguments[0]);
+      case 2: return __franken_path_resolve(arguments[0], arguments[1]);
+      case 3: return __franken_path_resolve(arguments[0], arguments[1], arguments[2]);
+      case 4: return __franken_path_resolve(arguments[0], arguments[1], arguments[2],
+        arguments[3]);
+      case 5: return __franken_path_resolve(arguments[0], arguments[1], arguments[2],
+        arguments[3], arguments[4]);
+      case 6: return __franken_path_resolve(arguments[0], arguments[1], arguments[2],
+        arguments[3], arguments[4], arguments[5]);
+      case 7: return __franken_path_resolve(arguments[0], arguments[1], arguments[2],
+        arguments[3], arguments[4], arguments[5], arguments[6]);
+      case 8: return __franken_path_resolve(arguments[0], arguments[1], arguments[2],
+        arguments[3], arguments[4], arguments[5], arguments[6], arguments[7]);
+    }
     var resolved = '';
     for (var i = arguments.length - 1; i >= 0; i--) {
       var segment = arguments[i];

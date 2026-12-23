@@ -131,6 +131,68 @@ fn join_non_string_throws_catchable_err_invalid_arg_type() {
     assert_eq!(eval_console(src), "true ERR_INVALID_ARG_TYPE");
 }
 
+/// The functions as values are the module's own; the direct calls are lowered.
+/// Expected values from Node v26.15.1.
+#[test]
+fn join_and_resolve_as_values_match_the_direct_calls() {
+    let rows = [
+        ("join()", "."),
+        ("join('')", "."),
+        ("join('', '', '/x')", "/x"),
+        ("join('a', '', '..', '..', 'b')", "../b"),
+        ("join('a/', 'b//')", "a/b/"),
+        (
+            "join('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h')",
+            "a/b/c/d/e/f/g/h",
+        ),
+        (
+            "join('a', 'b', '..', 'd', 'e', 'f', 'g', 'h', '', 'i')",
+            "a/d/e/f/g/h/i",
+        ),
+        (
+            "join('a', 1)",
+            "TypeError The \"path\" argument must be of type string. Received type number (1)",
+        ),
+        (
+            "join('a', 'b', null)",
+            "TypeError The \"path\" argument must be of type string. Received null",
+        ),
+        (
+            "join('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', undefined)",
+            "TypeError The \"path\" argument must be of type string. Received undefined",
+        ),
+        ("resolve('/a', 'b', '../c')", "/a/c"),
+        ("resolve('x', '/a', '', 'b/')", "/a/b"),
+        (
+            "resolve('/a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', '..')",
+            "/a/b/c/d/e/f/g",
+        ),
+        ("resolve(1, '/a')", "/a"),
+        ("resolve('') === resolve()", "true"),
+        (
+            "resolve('/a', 1)",
+            "TypeError The \"paths[1]\" argument must be of type string. Received type number (1)",
+        ),
+    ];
+    for (call, expected) in rows {
+        for receiver in ["", "path."] {
+            let call = call
+                .replace("join(", &format!("{receiver}join("))
+                .replace("resolve(", &format!("{receiver}resolve("));
+            let setup = if receiver.is_empty() {
+                "const { join, resolve } = require('path');"
+            } else {
+                "const path = require('path');"
+            };
+            let src = format!(
+                "{setup} let r; try {{ r = '' + ({call}); }} \
+                 catch (e) {{ r = e.name + ' ' + e.message; }} console.log(r);"
+            );
+            assert_eq!(eval_console(&src), expected, "{call}");
+        }
+    }
+}
+
 // -------------------------------------------------------------------------
 // basename
 // -------------------------------------------------------------------------

@@ -9607,7 +9607,6 @@ impl InterpreterCore {
     pub(super) fn path_string_args(
         &mut self,
         args: RegRange,
-        arg_name: &str,
     ) -> Result<Vec<JsString>, InterpreterError> {
         let mut parts = Vec::with_capacity(args.count as usize);
         for offset in 0..args.count {
@@ -9621,12 +9620,9 @@ impl InterpreterCore {
             let value = self.read_reg(reg)?;
             match value {
                 Value::Str(s) => parts.push(s),
+                // Unlike `resolve`, Node's `join` does not say which one.
                 other => {
-                    return Err(self.throw_path_arg_type_error(
-                        &format!("{arg_name}[{offset}]"),
-                        "string",
-                        &other,
-                    ));
+                    return Err(self.throw_path_arg_type_error("path", "string", &other));
                 }
             }
         }
@@ -12825,7 +12821,7 @@ impl InterpreterCore {
             // effect; argument-validation failures throw Node's
             // ERR_INVALID_ARG_TYPE TypeError (JS-catchable, `.code` set).
             "builtin:PathJoin" => {
-                let parts = self.path_string_args(args, "paths")?;
+                let parts = self.path_string_args(args)?;
                 Ok(Value::str(node_path_posix_join(&parts)))
             }
             "builtin:PathResolve" => {
@@ -12894,7 +12890,7 @@ impl InterpreterCore {
                 )))
             }
             "builtin:PathWin32Join" => {
-                let parts = self.path_string_args(args, "paths")?;
+                let parts = self.path_string_args(args)?;
                 Ok(Value::Str(windows_path::join(&parts)))
             }
             "builtin:PathWin32Normalize" => {

@@ -558,6 +558,22 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
     }
 }
 
+/// `target.call(...)` or `target.apply(...)`.
+fn calls_its_receiver(builtin: &BuiltinFunction) -> bool {
+    matches!(
+        builtin.kind,
+        BuiltinFunctionKind::FunctionPrototypeCall | BuiltinFunctionKind::FunctionPrototypeApply
+    )
+}
+
+/// `Reflect.apply` as a value: held in a variable or called on another
+/// object. The engine's own modules keep it that way.
+fn is_reflect_apply(builtin: &BuiltinFunction, args: RegRange) -> bool {
+    builtin.kind == BuiltinFunctionKind::StaticHostcall
+        && args.count == 3
+        && hostcall_use(&builtin.module_specifier) == BuiltinUse::Applies
+}
+
 /// Builtin functions held as values. Anything absent acts on its operands.
 fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
     use BuiltinFunctionKind as K;
@@ -1017,20 +1033,7 @@ impl InterpreterCore {
                 self.higher_registers(None, [Some(callee), new_target])
             }
             OperandUse::HostCall { tag, args } => match hostcall_use(tag) {
-                // `Reflect.apply(target, thisArgument, list)`
-                BuiltinUse::Applies if args.count == 3 => {
-                    let target = self.read_reg(args.start)?;
-                    self.applied_label(
-                        &target,
-                        args.start,
-                        args.start.checked_add(1),
-                        RegRange {
-                            start: args.start.saturating_add(2),
-                            count: 1,
-                        },
-                        true,
-                    )
-                }
+                BuiltinUse::Applies if args.count == 3 => self.reflect_apply_label(args),
                 usage => self.builtin_steering_label(module, usage, None, None, args),
             },
             OperandUse::Call {
@@ -1040,7 +1043,14 @@ impl InterpreterCore {
             } => match self.read_reg(callee)? {
                 Value::BuiltinFunction(builtin) => {
                     let usage = builtin_use(&builtin);
-                    if matches!(usage, BuiltinUse::Calls | BuiltinUse::Applies)
+                    if is_reflect_apply(&builtin, args) {
+                        let chosen = self.higher_registers(None, [Some(callee)])?;
+                        return Ok(match self.reflect_apply_label(args)? {
+                            Some(label) => higher(chosen, label),
+                            None => chosen,
+                        });
+                    }
+                    if calls_its_receiver(&builtin)
                         && let Some(target) = receiver
                     {
                         // `target.call(thisArgument, ...)`
@@ -1107,6 +1117,21 @@ impl InterpreterCore {
             },
             _ => Ok(chosen),
         }
+    }
+
+    /// `Reflect.apply(target, thisArgument, list)`
+    fn reflect_apply_label(&self, args: RegRange) -> Result<Option<&Label>, InterpreterError> {
+        let target = self.read_reg(args.start)?;
+        self.applied_label(
+            &target,
+            args.start,
+            args.start.checked_add(1),
+            RegRange {
+                start: args.start.saturating_add(2),
+                count: 1,
+            },
+            true,
+        )
     }
 
     /// A call through `call`, `apply` or `Reflect.apply`.
@@ -1750,13 +1775,17 @@ impl InterpreterCore {
             // A synthetic call site.
             return Ok(Running::Unknown);
         };
-        let (callee, receiver) = match instruction {
-            I::Call { callee, .. }
-            | I::Construct { callee, .. }
-            | I::ConstructWithNewTarget { callee, .. } => (*callee, None),
+        let (callee, receiver, called) = match instruction {
+            I::Construct { callee, .. } | I::ConstructWithNewTarget { callee, .. } => {
+                (*callee, None, None)
+            }
+            I::Call { callee, args, .. } => (*callee, None, Some(*args)),
             I::CallMethod {
-                callee, receiver, ..
-            } => (*callee, Some(*receiver)),
+                callee,
+                receiver,
+                args,
+                ..
+            } => (*callee, Some(*receiver), Some(*args)),
             I::HostCall {
                 capability, args, ..
             } => {
@@ -1774,16 +1803,16 @@ impl InterpreterCore {
             }
             other => return Ok(Running::Operator(other)),
         };
-        Ok(match (self.read_reg(callee)?, receiver) {
-            (Value::BuiltinFunction(builtin), Some(target))
-                if matches!(
-                    builtin_use(&builtin),
-                    BuiltinUse::Calls | BuiltinUse::Applies
-                ) =>
+        Ok(match (self.read_reg(callee)?, receiver, called) {
+            (Value::BuiltinFunction(builtin), _, Some(args))
+                if is_reflect_apply(&builtin, args) =>
             {
+                forwarded(args.start)?
+            }
+            (Value::BuiltinFunction(builtin), Some(target), _) if calls_its_receiver(&builtin) => {
                 forwarded(target)?
             }
-            (Value::BuiltinFunction(builtin), _) => Running::Builtin(builtin),
+            (Value::BuiltinFunction(builtin), ..) => Running::Builtin(builtin),
             _ => Running::Guest,
         })
     }

@@ -27,7 +27,7 @@ use frankenengine_engine::execution_orchestrator::{
 use frankenengine_engine::profiling::ProfilingConfig;
 use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
-    FsMetaResult, FsOperation, HostIoCapability, HostIoControl, HostIoError,
+    FsMetaResult, FsMetadata, FsOperation, HostIoCapability, HostIoControl, HostIoError,
     HostIoExceptionProvenance, HostIoOutcome, HostIoProvider, HostIoRequest, HostIoResponse,
 };
 
@@ -83,6 +83,20 @@ impl Observer {
                 ..
             } => Ok(HostIoResponse::FsMeta {
                 result: FsMetaResult::Bool(path.ends_with("secret.txt")),
+            }),
+            HostIoRequest::FsMeta {
+                operation: FsOperation::Stat,
+                path,
+                ..
+            } if path.ends_with("secret.txt") => Ok(HostIoResponse::FsMeta {
+                result: FsMetaResult::Metadata(FsMetadata {
+                    size: self.secret.len() as u64,
+                    mode: 0o100_644,
+                    modified_millis: 0,
+                    is_file: true,
+                    is_directory: false,
+                    is_symbolic_link: false,
+                }),
             }),
             HostIoRequest::FsMeta { path, .. } if !path.ends_with("secret.txt") => {
                 Err(HostIoError::Fs {
@@ -455,6 +469,19 @@ fn a_function_chosen_by_a_secret_is_confined() {
                 "Reflect.apply([() => 0, () => emit(i)][b], null, []);",
             ),
             (
+                "chosen for a kept Reflect.apply",
+                "const go = Reflect.apply; go([() => 0, () => emit(i)][b], null, []);",
+            ),
+            (
+                "chosen for Reflect.apply in an object",
+                "const o = { go: Reflect.apply }; o.go([() => 0, () => emit(i)][b], null, []);",
+            ),
+            (
+                "chosen list for a kept Reflect.apply",
+                "const go = Reflect.apply; \
+                 go((...a) => { if (a.length) emit(i); }, null, [[], [1]][b]);",
+            ),
+            (
                 "chosen through apply",
                 "[() => 0, () => emit(i)][b].apply(null, []);",
             ),
@@ -511,7 +538,7 @@ fn a_function_chosen_by_a_secret_is_confined() {
             ),
             (
                 "chosen for a file check",
-                "fs.stat('missing.txt', [() => 0, () => emit(i)][b]);",
+                "fs.stat('secret.txt', [() => 0, () => emit(i)][b]);",
             ),
             (
                 "chosen for a timer",
@@ -1560,6 +1587,9 @@ fn a_program_that_uses_core_modules_still_sends() {
         "require('timers').setTimeout(() => {}, 1);",
         "const { Readable } = require('stream'); Readable.from([1]);",
         "require('fs').existsSync('secret.txt');",
+        "require('fs').stat('secret.txt', (e, s) => { const n = s.size + 1; send('ok'); });",
+        "const go = Reflect.apply; go((a, b) => b, null, [1, S]);",
+        "const o = { go: Reflect.apply }; o.go((a, b) => b, null, [1, S]);",
         "require('node:url').parse('http://a/');",
         "import('node:util').then((util) => util.format('%s', S));",
         "import('path').then(({ join }) => { join('a', S); send('ok'); });",

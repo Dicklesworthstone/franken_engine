@@ -692,6 +692,8 @@ struct AgentSandboxArgs {
     ifc_audit: bool,
     input: PathBuf,
     parse_goal: ParseGoal,
+    commonjs_entry: bool,
+    goal_given: bool,
     out: Option<PathBuf>,
     /// Export the runtime's public replay trust anchor, including failed runs.
     emit_evidence_trust: Option<PathBuf>,
@@ -3900,7 +3902,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut manifest: Option<PathBuf> = None;
     let mut ifc_audit = false;
     let mut input: Option<PathBuf> = None;
-    let mut goal: Option<ParseGoal> = None;
+    let mut goal: Option<(ParseGoal, bool)> = None;
     let mut out: Option<PathBuf> = None;
     let mut emit_evidence_trust: Option<PathBuf> = None;
     let mut signing = EvidenceSigningFlags::default();
@@ -3927,7 +3929,12 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
                 manifest = Some(PathBuf::from(next_arg(args, &mut index, "--manifest")?));
             }
             "--input" => input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?)),
-            "--goal" => goal = Some(parse_goal(&next_arg(args, &mut index, "--goal")?)?),
+            "--goal" => {
+                goal = Some(match next_arg(args, &mut index, "--goal")?.as_str() {
+                    "commonjs" => (ParseGoal::Script, true),
+                    other => (parse_goal(other)?, false),
+                });
+            }
             "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
             "--emit-evidence-trust" => {
                 emit_evidence_trust = Some(PathBuf::from(next_arg(
@@ -3977,9 +3984,9 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     let manifest =
         manifest.ok_or_else(|| "agent-sandbox requires --manifest <manifest.json>".to_string())?;
     let input = input.ok_or_else(|| "agent-sandbox requires --input <generated.js>".to_string())?;
-    // The report returns the value of a script's last expression. A CommonJS
-    // module has none, so only an ES module is not read as a script here.
-    let goal = goal.unwrap_or_else(|| goal_of_file(&input, &overrides.parser_options()).0);
+    let goal_given = goal.is_some();
+    let (parse_goal, commonjs_entry) =
+        goal.unwrap_or_else(|| goal_of_file(&input, &overrides.parser_options()));
     if certificate_out.is_some() && data_contract.is_none() {
         return Err("--certificate-out requires --data-contract <contract.json>".to_string());
     }
@@ -3989,7 +3996,9 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
         package: package.finish()?,
         ifc_audit,
         input,
-        parse_goal: goal,
+        parse_goal,
+        commonjs_entry,
+        goal_given,
         out,
         emit_evidence_trust,
         evidence_authority: signing.finish()?,
@@ -8038,6 +8047,8 @@ mod configured_evidence_tests {
             ifc_audit: false,
             input,
             parse_goal: ParseGoal::Script,
+            commonjs_entry: false,
+            goal_given: true,
             out: Some(dir.join("report.json")),
             emit_evidence_trust: Some(dir.join("export.json")),
             evidence_authority: Some(authority),
@@ -10684,7 +10695,16 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         .cloned()
         .collect();
     validate_sandbox_evidence_roots(&args, &manifest, &egress_files)?;
-    package::keep_state_from_guest(&manifest, args.parse_goal == ParseGoal::Module)?;
+    // A CommonJS program holds `require` as a value, so it needs module_load.
+    // Without that grant a file that Node would run as CommonJS runs as a
+    // script, where only `require` of a known core module works.
+    let may_load_modules = manifest
+        .granted_capabilities()
+        .map_err(|error| format!("agent-sandbox manifest rejected: {error}"))?
+        .contains(&RuntimeCapability::ModuleLoad);
+    let commonjs_entry = args.commonjs_entry && (args.goal_given || may_load_modules);
+    let loads_modules = commonjs_entry || args.parse_goal == ParseGoal::Module;
+    package::keep_state_from_guest(&manifest, loads_modules)?;
     let egress_gate = Arc::new(args.egress.open_gate(&manifest.agent_id)?);
     let configured_evidence = if let Some(authority) = &args.evidence_authority {
         validate_sandbox_evidence_roots(&args, &manifest, &protected)?;
@@ -10700,7 +10720,6 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         .is_some_and(|decision| decision.admission.is_err());
     let package_id = admitted_package_id(decision.as_ref());
     let source_hash = ContentHash::compute(source.as_bytes());
-    let module_goal = args.parse_goal == ParseGoal::Module;
 
     let purpose = args
         .purpose
@@ -10742,13 +10761,14 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
             source,
             Some(args.input.display().to_string()),
             env!("CARGO_PKG_VERSION"),
-            module_goal,
+            loads_modules,
         )
         .map_err(|error| format!("agent-sandbox manifest rejected: {error}"))?;
 
     let policy_id = OrchestratorConfig::default().policy_id;
     let mut orchestrator_config = OrchestratorConfig {
         parse_goal: args.parse_goal,
+        commonjs_entry,
         trace_id_prefix: "frankenctl-agent-sandbox".to_string(),
         parser_options: args.overrides.parser_options(),
         ..OrchestratorConfig::default()
@@ -10829,7 +10849,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 instruction_budget: args.instruction_budget,
                 parser_max_token_count: None,
                 overrides: args.overrides,
-                commonjs_entry: false,
+                commonjs_entry,
                 profile_execution: false,
                 json_parse_probe: None,
                 ifc_audit: args.ifc_audit,
@@ -10895,7 +10915,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         trusted_runtime_identity,
     )?;
 
-    let report = AgentSandboxReport::from_run(&manifest, &result, module_goal)
+    let report = AgentSandboxReport::from_run(&manifest, &result, loads_modules)
         .map_err(|error| format!("failed to build agent-sandbox report: {error}"))?;
     let e8_preflight_receipt = bound_contract.as_ref().map(|(_, binding)| {
         binding.preflight_receipt(&result.trace_id, None, e8_scan.as_ref(), &[])
@@ -10909,7 +10929,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
             // The certificate's runtime-granted set is the agent's effective
             // tool authority, not the fixed CLI profile.
             let granted = manifest
-                .effective_runtime_capabilities(module_goal)
+                .effective_runtime_capabilities(loads_modules)
                 .map_err(|error| format!("agent-sandbox manifest rejected: {error}"))?;
             Some(write_certificate_bundle(
                 dir,
@@ -10968,7 +10988,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         clock_epoch_ms: None,
         parser_max_token_count: None,
         overrides: args.overrides,
-        commonjs_entry: false,
+        commonjs_entry,
         profile_execution: false,
         json_parse_probe: None,
         ifc_flow_audit,
@@ -16741,8 +16761,7 @@ fn prepare_run_replay(
 ) -> Result<PreparedReplay, String> {
     let parse_goal = parse_goal(&input.parse_goal)?;
     let package = if let Some(manifest) = input.agent_sandbox_manifest.as_ref() {
-        if input.commonjs_entry || input.module_root.is_some() || input.capability_witness.is_some()
-        {
+        if input.module_root.is_some() || input.capability_witness.is_some() {
             return Err(
                 "sandbox replay contains unsupported execution authority overrides".to_string(),
             );
@@ -16752,7 +16771,7 @@ fn prepare_run_replay(
                 input.source.clone(),
                 Some(input.source_label.clone()),
                 env!("CARGO_PKG_VERSION"),
-                parse_goal == ParseGoal::Module,
+                input.commonjs_entry || parse_goal == ParseGoal::Module,
             )
             .map_err(|error| format!("sandbox replay manifest rejected: {error}"))?;
         if package.extension_id != input.extension_id
@@ -17249,8 +17268,7 @@ fn prepare_failed_run_replay(
 ) -> Result<PreparedReplay, String> {
     let parse_goal = parse_goal(&input.parse_goal)?;
     let package = if let Some(manifest) = input.agent_sandbox_manifest.as_ref() {
-        if input.commonjs_entry || input.module_root.is_some() || input.capability_witness.is_some()
-        {
+        if input.module_root.is_some() || input.capability_witness.is_some() {
             return Err(
                 "sandbox replay contains unsupported execution authority overrides".to_string(),
             );
@@ -17260,7 +17278,7 @@ fn prepare_failed_run_replay(
                 input.source.clone(),
                 Some(input.source_label.clone()),
                 env!("CARGO_PKG_VERSION"),
-                parse_goal == ParseGoal::Module,
+                input.commonjs_entry || parse_goal == ParseGoal::Module,
             )
             .map_err(|error| format!("sandbox replay manifest rejected: {error}"))?;
         if package.extension_id != input.extension_id
@@ -22797,7 +22815,7 @@ fn usage() -> String {
         "  frankenctl approval init|show|sign  # let an operator approve one labelled network request",
         "  frankenctl package keygen|trust|sign|revoke  # sign extensions, and choose whose to run",
         "  frankenctl quarantine --input <source.js> --extension-id <id>  # refuse this program from now on",
-        "  frankenctl agent-sandbox --manifest <manifest.json> --input <generated.js> [--goal script|module] [--ifc-audit]",
+        "  frankenctl agent-sandbox --manifest <manifest.json> --input <generated.js> [--goal script|commonjs|module] [--ifc-audit]",
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>] [--out <report.json>]",
         "      # run agent-generated code under manifest-declared tool authority; certificate bundle on exit",
         "  frankenctl explain <bundle.json> [--format summary|json] [--out <path>] [--emit-bundle <dir>]",
@@ -23312,7 +23330,7 @@ fn agent_sandbox_usage() -> String {
     [
         "agent-sandbox usage:",
         "  frankenctl agent-sandbox --manifest <agent_sandbox_manifest.json> --input <generated.js>",
-        "      [--goal script|module] [--out <report.json>]",
+        "      [--goal script|commonjs|module] [--out <report.json>]",
         "      [--emit-evidence-trust <public-trust.json>]",
         "      [--evidence-key-file <private.seed> --evidence-producer-id <id>",
         "       --trust-snapshot <public.json> --expected-trust-digest <hex>]",
@@ -23354,6 +23372,12 @@ fn agent_sandbox_usage() -> String {
         "  membrane, and the guardplane watches agent actions as a behavior",
         "  firewall (allow -> challenge -> sandbox -> suspend -> terminate ->",
         "  quarantine) that cannot be opted out of.",
+        "",
+        "  With a module_load grant the program runs as `run` runs it: a .js file",
+        "  is CommonJS or an ES module, `require` is an ordinary value, and the",
+        "  program can load files from its own folder. Without the grant a",
+        "  CommonJS file runs as a script and can only require core modules whose",
+        "  functions it names. Only a script has an execution_value.",
         "",
         "  Host I/O stays deny-all unless the manifest declares host_io_root;",
         "  network tool grants additionally require network_allowlist (exact",

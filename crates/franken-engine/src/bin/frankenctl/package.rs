@@ -247,13 +247,13 @@ pub(super) fn install_admission(
 /// A guest that can write the state database could lift its own quarantine.
 pub(super) fn keep_state_from_guest(
     manifest: &AgentSandboxManifest,
-    module_goal: bool,
+    loads_modules: bool,
 ) -> Result<(), String> {
     let (Some(root), Some(state)) = (&manifest.host_io_root, default_state_db()) else {
         return Ok(());
     };
     let writes = manifest
-        .effective_runtime_capabilities(module_goal)
+        .effective_runtime_capabilities(loads_modules)
         .map_err(|error| format!("agent-sandbox manifest rejected: {error}"))?
         .contains(&RuntimeCapability::FsWrite);
     if writes

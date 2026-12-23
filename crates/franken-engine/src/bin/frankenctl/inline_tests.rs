@@ -656,6 +656,7 @@ fn parse_agent_sandbox_command_accepts_full_flag_set() {
             assert_eq!(spec.manifest, PathBuf::from("manifest.json"));
             assert_eq!(spec.input, PathBuf::from("generated.js"));
             assert_eq!(spec.parse_goal, ParseGoal::Module);
+            assert!(!spec.commonjs_entry && spec.goal_given);
             assert_eq!(spec.data_contract, Some(PathBuf::from("contract.json")));
             assert_eq!(spec.purpose, Some("agent_sandbox".to_string()));
             assert_eq!(spec.certificate_out, Some(PathBuf::from("cert-bundle")));

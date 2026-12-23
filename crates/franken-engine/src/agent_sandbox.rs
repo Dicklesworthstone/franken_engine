@@ -460,7 +460,7 @@ impl AgentSandboxManifest {
     /// the certificate matches enforcement reality.
     pub fn effective_runtime_capabilities(
         &self,
-        module_goal: bool,
+        loads_modules: bool,
     ) -> Result<BTreeSet<RuntimeCapability>, AgentSandboxError> {
         // Report and certificate construction call this method directly, so
         // it must enforce the complete manifest contract rather than assume a
@@ -468,7 +468,7 @@ impl AgentSandboxManifest {
         self.validate()?;
         let mut granted = self.granted_capabilities()?;
         granted.extend(FORCED_VM_CAPABILITIES);
-        if module_goal {
+        if loads_modules {
             granted.insert(RuntimeCapability::ModuleLoad);
         }
         self.reject_denied_capability_overlap(&granted)?;
@@ -524,18 +524,18 @@ impl AgentSandboxManifest {
         source: String,
         source_file: Option<String>,
         engine_version: &str,
-        module_goal: bool,
+        loads_modules: bool,
     ) -> Result<ExtensionPackage, AgentSandboxError> {
         // Validate against context-injected authority before publishing the
-        // package. In particular, a module goal may not override an explicit
-        // module_load denial.
-        self.effective_runtime_capabilities(module_goal)?;
+        // package. In particular, neither a module goal nor a CommonJS entry
+        // may override an explicit module_load denial.
+        self.effective_runtime_capabilities(loads_modules)?;
         let mut capabilities: Vec<String> = self
             .granted_capabilities()?
             .iter()
             .map(|capability| capability.to_string())
             .collect();
-        if module_goal {
+        if loads_modules {
             let module_load = RuntimeCapability::ModuleLoad.to_string();
             if !capabilities.contains(&module_load) {
                 capabilities.push(module_load);
@@ -660,7 +660,7 @@ impl AgentSandboxReport {
     pub fn from_run(
         manifest: &AgentSandboxManifest,
         result: &OrchestratorResult,
-        module_goal: bool,
+        loads_modules: bool,
     ) -> Result<Self, AgentSandboxError> {
         let (guardplane_evidence_entries, most_severe) =
             most_severe_guardplane_action(&result.evidence_entries);
@@ -676,7 +676,7 @@ impl AgentSandboxReport {
                 .unwrap_or_else(|| DEFAULT_AGENT_TRUST_LEVEL.to_string()),
             tool_grants: manifest.tool_grants.clone(),
             effective_capabilities: manifest
-                .effective_runtime_capabilities(module_goal)?
+                .effective_runtime_capabilities(loads_modules)?
                 .into_iter()
                 .collect(),
             guardplane: AgentGuardplaneSummary {

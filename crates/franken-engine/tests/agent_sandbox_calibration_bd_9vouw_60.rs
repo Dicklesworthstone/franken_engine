@@ -721,3 +721,113 @@ fn sandbox_host_budget_replay_consumes_recorded_effects_without_reopening_the_ro
         "must remain untouched",
     );
 }
+
+/// One program, as CommonJS and as ES modules. It has a second file, a JSON
+/// file and core modules that it uses as values (bd-uz6y8, bd-9vouw.541).
+fn write_program_of_several_files(dir: &Path) -> PathBuf {
+    let program = dir.join("program");
+    fs::create_dir_all(program.join("lib")).expect("program dir");
+    for (name, text) in [
+        ("lib/offsets.js", "exports.twice = (x) => 2 * x;"),
+        ("lib/offsets.mjs", "export const twice = (x) => 2 * x;"),
+        ("data.json", r#"{"start": 4}"#),
+        (
+            "main.js",
+            "const crypto = require('crypto'); const path = require('node:path'); const { twice } = require('./lib/offsets'); const data = require('./data.json'); console.log(twice(data.start), typeof crypto.createHash, path.join('a', 'b'));",
+        ),
+        (
+            "main.mjs",
+            "import { createHash } from 'node:crypto'; import path from 'node:path'; import { twice } from './lib/offsets.mjs'; import data from './data.json' with { type: 'json' }; console.log(twice(data.start), typeof createHash, path.join('a', 'b'));",
+        ),
+        (
+            "outside.js",
+            "try { require('../outside.js'); } catch (e) { console.log('refused'); }",
+        ),
+        ("../outside.js", "console.log('loaded');"),
+    ] {
+        fs::write(program.join(name), text).expect("program file");
+    }
+    program
+}
+
+fn sandbox_file(dir: &Path, manifest: &Path, input: &Path, flags: &[&str]) -> Output {
+    let mut args = vec![
+        "agent-sandbox",
+        "--manifest",
+        manifest.to_str().expect("utf8"),
+        "--input",
+        input.to_str().expect("utf8"),
+    ];
+    args.extend(flags);
+    frankenctl(dir, &args)
+}
+
+fn grant_module_load(manifest_path: &Path) {
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(manifest_path).expect("manifest")).expect("json");
+    manifest["tool_grants"]
+        .as_array_mut()
+        .expect("grants")
+        .push(serde_json::json!({"tool_name": "own_files", "capability_tag": "module_load"}));
+    fs::write(manifest_path, serde_json::to_vec(&manifest).expect("json")).expect("manifest");
+}
+
+#[test]
+fn a_program_of_several_files_runs_with_module_load() {
+    let dir = scratch_dir("several_files");
+    let manifest = write_manifest(&dir);
+    grant_module_load(&manifest);
+    let program = write_program_of_several_files(&dir);
+    for (file, commonjs, expected) in [
+        ("main.js", true, "8 function a/b"),
+        ("main.mjs", false, "8 function a/b"),
+        ("outside.js", true, "refused"),
+    ] {
+        let output = sandbox_file(&dir, &manifest, &program.join(file), &[]);
+        assert!(
+            output.status.success(),
+            "{file}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+        let input = &report["replay"]["replay_input"];
+        assert_eq!(
+            input["commonjs_entry"].as_bool().unwrap_or(false),
+            commonjs,
+            "{file}"
+        );
+        let console = input["unsigned_execution_content"]["console_output"]
+            .as_array()
+            .expect("console")
+            .iter()
+            .map(|entry| entry["message"].as_str().expect("message"))
+            .collect::<Vec<_>>();
+        assert_eq!(console, [expected], "{file}");
+        let replay = replay_sandbox_report(&dir, file, &report);
+        assert!(
+            replay.status.success(),
+            "{file}: replay failed: {}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_program_stays_one_file_without_module_load() {
+    let dir = scratch_dir("one_file");
+    let manifest = write_manifest(&dir);
+    let program = write_program_of_several_files(&dir);
+    for (file, flags, code) in [
+        ("main.js", &[][..], 2),
+        ("main.js", &["--goal", "commonjs"][..], 3),
+        ("main.mjs", &[][..], 3),
+    ] {
+        let output = sandbox_file(&dir, &manifest, &program.join(file), flags);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{file} {flags:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

@@ -2194,18 +2194,13 @@ impl InterpreterCore {
                 }
 
                 // Execute the timer callback body (no arguments, undefined this).
-                let result = self.execute_timer_callback(
+                self.execute_timer_callback(
                     Value::Closure(closure_id),
                     module,
                     Vec::new(),
                     macrotask.label.clone(),
-                );
-
-                if let Err(ref err) = result {
-                    eprintln!("Timer callback execution error: {err:?}");
-                }
-
-                result.map(|_| ())
+                )
+                .map(|_| ())
             }
             crate::promise_model::MacrotaskSource::IoCompletion => {
                 if let Some(result) = self.execute_pending_fs_promise_read(macrotask, module) {
@@ -2450,9 +2445,6 @@ impl InterpreterCore {
                         None,
                     )
                 };
-                if let Err(ref err) = result {
-                    eprintln!("Timer callback execution error: {err:?}");
-                }
                 if repeating && result.is_ok() {
                     // Re-schedule the next tick unless the callback (or
                     // anything it ran) cleared the interval.
@@ -18252,10 +18244,7 @@ impl InterpreterCore {
                 Ok(Value::Str(left_string.concat(right_string)))
             }
             (Value::Str(_), Value::Symbol(_)) | (Value::Symbol(_), Value::Str(_)) => {
-                Err(InterpreterError::TypeError {
-                    expected: "string-concatenable value".to_string(),
-                    got: "symbol".to_string(),
-                })
+                Err(Self::symbol_to_string_error())
             }
             (Value::Str(left_string), other) => {
                 let other_string = if other.is_callable() {

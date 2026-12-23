@@ -268,7 +268,7 @@ fn frankenctl_run_preserves_grouped_optional_chain_scope() {
     );
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("type error: expected object, got undefined"),
+            .contains("TypeError: Cannot read properties of undefined (reading '"),
         "grouped scope failure should surface the shipped TypeError; stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );

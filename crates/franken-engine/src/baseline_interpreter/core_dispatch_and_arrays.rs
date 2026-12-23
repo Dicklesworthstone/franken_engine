@@ -13608,8 +13608,10 @@ impl InterpreterCore {
                     profile_start,
                 }) => self
                     .finish_reentrant_instruction(module, trampoline, instruction_ip, profile_start)
-                    .map(|()| None),
-                Err(error) => Err(error),
+                    .map(|()| None)
+                    // A call with spread arguments is a host call.
+                    .map_err(|error| self.name_failed_callee(module, error)),
+                Err(error) => Err(self.name_failed_callee(module, error)),
             };
             if let Err(error) = &result {
                 self.raise_for_fault(module, error)?;
@@ -13691,7 +13693,10 @@ impl InterpreterCore {
                         }
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.note_failure_place(&error);
+                    return Err(error);
+                }
             }
         }
     }

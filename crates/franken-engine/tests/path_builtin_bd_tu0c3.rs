@@ -565,7 +565,7 @@ fn win32_dirname_routes_through_the_pure_path_module() {
     );
     let err = eval_err("const path = require('path');\nconsole.log(path.notARealPathMethod('a'));");
     assert!(
-        err.contains("type error"),
+        err.contains("TypeError: path.notARealPathMethod is not a function"),
         "expected runtime TypeError for unknown path member, got: {err}"
     );
 }

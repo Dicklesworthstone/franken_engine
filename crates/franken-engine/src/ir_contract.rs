@@ -1324,12 +1324,17 @@ pub struct Ir1OpLocationEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ir1DiagnosticLocations {
     pub op_locations: Vec<Ir1OpLocationEntry>,
+    /// What the source calls the callee of the call or `new` at an op, for
+    /// "o.f is not a function". Source text only, never a value.
+    pub callee_texts: std::collections::BTreeMap<usize, std::sync::Arc<str>>,
     pub nested_functions: std::collections::BTreeMap<usize, Ir1DiagnosticLocations>,
 }
 
 impl Ir1DiagnosticLocations {
     pub fn is_empty(&self) -> bool {
-        self.op_locations.is_empty() && self.nested_functions.is_empty()
+        self.op_locations.is_empty()
+            && self.callee_texts.is_empty()
+            && self.nested_functions.is_empty()
     }
 
     pub fn shift(&mut self, delta: usize) {
@@ -1340,6 +1345,10 @@ impl Ir1DiagnosticLocations {
             entry.op_start += delta;
             entry.op_end += delta;
         }
+        self.callee_texts = std::mem::take(&mut self.callee_texts)
+            .into_iter()
+            .map(|(index, text)| (index + delta, text))
+            .collect();
         if !self.nested_functions.is_empty() {
             let previous = std::mem::take(&mut self.nested_functions);
             for (index, child) in previous {
@@ -1371,6 +1380,14 @@ impl Ir1DiagnosticLocations {
             entry.op_end = new_end;
             true
         });
+        // A call stays one op, the last of what its old index became.
+        self.callee_texts = std::mem::take(&mut self.callee_texts)
+            .into_iter()
+            .filter_map(|(index, text)| {
+                let (start, end) = *index_map.get(index)?;
+                (start < end).then(|| (end - 1, text))
+            })
+            .collect();
         if !self.nested_functions.is_empty() {
             let previous = std::mem::take(&mut self.nested_functions);
             for (old_index, child) in previous {
@@ -3050,12 +3067,14 @@ impl SpecializationLinkage {
 /// Compact instruction-range to source `(line, column)` entry for stack trace
 /// formatting (`bd-9vouw.502`). Ranges are half-open `[instruction_start,
 /// instruction_end)` and strictly sorted/non-overlapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ir3InstructionLocation {
     pub instruction_start: u32,
     pub instruction_end: u32,
     pub line: u32,
     pub column: u32,
+    /// What the source calls the callee, when these instructions make a call.
+    pub callee: Option<std::sync::Arc<str>>,
 }
 
 /// IR3 module: flat, indexed instruction stream ready for execution.
@@ -3150,6 +3169,19 @@ impl Ir3Module {
         line: u32,
         column: u32,
     ) {
+        self.record_call_location(start, end, line, column, None);
+    }
+
+    /// As [`Self::record_instruction_location`], for a call or `new` whose
+    /// callee the source spells `callee`.
+    pub fn record_call_location(
+        &mut self,
+        start: usize,
+        end: usize,
+        line: u32,
+        column: u32,
+        callee: Option<std::sync::Arc<str>>,
+    ) {
         if start >= end || line == 0 || column == 0 {
             return;
         }
@@ -3163,6 +3195,8 @@ impl Ir3Module {
             && last.instruction_end == instruction_start
             && last.line == line
             && last.column == column
+            && last.callee.is_none()
+            && callee.is_none()
         {
             last.instruction_end = instruction_end;
             return;
@@ -3172,18 +3206,29 @@ impl Ir3Module {
             instruction_end,
             line,
             column,
+            callee,
         });
     }
 
-    /// Look up the 1-based `(line, column)` of instruction `ip`, if recorded.
-    pub fn location_at(&self, ip: usize) -> Option<(u32, u32)> {
+    fn location_entry(&self, ip: usize) -> Option<&Ir3InstructionLocation> {
         let ip = u32::try_from(ip).ok()?;
         let index = self
             .instruction_locations
             .partition_point(|entry| entry.instruction_end <= ip);
-        let entry = self.instruction_locations.get(index)?;
-        (ip >= entry.instruction_start && ip < entry.instruction_end)
-            .then_some((entry.line, entry.column))
+        self.instruction_locations
+            .get(index)
+            .filter(|entry| ip >= entry.instruction_start && ip < entry.instruction_end)
+    }
+
+    /// Look up the 1-based `(line, column)` of instruction `ip`, if recorded.
+    pub fn location_at(&self, ip: usize) -> Option<(u32, u32)> {
+        self.location_entry(ip)
+            .map(|entry| (entry.line, entry.column))
+    }
+
+    /// What the source calls the callee of the call or `new` at `ip`.
+    pub fn callee_at(&self, ip: usize) -> Option<&str> {
+        self.location_entry(ip)?.callee.as_deref()
     }
 
     pub fn canonical_value(&self) -> CanonicalValue {

@@ -444,7 +444,7 @@ pub(crate) fn binding_diagnostic_name(name: &str) -> &str {
     {
         source
     } else {
-        name
+        parse_capture_cell_name(name).map_or(name, |(_, source)| source)
     };
     parse_class_expression_self_capture_name(name).map_or(name, |(_, source)| source)
 }
@@ -6022,6 +6022,202 @@ impl Ir1SpanCollector {
                 });
         }
     }
+
+    /// Record the call or `new` that `ops[op_start..]` was just lowered from:
+    /// its place, and what the source calls its callee.
+    fn record_call_site(
+        &mut self,
+        op_start: usize,
+        ops: &[Ir1Op],
+        site: DiagnosticPosition,
+        call: &Expression,
+    ) {
+        self.record_diagnostic_site(op_start, ops.len(), site);
+        let (callee, arguments, optional) = match call {
+            Expression::Call {
+                callee, arguments, ..
+            }
+            | Expression::New {
+                callee, arguments, ..
+            } => (callee, arguments, false),
+            Expression::OptionalCall {
+                callee, arguments, ..
+            } => (callee, arguments, true),
+            _ => return,
+        };
+        self.record_callee(op_start, ops, site, callee, arguments, optional);
+    }
+
+    fn record_callee(
+        &mut self,
+        op_start: usize,
+        ops: &[Ir1Op],
+        site: DiagnosticPosition,
+        callee: &Expression,
+        arguments: &[Expression],
+        optional: bool,
+    ) {
+        if !site.is_known() {
+            return;
+        }
+        // The call is the last op. Behind an optional one are the ops that
+        // keep its result. A callee that became a host call has no text: an
+        // error there is about an argument.
+        for (index, op) in ops.iter().enumerate().skip(op_start).rev() {
+            match op {
+                Ir1Op::Call { .. } | Ir1Op::CallMethod { .. } | Ir1Op::Construct { .. } => {}
+                Ir1Op::HostCall { capability, .. }
+                    if stages_argument_array(arguments)
+                        && matches!(
+                            capability.as_str(),
+                            "builtin:ReflectApply" | "builtin:ReflectConstruct"
+                        ) => {}
+                Ir1Op::StoreBinding { .. }
+                | Ir1Op::LoadBinding { .. }
+                | Ir1Op::LoadLiteral { .. }
+                | Ir1Op::Pop
+                | Ir1Op::Discard
+                | Ir1Op::Jump { .. }
+                | Ir1Op::Label { .. }
+                    if optional =>
+                {
+                    continue;
+                }
+                _ => return,
+            }
+            self.diagnostic_locations
+                .callee_texts
+                .entry(index)
+                .or_insert_with(|| expression_text(callee, 0).into());
+            return;
+        }
+    }
+}
+
+/// The longest callee an error message repeats. It also bounds the work for
+/// one call of a long chain.
+const CALLEE_TEXT_LIMIT: usize = 120;
+
+/// What V8 prints for a part of a callee it has no name for.
+const UNNAMED_PART: &str = "(intermediate value)";
+
+/// How an error names a callee: the `o.f` of "o.f is not a function", in the
+/// forms V8 prints. Only syntax goes in, never a value of the program.
+fn expression_text(expression: &Expression, depth: usize) -> String {
+    let mut links = Vec::new();
+    let mut length = 0;
+    let mut node = expression;
+    let mut text = loop {
+        if length > CALLEE_TEXT_LIMIT {
+            break UNNAMED_PART.to_string();
+        }
+        let link = match node {
+            Expression::Member {
+                object,
+                property,
+                computed,
+                ..
+            }
+            | Expression::OptionalMember {
+                object,
+                property,
+                computed,
+                ..
+            } => {
+                let optional = matches!(node, Expression::OptionalMember { .. });
+                let name = if *computed {
+                    well_formed_string_literal(property)
+                } else {
+                    well_formed_static_name(property)
+                };
+                node = object;
+                match name {
+                    Some(name) if name.len() > CALLEE_TEXT_LIMIT => {
+                        break UNNAMED_PART.to_string();
+                    }
+                    Some(name) if name.starts_with('#') => format!("[{name}]"),
+                    Some(name) => format!("{}.{name}", if optional { "?" } else { "" }),
+                    None => format!(
+                        "{}[{}]",
+                        if optional { "?." } else { "" },
+                        expression_text(property, depth + 1)
+                    ),
+                }
+            }
+            Expression::Call { callee, .. } if sequence_iife_operands(node).is_none() => {
+                node = callee;
+                "(...)".to_string()
+            }
+            Expression::OptionalCall { callee, .. } => {
+                node = callee;
+                "?.(...)".to_string()
+            }
+            _ => break operand_text(node, depth),
+        };
+        length += link.len();
+        links.push(link);
+    };
+    text.extend(links.into_iter().rev());
+    text
+}
+
+fn operand_text(expression: &Expression, depth: usize) -> String {
+    let nested = |part: &Expression| expression_text(part, depth + 1);
+    let text = match expression {
+        Expression::Identifier(name) => {
+            let name = binding_diagnostic_name(name);
+            (!name.contains('\0') && name.len() <= CALLEE_TEXT_LIMIT).then(|| name.to_string())
+        }
+        Expression::This | Expression::SloppyThis => Some("this".to_string()),
+        Expression::StringLiteral(value) => value
+            .as_str()
+            .filter(|value| value.len() <= CALLEE_TEXT_LIMIT)
+            .map(|value| format!("\"{value}\"")),
+        Expression::NumericLiteral(value) => Some(value.to_string()),
+        Expression::FloatLiteral(bits) => Some(f64::from_bits(*bits).to_string()),
+        Expression::BooleanLiteral(value) => Some(value.to_string()),
+        Expression::NullLiteral => Some("null".to_string()),
+        Expression::UndefinedLiteral => Some("undefined".to_string()),
+        // Three levels say enough, and keep a deep expression cheap.
+        _ if depth >= 3 => None,
+        Expression::Binary {
+            operator,
+            left,
+            right,
+        } => Some(format!(
+            "({} {} {})",
+            nested(left),
+            operator.as_str(),
+            nested(right)
+        )),
+        Expression::Unary {
+            operator: UnaryOperator::Negate,
+            argument,
+        } if matches!(
+            argument.as_ref(),
+            Expression::NumericLiteral(_) | Expression::FloatLiteral(_)
+        ) =>
+        {
+            Some(format!("-{}", nested(argument)))
+        }
+        Expression::Unary { operator, argument } => match operator {
+            UnaryOperator::Increment | UnaryOperator::Decrement => None,
+            UnaryOperator::Typeof
+            | UnaryOperator::Void
+            | UnaryOperator::Delete
+            | UnaryOperator::StrictDelete => {
+                Some(format!("({} {})", operator.as_str(), nested(argument)))
+            }
+            _ => Some(format!("({}{})", operator.as_str(), nested(argument))),
+        },
+        _ => sequence_iife_operands(expression)
+            .filter(|operands| operands.len() <= 4)
+            .map(|operands| {
+                let operands: Vec<String> = operands.iter().map(nested).collect();
+                format!("({})", operands.join(" , "))
+            }),
+    };
+    text.unwrap_or_else(|| UNNAMED_PART.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10720,10 +10916,10 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
     let mut hoisted_constants: Vec<(Ir1Literal, Reg)> = Vec::new();
     let mut hoisted_until = 0usize;
     let top_diagnostic_locations = ir2.diagnostic_locations.resolve_ops(ir2.ops.len());
-    let mut pending_top_location: Option<(usize, u32, u32)> = None;
+    let mut pending_top_location: Option<(usize, u32, u32, Option<std::sync::Arc<str>>)> = None;
     for (op_index, op) in ir2.ops.iter().enumerate() {
-        if let Some((start, line, col)) = pending_top_location.take() {
-            ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
+        if let Some((start, line, col, callee)) = pending_top_location.take() {
+            ir3.record_call_location(start, ir3.instructions.len(), line, col, callee);
         }
         prune_iterator_anchors(&mut iterator_anchors, &value_stack);
         // A short-lived temporary's register is free once its last
@@ -10805,7 +11001,12 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
             continue;
         }
         if let Some((line, col)) = top_diagnostic_locations.get(op_index).copied().flatten() {
-            pending_top_location = Some((ir3.instructions.len(), line, col));
+            let callee = ir2
+                .diagnostic_locations
+                .callee_texts
+                .get(&op_index)
+                .cloned();
+            pending_top_location = Some((ir3.instructions.len(), line, col, callee));
         }
         if matches!(op.effect, EffectBoundary::HostcallEffect) {
             let capability = op
@@ -12866,8 +13067,8 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
             }
         }
     }
-    if let Some((start, line, col)) = pending_top_location.take() {
-        ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
+    if let Some((start, line, col, callee)) = pending_top_location.take() {
+        ir3.record_call_location(start, ir3.instructions.len(), line, col, callee);
     }
 
     for pending_jump in pending_jumps {
@@ -13534,12 +13735,12 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
         let fn_resolved_locations = fn_diagnostic_locations
             .map(|locs| locs.resolve_ops(body_ops.len()))
             .unwrap_or_default();
-        let mut pending_fn_location: Option<(usize, u32, u32)> = None;
+        let mut pending_fn_location: Option<(usize, u32, u32, Option<std::sync::Arc<str>>)> = None;
         let mut fn_pending_return_undefined = false;
         for (op_index, body_op) in body_ops.iter().enumerate() {
             let next_op = body_ops.get(op_index + 1);
-            if let Some((start, line, col)) = pending_fn_location.take() {
-                ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
+            if let Some((start, line, col, callee)) = pending_fn_location.take() {
+                ir3.record_call_location(start, ir3.instructions.len(), line, col, callee);
             }
             prune_iterator_anchors(&mut fn_iterator_anchors, &fn_value_stack);
             // A short-lived local's register is free once its last reference
@@ -13617,7 +13818,9 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                 continue;
             }
             if let Some((line, col)) = fn_resolved_locations.get(op_index).copied().flatten() {
-                pending_fn_location = Some((ir3.instructions.len(), line, col));
+                let callee = fn_diagnostic_locations
+                    .and_then(|locations| locations.callee_texts.get(&op_index).cloned());
+                pending_fn_location = Some((ir3.instructions.len(), line, col, callee));
             }
             match body_op {
                 Ir1Op::LoadLiteral {
@@ -15471,8 +15674,8 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                 }
             }
         }
-        if let Some((start, line, col)) = pending_fn_location.take() {
-            ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
+        if let Some((start, line, col, callee)) = pending_fn_location.take() {
+            ir3.record_call_location(start, ir3.instructions.len(), line, col, callee);
         }
 
         // Ensure function body ends with Return / ReturnUndefined.
@@ -18862,6 +19065,7 @@ fn try_lower_optional_chain_to_ir1(
                 }
             }
             OptionalChainLink::Call {
+                callee,
                 arguments,
                 diagnostic_site,
                 ..
@@ -18899,6 +19103,14 @@ fn try_lower_optional_chain_to_ir1(
                         arg_count: 3,
                     });
                     span_table.record_diagnostic_site(call_op_start, ops.len(), diagnostic_site);
+                    span_table.record_callee(
+                        call_op_start,
+                        ops,
+                        diagnostic_site,
+                        callee,
+                        arguments,
+                        false,
+                    );
                     continue;
                 }
                 for argument in arguments {
@@ -18925,6 +19137,14 @@ fn try_lower_optional_chain_to_ir1(
                     Ir1Op::Call { arg_count }
                 });
                 span_table.record_diagnostic_site(call_op_start, ops.len(), diagnostic_site);
+                span_table.record_callee(
+                    call_op_start,
+                    ops,
+                    diagnostic_site,
+                    callee,
+                    arguments,
+                    false,
+                );
             }
         }
     }
@@ -19088,10 +19308,10 @@ fn try_lower_postfix_chain_to_ir1(
                     span: member_span,
                 },
                 Some(PlainPostfixLink::Call {
+                    expr: call_expr,
                     arguments,
                     span: call_span,
                     diagnostic_site: call_diagnostic_site,
-                    ..
                 }),
             ) => {
                 let call_op_start = ops.len();
@@ -19291,7 +19511,7 @@ fn try_lower_postfix_chain_to_ir1(
                         span,
                     });
                 }
-                span_table.record_diagnostic_site(call_op_start, ops.len(), *call_diagnostic_site);
+                span_table.record_call_site(call_op_start, ops, *call_diagnostic_site, call_expr);
                 i += 2;
             }
             (
@@ -19341,10 +19561,10 @@ fn try_lower_postfix_chain_to_ir1(
             }
             (
                 PlainPostfixLink::Call {
+                    expr: call_expr,
                     arguments,
                     span: call_span,
                     diagnostic_site: call_diagnostic_site,
-                    ..
                 },
                 _,
             ) => {
@@ -19401,7 +19621,7 @@ fn try_lower_postfix_chain_to_ir1(
                         span,
                     });
                 }
-                span_table.record_diagnostic_site(call_op_start, ops.len(), *call_diagnostic_site);
+                span_table.record_call_site(call_op_start, ops, *call_diagnostic_site, call_expr);
                 i += 1;
             }
         }
@@ -19549,7 +19769,7 @@ fn lower_expression_to_ir1(
             span,
         });
     }
-    span_table.record_diagnostic_site(op_start, op_end, diagnostic_site);
+    span_table.record_call_site(op_start, ops, diagnostic_site, expression);
     Ok(())
 }
 

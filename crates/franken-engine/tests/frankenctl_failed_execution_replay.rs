@@ -387,3 +387,77 @@ fn failed_commonjs_replay_detects_changed_consumed_module_bytes() {
     assert_eq!(rejected.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("strict re-execution divergence"));
 }
+
+/// The `error` text says what failed and where. A program from the cache and
+/// the safe-mode lane say the same (bd-avsie).
+#[test]
+fn a_failure_names_the_callee_and_its_place() {
+    let dir = directory("place");
+    let call = "const o = {};\nfunction go() {\n  o.f();\n}\n";
+    for (name, tail, what, place) in [
+        (
+            "call",
+            "go();\n",
+            "TypeError: o.f is not a function",
+            "at go (",
+        ),
+        (
+            "callback",
+            "[1].map((x) => x.y.z);\n",
+            "TypeError: Cannot read properties of undefined (reading 'z')",
+            "at <anonymous> (",
+        ),
+        (
+            "caught",
+            "try { [1].map(go); } catch { }\n\n o.g();\n",
+            "TypeError: o.g is not a function",
+            "at <anonymous> (",
+        ),
+        (
+            "thrown",
+            "function fail() {\n  throw new RangeError('mine');\n}\nfail();\n",
+            "RangeError: mine",
+            "at fail (",
+        ),
+        (
+            "async",
+            "async function work() {\n  await null; o.f();\n}\nwork();\n",
+            "TypeError: o.f is not a function",
+            "at work (",
+        ),
+    ] {
+        let line = match name {
+            "call" => 3,
+            "callback" => 5,
+            "caught" => 7,
+            _ => 6,
+        };
+        let file = format!("{name}.js");
+        fs::write(dir.join(&file), format!("{call}{tail}")).expect("program");
+        let mut texts = Vec::new();
+        for flags in [&[][..], &[], &["--safe-mode"]] {
+            let mut arguments = vec!["run", "--input", &file, "--extension-id", "place"];
+            arguments.extend(flags);
+            arguments.extend([
+                "--emit-evidence-trust",
+                "trust.json",
+                "--out",
+                "failure.json",
+            ]);
+            let output = cli(&dir, &arguments);
+            let path = dir.join("failure.json");
+            let report = failure_report(&output, &path);
+            assert_exact_replay(&replay(&dir, &path, &report, true));
+            texts.push(report["error"].as_str().expect("error").to_string());
+        }
+        let (message, frame) = texts[0].rsplit_once("\n    ").expect("a place");
+        assert!(message.contains(what), "{name}: {message}");
+        assert!(frame.starts_with(place), "{name}: {frame}");
+        assert!(
+            frame.contains(&format!("{file}:{line}:")),
+            "{name}: {frame}"
+        );
+        assert_eq!(texts[0], texts[1], "{name}: from the program cache");
+        assert_eq!(texts[0], texts[2], "{name}: in safe mode");
+    }
+}

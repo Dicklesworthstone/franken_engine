@@ -5,9 +5,8 @@
 //! The engine models an explicit computed [[Construct]] allowlist per builtin
 //! kind: callable-only natives such as `Array.isArray` throw TypeError under
 //! `new`, while genuinely constructible builtins keep working. The TypeError
-//! identity is pinned on the Rust `Err` surface (its exact
-//! `type error: expected constructible function, got callable-only builtin
-//! function …` diagnostic); the catchable-path test observes control flow
+//! identity is pinned on the Rust `Err` surface (`TypeError: probe is not a
+//! constructor`, as Node says it); the catchable-path test observes control flow
 //! through Public literals only, so the fail-high Construct exception label
 //! never has to cross an egress sink.
 
@@ -55,8 +54,8 @@ fn execute_error(id: &str, source: &str) -> String {
     }
 }
 
-/// Uncaught `new (Array.isArray)([])` surfaces the exact callable-only
-/// TypeError diagnostic through the orchestrated error path.
+/// Uncaught `new (Array.isArray)([])` surfaces the TypeError, which names
+/// the callee, through the orchestrated error path.
 #[test]
 fn orchestrated_new_on_parenthesized_callable_only_builtin_rejects() {
     let message = execute_error(
@@ -64,12 +63,8 @@ fn orchestrated_new_on_parenthesized_callable_only_builtin_rejects() {
         "const probe = (Array.isArray); new probe([]);",
     );
     assert!(
-        message.contains("constructible function"),
+        message.contains("TypeError: probe is not a constructor"),
         "must reject with the constructibility TypeError, got: {message}"
-    );
-    assert!(
-        message.contains("callable-only builtin function"),
-        "must name the callable-only builtin, got: {message}"
     );
 }
 
@@ -78,7 +73,7 @@ fn orchestrated_new_on_parenthesized_callable_only_builtin_rejects() {
 fn orchestrated_new_on_member_callable_only_builtin_rejects() {
     let message = execute_error("ext-zyndq-member", "new Array.isArray([]);");
     assert!(
-        message.contains("constructible function"),
+        message.contains("TypeError: Array.isArray is not a constructor"),
         "must reject with the constructibility TypeError, got: {message}"
     );
 }
@@ -116,7 +111,7 @@ fn orchestrated_new_on_console_log_reference_rejects() {
         "const log = console.log; new log('x');",
     );
     assert!(
-        message.contains("constructible function"),
+        message.contains("TypeError: log is not a constructor"),
         "must reject with the constructibility TypeError, got: {message}"
     );
 }

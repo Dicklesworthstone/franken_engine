@@ -831,3 +831,54 @@ fn a_program_stays_one_file_without_module_load() {
         );
     }
 }
+
+/// The agent sees neither a protected file's text nor which line its data
+/// chose. A timer's error used to be printed on stderr as it was.
+#[test]
+fn a_failure_says_nothing_about_protected_data() {
+    let dir = scratch_dir("withheld_failure");
+    fs::write(dir.join("root").join("notes.txt"), "zebra-4711").expect("protected file");
+    let manifest = write_manifest(&dir);
+    let read = "const text = require('fs').readFileSync('notes.txt', 'utf8');\n";
+    for class in [None, Some("credential")] {
+        if let Some(class) = class {
+            let mut policy: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("json");
+            policy["metadata"] = serde_json::json!({"ifc.file_read_class": class});
+            fs::write(&manifest, serde_json::to_vec(&policy).expect("json")).expect("manifest");
+        }
+        for (name, tail, place) in [
+            (
+                "timer",
+                "setTimeout(() => { throw new Error(text); }, 1);",
+                ":2:",
+            ),
+            (
+                "branch",
+                "const o = {};\nif (text.length > 3) {\n  o.long();\n} else {\n  o.short();\n}",
+                ":4:",
+            ),
+        ] {
+            let input = dir.join(format!("{name}.js"));
+            fs::write(&input, format!("{read}{tail}")).expect("program");
+            let output = sandbox_file(&dir, &manifest, &input, &[]);
+            assert_eq!(output.status.code(), Some(2), "{name}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+            let error = report["error"].as_str().expect("error");
+            for text in [stderr.as_ref(), error] {
+                assert_eq!(
+                    text.contains(&format!("(ext:bd-9vouw-60-agent{place}")),
+                    class.is_none(),
+                    "{name}: {text}"
+                );
+                assert_eq!(
+                    text.contains("[withheld: "),
+                    class.is_some(),
+                    "{name}: {text}"
+                );
+                assert!(class.is_none() || !text.contains("zebra"), "{name}: {text}");
+            }
+        }
+    }
+}

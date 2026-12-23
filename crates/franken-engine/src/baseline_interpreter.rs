@@ -17156,9 +17156,10 @@ impl fmt::Display for InterpreterError {
             Self::StackOverflow { depth, max } => {
                 write!(f, "call stack overflow: depth {depth} exceeds max {max}")
             }
-            Self::TypeError { expected, got } => {
-                write!(f, "type error: expected {expected}, got {got}")
-            }
+            Self::TypeError { expected, got } => match self.javascript_type_error() {
+                Some(message) => write!(f, "TypeError: {message}"),
+                None => write!(f, "type error: expected {expected}, got {got}"),
+            },
             Self::RangeError { message } => write!(f, "range error: {message}"),
             Self::DivisionByZero => write!(f, "division by zero"),
             Self::UndefinedRegister { register } => {
@@ -17751,6 +17752,75 @@ pub enum GuestExceptionClass {
     PublicConstructor(String),
 }
 
+/// Where an engine error left the program, as a stack frame prints it.
+#[derive(Debug, Clone)]
+struct FailurePlace {
+    instructions_executed: u64,
+    error: InterpreterError,
+    frame: String,
+}
+
+impl InterpreterError {
+    /// The message JavaScript programs and their readers know, for a type
+    /// error whose parts say enough to write it.
+    pub(crate) fn javascript_type_error(&self) -> Option<String> {
+        let Self::TypeError { expected, got } = self else {
+            return None;
+        };
+        if let Some(parts) = got.strip_suffix("')") {
+            if let Some((_, callee)) = parts.split_once(" (calling '") {
+                return Some(format!("{callee} is not a function"));
+            }
+            if let Some((_, callee)) = parts.split_once(" (constructing '") {
+                return Some(format!("{callee} is not a constructor"));
+            }
+            // A property access on null or undefined (bd-9vouw.108):
+            // "Cannot read properties of null (reading 'x')", as Node.
+            if expected == "object" && (got.starts_with("null (") || got.starts_with("undefined ("))
+            {
+                let action = if got.contains(" (setting '") {
+                    "set"
+                } else {
+                    "read"
+                };
+                return Some(format!("Cannot {action} properties of {got}"));
+            }
+        }
+        match (expected.as_str(), got.as_str()) {
+            // JSON.stringify of a cycle: Node's first line, which code
+            // matching on "circular structure" reads. Node goes on to name
+            // the property path that closes the circle; that path can carry
+            // labeled keys, so it stays out of the message.
+            ("acyclic JSON value", "circular structure") => {
+                Some("Converting circular structure to JSON".to_string())
+            }
+            ("Promise resolver function", "undefined") => {
+                Some("Promise resolver undefined is not a function".to_string())
+            }
+            ("number or string", operands)
+                if operands.contains("bigint") && !operands.contains("symbol") =>
+            {
+                Some("Cannot mix BigInt and other types, use explicit conversions".to_string())
+            }
+            (callback, "undefined is not a function")
+                if callback.starts_with("a callable callback for ") =>
+            {
+                Some(got.clone())
+            }
+            (callback, "null is not a function")
+                if callback.starts_with("a callable callback for ") =>
+            {
+                Some(format!("object {got}"))
+            }
+            // `Symbol (Cannot convert a Symbol value to a string)`
+            _ => got
+                .strip_suffix(')')?
+                .split_once(" (Cannot ")
+                .map(|(_, reason)| format!("Cannot {reason}")),
+        }
+    }
+}
+
 /// State observed at an interpreter failure, before its ephemeral core is
 /// dropped. Finalizing this prefix records where execution stopped; it does
 /// not emit a completion witness or turn the failure into a successful run.
@@ -17771,6 +17841,8 @@ pub(crate) struct LaneExecutionCapture {
     pub failure: std::sync::Mutex<Option<FailedExecutionCapture>>,
     /// IFC label of the failure's error text.
     pub failure_text_label: std::sync::OnceLock<Label>,
+    /// The stack frame the failure left the program in, and its IFC label.
+    pub failure_place: std::sync::OnceLock<(String, Label)>,
     pub ifc: Option<std::sync::OnceLock<IfcRuntimeFlowAudit>>,
     /// Operator approvals the interpreter may spend during this attempt.
     pub egress: Option<Arc<crate::egress_approval::EgressGate>>,
@@ -20475,6 +20547,8 @@ struct StateCaptureBatch {
 }
 
 pub struct InterpreterCore {
+    /// Where the last engine error left the program (bd-avsie).
+    failure_place: Option<Box<FailurePlace>>,
     config: InterpreterConfig,
     test262_async_completion: Option<Test262AsyncCompletion>,
     conformance_eval: Option<ConformanceEvalToken>,

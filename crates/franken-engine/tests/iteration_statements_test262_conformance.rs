@@ -710,12 +710,12 @@ mod tests {
             (
                 "for-of const assignment",
                 "const fixed = 1; for (fixed of [2]) {}",
-                "assignment to constant variable",
+                "Assignment to constant variable.",
             ),
             (
                 "captured const assignment",
                 "const fixed = 1; let observe = () => fixed; for (fixed of [2]) {}",
-                "assignment to constant variable",
+                "Assignment to constant variable.",
             ),
             (
                 "for-in const assignment",
@@ -964,7 +964,7 @@ mod tests {
                     const fixed = 1;
                     for (fixed of iterable) {}
                 "#,
-                "assignment to constant variable",
+                "Assignment to constant variable.",
             ),
             (
                 "temporal dead zone",
@@ -1103,7 +1103,7 @@ mod tests {
         for (label, source, displaced_diagnostic) in precedence_cases {
             let error = eval_error_bd_cu3sz(source);
             assert!(
-                error.contains("assignment to constant variable"),
+                error.contains("Assignment to constant variable."),
                 "{label} must preserve the original assignment failure: {error}"
             );
             assert!(
@@ -1819,7 +1819,7 @@ mod tests {
             (
                 "function-local for-of const assignment",
                 "function run() { const fixed = 1; for (fixed of [2]) {} } run();",
-                "assignment to constant variable",
+                "Assignment to constant variable.",
             ),
             (
                 "arrow-local for-in const assignment",
@@ -1839,17 +1839,17 @@ mod tests {
             (
                 "function-local destructuring const assignment",
                 "function run() { const fixed = 1; for ([fixed] of [[2]]) {} } run();",
-                "assignment to constant variable",
+                "Assignment to constant variable.",
             ),
             (
                 "captured function-local const assignment",
                 "function run() { const fixed = 1; let observe = () => fixed; for (fixed of [2]) {} return observe(); } run();",
-                "assignment to constant variable",
+                "Assignment to constant variable.",
             ),
             (
                 "nested-scope function-local const assignment",
                 "function run() { let value = 1; { const value = 2; for (value of [3]) {} } return value; } run();",
-                "assignment to constant variable",
+                "Assignment to constant variable.",
             ),
         ];
 

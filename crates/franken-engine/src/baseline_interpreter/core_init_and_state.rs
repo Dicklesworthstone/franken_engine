@@ -1497,6 +1497,7 @@ impl InterpreterCore {
             trace_id,
             register_base: 0,
             register_width: max_regs,
+            failure_place: None,
             native_run_loop_depth: 0,
             register_dirty_end: 0,
             top_level_compact_tier1: None,

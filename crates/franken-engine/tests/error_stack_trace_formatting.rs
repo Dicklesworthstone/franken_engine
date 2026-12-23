@@ -563,6 +563,98 @@ try {
     }
 }
 
+/// The messages are those of Node v26.15.0 for the same source (bd-avsie).
+#[test]
+fn a_failed_call_names_its_callee_as_node_does() {
+    let calls = [
+        ("o.f()", "o.f is not a function"),
+        ("o.a.b(1)", "o.a.b is not a function"),
+        ("missing()", "missing is not a function"),
+        ("o[k]()", "o[k] is not a function"),
+        ("o['two words']()", "o.two words is not a function"),
+        ("o.list[0]()", "o.list[0] is not a function"),
+        ("o[-1]()", "o[-1] is not a function"),
+        ("o[o.n + 1]()", "o[(o.n + 1)] is not a function"),
+        ("o[typeof k]()", "o[(typeof k)] is not a function"),
+        ("one()()", "one(...) is not a function"),
+        ("one(o.n)[k](2)", "one(...)[k] is not a function"),
+        (
+            "o.list.slice(0).nope()",
+            "o.list.slice(...).nope is not a function",
+        ),
+        (
+            "o.list.slice(0).map(one).slice(1).nope()",
+            "o.list.slice(...).map(...).slice(...).nope is not a function",
+        ),
+        (
+            "(() => 1)()()",
+            "(intermediate value)(...) is not a function",
+        ),
+        ("(0, missing)()", "(0 , missing) is not a function"),
+        ("(missing || o)()", "(missing || o) is not a function"),
+        ("'abc'.nope()", "\"abc\".nope is not a function"),
+        ("this.nope()", "this.nope is not a function"),
+        ("o.n?.()", "o.n is not a function"),
+        ("o?.n()", "o?.n is not a function"),
+        ("o?.a?.b(1)", "o?.a?.b is not a function"),
+        ("o.n(...[1, 2])", "o.n is not a function"),
+        ("o?.n(...[1, 2])", "o?.n is not a function"),
+        ("missing(...[1])", "missing is not a function"),
+        ("JSON.nope()", "JSON.nope is not a function"),
+        ("new missing()", "missing is not a constructor"),
+        ("new o.a()", "o.a is not a constructor"),
+        (
+            "new (() => {})()",
+            "(intermediate value) is not a constructor",
+        ),
+        ("new missing(...[1])", "missing is not a constructor"),
+        ("new Symbol()", "Symbol is not a constructor"),
+        ("new Math.max()", "Math.max is not a constructor"),
+        // The callee is a function here; something it calls is not.
+        ("inner(5)", "f is not a function"),
+        ("[1].map(undefined)", "undefined is not a function"),
+        ("[1].forEach(null)", "object null is not a function"),
+        ("k = 1", "Assignment to constant variable."),
+        ("(() => { k = 1; })()", "Assignment to constant variable."),
+        ("late", "Cannot access 'late' before initialization"),
+        ("Symbol() + ''", "Cannot convert a Symbol value to a string"),
+        (
+            "1n + 1",
+            "Cannot mix BigInt and other types, use explicit conversions",
+        ),
+    ];
+    let mut source = String::from(
+        "const o = { a: {}, n: 5, list: [1] }; const k = 'key'; let missing;\n\
+         function one() { return 7; } function inner(f) { return f(); }\n\
+         const said = [];\n",
+    );
+    for (call, _) in calls {
+        source.push_str(&format!(
+            "try {{ {call}; said.push('no error'); }} catch (e) {{ said.push(e.message); }}\n"
+        ));
+    }
+    source.push_str("let late = 1;\nsaid.join('\\n');");
+    let said = source_stack(&source, "callees.js");
+    let said: Vec<&str> = said.lines().collect();
+    assert_eq!(said.len(), calls.len());
+    for ((call, expected), message) in calls.iter().zip(said) {
+        assert_eq!(message, *expected, "{call}");
+    }
+
+    // A callee of any length costs a bounded text.
+    let chain = format!(
+        "let e; try {{ one(){}.nope(); }} catch (error) {{ e = error; }} function one() {{ return {{ me() {{ return this; }} }}; }} e.message;",
+        ".me()".repeat(400)
+    );
+    let message = source_stack(&chain, "chain.js");
+    assert!(
+        message.starts_with("(intermediate value)")
+            && message.ends_with(".me(...).nope is not a function"),
+        "{message}"
+    );
+    assert!(message.len() < 200, "{message}");
+}
+
 #[test]
 fn error_constructor_requires_builtin_capability_fail_closed() {
     let module = error_property_module("error-capability-public", "boom", "stack");

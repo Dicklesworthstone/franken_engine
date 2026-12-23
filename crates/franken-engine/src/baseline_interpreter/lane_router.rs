@@ -71,6 +71,46 @@ impl InterpreterCore {
         }
         label
     }
+
+    /// Where `error` ended the program, as a stack frame prints it, with the
+    /// label of that knowledge. An uncaught Error object says it itself: the
+    /// first frame of its `stack`, also when a promise carried it here.
+    pub(super) fn failure_place(&self, error: &InterpreterError) -> Option<(String, Label)> {
+        let place = if matches!(error, InterpreterError::UncaughtException { .. }) {
+            let Some(Value::Object(id)) = &self.pending_exception else {
+                return None;
+            };
+            let Some(Value::Str(stack)) = self.chain_data_property(*id, "stack") else {
+                return None;
+            };
+            let stack = stack.to_string();
+            let frame = stack
+                .lines()
+                .find(|line| line.trim_start().starts_with("at "))?;
+            (frame.len() <= 512).then(|| format!("    {}", frame.trim()))
+        } else {
+            self.failure_place
+                .as_deref()
+                .filter(|noted| noted.error == *error)
+                .map(|noted| noted.frame.clone())
+        }?;
+        // A capability denial prints engine constants, but where it happened
+        // can depend on what the program read.
+        let label = self.failure_text_label(error).join(&self.run_label);
+        Some((place, label))
+    }
+
+    /// The active frame, when its position is known.
+    pub(super) fn innermost_frame(&self) -> Option<String> {
+        let (frames, _) = self.capture_stack_frames(&StackTraceConfig {
+            max_frames: 1,
+            include_async_frames: false,
+        });
+        frames
+            .first()
+            .filter(|frame| frame.line_number > 0)
+            .map(StackFrameInfo::format)
+    }
 }
 
 struct StackSegmentView<'a> {
@@ -2480,6 +2520,9 @@ pub(super) fn execute_lane_with_provisioned_stack(
             }
             if let Some(ExecutionObservation::Replay(sink)) = &execution_observation {
                 let _ = sink.failure_text_label.set(core.failure_text_label(error));
+                if let Some(place) = core.failure_place(error) {
+                    let _ = sink.failure_place.set(place);
+                }
             }
             if let Some(ExecutionObservation::Replay(sink)) = &execution_observation
                 && let Ok(mut captured) = sink.failure.lock()

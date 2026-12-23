@@ -1237,10 +1237,7 @@ impl InterpreterCore {
                 Ok(Value::Str(x.concat(y)))
             }
             (Value::Str(_), Value::Symbol(_)) | (Value::Symbol(_), Value::Str(_)) => {
-                Err(InterpreterError::TypeError {
-                    expected: "string-concatenable value".to_string(),
-                    got: "symbol".to_string(),
-                })
+                Err(Self::symbol_to_string_error())
             }
             (Value::Str(x), other) => {
                 let other_str = match other {
@@ -3513,6 +3510,79 @@ impl InterpreterCore {
         ) && Self::js_catchable_error_name(error).is_none()
     }
 
+    /// Name the callee when a call or `new` failed because its own callee
+    /// cannot be called: `o.f`, as the source spells it. An error from inside
+    /// the callee, or about an argument, keeps its text.
+    pub(super) fn name_failed_callee(
+        &self,
+        module: &Ir3Module,
+        error: InterpreterError,
+    ) -> InterpreterError {
+        let InterpreterError::TypeError { expected, got } = error else {
+            return error;
+        };
+        let constructs = match module.instructions.get(self.ip) {
+            Some(Ir3Instruction::Construct { .. }) => true,
+            Some(Ir3Instruction::HostCall { capability, .. }) => {
+                capability.0 == "builtin:ReflectConstruct"
+            }
+            _ => false,
+        };
+        let callee = match module.instructions.get(self.ip) {
+            Some(
+                Ir3Instruction::Call { callee, .. }
+                | Ir3Instruction::CallMethod { callee, .. }
+                | Ir3Instruction::Construct { callee, .. },
+            ) => Some(*callee),
+            // Spread arguments: the callee is the first argument.
+            Some(Ir3Instruction::HostCall { args, .. }) => Some(args.start),
+            _ => None,
+        };
+        let failed = matches!(
+            expected.as_str(),
+            "function"
+                | "callable"
+                | "constructor"
+                | "constructor function"
+                | "constructible function"
+        ) && callee
+            .and_then(|callee| self.read_reg(callee).ok())
+            .is_some_and(|callee| {
+                if constructs {
+                    !self.is_constructible_value(&callee) || got.ends_with(" is not a constructor")
+                } else {
+                    !callee.is_callable()
+                }
+            });
+        let got = match module.callee_at(self.ip).filter(|_| failed) {
+            Some(text) if constructs => format!("{got} (constructing '{text}')"),
+            Some(text) => format!("{got} (calling '{text}')"),
+            None => got,
+        };
+        InterpreterError::TypeError { expected, got }
+    }
+
+    /// Remember where an engine error left the program. The run loop closest
+    /// to it calls first; the loops around it, which only know the call they
+    /// were in, see the same error with no instruction run since.
+    pub(super) fn note_failure_place(&mut self, error: &InterpreterError) {
+        if matches!(
+            error,
+            InterpreterError::UncaughtException { .. } | InterpreterError::Halted
+        ) || self.failure_place.as_deref().is_some_and(|noted| {
+            noted.instructions_executed == self.instructions_executed && noted.error == *error
+        }) {
+            return;
+        }
+        self.failure_place = self.innermost_frame().map(|frame| {
+            Box::new(FailurePlace {
+                instructions_executed: self.instructions_executed,
+                error: error.clone(),
+                frame,
+            })
+        });
+    }
+
     /// Build a JS error object (name/message/stack) for a host
     /// [`InterpreterError`] so it can be bound as the catch parameter when a
     /// native runtime error is caught by JS `try`/`catch` (bd-8enww.4.3). The
@@ -3532,29 +3602,16 @@ impl InterpreterCore {
             // value"); the Display prefix is for host diagnostics.
             InterpreterError::RangeError { message }
             | InterpreterError::DynamicImportAttributeRejected { message, .. } => message.clone(),
-            // A property access on null or undefined (bd-9vouw.108):
-            // "Cannot read properties of null (reading 'x')", as Node.
-            InterpreterError::TypeError { expected, got }
-                if expected == "object"
-                    && (got.starts_with("null (") || got.starts_with("undefined (")) =>
-            {
-                let action = if got.contains(" (setting '") {
-                    "set"
-                } else {
-                    "read"
-                };
-                format!("Cannot {action} properties of {got}")
+            InterpreterError::UninitializedBinding { name } => format!(
+                "Cannot access '{}' before initialization",
+                crate::lowering_pipeline::binding_diagnostic_name(name)
+            ),
+            InterpreterError::ConstAssignment { .. } => {
+                "Assignment to constant variable.".to_string()
             }
-            // JSON.stringify of a cycle: Node's first line, which code
-            // matching on "circular structure" reads. Node goes on to name
-            // the property path that closes the circle; that path can carry
-            // labeled keys, so it stays out of the message.
-            InterpreterError::TypeError { expected, got }
-                if expected == "acyclic JSON value" && got == "circular structure" =>
-            {
-                "Converting circular structure to JSON".to_string()
-            }
-            _ => err.to_string(),
+            _ => err
+                .javascript_type_error()
+                .unwrap_or_else(|| err.to_string()),
         };
         let prototype = self.ensure_builtin_prototype(name)?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;

@@ -38,8 +38,10 @@ const MAX_PERSISTED_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const PERSISTENT_FRAME_MAGIC: &[u8; 12] = b"FRKNCIR3\x03\x00\x00\x00";
 const PERSISTENT_HEADER_LEN: usize = 12 + 32 + 32 + 8;
 // Keep the v3 packed frame. Separate keys that require the final compiler
-// digest in the private metadata from entries written without it.
-const PERSISTENT_CACHE_SCHEMA_VERSION: &str = "franken-engine.native-ir3-cache.v3.ir3-hash";
+// digest in the private metadata, and a callee text beside each position,
+// from entries written without them.
+const PERSISTENT_CACHE_SCHEMA_VERSION: &str =
+    "franken-engine.native-ir3-cache.v3.ir3-hash.callee-text";
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1057,8 +1059,11 @@ fn encode_payload(program: &CompiledNativeProgram) -> Option<Vec<u8>> {
     let mut remaining = original
         .instruction_locations
         .len()
-        .checked_mul(16)?
+        .checked_mul(20)?
         .checked_add(8)?;
+    for location in &original.instruction_locations {
+        remaining = remaining.checked_add(location.callee.as_deref().map_or(0, str::len))?;
+    }
     for owner in &source_owners {
         remaining = remaining.checked_add(4)?.checked_add(owner.len())?;
     }
@@ -1076,6 +1081,7 @@ fn encode_payload(program: &CompiledNativeProgram) -> Option<Vec<u8>> {
         location.instruction_end.append(&mut payload);
         location.line.append(&mut payload);
         location.column.append(&mut payload);
+        append_text(&mut payload, location.callee.as_deref().unwrap_or_default())?;
     }
     let stream_len = u32::try_from(payload.len() - 4).ok()?;
     payload[..4].copy_from_slice(&stream_len.to_le_bytes());
@@ -1185,7 +1191,7 @@ fn restore_sources(module: &mut Ir3Module, bytes: &mut &[u8], ranges: Vec<[u32; 
 
 fn restore_locations(module: &mut Ir3Module, bytes: &mut &[u8]) -> Option<()> {
     let count = read_len(bytes)?;
-    if count > module.instructions.len() || count.checked_mul(16)? != bytes.len() {
+    if count > module.instructions.len() || count.checked_mul(20)? > bytes.len() {
         return None;
     }
     module.instruction_locations.try_reserve_exact(count).ok()?;
@@ -1195,6 +1201,9 @@ fn restore_locations(module: &mut Ir3Module, bytes: &mut &[u8]) -> Option<()> {
         let instruction_end = u32::read_from(bytes)?;
         let line = u32::read_from(bytes)?;
         let column = u32::read_from(bytes)?;
+        let callee = Some(read_text(bytes)?)
+            .filter(|text| !text.is_empty())
+            .map(Arc::from);
         if instruction_start < previous_end
             || instruction_start >= instruction_end
             || usize::try_from(instruction_end).ok()? > module.instructions.len()
@@ -1208,10 +1217,11 @@ fn restore_locations(module: &mut Ir3Module, bytes: &mut &[u8]) -> Option<()> {
             instruction_end,
             line,
             column,
+            callee,
         });
         previous_end = instruction_end;
     }
-    Some(())
+    bytes.is_empty().then_some(())
 }
 
 fn decode_payload(mut payload: &[u8]) -> Option<CompiledNativeProgram> {
@@ -1404,6 +1414,14 @@ fn estimate_entry_bytes(program: &CompiledNativeProgram) -> u64 {
         .saturating_add(module.function_sources.len());
     let metadata_bytes = (module.instruction_locations.capacity() as u64)
         .saturating_mul(std::mem::size_of::<Ir3InstructionLocation>() as u64)
+        .saturating_add(
+            module
+                .instruction_locations
+                .iter()
+                .filter_map(|location| location.callee.as_deref())
+                .map(|text| (std::mem::size_of::<[usize; 2]>() + text.len()) as u64)
+                .sum::<u64>(),
+        )
         .saturating_add((map_entries as u64).saturating_mul(128))
         .saturating_add((program.cjs_scan_summary.export_names.len() as u64).saturating_mul(64));
     InterpreterCore::retained_module_program_bytes(module, "")
@@ -2216,7 +2234,7 @@ mod tests {
             });
         }
         module.record_instruction_location(0, 1, 7, 9);
-        module.record_instruction_location(1, 3, 10, 4);
+        module.record_call_location(1, 3, 10, 4, Some(Arc::from("o.f")));
         let charge = InterpreterCore::retained_module_program_bytes(module, "node:stream");
         compiled.ir3_hash = module.content_hash();
         let payload = encode_payload(&compiled).unwrap();
@@ -2229,7 +2247,7 @@ mod tests {
         assert_eq!(&payload[26..34], "a\0π🍀".as_bytes());
         assert_eq!(&payload[34..41], &[0, 5, 0, 0, 0, 0, 0xd8]);
         assert_eq!(
-            u32::from_le_bytes(payload[end - 36..end - 32].try_into().unwrap()),
+            u32::from_le_bytes(payload[end - 47..end - 43].try_into().unwrap()),
             2
         );
         let decoded = decode_payload(&payload).unwrap();
@@ -2242,6 +2260,8 @@ mod tests {
         assert_eq!(decoded.module.location_at(0), Some((7, 9)));
         assert_eq!(decoded.module.location_at(2), Some((10, 4)));
         assert_eq!(decoded.module.location_at(3), None);
+        assert_eq!(decoded.module.callee_at(0), None);
+        assert_eq!(decoded.module.callee_at(2), Some("o.f"));
         assert_eq!(
             decoded.module.instruction_locations,
             compiled.module.instruction_locations
@@ -2253,17 +2273,20 @@ mod tests {
         assert_eq!(encode_payload(&decoded).unwrap(), payload);
 
         for (offset, value) in [
-            (9, 2),        // invalid optional operand
-            (12, 255),     // more constants than slots
-            (16, 2),       // unknown encoding
-            (26, 255),     // invalid UTF-8
-            (35, 255),     // truncated exact code units
-            (end - 36, 3), // wrong location count
-            (end - 28, 0), // empty location range
-            (end - 16, 0), // overlapping ranges
-            (end - 12, 4), // out of bounds
-            (end - 8, 0),  // zero line
-            (end - 4, 0),  // zero column
+            (9, 2),         // invalid optional operand
+            (12, 255),      // more constants than slots
+            (16, 2),        // unknown encoding
+            (26, 255),      // invalid UTF-8
+            (35, 255),      // truncated exact code units
+            (end - 47, 3),  // wrong location count
+            (end - 39, 0),  // empty location range
+            (end - 23, 0),  // overlapping ranges
+            (end - 19, 4),  // out of bounds
+            (end - 15, 0),  // zero line
+            (end - 11, 0),  // zero column
+            (end - 7, 4),   // callee text past the end
+            (end - 7, 2),   // bytes left over
+            (end - 1, 255), // callee text is not UTF-8
         ] {
             let mut invalid = payload.clone();
             invalid[offset] = value;

@@ -13520,9 +13520,10 @@ fn emit_orchestration_failure(
     run_ctx: Option<&FailedRunEmitContext<'_>>,
 ) -> Result<i32, String> {
     let error_message = if run_ctx.is_some_and(|ctx| ctx.agent_sandbox_manifest.is_some()) {
-        format_sandbox_error(input, error, orchestrator.last_failure_text_label())
+        format_sandbox_error(input, error, orchestrator)
     } else {
         format_orchestration_error(command, input, error)
+            + &failure_place_line(orchestrator, |_| true)
     };
     let refusal = match (error.post_cell_failure(), run_ctx) {
         (None, Some(ctx)) => Some(sign_refusal(
@@ -13730,14 +13731,37 @@ fn emit_orchestration_failure(
 /// The failure text an agent framework reads. A program can put a protected
 /// file in an uncaught error, so labelled text is withheld here; the signed
 /// replay input keeps the exact error.
-fn format_sandbox_error(input: &Path, error: &OrchestratorError, label: Option<&Label>) -> String {
-    match label.and_then(withheld_text) {
+fn format_sandbox_error(
+    input: &Path,
+    error: &OrchestratorError,
+    orchestrator: &ExecutionOrchestrator,
+) -> String {
+    match orchestrator
+        .last_failure_text_label()
+        .and_then(withheld_text)
+    {
         Some(withheld) => format!(
             "agent-sandbox failed for `{}`: interpreter: {withheld}",
             input.display()
         ),
-        None => format_orchestration_error("agent-sandbox", input, error),
+        None => {
+            format_orchestration_error("agent-sandbox", input, error)
+                + &failure_place_line(orchestrator, |label| withheld_text(label).is_none())
+        }
     }
+}
+
+/// The line under an error that says where in the program it happened, if
+/// that is known and `shown` allows its label.
+fn failure_place_line(
+    orchestrator: &ExecutionOrchestrator,
+    shown: impl FnOnce(&Label) -> bool,
+) -> String {
+    orchestrator
+        .last_failure_place()
+        .filter(|(_, label)| shown(label))
+        .map(|(frame, _)| format!("\n{frame}"))
+        .unwrap_or_default()
 }
 
 fn format_orchestration_error(command: &str, input: &Path, error: &OrchestratorError) -> String {
@@ -17521,7 +17545,7 @@ fn replay_failed_run_report(
                     let message = format_sandbox_error(
                         Path::new(&input.source_label),
                         &replayed_error,
-                        orchestrator.last_failure_text_label(),
+                        orchestrator,
                     );
                     if report.error.as_deref() != Some(message.as_str()) {
                         divergences.push(

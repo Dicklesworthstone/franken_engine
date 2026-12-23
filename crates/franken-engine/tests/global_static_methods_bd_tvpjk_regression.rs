@@ -149,16 +149,18 @@ fn callable_only_builtin_values_reject_construction() {
         ),
         "TypeError"
     );
-    for source in [
-        "new (Array.isArray)([]);",
-        "let predicate = Array.isArray; new predicate([]);",
-        "new (console.log)();",
-        "new (Promise.resolve)();",
+    for (source, callee) in [
+        ("new (Array.isArray)([]);", "Array.isArray"),
+        (
+            "let predicate = Array.isArray; new predicate([]);",
+            "predicate",
+        ),
+        ("new (console.log)();", "console.log"),
+        ("new (Promise.resolve)();", "Promise.resolve"),
     ] {
         let result = eval(source);
-        assert!(result.contains("type error"), "{source}: {result}");
         assert!(
-            result.contains("constructible function"),
+            result.contains(&format!("TypeError: {callee} is not a constructor")),
             "{source}: {result}"
         );
     }

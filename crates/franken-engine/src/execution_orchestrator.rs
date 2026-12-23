@@ -5064,6 +5064,17 @@ impl ExecutionOrchestrator {
         self.execution_capture.failure_text_label.get()
     }
 
+    /// The stack frame in which the last attempt's interpreter error left the
+    /// program, `    at f (file:line:column)`, and the IFC label of that
+    /// knowledge. Missing if the position is not known.
+    #[must_use]
+    pub fn last_failure_place(&self) -> Option<(&str, &crate::ifc_artifacts::Label)> {
+        self.execution_capture
+            .failure_place
+            .get()
+            .map(|(frame, label)| (frame.as_str(), label))
+    }
+
     /// Include public lattice approvals alongside other sink decisions in
     /// subsequent attempts. This changes neither labels nor permissions.
     pub fn set_capture_ifc_audit(&mut self, enabled: bool) {

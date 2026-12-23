@@ -2281,6 +2281,7 @@ impl InterpreterCore {
     /// guard: a new field must be classified here before the crate compiles.
     fn gc_mark_roots(&self, m: &mut GcMarker) {
         let InterpreterCore {
+            failure_place: _,
             // Configuration, providers and hooks hold no heap references.
             config: _,
             test262_async_completion: _,

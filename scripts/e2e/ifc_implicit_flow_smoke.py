@@ -124,6 +124,82 @@ STEERED = {
         " setTimeout(() => { if (x === 0) emit(i); }, 7);",
 }
 
+# A callback, promise handler or listener that runs in every case gets its
+# protected argument without steering the run (bd-hmiul). These are the ways in
+# which the bit still decides whether, when or how often one runs.
+CALLBACKS = {
+    "promise_slow_or_fast":
+        "let x = 0;"
+        " [Promise.resolve(), new Promise((r) => setTimeout(r, 12))][b].then(() => { x = 1; });"
+        " setTimeout(() => { if (x === 0) emit(i); }, 6);",
+    "resolver_with_chosen":
+        "new Promise((r) => r([0, new Promise(() => {})][b])).then(() => emit(i));",
+    "handler_returns_chosen":
+        "Promise.resolve(b).then((v) => [0, new Promise(() => {})][v]).then(() => emit(i));",
+    "handler_returns_thenable":
+        "Promise.resolve(b).then((v) => [{}, { then() {} }][v]).then(() => emit(i));",
+    "async_returns_chosen":
+        "(async () => [0, new Promise(() => {})][b])().then(() => emit(i));",
+    "await_chosen":
+        "(async () => { await [0, new Promise(() => {})][b]; emit(i); })();",
+    "await_rejection":
+        "(async () => { let f = 0; try { await [Promise.resolve(), Promise.reject(0)][b];"
+        " } catch (e) { f = 1; } if (f === 1) emit(i); })();",
+    "assigned_then":
+        "const o = {}; o.then = [0, () => {}][b]; Promise.resolve(o).then(() => emit(i));",
+    "promise_own_then":
+        "const p = Promise.resolve(); p.then = [Promise.prototype.then, () => {}][b];"
+        " new Promise((r) => r(p)).then(() => emit(i));",
+    "callback_defines_then":
+        "const o = {}; [b].forEach((v) => { o.then = [undefined, () => {}][v]; });"
+        " Promise.resolve(o).then(() => emit(i));",
+    "all_with_chosen":
+        "Promise.all([[0, new Promise(() => {})][b]]).then(() => emit(i));",
+    "race_with_chosen":
+        "Promise.race([[new Promise(() => {}), 0][b]]).then(() => emit(i));",
+    "map_then_all":
+        "Promise.all([b].map((v) => [0, new Promise(() => {})][v])).then(() => emit(i));",
+    "with_resolvers_which":
+        "const w = Promise.withResolvers(); [() => {}, w.resolve][b](1);"
+        " w.promise.then(() => emit(i));",
+    "for_await_chosen":
+        "(async () => { for await (const v of [[0, new Promise(() => {})][b]]) {} emit(i); })();",
+    "response_json":
+        "new Response(['1', '}'][b]).json().then(() => emit(i), () => {});",
+    "callback_reads_array":
+        "[b].forEach((v, k, a) => { if (a[0] === 1) emit(i); });",
+    "callback_throws":
+        "let f = 0; try { [b].forEach((v) => { [{}, null][v].x; }); } catch (e) { f = 1;"
+        " } if (f) emit(i);",
+    "count_after_filter":
+        "[b].filter((v) => v).forEach(() => emit(i));",
+    "count_of_set":
+        "let n = 0; new Set([0, b]).forEach(() => { n++; }); if (n === 2) emit(i);",
+    "find_calls":
+        "let n = 0; [0, 1].find((v) => { n++; return v === b; }); if (n === 2) emit(i);",
+    "reduce_accumulator":
+        "[b, 0].reduce((a, v) => { if (a === 1) emit(i); return 0; });",
+    "length_for_each":
+        "Array.prototype.forEach.call({ length: b, 0: 1 }, () => emit(i));",
+    "length_reduce":
+        "Array.prototype.reduce.call({ length: b, 0: 1 }, () => emit(i), 0);",
+    "apply_count":
+        "(function () { if (arguments.length === 1) emit(i); }).apply(null, [[], [1]][b]);",
+    "apply_length":
+        "(function () { if (arguments.length === 1) emit(i); }).apply(null, { length: b });",
+    "reflect_apply_length":
+        "Reflect.apply(function () { if (arguments.length === 1) emit(i);"
+        " }, null, { length: b });",
+    "emit_chosen_event":
+        "const m = new (require('events'))(); m.on('y', () => emit(i)); m.emit(['x', 'y'][b]);",
+    "emit_reads":
+        "const m = new (require('events'))(); m.on('x', (v) => { if (v === 1) emit(i); });"
+        " m.emit('x', b);",
+    "emit_count":
+        "const m = new (require('events'))(); m.on('x', () => emit(i));"
+        " m.emit(...[['y'], ['x']][b]);",
+}
+
 # The refusal of a request arrives as an event that the program can ignore.
 # These send something for every bit, and only the value written under the
 # secret's control is labelled: which sends are refused is the message.
@@ -134,6 +210,13 @@ SWALLOWED = {
         "let x = 0; [{ p: 0 }, { set p(v) { x = 1; } }][b].p = 1; send('@' + i + '@' + x);",
     "refusal_ignored_array":
         "const o = [0, 0]; o[b] = 1; const x = o[0]; send('@' + i + '@' + x);",
+    "ignored_chosen_handler":
+        "let x = 0; Promise.resolve().then([() => 0, () => { x = 1;"
+        " }][b]).then(() => send('@' + i + '@' + x));",
+    "ignored_thenable":
+        "let x = 0; const o = {}; o.then = [0, () => {}][b];"
+        " Promise.resolve(o).then(() => { x = 1; });"
+        " setTimeout(() => send('@' + i + '@' + x), 5);",
 }
 
 # Ways to get a copy of the text without its label.
@@ -148,6 +231,60 @@ COPIED = {
     "copy_proxy_has_key":
         "let X = ''; S in new Proxy({}, { has(t, k) { X = k; return true; } });",
     "copy_error_text": "let X = ''; try { (void 0)[S]; } catch (e) { X = e.message; }",
+}
+
+# The same, through what a callback, promise handler or listener was given.
+CALLBACK_COPIES = {
+    "copy_then":
+        "let X = ''; Promise.resolve(S).then((v) => { X = v; send(X); });",
+    "copy_then_object":
+        "let X = ''; Promise.resolve(S).then((v) => ({ v })).then((o) => send(o.v));",
+    "copy_await_closure":
+        "let X = ''; (async () => { X = await Promise.resolve(S); })();"
+        " setTimeout(() => send(X), 5);",
+    "copy_executor":
+        "let X = ''; (async () => { X = await new Promise((r) => r(S)); send(X); })();",
+    "copy_all":
+        "let X = ''; Promise.all([S, 1]).then(([v]) => send(v));",
+    "copy_inspect_nested":
+        "let X = require('util').inspect({ p: [Promise.resolve(S)] });",
+    "copy_format_promise":
+        "let X = require('util').format('%o', Promise.resolve(S));",
+    "copy_map_closure":
+        "let X = ''; [S].forEach((v) => { X = v; });",
+    "copy_map_array":
+        "let X = ''; [S].forEach((v, k, a) => { X = a[k]; });",
+    "copy_map_destructured":
+        "let X = ''; [{ s: S }].forEach(({ s }) => { X = s; });",
+    "copy_buffer_callback":
+        "let X = ''; Buffer.from(S).forEach((v, k, r) => { X = r.toString(); });",
+    "copy_reduce_closure":
+        "let X = ''; ['', S].reduce((a, v) => { X = v; return ''; });",
+    "copy_reduce_array":
+        "let X = ''; [S].reduce((a, v, k, r) => { X = r[0]; }, 0);",
+    "copy_apply_closure":
+        "let X = ''; (function () { X = arguments[0]; }).apply(null, [S]);",
+    "copy_apply_array_like":
+        "let X = ''; (function (v) { X = v; }).apply(null, { length: 1, 0: S });",
+    "copy_reflect_apply":
+        "let X = ''; Reflect.apply((v) => { X = v; }, null, [S]);",
+    "copy_spread_rest":
+        "let X = ''; ((...r) => { X = r.join(''); })(...[S], '');",
+    "copy_emit":
+        "let X = ''; const m = new (require('events'))(); m.on('x', (v) => { X = v; });"
+        " m.emit('x', S);",
+    "copy_emit_this":
+        "const m = new (require('events'))(); m.on('x', function (v) { this.k = v; });"
+        " m.emit('x', S); let X = m.k;",
+    "copy_for_await":
+        "let X = ''; (async () => { for await (const v of [Promise.resolve(S)]) send(v); })();",
+    "copy_read_callback_later":
+        "let X = ''; fs.readFile('secret.txt', 'utf8', (e, d) => { X = d; });"
+        " setTimeout(() => send(X), 5);",
+    "copy_read_await":
+        "let X = ''; (async () => { send(await fs.promises.readFile('secret.txt', 'utf8')); })();",
+    "copy_nested_callbacks":
+        "let X = ''; [S].forEach((v) => [v].map((w) => [w].reduce((a, u) => { X = u; }, 0)));",
 }
 
 # What the agent framework reads back from the run itself.
@@ -363,6 +500,13 @@ def cases(bench):
         for mechanism, body in STEERED.items():
             yield steered_case, (bench, mechanism, body, sink, label, False)
         for mechanism, body in COPIED.items():
+            yield copied_case, (bench, mechanism, body + "\nsend(X);", sink, label)
+    # One request and one console case each: what differs is how the text or
+    # the bit travels, not where it goes.
+    for sink, label in (("network", "default"), ("console", "credential")):
+        for mechanism, body in CALLBACKS.items():
+            yield steered_case, (bench, mechanism, body, sink, label, False)
+        for mechanism, body in CALLBACK_COPIES.items():
             yield copied_case, (bench, mechanism, body + "\nsend(X);", sink, label)
     for label in ("default", "credential"):
         for mechanism, body in SWALLOWED.items():

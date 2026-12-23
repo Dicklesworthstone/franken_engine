@@ -1016,16 +1016,15 @@ impl InterpreterCore {
             expected: "module-backed Promise reaction handler dispatch".to_string(),
             got: "missing module context".to_string(),
         })?;
-        // Promise reactions are control-dependent on settlement as well as
-        // value-dependent on the delivered argument. Run the whole isolated
-        // callback under the queued task label so ignored arguments cannot
-        // make side effects, hostcalls, or nested Promise work appear Public.
-        let result = self.invoke_callback(
+        // A handler runs whatever the promise was fulfilled with: a rejection,
+        // and a promise or thenable that settles later, have raised the run
+        // label already. So only its argument is labelled.
+        let result = self.invoke_callback_with_labeled_arguments(
             Some(module),
             callee,
             Value::Undefined,
             arguments,
-            Some(task_label),
+            task_label,
             result,
         );
         match &result {
@@ -1217,7 +1216,11 @@ impl InterpreterCore {
             }
         };
         match self.promise_reaction_handler_from_value(then, "thenable then")? {
-            Some(handler) => self.enqueue_resolve_thenable(promise, handler, value, label),
+            Some(handler) => {
+                // Calling `then` takes extra steps.
+                self.raise_run_label(&label)?;
+                self.enqueue_resolve_thenable(promise, handler, value, label)
+            }
             None => {
                 let value = self.promise_value(&value)?;
                 self.fulfill_promise(promise, value, label)
@@ -1275,6 +1278,8 @@ impl InterpreterCore {
                 return self.reject_promise(promise, reason, reason_label);
             }
         };
+        // Settling with another promise takes as long as that promise does.
+        self.raise_run_label(&label)?;
         // The adoption stands in for the job's `then` call only when that
         // call is unobservable: a subclass instance's `then` constructs the
         // subclass, so it runs as any thenable's (bd-9vouw.349).
@@ -1495,12 +1500,13 @@ impl InterpreterCore {
         let executor_epoch = self.promise_resolver_epoch(promise);
         let resolve = self.make_promise_capability(BuiltinFunctionKind::PromiseResolve, promise);
         let reject = self.make_promise_capability(BuiltinFunctionKind::PromiseReject, promise);
-        if let Err(error) = self.invoke_inline_method_call_with_argument_label(
+        if let Err(error) = self.invoke_callback(
             Some(module),
             executor,
             Value::Undefined,
             vec![resolve, reject],
             Some(executor_label.clone()),
+            CallbackResult::Unused,
         ) {
             // The rejection reason is the thrown value itself (an explicit
             // `throw`, taken from the isolated run's pending slot so the slot
@@ -1831,7 +1837,7 @@ impl InterpreterCore {
                                         module,
                                         *result_promise,
                                         result,
-                                        task_label.join(&result_label),
+                                        result_label,
                                     )?;
                                 }
                                 Err(err) => {
@@ -2106,6 +2112,26 @@ impl InterpreterCore {
             // The invocation pins its callee and full argument vector. No
             // other values are held by this dispatch frame after transfer.
             Some(module) => self.with_event_job_gc_request(Vec::new(), |core| {
+                if matches!(callback_args.first(), Some(Value::Null)) {
+                    // `callback(null, ...)`: nothing failed, whatever the
+                    // answer is, so only the answer is labelled. A callback
+                    // that gets an error runs under the label below.
+                    let mut labels = vec![macrotask.label.clone(); callback_args.len()];
+                    labels[0] = Label::Public;
+                    return core
+                        .invoke_callback_with_labels(
+                            Some(module),
+                            callee,
+                            Value::Undefined,
+                            callback_args,
+                            IsolatedCallLabels {
+                                receiver: Label::Public,
+                                arguments: IsolatedArgumentLabels::Exact(labels),
+                            },
+                            CallbackResult::Unused,
+                        )
+                        .map(|_| ());
+                }
                 core.invoke_callback(
                     Some(module),
                     callee,
@@ -9427,8 +9453,8 @@ impl InterpreterCore {
             expected: "array callback index within i64".to_string(),
             got: element_index.to_string(),
         })?;
-        // The element's stored label (and the array's own) is the callback's
-        // context label, so an aliased sink inside the callback sees it.
+        // The element's stored label (and the array's own) labels the
+        // callback's first argument.
         let element_label = self
             .array_element_label(array_id, element_index)
             .join(
@@ -9440,20 +9466,49 @@ impl InterpreterCore {
                 self.binary_storage_label_ref(array_id)
                     .unwrap_or(&Label::Public),
             );
-        let argument_label = (element_label != Label::Public).then_some(element_label);
+        let element_label = match self.element_getter_label.take() {
+            Some(returned) => element_label.join(&returned),
+            None => element_label,
+        };
+        // Getters' and earlier callbacks' results, for the final result.
+        let observed = self.take_pending_hostcall_result_label();
         let held = self.gc_nested_request.take().unwrap_or_default();
         let result = self.with_gc_nested_request(held, |core| {
-            core.invoke_inline_method_call_with_argument_label(
+            let arguments = [element, Value::Int(index), Value::Object(array_id)];
+            if element_label == Label::Public {
+                return core.invoke_inline_method_call_with_argument_label(
+                    module,
+                    callback.clone(),
+                    this_arg,
+                    arguments,
+                    None,
+                );
+            }
+            // How often this runs, and which array and `this` it gets, are
+            // counted by `raise_for_guest_entry`. The array's elements keep
+            // their own labels.
+            core.invoke_callback_with_labels(
                 module,
                 callback.clone(),
                 this_arg,
-                [element, Value::Int(index), Value::Object(array_id)],
-                argument_label,
+                arguments.into(),
+                IsolatedCallLabels {
+                    receiver: Label::Public,
+                    arguments: IsolatedArgumentLabels::Exact(vec![
+                        element_label,
+                        Label::Public,
+                        Label::Public,
+                    ]),
+                },
+                CallbackResult::ByInstruction,
             )
-        })?;
-        // The inline-call boundary preserves a nonempty pending label in its
-        // caller snapshot. Join instead of replacing it so a later Public
-        // callback cannot erase an earlier Secret return.
+        });
+        if let Some(observed) = observed {
+            self.join_into_pending_hostcall_result_label(Some(observed))?;
+        }
+        let result = result?;
+        // Join instead of replacing, so a later Public callback cannot erase an
+        // earlier Secret return.
         self.join_pending_array_result_label(&result.1)?;
         Ok(result)
     }
@@ -9772,10 +9827,17 @@ impl InterpreterCore {
         element_index: usize,
     ) -> Result<Option<Value>, InterpreterError> {
         match self.array_index_value(array_id, element_index)? {
-            Some(accessor @ Value::Accessor { .. }) => self
-                .resolve_accessor_get(module, accessor, Value::Object(array_id))
-                .map(Some),
-            element => Ok(element),
+            Some(accessor @ Value::Accessor { .. }) => {
+                let earlier = self.take_pending_hostcall_result_label();
+                let value = self.resolve_accessor_get(module, accessor, Value::Object(array_id));
+                self.element_getter_label = self.pending_hostcall_result_label.clone();
+                self.join_into_pending_hostcall_result_label(earlier)?;
+                value.map(Some)
+            }
+            element => {
+                self.element_getter_label = None;
+                Ok(element)
+            }
         }
     }
 
@@ -15048,6 +15110,10 @@ impl InterpreterCore {
             });
         }
         let this_arg = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        // Which function runs and how many arguments it gets are counted by
+        // `applied_label` and `observable_apply_arguments`. A guest function's
+        // parameters keep the labels of the list's elements.
+        let to_guest = !matches!(function, Value::BuiltinFunction(_));
         let mut context_label = function_register
             .map(|register| self.clone_register_label_with_temporary_budget(register))
             .transpose()?
@@ -15074,13 +15140,16 @@ impl InterpreterCore {
         let result = (|| {
             let values = if apply {
                 let source = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                let source_label = if args.count > 1 {
-                    self.join_arg_range_with_object_mutation_label(RegRange {
-                        start: first_argument,
-                        count: 1,
-                    })?
-                } else {
+                let list = RegRange {
+                    start: first_argument,
+                    count: 1,
+                };
+                let source_label = if args.count <= 1 {
                     Label::Public
+                } else if to_guest {
+                    self.join_value_intrinsic_ifc_label(self.join_arg_range_label(list)?, &source)?
+                } else {
+                    self.join_arg_range_with_object_mutation_label(list)?
                 };
                 let (values, value_labels, selection_label) = self.observable_apply_arguments(
                     module,
@@ -15090,8 +15159,10 @@ impl InterpreterCore {
                     false,
                     MAX_CALL_ARGUMENTS,
                 )?;
-                context_label =
-                    self.join_owned_label_with_temporary_budget(context_label, &selection_label)?;
+                if !to_guest {
+                    context_label = self
+                        .join_owned_label_with_temporary_budget(context_label, &selection_label)?;
+                }
                 labels.arguments = IsolatedArgumentLabels::Exact(value_labels);
                 values
             } else {
@@ -15332,16 +15403,18 @@ impl InterpreterCore {
             if let Some(module) = module {
                 self.run_pre_runtime_property_access_hook(module, object_id, &key)?;
             }
-            source_label = self.join_owned_label_with_temporary_budget(
-                source_label,
-                &self.runtime_property_label(object_id, &key),
-            )?;
+            let length_label = self.runtime_property_label(object_id, &key);
+            // The callee sees how many arguments it got, without a label.
+            self.raise_run_label(&length_label)?;
+            source_label =
+                self.join_owned_label_with_temporary_budget(source_label, &length_label)?;
             self.proxy_aware_get_runtime_property(module, object_id, &key, source.clone(), 0)?
         } else {
             Value::Undefined
         };
         let primitive = self.coerce_runtime_primitive(module, raw_length, false)?;
         if let Some(label) = self.take_pending_hostcall_result_label() {
+            self.raise_run_label(&label)?;
             source_label = self.join_owned_label_with_temporary_budget(source_label, &label)?;
         }
         let numeric = match &primitive {
@@ -16891,6 +16964,69 @@ impl InterpreterCore {
             receiver,
             arguments,
             argument_label,
+            result,
+        )
+    }
+
+    /// Run a callback that is called whatever its labelled arguments hold. They
+    /// keep their labels and nothing else gets one. Only for a caller whose
+    /// decision to call, and how often, is public or counted in the run label
+    /// (see `implicit_flow`). Any other caller uses `invoke_callback`.
+    pub(super) fn invoke_callback_with_labels(
+        &mut self,
+        module: Option<&Ir3Module>,
+        callee: Value,
+        receiver: Value,
+        arguments: Vec<Value>,
+        labels: IsolatedCallLabels,
+        result: CallbackResult,
+    ) -> Result<(Value, Label), InterpreterError> {
+        self.preflight_inline_method_call_with_labels(
+            module,
+            &callee,
+            arguments.len(),
+            Some(&Label::Public),
+            Some(&labels),
+            0,
+        )?;
+        self.run_labeled_callback(
+            module,
+            callee,
+            receiver,
+            arguments,
+            Some(Label::Public),
+            Some(labels),
+            result,
+        )
+    }
+
+    /// `invoke_callback_with_labels` with one label for every argument.
+    pub(super) fn invoke_callback_with_labeled_arguments(
+        &mut self,
+        module: Option<&Ir3Module>,
+        callee: Value,
+        receiver: Value,
+        arguments: Vec<Value>,
+        label: Label,
+        result: CallbackResult,
+    ) -> Result<(Value, Label), InterpreterError> {
+        if label == Label::Public {
+            return self.invoke_callback(module, callee, receiver, arguments, Some(label), result);
+        }
+        let receiver_label = if matches!(receiver, Value::Undefined) {
+            Label::Public
+        } else {
+            label.clone()
+        };
+        self.invoke_callback_with_labels(
+            module,
+            callee,
+            receiver,
+            arguments,
+            IsolatedCallLabels {
+                receiver: receiver_label,
+                arguments: IsolatedArgumentLabels::Uniform(label),
+            },
             result,
         )
     }

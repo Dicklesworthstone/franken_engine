@@ -8232,8 +8232,8 @@ impl InterpreterCore {
             });
         }
         self.instructions_executed += 1;
-        // The enclosing transaction accumulates source and iterator labels
-        // on the target register. Only the element payload is written here.
+        // The enclosing transaction labels the element or the target
+        // register. Only the element payload is written here.
         if let Some(value) = self.try_append_packed_data_property(
             array_id,
             *next_index as usize,
@@ -8269,6 +8269,28 @@ impl InterpreterCore {
         };
         let heap_index = array_id.0 as usize;
         let actual_array_register = self.register_base + array as usize;
+        // What a plain array holds labels the elements read from it, as in
+        // `map`. How many there are is not labelled. In any other iterable it
+        // can decide that too, so it labels the spread array itself.
+        let source_contents = match &iterable_value {
+            Value::Object(id)
+                if *id != array_id
+                    && self
+                        .heap
+                        .get(id.0 as usize)
+                        .is_some_and(|object| object.is_array) =>
+            {
+                match self.object_mutation_labels.get(id) {
+                    Some(label) => {
+                        self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
+                        Some(label.clone())
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let mut elements_labelled = false;
 
         let (array_snapshot, mut final_label, previous_label_bytes, transaction_temporary_bytes) = {
             let Some(array_object) = self.heap.get(heap_index) else {
@@ -8286,7 +8308,8 @@ impl InterpreterCore {
                 label_winner = context_label;
             }
             if let Value::Object(iterable_id) = iterable_value {
-                if let Some(mutation_label) = self.object_mutation_labels.get(&iterable_id)
+                if source_contents.is_none()
+                    && let Some(mutation_label) = self.object_mutation_labels.get(&iterable_id)
                     && mutation_label > label_winner
                 {
                     label_winner = mutation_label;
@@ -8402,6 +8425,8 @@ impl InterpreterCore {
                         // operations preserve holes, inherited properties,
                         // accessor effects, and changes made by those getters.
                         let initial_length = self.array_like_length(iterable_id)?;
+                        elements_labelled = iterable_id != array_id;
+                        let mut held: Option<Label> = None;
                         let mut index = 0u32;
                         loop {
                             // Spreading an array into itself must consume the
@@ -8436,13 +8461,33 @@ impl InterpreterCore {
                                 )?
                             };
                             observe_pending(self, &mut dynamic_label)?;
+                            let target_index = next_index;
                             self.append_spread_array_element(array_id, &mut next_index, value)?;
+                            if elements_labelled {
+                                let own = self.array_element_label(iterable_id, index as usize);
+                                let label = match &source_contents {
+                                    Some(contents) => own.join(contents),
+                                    None => own,
+                                };
+                                if label != Label::Public {
+                                    let key = RuntimePropertyKey::String(JsString::from(
+                                        target_index.to_string(),
+                                    ));
+                                    self.set_own_runtime_property_label(array_id, &key, &label)?;
+                                    if held.as_ref().is_none_or(|held| label > *held) {
+                                        held = Some(label);
+                                    }
+                                }
+                            }
                             index = index.checked_add(1).ok_or_else(|| {
                                 InterpreterError::RangeError {
                                     message: "array spread exceeds the array index range"
                                         .to_string(),
                                 }
                             })?;
+                        }
+                        if let Some(held) = held {
+                            self.join_object_mutation_label(array_id, &held)?;
                         }
                     } else {
                         let iterator_value = self.invoke_inline_method_call(
@@ -8544,12 +8589,18 @@ impl InterpreterCore {
             return Err(error);
         }
 
-        if let Some(dyn_label) = dynamic_label {
+        for label in [
+            dynamic_label,
+            source_contents.filter(|_| !elements_labelled),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let current_label = final_label
                 .as_ref()
                 .unwrap_or(self.get_register_label(array)?);
-            if &dyn_label > current_label {
-                final_label = Some(dyn_label);
+            if &label > current_label {
+                final_label = Some(label);
             }
         }
         let final_label_bytes = final_label

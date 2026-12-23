@@ -1668,6 +1668,7 @@ impl InterpreterCore {
             seeded_register_labels: BTreeSet::new(),
             all_register_labels_public: true,
             object_mutation_labels: ObjectMutationLabels::default(),
+            element_getter_label: None,
             active_inline_callback_context_label: None,
             pc_label_stack: Vec::new(),
             run_label: Label::Public,
@@ -11997,6 +11998,7 @@ impl InterpreterCore {
             return Ok(settled_waiter || readable_consumer);
         }
 
+        let guest_is_emitting = self.guest_is_emitting(module)?;
         for record in records {
             if let Some(property_object) =
                 Self::event_once_wrapper_property_object(&record.listener)
@@ -12018,6 +12020,19 @@ impl InterpreterCore {
                 let _ = self.remove_once_event_listener(target_id, &event, &record.listener);
             }
             let invoke = |core: &mut Self| {
+                if guest_is_emitting && emission_label != Label::Public {
+                    return core.invoke_callback_with_labels(
+                        Some(module),
+                        record.listener,
+                        Value::Object(target_id),
+                        arguments.clone(),
+                        IsolatedCallLabels {
+                            receiver: Label::Public,
+                            arguments: IsolatedArgumentLabels::Uniform(emission_label.clone()),
+                        },
+                        CallbackResult::Unused,
+                    );
+                }
                 core.invoke_callback(
                     Some(module),
                     record.listener,

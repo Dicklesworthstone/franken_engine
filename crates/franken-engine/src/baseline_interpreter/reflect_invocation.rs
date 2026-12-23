@@ -921,6 +921,28 @@ impl InterpreterCore {
         Ok(value)
     }
 
+    /// Run `call` outside the current observation context, whose label stays
+    /// charged and is back afterwards. `call` must label what it passes on.
+    pub(super) fn outside_observation<T>(
+        &mut self,
+        call: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
+    ) -> Result<T, InterpreterError> {
+        let bytes = self
+            .active_inline_callback_context_label
+            .as_ref()
+            .map_or(0, Self::estimate_label_bytes);
+        self.json_reserve_temporary(bytes)?;
+        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(bytes);
+        let observed = self
+            .active_inline_callback_context_label
+            .replace(Label::Public);
+        let outcome = call(self);
+        self.active_inline_callback_context_label = observed;
+        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_add(bytes);
+        self.json_release_temporary(bytes);
+        outcome
+    }
+
     /// The shared tail of `Reflect.apply`, `Reflect.construct` and
     /// `super(...args)`: CreateListFromArrayLike(`source`) under `context`,
     /// then call or construct `target` with that list.
@@ -961,10 +983,19 @@ impl InterpreterCore {
         let mut reserved = 0;
         let mut outcome = (|| {
             self.json_charge_work()?;
-            // Do not use the legacy recursive argument-provenance scan before
-            // the native work/memory guards have had a chance to run.
-            self.json_observe_reachable_value(&source)?;
-            let source_label = self.json_parse_context_label()?;
+            // A guest function's parameters keep the labels of the list's
+            // elements. What chose the function and the list counts for the run.
+            let to_guest = !construct && !matches!(target, Value::BuiltinFunction(_));
+            let entry_label = self.json_parse_context_label()?;
+            let source_label = if to_guest {
+                self.raise_run_label(&entry_label)?;
+                self.join_value_intrinsic_ifc_label(entry_label.clone(), &source)?
+            } else {
+                // Do not use the legacy recursive argument-provenance scan before
+                // the native work/memory guards have had a chance to run.
+                self.json_observe_reachable_value(&source)?;
+                self.json_parse_context_label()?
+            };
             let (arguments, argument_labels, selection_label) = self.observable_apply_arguments(
                 module,
                 source,
@@ -1006,6 +1037,19 @@ impl InterpreterCore {
                         explicit_new_target,
                     )
                 })?
+            } else if to_guest {
+                self.outside_observation(|core| {
+                    core.with_gc_nested_request(Vec::new(), |core| {
+                        core.invoke_callback_with_labels(
+                            module,
+                            target,
+                            this_arg,
+                            arguments,
+                            labels,
+                            CallbackResult::ByInstruction,
+                        )
+                    })
+                })?
             } else {
                 let context = self.json_parse_context_label()?;
                 self.with_gc_nested_request(Vec::new(), |core| {
@@ -1019,7 +1063,11 @@ impl InterpreterCore {
                     )
                 })?
             };
-            let context = self.json_parse_context_label()?;
+            let context = if to_guest {
+                entry_label
+            } else {
+                self.json_parse_context_label()?
+            };
             let label = self.join_owned_label_with_temporary_budget(label, &context)?;
             self.replace_pending_hostcall_result_label(Some(label))?;
             Ok(value)

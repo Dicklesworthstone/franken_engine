@@ -21303,6 +21303,10 @@ pub struct InterpreterCore {
     object_mutation_labels: core_init_and_state::ObjectMutationLabels,
     /// Physical register indices explicitly pinned via `set_register_label`.
     seeded_register_labels: BTreeSet<usize>,
+    /// What the getter of the array element read last returned. Native array
+    /// loops hand it to that element's callback only: the pending result label
+    /// also holds what earlier callbacks returned.
+    element_getter_label: Option<Label>,
     /// Aggregate provenance active while an isolated callback runs. Register
     /// writes join this label after per-call frame clearing, so zero-argument
     /// callbacks cannot lose lifecycle/emission context.

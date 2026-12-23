@@ -15,7 +15,15 @@
 //!   rejected and when a request gets no answer.
 //! - Default "no guest code": raise when native code enters a getter, trap,
 //!   conversion method, iterator method or callback.
+//! - Default "a new promise, settled in one step": raise when the value is
+//!   another promise or a thenable. The settlement keeps the value's label, and
+//!   the promise itself is public.
+//! - Default "no error": raise when an I/O callback receives one.
 //! - Everything else labels its result with the join of its inputs.
+//!
+//! A callback that runs in every case gets its labelled arguments as they are
+//! (`invoke_callback_with_labels`). Any other caller of guest code runs it with
+//! the label on everything it touches, which raises `run_label` at once.
 //!
 //! Two runs that differ only in labelled data therefore stay equal, apart from
 //! the contents of labelled slots, until one of them raises `run_label`. What
@@ -774,6 +782,26 @@ pub(super) fn answers_through_promise(tag: &str, result: &Value) -> bool {
             .is_some_and(|row| row.dispatch == HostcallDispatchBinding::HostIo)
 }
 
+/// Builtins that return a promise they have just made. Which promise it is says
+/// nothing about the labelled values it will settle with.
+fn makes_promise(builtin: &BuiltinFunction) -> bool {
+    use BuiltinFunctionKind as K;
+    match builtin.kind {
+        // With a bound promise these are its resolving functions.
+        K::PromiseResolve | K::PromiseReject => builtin.bound_object.is_none(),
+        K::PromiseConstructor
+        | K::PromiseThen
+        | K::PromiseCatch
+        | K::PromiseFinally
+        | K::PromiseAll
+        | K::PromiseAllSettled
+        | K::PromiseRace
+        | K::PromiseAny
+        | K::PromiseTry => true,
+        _ => false,
+    }
+}
+
 fn higher<'a>(current: Option<&'a Label>, next: &'a Label) -> Option<&'a Label> {
     match current {
         Some(label) if label >= next => Some(label),
@@ -995,8 +1023,21 @@ impl InterpreterCore {
     ) -> Result<Option<&Label>, InterpreterError> {
         match usage {
             BuiltinUse::Derives => Ok(None),
-            // The check covers the arguments, not the choice of this sink.
-            BuiltinUse::Checked => self.higher_registers(None, [callee, receiver]),
+            // The check covers the arguments, not the choice of this sink or
+            // of the callback it will run.
+            BuiltinUse::Checked => {
+                let mut label = self.higher_registers(None, [callee, receiver])?;
+                if self.may_have_labeled_operands() {
+                    for register in
+                        (0..args.count).filter_map(|offset| args.start.checked_add(offset))
+                    {
+                        if self.read_reg_ref(register)?.is_callable() {
+                            label = self.higher_registers(label, [Some(register)])?;
+                        }
+                    }
+                }
+                Ok(label)
+            }
             BuiltinUse::Stores(keys) => self.higher_range(
                 self.higher_registers(None, [callee, receiver])?,
                 RegRange {
@@ -1083,8 +1124,12 @@ impl InterpreterCore {
 
     /// The join of every label the current instruction reads. Outside the
     /// module's own code only a synthetic call site can be running, and its
-    /// frame holds nothing but that call.
+    /// frame holds nothing but that call. A job that the event loop starts has
+    /// no operands: the registers are what the last statement left in them.
     fn active_operand_label(&self, module: &Ir3Module) -> Result<Option<&Label>, InterpreterError> {
+        if self.gc_in_event_loop_phase() {
+            return Ok(None);
+        }
         let Some(instruction) = module.instructions.get(self.ip) else {
             let window = self
                 .register_labels
@@ -1265,18 +1310,30 @@ impl InterpreterCore {
         }
         // A callback the program handed over runs whatever the operands hold.
         // A `toJSON`, conversion or iterator method was found inside them. An
-        // emitter's listeners were counted when they were added.
+        // emitter's listeners were counted when they were added, and the
+        // emitter and event name when `emit` was called.
         let found_inside = match self.running(module)? {
             Running::Guest => return Ok(()),
-            Running::Unknown => false,
-            Running::Builtin(builtin) => {
-                builtin.kind != BuiltinFunctionKind::EmitterEmit
-                    && !self.is_direct_argument(module, entered)?
+            Running::Builtin(builtin) if builtin.kind == BuiltinFunctionKind::EmitterEmit => {
+                return match self.pending_hostcall_result_label.clone() {
+                    Some(observed) => self.raise_run_label(&observed),
+                    None => Ok(()),
+                };
             }
+            Running::Unknown => false,
+            Running::Builtin(_) => !self.is_direct_argument(module, entered)?,
             Running::HostCall(_) => !self.is_direct_argument(module, entered)?,
             Running::Operator(instruction) => self.operator_looks_inside(instruction)?,
         };
         self.raise_for_operands(module, found_inside)
+    }
+
+    /// Whether the program itself is emitting an event, so that its listeners
+    /// run whatever the emitted values are. The engine emits some events only
+    /// because of what it read.
+    pub(super) fn guest_is_emitting(&self, module: &Ir3Module) -> Result<bool, InterpreterError> {
+        Ok(matches!(self.running(module)?, Running::Builtin(builtin)
+            if builtin.kind == BuiltinFunctionKind::EmitterEmit))
     }
 
     /// Converting or iterating an object runs or fails on what it holds, and
@@ -1354,6 +1411,42 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// The label of the promise a builtin has just returned, or `None` when it
+    /// returned something else. `observed` is what the builtin read on the way.
+    pub(super) fn made_promise_label(
+        &mut self,
+        builtin: &BuiltinFunction,
+        args: RegRange,
+        receiver: Option<Reg>,
+        callee: Reg,
+        result: &Value,
+        observed: &Label,
+    ) -> Result<Option<Label>, InterpreterError> {
+        use BuiltinFunctionKind as K;
+        if !matches!(result, Value::Promise(_)) || !makes_promise(builtin) {
+            return Ok(None);
+        }
+        if matches!(builtin.kind, K::PromiseResolve | K::PromiseReject) {
+            // `Promise.resolve(promise)` returns its argument, and a subclass
+            // runs its own constructor.
+            let intrinsic = match receiver {
+                Some(register) => {
+                    Self::is_intrinsic_promise_constructor(self.read_reg_ref(register)?)
+                }
+                None => false,
+            };
+            if !intrinsic || (args.count > 0 && self.read_reg_ref(args.start)? == result) {
+                return Ok(None);
+            }
+        } else {
+            // A `constructor` or `then` it looked up, or an input it waits for,
+            // decided which steps it took.
+            self.raise_run_label(observed)?;
+        }
+        let label = self.higher_registers(None, [receiver, Some(callee)])?;
+        Ok(Some(label.cloned().unwrap_or(Label::Public)))
+    }
+
     /// What the current instruction runs, seen through one `call`, `apply` or
     /// `Reflect.apply`.
     fn running<'a>(&self, module: &'a Ir3Module) -> Result<Running<'a>, InterpreterError> {
@@ -1367,6 +1460,9 @@ impl InterpreterCore {
                 _ => Running::Guest,
             })
         };
+        if self.gc_in_event_loop_phase() {
+            return Ok(Running::Unknown);
+        }
         let Some(instruction) = module.instructions.get(self.ip) else {
             // A synthetic call site.
             return Ok(Running::Unknown);

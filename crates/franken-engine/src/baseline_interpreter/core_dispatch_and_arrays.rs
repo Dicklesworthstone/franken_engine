@@ -12686,12 +12686,22 @@ impl InterpreterCore {
             // lanes see only values seeded from these registers,
             // so this join is a sound upper bound for anything
             // they compute).
-            let result_label = self
-                .join_arg_range_label(args)?
-                .join(self.get_register_label(receiver)?)
-                .join(self.get_register_label(callee)?)
-                .join(&receiver_state_label(self))
-                .join(&callback_result_label);
+            let result_label = match self.made_promise_label(
+                &builtin,
+                args,
+                Some(receiver),
+                callee,
+                &result,
+                &callback_result_label,
+            )? {
+                Some(label) => label,
+                None => self
+                    .join_arg_range_label(args)?
+                    .join(self.get_register_label(receiver)?)
+                    .join(self.get_register_label(callee)?)
+                    .join(&receiver_state_label(self))
+                    .join(&callback_result_label),
+            };
             self.propagate_builtin_binary_mutation_label(
                 &builtin,
                 &receiver_val,
@@ -12761,7 +12771,17 @@ impl InterpreterCore {
         let args_label = self
             .join_arg_range_label(args)?
             .join(self.get_register_label(callee)?);
-        let result_label = if builtin.kind == BuiltinFunctionKind::StaticHostcall
+        let made = self.made_promise_label(
+            &builtin,
+            args,
+            None,
+            callee,
+            &result,
+            &callback_result_label,
+        )?;
+        let result_label = if let Some(label) = made {
+            label
+        } else if builtin.kind == BuiltinFunctionKind::StaticHostcall
             && implicit_flow::answers_through_promise(&builtin.module_specifier, &result)
         {
             args_label

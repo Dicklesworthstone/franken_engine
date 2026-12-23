@@ -1162,7 +1162,13 @@ fn promise_reaction_returns_preserve_captured_labels_at_the_console_boundary() {
                     record.state,
                     PromiseState::Fulfilled(crate::object_model::JsValue::Int(42))
                 );
-                assert_eq!(record.label, label);
+                if payload.contains("then(") {
+                    // Which `then` runs depends on the payload, so the whole
+                    // run carries the label from there on.
+                    assert_eq!(core.run_label, label, "{payload}");
+                } else {
+                    assert_eq!(record.label, label, "{payload}");
+                }
                 assert!(core.active_inline_callback_context_label.is_none());
                 assert_eq!(core.json_parse_temporary_bytes, 0);
                 assert_eq!(core.promise_in_flight_task_bytes, 0);

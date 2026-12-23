@@ -2571,6 +2571,7 @@ impl InterpreterCore {
             // mutation labels of reclaimed objects.
             object_mutation_labels: _,
             seeded_register_labels: _,
+            element_getter_label: _,
             active_inline_callback_context_label: _,
             pc_label_stack: _,
             run_label: _,

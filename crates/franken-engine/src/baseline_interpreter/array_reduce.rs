@@ -19,6 +19,11 @@ impl InterpreterCore {
                 max: self.config.max_registers,
             },
         )?;
+        // Reducers run outside the observation begun here. What an enclosing
+        // one has seen decided that this reduction runs at all.
+        if let Some(outer) = self.active_execution_context_label().cloned() {
+            self.raise_run_label(&outer)?;
+        }
         let saved = self.begin_property_observation((args.start..end).chain(receiver_register))?;
         let mut outcome = reduce(self);
         let completion_label = if outcome.is_ok() {
@@ -95,7 +100,9 @@ impl InterpreterCore {
         receiver: Value,
         arguments: [Value; 4],
     ) -> Result<Value, InterpreterError> {
-        // The active reduction context labels callback inputs. Preserve the
+        // The accumulator and the element get the label of everything the
+        // reduction has read so far. How often this runs, and which array it
+        // gets, are counted by `raise_for_guest_entry`. Preserve the
         // independently returned label too: captured cells need not appear
         // in the receiver/argument registers.
         // The canonical call pins its callee, receiver and arguments, including
@@ -104,11 +111,40 @@ impl InterpreterCore {
         // not make every temporary allocation permanent until reduce returns.
         // Carry any enclosing builtin's explicit roots through this request.
         let held = self.gc_nested_request.take().unwrap_or_default();
-        let (value, label) = self.with_gc_nested_request(held, |core| {
-            core.invoke_inline_method_call_with_argument_label(
-                module, callee, receiver, arguments, None,
-            )
-        })?;
+        let observed = self.json_parse_context_label()?;
+        let (value, label) = if observed == Label::Public {
+            self.with_gc_nested_request(held, |core| {
+                core.invoke_inline_method_call_with_argument_label(
+                    module, callee, receiver, arguments, None,
+                )
+            })?
+        } else {
+            let pending = self.take_pending_hostcall_result_label();
+            let outcome = self.outside_observation(|core| {
+                core.with_gc_nested_request(held, |core| {
+                    core.invoke_callback_with_labels(
+                        module,
+                        callee,
+                        receiver,
+                        arguments.into(),
+                        IsolatedCallLabels {
+                            receiver: Label::Public,
+                            arguments: IsolatedArgumentLabels::Exact(vec![
+                                observed.clone(),
+                                observed,
+                                Label::Public,
+                                Label::Public,
+                            ]),
+                        },
+                        CallbackResult::ByInstruction,
+                    )
+                })
+            });
+            if let Some(pending) = pending {
+                self.join_into_pending_hostcall_result_label(Some(pending))?;
+            }
+            outcome?
+        };
         self.join_pending_array_result_label(&label)?;
         self.observe_scoped_callback_result()?;
         Ok(value)
@@ -1030,8 +1066,17 @@ mod tests {
             let (result, label) = invoke(&mut vm).expect("labeled callback");
             let arguments = [Value::str("second"), Value::Int(1), Value::Object(array)];
             assert_eq!(result, arguments[selected as usize]);
-            assert_eq!(label, Label::Secret);
-            assert_eq!(vm.pending_hostcall_result_label, Some(Label::Secret));
+            // Only the element is protected. Its index and its array are not.
+            let expected = if selected == 0 {
+                Label::Secret
+            } else {
+                Label::Public
+            };
+            assert_eq!(label, expected);
+            assert_eq!(
+                vm.pending_hostcall_result_label,
+                (selected == 0).then_some(Label::Secret)
+            );
             assert!(vm.gc_nested_request.is_none());
             assert!(vm.active_inline_callback_context_label.is_none());
             assert_eq!(

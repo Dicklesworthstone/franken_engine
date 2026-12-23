@@ -994,6 +994,36 @@ fn custom_inspect_seeded_value(source: &str, label: Label) -> (Value, Label) {
 
 #[test]
 fn native_error_ifc_labels_survive_nested_callbacks_iterators_events_buffers_and_generated_code() {
+    let run = |name: &str, source: &str, label: &Label| {
+        let mut module = lower(source).unwrap_or_else(|err| panic!("{name} lowers: {err}"));
+        let mut patched = 0;
+        for instruction in &mut module.instructions {
+            if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+                && module.constant_pool[pool_index as usize].as_str()
+                    == Some("__inspect_callback_payload__")
+            {
+                *instruction = Ir3Instruction::Move { dst, src: 255 };
+                patched += 1;
+            }
+        }
+        assert_eq!(patched, 1, "{name}: seed the input payload once");
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+            RuntimeCapability::Console,
+            RuntimeCapability::IrLowering,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, name);
+        core.seed_register(255, Value::str("classified payload"))
+            .unwrap();
+        core.set_register_label(255, label.clone()).unwrap();
+        let outcome = core.execute(&module);
+        (core, outcome)
+    };
     for (name, source, expected) in [
         (
             "nested_callback_builtin_native_error",
@@ -1008,6 +1038,17 @@ fn native_error_ifc_labels_survive_nested_callbacks_iterators_events_buffers_and
         ),
         (
             "nested_callback_non_builtin_native_error",
+            r#"
+                globalThis.__inspectPayload = '__inspect_callback_payload__';
+                let caught;
+                try { [globalThis.__inspectPayload].forEach((s) => { null[s]; }); }
+                catch (error) { caught = error.name; }
+                caught;
+            "#,
+            "TypeError",
+        ),
+        (
+            "nested_callback_error_without_the_payload",
             r#"
                 globalThis.__inspectPayload = '__inspect_callback_payload__';
                 let caught;
@@ -1068,44 +1109,55 @@ fn native_error_ifc_labels_survive_nested_callbacks_iterators_events_buffers_and
         ),
     ] {
         for label in [Label::Public, Label::Secret] {
-            let mut module = lower(source).unwrap_or_else(|err| panic!("{name} lowers: {err}"));
-            let mut patched = 0;
-            for instruction in &mut module.instructions {
-                if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
-                    && module.constant_pool[pool_index as usize].as_str()
-                        == Some("__inspect_callback_payload__")
-                {
-                    *instruction = Ir3Instruction::Move { dst, src: 255 };
-                    patched += 1;
-                }
-            }
-            assert_eq!(patched, 1, "{name}: seed the input payload once");
-            let mut config = InterpreterConfig::quickjs_defaults();
-            config.granted_capabilities = [
-                RuntimeCapability::VmDispatch,
-                RuntimeCapability::HeapAllocate,
-                RuntimeCapability::Builtin,
-                RuntimeCapability::IrLowering,
-            ]
-            .into_iter()
-            .collect();
-            let mut core = InterpreterCore::new(config, name);
-            core.seed_register(255, Value::str("classified payload"))
-                .unwrap();
-            core.set_register_label(255, label.clone()).unwrap();
-            let outcome = core
-                .execute(&module)
-                .unwrap_or_else(|err| panic!("{name} ({label:?}) executes: {err}"));
+            let (core, outcome) = run(name, source, &label);
+            let outcome =
+                outcome.unwrap_or_else(|err| panic!("{name} ({label:?}) executes: {err}"));
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes(),
                 "{name} ({label:?}) memory accounting drift"
             );
+            // These callbacks run once and throw whatever the element is.
+            let label = if [
+                "nested_callback_non_builtin_native_error",
+                "nested_callback_error_without_the_payload",
+            ]
+            .contains(&name)
+            {
+                Label::Public
+            } else {
+                label
+            };
             assert_eq!(
                 (outcome.value, outcome.completion_label),
                 (Value::str(expected), label),
                 "{name}: caught native error lost IFC label"
             );
+        }
+    }
+    // The first of the two reads the element to throw. That marks the run, not
+    // the error, so the console refuses it.
+    for (callback, label, prints) in [
+        ("(s) => { null[s]; }", Label::Public, true),
+        ("(s) => { null[s]; }", Label::Secret, false),
+        ("() => { null.boom; }", Label::Secret, true),
+    ] {
+        let source = format!(
+            "globalThis.__inspectPayload = '__inspect_callback_payload__'; \
+             try {{ [globalThis.__inspectPayload].forEach({callback}); }} \
+             catch (error) {{ console.log(error.name); }}"
+        );
+        let (core, outcome) = run("printed_callback_error", &source, &label);
+        if prints {
+            outcome.unwrap_or_else(|err| panic!("{callback} ({label:?}): {err}"));
+            assert_eq!(core.console_output()[0].message, "TypeError", "{callback}");
+        } else {
+            assert!(
+                matches!(&outcome, Err(InterpreterError::CapabilityDenied { capability })
+                    if capability == "console:log:confidentiality"),
+                "{callback}: {outcome:?}"
+            );
+            assert!(core.console_output().is_empty(), "{callback}");
         }
     }
 }

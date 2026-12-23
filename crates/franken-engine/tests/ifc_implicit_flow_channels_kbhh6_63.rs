@@ -27,8 +27,8 @@ use frankenengine_engine::execution_orchestrator::{
 use frankenengine_engine::profiling::ProfilingConfig;
 use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
-    HostIoCapability, HostIoControl, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
-    HostIoProvider, HostIoRequest, HostIoResponse,
+    FsMetaResult, FsOperation, HostIoCapability, HostIoControl, HostIoError,
+    HostIoExceptionProvenance, HostIoOutcome, HostIoProvider, HostIoRequest, HostIoResponse,
 };
 
 /// Different in every one of the bits that are sent.
@@ -72,6 +72,20 @@ impl Observer {
                 effects.push(format!("{path}={}", String::from_utf8_lossy(data)));
                 Ok(HostIoResponse::FsWrite {
                     bytes_written: data.len() as u64,
+                })
+            }
+            // The secret file is the only one there is.
+            HostIoRequest::FsMeta {
+                operation: FsOperation::Exists,
+                path,
+                ..
+            } => Ok(HostIoResponse::FsMeta {
+                result: FsMetaResult::Bool(path.ends_with("secret.txt")),
+            }),
+            HostIoRequest::FsMeta { path, .. } if !path.ends_with("secret.txt") => {
+                Err(HostIoError::Fs {
+                    code: "ENOENT".to_string(),
+                    detail: "no such file".to_string(),
                 })
             }
             HostIoRequest::NetworkRequest { payload, .. }
@@ -430,6 +444,18 @@ fn a_function_chosen_by_a_secret_is_confined() {
             (
                 "chosen generator",
                 "const g = (function* () { emit(i); })(); [{ next() {} }, g][b].next();",
+            ),
+            (
+                "chosen for a file read",
+                "fs.readFile('secret.txt', [() => 0, () => emit(i)][b]);",
+            ),
+            (
+                "chosen for a file check",
+                "fs.stat('missing.txt', [() => 0, () => emit(i)][b]);",
+            ),
+            (
+                "chosen for a timer",
+                "setTimeout([() => 0, () => emit(i)][b], 1);",
             ),
             (
                 "function chosen now and called later",
@@ -863,9 +889,21 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
             format!("(async () => {{ if ((await {a}).ok) await {b}; }})();"),
             [1, 2],
         ),
+        // The handler runs whatever the answer says. A failed request does not
+        // run it, and stops all later ones.
         (
-            "a request from a handler",
+            "a request from a handler that ignores the answer",
             format!("{a}.then(() => {b});"),
+            [2, 2],
+        ),
+        (
+            "a request from a handler that ignores a failure",
+            format!("{bad}.catch(() => {b});"),
+            [0, 1],
+        ),
+        (
+            "a request from a handler that checks the answer",
+            format!("{a}.then((r) => {{ if (r.ok) return {b}; }});"),
             [1, 2],
         ),
         (
@@ -1120,6 +1158,22 @@ fn a_copy_of_the_secret_keeps_its_label() {
             ("RegExp match", "send(/(.*)/.exec(S)[1]);"),
             ("Buffer", "send(Buffer.from(S).toString('utf8'));"),
             ("split and join", "send(S.split('').join(''));"),
+            ("spread element", "const a = [0, ...[S]]; send(a[1]);"),
+            ("spread text", "const a = [0, ...[S]]; send(a.join('.'));"),
+            ("spread twice", "const a = [...[...[S], 1]]; send(a[0]);"),
+            (
+                "spread argument",
+                "const f = (a, b) => b; send(f(...[0, S]));",
+            ),
+            (
+                "spread through a getter",
+                "const a = [0]; Object.defineProperty(a, 0, { get: () => S }); send([...a][0]);",
+            ),
+            (
+                "spread through an iterator",
+                "const o = { *[Symbol.iterator]() { yield S; } }; send([...o][0]);",
+            ),
+            ("spread characters", "send([...S].join(''));"),
             (
                 "JSON.parse key",
                 "const o = JSON.parse('{\"' + S + '\":1}'); for (const k in o) send(k);",
@@ -1175,6 +1229,70 @@ fn a_program_that_does_not_depend_on_the_secret_still_sends() {
         (
             "awaits an async function that returns it",
             "(async () => S)().then((x) => x.length); send('ok');",
+        ),
+        // A callback that always runs is not steered by what it is given
+        // (bd-hmiul).
+        ("maps it", "[S].map((v) => v + '.'); send('ok');"),
+        (
+            "keeps it from a callback",
+            "const o = []; [S].forEach((v, i) => { o[i] = v; }); send('ok');",
+        ),
+        ("reduces it", "[S, S].reduce((a, v) => a + v); send('ok');"),
+        (
+            "applies a function to it",
+            "const f = function (v) { return v; }; f.apply(null, [S]); send('ok');",
+        ),
+        (
+            "applies a function to it through Reflect",
+            "const f = function (v) { return v; }; Reflect.apply(f, null, [S]); send('ok');",
+        ),
+        ("spreads it", "const f = (v) => v; f(...[S]); send('ok');"),
+        (
+            "spreads it into an array",
+            "const a = [0, ...[S], 1]; if (a.length === 3 && a[2] === 1) send('ok');",
+        ),
+        // The last statement leaves the secret in the registers. That decides
+        // nothing about the jobs that run afterwards.
+        (
+            "ends with it before a timer sends",
+            "setTimeout(() => send('ok'), 1); S.length + 1;",
+        ),
+        (
+            "ends with it before a promise sends",
+            "Promise.resolve(1).then(() => send('ok')); S.length + 1;",
+        ),
+        (
+            "ends with it before a microtask sends",
+            "queueMicrotask(() => send('ok')); S.length + 1;",
+        ),
+        (
+            "emits it",
+            "const m = new (require('events'))(); m.on('x', (v) => v + '.'); \
+             m.emit('x', S); send('ok');",
+        ),
+        (
+            "handles it, then sends",
+            "Promise.resolve(S).then((v) => v + '.').then(() => send('ok'));",
+        ),
+        (
+            "awaits it, then sends",
+            "(async () => { const v = await Promise.resolve(S); send('ok'); })();",
+        ),
+        (
+            "settles a promise with it, then sends",
+            "(async () => { const v = await new Promise((r) => r(S)); send('ok'); })();",
+        ),
+        (
+            "awaits a read, then sends",
+            "(async () => { const v = await read(); send('ok'); })();",
+        ),
+        (
+            "reads with a callback, then sends",
+            "fs.readFile('secret.txt', 'utf8', (e, d) => { const v = d + '.'; send('ok'); });",
+        ),
+        (
+            "checks a read for an error, then sends",
+            "fs.readFile('secret.txt', 'utf8', (e, d) => { if (e) throw e; send('ok'); });",
         ),
     ];
     for (name, body) in programs {

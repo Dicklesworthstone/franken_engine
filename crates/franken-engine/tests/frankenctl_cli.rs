@@ -5265,6 +5265,137 @@ fn frankenctl_replay_rejects_missing_and_malformed_folded_decisions() {
     }
 }
 
+/// Every file below `root` that contains one of `marks`.
+fn files_with(root: &Path, marks: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).expect("list directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let bytes = fs::read(&path).expect("read file");
+            if marks.iter().any(|mark| {
+                bytes
+                    .windows(mark.len())
+                    .any(|window| window == mark.as_bytes())
+            }) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Source, tokens and lowered code stay in memory. Only a report or artifact
+/// that the user names may hold them, so whoever adds an on-disk store of
+/// program text has to protect it (kbhh6.67).
+#[test]
+fn frankenctl_leaves_no_program_text_on_disk() {
+    const MARKS: [&str; 3] = ["zqMarkerIdent7f31", "zq literal 9c22", "zqcomment51aa"];
+    let program = "const zqMarkerIdent7f31 = 'zq literal 9c22'; // zqcomment51aa\n\
+                   function f() { return zqMarkerIdent7f31.length; }\n\
+                   exports.n = f();\n";
+    let run = ["run", "--extension-id", "no-text", "--input"];
+    // What onboard concludes is another test's subject.
+    let cases: [(&str, Vec<&str>, Option<i32>); 8] = [
+        ("run", [&run[..], &["dep.js"]].concat(), Some(0)),
+        (
+            "run a dependency",
+            [&run[..], &["main.js"]].concat(),
+            Some(0),
+        ),
+        (
+            "run an ES module",
+            [&run[..], &["main.mjs"]].concat(),
+            Some(0),
+        ),
+        ("run a throw", [&run[..], &["throws.js"]].concat(), Some(2)),
+        (
+            "run a syntax error",
+            [&run[..], &["broken.js"]].concat(),
+            Some(2),
+        ),
+        (
+            "run with a built-in module",
+            [&run[..], &["builtin.js"]].concat(),
+            Some(0),
+        ),
+        ("check", vec!["check", "dep.js"], Some(0)),
+        ("onboard", vec!["onboard", "."], None),
+    ];
+    for (name, args, code) in cases {
+        let project = tempfile::tempdir().expect("project");
+        // The caches and temporary files of this run, and nobody else's.
+        let state = tempfile::tempdir().expect("home");
+        for (file, source) in [
+            ("dep.js", program.to_string()),
+            ("main.js", "require('./dep.js');\n".to_string()),
+            (
+                "dep.mjs",
+                program.replace("exports.n =", "export const n ="),
+            ),
+            ("main.mjs", "import './dep.mjs';\n".to_string()),
+            ("throws.js", format!("{program}throw new Error('x');\n")),
+            ("broken.js", format!("{program}let = = ;\n")),
+            (
+                "builtin.js",
+                format!("const path = require('path');\n{program}path.join('a');\n"),
+            ),
+            (
+                "package.json",
+                r#"{"name":"p","version":"1.0.0","main":"main.js"}"#.to_string(),
+            ),
+        ] {
+            fs::write(project.path().join(file), source).expect("write program");
+        }
+        let before = files_with(project.path(), &MARKS);
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(&args)
+            .current_dir(project.path())
+            .env("HOME", state.path())
+            .env("TMPDIR", state.path())
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("FRANKEN_NATIVE_CACHE_DIR")
+            .output()
+            .expect("run frankenctl");
+        assert!(
+            code.is_none() || code == output.status.code(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(files_with(project.path(), &MARKS), before, "{name}");
+        assert_eq!(
+            files_with(state.path(), &MARKS),
+            [] as [PathBuf; 0],
+            "{name}"
+        );
+        if name == "run with a built-in module" {
+            assert!(
+                fs::read_dir(state.path().join(".cache")).is_ok(),
+                "the cache of built-in modules should be in this home"
+            );
+        }
+    }
+
+    // The scan does find text that a user asked to have written.
+    let project = tempfile::tempdir().expect("project");
+    fs::write(project.path().join("dep.js"), program).expect("write program");
+    let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+        .args([&run[..], &["dep.js", "--out", "report.json"]].concat())
+        .current_dir(project.path())
+        .output()
+        .expect("run frankenctl");
+    assert!(output.status.success());
+    assert_eq!(
+        files_with(project.path(), &MARKS),
+        ["dep.js", "report.json"].map(|file| project.path().join(file))
+    );
+}
+
 #[test]
 fn frankenctl_fleet_replay_consumes_validated_aggregate_and_preserves_node_commitments() {
     use frankenengine_engine::fleet_trace_total_order::{

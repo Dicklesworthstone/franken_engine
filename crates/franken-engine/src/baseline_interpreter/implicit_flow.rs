@@ -95,6 +95,9 @@ enum BuiltinUse {
     /// Changes the receiver's shape in a way that does not depend on
     /// arguments from this index on; those keep their label in storage.
     Stores(u32),
+    /// Changes state with every argument but this one, which reaches only the
+    /// result or keeps its label in storage.
+    Except(u32),
     /// Settles a promise. Only an object can delay or redirect it.
     Settles,
     /// Ends a request. Its first argument is the last of the body, or like
@@ -112,6 +115,9 @@ enum BuiltinUse {
     Constructs,
     /// Moves `lastIndex` on a global or sticky expression.
     Matches,
+    /// As `Matches`, for a search that takes the expression as its argument
+    /// and leaves a global one at 0 whatever it finds.
+    Searches,
     /// Changes state, order or identity using its operands. The answer for
     /// everything not listed.
     Acts,
@@ -383,6 +389,12 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:JsonRawJson"
             | "builtin:JsonIsRawJson"
             | "builtin:Date"
+            | "builtin:DatePrototypeGetTime"
+            | "builtin:DatePrototypeToLocaleDateString"
+            | "builtin:DatePrototypeToLocaleString"
+            | "builtin:DatePrototypeToLocaleTimeString"
+            | "builtin:DatePrototypeToString"
+            | "builtin:BigInt"
             | "builtin:Error"
             | "builtin:TypeError"
             | "builtin:RangeError"
@@ -397,6 +409,44 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:MapPrototypeGet"
             | "builtin:MapPrototypeHas"
             | "builtin:SetPrototypeHas"
+            | "builtin:WeakMapPrototypeGet"
+            | "builtin:WeakMapPrototypeHas"
+            | "builtin:DataView"
+            | "builtin:Uint8Array"
+            | "builtin:Uint8ClampedArray"
+            | "builtin:Int8Array"
+            | "builtin:Uint16Array"
+            | "builtin:Int16Array"
+            | "builtin:Uint32Array"
+            | "builtin:Int32Array"
+            | "builtin:Float16Array"
+            | "builtin:Float32Array"
+            | "builtin:Float64Array"
+            | "builtin:BigInt64Array"
+            | "builtin:BigUint64Array"
+            | "builtin:TextEncoder"
+            | "builtin:TextDecoder"
+            | "builtin:URL"
+            | "builtin:URLSearchParams"
+            | "builtin:UrlDomainToAscii"
+            | "builtin:UrlDomainToUnicode"
+            | "builtin:UrlFileUrlToPath"
+            | "builtin:UrlFormat"
+            | "builtin:UrlParse"
+            | "builtin:UrlPathToFileUrl"
+            | "builtin:UrlResolve"
+            | "builtin:UrlResolveObject"
+            | "builtin:UrlToHttpOptions"
+            | "builtin:ZlibBrotliCompressSync"
+            | "builtin:ZlibBrotliDecompressSync"
+            | "builtin:ZlibCrc32"
+            | "builtin:ZlibDeflateRawSync"
+            | "builtin:ZlibDeflateSync"
+            | "builtin:ZlibGunzipSync"
+            | "builtin:ZlibGzipSync"
+            | "builtin:ZlibInflateRawSync"
+            | "builtin:ZlibInflateSync"
+            | "builtin:ZlibUnzipSync"
             | "builtin:ArrayFrom"
             | "builtin:ArrayOf"
             | "builtin:ArrayIsArray"
@@ -444,7 +494,14 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:ObjectPrototypeToString"
             | "builtin:ObjectPrototypeValueOf"
             | "builtin:ObjectRest"
+            | "builtin:ReflectGet"
+            | "builtin:ReflectGetOwnPropertyDescriptor"
+            | "builtin:ReflectGetPrototypeOf"
+            | "builtin:ReflectHas"
+            | "builtin:ReflectIsExtensible"
+            | "builtin:ReflectOwnKeys"
             | "builtin:RequireObjectCoercible"
+            | "builtin:StrictDeleteResult"
             | "builtin:ToPropertyKey"
             | "builtin:DestructureIteratorInit"
             | "builtin:DestructureIteratorNext"
@@ -453,6 +510,10 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:LiteralMethodReceiver"
             | "builtin:SloppyThis"
             | "builtin:BufferFrom"
+            | "builtin:BufferAlloc"
+            | "builtin:BufferAllocUnsafe"
+            | "builtin:BufferObjectEquals"
+            | "builtin:BufferObjectReadUInt32LE"
             | "builtin:BufferConcat"
             | "builtin:BufferCompare"
             | "builtin:BufferByteLength"
@@ -502,6 +563,17 @@ fn crypto_data_arguments(tag: &str) -> Option<std::ops::Range<u32>> {
     }
 }
 
+/// Whether the operation `tag` is work of the engine itself, whose result and
+/// whose changes keep the labels of its operands. No data leaves the program
+/// there: the sinks that follow decide.
+pub(super) fn stays_in_the_program(tag: &str) -> bool {
+    tag.starts_with("builtin:")
+        && !matches!(
+            hostcall_use(tag),
+            BuiltinUse::Checked | BuiltinUse::Launches | BuiltinUse::EndsRequest | BuiltinUse::Acts
+        )
+}
+
 fn hostcall_use(tag: &str) -> BuiltinUse {
     use HostcallDispatchBinding as Binding;
     let Some(row) = hostcall_registry_row(tag) else {
@@ -531,11 +603,40 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
             "builtin:ReflectApply" => BuiltinUse::Applies,
             "builtin:ReflectConstruct" | "builtin:ConstructSuperSpread" => BuiltinUse::Constructs,
             "builtin:RegExpPrototypeTest" => BuiltinUse::Matches,
-            // Argument 0 is the receiver; Map.set also has a key.
-            "builtin:ArrayPrototypePush" | "builtin:ArrayPrototypeUnshift" => BuiltinUse::Stores(1),
+            // Argument 0 is the receiver. Which slots move depends on the
+            // positions given, never on what is in them.
+            "builtin:ArrayPrototypePush"
+            | "builtin:ArrayPrototypeUnshift"
+            | "builtin:ArrayPrototypePop"
+            | "builtin:ArrayPrototypeShift"
+            | "builtin:ArrayPrototypeReverse" => BuiltinUse::Stores(1),
+            "builtin:ArrayPrototypeSplice" => BuiltinUse::Stores(3),
+            "builtin:ArrayPrototypeCopyWithin" => BuiltinUse::Stores(4),
+            "builtin:ArrayPrototypeFill" => BuiltinUse::Except(1),
+            // The object, and a key or a prototype.
             "builtin:MapPrototypeSet"
+            | "builtin:MapPrototypeDelete"
+            | "builtin:SetPrototypeAdd"
+            | "builtin:SetPrototypeDelete"
+            | "builtin:ReflectDeleteProperty"
+            | "builtin:ObjectSetPrototypeOf"
+            | "builtin:ReflectSetPrototypeOf"
             | "builtin:ClassDefineField"
             | "builtin:ObjectLiteralNamedEntry" => BuiltinUse::Stores(2),
+            "builtin:SetPrototypeClear"
+            | "builtin:ObjectFreeze"
+            | "builtin:ObjectSeal"
+            | "builtin:ObjectPreventExtensions"
+            | "builtin:ReflectPreventExtensions" => BuiltinUse::Stores(1),
+            // What a source or descriptor holds is counted where it is read
+            // (`raise_for_definition`, `copy_data_property_write`).
+            "builtin:ObjectAssign"
+            | "builtin:ObjectCreate"
+            | "builtin:ObjectDefineProperties"
+            | "builtin:ObjectDefineProperty"
+            | "builtin:ReflectDefineProperty" => BuiltinUse::Stores(u32::MAX),
+            // The others name buffers to detach.
+            "builtin:StructuredClone" => BuiltinUse::Except(0),
             "builtin:ReflectSet" => BuiltinUse::Assigns,
             // What a crypto object has been fed keeps its label inside it, and
             // every output joins that label. Whether it is finished depends
@@ -599,11 +700,70 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         }
         K::PromiseResolve | K::PromiseReject => BuiltinUse::Settles,
         K::RegExpTest | K::RegExpPrototypeExec => BuiltinUse::Matches,
+        K::StringMatch => BuiltinUse::Searches,
         // The request keeps the label of its body and is checked when sent.
         K::HttpClientRequestWrite | K::ClientRequestWrite => BuiltinUse::Stores(0),
         K::HttpClientRequestEnd | K::ClientRequestEnd => BuiltinUse::EndsRequest,
-        K::ArrayPush | K::ArrayUnshift => BuiltinUse::Stores(0),
         // As the host calls of the same names.
+        K::ArrayPush | K::ArrayUnshift | K::ArrayPop | K::ArrayShift | K::ArrayReverse => {
+            BuiltinUse::Stores(0)
+        }
+        K::ArraySplice => BuiltinUse::Stores(2),
+        K::ArrayCopyWithin => BuiltinUse::Stores(3),
+        K::ArrayFill => BuiltinUse::Except(0),
+        K::MapDelete | K::SetAdd | K::SetDelete => BuiltinUse::Stores(1),
+        K::MapClear | K::SetClear => BuiltinUse::Stores(0),
+        K::WeakMapMethod | K::WeakSetMethod => match &*builtin.module_specifier {
+            "get" | "has" => BuiltinUse::Derives,
+            _ => BuiltinUse::Stores(1),
+        },
+        // It moves on by one, whatever it returns.
+        K::IteratorNext => BuiltinUse::Stores(0),
+        K::IntlMethod if &*builtin.module_specifier == "Segments.next" => BuiltinUse::Stores(0),
+        // The bytes of a buffer share one label, and so do the parameters of
+        // a query: every write joins it, every read reports it.
+        K::DataViewSetUint8
+        | K::DataViewSetInt32
+        | K::DataViewSetUint32
+        | K::TypedArraySet
+        | K::TypedArrayFill
+        | K::TypedArrayCopyWithin
+        | K::BufferWriteUInt8
+        | K::BufferWriteUInt16Le
+        | K::BufferWriteUInt16Be
+        | K::BufferWriteInt32Le
+        | K::BufferWriteInt32Be
+        | K::BufferWriteUInt32Le
+        | K::BufferWriteUInt32Be
+        | K::BufferSwap16
+        | K::BufferSwap32
+        | K::BufferSwap64
+        | K::UrlSearchParamsAppend
+        | K::UrlSearchParamsSet
+        | K::UrlSearchParamsDelete
+        | K::UrlSearchParamsSort => BuiltinUse::Stores(0),
+        // Its first argument is the buffer to write to.
+        K::BufferCopy => BuiltinUse::Stores(1),
+        K::DataViewMethod if builtin.module_specifier.starts_with("set") => BuiltinUse::Stores(0),
+        K::BufferNumericMethod
+            if builtin.module_specifier.starts_with("write")
+                || &*builtin.module_specifier == "fill" =>
+        {
+            BuiltinUse::Stores(0)
+        }
+        K::TypedArrayMethod if matches!(&*builtin.module_specifier, "reverse" | "sort") => {
+            BuiltinUse::Stores(0)
+        }
+        K::DataViewMethod | K::BufferNumericMethod | K::TypedArrayMethod => BuiltinUse::Derives,
+        K::TextCodecMethod => match &*builtin.module_specifier {
+            "encode" => BuiltinUse::Derives,
+            // The second argument is a buffer to write to, or says whether to
+            // keep bytes for the next call. Either keeps the first's label.
+            _ => BuiltinUse::Except(0),
+        },
+        // A date has no label of its own, so a setter needs a public one.
+        K::DatePrototypeMethod if builtin.module_specifier.starts_with("set") => BuiltinUse::Acts,
+        K::DatePrototypeMethod => BuiltinUse::Derives,
         K::CryptoUpdate
         | K::CryptoDigest
         | K::CryptoCipherUpdate
@@ -626,7 +786,56 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::EmitterPrependOnceListener
         | K::EmitterOff
         | K::EmitterRemoveAllListeners => BuiltinUse::Stores(2),
-        K::StringCharAt
+        K::IteratorSelf
+        | K::GeneratorIteratorSelf
+        | K::StringSearch
+        | K::StringMatchAll
+        | K::DataViewGetUint8
+        | K::DataViewGetInt32
+        | K::DataViewGetUint32
+        | K::TypedArraySubarray
+        | K::TypedArraySlice
+        | K::TypedArrayEntries
+        | K::TypedArrayKeys
+        | K::TypedArrayValues
+        | K::TypedArrayStaticMethod
+        | K::ArrayBufferSlice
+        | K::BufferSubarray
+        | K::BufferSharedSlice
+        | K::UrlSearchParamsGet
+        | K::UrlSearchParamsHas
+        | K::UrlSearchParamsGetAll
+        | K::UrlSearchParamsToString
+        | K::UrlSearchParamsKeys
+        | K::UrlSearchParamsValues
+        | K::UrlSearchParamsEntries
+        | K::UrlSearchParamsForEach
+        | K::UrlMethod
+        | K::UrlStatic
+        | K::IntlConstructor
+        | K::IntlMethod
+        | K::IntlGetCanonicalLocales
+        | K::ObjectPrototypeToLocaleString
+        | K::ArrayToLocaleString
+        | K::BigIntToLocaleString
+        | K::SymbolPrototypeToPrimitive
+        | K::DatePrototypeToPrimitive
+        | K::MathAcosh
+        | K::MathAsinh
+        | K::MathAtanh
+        | K::MathSinh
+        | K::MathCosh
+        | K::MathTanh
+        | K::MathExpm1
+        | K::MathLog1p
+        | K::MathF16round
+        | K::RegExpEscape
+        | K::Uint8ToBase64
+        | K::Uint8ToHex
+        | K::Uint8FromBase64
+        | K::Uint8FromHex
+        | K::ErrorIsError
+        | K::StringCharAt
         | K::StringCharCodeAt
         | K::StringAt
         | K::StringToUpperCase
@@ -886,6 +1095,11 @@ fn higher<'a>(current: Option<&'a Label>, next: &'a Label) -> Option<&'a Label> 
         _ if *next == Label::Public => current,
         _ => Some(next),
     }
+}
+
+/// A slot of an ordinary object that says how the object itself behaves.
+fn shaping_key(key: &str) -> bool {
+    matches!(key, "length" | "lastIndex" | "__proto__")
 }
 
 impl InterpreterCore {
@@ -1199,6 +1413,16 @@ impl InterpreterCore {
                     count: args.count.min(keys),
                 },
             ),
+            BuiltinUse::Except(kept) => {
+                let mut label = self.higher_registers(None, [callee, receiver])?;
+                for offset in (0..args.count).filter(|offset| *offset != kept) {
+                    if let Some(register) = args.start.checked_add(offset) {
+                        label = self.higher_registers(label, [Some(register)])?;
+                        label = self.higher_contents(label, register)?;
+                    }
+                }
+                Ok(label)
+            }
             BuiltinUse::Settles => {
                 let chosen = self.higher_registers(None, [callee, receiver])?;
                 if args.count > 0 && self.may_settle_later(&self.read_reg(args.start)?) {
@@ -1233,6 +1457,18 @@ impl InterpreterCore {
                 }
                 self.higher_range(self.higher_registers(None, [callee, receiver])?, args)
             }
+            BuiltinUse::Searches => {
+                let keeps_position = match self.first_argument(args)? {
+                    None | Some(Value::Str(_)) => false,
+                    Some(expression) => self
+                        .regexp_source_flags_from_value(&expression)
+                        .is_none_or(|(_, flags)| flags.contains('y') && !flags.contains('g')),
+                };
+                if !keeps_position {
+                    return Ok(None);
+                }
+                self.higher_range(self.higher_registers(None, [callee, receiver])?, args)
+            }
             // A fourth argument is another object to write to.
             BuiltinUse::Assigns if args.count == 3 => self.store_label(
                 module,
@@ -1255,6 +1491,12 @@ impl InterpreterCore {
                 Ok(label)
             }
         }
+    }
+
+    fn first_argument(&self, args: RegRange) -> Result<Option<Value>, InterpreterError> {
+        (args.count > 0)
+            .then(|| self.read_reg(args.start))
+            .transpose()
     }
 
     /// The object and key of an assignment decide which slot changes. The value
@@ -1281,15 +1523,18 @@ impl InterpreterCore {
     }
 
     /// Whether storing a value changes more than the slot that is written: an
-    /// array's length, a match position, a prototype link, or a Proxy trap
-    /// that receives the value without its label.
+    /// array's length, a match position, a prototype link (a function's
+    /// `prototype` becomes that of its instances), or a Proxy trap that
+    /// receives the value without its label.
     fn store_shapes_object(
         &self,
         module: &Ir3Module,
         object: Reg,
         key: StoreKey,
     ) -> Result<bool, InterpreterError> {
-        let shapes = |key: &str| matches!(key, "length" | "lastIndex" | "__proto__");
+        let object = self.read_reg_ref(object)?;
+        let callable = object.is_callable();
+        let shapes = |key: &str| shaping_key(key) || (callable && key == "prototype");
         let special = match key {
             StoreKey::Pool(index) => module
                 .constant_pool
@@ -1301,13 +1546,52 @@ impl InterpreterCore {
                 _ => true,
             },
         };
-        if special {
-            return Ok(true);
-        }
-        match self.read_reg(object)? {
-            Value::Object(id) => Ok(self.proxy_record(id)?.is_some()),
+        Ok(special || self.is_proxy(object)?)
+    }
+
+    /// Whether any use of this value goes through a handler.
+    fn is_proxy(&self, value: &Value) -> Result<bool, InterpreterError> {
+        match value {
+            Value::Object(id) => Ok(self.proxy_record(*id)?.is_some()),
+            Value::BuiltinFunction(builtin) => {
+                Ok(builtin.kind == BuiltinFunctionKind::CallableProxy)
+            }
             _ => Ok(false),
         }
+    }
+
+    /// A property definition decides how the object behaves from now on: which
+    /// function an access runs, and what is listed, writable or removable. The
+    /// value alone keeps its label in its slot, as in `store_label`.
+    pub(super) fn raise_for_definition(
+        &mut self,
+        target: ObjectId,
+        key: &RuntimePropertyKey,
+        shape: &Label,
+        value: &Label,
+    ) -> Result<(), InterpreterError> {
+        self.raise_run_label(shape)?;
+        self.raise_for_shaping_value(target, key, value)
+    }
+
+    /// Native code is about to store a labelled value; see
+    /// `store_shapes_object`.
+    pub(super) fn raise_for_shaping_value(
+        &mut self,
+        target: ObjectId,
+        key: &RuntimePropertyKey,
+        value: &Label,
+    ) -> Result<(), InterpreterError> {
+        if *value == Label::Public {
+            return Ok(());
+        }
+        let shapes = key
+            .as_str()
+            .is_some_and(|key| shaping_key(key) || key == "prototype");
+        if shapes || self.proxy_record(target)?.is_some() {
+            self.raise_run_label(value)?;
+        }
+        Ok(())
     }
 
     /// The label of a loaded module object. `selected` is what chose it.
@@ -1475,6 +1759,21 @@ impl InterpreterCore {
         }
     }
 
+    /// Native code is about to use up an iterator that it was given. The
+    /// program may go on with it, and what is left then shows that it was this
+    /// one.
+    pub(super) fn raise_for_drained_iterator(
+        &mut self,
+        module: Option<&Ir3Module>,
+    ) -> Result<(), InterpreterError> {
+        match module {
+            Some(module) if self.may_have_labeled_operands() => {
+                self.raise_for_operands(module, false)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The current instruction threw. If it had a labelled operand, both the
     /// throw and the text of the engine's message can depend on it.
     pub(super) fn raise_for_fault(
@@ -1523,8 +1822,13 @@ impl InterpreterCore {
         {
             return Ok(());
         }
+        // Neither is guest code. A native iterator moves on, which only shows
+        // when the program had it before: then it returned itself first.
         if let Value::BuiltinFunction(builtin) = entered
-            && builtin_use(builtin) == BuiltinUse::Derives
+            && (builtin.kind == BuiltinFunctionKind::IteratorNext
+                || (builtin.kind != BuiltinFunctionKind::IteratorSelf
+                    && builtin.kind != BuiltinFunctionKind::GeneratorIteratorSelf
+                    && builtin_use(builtin) == BuiltinUse::Derives))
         {
             return Ok(());
         }
@@ -1576,10 +1880,7 @@ impl InterpreterCore {
             | I::InOp { rhs: obj, .. } => obj,
             _ => return Ok(true),
         };
-        match self.read_reg_ref(object)? {
-            Value::Object(id) => Ok(self.proxy_record(*id)?.is_some()),
-            _ => Ok(false),
-        }
+        self.is_proxy(self.read_reg_ref(object)?)
     }
 
     /// Whether the current call passes this function itself as an argument.
@@ -1648,6 +1949,13 @@ impl InterpreterCore {
         if !self.may_label_object(result, observed) {
             return Ok(None);
         }
+        if let Value::Iterator(handle) = result {
+            if !self.steps_report_labels(builtin, *handle) {
+                return Ok(None);
+            }
+            let chosen = self.higher_registers(None, [Some(callee), receiver])?;
+            return Ok(Some(chosen.cloned().unwrap_or(Label::Public)));
+        }
         let tag = match builtin.kind {
             BuiltinFunctionKind::StaticHostcall => &*builtin.module_specifier,
             BuiltinFunctionKind::CryptoCopy => "builtin:CryptoObjectCopy",
@@ -1679,8 +1987,36 @@ impl InterpreterCore {
     /// Most calls involve no label at all. Do not look those up.
     #[inline(always)]
     fn may_label_object(&self, result: &Value, observed: &Label) -> bool {
-        matches!(result, Value::Object(_))
+        matches!(result, Value::Object(_) | Value::Iterator(_))
             && (*observed != Label::Public || self.may_have_labeled_operands())
+    }
+
+    /// Whether this is the receiver itself or a new iterator over an array or
+    /// collection. Each step of one reports what the collection holds, so the
+    /// iterator says no more than which collection it walks.
+    fn steps_report_labels(&self, builtin: &BuiltinFunction, handle: u32) -> bool {
+        use BuiltinFunctionKind as K;
+        match builtin.kind {
+            K::IteratorSelf => true,
+            K::ArrayValues
+            | K::ArrayKeys
+            | K::ArrayEntries
+            | K::MapValues
+            | K::MapKeys
+            | K::MapEntries
+            | K::SetValues
+            | K::SetEntries
+            | K::TypedArrayValues
+            | K::TypedArrayKeys
+            | K::TypedArrayEntries => matches!(
+                self.iterators.get(handle as usize),
+                Some(RuntimeIteratorState::ForOf(state))
+                    if state.array.is_some()
+                        || state.collection.is_some()
+                        || state.typed_array.is_some()
+            ),
+            _ => false,
+        }
     }
 
     /// A method that returns its receiver returns it whatever was stored, and

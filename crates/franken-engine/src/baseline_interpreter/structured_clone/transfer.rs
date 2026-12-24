@@ -72,7 +72,21 @@ impl InterpreterCore {
         options: Value,
         state: &mut CloneState,
     ) -> Result<Value, InterpreterError> {
-        let sources = self.structured_clone_transfer_list(module, options, state)?;
+        // A detached buffer shows which one the list named, whatever becomes
+        // of the clone. So what was read to find the list steers the run. The
+        // cloned value says nothing about the list; its label waits here.
+        let listed = !matches!(options, Value::Undefined | Value::Null);
+        let context = self.clone_active_execution_context_label()?;
+        let given = std::mem::replace(&mut state.label, context);
+        let sources = self.structured_clone_transfer_list(module, options, state);
+        let raised = if listed {
+            self.raise_run_label(&state.label)
+        } else {
+            Ok(())
+        };
+        state.label = state.label.join(&given);
+        raised?;
+        let sources = sources?;
         // Validate the complete list before allocating placeholders. A bad or
         // duplicate entry must not evaluate even the first source getter.
         for &source in &sources {

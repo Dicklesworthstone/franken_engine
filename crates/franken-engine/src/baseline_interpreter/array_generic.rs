@@ -688,7 +688,7 @@ impl InterpreterCore {
         };
         let value = match kind {
             K::ArrayPush => {
-                let mut len = self.generic_length(m, o)?;
+                let mut len = self.generic_changed_length(m, o)?;
                 self.observe_scoped_callback_result()?;
                 if len + u64::from(args.count) > MAX_SAFE_LENGTH {
                     return Err(Self::generic_length_error());
@@ -710,7 +710,7 @@ impl InterpreterCore {
                 length
             }
             K::ArrayPop => {
-                let len = self.generic_length(m, o)?;
+                let len = self.generic_changed_length(m, o)?;
                 self.observe_scoped_callback_result()?;
                 let length_label = self.json_parse_context_label()?;
                 if len == 0 {
@@ -737,7 +737,7 @@ impl InterpreterCore {
                 }
             }
             K::ArrayShift => {
-                let len = self.generic_length(m, o)?;
+                let len = self.generic_changed_length(m, o)?;
                 self.observe_scoped_callback_result()?;
                 let length_label = self.json_parse_context_label()?;
                 if len == 0 {
@@ -766,7 +766,7 @@ impl InterpreterCore {
                 }
             }
             K::ArrayUnshift => {
-                let len = self.generic_length(m, o)?;
+                let len = self.generic_changed_length(m, o)?;
                 self.observe_scoped_callback_result()?;
                 let count = u64::from(args.count);
                 if count > 0 {
@@ -958,7 +958,7 @@ impl InterpreterCore {
                 }
             }
             K::ArrayReverse => {
-                let len = self.generic_length(m, o)?;
+                let len = self.generic_changed_length(m, o)?;
                 self.observe_scoped_callback_result()?;
                 self.generic_reverse_properties(m, o, len)?;
                 self.generic_object_value(o)
@@ -968,7 +968,7 @@ impl InterpreterCore {
             // backwards when the ranges overlap with the target after the
             // source (bd-9vouw.276).
             K::ArrayCopyWithin => {
-                let len = self.generic_length(m, o)?;
+                let len = self.generic_changed_length(m, o)?;
                 self.observe_scoped_callback_result()?;
                 let to = self.generic_relative_index(m, arg(self, 0)?, len, 0)?;
                 self.observe_scoped_callback_result()?;
@@ -990,7 +990,7 @@ impl InterpreterCore {
                 self.generic_object_value(o)
             }
             K::ArrayFill => {
-                let len = self.generic_length(m, o)?;
+                let len = self.generic_changed_length(m, o)?;
                 self.observe_scoped_callback_result()?;
                 let value = arg(self, 0)?;
                 let start = self.generic_relative_index(m, arg(self, 1)?, len, 0)?;
@@ -1440,7 +1440,7 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let m = Some(module);
-        let len = self.generic_length(m, o)?;
+        let len = self.generic_changed_length(m, o)?;
         self.observe_scoped_callback_result()?;
         let start_arg = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let start = self.generic_relative_index(m, start_arg, len, 0)?;
@@ -2389,6 +2389,29 @@ impl InterpreterCore {
         o: ObjectId,
     ) -> Result<u64, InterpreterError> {
         let length = self.generic_get(m, o, &Self::generic_length_key())?;
+        self.observe_scoped_callback_result()?;
+        let number = self.generic_to_integer(m, length)?;
+        self.observe_scoped_callback_result()?;
+        Ok(number.clamp(0.0, MAX_SAFE_LENGTH as f64) as u64)
+    }
+
+    /// The length of an object whose elements the method moves or removes. No
+    /// element's label says how many there were, and an array's own length is
+    /// public (see `implicit_flow`), so only an array-like can have a label
+    /// here.
+    fn generic_changed_length(
+        &mut self,
+        m: Option<&Ir3Module>,
+        o: ObjectId,
+    ) -> Result<u64, InterpreterError> {
+        let earlier = self.take_pending_hostcall_result_label();
+        let length = self.generic_get(m, o, &Self::generic_length_key());
+        let observed = self.pending_hostcall_result_label.clone();
+        self.join_into_pending_hostcall_result_label(earlier)?;
+        let length = length?;
+        if let Some(label) = observed {
+            self.raise_run_label(&label)?;
+        }
         self.observe_scoped_callback_result()?;
         let number = self.generic_to_integer(m, length)?;
         self.observe_scoped_callback_result()?;

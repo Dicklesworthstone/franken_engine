@@ -10016,6 +10016,10 @@ impl InterpreterCore {
         match self.array_index_value(array_id, element_index)? {
             Some(accessor @ Value::Accessor { .. }) => {
                 let earlier = self.take_pending_hostcall_result_label();
+                let chosen = self.array_element_label(array_id, element_index);
+                if chosen != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(chosen))?;
+                }
                 let value = self.resolve_accessor_get(module, accessor, Value::Object(array_id));
                 self.element_getter_label = self.pending_hostcall_result_label.clone();
                 self.join_into_pending_hostcall_result_label(earlier)?;
@@ -10197,7 +10201,10 @@ impl InterpreterCore {
         };
         let type_name = source.type_name();
         let iterator = match source {
-            Value::Iterator(_) => source,
+            Value::Iterator(_) => {
+                self.raise_for_drained_iterator(module)?;
+                source
+            }
             Value::Undefined | Value::Null => {
                 return Err(InterpreterError::TypeError {
                     expected: "iterable entries object".to_string(),

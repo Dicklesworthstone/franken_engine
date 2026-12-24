@@ -1672,17 +1672,8 @@ fn crypto_calls_and_reflect_set_keep_protected_data_in_their_results() {
         "const set = Reflect.set; set({}, 'k', S);",
         "new Map().set('k', S).set('b', 1);",
     ];
-    let mut refused = Vec::new();
-    for body in harmless {
-        for (sink, credential) in PROTECTED {
-            let body = format!("{COMMONJS} {KEYS} {body} send('ok');");
-            let run = run(&body, sink, credential, &random_secret(), true);
-            if run.output.len() != 1 || !run.output[0].contains("ok") {
-                refused.push(format!("{body} {sink:?} {credential}: {run:?}"));
-            }
-        }
-    }
-    assert!(refused.is_empty(), "{}", refused.join("\n"));
+    let harmless = harmless.map(|body| format!("{KEYS} {body}"));
+    assert_still_sends(&harmless.each_ref().map(String::as_str));
 
     let copied = [
         ("hash", "crypto.createHash('sha256').update(S).digest('hex')"),
@@ -1810,6 +1801,231 @@ fn crypto_calls_and_reflect_set_keep_protected_data_in_their_results() {
         &steered
             .each_ref()
             .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// Every program touches protected data and then sends a public text, which
+/// is the same whatever the data is.
+fn assert_still_sends(programs: &[&str]) {
+    assert_sends_after(COMMONJS, programs);
+}
+
+/// The same with `prologue`, which selects the kind of program.
+fn assert_sends_after(prologue: &str, programs: &[&str]) {
+    let mut refused = Vec::new();
+    for program in programs {
+        for (sink, credential) in PROTECTED {
+            let body = format!("{prologue} {program} send('ok');");
+            let run = run(&body, sink, credential, &random_secret(), true);
+            if run.output.len() != 1 || !run.output[0].contains("ok") {
+                refused.push(format!("{body} {sink:?} {credential}: {run:?}"));
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// A Proxy without a trap for an operation passes it on to its target. The
+/// label of what is found there comes back with the value (bd-v70ne).
+#[test]
+fn what_is_read_through_a_proxy_keeps_its_label() {
+    assert_still_sends(&[
+        "const h = new Proxy({ a: 1 }, {}); const held = { k: S }; h.a + 1; Object.keys(h); held.k;",
+        "const t = { k: S }; const h = new Proxy(t, {}); h.k + '.';",
+        "const h = new Proxy([1, 2], {}); h.map((x) => x + 1).join(); [S].length;",
+    ]);
+    let copied = [
+        ("a property", "const t = {}; const h = new Proxy(t, {}); t.x = S; send(h.x);"),
+        ("two proxies", "const t = {}; const h = new Proxy(new Proxy(t, {}), {}); t.x = S; send(h.x);"),
+        ("written through it", "const h = new Proxy({}, {}); h.x = S; send(h.x);"),
+        ("defined through it", "const h = new Proxy({}, {}); Object.defineProperty(h, 'x', { value: S }); send(h.x);"),
+        ("another trap", "const t = {}; const h = new Proxy(t, { has: () => true }); t.x = S; send(h.x);"),
+        ("destructuring", "const t = {}; const h = new Proxy(t, {}); t.x = S; send((({ x }) => x)(h));"),
+        ("spread", "const t = {}; const h = new Proxy(t, {}); t.x = S; send(({ ...h }).x);"),
+        ("Object.values", "const t = {}; const h = new Proxy(t, {}); t.x = S; send(Object.values(h).join());"),
+        ("JSON", "const t = {}; const h = new Proxy(t, {}); t.x = S; send(JSON.stringify(h));"),
+        ("for in", "const t = {}; const h = new Proxy(t, {}); t.x = S; let r = ''; for (const k in h) r += h[k]; send(r);"),
+        ("a getter", "let v = ''; const h = new Proxy({ get x() { return v; } }, {}); v = S; send(h.x);"),
+        ("an inherited property", "const p = {}; const h = new Proxy(Object.create(p), {}); p.x = S; send(h.x);"),
+        ("a prototype", "const t = {}; const h = Object.create(new Proxy(t, {})); t.x = S; send(h.x);"),
+        ("super", "const p = {}; const h = { __proto__: new Proxy(p, {}), f() { return super.x; } }; p.x = S; send(h.f());"),
+        ("an array", "const t = [0]; const h = new Proxy(t, {}); t[0] = S; send(h[0]);"),
+        ("an array joined", "const t = []; const h = new Proxy(t, {}); t.push(S); send(h.join());"),
+        ("an array iterated", "const h = new Proxy([], {}); h.push(S); send([...h][0]);"),
+        ("an array searched", "const h = new Proxy([], {}); h.push(S); send(h.find(() => true));"),
+        ("a function", "const t = () => 0; const h = new Proxy(t, {}); t.x = S; send(h.x);"),
+        ("a bound function", "const t = (function () {}).bind(null); const h = new Proxy(t, {}); t.x = S; send(h.x);"),
+        ("a class", "class A { static x = ''; } const h = new Proxy(A, {}); A.x = S; send(h.x);"),
+        ("a parent class", "class A { static x = ''; } class B extends A {} const h = new Proxy(B, {}); A.x = S; send(h.x);"),
+        ("a class prototype", "class A {} const h = new Proxy(A, {}); h.prototype.x = S; send(new A().x);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("chosen method", "const t = {}; const h = new Proxy(t, {}); t.f = [() => 0, () => emit(i)][b]; h.f();"),
+        ("chosen target", "const h = new Proxy([{}, { x: 1 }][b], {}); if (h.x) emit(i);"),
+        ("chosen key", "const t = {}; const h = new Proxy(t, {}); h[['x', 'y'][b]] = 1; if (t.y) emit(i);"),
+        ("value seen by a trap", "const h = new Proxy({}, { set(t, k, v) { if (v) emit(i); return true; } }); h.x = b;"),
+        ("chosen prototype", "function C() {} const P = new Proxy(C, {}); P.prototype = [{ f() {} }, { f() { emit(i); } }][b]; new C().f();"),
+        ("invariant, accepted", "const h = new Proxy(Object.freeze({ x: b }), { defineProperty() { return true; } }); const d = { value: 1, writable: false, enumerable: true, configurable: false }; try { Object.defineProperty(h, 'x', d); emit(i); } catch { }"),
+        ("invariant, refused", "const h = new Proxy(Object.freeze({ x: b }), { defineProperty() { return true; } }); const d = { value: 1, writable: false, enumerable: true, configurable: false }; try { Object.defineProperty(h, 'x', d); } catch { emit(i); }"),
+        ("invariant, Reflect", "const h = new Proxy(Object.freeze({ x: b }), { defineProperty() { return true; } }); const d = { value: 1, writable: false, enumerable: true, configurable: false }; try { if (Reflect.defineProperty(h, 'x', d)) emit(i); } catch { }"),
+        ("invariant, refused, Reflect", "const h = new Proxy(Object.freeze({ x: b }), { defineProperty() { return true; } }); const d = { value: 1, writable: false, enumerable: true, configurable: false }; try { Reflect.defineProperty(h, 'x', d); } catch { emit(i); }"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// Storing, moving or converting protected data decides nothing, so the
+/// program can go on. The label stays with the data: in the container, the
+/// bytes or the result. Whatever else a built-in does with an operand raises
+/// the label of the run (bd-hk7fg).
+#[test]
+fn ordinary_built_ins_keep_protected_data_in_their_results() {
+    assert_still_sends(&[
+        "const a = [1]; a.push(S); a.unshift(S); a.reverse(); a.splice(0, 1, S); a.fill(S); a.pop(); a.shift();",
+        "Object.assign({}, { k: S }); const o = {}; Object.defineProperty(o, 'l', { value: S }); Object.freeze(o);",
+        "Object.defineProperties({}, { k: { value: S } }); Object.create({}, { k: { value: S } });",
+        "const m = new Map([['a', S]]); m.set('b', S); m.delete('a'); m.clear();",
+        "const w = new WeakMap(); const o = {}; w.set(o, S); w.get(o);",
+        "S.match(/a/); S.search(/a/); new Date(S.length).toISOString();",
+        "const t = Buffer.alloc(64); t.write(S); t.fill(S); t.fill(Buffer.from(S)); t.writeUInt32BE(S.length);",
+        "Buffer.from(S).copy(Buffer.alloc(64)); new Uint8Array(64).set(Buffer.from(S)); new TextEncoder().encode(S);",
+        "const p = new URLSearchParams(); p.append('k', S); p.size; '' + p;",
+        "const e = new (require('events'))(); e.on('x', (s) => { s + '.'; }); e.emit('x', S);",
+        "structuredClone({ k: S }); require('path').join('a', S);",
+        "for (const x of [S, S]) { x + '.'; }",
+        "[...[S].values()]; [...new Map([['k', S]]).values()]; [...new Set([1]).values()]; Object.fromEntries(new Map([['k', S]]).entries());",
+    ]);
+    let copied = [
+        ("pushed", "const a = []; a.push(S); send(a[0]);"),
+        ("moved in an array", "const a = [1]; a.unshift(S); a.reverse(); a.copyWithin(0, 1); send(a.pop());"),
+        ("spliced", "const a = [1]; a.splice(0, 0, S); send(a.splice(0, 1)[0]);"),
+        ("filled array", "send(new Array(2).fill(S)[1]);"),
+        ("found", "const a = [S]; send(a.find(() => true));"),
+        ("found last", "const a = [S]; send(a.findLast(() => true));"),
+        ("assigned", "send(Object.assign({}, { k: S }).k);"),
+        ("defined", "send(Object.defineProperties({}, { k: { value: S } }).k);"),
+        ("created with", "send(Object.create({}, { k: { value: S } }).k);"),
+        ("kept weakly", "const w = new WeakMap(); const o = {}; w.set(o, S); send(w.get(o));"),
+        ("member of a set", "const s = new Set(); s.add(S); send([...s][0]);"),
+        ("iterated values", "const m = new Map([['k', S]]); send([...m.values()][0]);"),
+        ("next value", "const m = new Map([['k', S]]); send(m.values().next().value);"),
+        ("looped entries", "for (const e of [S].entries()) send(e[1]);"),
+        ("entries of entries", "send(Object.fromEntries(new Map([['k', S]]).entries()).k);"),
+        ("iterated bytes", "send([...new Uint8Array(Buffer.from(S)).values()].join());"),
+        ("matched", "send(S.match(/.*/)[0]);"),
+        ("position of a match", "send(String(S.search(/a/)));"),
+        ("bytes written", "const t = Buffer.alloc(64); t.write(S); send(t.toString('latin1'));"),
+        ("buffer filled with text", "const t = Buffer.alloc(64); t.fill(S); send(t.toString('latin1'));"),
+        ("buffer filled with bytes", "const t = Buffer.alloc(64); t.fill(Buffer.from(S)); send(t.toString('latin1'));"),
+        ("bytes filled", "const t = new Uint8Array(4); t.fill(S.charCodeAt(0)); send(t.join());"),
+        ("buffer made of bytes", "send(Buffer.alloc(64, Buffer.from(S)).toString('latin1'));"),
+        ("bytes copied", "const t = Buffer.alloc(64); Buffer.from(S).copy(t); send(t.toString('latin1'));"),
+        ("bytes set", "const t = new Uint8Array(64); t.set(Buffer.from(S)); send(t.join());"),
+        ("query", "const p = new URLSearchParams(); p.append('k', S); send('' + p);"),
+        ("size of a query", "send(String(new URLSearchParams(S.replace(/a/g, '&x')).size));"),
+        ("address", "const u = new URL('http://a/'); u.searchParams.set('k', S); send('' + u);"),
+        ("event", "let got; const e = new (require('events'))(); e.on('x', (s) => { got = s; }); e.emit('x', S); send(got);"),
+        ("clone", "send(structuredClone({ k: S }).k);"),
+        ("date", "send(new Date(S.charCodeAt(0)).toISOString());"),
+        ("generator", "function* g() { yield S; } send(g().next().value);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("getter among several definitions", "const o = {}; Object.defineProperties(o, { z: { get: [() => 0, () => emit(i)][b] } }); o.z;"),
+        ("getter of a new object", "const o = Object.create({}, { z: { get: [() => 0, () => emit(i)][b] } }); o.z;"),
+        ("descriptor from a getter", "const o = Object.defineProperties({}, { get z() { return { get: [() => 0, () => emit(i)][b] }; } }); o.z;"),
+        ("prototype of a function", "function C() {} C.prototype = [{ f() {} }, { f() { emit(i); } }][b]; new C().f();"),
+        ("adder of a map", "class M extends Map {} M.prototype.set = [function () { return this; }, function () { emit(i); return this; }][b]; new M([[1, 1]]);"),
+        ("adder of a set", "class M extends Set {} M.prototype.add = [function () { return this; }, function () { emit(i); return this; }][b]; new M([1]);"),
+        ("species of a promise", "const p = Promise.resolve(1); p.constructor = { [Symbol.species]: [function (f) { f(() => 0, () => 0); }, function (f) { emit(i); f(() => 0, () => 0); }][b] }; p.then(() => 1);"),
+        ("species for finally", "const p = Promise.resolve(1); p.constructor = { [Symbol.species]: [function (f) { f(() => 0, () => 0); }, function (f) { emit(i); f(() => 0, () => 0); }][b] }; p.finally(() => 1);"),
+        ("length of an array-like", "const o = { length: b, 0: 5, 1: 5 }; Array.prototype.pop.call(o); if (!(0 in o)) emit(i);"),
+        ("length by a definition", "const a = [5, 6]; Object.defineProperties(a, { length: { value: b } }); if (a.length) emit(i);"),
+        ("option of a comparison", "const c = {}; c.numeric = b === 1; if ('10'.localeCompare('9', 'en', c) > 0) emit(i);"),
+        ("buffer to transfer", "const x = new ArrayBuffer(1); const c = [0]; c[0] = [new ArrayBuffer(1), x][b]; structuredClone(1, { transfer: c }); if (x.byteLength === 0) emit(i);"),
+        ("array to push to", "const a = [[], []]; a[b].push(1); if (a[1].length) emit(i);"),
+        ("range to fill", "const a = [0, 0].fill(1, b); if (a[0] === 0) emit(i);"),
+        ("range of a buffer to fill", "const t = Buffer.alloc(2); t.fill('x', b); if (t[0] === 0) emit(i);"),
+        ("byte a buffer is filled with", "const t = Buffer.alloc(2); t.fill(b); if (t[1]) emit(i);"),
+        ("fill that is refused", "try { Buffer.alloc(2).fill(['00', 'zz'][b], 'hex'); } catch { emit(i); }"),
+        ("key to delete", "const m = new Map([['x', 1], ['y', 1]]); m.delete(['x', 'y'][b]); if (!m.has('y')) emit(i);"),
+        ("map to clear", "const m = [new Map([[1, 1]]), new Map([[1, 1]])]; m[b].clear(); if (!m[1].size) emit(i);"),
+        ("object to freeze", "const o = [{}, {}]; Object.freeze(o[b]); if (Object.isFrozen(o[1])) emit(i);"),
+        ("event to emit", "const e = new (require('events'))(); e.on('y', () => emit(i)); e.emit(['x', 'y'][b]);"),
+        ("iterator to spread", "const x = [1].values(); const l = [[].values(), x][b]; [...l]; if (x.next().done) emit(i);"),
+        ("iterator to pass on", "const x = [1].values(); const l = [[].values(), x][b]; Math.max(...l); if (x.next().done) emit(i);"),
+        ("iterator to make entries of", "const x = [['a', 1]].values(); const l = [[].values(), x][b]; Object.fromEntries(l); if (x.next().done) emit(i);"),
+        ("segments to step through", "const m = new Intl.Segmenter('en').segment('ab'); const x = [m[Symbol.iterator](), m[Symbol.iterator]()]; x[b].next(); if (x[1].next().value.segment === 'b') emit(i);"),
+        ("number of matches", "if ('aa'.match([/b/g, /a/g][b])) emit(i);"),
+        ("end of an iterator", "const s = new Set([1]); if (b) s.clear(); for (const x of s) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// In a script the compiler knows the built-in that a program calls and puts a
+/// check of the label before it. An operation of the engine is no way out of
+/// the program, so it runs, and its result keeps the label.
+#[test]
+fn a_script_may_call_a_built_in_with_protected_data() {
+    assert_sends_after(
+        "",
+        &[
+            "String(S); Number(S); Boolean(S); Symbol(S); new Error(S); `${S}`;",
+            "new RegExp(S.length); new Map([['k', S]]); new Set([S]); new WeakRef({ k: S });",
+            "new Uint8Array(Buffer.from(S)); new DataView(new Uint8Array(Buffer.from(S)).buffer);",
+            "(function () { 'use strict'; const o = { k: S }; o.l = o.k; delete o.l; })();",
+        ],
+    );
+    check(
+        &[
+            ("text", "send(String(S));"),
+            ("description", "send(Symbol(S).description);"),
+            ("message", "send(new Error(S).message);"),
+            (
+                "source",
+                "send(new RegExp(S.replace(/[*+/]/g, '_')).source);",
+            ),
+            ("value of a map", "send(new Map([['k', S]]).get('k'));"),
+            ("member of a set", "send([...new Set([S])][0]);"),
+            ("bytes", "send(new Uint8Array(Buffer.from(S)).join());"),
+            ("kept weakly", "send(new WeakRef({ k: S }).deref().k);"),
+        ],
+        false,
+    );
+    check(
+        &[
+            ("number", "if (Number(b)) emit(i);"),
+            ("truth", "if (Boolean(b)) emit(i);"),
+            (
+                "deleted property",
+                "(function () { 'use strict'; const o = { x: 1, y: 1 }; delete o[['x', 'y'][b]]; if (!('y' in o)) emit(i); })();",
+            ),
+            (
+                "refused delete",
+                "(function () { 'use strict'; const o = { x: 1, y: 1 }; Object.defineProperty(o, 'y', { configurable: false }); try { delete o[['x', 'y'][b]]; } catch { emit(i); } })();",
+            ),
+        ],
         true,
     );
 }

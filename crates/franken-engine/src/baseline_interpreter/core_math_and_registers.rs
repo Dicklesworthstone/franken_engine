@@ -15909,9 +15909,21 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         self.run_pre_runtime_property_access_hook(module, property_object, property_key)?;
         let set_val = self.read_reg(val)?;
-        let value_label = self.get_register_label(val)?.clone();
-        let previous_label = self.own_stored_runtime_property_label(property_object, property_key);
-        self.set_own_runtime_property_label(property_object, property_key, &value_label)?;
+        // A callable Proxy forwards the write to its target.
+        let label_owner = self
+            .proxy_set_receiver_object(&Value::Object(property_object))?
+            .unwrap_or(property_object);
+        let previous_label = self.own_stored_runtime_property_label(label_owner, property_key);
+        let mut value_label = self.get_register_label(val)?.clone();
+        if let Some(context) = self.active_execution_context_label() {
+            value_label = value_label.join(context);
+        }
+        if (value_label != Label::Public || previous_label != Label::Public)
+            && self.owns_accessor(label_owner, property_key)
+        {
+            value_label = previous_label.clone();
+        }
+        self.set_own_runtime_property_label(label_owner, property_key, &value_label)?;
         let set_result = self.proxy_aware_set_runtime_property(
             Some(module),
             property_object,
@@ -15923,16 +15935,12 @@ impl InterpreterCore {
         let committed = match set_result {
             Ok(committed) => committed,
             Err(error) => {
-                self.set_own_runtime_property_label(
-                    property_object,
-                    property_key,
-                    &previous_label,
-                )?;
+                self.set_own_runtime_property_label(label_owner, property_key, &previous_label)?;
                 return Err(error);
             }
         };
         if !committed {
-            self.set_own_runtime_property_label(property_object, property_key, &previous_label)?;
+            self.set_own_runtime_property_label(label_owner, property_key, &previous_label)?;
             // bd-9vouw.146: a sloppy write that [[Set]] rejects is ignored.
             if !strict {
                 return Ok(());
@@ -15942,8 +15950,8 @@ impl InterpreterCore {
                 got: "falsy set result".to_string(),
             });
         }
-        if !self.heap[property_object.0 as usize].contains_own_runtime_property(property_key) {
-            self.set_own_runtime_property_label(property_object, property_key, &previous_label)?;
+        if !self.heap[label_owner.0 as usize].contains_own_runtime_property(property_key) {
+            self.set_own_runtime_property_label(label_owner, property_key, &previous_label)?;
         }
         Ok(())
     }

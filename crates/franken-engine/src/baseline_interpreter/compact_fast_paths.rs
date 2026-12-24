@@ -11171,6 +11171,7 @@ impl InterpreterCore {
         };
         for offset in 0..len {
             let index = if reverse { len - 1 - offset } else { offset };
+            let mut returned = Label::Public;
             let fast = self.public_array_visit(module, &mut visits, index);
             let (element, outcome) = if let Some(pair) = fast {
                 pair
@@ -11181,6 +11182,8 @@ impl InterpreterCore {
                 }
                 let Some(element) = element else { continue };
                 let saved = if return_element {
+                    // The callback may relabel or replace this element.
+                    returned = self.array_element_label(id, index);
                     element.clone()
                 } else {
                     Value::Undefined
@@ -11200,6 +11203,7 @@ impl InterpreterCore {
             };
             if predicate && outcome.is_truthy() != (kind == K::ArrayEvery) {
                 result = if return_element {
+                    observed = observed.join(&returned);
                     element
                 } else if return_index {
                     Value::Int(i64::try_from(index).unwrap_or(i64::MAX))
@@ -11281,6 +11285,8 @@ impl InterpreterCore {
         };
         let mut out = 0usize;
         for index in 0..len {
+            // The label of an accepted element: the callback may change it.
+            let mut kept = Label::Public;
             let (element, outcome, label) = if let Some((element, outcome)) =
                 self.public_array_visit(module, &mut visits, index)
             {
@@ -11290,6 +11296,7 @@ impl InterpreterCore {
                     continue;
                 };
                 let saved = if filtering {
+                    kept = self.array_element_label(id, index);
                     element.clone()
                 } else {
                     Value::Undefined
@@ -11321,7 +11328,11 @@ impl InterpreterCore {
                 if !outcome.is_truthy() {
                     continue;
                 }
-                let packed = self.define_array_callback_result(result, out, element, &prefix)?;
+                if kept != Label::Public {
+                    self.join_object_mutation_label(result, &kept)?;
+                }
+                let label = kept.max(prefix.clone());
+                let packed = self.define_array_callback_result(result, out, element, &label)?;
                 out += 1;
                 packed
             } else {

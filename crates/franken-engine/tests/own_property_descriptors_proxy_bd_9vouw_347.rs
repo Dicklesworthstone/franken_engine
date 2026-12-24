@@ -884,8 +884,15 @@ fn define_property_invariant_checks_preserve_labels_and_memory_accounting() {
                             result.value
                         );
                     }
+                    // `Object.defineProperty` returns its public argument whenever
+                    // it returns at all. A refusal is what depends on the value.
+                    let expected_label = if reflect || guess != 7 {
+                        property_label.clone()
+                    } else {
+                        Label::Public
+                    };
                     assert_eq!(
-                        result.completion_label, property_label,
+                        result.completion_label, expected_label,
                         "reflect={reflect}, guess={guess}"
                     );
                     assert_eq!(core.get_register_label(5).unwrap(), &Label::Public);
@@ -1318,13 +1325,30 @@ fn error_constructor_conversion_and_array_generic_error_paths_preserve_labels() 
     use frankenengine_engine::baseline_interpreter::Value;
     use frankenengine_engine::ifc_artifacts::Label;
 
-    let cases = [
-        (
-            "error_ctor_symbol_conversion_throw",
-            "var s = Symbol('label-marker'); var out = 'ok'; \
+    let cases = [(
+        "error_ctor_symbol_conversion_throw",
+        "var s = Symbol('label-marker'); var out = 'ok'; \
              try { new Error(s); } catch (e) { out = e.name; } out;",
-            Value::str("secret-desc"),
-        ),
+        Value::str("secret-desc"),
+    )];
+
+    for (name, source, marker_value) in cases {
+        for label in [Label::Public, Label::Secret] {
+            for (value, completion_label) in
+                execute_js_with_labeled_marker(source, marker_value.clone(), label.clone())
+            {
+                assert_eq!(value, Value::str("TypeError"), "case={name}");
+                assert_eq!(
+                    completion_label, label,
+                    "case={name} dropped label on error path"
+                );
+            }
+        }
+    }
+
+    // This getter throws whatever the element before it holds, so its error
+    // tells nothing about that element.
+    let unrelated = [
         (
             "array_reduce_getter_throw_after_secret_element",
             "var a = ['label-marker']; \
@@ -1350,17 +1374,13 @@ fn error_constructor_conversion_and_array_generic_error_paths_preserve_labels() 
             Value::Int(7),
         ),
     ];
-
-    for (name, source, marker_value) in cases {
+    for (name, source, marker_value) in unrelated {
         for label in [Label::Public, Label::Secret] {
             for (value, completion_label) in
                 execute_js_with_labeled_marker(source, marker_value.clone(), label.clone())
             {
                 assert_eq!(value, Value::str("TypeError"), "case={name}");
-                assert_eq!(
-                    completion_label, label,
-                    "case={name} dropped label on error path"
-                );
+                assert_eq!(completion_label, Label::Public, "case={name}");
             }
         }
     }

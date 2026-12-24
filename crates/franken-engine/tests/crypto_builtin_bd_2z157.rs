@@ -649,18 +649,19 @@ fn aes_cbc_ctr_gcm_and_bad_padding_match_node() {
 fn secret_inputs_remain_fail_closed_across_kdf_and_cipher_egress() {
     // bd-9vouw.19: each secret input (password, plaintext) is an entropy read;
     // a literal's text is not a label source. The compiler follows the last one
-    // to the console and refuses it. It leaves the others to the run, where a
-    // key derivation takes no password above its clearance.
+    // to the console and refuses it. It leaves the others to the run: a key
+    // derivation stays in the program, its result has the password's label, and
+    // the console refuses that.
     for (source, drawn, sink) in [
         (
             "const c=require('crypto'); const pw=c.randomBytes(8); console.log(c.pbkdf2Sync(pw,'salt',10,8,'sha256').toString('hex'));",
             8,
-            "builtin:CryptoPbkdf2Sync",
+            "console:log",
         ),
         (
             "const c=require('crypto'); const pw=c.randomBytes(8); console.log(c.scryptSync(pw,'salt',8).toString('hex'));",
             8,
-            "builtin:CryptoScryptSync",
+            "console:log",
         ),
         (
             "const c=require('crypto'); const m=c.randomBytes(16); const x=c.createCipheriv('aes-256-cbc',Buffer.alloc(32,1),Buffer.alloc(16,2)); console.log(Buffer.concat([x.update(m),x.final()]).toString('hex'));",

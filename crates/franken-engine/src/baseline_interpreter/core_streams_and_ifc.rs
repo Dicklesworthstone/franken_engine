@@ -8348,6 +8348,9 @@ impl InterpreterCore {
                         // accessor effects, and changes made by those getters.
                         let initial_length = self.array_like_length(iterable_id)?;
                         elements_labelled = iterable_id != array_id;
+                        // What the lookup of the iterator reported is in
+                        // `dynamic_label` by now.
+                        self.clear_pending_hostcall_result_label();
                         let mut held: Option<Label> = None;
                         let mut index = 0u32;
                         loop {
@@ -8382,15 +8385,22 @@ impl InterpreterCore {
                                     0,
                                 )?
                             };
-                            observe_pending(self, &mut dynamic_label)?;
+                            // What this read reported, its stored label or
+                            // what a getter returned, is about this element.
+                            let read = if elements_labelled {
+                                self.take_pending_hostcall_result_label()
+                            } else {
+                                observe_pending(self, &mut dynamic_label)?;
+                                None
+                            };
                             let target_index = next_index;
                             self.append_spread_array_element(array_id, &mut next_index, value)?;
                             if elements_labelled {
                                 let own = self.array_element_label(iterable_id, index as usize);
-                                let label = match &source_contents {
-                                    Some(contents) => own.join(contents),
-                                    None => own,
-                                };
+                                let label = [source_contents.as_ref(), read.as_ref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .fold(own, |label, part| label.join(part));
                                 if label != Label::Public {
                                     let key = RuntimePropertyKey::String(JsString::from(
                                         target_index.to_string(),
@@ -8445,6 +8455,10 @@ impl InterpreterCore {
                     }
                 }
                 Value::Iterator(handle) => {
+                    // As `raise_for_drained_iterator`, without the label that
+                    // earlier elements gave the array.
+                    let chosen = self.clone_register_label_with_temporary_budget(iterable)?;
+                    self.raise_run_label(&chosen)?;
                     while let Some(value) =
                         self.advance_for_of_iterator(Some(module), Value::Iterator(handle))?
                     {

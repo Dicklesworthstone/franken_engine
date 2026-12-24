@@ -13276,7 +13276,9 @@ impl InterpreterCore {
                                 ..
                             }) = module.instructions.get(self.ip + 1)
                             {
-                                if !self.decided_per_request(&sink_cap.0) {
+                                if !implicit_flow::stays_in_the_program(&sink_cap.0)
+                                    && !self.decided_per_request(&sink_cap.0)
+                                {
                                     self.check_host_io_confidentiality(&sink_cap.0, args)?;
                                 }
                             } else {
@@ -16128,6 +16130,7 @@ impl InterpreterCore {
                         let prop = if stored.is_some() {
                             value
                         } else {
+                            self.observe_stored_label(oid, &property_key)?;
                             self.resolve_accessor_get(Some(module), value, Value::Object(oid))?
                         };
                         self.commit_property_read(dst, prop, result_label, |core| {
@@ -16850,10 +16853,14 @@ impl InterpreterCore {
                                     // including through a transparent Proxy. Preserve
                                     // export labels on refused writes; SameValue checks
                                     // belong to [[DefineOwnProperty]] and observe the
-                                    // retained label there.
-                                    let preserve_export_label =
-                                        self.is_module_namespace(label_owner);
-                                    if !preserve_export_label {
+                                    // retained label there. A setter does not replace
+                                    // its property either.
+                                    let labelled = value_label != Label::Public
+                                        || previous_label != Label::Public;
+                                    let preserve_label = self.is_module_namespace(label_owner)
+                                        || (labelled
+                                            && self.owns_accessor(label_owner, &property_key));
+                                    if !preserve_label {
                                         self.set_own_runtime_property_label(
                                             label_owner,
                                             &property_key,
@@ -16871,7 +16878,7 @@ impl InterpreterCore {
                                     let committed = match set_result {
                                         Ok(committed) => committed,
                                         Err(error) => {
-                                            if !preserve_export_label {
+                                            if !preserve_label {
                                                 self.set_own_runtime_property_label(
                                                     label_owner,
                                                     &property_key,
@@ -16882,7 +16889,7 @@ impl InterpreterCore {
                                         }
                                     };
                                     if !committed && strict {
-                                        if !preserve_export_label {
+                                        if !preserve_label {
                                             self.set_own_runtime_property_label(
                                                 label_owner,
                                                 &property_key,
@@ -16902,7 +16909,7 @@ impl InterpreterCore {
                                             },
                                         );
                                     // ([[Set]] itself grows an array's length.)
-                                    if !owns_property && !preserve_export_label {
+                                    if !owns_property && !preserve_label {
                                         // Prototype accessors and successful traps
                                         // need not create an own data property.
                                         self.set_own_runtime_property_label(

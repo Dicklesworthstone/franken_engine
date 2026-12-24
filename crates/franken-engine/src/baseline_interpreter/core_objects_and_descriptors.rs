@@ -14644,6 +14644,12 @@ impl InterpreterCore {
                     // A Proxy defines through its defineProperty trap or its
                     // target (bd-9vouw.147).
                     self.clear_pending_hostcall_result_label();
+                    self.raise_for_definition(
+                        obj_id,
+                        &prop_name,
+                        &structural_label,
+                        &property_label,
+                    )?;
                     if !self.proxy_aware_define_own_property_with_label(
                         module,
                         obj_id,

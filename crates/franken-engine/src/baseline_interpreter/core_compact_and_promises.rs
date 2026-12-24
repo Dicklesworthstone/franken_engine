@@ -7117,6 +7117,49 @@ impl InterpreterCore {
         self.prototype_chain_get_with_receiver_runtime_at_depth(module, object_id, key, receiver, 0)
     }
 
+    /// Report the label of the property that a lookup found on `owner`. Only
+    /// the lookup knows it: a caller that reads through a Proxy knows the
+    /// Proxy, one that follows a function's real chain starts elsewhere
+    /// (bd-9vouw.366), and what the engine looks up for itself (a species, a
+    /// trap, a conversion method) has no result register. Called before an
+    /// accessor runs, because the label also covers which accessor it is.
+    #[inline]
+    pub(super) fn observe_stored_label(
+        &mut self,
+        owner: ObjectId,
+        key: &RuntimePropertyKey,
+    ) -> Result<(), InterpreterError> {
+        let labelled = self
+            .heap
+            .get(owner.0 as usize)
+            .is_some_and(|object| !object.property_labels_is_empty());
+        if labelled {
+            let label = self.own_stored_runtime_property_label(owner, key);
+            if label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(label))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the bytes, URL or cluster state behind an object was derived from.
+    /// A read of the object itself joins this for the object it names. A Proxy
+    /// has no such state, so forwarding to its target reports the target's.
+    /// (`stream_state_label` follows a Proxy by itself.)
+    fn observe_native_state(&mut self, object_id: ObjectId) -> Result<(), InterpreterError> {
+        let label = [
+            self.binary_storage_label_ref(object_id),
+            self.url_state_label_ref(object_id),
+            self.cluster_state_label_ref(object_id),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .filter(|label| **label != Label::Public)
+        .cloned();
+        self.join_into_pending_hostcall_result_label(label)
+    }
+
     /// Preserve one traversal budget across ordinary and Proxy prototype links.
     /// A Proxy is an internal-method boundary, never a map to skip over.
     pub(super) fn prototype_chain_get_with_receiver_runtime_at_depth(
@@ -7207,20 +7250,7 @@ impl InterpreterCore {
             if let Some(val) = property_value {
                 // Capture property resolution success for deterministic replay
                 self.capture_property_resolution_found(key, id, depth);
-                // A materialized constructor walks its actual function
-                // prototype, while its own storage has an ordinary object's
-                // implicit chain. Preserve the label of this resolved owner
-                // before a getter runs or throws (bd-9vouw.366).
-                if let Some(module) = module
-                    && self
-                        .authoritative_standard_constructor_backing(module, &receiver, key)?
-                        .is_some()
-                {
-                    let label = self.runtime_property_label(id, key);
-                    if label != Label::Public {
-                        self.join_into_pending_hostcall_result_label(Some(label))?;
-                    }
-                }
+                self.observe_stored_label(id, key)?;
                 return self.resolve_accessor_get(module, val, receiver);
             }
             // RegExp.prototype.global, Map.prototype.size, ...: accessors the
@@ -9965,6 +9995,12 @@ impl InterpreterCore {
                     descriptor.value = Some(coerced);
                 }
                 self.clear_pending_hostcall_result_label();
+                self.raise_for_definition(
+                    target_id,
+                    &prop_name,
+                    &entry_structural_label,
+                    &entry_property_label,
+                )?;
                 if !self.proxy_aware_define_own_property_with_label(
                     module,
                     target_id,
@@ -10567,6 +10603,7 @@ impl InterpreterCore {
         {
             return self.get_v_with_receiver(module, &function, key, receiver, depth + 1);
         }
+        self.observe_native_state(target)?;
         self.proxy_aware_get_runtime_property(module, target, key, receiver, depth + 1)
     }
 
@@ -10882,6 +10919,15 @@ impl InterpreterCore {
         }
     }
 
+    /// Whether an assignment to `key` runs a setter and leaves the property as
+    /// it is. Its label then says how the accessor was chosen, and stays: the
+    /// assigned value has its own label wherever the setter puts it.
+    pub(super) fn owns_accessor(&self, object_id: ObjectId, key: &RuntimePropertyKey) -> bool {
+        self.heap
+            .get(object_id.0 as usize)
+            .is_some_and(|object| Self::own_accessor_for_set(object, key).is_some())
+    }
+
     pub(super) fn proxy_aware_set_runtime_property(
         &mut self,
         module: Option<&Ir3Module>,
@@ -11030,6 +11076,7 @@ impl InterpreterCore {
                         .is_some_and(|name| Self::binary_slot_key(object, name));
                     if !slot && object.contains_own_runtime_property(key) {
                         if let Some(property) = Self::own_accessor_for_set(object, key) {
+                            self.observe_stored_label(owner, key)?;
                             return self.resolve_accessor_set(module, property, receiver, value);
                         }
                         // ES2020 9.1.9.2 OrdinarySetWithOwnDescriptor: an own or
@@ -12223,10 +12270,16 @@ impl InterpreterCore {
                     .unwrap_or(&Label::Public),
             )
             .join(&self.clone_active_execution_context_label()?);
+        if use_target_set {
+            self.raise_for_shaping_value(target_id, &key, &label)?;
+        }
         self.join_object_mutation_label(target_id, &label)?;
-        // Object.assign uses [[Set]], which cannot replace a module export.
-        // Preserve the export's provenance even when the caller catches refusal.
-        if !use_target_set || !self.is_module_namespace(target_id) {
+        // Object.assign uses [[Set]], which can replace neither a module export
+        // nor an accessor. Preserve the provenance of either, also when the
+        // caller catches a refusal.
+        if !use_target_set
+            || !(self.is_module_namespace(target_id) || self.owns_accessor(target_id, &key))
+        {
             self.set_own_runtime_property_label(target_id, &key, &label)?;
         }
         if use_target_set {

@@ -512,7 +512,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
     }
 
     #[test]
-    fn iterator_protocol_inherited_member_observes_exotic_own_shape() {
+    fn iterator_protocol_inherited_member_does_not_observe_the_contents() {
         for scoped in [false, true] {
             let mut core = test_core();
             let module = halted_test_module();
@@ -526,6 +526,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
                 .unwrap();
             core.join_direct_object_mutation_label(own, &Label::Secret)
                 .unwrap();
+            // What else the iterator holds does not show in the member.
             core.clear_pending_hostcall_result_label();
             let saved = scoped.then(|| core.begin_property_observation([]).unwrap());
             let key = RuntimePropertyKey::String(JsString::from("next"));
@@ -535,22 +536,22 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
                 .iterator_protocol_value_property(Some(&module), native, &key)
                 .unwrap();
             assert!(next.is_callable(), "the inherited next remains visible");
-            assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+            assert_eq!(core.pending_hostcall_result_label, Some(Label::Public));
             if let Some(saved) = saved {
                 assert_eq!(
                     core.active_inline_callback_context_label,
-                    Some(Label::Secret)
+                    Some(Label::Public)
                 );
                 core.finish_property_read_observation(saved, Ok(()))
                     .unwrap();
             }
             assert_eq!(core.active_inline_callback_context_label, None);
-            assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+            assert_eq!(core.pending_hostcall_result_label, Some(Label::Public));
         }
     }
 
     #[test]
-    fn iterator_protocol_own_data_member_observes_exotic_shape() {
+    fn iterator_protocol_own_data_member_observes_its_label() {
         let mut core = test_core();
         let module = halted_test_module();
         let array = core.alloc_array_from_values(&[]).unwrap();
@@ -564,9 +565,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
         let key = RuntimePropertyKey::String(JsString::from("next"));
         core.define_own_property_value(own, key.clone(), Value::Int(29))
             .unwrap();
-        core.set_own_property_label(own, "next", &Label::Public)
-            .unwrap();
-        core.join_direct_object_mutation_label(own, &Label::Secret)
+        core.set_own_property_label(own, "next", &Label::Secret)
             .unwrap();
         core.clear_pending_hostcall_result_label();
 

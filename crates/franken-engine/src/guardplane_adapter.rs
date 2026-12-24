@@ -2614,7 +2614,14 @@ mod tests {
                 );
             }
         }
-        assert_eq!(adapter.summary().decision_count, 200 * 15);
+        // Of routine operations the first few of each kind are recorded, and
+        // the others counted.
+        let unrecorded = adapter.unrecorded_operations();
+        let judged = adapter.summary().decision_count as u64
+            + unrecorded.property_accesses
+            + unrecorded.calls
+            + unrecorded.allocations;
+        assert_eq!(judged, 200 * 15);
     }
 
     #[test]

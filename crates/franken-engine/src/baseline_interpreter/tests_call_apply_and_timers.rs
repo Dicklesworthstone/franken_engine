@@ -704,9 +704,11 @@ mod function_prototype_call_apply_tests_current {
                             assert_eq!(values, &items);
                             assert_eq!(labels, &vec![list_label.clone(); 13]);
                             assert_eq!(selected, &list_label);
+                            // The elements have no labels; what the contents
+                            // are labelled with is not one of theirs.
                             assert_eq!(
                                 core.active_inline_callback_context_label,
-                                scoped.then_some(Label::Secret)
+                                scoped.then_some(Label::Public)
                             );
                         }
                         (
@@ -4602,7 +4604,7 @@ mod function_prototype_call_apply_tests_current {
             )
             .expect("install observable prototype getter");
             if !classify_target {
-                core.join_object_mutation_label(backing, &Label::Secret)
+                core.set_own_property_label(backing, "prototype", &Label::Secret)
                     .expect("classify getter selection");
             }
             core.sync_estimated_memory_bytes()
@@ -4643,7 +4645,7 @@ mod function_prototype_call_apply_tests_current {
     }
 
     #[test]
-    fn generated_constructor_preserves_prototype_shape_label_and_accounting() {
+    fn generated_constructor_preserves_prototype_label_and_accounting() {
         let mut owner = test_module_with_functions(Vec::new(), Vec::new());
         owner.header.source_label = "generated-constructor-label-owner.mjs".to_string();
         let generated = test_module_with_functions(
@@ -4673,8 +4675,8 @@ mod function_prototype_call_apply_tests_current {
             .ensure_function_own_property_object(&owner, &target)
             .expect("generated constructor property backing")
             .expect("generated functions own property storage");
-        core.join_object_mutation_label(backing, &Label::Secret)
-            .expect("classify the prototype descriptor's shape");
+        core.set_own_property_label(backing, "prototype", &Label::Secret)
+            .expect("classify the prototype property");
         core.sync_estimated_memory_bytes()
             .expect("constructor fixture memory baseline");
         let caller_grants = core.config.granted_capabilities.clone();
@@ -4940,12 +4942,19 @@ mod function_prototype_call_apply_tests_current {
                 core.set_own_runtime_property_label(holder, &strict_key, &Label::Secret)
                     .unwrap();
             }
+            // Only the reference that is read counts.
+            let expected = if label_shape {
+                Label::Public
+            } else {
+                Label::Secret
+            };
             core.clear_pending_hostcall_result_label();
             core.source_builtin_module(&caller, NativeBuiltinModule::AssertStrict, None)
-                .expect("unbounded CommonJS selection retains property and shape provenance");
+                .expect("unbounded CommonJS selection retains property provenance");
             assert_eq!(
-                core.take_pending_hostcall_result_label(),
-                Some(Label::Secret),
+                core.take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+                expected,
                 "cached={cached}, shape={label_shape}: first CJS read"
             );
             core.clear_pending_hostcall_result_label();
@@ -4969,15 +4978,22 @@ mod function_prototype_call_apply_tests_current {
                 },
             };
             let source: SharedResolutionOutcome = source.into();
-            assert!(matches!(
-                core.load_native_builtin_namespace(
-                    &caller,
-                    &source,
-                    NativeBuiltinModule::AssertStrict,
-                    Some(&Label::Internal),
-                ),
-                Err(InterpreterError::ModuleLoweringFailed { .. })
-            ));
+            let bounded = core.load_native_builtin_namespace(
+                &caller,
+                &source,
+                NativeBuiltinModule::AssertStrict,
+                Some(&Label::Internal),
+            );
+            // The record that caches the alias is the engine's own. No guest
+            // reaches it, so how it was filled is no part of the module.
+            if cached && label_shape {
+                bounded.expect("the module holds no protected value");
+            } else {
+                assert!(
+                    matches!(bounded, Err(InterpreterError::ModuleLoweringFailed { .. })),
+                    "cached={cached}, shape={label_shape}: {bounded:?}"
+                );
+            }
             core.clear_pending_hostcall_result_label();
             let Value::Object(namespace) = core
                 .load_native_builtin_namespace(
@@ -4996,7 +5012,7 @@ mod function_prototype_call_apply_tests_current {
                         namespace,
                         &RuntimePropertyKey::String(JsString::from(name)),
                     ),
-                    Label::Secret,
+                    expected,
                     "cached={cached}, shape={label_shape}: {name} must retain the classified reference"
                 );
             }
@@ -5004,8 +5020,9 @@ mod function_prototype_call_apply_tests_current {
             core.source_builtin_module(&caller, NativeBuiltinModule::AssertStrict, None)
                 .expect("cached CommonJS alias");
             assert_eq!(
-                core.take_pending_hostcall_result_label(),
-                Some(Label::Secret)
+                core.take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+                expected
             );
             assert!(core.active_inline_callback_context_label.is_none());
             assert_eq!(core.json_parse_temporary_bytes, 0);
@@ -5693,6 +5710,12 @@ mod function_prototype_call_apply_tests_current {
                             )
                             .unwrap();
                         }
+                        // Only the reference that is read counts.
+                        let expected = if classify_shape {
+                            Label::Public
+                        } else {
+                            Label::Secret
+                        };
                         core.clear_pending_hostcall_result_label();
                         assert_eq!(
                             core.dispatch_builtin_hostcall(
@@ -5704,8 +5727,9 @@ mod function_prototype_call_apply_tests_current {
                             first
                         );
                         assert_eq!(
-                            core.take_pending_hostcall_result_label(),
-                            Some(Label::Secret),
+                            core.take_pending_hostcall_result_label()
+                                .unwrap_or(Label::Public),
+                            expected,
                             "intrinsic_first={intrinsic_first}, shape={classify_shape}"
                         );
 
@@ -5727,7 +5751,7 @@ mod function_prototype_call_apply_tests_current {
                             .unwrap();
                         assert_eq!(core.run_loop(&invocation), Err(InterpreterError::Halted));
                         assert_eq!(core.read_reg(0).unwrap(), first);
-                        assert_eq!(core.get_register_label(0), Ok(&Label::Secret));
+                        assert_eq!(core.get_register_label(0), Ok(&expected));
                         assert!(core.active_inline_callback_context_label.is_none());
                         assert_eq!(core.json_parse_temporary_bytes, 0);
                         assert_eq!(
@@ -6502,6 +6526,8 @@ mod function_prototype_call_apply_tests_current {
                     );
                     assert_eq!(core.runtime_property_label(holder, &key), Label::Secret);
                 }
+                // The reads above counted the label of the export.
+                core.clear_pending_hostcall_result_label();
                 // Public guesses must neither relabel an unchanged export nor
                 // expose its classified value through a SameValue success probe.
                 assert_eq!(core.json_parse_context_label().unwrap(), Label::Public);
@@ -6934,7 +6960,7 @@ mod function_prototype_call_apply_tests_current {
     }
 
     #[test]
-    fn native_path_namespace_retains_shape_labels_and_cached_throw_labels() {
+    fn native_path_namespace_retains_member_labels_and_cached_throw_labels() {
         for throws in [false, true] {
             let mut module = test_module_with_functions(
                 vec![
@@ -6965,8 +6991,8 @@ mod function_prototype_call_apply_tests_current {
             };
             core.set_object_property(path, "resolve".to_string(), resolve)
                 .expect("public Path property");
-            core.join_object_mutation_label(path, &Label::Secret)
-                .expect("secret descriptor shape");
+            core.set_own_property_label(path, "resolve", &Label::Secret)
+                .expect("secret Path property");
             core.mutate_builtin_prototypes(|prototypes| {
                 prototypes.insert(PATH_MODULE_KEY.to_string(), path);
             });
@@ -7018,7 +7044,7 @@ mod function_prototype_call_apply_tests_current {
                         NativeBuiltinModule::Path,
                         None,
                     )
-                    .expect("snapshot the public value selected through a secret shape");
+                    .expect("snapshot a labelled member");
                 let Value::Object(namespace) = namespace else {
                     panic!("native Path import must return a namespace");
                 };
@@ -8214,16 +8240,12 @@ mod function_prototype_call_apply_tests_current {
                 panic!("invalid mapper must retain its TypeError object: {err:?}");
             };
             let error = &core.heap[error_id.0 as usize];
-            let message = InterpreterError::TypeError {
-                expected: "function".to_string(),
-                got: "number".to_string(),
-            }
-            .to_string();
+            let message = "number 99 is not a function"; // as in Node
             assert_eq!(
                 core.chain_data_property(*error_id, "name"),
                 Some(&Value::str("TypeError"))
             );
-            assert_eq!(error.properties.get("message"), Some(&Value::str(&message)));
+            assert_eq!(error.properties.get("message"), Some(&Value::str(message)));
             assert_eq!(
                 err,
                 InterpreterError::UncaughtException {
@@ -9222,9 +9244,10 @@ mod event_loop_timer_microtask_tests {
         let mut core = test_core("microtask-witness-handoff");
         let callback = Value::Closure(push_empty_closure(&mut core, 0).0);
         core.sync_estimated_memory_bytes().unwrap();
+        // Node's error object, which the program can catch.
         assert!(matches!(
             core.queue_microtask_from_value(&Value::Int(1)),
-            Err(InterpreterError::TypeError { .. })
+            Err(InterpreterError::UncaughtException { value }) if value.starts_with("TypeError")
         ));
         assert!(core.microtask_enqueue_witness.is_none());
         let budget = core.config.max_total_memory_bytes;

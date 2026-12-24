@@ -11524,21 +11524,18 @@ fn array_mapping_preserves_callback_element_and_aggregate_labels_bd_9vouw_110() 
                 first_label,
                 "{kind:?}: callback result label must survive storage"
             );
-            let later_label = if kind == BuiltinFunctionKind::ArrayFlatMap {
-                first_label.clone()
-            } else {
-                Label::Public
-            };
+            // A mapped value that is no Array takes one place, whatever it
+            // is, so the later places and the list itself stay Public.
             assert_eq!(
                 core.own_property_label(mapped, "1"),
-                later_label,
-                "{kind:?}: flatMap positions retain earlier callback provenance"
+                Label::Public,
+                "{kind:?}: a later element keeps its own label"
             );
             assert_eq!(
                 core.take_pending_hostcall_result_label()
                     .unwrap_or(Label::Public),
-                first_label,
-                "{kind:?}: the later Public callback must not erase earlier provenance"
+                Label::Public,
+                "{kind:?}: the new list is no more than where its elements are"
             );
             assert_eq!(
                 core.estimated_memory_bytes(),
@@ -11744,10 +11741,17 @@ fn flat_map_empty_source_length_and_mutation_taint_later_species_positions_bd_9v
                     )
                     .expect("flatMap should execute");
                 assert_eq!(returned, Value::Object(result));
+                // A stored `length` has a label of its own. That of the
+                // contents says nothing about how many there are.
+                let observed = if use_mutation_label {
+                    Label::Public
+                } else {
+                    source_label.clone()
+                };
                 assert_eq!(
                     core.take_pending_hostcall_result_label()
                         .unwrap_or(Label::Public),
-                    source_label,
+                    observed,
                     "empty source: mutation={use_mutation_label}, tail={append_public}"
                 );
                 if append_public {
@@ -11755,10 +11759,10 @@ fn flat_map_empty_source_length_and_mutation_taint_later_species_positions_bd_9v
                         core.heap[result.0 as usize].properties.get("0"),
                         Some(&Value::str("last"))
                     );
-                    assert_eq!(core.own_property_label(result, "0"), source_label);
+                    assert_eq!(core.own_property_label(result, "0"), observed);
                 }
                 let length = i64::from(append_public);
-                assert_array_shape_alias_length(&mut core, length, &source_label);
+                assert_array_shape_alias_length(&mut core, length, &observed);
             }
         }
     }
@@ -11859,9 +11863,11 @@ fn flat_map_preserves_labels_stored_in_callback_returned_arrays_bd_9vouw_110() {
         Some(&Value::str("classified"))
     );
     assert_eq!(core.own_property_label(result, "0"), Label::Secret);
+    // The element carries it; the new list does not.
     assert_eq!(
-        core.take_pending_hostcall_result_label(),
-        Some(Label::Secret)
+        core.take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public),
+        Label::Public
     );
 }
 
@@ -12887,10 +12893,12 @@ fn ordinary_inherited_data_preserves_owner_witness_labels_and_every_work_cut() {
                     if budget == 6 {
                         assert_eq!(result, Err(InterpreterError::Halted));
                         assert_eq!(core.read_reg(2).unwrap(), Value::Int(17));
+                        // The property has a label of its own. That of the
+                        // contents of an object passed on the way does not count.
                         let floor = if with_stream {
                             Label::TopSecret
                         } else {
-                            Label::Secret
+                            Label::Confidential
                         };
                         assert_eq!(core.get_register_label(2).unwrap(), &floor);
                     }
@@ -13032,10 +13040,11 @@ fn ordinary_own_property_callback_keeps_exact_keys_labels_and_partial_traces() {
                     } else {
                         assert_eq!(result, Err(InterpreterError::Halted));
                         assert_eq!(core.read_reg(2).unwrap(), Value::Int(17));
-                        assert_eq!(core.get_register_label(2).unwrap(), &Label::Secret);
+                        // The property's own label, not that of the contents.
+                        assert_eq!(core.get_register_label(2).unwrap(), &Label::Confidential);
                         assert_eq!(
                             core.active_inline_callback_context_label,
-                            Some(Label::Secret)
+                            Some(Label::Confidential)
                         );
                     }
                     (
@@ -13054,15 +13063,14 @@ fn ordinary_own_property_callback_keeps_exact_keys_labels_and_partial_traces() {
 }
 
 /// bd-9vouw.505: inside a callback scope (an active inline callback
-/// context), [[Get]] observes the owner's shape label and the property's
-/// stored label into the context (da779790e). The own-property fast path
-/// predates that and skipped it: reading a public key of an object whose
-/// shape a Secret store labelled left the context Public. The fast read
-/// now makes the same observation, so it matches the generic path (forced
+/// context), [[Get]] observes the property's stored label into the context
+/// (da779790e), and not the label of the owner's contents, which is higher
+/// here. The own-property fast path predates that and skipped it. The fast
+/// read makes the same observation, so it matches the generic path (forced
 /// by the test switch) in value, labels, context, instruction count and
 /// trace, for an object with or without a prototype.
 #[test]
-fn own_property_read_in_a_callback_scope_observes_the_shape_label_bd_9vouw_505() {
+fn own_property_read_in_a_callback_scope_observes_its_own_label_bd_9vouw_505() {
     let module = test_module_with_functions(
         vec![
             Ir3Instruction::GetProperty {
@@ -13085,8 +13093,10 @@ fn own_property_read_in_a_callback_scope_observes_the_shape_label_bd_9vouw_505()
                 .expect("prototype should allocate");
             core.mutate_heap(|heap| heap[object.0 as usize].prototype = Some(prototype));
         }
-        core.join_object_mutation_label(object, &Label::Secret)
-            .expect("shape label should fit");
+        core.set_own_property_label(object, "data", &Label::Secret)
+            .expect("property label should fit");
+        core.join_object_mutation_label(object, &Label::TopSecret)
+            .expect("contents label should fit");
         core.mutate_registers(|registers| {
             registers[0] = Value::Object(object);
             registers[1] = Value::str("data");
@@ -13117,7 +13127,7 @@ fn own_property_read_in_a_callback_scope_observes_the_shape_label_bd_9vouw_505()
         assert_eq!(
             fast.2,
             Some(Label::Secret),
-            "the read observes the Secret shape label (prototype: {with_prototype})"
+            "the read observes the property's Secret label (prototype: {with_prototype})"
         );
         assert_eq!(
             fast, generic,

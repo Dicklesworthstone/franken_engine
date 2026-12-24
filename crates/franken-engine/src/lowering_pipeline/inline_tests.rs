@@ -17891,19 +17891,19 @@ fn hmac_update_ingress_clearance_is_internal_while_hash_and_cipher_remain_top_se
         .expect("parse secret hmac update");
     let ir0 = Ir0Module::from_syntax_tree(tree, "hmac_secret_update_bd_vw7s1.js");
     let ctx = LoweringContext::new("trace-vw7s1-1", "decision-vw7s1-1", "policy-vw7s1");
-    let err = lower_ir0_to_ir3(&ir0, &ctx)
-        .expect_err("Secret message ingress into hmac.update must be rejected statically");
-    assert!(
-        matches!(
-            err,
-            LoweringPipelineError::UnauthorizedFlow {
-                source_label: Label::Secret,
-                sink_clearance: Label::Internal,
-                ..
-            }
-        ),
-        "expected UnauthorizedFlow Secret -> Internal on hmac.update, got {err:?}"
-    );
+    // Nothing leaves the program with this call, so the analysis does not
+    // refuse the program for it (bd-pfen7). It records the flow, and the call
+    // is refused when it runs: see `tests/crypto_builtin_bd_2z157.rs`,
+    // `hmac_authenticator_ingress_denies_…_bd_vw7s1`.
+    let out = lower_ir0_to_ir3(&ir0, &ctx).expect("the call itself decides");
+    let refused_when_run: Vec<_> = out
+        .ir2_flow_proof_artifact
+        .deferred_flows
+        .iter()
+        .filter(|flow| flow.capability.as_deref() == Some("builtin:CryptoObjectUpdate"))
+        .map(|flow| (flow.source_label.clone(), flow.sink_clearance.clone()))
+        .collect();
+    assert_eq!(refused_when_run, [(Label::Secret, Label::Internal)]);
 
     // Public/Internal HMAC message ingress remains legal and preserves thrown
     // lifecycle error provenance, while Hash and Cipher updates continue to

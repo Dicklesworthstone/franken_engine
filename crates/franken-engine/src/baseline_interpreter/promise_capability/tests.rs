@@ -946,12 +946,14 @@ fn native_resolution_getter_throws_reject_with_exact_value_and_observation_label
             record.state,
             PromiseState::Rejected(crate::object_model::JsValue::Int(23))
         );
-        assert_eq!(record.label, label);
+        // The getter runs whatever the input's value is, which labels only
+        // its element of the list (bd-va58y).
+        assert_eq!(record.label, Label::Public);
         assert_eq!(
             core.heap[state.0 as usize].properties.get("calls"),
             Some(&Value::Int(1))
         );
-        assert_eq!(core.own_property_label(state, "calls"), label);
+        assert_eq!(core.own_property_label(state, "calls"), Label::Public);
         assert!(core.pending_exception.is_none());
         assert!(core.active_inline_callback_context_label.is_none());
         assert!(core.promise_combinators.is_empty());
@@ -966,7 +968,7 @@ fn native_resolution_getter_throws_reject_with_exact_value_and_observation_label
 }
 
 #[test]
-fn native_resolution_getter_effects_use_the_aggregate_floor_and_fatal_cleanup() {
+fn native_resolution_getter_effects_use_the_run_label_and_fatal_cleanup() {
     for label in [Label::Public, Label::Secret] {
         let (mut core, module, input, result, state) =
             pending_native_resolution_fixture("console.log(); return undefined;");
@@ -975,6 +977,9 @@ fn native_resolution_getter_effects_use_the_aggregate_floor_and_fatal_cleanup() 
             .expect("aggregate dependent");
         core.fulfill_promise(input, crate::object_model::JsValue::Int(4), label.clone())
             .expect("input fulfillment");
+        // The input's value does not decide that the getter runs. What the
+        // run has already learnt refuses its output.
+        core.raise_run_label(&label).expect("earlier branch");
         let outcome = core.drain_microtasks(Some(&module));
         if label == Label::Secret {
             assert!(
@@ -1009,7 +1014,7 @@ fn native_resolution_getter_effects_use_the_aggregate_floor_and_fatal_cleanup() 
             core.heap[state.0 as usize].properties.get("calls"),
             Some(&Value::Int(1))
         );
-        assert_eq!(core.own_property_label(state, "calls"), label);
+        assert_eq!(core.own_property_label(state, "calls"), Label::Public);
         assert!(core.active_inline_callback_context_label.is_none());
         assert!(core.promise_combinators.is_empty());
         assert!(core.promise_combinator_watchers.is_empty());

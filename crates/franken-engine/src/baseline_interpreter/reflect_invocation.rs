@@ -1656,7 +1656,7 @@ mod constructor_property_tests {
                     },
                 )
                 .unwrap();
-                core.join_direct_object_mutation_label(prototype, &shape_label)
+                core.set_own_runtime_property_label(prototype, &key, &shape_label)
                     .unwrap();
                 let target = core.alloc_object_with_properties(&[]).unwrap();
                 if null_prototype {
@@ -1868,7 +1868,7 @@ mod constructor_property_tests {
     }
 
     #[test]
-    fn native_util_argv_reads_preserve_property_and_shape_labels() {
+    fn native_util_argv_reads_count_the_property_label_only() {
         for mut config in [
             InterpreterConfig::quickjs_defaults(),
             InterpreterConfig::v8_defaults(),
@@ -1904,7 +1904,18 @@ mod constructor_property_tests {
                     .dispatch_builtin_hostcall(tag, RegRange { start: 0, count: 0 }, None)
                     .expect("read labeled argv");
                 assert_eq!(read, argv);
-                assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+                // The read counts the property's label, not that of the contents.
+                let expected = if label_shape {
+                    Label::Public
+                } else {
+                    Label::Secret
+                };
+                assert_eq!(
+                    core.pending_hostcall_result_label
+                        .as_ref()
+                        .unwrap_or(&Label::Public),
+                    &expected
+                );
                 assert!(core.active_inline_callback_context_label.is_none());
                 assert_eq!(core.json_parse_temporary_bytes, 0);
                 assert_eq!(

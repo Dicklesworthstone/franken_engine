@@ -4129,6 +4129,7 @@ fn iterator_result_pair_matches_individual_writes_including_partial_allocations(
                 core.set_object_property(id, "value".into(), value.clone())?;
                 if label != &Label::Public {
                     core.set_own_property_label(id, "value", label)?;
+                    core.join_object_mutation_label(id, label)?;
                 }
                 core.set_object_property(id, "done".into(), Value::Bool(done))?;
                 Ok(Value::Object(id))
@@ -4496,6 +4497,14 @@ fn generator_invocation_argument_label_survives_first_yield_bd_ur3tk_5() {
     assert_eq!(core.generators[0].phase, GeneratorPhase::SuspendedYield);
 }
 
+/// The label of the value in what a generator's `next` returned.
+fn yielded_label(core: &InterpreterCore, step: &Value) -> Label {
+    let Value::Object(step) = step else {
+        panic!("next() returns an object: {step:?}");
+    };
+    core.own_property_label(*step, "value")
+}
+
 #[test]
 fn generator_rest_values_and_labels_survive_first_yield_bd_ur3tk_5() {
     let mut module = test_module(vec![
@@ -4570,11 +4579,7 @@ fn generator_rest_values_and_labels_survive_first_yield_bd_ur3tk_5() {
         .generator_next(&module, 1, Value::Undefined, Label::Public)
         .expect("fixed and trailing arguments should yield their rest Array");
     assert_eq!(core.memory_walk_drift(), 0);
-    assert_eq!(
-        fixed_label,
-        Label::Secret.join(&Label::Confidential),
-        "the rest Array must carry the join of every retained tail label"
-    );
+    assert_eq!(fixed_label, Label::Public, "each element has its own label");
     let Value::Object(fixed_result_id) = fixed_yield else {
         panic!("generator.next() should return a result object");
     };
@@ -4585,16 +4590,22 @@ fn generator_rest_values_and_labels_survive_first_yield_bd_ur3tk_5() {
     else {
         panic!("yielded value should be the materialized fixed rest Array");
     };
+    assert_eq!(core.own_property_label(fixed_rest_id, "0"), Label::Secret);
+    assert_eq!(
+        core.own_property_label(fixed_rest_id, "1"),
+        Label::Confidential
+    );
     let fixed_rest = &core.heap[fixed_rest_id.0 as usize];
     assert_eq!(fixed_rest.properties.get("0"), Some(&Value::Int(20)));
     assert_eq!(fixed_rest.properties.get("1"), Some(&Value::Int(22)));
     assert_eq!(fixed_rest.properties.get("length"), Some(&Value::Int(2)));
 
-    let (_, return_label) = core
+    let (returned, return_label) = core
         .generator_next(&module, 1, Value::Int(42), Label::Internal)
         .expect("resume input should reach the retained rest generator frame");
     assert_eq!(core.memory_walk_drift(), 0);
-    assert_eq!(return_label, Label::Internal);
+    assert_eq!(return_label, Label::Public);
+    assert_eq!(yielded_label(&core, &returned), Label::Internal);
 }
 
 #[test]
@@ -4643,19 +4654,22 @@ fn generator_resume_labels_and_instances_are_isolated_bd_ur3tk_5() {
     core.sync_estimated_memory_bytes()
         .expect("seed generator objects should fit memory budget");
 
-    let (_, first_label) = core
+    let (first, first_label) = core
         .generator_next(&module, 0, Value::Undefined, Label::Public)
         .expect("first generator should yield");
-    let (_, second_label) = core
+    let (second, second_label) = core
         .generator_next(&module, 1, Value::Undefined, Label::Public)
         .expect("second generator should yield independently");
-    assert_eq!(first_label, Label::Secret);
-    assert_eq!(second_label, Label::Internal);
+    // The value has a label, the object it comes in does not.
+    assert_eq!((first_label, second_label), (Label::Public, Label::Public));
+    assert_eq!(yielded_label(&core, &first), Label::Secret);
+    assert_eq!(yielded_label(&core, &second), Label::Internal);
 
-    let (_, return_label) = core
+    let (returned, return_label) = core
         .generator_next(&module, 0, Value::Int(33), Label::Confidential)
         .expect("resume value should become the first generator's return value");
-    assert_eq!(return_label, Label::Confidential);
+    assert_eq!(return_label, Label::Public);
+    assert_eq!(yielded_label(&core, &returned), Label::Confidential);
     assert_eq!(
         core.generators[1]
             .execution
@@ -4777,10 +4791,11 @@ fn generator_return_completion_survives_finally_yield_bd_ur3tk_5() {
     core.sync_estimated_memory_bytes()
         .expect("seed generator object should fit memory budget");
 
-    let (_, yield_label) = core
+    let (yielded, yield_label) = core
         .generator_next(&module, 0, Value::Undefined, Label::Public)
         .expect("finally should yield before completing the pending return");
-    assert_eq!(yield_label, Label::Secret);
+    assert_eq!(yield_label, Label::Public);
+    assert_eq!(yielded_label(&core, &yielded), Label::Secret);
     let suspended = core.generators[0]
         .execution
         .as_ref()
@@ -4795,10 +4810,11 @@ fn generator_return_completion_survives_finally_yield_bd_ur3tk_5() {
         })
     ));
 
-    let (_, return_label) = core
+    let (returned, return_label) = core
         .generator_next(&module, 0, Value::Undefined, Label::Public)
         .expect("resuming after yield should complete the original return");
-    assert_eq!(return_label, Label::Secret);
+    assert_eq!(return_label, Label::Public);
+    assert_eq!(yielded_label(&core, &returned), Label::Secret);
     assert_eq!(core.generators[0].phase, GeneratorPhase::Completed);
 }
 
@@ -12472,8 +12488,8 @@ fn builtin_promise_all_uses_real_aggregate_tracking() {
         .expect("aggregate promise should resolve after all inputs fulfill");
     assert_eq!(
         resolved.label,
-        Label::Secret,
-        "the first input's label survives a later public input"
+        Label::Public,
+        "when the list settles does not depend on what is in it"
     );
     let crate::promise_model::PromiseState::Fulfilled(crate::object_model::JsValue::Object(
         values_handle,
@@ -12485,6 +12501,9 @@ fn builtin_promise_all_uses_real_aggregate_tracking() {
         );
     };
 
+    let values_id = ObjectId(values_handle.0);
+    assert_eq!(core.own_property_label(values_id, "0"), Label::Secret);
+    assert_eq!(core.own_property_label(values_id, "1"), Label::Public);
     let values = &core.heap[values_handle.0 as usize];
     assert!(
         values.is_array,

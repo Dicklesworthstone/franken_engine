@@ -412,7 +412,9 @@ fn blob_and_collection_prototype_getters_preserve_secret_ifc_labels() {
             core.recompute_estimated_memory_bytes(),
             "{name} memory accounting drift"
         );
-        (outcome.value, outcome.completion_label)
+        // A sink checks what steered the run as well as the value.
+        let label = outcome.completion_label.join(core.run_label());
+        (outcome.value, label)
     };
 
     for (name, source, marker, seed, expected) in [

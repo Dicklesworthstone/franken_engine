@@ -4110,7 +4110,7 @@ fn bounded_argument_join_matches_independent_walks_across_staged_graphs() {
 }
 
 #[test]
-fn bounded_property_copy_rechecks_backing_storage_for_each_source() {
+fn property_copy_does_not_count_what_a_copied_object_holds() {
     let mut core = quickjs_test_core();
     let bytes = core.alloc_buffer_from_bytes(b"abcd").unwrap();
     let backing = core.array_buffer_id_for_object(bytes).unwrap();
@@ -4124,10 +4124,7 @@ fn bounded_property_copy_rechecks_backing_storage_for_each_source() {
     core.join_direct_object_mutation_label(inner, &Label::Internal)
         .unwrap();
     let key = RuntimePropertyKey::String("payload".into());
-    for (write, expected) in [
-        (None, Label::Internal),
-        (Some(Label::Secret), Label::Secret),
-    ] {
+    for write in [None, Some(Label::Secret)] {
         if let Some(label) = write {
             core.join_binary_storage_label(bytes, &label).unwrap();
             assert!(core.dynamic_labels_may_exceed(&Label::Internal));
@@ -4144,7 +4141,8 @@ fn bounded_property_copy_rechecks_backing_storage_for_each_source() {
             &Label::Internal,
         )
         .unwrap();
-        assert_eq!(core.runtime_property_label(target, &key), expected);
+        // The copy holds the same object, whose bytes keep their own label.
+        assert_eq!(core.runtime_property_label(target, &key), Label::Internal);
         assert_eq!(
             core.heap[target.0 as usize].properties.get("payload"),
             Some(&Value::Object(inner))
@@ -6737,7 +6735,7 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
 }
 
 #[test]
-fn crypto_key_generation_preserves_option_shape_provenance_bd_53l89() {
+fn crypto_key_generation_preserves_the_label_of_an_option_bd_53l89() {
     #[derive(Debug, Default)]
     struct SeedProvider {
         requests: Mutex<Vec<u64>>,
@@ -6778,14 +6776,14 @@ fn crypto_key_generation_preserves_option_shape_provenance_bd_53l89() {
         .granted_capabilities
         .insert(RuntimeCapability::RandomRead);
     let options = core
-        .alloc_object_with_properties(&[])
-        .expect("allocate empty generation options");
-    // Only the object's shape is classified. Neither argument register nor
-    // any stored option value carries the TopSecret selection provenance.
-    core.object_mutation_labels
-        .insert(options, Label::TopSecret);
+        .alloc_object_with_properties(&[("publicKeyEncoding", Value::Undefined)])
+        .expect("allocate generation options");
+    // Only an option that says nothing is classified. No argument register
+    // carries its label.
+    core.set_own_property_label(options, "publicKeyEncoding", &Label::TopSecret)
+        .expect("classify an option");
     core.sync_estimated_memory_bytes()
-        .expect("account for classified option shape");
+        .expect("account for a classified option");
     core.write_reg_with_label(0, Value::str("ed25519"), Label::Public)
         .expect("seed public algorithm argument");
     core.write_reg_with_label(1, Value::Object(options), Label::Public)
@@ -6793,7 +6791,7 @@ fn crypto_key_generation_preserves_option_shape_provenance_bd_53l89() {
     assert_eq!(core.get_register_label(1), Ok(&Label::Public));
     let Value::Object(pair) = core
         .crypto_generate_key_pair_sync(RegRange { start: 0, count: 2 }, None)
-        .expect("generate keys after observing option shape")
+        .expect("generate keys after observing an option")
     else {
         panic!("generation must return a key pair object");
     };

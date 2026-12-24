@@ -1561,7 +1561,10 @@ mod tests {
         let Value::Object(object) = value else {
             panic!("ordinary source object");
         };
-        core.join_direct_object_mutation_label(object, &Label::Secret)
+        // What the lookup of `then` found decides how the source settles.
+        core.set_object_property(object, "then".into(), Value::Int(1))
+            .unwrap();
+        core.set_own_property_label(object, "then", &Label::Secret)
             .unwrap();
         assert!(core.active_inline_callback_context_label.is_none());
         let (promise, label) = core
@@ -2125,7 +2128,7 @@ mod tests {
                 .expect("source method")
                 .clone();
             assert!(!matches!(then, Value::Closure(_)), "{method}");
-            core.join_direct_object_mutation_label(object, &Label::Secret)
+            core.set_own_property_label(object, "then", &Label::Secret)
                 .unwrap();
             assert!(core.event_loop.microtasks.is_empty());
             let (source, label) = core

@@ -288,7 +288,8 @@ fn reverse_runtime_writes_preserve_public_and_secret_values_in_both_profiles() {
                         core.heap[id.0 as usize].properties.get_index(1),
                         Some(&Value::Int(3))
                     );
-                    assert_eq!(core.runtime_property_label(id, &upper), label);
+                    // Each element moves with its own label (bd-4ypkd).
+                    assert_eq!(core.runtime_property_label(id, &upper), Label::Public);
                 } else {
                     assert_eq!(core.heap[id.0 as usize].properties.get_index(1), None);
                 }

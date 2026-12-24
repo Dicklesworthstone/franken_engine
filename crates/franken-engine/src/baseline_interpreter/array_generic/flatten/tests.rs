@@ -99,8 +99,11 @@ fn depth_zero_keeps_child_identity_and_shared_children_repeat() {
     }
 }
 
+/// The label of a child's `length` goes on to the positions after it. That a
+/// child holds protected values says nothing about how many: which program
+/// step made it that long has marked the run.
 #[test]
-fn empty_children_preserve_length_and_mutation_provenance_on_species_aliases() {
+fn empty_children_pass_on_the_label_of_their_length_only() {
     for label in [Label::Public, Label::Secret] {
         for mutation_label in [false, true] {
             for append_public in [false, true] {
@@ -128,6 +131,11 @@ fn empty_children_preserve_length_and_mutation_provenance_on_species_aliases() {
                     1.0,
                 )
                 .unwrap();
+                let label = if mutation_label {
+                    Label::Public
+                } else {
+                    label.clone()
+                };
                 assert_eq!(core.own_property_label(target, "length"), label);
                 if append_public {
                     assert_eq!(

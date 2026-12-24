@@ -1439,10 +1439,13 @@ mod resource_tests {
             panic!("File clone must remain an object");
         };
         assert_ne!(clone, source);
-        assert_eq!(core.structured_clone_object_label(clone), Label::Secret);
+        // The copied name carries its label (below). The new File itself, its
+        // size and its bytes say nothing about it.
+        assert_eq!(core.structured_clone_object_label(clone), Label::Public);
         assert_eq!(
-            core.take_pending_hostcall_result_label(),
-            Some(Label::Secret)
+            core.take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public),
+            Label::Public
         );
         let Some(Value::Object(copied_metadata)) =
             core.weakmap_storage[&owner].get(clone.0).cloned()

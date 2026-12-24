@@ -499,7 +499,9 @@ mod tests {
                 } else if index == 0 {
                     assert_eq!(actual.0, Ok(Some(Value::Int(8))));
                     assert_eq!((actual.1, actual.2), (1, 0));
-                    assert!(matches!(actual.4, Some(Label::Custom { .. })));
+                    // The label of the list's contents is not that of a
+                    // public element.
+                    assert_eq!(actual.4, Some(Label::Public));
                 }
             }
         }

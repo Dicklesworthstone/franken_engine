@@ -5,7 +5,7 @@
 
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{
-    InterpreterConfig, InterpreterCore, InterpreterError, Value,
+    ConsoleEntry, InterpreterConfig, InterpreterCore, InterpreterError, Value,
 };
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::ifc_artifacts::Label;
@@ -51,11 +51,8 @@ fn configurations() -> [InterpreterConfig; 2] {
     })
 }
 
-fn messages(core: &InterpreterCore) -> Vec<&str> {
-    core.console_output()
-        .iter()
-        .map(|entry| entry.message.as_str())
-        .collect()
+fn messages(output: &[ConsoleEntry]) -> Vec<&str> {
+    output.iter().map(|entry| entry.message.as_str()).collect()
 }
 
 fn assert_accounting(core: &InterpreterCore) {
@@ -100,8 +97,12 @@ fn assert_labelled_result(source: &str, input: &str, expected: &str, collect: bo
             }
             let result = core.execute(&module);
             if label == Label::Public {
-                result.expect("public FormData conversion completes");
-                assert_eq!(messages(&core), [expected], "source:\n{source}");
+                let result = result.expect("public FormData conversion completes");
+                assert_eq!(
+                    messages(&result.console_output),
+                    [expected],
+                    "source:\n{source}"
+                );
                 if collect {
                     assert!(core.gc_stats().collections > 0, "collection actually ran");
                 }
@@ -250,14 +251,14 @@ fn deferred_form_parsing_cannot_convert_fuel_refusal_into_promise_rejection() {
         let setup_result = setup_core
             .execute(&setup)
             .expect("public body construction");
-        assert_eq!(messages(&setup_core), ["queued"]);
+        assert_eq!(messages(&setup_result.console_output), ["queued"]);
         assert_accounting(&setup_core);
 
         let mut control = InterpreterCore::new(config.clone(), "form-data-fuel-control");
-        control
+        let parsed = control
             .execute(&module)
             .expect("normal budget parses the same body");
-        assert_eq!(messages(&control), ["queued", "262144"]);
+        assert_eq!(messages(&parsed.console_output), ["queued", "262144"]);
         assert_accounting(&control);
 
         let mut limited = config;
@@ -268,7 +269,11 @@ fn deferred_form_parsing_cannot_convert_fuel_refusal_into_promise_rejection() {
             matches!(result, Err(InterpreterError::BudgetExhausted { .. })),
             "form parsing must retain the host fuel failure: {result:?}"
         );
-        assert_eq!(messages(&core), ["queued"], "no rejection handler may run");
+        assert_eq!(
+            messages(core.console_output()),
+            ["queued"],
+            "no rejection handler may run"
+        );
         assert_accounting(&core);
     }
 }
@@ -289,10 +294,10 @@ fn deferred_form_parsing_cannot_convert_memory_refusal_into_promise_rejection() 
         // Prove the same limit admits the whole body construction. The
         // rejection must occur during queued work, not before its Promise.
         let mut setup_control = InterpreterCore::new(limited.clone(), "form-data-memory-control");
-        setup_control
+        let constructed = setup_control
             .execute(&setup)
             .expect("construction fits the reduced memory limit");
-        assert_eq!(messages(&setup_control), ["queued"]);
+        assert_eq!(messages(&constructed.console_output), ["queued"]);
         assert_accounting(&setup_control);
 
         let mut core = InterpreterCore::new(limited, "form-data-memory-refusal");
@@ -301,7 +306,11 @@ fn deferred_form_parsing_cannot_convert_memory_refusal_into_promise_rejection() 
             matches!(result, Err(InterpreterError::MemoryBudgetExceeded { .. })),
             "form parsing must retain the host memory failure: {result:?}"
         );
-        assert_eq!(messages(&core), ["queued"], "no rejection handler may run");
+        assert_eq!(
+            messages(core.console_output()),
+            ["queued"],
+            "no rejection handler may run"
+        );
         assert_accounting(&core);
     }
 }

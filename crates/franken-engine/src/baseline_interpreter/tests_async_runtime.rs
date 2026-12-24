@@ -8668,8 +8668,8 @@ fn prelinked_delivered_imports_account_memory_and_clear_on_consume_or_failure() 
 
 /// bd-3894s slice (2d): `emitter.on(event, listener)` registers listeners in
 /// registration order (Node fires them in the order added) and returns the
-/// receiver so `res.on('data', …).on('end', …)` chains. A non-string event or a
-/// non-closure listener is a no-op registration.
+/// receiver so `res.on('data', …).on('end', …)` chains. A listener that is not
+/// a function is an error, as in Node, and registers nothing.
 #[test]
 fn emitter_on_registers_listeners_in_order_and_returns_receiver_bd_3894s() {
     let mut core = test_interpreter();
@@ -8738,22 +8738,28 @@ fn emitter_on_registers_listeners_in_order_and_returns_receiver_bd_3894s() {
     );
     assert_eq!(core.event_listeners_for(target_id, "end"), vec![9]);
 
-    // A non-closure listener does not register.
+    // A listener that cannot be called is refused.
     core.mutate_registers(|r| {
         r[0] = Value::str("error");
         r[1] = Value::Int(0);
     });
-    core.dispatch_builtin_function(
+    let refused = core.dispatch_builtin_function(
         &module,
         &on,
         RegRange { start: 0, count: 2 },
         Some(Value::Object(target_id)),
         None,
-    )
-    .expect("non-closure listener is a no-op");
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(InterpreterError::UncaughtException { value }) if value.starts_with("TypeError")
+        ),
+        "{refused:?}"
+    );
     assert!(
         core.event_listeners_for(target_id, "error").is_empty(),
-        "a non-closure listener is not registered"
+        "a refused listener is not registered"
     );
 }
 
@@ -10698,10 +10704,13 @@ fn rest_parameter_joins_trailing_argument_labels_bd_ur3tk_1() {
         core.read_array_like_values(rest_id),
         vec![Value::str("confidential-rest"), Value::str("secret-rest")]
     );
+    // Each argument keeps its label; the list of them has none.
     assert_eq!(
         core.get_register_label(4).expect("rest result label"),
-        &Label::Secret
+        &Label::Public
     );
+    assert_eq!(core.own_property_label(rest_id, "0"), Label::Confidential);
+    assert_eq!(core.own_property_label(rest_id, "1"), Label::Secret);
 }
 
 #[test]
@@ -14547,15 +14556,17 @@ fn composed_promise_owners_rollback_and_drain_exactly_bd_zpn45() {
         let mut core = test_interpreter();
         let first = core.create_promise().expect("first Promise.all input");
         let second = core.create_promise().expect("second Promise.all input");
-        core.write_reg(0, Value::Promise(first.0))
-            .expect("first Promise.all register");
-        core.write_reg(1, Value::Promise(second.0))
-            .expect("second Promise.all register");
+        // Promise.all takes one argument, the iterable.
+        let inputs = core
+            .alloc_array_from_values(&[Value::Promise(first.0), Value::Promise(second.0)])
+            .expect("Promise.all inputs");
+        core.write_reg(0, Value::Object(inputs))
+            .expect("Promise.all register");
         core.sync_estimated_memory_bytes()
             .expect("Promise.all fixture baseline");
         (core, first, second)
     };
-    let combinator_args = RegRange { start: 0, count: 2 };
+    let combinator_args = RegRange { start: 0, count: 1 };
     let mut combinator_probe = combinator_fixture().0;
     let combinator_baseline = combinator_probe.estimated_memory_bytes();
     let combinator_snapshot_bytes = combinator_probe.promise_runtime_memory_bytes();
@@ -15992,7 +16003,13 @@ fn spread_iterator_refusal_restores_target_but_consumes_iterator_bd_kvq09() {
         iterator_state.next_index > 0,
         "iterator consumption and guest next() effects are intentionally not rolled back"
     );
-    assert_eq!(refused_core.estimated_memory_bytes(), baseline);
+    // Which iterator was used up can be seen later, so the run keeps that
+    // label, and its bytes, although the spread was refused.
+    assert_eq!(refused_core.run_label, iterable_label);
+    assert_eq!(
+        refused_core.estimated_memory_bytes(),
+        baseline + InterpreterCore::estimate_label_bytes(&iterable_label)
+    );
     assert_eq!(
         refused_core.estimated_memory_bytes(),
         refused_core.recompute_estimated_memory_bytes()

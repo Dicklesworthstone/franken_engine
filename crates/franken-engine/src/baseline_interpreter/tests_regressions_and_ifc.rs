@@ -873,7 +873,9 @@ mod dynamic_value_label_tests {
                 &Label::Public,
             )
             .unwrap();
-            assert_eq!(core.runtime_property_label(target, &key), expected);
+            // The copy holds the same object, whose bytes keep their own
+            // label. A delegated host call gets the bytes themselves.
+            assert_eq!(core.runtime_property_label(target, &key), Label::Public);
             assert_eq!(
                 core.heap[target.0 as usize].properties.get("payload"),
                 Some(&graph)

@@ -3218,6 +3218,8 @@ const route = "/api/x";"#;
 
     #[test]
     fn namespace_hostcall_annotations_survive_until_capability_contract_lowering() {
+        use crate::ifc_artifacts::Label;
+
         let source = r#"namespace Sampling {
   export function sample(payload: string) {
     const contents = hostcall<"builtin:JsonParse">(payload,);
@@ -3256,11 +3258,12 @@ const route = "/api/x";"#;
         assert!(output.normalized_source.contains("hostcall(payload,)"));
         assert!(output.normalized_source.contains("hostcall()"));
 
-        // An unregistered capability tag fails closed to TopSecret during IR2
-        // flow analysis, rejecting parameter flows into an Internal-clearance
-        // hostcall sink in the same module.
+        // The result of an unregistered capability tag counts as TopSecret. A
+        // flow of it that the analysis cannot decide is recorded and left to
+        // the run (bd-pfen7), where the call of the unknown operation is itself
+        // refused.
         let unregistered = source.replace("\"timer.set\"", "\"clock.now\"");
-        let err = ingest_typescript_to_pipeline_artifacts(
+        let artifacts = ingest_typescript_to_pipeline_artifacts(
             &unregistered,
             &TsNormalizationConfig::default(),
             "namespace_hostcalls_unknown.ts",
@@ -3268,12 +3271,16 @@ const route = "/api/x";"#;
             &ParserOptions::default(),
             TsIngestionProvenance::new("trace", "decision", "policy"),
         )
-        .expect_err("unregistered capability tag must fail closed under IFC");
-        assert_eq!(err.code, TsIngestionErrorCode::LoweringFailed);
+        .expect("a function that is never called refuses nothing");
+        let deferred = &artifacts
+            .lowering_output
+            .ir2_flow_proof_artifact
+            .deferred_flows;
         assert!(
-            err.message.contains("unauthorized flow"),
-            "expected IFC unauthorized-flow refusal, got: {}",
-            err.message
+            deferred.iter().any(|flow| {
+                (&flow.source_label, &flow.sink_clearance) == (&Label::TopSecret, &Label::Internal)
+            }),
+            "{deferred:?}"
         );
     }
 

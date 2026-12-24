@@ -2299,16 +2299,17 @@ mod tests {
     }
 
     #[test]
-    fn array_length_preserves_inherited_owner_shape_provenance() {
+    fn array_length_preserves_the_label_of_an_inherited_length() {
         let mut core = core();
         let owner = core
             .alloc_object_with_properties(&[("length", Value::Int(3))])
             .unwrap();
         let receiver = core.alloc_object_with_prototype(Some(owner)).unwrap();
-        core.join_direct_object_mutation_label(owner, &Label::Secret)
+        core.set_own_property_label(owner, "length", &Label::Secret)
             .unwrap();
-        // The value is public; selection of its owner is the secret input.
-        assert_eq!(core.own_property_label(owner, "length"), Label::Public);
+        // The label of the property, not that of everything in its owner.
+        core.join_direct_object_mutation_label(owner, &Label::TopSecret)
+            .unwrap();
         core.json_observe_label(Label::Public).unwrap();
         assert_eq!(
             core.json_reviver_array_length(None, receiver, Value::Object(receiver))
@@ -2355,13 +2356,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_inherited_length_keeps_shape_label_on_abrupt_exit() {
+    fn invalid_inherited_length_keeps_its_label_on_abrupt_exit() {
         let mut core = core();
         let owner = core
             .alloc_object_with_properties(&[("length", Value::BigInt("1".into()))])
             .unwrap();
         let receiver = core.alloc_object_with_prototype(Some(owner)).unwrap();
-        core.join_direct_object_mutation_label(owner, &Label::Secret)
+        core.set_own_property_label(owner, "length", &Label::Secret)
             .unwrap();
         core.json_observe_label(Label::Public).unwrap();
         assert!(matches!(

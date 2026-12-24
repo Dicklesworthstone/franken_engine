@@ -587,15 +587,14 @@ Function.prototype.bind.call(target);
                         panic!("{name}: profile={v8}, GC={stress:?}, label={label:?}: {error}")
                     });
                     assert_eq!(outcome.value, expected, "{name}: result");
-                    assert_eq!(
-                        outcome.completion_label,
-                        if retains_input_label {
-                            label
-                        } else {
-                            Label::Public
-                        },
-                        "{name}: profile={v8}, GC={stress:?}"
-                    );
+                    // The branch on the input marks the run, which every
+                    // sink checks beside the label of the value.
+                    let (observed, wanted) = if retains_input_label {
+                        (outcome.completion_label.join(core.run_label()), label)
+                    } else {
+                        (outcome.completion_label, Label::Public)
+                    };
+                    assert_eq!(observed, wanted, "{name}: profile={v8}, GC={stress:?}");
                     assert_eq!(
                         core.estimated_memory_bytes(),
                         core.recompute_estimated_memory_bytes(),

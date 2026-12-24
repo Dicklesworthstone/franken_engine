@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_hole_moves_retain_deletion_control_provenance_on_public_aliases() {
+    fn generic_hole_moves_keep_what_decided_the_deletion_with_the_object() {
         for label in [Label::Public, Label::Secret] {
             let mut config = InterpreterConfig::quickjs_defaults();
             config
@@ -426,9 +426,19 @@ mod tests {
             assert_eq!(core.read_reg(0).unwrap(), Value::Object(object));
             assert_eq!(core.get_register_label(0).unwrap(), &Label::Public);
             assert_eq!(core.heap[object.0 as usize].properties.get_index(1), None);
-            // A deleted property has no stored value label. Read its absence
-            // in a fresh operation so only the retained shape provenance can
-            // protect this public alias, without a leftover result label.
+            // A deleted property has no stored value label. The object keeps
+            // the label of what decided the deletion, for whatever reads the
+            // object as a whole.
+            assert_eq!(
+                core.object_mutation_labels
+                    .get(&object)
+                    .cloned()
+                    .unwrap_or(Label::Public),
+                label
+            );
+            // An ordinary read of the missing property does not repeat it: an
+            // answer that a program got from protected data, and that decided a
+            // deletion, has marked the run where the answer was used.
             core.replace_pending_hostcall_result_label(None).unwrap();
             let observed = core
                 .generic_species_scope(|core| {
@@ -439,7 +449,7 @@ mod tests {
                     core.json_parse_context_label()
                 })
                 .unwrap();
-            assert_eq!(observed, label);
+            assert_eq!(observed, Label::Public);
             assert_eq!(core.json_parse_temporary_bytes, 0);
             assert_eq!(
                 core.estimated_memory_bytes(),
@@ -1050,11 +1060,10 @@ mod tests {
             None,
         )
         .unwrap();
-        // Existing Public element at "0" moves to "2" before argument writes;
-        // writing Secret(5) at "0" establishes the monotone species-scope floor
-        // for subsequent writes in the same unshift call ("1").
+        // The Public element at "0" moves to "2" with its label, and each
+        // argument labels only its own place (bd-4ypkd).
         assert_eq!(core.own_property_label(unshift_arr, "0"), Label::Secret);
-        assert_eq!(core.own_property_label(unshift_arr, "1"), Label::Secret);
+        assert_eq!(core.own_property_label(unshift_arr, "1"), Label::Public);
         assert_eq!(core.own_property_label(unshift_arr, "2"), Label::Public);
 
         core.replace_pending_hostcall_result_label(None).unwrap();
@@ -1118,9 +1127,11 @@ mod tests {
         };
         assert_eq!(core.own_property_label(sliced, "0"), Label::Public);
         assert_eq!(core.own_property_label(sliced, "1"), Label::Secret);
+        // The new list is no more than where its elements are.
         assert_eq!(
-            core.take_pending_hostcall_result_label(),
-            Some(Label::Secret)
+            core.take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public),
+            Label::Public
         );
 
         let public_head = core.alloc_array_from_values(&[Value::Int(1)]).unwrap();
@@ -1146,14 +1157,12 @@ mod tests {
             core.own_property_label(concat_out, "1"),
             Label::Confidential
         );
-        assert_eq!(
-            core.own_property_label(concat_out, "2"),
-            Label::Confidential
-        );
+        assert_eq!(core.own_property_label(concat_out, "2"), Label::Public);
         assert_eq!(core.own_property_label(concat_out, "3"), Label::Secret);
         assert_eq!(
-            core.take_pending_hostcall_result_label(),
-            Some(Label::Secret)
+            core.take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public),
+            Label::Public
         );
 
         let rev_src = core
@@ -1177,8 +1186,9 @@ mod tests {
         assert_eq!(core.own_property_label(rev, "0"), Label::Public);
         assert_eq!(core.own_property_label(rev, "1"), Label::Secret);
         assert_eq!(
-            core.take_pending_hostcall_result_label(),
-            Some(Label::Secret)
+            core.take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public),
+            Label::Public
         );
 
         core.replace_pending_hostcall_result_label(None).unwrap();
@@ -1227,8 +1237,9 @@ mod tests {
         );
         assert_eq!(core.own_property_label(spliced_copy, "2"), Label::Secret);
         assert_eq!(
-            core.take_pending_hostcall_result_label(),
-            Some(Label::Secret)
+            core.take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public),
+            Label::Public
         );
         assert_eq!(core.json_parse_temporary_bytes, 0);
         assert_eq!(

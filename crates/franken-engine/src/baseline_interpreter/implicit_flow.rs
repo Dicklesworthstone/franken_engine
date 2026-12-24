@@ -1181,6 +1181,12 @@ fn shaping_key(key: &str) -> bool {
 }
 
 impl InterpreterCore {
+    /// The join of every label that has steered this run (see the module
+    /// documentation). Each sink checks it beside the label of its operands.
+    pub fn run_label(&self) -> &Label {
+        &self.run_label
+    }
+
     /// Record that data with this label steered the run.
     pub(super) fn raise_run_label(&mut self, label: &Label) -> Result<(), InterpreterError> {
         if *label <= self.run_label {

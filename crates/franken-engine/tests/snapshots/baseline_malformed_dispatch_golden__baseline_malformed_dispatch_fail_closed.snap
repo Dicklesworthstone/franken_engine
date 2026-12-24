@@ -6,7 +6,7 @@ expression: actual
   "coverage_gap": "baseline_interpreter malformed dispatch inputs",
   "binding_kind_error": {
     "kind": "type_error",
-    "expected": "binding kind 0..=4",
+    "expected": "binding kind 0..=5",
     "got": "kind 99"
   },
   "split_pair_index_of": {

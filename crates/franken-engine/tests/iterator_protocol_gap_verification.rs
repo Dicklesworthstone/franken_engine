@@ -9,11 +9,11 @@ use frankenengine_engine::HybridRouter;
 fn verify_custom_iterator_support() {
     let mut engine = HybridRouter::default();
 
-    // Test 1: Basic custom iterator through the runtime's @@iterator key.
+    // Test 1: Basic custom iterator.
     let custom_iterator_code = r#"
         let count = 0;
         let customIterable = {
-            "@@iterator": function() {
+            [Symbol.iterator]: function() {
                 return {
                     next: function() {
                         if (count < 3) {
@@ -87,7 +87,7 @@ fn verify_iterator_return_cleanup() {
         let cleanupCalled = false;
         let count = 0;
         let customIterable = {
-            "@@iterator": function() {
+            [Symbol.iterator]: function() {
                 return {
                     next: function() {
                         if (count < 10) {
@@ -110,19 +110,11 @@ fn verify_iterator_return_cleanup() {
         cleanupCalled;
     "#;
 
-    let result = engine.eval(cleanup_code);
-    match result {
-        Ok(outcome) => {
-            println!("✅ Iterator cleanup test PASSED: {}", outcome.value);
-            if outcome.value == "true" {
-                println!("✅ Iterator.return() properly called on early exit");
-            } else {
-                println!("⚠️  Iterator.return() NOT called - spec violation but not critical");
-            }
-        }
-        Err(e) => {
-            println!("❌ Iterator cleanup FAILED: {}", e);
-            // This is expected if Symbol.iterator isn't supported
-        }
-    }
+    let outcome = engine
+        .eval(cleanup_code)
+        .expect("a loop left early completes");
+    assert_eq!(
+        outcome.value, "true",
+        "leaving the loop calls Iterator.return()"
+    );
 }

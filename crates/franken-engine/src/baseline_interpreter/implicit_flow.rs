@@ -1917,11 +1917,97 @@ impl InterpreterCore {
             }
             _ if result == CallbackResult::Copied => false,
             Running::Unknown => false,
+            Running::HostCall(tag) if tag.starts_with("builtin:DestructureIterator") => {
+                match module.instructions.get(self.ip) {
+                    Some(Ir3Instruction::HostCall { args, .. }) => self.finds_methods_inside(
+                        (0..args.count).filter_map(|offset| args.start.checked_add(offset)),
+                    )?,
+                    _ => true,
+                }
+            }
             Running::Builtin(_) => !self.is_direct_argument(module, entered)?,
             Running::HostCall(_) => !self.is_direct_argument(module, entered)?,
-            Running::Operator(instruction) => self.operator_looks_inside(instruction)?,
+            Running::Operator(instruction) => self.operator_enters_inside(instruction)?,
         };
         self.raise_for_operands(module, found_inside)
+    }
+
+    /// Whether the guest code that an operator enters comes from what its
+    /// operands hold. Iterating or converting an ordinary object runs methods
+    /// that a lookup on the object itself finds, and the label of that lookup
+    /// is pending by then. What else the object holds does not count.
+    fn operator_enters_inside(
+        &self,
+        instruction: &Ir3Instruction,
+    ) -> Result<bool, InterpreterError> {
+        use Ir3Instruction as I;
+        let (registers, parts) = match *instruction {
+            I::Add { lhs, rhs, .. }
+            | I::Sub { lhs, rhs, .. }
+            | I::Mul { lhs, rhs, .. }
+            | I::Div { lhs, rhs, .. }
+            | I::Mod { lhs, rhs, .. }
+            | I::Exp { lhs, rhs, .. }
+            | I::Lt { lhs, rhs, .. }
+            | I::Lte { lhs, rhs, .. }
+            | I::Gt { lhs, rhs, .. }
+            | I::Gte { lhs, rhs, .. }
+            | I::Eq { lhs, rhs, .. }
+            | I::NotEq { lhs, rhs, .. }
+            | I::BitAnd { lhs, rhs, .. }
+            | I::BitOr { lhs, rhs, .. }
+            | I::BitXor { lhs, rhs, .. }
+            | I::Shl { lhs, rhs, .. }
+            | I::Shr { lhs, rhs, .. }
+            | I::Ushr { lhs, rhs, .. } => ([Some(lhs), Some(rhs)], None),
+            I::UnaryNeg { src, .. }
+            | I::UnaryPlus { src, .. }
+            | I::BitNot { src, .. }
+            | I::Inc { src, .. }
+            | I::Dec { src, .. }
+            | I::ForOfInit { src, .. }
+            | I::SpreadIntoArray { iterable: src, .. }
+            | I::ForOfNext { iterator: src, .. }
+            | I::IteratorClose { iterator: src, .. } => ([Some(src), None], None),
+            I::TemplateLiteral { parts, .. } => ([None, None], Some(parts)),
+            _ => return self.operator_looks_inside(instruction),
+        };
+        let parts = parts
+            .into_iter()
+            .flat_map(|parts| (0..parts.count).filter_map(move |at| parts.start.checked_add(at)));
+        self.finds_methods_inside(registers.into_iter().flatten().chain(parts))
+    }
+
+    /// Whether iterating or converting one of these values looks further than
+    /// for a method of the value itself: a list converts its elements, and a
+    /// Proxy asks its handler. An iterator stands for the object it steps.
+    fn finds_methods_inside(
+        &self,
+        registers: impl Iterator<Item = Reg>,
+    ) -> Result<bool, InterpreterError> {
+        for register in registers {
+            let mut value = self.read_reg_ref(register)?;
+            if let Value::Iterator(handle) = value
+                && let Some(RuntimeIteratorState::ForOf(state)) =
+                    self.iterators.get(*handle as usize)
+                && let Some(stepped) = &state.iterator_receiver
+            {
+                value = stepped;
+            }
+            let inside = match value {
+                Value::Object(id) => {
+                    self.heap
+                        .get(id.0 as usize)
+                        .is_some_and(|object| object.is_array)
+                        || self.is_proxy(value)?
+                }
+                other => other.is_object_like(),
+            };
+            if inside {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the program itself is emitting an event, so that its listeners

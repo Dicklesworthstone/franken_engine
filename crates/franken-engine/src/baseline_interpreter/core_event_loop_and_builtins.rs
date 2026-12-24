@@ -3317,6 +3317,22 @@ impl InterpreterCore {
         Ok(base)
     }
 
+    /// The label that every entry of an argument list has beside its own: that
+    /// of the bytes, if the list is a view of a buffer.
+    pub(super) fn join_list_storage_label(
+        &self,
+        base: Label,
+        list: &Value,
+    ) -> Result<Label, InterpreterError> {
+        match list {
+            Value::Object(id) => match self.binary_storage_label_ref(*id) {
+                Some(bytes) => self.join_owned_label_with_temporary_budget(base, bytes),
+                None => Ok(base),
+            },
+            _ => Ok(base),
+        }
+    }
+
     /// bd-suwvw: true when every pending macrotask is a timer whose handle was
     /// unref'd (or that was already cancelled) — the idle drain exits instead
     /// of firing them, matching Node's "unref'd timers don't keep the event
@@ -10366,11 +10382,45 @@ impl InterpreterCore {
     /// runs). They were read as array elements, so a String object entry or
     /// an accessor entry gave undefined, and an object key read
     /// "[object Object]".
-    pub(super) fn set_object_from_entry_pair(
+    ///
+    /// The new property has the label of its value. That of the key, which
+    /// says which properties there are, joins `chosen`, the label of the entry
+    /// itself. All of them are pending if this fails.
+    fn set_object_from_entry_pair(
         &mut self,
         module: Option<&Ir3Module>,
         target_id: ObjectId,
         entry: Value,
+        chosen: &mut Label,
+    ) -> Result<(), InterpreterError> {
+        let mut value_label = Label::Public;
+        let outcome =
+            self.define_from_entry_pair(module, target_id, entry, chosen, &mut value_label);
+        if outcome.is_err() {
+            let observed = chosen.join(&value_label);
+            if observed != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(observed))?;
+            }
+        }
+        outcome
+    }
+
+    /// Make `label` the pending one, unless it says nothing.
+    fn replace_pending_with_labelled(&mut self, label: &Label) -> Result<(), InterpreterError> {
+        self.clear_pending_hostcall_result_label();
+        if *label != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(label.clone()))?;
+        }
+        Ok(())
+    }
+
+    fn define_from_entry_pair(
+        &mut self,
+        module: Option<&Ir3Module>,
+        target_id: ObjectId,
+        entry: Value,
+        chosen: &mut Label,
+        value_label: &mut Label,
     ) -> Result<(), InterpreterError> {
         if !entry.is_object_like() {
             return Err(InterpreterError::TypeError {
@@ -10381,44 +10431,41 @@ impl InterpreterCore {
                 ),
             });
         }
-        let mut entry_label = match &entry {
-            Value::Object(entry_id) => self
-                .binary_storage_label_ref(*entry_id)
-                .cloned()
-                .unwrap_or(Label::Public),
-            _ => Label::Public,
-        };
-        // Preserve descriptor and callback provenance before the next
-        // Get or key conversion can replace the pending result carrier.
+        if let Value::Object(entry_id) = &entry
+            && let Some(bytes) = self.binary_storage_label_ref(*entry_id)
+        {
+            *chosen = chosen.join(bytes);
+        }
+        // What chose the entry and its key stays pending while they are read:
+        // a getter or a conversion may run only because of it.
+        self.replace_pending_with_labelled(chosen)?;
         let key_value = self.iterator_protocol_value_property(
             module,
             entry.clone(),
             &RuntimePropertyKey::String(JsString::from("0")),
         )?;
-        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-            entry_label = entry_label.join(label);
-        }
+        self.observe_collection_seed_label(chosen);
+        self.replace_pending_with_labelled(chosen)?;
         let value = self.iterator_protocol_value_property(
             module,
             entry,
             &RuntimePropertyKey::String(JsString::from("1")),
         )?;
-        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-            entry_label = entry_label.join(label);
-        }
+        self.observe_collection_seed_label(value_label);
+        self.replace_pending_with_labelled(chosen)?;
         let key_value = match module {
             Some(module) => self.property_key_primitive(module, key_value)?,
             None => key_value,
         };
-        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-            entry_label = entry_label.join(label);
-        }
-        self.observe_scoped_callback_result()?;
-        if entry_label != Label::Public {
-            self.join_into_pending_hostcall_result_label(Some(entry_label))?;
-        }
+        self.observe_collection_seed_label(chosen);
         let key = self.executable_property_key_from_value(&key_value);
-        self.set_object_runtime_property(target_id, key, value)
+        self.set_object_runtime_property(target_id, key.clone(), value)?;
+        // An earlier entry may have had the same key.
+        self.set_own_runtime_property_label(target_id, &key, value_label)?;
+        if *value_label != Label::Public {
+            self.join_object_mutation_label(target_id, value_label)?;
+        }
+        Ok(())
     }
 
     pub(super) fn object_from_entries_value(
@@ -10472,20 +10519,24 @@ impl InterpreterCore {
             // much native work without growing the output or executing guest
             // instructions. Meter each step, including cancellation checks.
             self.json_charge_work()?;
-            let Some(entry) = self.advance_for_of_iterator(module, iterator.clone())? else {
-                break;
+            let step = self
+                .outside_observation(|core| core.advance_for_of_iterator(module, iterator.clone()));
+            self.observe_collection_seed_label(&mut observed_label);
+            let entry = match step {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(error) => {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                    return Err(error);
+                }
             };
-            if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-                observed_label = observed_label.join(label);
-            }
-            self.observe_scoped_callback_result()?;
             // IfAbruptCloseIterator: a bad entry, a throwing getter or key
             // conversion closes the iterator (its error wins over return's).
-            if let Err(error) = self.set_object_from_entry_pair(module, target_id, entry) {
+            let added = self.outside_observation(|core| {
+                core.set_object_from_entry_pair(module, target_id, entry, &mut observed_label)
+            });
+            if let Err(error) = added {
                 return self.array_from_close_after_error(module, iterator, error);
-            }
-            if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-                observed_label = observed_label.join(label);
             }
         }
         if let Some(label) = self.pending_hostcall_result_label.as_ref() {
@@ -15597,7 +15648,7 @@ impl InterpreterCore {
                 let source_label = if args.count <= 1 {
                     Label::Public
                 } else if to_guest {
-                    self.join_value_intrinsic_ifc_label(self.join_arg_range_label(list)?, &source)?
+                    self.join_list_storage_label(self.join_arg_range_label(list)?, &source)?
                 } else {
                     self.join_arg_range_with_object_mutation_label(list)?
                 };
@@ -17725,6 +17776,11 @@ impl InterpreterCore {
             // no second attacker-sized String allocation is needed.
             argument_label
         };
+        let callback_context_label = if matches!(callee, Value::BuiltinFunction(_)) {
+            callback_context_label
+        } else {
+            Self::context_of_guest_code(callback_context_label)
+        };
         self.apply_memory_component_delta(
             0,
             transient_execution_bytes.saturating_add(remaining_label_transport_bytes),
@@ -18371,6 +18427,11 @@ impl InterpreterCore {
         if let Some(label) = native_error_label {
             self.join_into_pending_hostcall_result_label(Some(label))?;
         }
+        if run.is_ok() {
+            // The result carries its label. What the callee read last says
+            // nothing to its caller, as after an isolated call.
+            self.clear_pending_hostcall_result_label();
+        }
         run
     }
 
@@ -18578,6 +18639,8 @@ impl InterpreterCore {
             self.pending_finally_entry = None;
             self.current_module_specifier = Some(constructor_module_specifier);
             self.active_generated_function_artifact = constructor_generated_artifact;
+            self.active_inline_callback_context_label =
+                Self::context_of_guest_code(self.active_inline_callback_context_label.take());
             if let Some(artifact_label) = self.active_generated_artifact_source_label() {
                 self.active_inline_callback_context_label =
                     match self.active_inline_callback_context_label.take() {

@@ -8219,6 +8219,50 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Label the element that a spread has just appended, and note the highest
+    /// of these labels in `held`.
+    fn label_spread_element(
+        &mut self,
+        array: ObjectId,
+        index: u32,
+        label: Label,
+        held: &mut Option<Label>,
+    ) -> Result<(), InterpreterError> {
+        if label == Label::Public {
+            return Ok(());
+        }
+        let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+        self.set_own_runtime_property_label(array, &key, &label)?;
+        if held.as_ref().is_none_or(|held| label > *held) {
+            *held = Some(label);
+        }
+        Ok(())
+    }
+
+    /// Append what `iterator` still hands over. Each element gets the label
+    /// that its step reported, so the next step does not count it. The first
+    /// one counts what the set-up reported, for example about the choice of
+    /// `next`. What the last one reported, which says that there is no more,
+    /// stays pending.
+    fn spread_iterator_steps(
+        &mut self,
+        module: &Ir3Module,
+        array: ObjectId,
+        iterator: Value,
+        next_index: &mut u32,
+        held: &mut Option<Label>,
+    ) -> Result<(), InterpreterError> {
+        while let Some(value) = self.advance_for_of_iterator(Some(module), iterator.clone())? {
+            let reported = self.take_pending_hostcall_result_label();
+            let index = *next_index;
+            self.append_spread_array_element(array, next_index, value)?;
+            if let Some(label) = reported {
+                self.label_spread_element(array, index, label, held)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Apply an IR array spread as one target-array/register-label transaction.
     ///
     /// Element writes and the final `length` update are individually fallible,
@@ -8242,29 +8286,23 @@ impl InterpreterCore {
         };
         let heap_index = array_id.0 as usize;
         let actual_array_register = self.register_base + array as usize;
-        // Each element of a plain array keeps its own label, as in `map`.
-        // What another iterable or an array with its own iterator holds can
-        // decide which values come and how many, so it labels the spread
-        // array itself.
+        // Each element keeps its own label, as in `map`: that of an array's
+        // element or the one that the step of an iterator reported. What a
+        // collection holds labels the spread array itself.
         let source_contents = match &iterable_value {
-            Value::Object(id)
-                if *id != array_id
-                    && self
-                        .heap
-                        .get(id.0 as usize)
-                        .is_some_and(|object| object.is_array) =>
-            {
-                match self.object_mutation_labels.get(id) {
-                    Some(label) => {
-                        self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
-                        Some(label.clone())
-                    }
-                    None => None,
+            Value::Object(id) if *id != array_id => match self.object_mutation_labels.get(id) {
+                Some(label) => {
+                    self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
+                    Some(label.clone())
                 }
-            }
+                None => None,
+            },
             _ => None,
         };
         let mut elements_labelled = false;
+        // The array is an operand of this instruction: entering an iterator's
+        // code counts what it holds. So it gets its label after the last step.
+        let mut held: Option<Label> = None;
 
         let (array_snapshot, mut final_label, previous_label_bytes, transaction_temporary_bytes) = {
             let Some(array_object) = self.heap.get(heap_index) else {
@@ -8403,7 +8441,6 @@ impl InterpreterCore {
                         // What the lookup of the iterator reported is in
                         // `dynamic_label` by now.
                         self.clear_pending_hostcall_result_label();
-                        let mut held: Option<Label> = None;
                         let mut index = 0u32;
                         loop {
                             // Spreading an array into itself must consume the
@@ -8453,15 +8490,12 @@ impl InterpreterCore {
                                     Some(read) => own.join(read),
                                     None => own,
                                 };
-                                if label != Label::Public {
-                                    let key = RuntimePropertyKey::String(JsString::from(
-                                        target_index.to_string(),
-                                    ));
-                                    self.set_own_runtime_property_label(array_id, &key, &label)?;
-                                    if held.as_ref().is_none_or(|held| label > *held) {
-                                        held = Some(label);
-                                    }
-                                }
+                                self.label_spread_element(
+                                    array_id,
+                                    target_index,
+                                    label,
+                                    &mut held,
+                                )?;
                             }
                             index = index.checked_add(1).ok_or_else(|| {
                                 InterpreterError::RangeError {
@@ -8469,9 +8503,6 @@ impl InterpreterCore {
                                         .to_string(),
                                 }
                             })?;
-                        }
-                        if let Some(held) = held {
-                            self.join_object_mutation_label(array_id, &held)?;
                         }
                     } else {
                         let iterator_value = self.invoke_inline_method_call(
@@ -8488,12 +8519,14 @@ impl InterpreterCore {
                             init,
                             IterationKind::ArraySpread,
                         )?;
-                        while let Some(value) =
-                            self.advance_for_of_iterator(Some(module), iterator.clone())?
-                        {
-                            observe_pending(self, &mut dynamic_label)?;
-                            self.append_spread_array_element(array_id, &mut next_index, value)?;
-                        }
+                        elements_labelled = iterable_id != array_id;
+                        self.spread_iterator_steps(
+                            module,
+                            array_id,
+                            iterator,
+                            &mut next_index,
+                            &mut held,
+                        )?;
                         observe_pending(self, &mut dynamic_label)?;
                     }
                 }
@@ -8511,12 +8544,13 @@ impl InterpreterCore {
                     // earlier elements gave the array.
                     let chosen = self.clone_register_label_with_temporary_budget(iterable)?;
                     self.raise_run_label(&chosen)?;
-                    while let Some(value) =
-                        self.advance_for_of_iterator(Some(module), Value::Iterator(handle))?
-                    {
-                        observe_pending(self, &mut dynamic_label)?;
-                        self.append_spread_array_element(array_id, &mut next_index, value)?;
-                    }
+                    self.spread_iterator_steps(
+                        module,
+                        array_id,
+                        Value::Iterator(handle),
+                        &mut next_index,
+                        &mut held,
+                    )?;
                     observe_pending(self, &mut dynamic_label)?;
                 }
                 // `[...g()]`, `[...Child]`, `[...callable]`: generators,
@@ -8530,12 +8564,13 @@ impl InterpreterCore {
                     observe_pending(self, &mut dynamic_label)?;
                     let iterator =
                         self.init_iterator_from_state(iterable, init, IterationKind::ArraySpread)?;
-                    while let Some(value) =
-                        self.advance_for_of_iterator(Some(module), iterator.clone())?
-                    {
-                        observe_pending(self, &mut dynamic_label)?;
-                        self.append_spread_array_element(array_id, &mut next_index, value)?;
-                    }
+                    self.spread_iterator_steps(
+                        module,
+                        array_id,
+                        iterator,
+                        &mut next_index,
+                        &mut held,
+                    )?;
                     observe_pending(self, &mut dynamic_label)?;
                 }
                 other => {
@@ -8544,6 +8579,9 @@ impl InterpreterCore {
                         got: other.type_name().to_string(),
                     });
                 }
+            }
+            if let Some(held) = &held {
+                self.join_object_mutation_label(array_id, held)?;
             }
             self.set_object_property(
                 array_id,

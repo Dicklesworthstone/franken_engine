@@ -925,6 +925,14 @@ impl InterpreterCore {
         Ok(value)
     }
 
+    /// The context of guest code that native code enters while it observes.
+    /// A protected label that was observed goes on to all the guest writes.
+    /// Nothing else does: guest code labels each value it reads itself, so a
+    /// property it only looks at must not label its result.
+    pub(super) fn context_of_guest_code(observed: Option<Label>) -> Option<Label> {
+        observed.filter(|label| *label != Label::Public)
+    }
+
     /// Run `call` outside the current observation context, whose label stays
     /// charged and is back afterwards. `call` must label what it passes on.
     pub(super) fn outside_observation<T>(
@@ -999,7 +1007,7 @@ impl InterpreterCore {
             let entry_label = self.json_parse_context_label()?;
             let source_label = if to_guest {
                 self.raise_run_label(&entry_label)?;
-                self.join_value_intrinsic_ifc_label(entry_label.clone(), &source)?
+                self.join_list_storage_label(entry_label.clone(), &source)?
             } else {
                 // Do not use the legacy recursive argument-provenance scan before
                 // the native work/memory guards have had a chance to run.

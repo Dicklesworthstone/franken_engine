@@ -11685,9 +11685,17 @@ impl InterpreterCore {
         }
 
         let result = if native_next {
-            let value = self.advance_for_of_iterator(Some(module), Value::Iterator(handle))?;
-            let done = value.is_none();
-            self.generator_result_object(value.unwrap_or(Value::Undefined), done)?
+            match self.advance_for_of_iterator(Some(module), Value::Iterator(handle))? {
+                // The label of an element is on `value`, as after a `yield`.
+                Some(value) => {
+                    let element = self
+                        .take_pending_hostcall_result_label()
+                        .unwrap_or(Label::Public);
+                    self.replace_pending_hostcall_result_label(Some(label.clone()))?;
+                    self.generator_result_object_labeled(value, &element, false)?
+                }
+                None => self.generator_result_object(Value::Undefined, true)?,
+            }
         } else {
             let lookup_label = label.join(
                 self.pending_hostcall_result_label

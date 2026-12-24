@@ -2627,6 +2627,16 @@ impl InterpreterCore {
         self.optional_callable_runtime_property(module, object_id, &iterator_key, receiver)
     }
 
+    /// What the lookup of an iterator method reported, as the context of the
+    /// call. A Public label says nothing, and a context would count each value
+    /// that the method reads for all it returns.
+    fn lookup_context(&mut self) -> Option<Label> {
+        if self.pending_hostcall_result_label == Some(Label::Public) {
+            self.clear_pending_hostcall_result_label();
+        }
+        self.pending_hostcall_result_label.clone()
+    }
+
     pub(super) fn prepare_custom_for_of_state(
         &mut self,
         module: &Ir3Module,
@@ -2646,7 +2656,7 @@ impl InterpreterCore {
             return Ok(None);
         };
 
-        let lookup_label = self.pending_hostcall_result_label.clone();
+        let lookup_label = self.lookup_context();
         // bd-9vouw.70: the intrinsic Array.prototype[Symbol.iterator] is not
         // called when %ArrayIteratorPrototype%.next is also unmodified. Its
         // ArrayIterator would never be visible to guest code, and its `next`
@@ -3439,7 +3449,7 @@ impl InterpreterCore {
             expected: "module-backed iterator.next dispatch".to_string(),
             got: "missing module context".to_string(),
         })?;
-        let lookup_label = self.pending_hostcall_result_label.clone();
+        let lookup_label = self.lookup_context();
         let (result, callback_label) = self.invoke_inline_method_call_with_argument_label(
             Some(module),
             next_method,

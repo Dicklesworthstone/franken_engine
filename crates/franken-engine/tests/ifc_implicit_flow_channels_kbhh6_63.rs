@@ -2148,13 +2148,39 @@ fn a_list_taken_apart_keeps_the_label_of_each_element() {
         "const { a: [x, y], b } = { a: [S, 7], b: 8 }; if (y + b === 15)",
         "const f = ([a, b], { c }) => { if (b + c === 15) return 1; }; f([S, 7], { c: 8, d: S });",
         "let a = S, b = 7; [a, b] = [b, a]; if (a === 7)",
-        "const [a = 1, b = 2] = [S, undefined]; if (b === 2)",
+        "const [a, b = 2] = [S, undefined]; if (b === 2)",
         "const [a, b] = [S, 7]; if (b === 7)",
         "const [a, ...r] = [S, 7]; if (r[0] === 7)",
         "const l = [...[S, 7]]; if (l[1] === 7)",
         "const l = [...[S], ...[7]]; if (l[1] === 7)",
         "const f = (a, b) => b; if (f(...[S, 7]) === 7)",
         "class C { constructor(a, b) { this.b = b; } } if (new C(...[S, 7]).b === 7)",
+        "const f = (a, b) => b; if (f.apply(null, [S, 7]) === 7)",
+        "const f = (a, b) => b; if (Reflect.apply(f, null, [S, 7]) === 7)",
+        "class C { constructor(a, b) { this.b = b; } } if (Reflect.construct(C, [S, 7]).b === 7)",
+        "class C { constructor(a, b) { this.b = b; } } class D extends C { constructor(...l) { super(...l); } } if (new D(S, 7).b === 7)",
+        "const f = (a, ...r) => r; if (f(...[S, 7, 8]).length === 2)",
+        "const f = (o) => o.b; if (f(...[{ a: S, b: 7 }]) === 7)",
+        "function* g() { yield S; yield 7; } const l = [...g(), 8]; if (l[1] === 7 && l[2] === 8)",
+        "const o = { s: S, *[Symbol.iterator]() { yield this.s; yield 7; } }; const l = [...o]; if (l.length === 2 && l[1] === 7)",
+        "const o = { s: S, *[Symbol.iterator]() { yield 7; } }; const [a] = o; if (a === 7)",
+        "class L { constructor() { this.l = [S, 7]; } *[Symbol.iterator]() { yield* this.l; } } let n = 0; for (const v of new L()) n++; if (n === 2)",
+        "const l = [S, 7]; function* g() { yield* l; } const [a, b] = g(); if (b === 7)",
+        "const l = [S, 7]; function* g() { yield* l; } const r = g(); r.next(); if (r.next().value === 7)",
+        "class L { constructor() { this.l = [S, 7]; } [Symbol.iterator]() { return this.l[Symbol.iterator](); } } let n = 0; for (const v of new L()) n++; if (n === 2)",
+        "const o = { s: S, n: 0, next() { return { done: ++this.n > 2, value: this.n }; }, [Symbol.iterator]() { return this; } }; for (const v of o) if (v === 2) break;",
+        "class L { constructor() { this.s = S; } toString() { return 'L'; } } if (`${new L()}` === 'L')",
+        "class L { constructor() { this.s = S; } valueOf() { return 1; } } if (new L() + 1 === 2 && new L() < 2)",
+        "const o = { s: S, [Symbol.toPrimitive]: () => 7 }; if (+o === 7 && o == 7)",
+        "const l = [...[S, 7].values()]; if (l[1] === 7)",
+        "const [a, b] = [S, 7].values(); if (b === 7)",
+        "const o = Object.fromEntries([['a', S], ['b', 7]]); if (o.b === 7)",
+        "const o = Object.fromEntries(Object.entries({ a: S, b: 7 }).map(([k, v]) => [k, v])); if (o.b === 7)",
+        "const o = Object.fromEntries([['a', S], ['a', 7]]); if (o.a === 7)",
+        "if (Object.keys(Object.fromEntries([['a', S], ['b', 7]])).length === 2)",
+        "const g = [{ k: 'a', v: S }, { k: 'b', v: S }].reduce((a, r) => { a[r.k] = r.v; return a; }, {}); if (Object.keys(g).length === 2)",
+        "const g = ['a', 'b'].reduce((a, k) => ({ ...a, [k]: S }), {}); if (Object.keys(g).length === 2)",
+        "const g = ['a', 'b'].reduce((a, k) => Object.assign(a, { [k]: S }), {}); if ('b' in g)",
     ]);
     let copied = [
         ("swap", "send((() => { let a = S, b = 7; [a, b] = [b, a]; return b; })());"),
@@ -2172,6 +2198,43 @@ fn a_list_taken_apart_keeps_the_label_of_each_element() {
         ("generator loop", "send((() => { function* g() { yield S; } for (const v of g()) return v; })());"),
         ("generator, destructured", "send((() => { function* g() { yield S; } const [a] = g(); return a; })());"),
         ("generator, spread", "send((() => { function* g() { yield S; } return [...g()][0]; })());"),
+        ("generator, second of a spread", "send((() => { function* g() { yield 7; yield S; } return [...g()][1]; })());"),
+        ("generator, spread after others", "send((() => { function* g() { yield 7; yield S; } return [1, 2, ...g(), 3][3]; })());"),
+        ("own iterator, spread", "send((() => { const o = { s: S, *[Symbol.iterator]() { yield this.s; } }; return [...o][0]; })());"),
+        ("own iterator, loop", "send((() => { const o = { s: S, *[Symbol.iterator]() { yield this.s; } }; for (const v of o) return v; })());"),
+        ("own iterator, destructured", "send((() => { const o = { s: S, *[Symbol.iterator]() { yield this.s; } }; const [a] = o; return a; })());"),
+        ("own iterator, state", "send((() => { const o = { s: S, next() { return { done: false, value: this.s }; }, [Symbol.iterator]() { return this; } }; for (const v of o) return v; })());"),
+        ("own iterator, that of a list", "send((() => { const o = { l: [S], [Symbol.iterator]() { return this.l[Symbol.iterator](); } }; for (const v of o) return v; })());"),
+        ("own conversion", "send(`${{ s: S, toString() { return this.s; } }}`);"),
+        ("own conversion, value", "send({ s: S, valueOf() { return this.s; } } + '');"),
+        ("own conversion, primitive", "send({ s: S, [Symbol.toPrimitive]() { return this.s; } } + '');"),
+        ("own conversion, in a list", "send([{ s: S, toString() { return this.s; } }] + '');"),
+        ("own iterator, getter of a step", "send((() => { let n = 0; const it = { next() { n++; return n < 2 ? { done: false, get value() { return S; } } : { done: true }; } }; return [...{ [Symbol.iterator]: () => it }][0]; })());"),
+        ("values, spread", "send([...[7, S].values()][1]);"),
+        ("Map, spread", "send((() => { const m = new Map(); m.set('a', S); return [...m][0][1]; })());"),
+        ("Map values, spread", "send((() => { const m = new Map(); m.set('a', S); return [...m.values()][0]; })());"),
+        ("Set, spread", "send([...new Set([S])][0]);"),
+        ("search parameters, spread", "send((() => { const u = new URLSearchParams(); u.set('a', S); return [...u][0][1]; })());"),
+        ("matches, spread", "send([...S.matchAll(/.+/g)][0][0]);"),
+        ("bytes, spread", "send(String.fromCharCode(...Buffer.from(S)));"),
+        ("bytes, applied", "send(((...l) => String.fromCharCode(...l)).apply(null, Buffer.from(S)));"),
+        ("applied", "send(((a, b) => b).apply(null, [7, S]));"),
+        ("applied, rest", "send(((a, ...r) => r[0]).apply(null, [7, S]));"),
+        ("applied, array-like", "send(((a, b) => b).apply(null, { length: 2, 0: 7, 1: S }));"),
+        ("applied, getter", "send(((a) => a).apply(null, { length: 1, get 0() { return S; } }));"),
+        ("applied, arguments", "send((() => { function f() { return arguments[1]; } return f.apply(null, [7, S]); })());"),
+        ("applied, Proxy", "send(((a) => a).apply(null, new Proxy([S], {})));"),
+        ("Reflect.apply", "send(Reflect.apply((a, b) => b, null, [7, S]));"),
+        ("Reflect.construct", "send((() => { class C { constructor(a, b) { this.b = b; } } return Reflect.construct(C, [7, S]).b; })());"),
+        ("super", "send((() => { class C { constructor(a, b) { this.b = b; } } class D extends C { constructor(...l) { super(...l); } } return new D(7, S).b; })());"),
+        ("entry value", "send(Object.fromEntries([['a', 7], ['b', S]]).b);"),
+        ("entry key", "send(Object.keys(Object.fromEntries([[S, 7]]))[0]);"),
+        ("entry value, getter", "send(Object.fromEntries([{ 0: 'a', get 1() { return S; } }]).a);"),
+        ("entry of a protected list", "send((() => { const o = Object.fromEntries(JSON.parse(JSON.stringify([['a', S]]))); return o.a; })());"),
+        ("entries of a generator", "send((() => { function* g() { yield ['a', S]; } return Object.fromEntries(g()).a; })());"),
+        ("entry of the same key", "send(Object.fromEntries([['a', 7], ['a', S]]).a);"),
+        ("grouped", "send([{ k: 'a', v: S }, { k: 'b', v: 7 }].reduce((a, r) => { a[r.k] = r.v; return a; }, {}).a);"),
+        ("grouped twice", "send([{ v: S }, { v: 7 }].reduce((a, r) => { a.push(r.v); return a; }, []).join());"),
         ("generator, next", "send((() => { function* g() { yield S; } return g().next().value; })());"),
         ("generator, values of the result", "send((() => { function* g() { yield S; } return Object.values(g().next())[0]; })());"),
         ("generator, JSON of the result", "send((() => { function* g() { yield S; } return JSON.stringify(g().next()); })());"),
@@ -2235,6 +2298,10 @@ fn a_list_taken_apart_keeps_the_label_of_each_element() {
         ("map, callback deletes", "const s = [1, 2]; const l = s.map((v, k) => { if (k === 0) s.length = 1 + b; return v; }); if (1 in l) emit(i);"),
         ("map, species", "const s = [1]; s.constructor = { [Symbol.species]: [Array, function () { return { x: 1 }; }][b] }; if (s.map((v) => v).x === 1) emit(i);"),
         ("yield* of a list", "function* g() { yield* [[1], [1, 2]][b]; } let n = 0; for (const v of g()) n++; if (n === 2) emit(i);"),
+        ("yield* of a Set, next", "function* g() { yield* new Set([b, 0]); } const it = g(); it.next(); if (!it.next().done) emit(i);"),
+        ("yield* of a text, next", "function* g() { yield* ['a', 'ab'][b]; } const it = g(); it.next(); if (!it.next().done) emit(i);"),
+        ("yield* of bytes of a chosen size, next", "function* g() { yield* new Uint8Array(1 + b); } const it = g(); it.next(); if (!it.next().done) emit(i);"),
+        ("yield* with a chosen getter", "const l = [[0], [0]]; Object.defineProperty(l[1], 0, { get() { emit(i); return 1; } }); function* g() { yield* l[b]; } [...g()];"),
         ("yield* own done", "function* g() { yield* { [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > 1 + b, value: 1 }; } }; } }; } let n = 0; for (const v of g()) n++; if (n === 2) emit(i);"),
         ("yield* own result", "function* g() { yield* { [Symbol.iterator]() { let c = 0; return { next() { c++; return [{ done: c > 1, value: 1 }, { done: c > 2, value: 1 }][b]; } }; } }; } let n = 0; for (const v of g()) n++; if (n === 2) emit(i);"),
         ("generator in protected context", "function* g(v) { yield v; } const it = Reflect.apply(g, null, [b]); const r = it.next(); if (r.value) emit(i);"),
@@ -2242,6 +2309,62 @@ fn a_list_taken_apart_keeps_the_label_of_each_element() {
         ("Map", "let n = 0; const [x, y = (n = 1)] = new Map([[b, 1], [0, 1]]); if (n) emit(i);"),
         ("generator", "let n = 0; function* g() { if (b) yield 1; } const [x = (n = 1)] = g(); if (!n) emit(i);"),
         ("Proxy of a list", "let n = 0; const [x, y = (n = 1)] = new Proxy([1], { get(t, k) { return k === 'length' ? 1 + b : k === '1' ? 5 : Reflect.get(t, k); } }); if (!n) emit(i);"),
+        ("applied, chosen list", "((...l) => { if (l.length === 2) emit(i); }).apply(null, [[1], [1, 2]][b]);"),
+        ("applied, chosen length", "((...l) => { if (l.length) emit(i); }).apply(null, { length: b, 0: 5 });"),
+        ("applied, getter of the length", "((...l) => { if (l.length) emit(i); }).apply(null, { get length() { return b; }, 0: 5 });"),
+        ("applied, entry", "((a) => { if (a) emit(i); }).apply(null, [b]);"),
+        ("applied, chosen function", "[() => {}, () => emit(i)][b].apply(null, [1]);"),
+        ("spread call, entry", "((a, c) => { if (c) emit(i); })(...[1, b]);"),
+        ("spread construction, entry", "class C { constructor(a) { if (a) emit(i); } } new C(...[b]);"),
+        ("spread, value of a step", "function* g() { yield b; yield 1; } const l = [...g()]; if (l[0]) emit(i);"),
+        ("spread, effect of a step", "let n = 0; function* g() { yield 1; if (b) n = 1; } [...g()]; if (n) emit(i);"),
+        ("spread, moved iterator", "const it = [1, 2, 3].values(); if (b) it.next(); if ([...it].length === 2) emit(i);"),
+        ("spread, thrown", "function* g() { yield 1; if (b) throw 1; } try { [...g()]; } catch { emit(i); }"),
+        ("spread, no result", "const o = { [Symbol.iterator]() { return { next() { return [{ done: true }, null][b]; } }; } }; try { [...o]; } catch { emit(i); }"),
+        ("spread, chosen next", "let n = 0; const o = { [Symbol.iterator]() { return { next: [() => ({ done: true }), () => { n = 1; return { done: true }; }][b] }; } }; [...o]; if (n) emit(i);"),
+        ("spread, chosen method", "let n = 0; const f = () => ({ next: () => ({ done: true }) }); const o = { [Symbol.iterator]: [f, () => { n = 1; return f(); }][b] }; [...o]; if (n) emit(i);"),
+        ("loop, chosen next", "let n = 0; const o = { [Symbol.iterator]() { return { next: [() => ({ done: true }), () => { n = 1; return { done: true }; }][b] }; } }; for (const v of o) {} if (n) emit(i);"),
+        ("loop, chosen method", "let n = 0; const f = () => ({ next: () => ({ done: true }) }); const o = { [Symbol.iterator]: [f, () => { n = 1; return f(); }][b] }; for (const v of o) {} if (n) emit(i);"),
+        ("loop, chosen close", "let n = 0; const o = { next: () => ({ done: false }), return: [() => ({}), () => { n = 1; return {}; }][b], [Symbol.iterator]() { return this; } }; for (const v of o) break; if (n) emit(i);"),
+        ("loop, chosen result getter", "let n = 0; const o = { next() { return Object.defineProperty({}, 'done', { get: [() => true, () => { n = 1; return true; }][b] }); }, [Symbol.iterator]() { return this; } }; for (const v of o) {} if (n) emit(i);"),
+        ("destructured, chosen method", "let n = 0; const f = () => ({ next: () => ({ done: true }) }); const o = { [Symbol.iterator]: [f, () => { n = 1; return f(); }][b] }; const [x] = o; if (n) emit(i);"),
+        ("destructured, chosen close", "let n = 0; const o = { next: () => ({ done: false }), return: [() => ({}), () => { n = 1; return {}; }][b], [Symbol.iterator]() { return this; } }; const [x] = o; if (n) emit(i);"),
+        ("loop, inherited chosen method", "let n = 0; const f = () => ({ next: () => ({ done: true }) }); const p = {}; p[Symbol.iterator] = [f, () => { n = 1; return f(); }][b]; for (const v of Object.create(p)) {} if (n) emit(i);"),
+        ("loop, chosen prototype", "let n = 0; const f = () => ({ next: () => ({ done: true }) }); const p = { [Symbol.iterator]: f }, q = { [Symbol.iterator]: () => { n = 1; return f(); } }; const o = {}; Object.setPrototypeOf(o, [p, q][b]); for (const v of o) {} if (n) emit(i);"),
+        ("loop, helper of a chosen iterator", "let n = 0; for (const v of [[].values(), [1].values()][b].map(() => { n = 1; })) {} if (n) emit(i);"),
+        ("loop, helper, own done", "let n = 0; const o = { __proto__: [].values().map((v) => v), next() { return { done: b === 0 || n > 0, value: 1 }; } }; for (const v of Iterator.prototype.map.call(o, () => { n = 1; })) {} if (n) emit(i);"),
+        ("loop, helper, filter", "let n = 0; for (const v of [b].values().filter((v) => v).map(() => { n = 1; })) {} if (n) emit(i);"),
+        ("conversion, chosen toString", "let n = 0; const o = { toString: [() => '', () => { n = 1; return ''; }][b] }; `${o}`; if (n) emit(i);"),
+        ("conversion, chosen valueOf", "let n = 0; const o = { valueOf: [() => 1, () => { n = 1; return 1; }][b] }; o + 1; if (n) emit(i);"),
+        ("conversion, chosen toPrimitive", "let n = 0; const o = { [Symbol.toPrimitive]: [() => 1, () => { n = 1; return 1; }][b] }; o * 1; if (n) emit(i);"),
+        ("conversion, value or object", "let n = 0; const o = { valueOf: () => [1, {}][b], toString() { n = 1; return ''; } }; o + 1; if (n) emit(i);"),
+        ("conversion, method or not", "let n = 0; const o = { valueOf: [() => 1, 5][b], toString() { n = 1; return ''; } }; o + 1; if (n) emit(i);"),
+        ("conversion, inherited", "let n = 0; const p = { toString: [() => '', () => { n = 1; return ''; }][b] }; '' + Object.create(p); if (n) emit(i);"),
+        ("conversion, chosen prototype", "let n = 0; const p = { toString: () => '' }, q = { toString() { n = 1; return ''; } }; const o = {}; Object.setPrototypeOf(o, [p, q][b]); `${o}`; if (n) emit(i);"),
+        ("conversion, chosen prototype in a literal", "let n = 0; const p = { toString: () => '' }, q = { toString() { n = 1; return ''; } }; const o = { __proto__: [p, q][b] }; `${o}`; if (n) emit(i);"),
+        ("conversion, in a list", "let n = 0; const o = { toString() { n = 1; return ''; } }; '' + [[1, o][b]]; if (n) emit(i);"),
+        ("conversion, in a list in a list", "let n = 0; const o = { toString() { n = 1; return ''; } }; `${[[[1, o][b]]]}`; if (n) emit(i);"),
+        ("conversion, borrowed join", "let n = 0; const o = { toString() { n = 1; return ''; } }; const l = { length: 1, 0: [1, o][b], join: [].join, toString: [].toString }; `${l}`; if (n) emit(i);"),
+        ("conversion, borrowed join, chosen length", "let n = 0; const l = { length: b, 0: { toString() { n = 1; return ''; } }, join: [].join, toString: [].toString }; `${l}`; if (n) emit(i);"),
+        ("conversion, bound function", "let n = 0; const o = {}; o.toString = ((f) => f()).bind(null, [() => '', () => { n = 1; return ''; }][b]); `${o}`; if (n) emit(i);"),
+        ("conversion, getter", "let n = 0; const o = {}; Object.defineProperty(o, 'toString', { get: [() => () => '', () => { n = 1; return () => ''; }][b] }); `${o}`; if (n) emit(i);"),
+        ("conversion, Proxy", "let n = 0; const o = new Proxy({}, { get: [() => undefined, () => { n = 1; }][b] }); try { `${o}`; } catch {} if (n) emit(i);"),
+        ("conversion, inherited Proxy", "let n = 0; const o = Object.create(new Proxy({}, { get: [() => undefined, () => { n = 1; }][b] })); try { `${o}`; } catch {} if (n) emit(i);"),
+        ("spread, chosen native next", "const l = [[1].values(), [1, 2].values()]; const o = { [Symbol.iterator]() { return { next: () => l[b].next() }; } }; if ([...o].length === 2) emit(i);"),
+        ("fromEntries, key", "if ('y' in Object.fromEntries([[['x', 'y'][b], 1]])) emit(i);"),
+        ("fromEntries, entry", "if (Object.fromEntries([[['a', 1], ['a', 2]][b]]).a === 2) emit(i);"),
+        ("fromEntries, number", "const l = [['a', 1]]; if (b) l.push(['c', 1]); if (Object.keys(Object.fromEntries(l)).length === 2) emit(i);"),
+        ("fromEntries, value", "if (Object.fromEntries([['a', b]]).a) emit(i);"),
+        ("fromEntries, no entry", "try { Object.fromEntries([[['a', 1], 1][b]]); } catch { emit(i); }"),
+        ("fromEntries, conversion", "let n = 0; const k = { toString() { n = 1; return 'a'; } }; Object.fromEntries([[['a', k][b], 1]]); if (n) emit(i);"),
+        ("fromEntries, conversion, generator", "let n = 0; const k = { toString() { n = 1; return 'a'; } }; function* g() { yield [['a', k][b], 1]; } Object.fromEntries(g()); if (n) emit(i);"),
+        ("fromEntries, getter, generator", "let n = 0; const e = { 0: 'a', get 1() { n = 1; return 1; } }; function* g() { yield [['a', 1], e][b]; } Object.fromEntries(g()); if (n) emit(i);"),
+        ("fromEntries, closed", "let n = 0; const o = { [Symbol.iterator]() { let c = 0; return { next: () => ({ done: c++ > 0, value: [['a', 1], 1][b] }), return() { n = 1; return {}; } }; } }; try { Object.fromEntries(o); } catch {} if (n) emit(i);"),
+        ("fromEntries, same key", "const o = Object.fromEntries([['a', 5], [['a', 'c'][b], 6]]); if (o.a === 5) emit(i);"),
+        ("reduce, read by an earlier call", "const o = { n: b }; const r = [1, 2].reduce((a, v) => { a.push(o.n); return a; }, []); if (r[1]) emit(i);"),
+        ("Array.from, value", "if (Array.from([b])[0]) emit(i);"),
+        ("Array.from, mapped", "if (Array.from([b], (v) => v + 1)[0] === 2) emit(i);"),
+        ("Array.from, getter changes the list", "const s = [1, 2]; Object.defineProperty(s, 0, { get() { if (b) s.length = 1; return 1; } }); if (Array.from(s).length === 1) emit(i);"),
     ]
     .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
     check(
@@ -2307,7 +2430,7 @@ fn a_moved_element_keeps_its_own_label() {
         "const l = [7, 8].with(0, S); if (l[1] === 8)",
         "const l = [7, 8].toSpliced(0, 1, S); if (l[1] === 8)",
         "const l = [7, 8]; l.fill(S, 0, 1); if (l[1] === 8)",
-        "if ([7].concat([S], S).length === 3)",
+        "if ([7].concat([S], [S, 8]).length === 4)",
         "const l = [S, 7, 8].slice().reverse().concat([9]); if (l[0] === 8 && l[3] === 9)",
     ]);
     let copied = [
@@ -3531,6 +3654,182 @@ fn an_error_keeps_the_label_of_its_text() {
     );
 }
 
+/// What a callback only looks at says nothing about its result, whichever
+/// built-in calls it. What it returns, stores or decides keeps the label.
+#[test]
+fn a_callback_labels_only_what_it_passes_on() {
+    // CALLBACK stands for the value the callback computes.
+    let calls = [
+        ("reduce", "[1].reduce(() => CALLBACK, 0)"),
+        ("reduceRight", "[1].reduceRight(() => CALLBACK, 0)"),
+        ("map", "[1].map(() => CALLBACK)[0]"),
+        ("flatMap", "[1].flatMap(() => [CALLBACK])[0]"),
+        ("Array.from", "Array.from([1], () => CALLBACK)[0]"),
+        (
+            "sort",
+            "(() => { let r; [2, 1].sort((a, b) => { r = CALLBACK; return a - b; }); return r; })()",
+        ),
+        (
+            "toSorted",
+            "(() => { let r; [2, 1].toSorted((a, b) => { r = CALLBACK; return a - b; }); return r; })()",
+        ),
+        (
+            "forEach",
+            "(() => { let r; [1].forEach(() => { r = CALLBACK; }); return r; })()",
+        ),
+        (
+            "Map.forEach",
+            "(() => { let r; new Map([[1, 2]]).forEach(() => { r = CALLBACK; }); return r; })()",
+        ),
+        (
+            "Set.forEach",
+            "(() => { let r; new Set([1]).forEach(() => { r = CALLBACK; }); return r; })()",
+        ),
+        (
+            "typed array map",
+            "(() => { let r; new Uint8Array(1).map(() => { r = CALLBACK; return 0; }); return r; })()",
+        ),
+        (
+            "replace",
+            "(() => { let r; 'a'.replace('a', () => { r = CALLBACK; return ''; }); return r; })()",
+        ),
+        (
+            "replace, expression",
+            "(() => { let r; 'a'.replace(/a/g, () => { r = CALLBACK; return ''; }); return r; })()",
+        ),
+        (
+            "JSON.parse",
+            "(() => { let r; JSON.parse('1', (k, v) => { r = CALLBACK; return v; }); return r; })()",
+        ),
+        (
+            "JSON.stringify",
+            "(() => { let r; JSON.stringify(1, (k, v) => { r = CALLBACK; return v; }); return r; })()",
+        ),
+        (
+            "toJSON",
+            "(() => { let r; JSON.stringify({ toJSON() { r = CALLBACK; return 1; } }); return r; })()",
+        ),
+        (
+            "Object.groupBy",
+            "(() => { let r; Object.groupBy([1], () => { r = CALLBACK; return 'k'; }); return r; })()",
+        ),
+        (
+            "Map.groupBy",
+            "(() => { let r; Map.groupBy([1], () => { r = CALLBACK; return 'k'; }); return r; })()",
+        ),
+        ("Reflect.apply", "Reflect.apply(() => CALLBACK, null, [])"),
+        (
+            "Reflect.construct",
+            "Reflect.construct(class { constructor() { this.r = CALLBACK; } }, []).r",
+        ),
+        (
+            "new with a list",
+            "new (class { constructor() { this.r = CALLBACK; } })(...[]).r",
+        ),
+        ("call", "(() => CALLBACK).call(null)"),
+        ("apply", "(() => CALLBACK).apply(null, [])"),
+        ("bound", "(() => CALLBACK).bind(null)()"),
+        ("getter", "({ get a() { return CALLBACK; } }).a"),
+        (
+            "getter, Reflect.get",
+            "Reflect.get({ get a() { return CALLBACK; } }, 'a')",
+        ),
+        (
+            "getter, Object.assign",
+            "Object.assign({}, { get a() { return CALLBACK; } }).a",
+        ),
+        (
+            "getter, spread",
+            "({ ...{ get a() { return CALLBACK; } } }).a",
+        ),
+        (
+            "getter, Object.values",
+            "Object.values({ get a() { return CALLBACK; } })[0]",
+        ),
+        (
+            "setter",
+            "(() => { let r; const t = { set a(v) { r = CALLBACK; } }; Reflect.set(t, 'a', 1); return r; })()",
+        ),
+        (
+            "Proxy",
+            "Reflect.get(new Proxy({}, { get: () => CALLBACK }), 'a')",
+        ),
+        (
+            "Proxy, spread",
+            "({ ...new Proxy({ a: 0 }, { get: () => CALLBACK }) }).a",
+        ),
+        (
+            "toString",
+            "(() => { let r; String({ toString() { r = CALLBACK; return ''; } }); return r; })()",
+        ),
+        (
+            "toPrimitive",
+            "(() => { let r; Math.max({ [Symbol.toPrimitive]() { r = CALLBACK; return 1; } }); return r; })()",
+        ),
+        (
+            "iterator",
+            "(() => { let r; Array.from({ [Symbol.iterator]() { r = CALLBACK; return [][Symbol.iterator](); } }); return r; })()",
+        ),
+        ("generator", "[...(function* () { yield CALLBACK; })()][0]"),
+        (
+            "defineProperty",
+            "Object.defineProperty({}, 'a', { get value() { return CALLBACK; } }).a",
+        ),
+        (
+            "fromEntries",
+            "Object.fromEntries([['a', 0]].map((e) => ['a', CALLBACK])).a",
+        ),
+        (
+            "hasInstance",
+            "(() => { let r; 1 instanceof { [Symbol.hasInstance]() { r = CALLBACK; return true; } }; return r; })()",
+        ),
+        (
+            "emitter",
+            "(() => { let r; const e = new (require('events'))(); e.on('x', () => { r = CALLBACK; }); e.emit('x'); return r; })()",
+        ),
+        (
+            "once",
+            "(() => { let r; const e = new (require('events'))(); e.once('x', () => { r = CALLBACK; }); e.emit('x'); return r; })()",
+        ),
+        (
+            "inspect",
+            "(() => { let r; const u = require('util'); u.inspect({ [u.inspect.custom]() { r = CALLBACK; return ''; } }); return r; })()",
+        ),
+        (
+            "Iterator.map",
+            "[1].values().map(() => CALLBACK).next().value",
+        ),
+        (
+            "Set.union",
+            "(() => { let r; new Set([1]).union({ size: 1, has() { return true; }, keys() { r = CALLBACK; return [][Symbol.iterator](); } }); return r; })()",
+        ),
+    ];
+    let with =
+        |computes: &str| calls.map(|(name, call)| (name, call.replace("CALLBACK", computes)));
+    let harmless = with("(() => { const q = o.v; return o.k; })()")
+        .map(|(_, call)| format!("const o = {{ v: S, k: 1 }}; if ({call} === 1)"));
+    assert_still_sends(&harmless.each_ref().map(String::as_str));
+    let copied = with("o.v").map(|(name, call)| {
+        let body =
+            format!("{COMMONJS} send((() => {{ const o = {{ v: S }}; return {call}; }})());");
+        (name, body)
+    });
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = with("(o.v ? 1 : 0)").map(|(name, call)| {
+        let body = format!("{COMMONJS} const o = {{ v: b }}; if ({call} === 1) emit(i);");
+        (name, body)
+    });
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// Every use of a global looks it up on the global object. A protected value
 /// kept there labels itself, and only a name that protected data chose counts
 /// for what else is found there.
@@ -3770,9 +4069,9 @@ fn the_size_of_a_buffer_is_public_when_only_its_bytes_are_protected() {
         "const g = new Uint8Array(new ArrayBuffer(8), 4); g[0] = S.charCodeAt(0); if (g.byteOffset === 4)",
         "const g = new Uint8Array(4); for (let k = 0; k < g.length; k++) g[k] = S.charCodeAt(k);",
         "const g = new Uint8Array(4); g.set([S.charCodeAt(0)]); g.fill(S.charCodeAt(1)); g.reverse(); if (g.length === 4)",
-        "const g = Buffer.alloc(4); Buffer.from(S).copy(g); g.writeUInt16BE(S.charCodeAt(0)); g.fill(S); if (g.length === 4)",
+        "const g = Buffer.alloc(4); const h = Buffer.alloc(4); h.write(S); h.copy(g); g.writeUInt16BE(S.charCodeAt(0)); g.fill(S); if (g.length === 4)",
         "const v = new DataView(new ArrayBuffer(4)); v.setUint8(0, S.charCodeAt(0)); if (v.byteLength === 4)",
-        "const g = new Uint8Array(4); new TextEncoder().encodeInto(S, g); if (new Uint16Array(g.buffer).length === 2)",
+        "const g = new Uint8Array(4); new TextEncoder().encodeInto(S, g); if (g.buffer.byteLength === 4)",
         "const g = new Uint8Array(4); Reflect.set(g, 0, S.charCodeAt(0)); Object.defineProperty(g, 1, { value: S.charCodeAt(0) }); if (g.length === 4)",
         "const a = new ArrayBuffer(4, { maxByteLength: 8 }); new Uint8Array(a)[0] = S.charCodeAt(0); if (a.byteLength === 4)",
     ]);

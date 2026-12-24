@@ -1846,12 +1846,7 @@ impl BinaryComparisons {
             let elapsed = start.checked_rem(density)?;
             ticks = ticks.min(density - 1 - elapsed);
         }
-        // The extra provenance charge consumes fuel but isn't a guest opcode.
-        let ticks_per_call = if fields.is_some() {
-            Self::STEPS + 2 + 2 * u64::from(core.active_inline_callback_context_label.is_some())
-        } else {
-            Self::STEPS
-        };
+        let ticks_per_call = Self::STEPS + if fields.is_some() { 2 } else { 0 };
         let mut remaining = ticks / ticks_per_call;
         let mut counted = false;
         if let Some(hook) = &core.hook {
@@ -10814,7 +10809,6 @@ impl InterpreterCore {
             .fast_ops_slice()
             .get(meta.entry as usize..body_limit)?;
         let mut witness = self.nondeterminism_trace.deterministic_witness;
-        let mut observations = 0u64;
         let mut cell_write = None;
         let mut result = None;
         let mut pc = 0usize;
@@ -10883,11 +10877,9 @@ impl InterpreterCore {
                 Op::StoreScoped if usage == CallbackUse::ReadOnlyComparison => return None,
                 Op::GetPropertyStatic => {
                     let key = module.constant_pool.get(op.payload as usize)?;
-                    let value = self.callback_own_field(lhs(), key, &mut witness)?;
-                    // reflect_observe_own_data_property charges one extra unit
-                    // in a callback context, even when both labels are Public.
-                    observations += u64::from(self.active_inline_callback_context_label.is_some());
-                    value
+                    // A Public context of the caller does not reach guest code
+                    // (`context_of_guest_code`), so a read has no extra charge.
+                    self.callback_own_field(lhs(), key, &mut witness)?
                 }
                 Op::LoadScoped | Op::StoreScoped => {
                     // The pushed callee scope is empty. Follow the *current*
@@ -10943,9 +10935,7 @@ impl InterpreterCore {
             return None;
         }
         let steps = body_steps + 2; // The same CallMethod and Halt as the trampoline.
-        let next = self
-            .instructions_executed
-            .checked_add(steps + observations)?;
+        let next = self.instructions_executed.checked_add(steps)?;
         if next > self.config.instruction_budget
             || self
                 .config
@@ -17309,7 +17299,7 @@ mod tests {
                 ordinary(&mut fast, &values[..2]),
                 ordinary(&mut slow, &values[..2])
             );
-            for (a, b, steps) in [(1, 3, 9), (0, 2, 14), (3, 1, 9), (2, 0, 14)] {
+            for (a, b, steps) in [(1, 3, 7), (0, 2, 10), (3, 1, 7), (2, 0, 10)] {
                 let args = [values[a].clone(), values[b].clone()];
                 let start = fast.instructions_executed;
                 let (expected, label) = ordinary(&mut slow, &args);
@@ -17482,7 +17472,7 @@ mod tests {
                         .expect("warm field comparison");
                     let plan = super::BinaryComparisons::admit(&fast, window).unwrap();
                     assert!(plan.fields.is_some());
-                    assert_eq!(plan.ticks, 8);
+                    assert_eq!(plan.ticks, 6);
                     let start = fast.tier_i_specialized_instructions_executed;
                     {
                         let mut compare = fast.sort_comparisons(Some(&module), &callee);
@@ -18124,10 +18114,11 @@ mod tests {
                     )
                 };
                 // The first call grows both windows. The next is eligible only
-                // with room for both property observations and the final Halt.
+                // with room for both property reads and the final Halt.
                 assert_eq!(actual(&mut fast), reference(&mut ordinary));
                 let cost = fast.instructions_executed;
-                assert_eq!(cost, 7 + 2 * u64::from(scoped));
+                // The caller's Public scope is not the callback's.
+                assert_eq!(cost, 7, "{scoped}");
                 let witness = fast.nondeterminism_trace.deterministic_witness;
                 for remaining in 0..cost {
                     fast.config.instruction_budget = cost + remaining;

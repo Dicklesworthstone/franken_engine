@@ -487,12 +487,12 @@ impl InterpreterCore {
             let key = Self::generic_index_key(index);
             let stored = self.runtime_property_label(list, &key);
             let earlier = self.take_pending_hostcall_result_label();
-            let read = match &iterator {
-                Some(iterator) => self.advance_for_of_iterator(Some(module), iterator.clone()),
-                None => self
+            let read = self.outside_observation(|core| match &iterator {
+                Some(iterator) => core.advance_for_of_iterator(Some(module), iterator.clone()),
+                None => core
                     .iterator_protocol_value_property(Some(module), source.clone(), &key)
                     .map(Some),
-            };
+            });
             let observed = self.take_pending_hostcall_result_label();
             self.join_into_pending_hostcall_result_label(earlier)?;
             let element = match read {

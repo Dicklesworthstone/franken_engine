@@ -75,11 +75,9 @@ impl InterpreterCore {
                 enumerable: Some(true),
                 configurable: Some(true),
             };
+            let defined = key.clone();
             if !self.proxy_aware_define_own_property(Some(module), object_id, key, fields, 0)? {
-                return Err(InterpreterError::TypeError {
-                    expected: DEFINE_PROPERTY_REJECTED.to_string(),
-                    got: format!("Object.prototype.{method} on a non-configurable property"),
-                });
+                return Err(self.refused_definition(object_id, &defined));
             }
             let label = self.join_arg_range_with_object_mutation_label(args)?;
             self.join_object_mutation_label(object_id, &label)?;
@@ -187,10 +185,10 @@ impl InterpreterCore {
                         } else if accepted {
                             Ok(target.clone())
                         } else {
-                            Err(Self::integrity_type_error(
-                                "permitted prototype change",
-                                "rejected prototype",
-                            ))
+                            Err(InterpreterError::type_error(format!(
+                                "{} is not extensible",
+                                self.value_in_message(module, &target)
+                            )))
                         }
                     }
                     // [[Extensible]] is its backing object's (bd-9vouw.149).
@@ -204,11 +202,21 @@ impl InterpreterCore {
             }
             let target_id = match &target {
                 value if value.is_object_like() => Some(self.reflection_target_object(value)?),
-                value if reflect => {
-                    return Err(Self::integrity_type_error(
-                        "object target",
-                        value.type_name(),
-                    ));
+                _ if reflect => {
+                    return Err(InterpreterError::type_error(match operation {
+                        ObjectIntegrityOperation::GetPrototype => {
+                            "Reflect.getPrototypeOf called on non-object"
+                        }
+                        ObjectIntegrityOperation::SetPrototype => {
+                            "Reflect.setPrototypeOf called on non-object"
+                        }
+                        ObjectIntegrityOperation::IsExtensible => {
+                            "Reflect.isExtensible called on non-object"
+                        }
+                        ObjectIntegrityOperation::PreventExtensions => {
+                            "Reflect.preventExtensions called on non-object"
+                        }
+                    }));
                 }
                 _ => None,
             };
@@ -245,18 +253,14 @@ impl InterpreterCore {
                     // Object.setPrototypeOf requires coercibility before
                     // validating V, but does not box a non-nullish primitive.
                     if matches!(target, Value::Undefined | Value::Null) {
-                        return Err(Self::integrity_type_error(
-                            "object-coercible target",
-                            target.type_name(),
+                        return Err(InterpreterError::type_error(
+                            "Object.setPrototypeOf called on null or undefined",
                         ));
                     }
                     // A function prototype links to its own-property
                     // backing (bd-9vouw.98).
                     let Some(prototype) = self.prototype_link_for_value(module, &proposed)? else {
-                        return Err(Self::integrity_type_error(
-                            "object or null prototype",
-                            proposed.type_name(),
-                        ));
+                        return Err(self.refused_prototype(&proposed));
                     };
                     let Some(id) = target_id else {
                         return Ok(target);
@@ -267,10 +271,7 @@ impl InterpreterCore {
                     } else if success {
                         Ok(target)
                     } else {
-                        Err(Self::integrity_type_error(
-                            "permitted prototype change",
-                            "rejected prototype",
-                        ))
+                        Err(self.refused_prototype_change(module, id))
                     }
                 }
                 ObjectIntegrityOperation::IsExtensible => Ok(Value::Bool(match target_id {
@@ -287,9 +288,8 @@ impl InterpreterCore {
                     } else if success {
                         Ok(target)
                     } else {
-                        Err(Self::integrity_type_error(
-                            "successful preventExtensions",
-                            "falsy Proxy trap result",
+                        Err(InterpreterError::type_error(
+                            "'preventExtensions' on proxy: trap returned falsish",
                         ))
                     }
                 }
@@ -341,9 +341,10 @@ impl InterpreterCore {
     pub(super) fn integrity_proxy_id(
         &self,
         value: &Value,
+        operation: &str,
     ) -> Result<Option<ObjectId>, InterpreterError> {
         Ok(match value {
-            Value::Object(id) if self.active_proxy_record(*id)?.is_some() => Some(*id),
+            Value::Object(id) if self.active_proxy_record(*id, operation)?.is_some() => Some(*id),
             Value::BuiltinFunction(builtin)
                 if builtin.kind == BuiltinFunctionKind::CallableProxy =>
             {
@@ -379,11 +380,9 @@ impl InterpreterCore {
                     Some(_) => fields.writable = Some(false),
                 }
             }
+            let defined = key.clone();
             if !self.proxy_aware_define_own_property(module, proxy_id, key, fields, 0)? {
-                return Err(InterpreterError::TypeError {
-                    expected: DEFINE_PROPERTY_REJECTED.to_string(),
-                    got: "a defineProperty trap that refused the integrity level".to_string(),
-                });
+                return Err(self.refused_definition(proxy_id, &defined));
             }
         }
         Ok(true)
@@ -726,9 +725,7 @@ impl InterpreterCore {
         value: &Value,
     ) -> Result<Option<ObjectId>, InterpreterError> {
         self.prototype_link_for_value(module, value)?
-            .ok_or_else(|| {
-                Self::integrity_type_error("object or null prototype", value.type_name())
-            })
+            .ok_or_else(|| self.refused_prototype(value))
     }
 
     fn integrity_step(&mut self, id: ObjectId, depth: u32) -> Result<(), InterpreterError> {
@@ -752,7 +749,7 @@ impl InterpreterCore {
         depth: u32,
     ) -> Result<Value, InterpreterError> {
         self.integrity_step(id, depth)?;
-        let Some((target, handler)) = self.active_proxy_record(id)? else {
+        let Some((target, handler)) = self.active_proxy_record(id, "getPrototypeOf")? else {
             return Ok(self
                 .ordinary_get_prototype_of(id)?
                 .map_or(Value::Null, Value::Object));
@@ -767,15 +764,19 @@ impl InterpreterCore {
             return self.object_get_prototype(module, target, depth + 1);
         };
         self.observe_scoped_callback_result()?;
-        let reported = self.integrity_prototype(module, &result)?;
+        let Some(reported) = self.prototype_link_for_value(module, &result)? else {
+            return Err(InterpreterError::type_error(
+                "'getPrototypeOf' on proxy: trap returned neither object nor null",
+            ));
+        };
         if self.object_is_extensible(module, target, depth + 1)? {
             return Ok(result);
         }
         let actual = self.object_get_prototype(module, target, depth + 1)?;
         if reported != self.integrity_prototype(module, &actual)? {
-            return Err(Self::integrity_type_error(
-                "non-extensible target's actual prototype",
-                "inconsistent getPrototypeOf trap",
+            return Err(InterpreterError::type_error(
+                "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not \
+                 return its actual prototype",
             ));
         }
         Ok(result)
@@ -789,7 +790,7 @@ impl InterpreterCore {
         depth: u32,
     ) -> Result<bool, InterpreterError> {
         self.integrity_step(id, depth)?;
-        if let Some((target, handler)) = self.active_proxy_record(id)? {
+        if let Some((target, handler)) = self.active_proxy_record(id, "setPrototypeOf")? {
             let Some(result) = self.invoke_proxy_trap(
                 module,
                 handler,
@@ -811,9 +812,9 @@ impl InterpreterCore {
             }
             let actual = self.object_get_prototype(module, target, depth + 1)?;
             if prototype != self.integrity_prototype(module, &actual)? {
-                return Err(Self::integrity_type_error(
-                    "non-extensible target's actual prototype",
-                    "inconsistent setPrototypeOf trap",
+                return Err(InterpreterError::type_error(
+                    "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on \
+                     the non-extensible proxy target",
                 ));
             }
             return Ok(true);
@@ -872,7 +873,7 @@ impl InterpreterCore {
         depth: u32,
     ) -> Result<bool, InterpreterError> {
         self.integrity_step(id, depth)?;
-        let Some((target, handler)) = self.active_proxy_record(id)? else {
+        let Some((target, handler)) = self.active_proxy_record(id, "isExtensible")? else {
             self.join_pending_hostcall_stream_label(id)?;
             return Ok(self.heap[id.0 as usize].extensible());
         };
@@ -888,10 +889,10 @@ impl InterpreterCore {
         self.observe_scoped_callback_result()?;
         let actual = self.object_is_extensible(module, target, depth + 1)?;
         if result.is_truthy() != actual {
-            return Err(Self::integrity_type_error(
-                "target's actual extensibility",
-                "inconsistent isExtensible trap",
-            ));
+            return Err(InterpreterError::type_error(format!(
+                "'isExtensible' on proxy: trap result does not reflect extensibility of proxy \
+                 target (which is '{actual}')"
+            )));
         }
         Ok(actual)
     }
@@ -903,7 +904,7 @@ impl InterpreterCore {
         depth: u32,
     ) -> Result<bool, InterpreterError> {
         self.integrity_step(id, depth)?;
-        let Some((target, handler)) = self.active_proxy_record(id)? else {
+        let Some((target, handler)) = self.active_proxy_record(id, "preventExtensions")? else {
             if self.active_inline_callback_context_label.is_some() {
                 self.reflect_admit_mutation_label(id)?;
             } else if let Some(exec_ctx) = self.active_execution_context_label().cloned()
@@ -928,9 +929,9 @@ impl InterpreterCore {
             return Ok(false);
         }
         if self.object_is_extensible(module, target, depth + 1)? {
-            return Err(Self::integrity_type_error(
-                "non-extensible target after success",
-                "inconsistent preventExtensions trap",
+            return Err(InterpreterError::type_error(
+                "'preventExtensions' on proxy: trap returned truish but the proxy target is \
+                 extensible",
             ));
         }
         Ok(true)
@@ -1155,10 +1156,23 @@ impl InterpreterCore {
             && matches!(fields.get.as_ref(), None | Some(Value::Undefined))
             && !matches!(result, Value::Undefined);
         if incompatible_data || missing_getter {
-            let error = Self::integrity_type_error(
-                "a get trap result compatible with the target's non-configurable property",
-                &key.diagnostic(),
-            );
+            let name = self.key_in_message(key);
+            let shown = self.value_in_message(module, result);
+            let error = InterpreterError::type_error(if missing_getter {
+                format!(
+                    "'get' on proxy: property '{name}' is a non-configurable accessor property on \
+                     the proxy target and does not have a getter function, but the trap did not \
+                     return 'undefined' (got '{shown}')"
+                )
+            } else {
+                let kept = fields.value.as_ref().unwrap_or(&Value::Undefined);
+                format!(
+                    "'get' on proxy: property '{name}' is a read-only and non-configurable data \
+                     property on the proxy target but the proxy did not return its actual value \
+                     (expected '{}' but got '{shown}')",
+                    self.value_in_message(module, kept)
+                )
+            });
             return Err(self.scoped_native_error(&error)?);
         }
         Ok(())
@@ -1186,10 +1200,16 @@ impl InterpreterCore {
         let missing_setter =
             fields.is_accessor() && matches!(fields.set.as_ref(), None | Some(Value::Undefined));
         if incompatible_data || missing_setter {
-            let error = Self::integrity_type_error(
-                "a successful set trap compatible with the target's non-configurable property",
-                &key.diagnostic(),
-            );
+            let what = if missing_setter {
+                "accessor property without a setter"
+            } else {
+                "data property with a different value"
+            };
+            let error = InterpreterError::type_error(format!(
+                "'set' on proxy: trap returned truish for property '{}' which exists in the proxy \
+                 target as a non-configurable and non-writable {what}",
+                self.key_in_message(key)
+            ));
             return Err(self.scoped_native_error(&error)?);
         }
         Ok(())
@@ -1210,11 +1230,21 @@ impl InterpreterCore {
         let Some(fields) = self.proxy_target_descriptor_fields(module, target, key, depth)? else {
             return Ok(());
         };
-        if fields.configurable != Some(true) || !self.object_is_extensible(module, target, depth)? {
-            let error = Self::integrity_type_error(
-                &format!("a {trap} trap result that preserves the target's own property"),
-                &key.diagnostic(),
-            );
+        let locked = fields.configurable != Some(true);
+        if locked || !self.object_is_extensible(module, target, depth)? {
+            let (answer, reason) = match (trap, locked) {
+                ("has", true) => (
+                    "falsish",
+                    "which exists in the proxy target as non-configurable",
+                ),
+                ("has", false) => ("falsish", "but the proxy target is not extensible"),
+                (_, true) => ("truish", "which is non-configurable in the proxy target"),
+                (_, false) => ("truish", "but the proxy target is non-extensible"),
+            };
+            let error = InterpreterError::type_error(format!(
+                "'{trap}' on proxy: trap returned {answer} for property '{}' {reason}",
+                self.key_in_message(key)
+            ));
             return Err(self.scoped_native_error(&error)?);
         }
         Ok(())
@@ -1248,27 +1278,27 @@ impl InterpreterCore {
         }
         for key in non_configurable {
             if !keys.remove(&key) {
-                let error = Self::integrity_type_error(
-                    "ownKeys containing every non-configurable target key",
-                    &format!("missing key {}", key.diagnostic()),
-                );
+                let error = InterpreterError::type_error(format!(
+                    "'ownKeys' on proxy: trap result did not include '{}'",
+                    self.key_in_message(&key)
+                ));
                 return Err(self.scoped_native_error(&error)?);
             }
         }
         if !extensible {
             for key in configurable {
                 if !keys.remove(&key) {
-                    let error = Self::integrity_type_error(
-                        "ownKeys containing every key of a non-extensible target",
-                        &format!("missing key {}", key.diagnostic()),
-                    );
+                    let error = InterpreterError::type_error(format!(
+                        "'ownKeys' on proxy: trap result did not include '{}'",
+                        self.key_in_message(&key)
+                    ));
                     return Err(self.scoped_native_error(&error)?);
                 }
             }
             if !keys.is_empty() {
-                let error = Self::integrity_type_error(
-                    "ownKeys containing only keys of a non-extensible target",
-                    "an extra key",
+                let error = InterpreterError::type_error(
+                    "'ownKeys' on proxy: trap returned extra keys but proxy target is \
+                     non-extensible",
                 );
                 return Err(self.scoped_native_error(&error)?);
             }
@@ -1287,7 +1317,9 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         self.integrity_step(object_id, depth)?;
         self.observe_own_property_descriptor_label(object_id, key)?;
-        let Some((target, handler)) = self.active_proxy_record(object_id)? else {
+        let Some((target, handler)) =
+            self.active_proxy_record(object_id, "getOwnPropertyDescriptor")?
+        else {
             if let Some(fields) =
                 self.function_backing_virtual_descriptor_fields(module, object_id, key)?
             {
@@ -1325,17 +1357,17 @@ impl InterpreterCore {
             if let Some(trap_label) = self.take_pending_hostcall_result_label() {
                 combined_label = combined_label.join(&trap_label);
             }
-            let invariant = |what: &str| {
-                Self::integrity_type_error(
-                    "a getOwnPropertyDescriptor trap result the target allows",
-                    what,
-                )
+            let name = self.key_in_message(key);
+            let invariant = |before: &str, after: &str| {
+                InterpreterError::type_error(format!(
+                    "'getOwnPropertyDescriptor' on proxy: trap {before} for property '{name}'{after}"
+                ))
             };
             if !matches!(result, Value::Undefined)
                 && !result.is_object_like()
                 && !result.is_callable()
             {
-                return Err(invariant(&format!("{} result", result.type_name())));
+                return Err(invariant("returned neither object nor undefined", ""));
             }
             let target_fields =
                 self.proxy_target_descriptor_fields(module, target, key, depth + 1)?;
@@ -1345,7 +1377,10 @@ impl InterpreterCore {
             if matches!(result, Value::Undefined) {
                 if let Some(target_fields) = &target_fields {
                     if target_fields.configurable != Some(true) {
-                        return Err(invariant("a non-configurable property reported missing"));
+                        return Err(invariant(
+                            "returned undefined",
+                            " which is non-configurable in the proxy target",
+                        ));
                     }
                     let extensible = self.object_is_extensible(module, target, depth + 1)?;
                     if let Some(ext_label) = self.take_pending_hostcall_result_label() {
@@ -1353,7 +1388,8 @@ impl InterpreterCore {
                     }
                     if !extensible {
                         return Err(invariant(
-                            "a non-extensible target's property reported missing",
+                            "returned undefined",
+                            " which exists in the non-extensible proxy target",
                         ));
                     }
                 }
@@ -1381,21 +1417,33 @@ impl InterpreterCore {
             fields.enumerable.get_or_insert(false);
             fields.configurable.get_or_insert(false);
             if !Self::descriptor_is_compatible(extensible, &fields, target_fields.as_ref()) {
-                return Err(invariant("a descriptor incompatible with the target's"));
+                return Err(invariant(
+                    "returned descriptor",
+                    " that is incompatible with the existing property in the proxy target",
+                ));
             }
             if fields.configurable != Some(true) {
                 match &target_fields {
-                    None => return Err(invariant("a missing property reported non-configurable")),
+                    None => {
+                        return Err(invariant(
+                            "reported non-configurability",
+                            " which is either non-existent or configurable in the proxy target",
+                        ));
+                    }
                     Some(target_fields) if target_fields.configurable == Some(true) => {
                         return Err(invariant(
-                            "a configurable property reported non-configurable",
+                            "reported non-configurability",
+                            " which is either non-existent or configurable in the proxy target",
                         ));
                     }
                     Some(target_fields)
                         if fields.writable == Some(false)
                             && target_fields.writable == Some(true) =>
                     {
-                        return Err(invariant("a writable property reported non-writable"));
+                        return Err(invariant(
+                            "reported non-configurable and non-writable",
+                            " which is non-configurable, writable in the proxy target",
+                        ));
                     }
                     _ => {}
                 }
@@ -1443,7 +1491,7 @@ impl InterpreterCore {
         depth: u32,
     ) -> Result<bool, InterpreterError> {
         self.integrity_step(object_id, depth)?;
-        let Some((target, handler)) = self.active_proxy_record(object_id)? else {
+        let Some((target, handler)) = self.active_proxy_record(object_id, "defineProperty")? else {
             if let Some(defined) = self.typed_array_define_own_property_with_label(
                 module, object_id, &key, &fields, label,
             )? {
@@ -1504,8 +1552,12 @@ impl InterpreterCore {
             if !result.is_truthy() {
                 return Ok(false);
             }
-            let invariant = |what: &str| {
-                Self::integrity_type_error("a defineProperty trap result the target allows", what)
+            let name = self.key_in_message(&key);
+            let invariant = |what: &str, after: &str| {
+                InterpreterError::type_error(format!(
+                    "'defineProperty' on proxy: trap returned truish for {what} property \
+                     '{name}' {after}"
+                ))
             };
             let target_fields =
                 self.proxy_target_descriptor_fields(module, target, &key, depth + 1)?;
@@ -1520,19 +1572,26 @@ impl InterpreterCore {
             match &target_fields {
                 None => {
                     if !extensible {
-                        return Err(invariant("a new property on a non-extensible target"));
+                        return Err(invariant("adding", " to the non-extensible proxy target"));
                     }
                     if setting_config_false {
-                        return Err(invariant("a non-configurable property the target lacks"));
+                        return Err(invariant(
+                            "defining non-configurable",
+                            "which is either non-existent or configurable in the proxy target",
+                        ));
                     }
                 }
                 Some(target_fields) => {
                     if !Self::descriptor_is_compatible(extensible, &fields, Some(target_fields)) {
-                        return Err(invariant("a descriptor incompatible with the target's"));
+                        return Err(invariant(
+                            "adding",
+                            " that is incompatible with the existing property in the proxy target",
+                        ));
                     }
                     if setting_config_false && target_fields.configurable == Some(true) {
                         return Err(invariant(
-                            "a configurable property defined non-configurable",
+                            "defining non-configurable",
+                            "which is either non-existent or configurable in the proxy target",
                         ));
                     }
                     if target_fields.is_data()
@@ -1541,7 +1600,9 @@ impl InterpreterCore {
                         && fields.writable == Some(false)
                     {
                         return Err(invariant(
-                            "a non-configurable writable property made non-writable",
+                            "defining non-configurable",
+                            "which cannot be non-writable, unless there exists a corresponding \
+                             non-configurable, non-writable own property of the target object.",
                         ));
                     }
                 }

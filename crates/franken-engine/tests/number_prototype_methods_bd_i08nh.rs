@@ -116,7 +116,7 @@ fn to_fixed_digits_above_100_is_range_error_bd_cxmtb() {
     // clamped to 100 and returned a 100-digit string.
     let out = eval("(1).toFixed(101);");
     assert!(
-        out.contains("range error") && out.contains("toFixed"),
+        out.contains("RangeError: toFixed() digits argument must be between 0 and 100"),
         "toFixed(101) should be a RangeError, got {out:?}"
     );
 }
@@ -126,7 +126,7 @@ fn to_fixed_negative_digits_is_range_error_bd_cxmtb() {
     // digits < 0 throws RangeError; the IR path previously clamped to 0 -> "1".
     let out = eval("(1).toFixed(-1);");
     assert!(
-        out.contains("range error") && out.contains("toFixed"),
+        out.contains("RangeError: toFixed() digits argument must be between 0 and 100"),
         "toFixed(-1) should be a RangeError, got {out:?}"
     );
 }
@@ -137,7 +137,7 @@ fn to_string_invalid_radix_is_range_error_bd_cxmtb() {
     // previously returned the literal string "RangeError" as the value.
     let out = eval("(255).toString(99);");
     assert!(
-        out.contains("range error") && out.contains("radix"),
+        out.contains("RangeError: toString() radix argument must be between 2 and 36"),
         "toString(99) should be a RangeError (not the string \"RangeError\"), got {out:?}"
     );
 }

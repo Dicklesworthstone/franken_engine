@@ -150,7 +150,7 @@ impl InterpreterCore {
             }
             Some(Value::Object(object_id)) => {
                 let object_id = *object_id;
-                if self.active_proxy_record(object_id)?.is_some() {
+                if self.active_proxy_record(object_id, "get")?.is_some() {
                     return Ok(Some(object_id));
                 }
                 let (is_array, is_typed_array) = self
@@ -1101,10 +1101,7 @@ impl InterpreterCore {
                 self.observe_scoped_callback_result()?;
                 let callback = arg(self, 0)?;
                 if !callback.is_callable() {
-                    return Err(InterpreterError::TypeError {
-                        expected: "callable Array.prototype callback".to_string(),
-                        got: callback.type_name().to_string(),
-                    });
+                    return Err(InterpreterError::not_a_function(&callback));
                 }
                 let this_arg = arg(self, 1)?;
                 self.generic_iterate(module, o, kind, len, &callback, &this_arg)?
@@ -1234,7 +1231,7 @@ impl InterpreterCore {
                 };
                 if actual < 0.0 || actual >= len as f64 {
                     return Err(InterpreterError::RangeError {
-                        message: "Invalid index for Array.prototype.with".to_string(),
+                        message: format!("Invalid index : {relative}"),
                     });
                 }
                 Self::generic_array_create_length(len)?;
@@ -1358,10 +1355,7 @@ impl InterpreterCore {
                 } else {
                     let mapper = arg(self, 0)?;
                     if !mapper.is_callable() {
-                        return Err(InterpreterError::TypeError {
-                            expected: "callable Array.prototype.flatMap mapper".to_string(),
-                            got: mapper.type_name().to_string(),
-                        });
+                        return Err(InterpreterError::not_a_function(&mapper));
                     }
                     (1.0, Some(mapper), arg(self, 1)?)
                 };
@@ -2036,7 +2030,7 @@ impl InterpreterCore {
     pub(super) fn generic_is_array(&self, object: ObjectId) -> Result<bool, InterpreterError> {
         let mut current = object;
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-            if let Some((target, _handler)) = self.active_proxy_record(current)? {
+            if let Some((target, _handler)) = self.active_proxy_record(current, "IsArray")? {
                 current = target;
                 continue;
             }
@@ -2089,13 +2083,6 @@ impl InterpreterCore {
         RuntimePropertyKey::String(JsString::from(index.to_string()))
     }
 
-    fn generic_key_name(key: &RuntimePropertyKey) -> String {
-        match key {
-            RuntimePropertyKey::String(name) => name.to_string(),
-            RuntimePropertyKey::Symbol(_) => "(symbol)".to_string(),
-        }
-    }
-
     pub(super) fn generic_length_key() -> RuntimePropertyKey {
         RuntimePropertyKey::String(JsString::from("length"))
     }
@@ -2105,10 +2092,7 @@ impl InterpreterCore {
     }
 
     fn generic_length_error() -> InterpreterError {
-        InterpreterError::TypeError {
-            expected: "array length at most 2^53 - 1".to_string(),
-            got: "a longer result".to_string(),
-        }
+        InterpreterError::type_error("Invalid array length")
     }
 
     /// [[Get]](O, P). IFC: the stored label of the property read joins the
@@ -2186,10 +2170,7 @@ impl InterpreterCore {
             if core.proxy_aware_define_own_property(module, object, key.clone(), fields, 0)? {
                 Ok(())
             } else {
-                Err(InterpreterError::TypeError {
-                    expected: "definable element on an Array species result".to_string(),
-                    got: "a refused [[DefineOwnProperty]]".to_string(),
-                })
+                Err(core.refused_definition(object, &key))
             }
         })
     }
@@ -2366,10 +2347,7 @@ impl InterpreterCore {
         if self.proxy_aware_set_runtime_property(m, o, key, value, receiver, 0)? {
             Ok(())
         } else {
-            Err(InterpreterError::TypeError {
-                expected: format!("writable property {}", Self::generic_key_name(key)),
-                got: "a refused [[Set]]".to_string(),
-            })
+            Err(self.refused_write(m, o, key))
         }
     }
 
@@ -2392,10 +2370,7 @@ impl InterpreterCore {
         if self.proxy_aware_delete_runtime_property(m, o, key, 0)? {
             Ok(())
         } else {
-            Err(InterpreterError::TypeError {
-                expected: format!("configurable property {}", Self::generic_key_name(key)),
-                got: "a refused [[Delete]]".to_string(),
-            })
+            Err(self.refused_deletion(m, o, key))
         }
     }
 
@@ -2666,10 +2641,7 @@ impl InterpreterCore {
                     let method = core.get_v(module, &element, &to_locale_string)?;
                     core.observe_scoped_callback_result()?;
                     if !method.is_callable() {
-                        return Err(InterpreterError::TypeError {
-                            expected: "callable toLocaleString of an element".to_string(),
-                            got: method.type_name().to_string(),
-                        });
+                        return Err(InterpreterError::not_a_function(&method));
                     }
                     let result = core.call_conversion_method(
                         module,

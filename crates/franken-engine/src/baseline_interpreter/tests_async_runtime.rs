@@ -1836,7 +1836,7 @@ fn proxy_revocation_and_reflect_call_construct_are_executable() {
     );
     assert!(matches!(
         core.chain_data_property(*error_id, "message"),
-        Some(Value::Str(message)) if message.contains("revoked Proxy")
+        Some(Value::Str(message)) if message.contains("a proxy that has been revoked")
     ));
     assert_eq!(core.pending_exception_label, Label::Public);
     assert!(core.active_inline_callback_context_label.is_none());

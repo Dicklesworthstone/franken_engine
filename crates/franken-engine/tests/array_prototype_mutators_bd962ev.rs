@@ -133,7 +133,7 @@ fn array_length_assignment_rejects_invalid_lengths_bd_xulus() {
     ] {
         let out = eval_error(src);
         assert!(
-            out.contains("range error") && out.contains("array length"),
+            out.contains("RangeError: Invalid array length"),
             "{src} should be an array length RangeError, got {out:?}"
         );
     }

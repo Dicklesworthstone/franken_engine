@@ -347,7 +347,7 @@ fn invalid_raw_text_keeps_the_original_parser_diagnostic() {
             || padded(units.last())
             || matches!(units.first(), Some(0x7b | 0x5b))
         {
-            expected.json_syntax_error(0)
+            expected.json_syntax_error(syntax_error::raw_refusal(&units))
         } else {
             expected.json_parse_document(&units)
         };

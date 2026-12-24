@@ -377,7 +377,7 @@ fn string_from_code_point_invalid_values_throw_range_error_bd_xulus() {
     ] {
         let out = eval(source);
         assert!(
-            out.contains("range error") && out.contains("String.fromCodePoint"),
+            out.contains("RangeError: Invalid code point "),
             "{source} should throw RangeError instead of returning a partial string, got {out:?}"
         );
     }

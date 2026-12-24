@@ -1,0 +1,96 @@
+ta ctor 5 | TypeError: The .constructor property is not an object
+ta species 5 | TypeError: object.constructor[Symbol.species] is not a constructor
+ta species object | TypeError: Method %TypedArray%.prototype.map called on incompatible receiver #<Object>
+ta species short | TypeError: Derived TypedArray constructor created an array which was too small
+ab ctor 5 | TypeError: The .constructor property is not an object
+ab species 5 | TypeError: object.constructor[Symbol.species] is not a constructor
+re ctor 5 | TypeError: The .constructor property is not an object
+re species 5 | TypeError: object.constructor[Symbol.species] is not a constructor
+arr species 5 | TypeError: object.constructor[Symbol.species] is not a constructor
+arr species closed | TypeError: Cannot define property 0, object is not extensible
+detached ta | TypeError: Cannot perform Construct on a detached ArrayBuffer
+detached dv | TypeError: Cannot perform DataView constructor on a detached ArrayBuffer
+detached resize | TypeError: Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer
+detached transfer | TypeError: Cannot perform ArrayBuffer.prototype.transfer on a detached ArrayBuffer
+detached slice | TypeError: Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer
+detached fill | TypeError: Cannot perform %TypedArray%.prototype.fill on a detached or out-of-bounds ArrayBuffer
+detached map | TypeError: Cannot perform %TypedArray%.prototype.map on a detached or out-of-bounds ArrayBuffer
+detached join | TypeError: Cannot perform %TypedArray%.prototype.join on a detached or out-of-bounds ArrayBuffer
+detached set | TypeError: Cannot perform %TypedArray%.prototype.set on a detached or out-of-bounds ArrayBuffer
+detached subarray | TypeError: Cannot perform Construct on a detached ArrayBuffer
+detached getInt8 | TypeError: Cannot perform DataView.prototype.getInt8 on a detached or out-of-bounds ArrayBuffer
+detached dv byteLength | TypeError: Cannot perform get DataView.prototype.byteLength on a detached or out-of-bounds ArrayBuffer
+detached dv byteOffset | TypeError: Cannot perform get DataView.prototype.byteOffset on a detached or out-of-bounds ArrayBuffer
+detached values | TypeError: Cannot perform %TypedArray%.prototype.values on a detached or out-of-bounds ArrayBuffer
+detached spread | TypeError: Cannot perform %TypedArray%.prototype.values on a detached or out-of-bounds ArrayBuffer
+Promise call | TypeError: Promise constructor cannot be invoked without 'new'
+Map call | TypeError: Constructor Map requires 'new'
+Set call | TypeError: Constructor Set requires 'new'
+WeakMap call | TypeError: Constructor WeakMap requires 'new'
+Uint8Array call | TypeError: Constructor Uint8Array requires 'new'
+ArrayBuffer call | TypeError: Constructor ArrayBuffer requires 'new'
+DataView call | TypeError: Constructor DataView requires 'new'
+class call | TypeError: Class constructor A cannot be invoked without 'new'
+class call anonymous | TypeError: Class constructors cannot be invoked without 'new'
+FinalizationRegistry call | TypeError: Constructor FinalizationRegistry requires 'new'
+URL call | TypeError: Class constructor URL cannot be invoked without 'new'
+EventTarget call | TypeError: Class constructor EventTarget cannot be invoked without 'new'
+args callee | TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them
+fn caller | TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them
+throw method | TypeError: The iterator does not provide a 'throw' method.
+defineGetter | TypeError: Object.prototype.__defineGetter__: Expecting function
+defineSetter | TypeError: Object.prototype.__defineSetter__: Expecting function
+toJSON | TypeError: toISOString is not a function
+toJSON plain | TypeError: toISOString is not a function
+invalid date iso | RangeError: Invalid time value
+hint 1 | TypeError: Invalid hint: 1
+hint str | TypeError: Invalid hint: x
+hint none | TypeError: Invalid hint: undefined
+hint receiver | TypeError: Method Date.prototype [ @@toPrimitive ] called on incompatible receiver 5
+iter take neg | RangeError: -1 must be positive
+iter take NaN | RangeError: NaN must be positive
+iter drop neg | RangeError: -1 must be positive
+iter map 5 | TypeError: number 5 is not a function
+iter flatMap | TypeError: Iterator.prototype.flatMap called on non-object
+iter from 5 | TypeError: Iterator.from called on non-object
+iter new | TypeError: Abstract class Iterator not directly constructable
+iter result | TypeError: Iterator result 5 is not an object
+iter return | TypeError: return called on non-object
+iter call | TypeError: Iterator.prototype.map called on non-object
+iter reduce | TypeError: Reduce of a done iterator with no initial value
+gen running | TypeError: Generator is already running
+no such exec | TypeError: Method RegExp.prototype.exec called on incompatible receiver #<Object>
+exec 5 | no error
+replace getter | TypeError: number 5 is not a function
+match 5 | TypeError: '5' returned for property 'Symbol(Symbol.match)' of object '#<Object>' is not a function
+split 5 | TypeError: object is not a function
+raw null | TypeError: Cannot convert undefined or null to object
+raw no raw | TypeError: Cannot convert undefined or null to object
+escape | TypeError: input argument must be a string
+toLocaleString null | TypeError: number 5 is not a function
+push long | TypeError: Pushing 1 elements on an array-like of length 9007199254740991 is disallowed, as the total surpasses 2**53-1
+concat long | TypeError: Invalid array length
+splice long | TypeError: Invalid array length
+unshift long | TypeError: Invalid array length
+fn new arrow | TypeError: f is not a constructor
+new method | TypeError: o.m is not a constructor
+new Math | TypeError: Math is not a constructor
+new parseInt | TypeError: parseInt is not a constructor
+Math call | TypeError: Math is not a function
+reflect construct 5 | TypeError: 5 is not a constructor
+reflect construct nt | TypeError: 5 is not a constructor
+reflect apply 5 | TypeError: Function.prototype.apply was called on 5, which is a number and not a function
+reflect apply list | TypeError: CreateListFromArrayLike called on non-object
+bind 5 | TypeError: Bind must be called on a function
+captureStackTrace | TypeError: invalid_argument
+usp foreach | TypeError: The "callback" argument must be of type function. Received undefined
+queueMicrotask | TypeError: The "callback" argument must be of type function. Received type number (5)
+setTimeout | TypeError: The "callback" argument must be of type function. Received type number (5)
+structuredClone | TypeError: The "The value argument must be specified" argument must be specified
+try 5 | TypeError: number 5 is not a function
+all 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+all none | TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+any empty | AggregateError: All promises were rejected
+self | TypeError: Chaining cycle detected for promise #<Promise>
+fromAsync 5 | TypeError: 5 is not a function
+fromAsync null | TypeError: Cannot read properties of null (reading 'Symbol(Symbol.asyncIterator)')

@@ -667,9 +667,13 @@ impl InterpreterCore {
                     .saturating_add(192);
                 self.json_reserve_temporary(diagnostic_bytes)?;
                 let message = match resolution {
-                    ModuleExportResolution::Missing => format!(
-                        "The requested module '{source}' does not provide an export named '{name}'"
-                    ),
+                    ModuleExportResolution::Missing => match self.missing_export(source, name) {
+                        Ok(message) => message,
+                        Err(refused) => {
+                            self.json_release_temporary(diagnostic_bytes);
+                            return Err(refused);
+                        }
+                    },
                     ModuleExportResolution::Ambiguous => format!(
                         "The requested module '{source}' has an ambiguous export named '{name}'"
                     ),

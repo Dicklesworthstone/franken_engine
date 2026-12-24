@@ -391,7 +391,7 @@ fn arraybuffer_backing_store_conformance_vectors() {
             "arraybuffer",
             "new ArrayBuffer(-1)",
             "eval.runtime.fault",
-            Some("invalid ArrayBuffer byteLength"),
+            Some("Invalid array buffer length"),
             0,
             "range_rejected",
         ),
@@ -423,9 +423,10 @@ fn arraybuffer_backing_store_conformance_vectors() {
             .filter(|log| log.actual_kind == "engine_error")
             .all(
                 |log| log.error_code.as_deref() == Some("eval.runtime.fault")
-                    && log.error_message.as_deref().is_some_and(|message| {
-                        message.contains("ArrayBuffer") && message.contains("byteLength")
-                    }),
+                    && log
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|message| message.starts_with("RangeError: ")),
             ),
         "ArrayBuffer rejection vectors must emit deterministic structured runtime errors"
     );
@@ -488,7 +489,7 @@ fn typed_array_constructor_view_conformance_vectors() {
             "typedarray",
             "new Int32Array(new ArrayBuffer(4), 1)",
             "eval.runtime.fault",
-            Some("misaligned"),
+            Some("start offset of Int32Array should be a multiple of 4"),
             4,
             "range_rejected",
         ),
@@ -497,7 +498,7 @@ fn typed_array_constructor_view_conformance_vectors() {
             "typedarray",
             "new Uint32Array(new ArrayBuffer(5))",
             "eval.runtime.fault",
-            Some("not a multiple"),
+            Some("byte length of Uint32Array should be a multiple of 4"),
             5,
             "range_rejected",
         ),
@@ -661,7 +662,7 @@ fn data_view_integer_accessors_conformance_vectors() {
             "dataview_integer_accessors",
             "new DataView(new ArrayBuffer(4), 5)",
             "eval.runtime.fault",
-            Some("DataView byteOffset"),
+            Some("Start offset 5 is outside the bounds of the buffer"),
             4,
             "range_rejected",
         ),
@@ -670,7 +671,7 @@ fn data_view_integer_accessors_conformance_vectors() {
             "dataview_integer_accessors",
             "var b = new ArrayBuffer(4); var d = new DataView(b); d.getUint32(1)",
             "eval.runtime.fault",
-            Some("out of bounds"),
+            Some("Offset is outside the bounds of the DataView"),
             4,
             "range_rejected",
         ),
@@ -696,7 +697,7 @@ fn data_view_integer_accessors_conformance_vectors() {
                     && log
                         .error_message
                         .as_deref()
-                        .is_some_and(|message| message.contains("DataView"))
+                        .is_some_and(|message| message.starts_with("RangeError: "))
             ),
         "DataView rejection vectors must emit deterministic structured runtime errors"
     );

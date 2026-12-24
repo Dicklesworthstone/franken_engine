@@ -234,7 +234,9 @@ fn non_function_callback_is_typed_error_bd_8nrud() {
         "a non-function nextTick callback must fail typed; stderr: {stderr}"
     );
     assert!(
-        stderr.contains("nextTick") || stderr.contains("type error"),
-        "failure should name the callback type error; stderr: {stderr}"
+        stderr.contains(
+            "The \"callback\" argument must be of type function. Received type number (42)"
+        ),
+        "the error must be Node's; stderr: {stderr}"
     );
 }

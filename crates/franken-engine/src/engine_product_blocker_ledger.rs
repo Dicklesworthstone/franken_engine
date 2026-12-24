@@ -1188,13 +1188,14 @@ pub fn classify_corpus_failure(
         };
     }
 
-    let failure_cluster = if reason_lower.contains("type error") {
-        "runtime_type_error"
-    } else if failure_class == "engine_crash" {
-        "engine_crash"
-    } else {
-        "compat_divergence"
-    };
+    let failure_cluster =
+        if reason_lower.contains("type error") || reason_lower.contains("typeerror") {
+            "runtime_type_error"
+        } else if failure_class == "engine_crash" {
+            "engine_crash"
+        } else {
+            "compat_divergence"
+        };
 
     CorpusFailureClassification {
         failure_cluster,

@@ -111,6 +111,9 @@ pub(super) struct PreparedArrayBuffer {
     label: Label,
 }
 
+const RESIZE_LENGTH: &str = "newLength of ArrayBuffer.prototype.resize";
+const GROW_LENGTH: &str = "newLength of SharedArrayBuffer.prototype.grow";
+
 impl InterpreterCore {
     /// ES2024 25.1.4.1 steps 2-3 & 25.1.2.1 step 3a (`AllocateArrayBuffer`):
     /// coerce `length` and `options.maxByteLength` and check `byteLength <= maxByteLength`
@@ -139,7 +142,7 @@ impl InterpreterCore {
                 && byte_length > max
             {
                 return Err(InterpreterError::RangeError {
-                    message: format!("byteLength {byte_length} exceeds maxByteLength {max}"),
+                    message: "Invalid array buffer max length".to_string(),
                 });
             }
             Ok((byte_length, max_byte_length))
@@ -338,10 +341,13 @@ impl InterpreterCore {
     ) -> Result<u64, InterpreterError> {
         let number = self.object_to_number_primitive(module, value)?;
         Self::to_index_value(&number)?.ok_or_else(|| InterpreterError::RangeError {
-            message: format!(
-                "invalid {what} {}; it must be an integer from 0 to 2^53 - 1",
-                self.value_to_string(&number)
-            ),
+            message: match what {
+                "maxByteLength" => "Invalid array buffer max length",
+                RESIZE_LENGTH => "ArrayBuffer.prototype.resize: Invalid length parameter",
+                GROW_LENGTH => "SharedArrayBuffer.prototype.grow: Invalid length parameter",
+                _ => "Invalid array buffer length",
+            }
+            .to_string(),
         })
     }
 
@@ -690,7 +696,7 @@ impl InterpreterCore {
                     });
                 };
                 self.clear_pending_hostcall_result_label();
-                let new_len = self.buffer_byte_index(Some(module), argument, "newLength")?;
+                let new_len = self.buffer_byte_index(Some(module), argument, RESIZE_LENGTH)?;
                 if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
                     op_label = op_label.join(&coerce_label);
                     error_observed = error_observed.join(&coerce_label);
@@ -704,9 +710,8 @@ impl InterpreterCore {
                 }
                 if new_len > max {
                     return Err(InterpreterError::RangeError {
-                        message: format!(
-                            "ArrayBuffer.prototype.resize: {new_len} exceeds maxByteLength {max}"
-                        ),
+                        message: "ArrayBuffer.prototype.resize: Invalid length parameter"
+                            .to_string(),
                     });
                 }
                 self.resize_buffer_bytes_with_label(buffer, new_len, &op_label)?;
@@ -740,9 +745,7 @@ impl InterpreterCore {
                 && new_len > max
             {
                 return Err(InterpreterError::RangeError {
-                    message: format!(
-                        "ArrayBuffer.prototype.transfer: {new_len} exceeds maxByteLength {max}"
-                    ),
+                    message: "Invalid array buffer length".to_string(),
                 });
             }
             if new_len as u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH {
@@ -822,7 +825,7 @@ impl InterpreterCore {
                 });
             };
             self.clear_pending_hostcall_result_label();
-            let new_len = self.buffer_byte_index(Some(module), argument, "newLength")?;
+            let new_len = self.buffer_byte_index(Some(module), argument, GROW_LENGTH)?;
             if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
                 op_label = op_label.join(&coerce_label);
                 error_observed = error_observed.join(&coerce_label);
@@ -830,9 +833,8 @@ impl InterpreterCore {
             let current = self.buffer_backing(buffer)?.bytes.len();
             if new_len < current || new_len > max {
                 return Err(InterpreterError::RangeError {
-                    message: format!(
-                        "SharedArrayBuffer.prototype.grow: {new_len} is outside {current}..={max}"
-                    ),
+                    message: "SharedArrayBuffer.prototype.grow: Invalid length parameter"
+                        .to_string(),
                 });
             }
             self.resize_buffer_bytes_with_label(buffer, new_len, &op_label)?;

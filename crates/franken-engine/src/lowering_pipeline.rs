@@ -2388,6 +2388,7 @@ fn lower_ir0_to_ir1_on_current_stack(
             Statement::FunctionDeclaration(_) | Statement::ClassDeclaration(_)
         ))
         .then(|| DiagnosticPosition::from_span(*statement.span()));
+        op_spans.enter_statement(statement);
         match statement {
             Statement::Import(import) => {
                 let specifier = import.source.clone();
@@ -4825,12 +4826,14 @@ impl DestructuringIteratorScope {
     #[allow(clippy::too_many_arguments)]
     fn begin(
         source_bid: BindingId,
+        source: PatternSource,
         ops: &mut Vec<Ir1Op>,
         bindings: &mut LoweringBindings,
         binding_lookup: &mut BTreeMap<String, BindingId>,
         binding_index: &mut BindingId,
         scope_id: ScopeId,
         label_counter: &mut u32,
+        span_table: &mut Ir1SpanCollector,
     ) -> Result<Self, LoweringPipelineError> {
         let iterator_bid = alloc_internal_binding(
             bindings,
@@ -4871,6 +4874,11 @@ impl DestructuringIteratorScope {
                 capability: "builtin:DestructureIteratorInit".to_string(),
                 arg_count: 1,
             },
+        ]);
+        if let PatternSource::Named(text) = source {
+            span_table.name_operand(ops, || text);
+        }
+        ops.extend([
             Ir1Op::StoreBinding {
                 binding_id: iterator_bid,
             },
@@ -5088,6 +5096,7 @@ fn lower_destructuring_to_ir1(
     target_store: DestructuringTargetStore,
     prepared_status: Option<PreparedDynamicNameStatus>,
 ) -> Result<(), LoweringPipelineError> {
+    let source = std::mem::take(&mut span_table.pattern_source);
     match pattern {
         BindingPattern::Identifier(_) => {
             // Simple binding — already handled by StoreBinding above.
@@ -5101,6 +5110,16 @@ fn lower_destructuring_to_ir1(
             ops.push(Ir1Op::HostCall {
                 capability: "builtin:RequireObjectCoercible".to_string(),
                 arg_count: 1,
+            });
+            span_table.name_operand(ops, || {
+                let first = props.first().and_then(|property| {
+                    let default = match &property.value {
+                        BindingPattern::Rest(_) => return None,
+                        value => matches!(value, BindingPattern::AssignmentPattern { .. }),
+                    };
+                    Some((pattern_key_text(&property.key, property.computed)?, default))
+                });
+                source.object_pattern_text(first)
             });
             ops.push(Ir1Op::Discard);
             let mut rest_excluded_keys: Vec<Ir1Op> = Vec::new();
@@ -5308,12 +5327,14 @@ fn lower_destructuring_to_ir1(
         BindingPattern::ArrayPattern(elements) => {
             let iterator = DestructuringIteratorScope::begin(
                 source_bid,
+                source,
                 ops,
                 bindings,
                 binding_lookup,
                 binding_index,
                 scope_id,
                 label_counter,
+                span_table,
             )?;
             for element in elements {
                 let Some(element) = element else {
@@ -5761,12 +5782,14 @@ fn lower_array_assignment_pattern_to_ir1(
 ) -> Result<(), LoweringPipelineError> {
     let iterator = DestructuringIteratorScope::begin(
         source_bid,
+        PatternSource::Unnamed,
         ops,
         bindings,
         binding_lookup,
         binding_index,
         scope_id,
         label_counter,
+        span_table,
     )?;
     for (index, element) in elements.iter().enumerate() {
         let Some(element) = element else {
@@ -5841,6 +5864,14 @@ fn lower_object_assignment_pattern_to_ir1(
     ops.push(Ir1Op::HostCall {
         capability: "builtin:RequireObjectCoercible".to_string(),
         arg_count: 1,
+    });
+    let source = std::mem::take(&mut span_table.pattern_source);
+    span_table.name_operand(ops, || {
+        let first = properties.first().and_then(|property| {
+            let default = matches!(property.value, Expression::Assignment { .. });
+            Some((pattern_key_text(&property.key, property.computed)?, default))
+        });
+        source.object_pattern_text(first)
     });
     ops.push(Ir1Op::Discard);
     let mut excluded_keys = Vec::new();
@@ -6069,9 +6100,170 @@ fn push_generator_prologue_end(body_ops: &mut Vec<Ir1Op>) {
 struct Ir1SpanCollector {
     op_spans: Vec<Ir1OpSpanEntry>,
     diagnostic_locations: Ir1DiagnosticLocations,
+    /// Where the statement being lowered starts.
+    statement: DiagnosticPosition,
+    /// What the pattern about to be lowered takes apart.
+    pattern_source: PatternSource,
+    /// The list about to be lowered holds the arguments of a call.
+    lists_arguments: bool,
+}
+
+/// What a destructuring pattern takes apart, for the message when that is
+/// undefined, null or not iterable.
+#[derive(Default)]
+enum PatternSource {
+    /// A value of the pattern around it, or of a loop.
+    #[default]
+    Unnamed,
+    Parameter,
+    Named(String),
+}
+
+impl PatternSource {
+    /// V8 names every source of an object pattern, but only the simplest
+    /// sources of an array pattern.
+    fn of(pattern: &BindingPattern, source: Option<&Expression>) -> Self {
+        match (pattern, source) {
+            (BindingPattern::ObjectPattern(_), Some(source)) => {
+                Self::Named(expression_text(source, 0))
+            }
+            (
+                BindingPattern::ArrayPattern(_),
+                Some(
+                    source @ (Expression::Identifier(_)
+                    | Expression::This
+                    | Expression::SloppyThis
+                    | Expression::NumericLiteral(_)
+                    | Expression::FloatLiteral(_)
+                    | Expression::BooleanLiteral(_)
+                    | Expression::NullLiteral
+                    | Expression::UndefinedLiteral
+                    | Expression::ObjectLiteral(_)
+                    | Expression::New { .. }),
+                ),
+            ) => Self::Named(iterable_text(source)),
+            _ => Self::Unnamed,
+        }
+    }
+
+    /// The text for an object pattern whose first property is `key`, with a
+    /// default value or not. The interpreter completes it
+    /// (`name_failed_operand`).
+    fn object_pattern_text(self, key: Option<(String, bool)>) -> String {
+        match (self, key) {
+            (Self::Unnamed, Some((key, _))) | (_, Some((key, true))) => {
+                format!("(reading '{key}')")
+            }
+            (Self::Named(source), Some((key, false))) => {
+                format!("property '{key}' of '{source}'")
+            }
+            (Self::Named(source), None) => format!("'{source}'"),
+            (Self::Parameter, Some((key, false))) => format!("property '{key}' of ?"),
+            (Self::Unnamed | Self::Parameter, None) => "?".to_string(),
+        }
+    }
+}
+
+/// The name of a property in an object pattern, unless it is computed.
+fn pattern_key_text(key: &Expression, computed: bool) -> Option<String> {
+    let text = match key {
+        _ if computed => return None,
+        Expression::NumericLiteral(value) => value.to_string(),
+        key => well_formed_static_name(key)?.to_string(),
+    };
+    (text.len() <= CALLEE_TEXT_LIMIT).then_some(text)
+}
+
+/// How an error names a value that is not iterable.
+fn iterable_text(expression: &Expression) -> String {
+    match expression {
+        Expression::Call { callee, .. } | Expression::New { callee, .. } => format!(
+            "{} is not a function or its return value",
+            expression_text(callee, 0)
+        ),
+        Expression::ObjectLiteral(properties) if properties.is_empty() => "{}".to_string(),
+        Expression::ObjectLiteral(_) => format!("{{{UNNAMED_PART}}}"),
+        other => expression_text(other, 0),
+    }
+}
+
+/// A call's arguments as one list.
+fn argument_list(arguments: &[Expression], span_table: &mut Ir1SpanCollector) -> Expression {
+    span_table.lists_arguments = true;
+    Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect())
+}
+
+/// What an error calls the spread elements of a list.
+#[derive(Clone, Copy)]
+enum SpreadNames {
+    Elements,
+    /// V8 names the only spread argument of a call, if it is the last one.
+    LastArgument,
+    None,
+}
+
+impl SpreadNames {
+    fn of_arguments<'a>(mut arguments: impl DoubleEndedIterator<Item = &'a Expression>) -> Self {
+        let spreads = |argument: &Expression| matches!(argument, Expression::SpreadElement(_));
+        if arguments.next_back().is_some_and(spreads) && !arguments.any(spreads) {
+            Self::LastArgument
+        } else {
+            Self::None
+        }
+    }
 }
 
 impl Ir1SpanCollector {
+    /// The table of a function inside the statement being lowered.
+    fn nested(&self) -> Self {
+        Self {
+            statement: self.statement,
+            ..Self::default()
+        }
+    }
+
+    fn enter_statement(&mut self, statement: &Statement) {
+        let site = DiagnosticPosition::from_span(*statement.span());
+        if site.is_known() {
+            self.statement = site;
+        }
+    }
+
+    /// Record what an error at the last op calls the value it fails on.
+    fn name_operand(&mut self, ops: &[Ir1Op], text: impl FnOnce() -> String) {
+        let Some(index) = ops.len().checked_sub(1) else {
+            return;
+        };
+        if self.statement.is_known() {
+            self.record_diagnostic_site(index, ops.len(), self.statement);
+            self.diagnostic_locations
+                .callee_texts
+                .insert(index, text().into());
+        }
+    }
+
+    /// A spread argument fails where its call is.
+    fn move_argument_sites(&mut self, op_start: usize, site: DiagnosticPosition) {
+        let statement = self.statement;
+        let Ir1DiagnosticLocations {
+            op_locations,
+            callee_texts,
+            ..
+        } = &mut self.diagnostic_locations;
+        for entry in op_locations.iter_mut().rev() {
+            if entry.op_start < op_start {
+                break;
+            }
+            if (entry.line, entry.column) == (statement.line, statement.column)
+                && callee_texts
+                    .get(&entry.op_start)
+                    .is_some_and(|text| text.starts_with("..."))
+            {
+                (entry.line, entry.column) = (site.line, site.column);
+            }
+        }
+    }
+
     fn record_diagnostic_site(&mut self, op_start: usize, op_end: usize, site: DiagnosticPosition) {
         if op_end > op_start && site.is_known() {
             self.diagnostic_locations
@@ -6121,6 +6313,9 @@ impl Ir1SpanCollector {
     ) {
         if !site.is_known() {
             return;
+        }
+        if stages_argument_array(arguments) {
+            self.move_argument_sites(op_start, site);
         }
         // The call is the last op. Behind an optional one are the ops that
         // keep its result. A callee that became a host call has no text: an
@@ -6326,6 +6521,7 @@ fn lower_function_parameter_prologue(
             body_ops.push(Ir1Op::Pop);
             continue;
         }
+        span_table.pattern_source = PatternSource::Parameter;
         lower_destructuring_to_ir1(
             pattern,
             source_bid,
@@ -6600,6 +6796,7 @@ fn lower_statement_to_ir1_with_flow(
     control_flow: ControlFlowTargets,
     label_ctx: &LabelContext,
 ) -> Result<(), LoweringPipelineError> {
+    span_table.enter_statement(statement);
     match statement {
         // ES2020 B.3.3 (bd-9vouw.242): when a non-strict block function
         // declaration is evaluated, the block's binding of its name is
@@ -7067,6 +7264,8 @@ fn lower_statement_to_ir1_with_flow(
                 // If the pattern is a simple Identifier, we're done.
                 // For destructuring patterns, emit property-extraction ops.
                 if !matches!(d.pattern, BindingPattern::Identifier(_)) {
+                    span_table.pattern_source =
+                        PatternSource::of(&d.pattern, d.initializer.as_ref());
                     lower_destructuring_to_ir1(
                         &d.pattern,
                         source_binding_id,
@@ -7623,6 +7822,7 @@ fn lower_statement_to_ir1_with_flow(
                 span_table,
             )?;
             ops.push(Ir1Op::ForOfInit);
+            span_table.name_operand(ops, || iterable_text(&for_of_stmt.iterable));
             let iterator_binding_id = alloc_internal_binding(
                 bindings,
                 binding_lookup,
@@ -8808,7 +9008,7 @@ fn lower_statement_to_ir1_with_flow(
                 &mut body_binding_index,
                 body_scope,
             )?;
-            let mut body_spans = Ir1SpanCollector::default();
+            let mut body_spans = span_table.nested();
             let parameter_prologue = lower_function_parameter_prologue(
                 &destructure_params,
                 None,
@@ -9037,7 +9237,7 @@ fn lower_statement_to_ir1_with_flow(
                 body_scope,
             )?;
             emit_class_call_check(&mut body_ops, &class_name, &mut body_label_counter);
-            let mut body_spans = Ir1SpanCollector::default();
+            let mut body_spans = span_table.nested();
             let parameter_prologue = lower_function_parameter_prologue(
                 &destructure_params,
                 Some(&class_name),
@@ -9293,7 +9493,7 @@ fn lower_statement_to_ir1_with_flow(
                     &mut m_binding_index,
                     m_scope,
                 )?;
-                let mut m_spans = Ir1SpanCollector::default();
+                let mut m_spans = span_table.nested();
                 let parameter_prologue = lower_function_parameter_prologue(
                     &m_destructure_params,
                     None,
@@ -17217,10 +17417,13 @@ fn emit_class_call_check(ops: &mut Vec<Ir1Op>, class_name: &str, label_counter: 
     ops.push(Ir1Op::JumpIfTruthy {
         label_id: constructed,
     });
+    let refusal = if class_name.is_empty() {
+        "Class constructors cannot be invoked without 'new'".to_string()
+    } else {
+        format!("Class constructor {class_name} cannot be invoked without 'new'")
+    };
     ops.push(Ir1Op::LoadLiteral {
-        value: Ir1Literal::String(
-            format!("Class constructor {class_name} cannot be invoked without 'new'").into(),
-        ),
+        value: Ir1Literal::String(refusal.into()),
     });
     ops.push(Ir1Op::HostCall {
         capability: "builtin:TypeError".to_string(),
@@ -18299,6 +18502,7 @@ fn check_global_object_assignment_pattern(
 /// An elision is a hole: it moves `length` and defines no property.
 fn lower_incremental_array_elements_to_ir1<'a>(
     elements: impl Iterator<Item = Option<&'a Expression>>,
+    spread_names: SpreadNames,
     ctx: ExpressionLowerCtx<'_>,
 ) -> Result<(), LoweringPipelineError> {
     let ExpressionLowerCtx {
@@ -18368,7 +18572,17 @@ fn lower_incremental_array_elements_to_ir1<'a>(
             label_counter,
             span_table,
         )?;
+        let spreads = matches!(append, Ir1Op::SpreadIntoArray);
         ops.push(append);
+        match spread_names {
+            SpreadNames::Elements if spreads => {
+                span_table.name_operand(ops, || iterable_text(expr));
+            }
+            SpreadNames::LastArgument if spreads => {
+                span_table.name_operand(ops, || format!("...{}", expression_text(expr, 0)));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -18547,6 +18761,7 @@ fn lower_guarded_call_to_ir1(
         }
         lower_incremental_array_elements_to_ir1(
             arguments.iter().map(Some),
+            SpreadNames::of_arguments(arguments.iter()),
             ExpressionLowerCtx {
                 ops,
                 bindings,
@@ -18863,7 +19078,7 @@ fn lower_member_spread_call_to_reflect_apply(
     ops.push(Ir1Op::LoadBinding {
         binding_id: receiver_binding,
     });
-    let args_array = Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+    let args_array = argument_list(arguments, span_table);
     lower_expression_to_ir1(
         &args_array,
         ops,
@@ -18952,7 +19167,7 @@ fn lower_optional_member_spread_call_to_reflect_apply(
     ops.push(Ir1Op::LoadBinding {
         binding_id: temp_obj,
     });
-    let args_array = Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+    let args_array = argument_list(arguments, span_table);
     lower_expression_to_ir1(
         &args_array,
         ops,
@@ -19273,8 +19488,7 @@ fn try_lower_optional_chain_to_ir1(
                             value: Ir1Literal::Undefined,
                         });
                     }
-                    let argument_list =
-                        Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                    let argument_list = argument_list(arguments, span_table);
                     lower_expression_to_ir1(
                         &argument_list,
                         ops,
@@ -19634,8 +19848,7 @@ fn try_lower_postfix_chain_to_ir1(
                         ops.push(Ir1Op::LoadBinding {
                             binding_id: receiver_binding,
                         });
-                        let args_array =
-                            Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                        let args_array = argument_list(arguments, span_table);
                         lower_expression_to_ir1(
                             &args_array,
                             ops,
@@ -19763,8 +19976,7 @@ fn try_lower_postfix_chain_to_ir1(
                     ops.push(Ir1Op::LoadLiteral {
                         value: Ir1Literal::Undefined,
                     });
-                    let args_array =
-                        Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                    let args_array = argument_list(arguments, span_table);
                     lower_expression_to_ir1(
                         &args_array,
                         ops,
@@ -21490,6 +21702,7 @@ fn lower_expression_to_ir1_inner(
                     binding_id: source_bid,
                 });
                 ops.push(Ir1Op::Discard);
+                span_table.pattern_source = PatternSource::Named(expression_text(right, 0));
                 lower_object_assignment_pattern_to_ir1(
                     properties,
                     source_bid,
@@ -21595,8 +21808,7 @@ fn lower_expression_to_ir1_inner(
                 // and construct the parent through
                 // `builtin:ConstructSuperSpread`, which also binds `this`.
                 if stages_argument_array(arguments) {
-                    let argument_list =
-                        Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                    let argument_list = argument_list(arguments, span_table);
                     lower_expression_to_ir1(
                         &argument_list,
                         ops,
@@ -21863,8 +22075,7 @@ fn lower_expression_to_ir1_inner(
                 // the argument array and call through ReflectApply, which
                 // reads [method, this, argsList] like the free-callee path.
                 if stages_argument_array(arguments) {
-                    let argument_list =
-                        Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                    let argument_list = argument_list(arguments, span_table);
                     lower_expression_to_ir1(
                         &argument_list,
                         ops,
@@ -22193,8 +22404,7 @@ fn lower_expression_to_ir1_inner(
                     label_counter,
                     span_table,
                 )?;
-                let args_array =
-                    Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                let args_array = argument_list(arguments, span_table);
                 lower_expression_to_ir1(
                     &args_array,
                     ops,
@@ -23731,8 +23941,7 @@ fn lower_expression_to_ir1_inner(
                         value: Ir1Literal::Undefined,
                     });
                 }
-                let argument_list =
-                    Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                let argument_list = argument_list(arguments, span_table);
                 lower_expression_to_ir1(
                     &argument_list,
                     ops,
@@ -23835,6 +24044,7 @@ fn lower_expression_to_ir1_inner(
             ops.push(Ir1Op::LoadSuper);
         }
         Expression::ArrayLiteral(elements) => {
+            let lists_arguments = std::mem::take(&mut span_table.lists_arguments);
             // Check if any element is a spread
             let has_spread = elements
                 .iter()
@@ -23854,6 +24064,11 @@ fn lower_expression_to_ir1_inner(
                 ops.push(Ir1Op::NewArray { count: 0 });
                 lower_incremental_array_elements_to_ir1(
                     elements.iter().map(Option::as_ref),
+                    if lists_arguments {
+                        SpreadNames::of_arguments(elements.iter().flatten())
+                    } else {
+                        SpreadNames::Elements
+                    },
                     ExpressionLowerCtx {
                         ops,
                         bindings,
@@ -24316,7 +24531,7 @@ fn lower_expression_to_ir1_inner(
                 &mut body_binding_index,
                 body_scope,
             )?;
-            let mut body_spans = Ir1SpanCollector::default();
+            let mut body_spans = span_table.nested();
             let parameter_prologue = lower_function_parameter_prologue(
                 &destructure_params,
                 name.as_deref(),
@@ -24514,8 +24729,7 @@ fn lower_expression_to_ir1_inner(
                     label_counter,
                     span_table,
                 )?;
-                let args_array =
-                    Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                let args_array = argument_list(arguments, span_table);
                 lower_expression_to_ir1(
                     &args_array,
                     ops,
@@ -24722,7 +24936,7 @@ fn lower_expression_to_ir1_inner(
                 body_scope,
             )?;
             emit_class_call_check(&mut body_ops, &class_name, &mut body_label_counter);
-            let mut body_spans = Ir1SpanCollector::default();
+            let mut body_spans = span_table.nested();
             let parameter_prologue = lower_function_parameter_prologue(
                 &destructure_params,
                 name.as_deref(),
@@ -24970,7 +25184,7 @@ fn lower_expression_to_ir1_inner(
                     &mut m_binding_index,
                     m_scope,
                 )?;
-                let mut m_spans = Ir1SpanCollector::default();
+                let mut m_spans = span_table.nested();
                 let parameter_prologue = lower_function_parameter_prologue(
                     &m_destructure_params,
                     name.as_deref(),

@@ -8408,9 +8408,8 @@ impl InterpreterCore {
                             iterable_id,
                             Value::Object(iterable_id),
                         )?
-                        .ok_or_else(|| InterpreterError::TypeError {
-                            expected: "callable Symbol.iterator method".to_string(),
-                            got: "null or undefined Symbol.iterator".to_string(),
+                        .ok_or_else(|| {
+                            InterpreterError::not_iterable(&Value::Object(iterable_id))
                         })?;
                     observe_pending(self, &mut dynamic_label)?;
                     let intrinsic_kind = match &iterator_method {
@@ -8574,10 +8573,7 @@ impl InterpreterCore {
                     observe_pending(self, &mut dynamic_label)?;
                 }
                 other => {
-                    return Err(InterpreterError::TypeError {
-                        expected: "iterable".to_string(),
-                        got: other.type_name().to_string(),
-                    });
+                    return Err(InterpreterError::not_iterable(&other));
                 }
             }
             if let Some(held) = &held {
@@ -20831,6 +20827,12 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let is_array = match arg {
             Some(Value::Object(object_id)) => self.generic_is_array(object_id)?,
+            Some(Value::BuiltinFunction(builtin))
+                if builtin.kind == BuiltinFunctionKind::CallableProxy =>
+            {
+                self.callable_proxy_parts(&builtin, "IsArray")?;
+                false
+            }
             _ => false,
         };
         Ok(Value::Bool(is_array))
@@ -21118,6 +21120,7 @@ impl InterpreterCore {
             }
             self.dispatch_builtin_function_inner(module, builtin, args, receiver, receiver_register)
         })();
+        let outcome = self.name_before_sealing(module, outcome);
         self.finish_property_read_observation(observation, outcome)
     }
 

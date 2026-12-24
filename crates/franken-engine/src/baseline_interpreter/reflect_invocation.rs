@@ -1100,6 +1100,11 @@ impl InterpreterCore {
         self.simple_callback_temporary_bytes = self
             .simple_callback_temporary_bytes
             .saturating_sub(reserved);
+        // `Reflect.apply(method, receiver, list)` refuses its receiver here.
+        // Once sealed, the error keeps the text it has.
+        if let Some(module) = module.filter(|_| !construct) {
+            outcome = outcome.map_err(|error| self.name_failed_callee(module, error));
+        }
         outcome = self.seal_scoped_native_failure(outcome);
         let context = self
             .active_inline_callback_context_label

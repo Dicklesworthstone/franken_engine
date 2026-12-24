@@ -19418,7 +19418,7 @@ pub(super) fn try_lower_arrow_expression_to_ir1(
         &mut body_binding_index,
         body_scope,
     )?;
-    let mut body_spans = Ir1SpanCollector::default();
+    let mut body_spans = span_table.nested();
     let parameter_prologue = lower_function_parameter_prologue(
         &destructure_params,
         None,

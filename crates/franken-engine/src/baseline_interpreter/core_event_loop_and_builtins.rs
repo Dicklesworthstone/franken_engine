@@ -364,6 +364,7 @@ impl InterpreterCore {
         if NativeBuiltinModule::from_specifier(specifier).is_none()
             && import_bound.is_some()
             && !crate::lowering_pipeline::is_bounded_import_specifier(specifier)
+            && !package_resolution::names_no_core_module(specifier)
         {
             return Err(InterpreterError::ModuleResolutionFailed {
                 specifier: specifier.to_string(),
@@ -1482,10 +1483,7 @@ impl InterpreterCore {
             Value::Undefined
         };
         if !executor.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: "Promise resolver function".to_string(),
-                got: executor.type_name().to_string(),
-            });
+            return Err(self.refused_executor(Some(module), &executor));
         }
         let executor_label = self.join_arg_range_label(args)?;
         let promise = self.create_promise()?;
@@ -2677,9 +2675,7 @@ impl InterpreterCore {
         registration_label: Label,
     ) -> Result<Value, InterpreterError> {
         if !callback.is_callable() {
-            // Preserved lenient legacy contract: a non-callable callback
-            // yields the invalid timer id instead of throwing.
-            return Ok(Value::Int(0));
+            return Err(self.refused_callback(&registration_label, &callback));
         }
         let registration_label = match self.active_execution_context_label() {
             Some(exec_ctx) => registration_label.join(exec_ctx),
@@ -2900,10 +2896,7 @@ impl InterpreterCore {
             None
         };
         let Some(handler) = handler else {
-            return Err(InterpreterError::TypeError {
-                expected: "function".to_string(),
-                got: callback.type_name().to_string(),
-            });
+            return Err(self.refused_callback(&registration_label, callback));
         };
         let mut task_label = registration_label;
         if let Some(exec_ctx) = self.active_execution_context_label() {
@@ -3658,13 +3651,7 @@ impl InterpreterCore {
 
         let Some(length) = Self::to_index_value(&raw_length)? else {
             return Err(InterpreterError::RangeError {
-                message: format!(
-                    "invalid ArrayBuffer byteLength {}; requested value must be an integer from 0 to 2^53 - 1, per-buffer cap is {} bytes, total cap is {} bytes, committed bytes are {}",
-                    self.value_to_string(&raw_length),
-                    MAX_ARRAY_BUFFER_BYTE_LENGTH,
-                    self.config.max_total_memory_bytes,
-                    self.estimated_memory_bytes(),
-                ),
+                message: "Invalid array buffer length".to_string(),
             });
         };
 
@@ -3705,13 +3692,11 @@ impl InterpreterCore {
         value: &Value,
     ) -> Result<usize, InterpreterError> {
         let Some(index) = Self::to_index_value(value)? else {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "invalid {} {field} {}; requested value must be an integer from 0 to 2^53 - 1",
-                    kind.type_name(),
-                    self.value_to_string(value),
-                ),
-            });
+            return Err(error_text::refused_view(
+                field,
+                "typed array",
+                &self.value_to_string(value),
+            ));
         };
         usize::try_from(index).map_err(|_| InterpreterError::RangeError {
             message: format!(
@@ -3786,7 +3771,7 @@ impl InterpreterCore {
         if byte_offset % element_size != 0 {
             return Err(InterpreterError::RangeError {
                 message: format!(
-                    "{} byteOffset {byte_offset} is misaligned for element size {element_size}",
+                    "start offset of {} should be a multiple of {element_size}",
                     kind.type_name(),
                 ),
             });
@@ -3822,12 +3807,11 @@ impl InterpreterCore {
         }
         let buffer_len = self.array_buffer_byte_length(buffer_id)?;
         if byte_offset > buffer_len {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "{} byteOffset {byte_offset} exceeds ArrayBuffer byteLength {buffer_len}",
-                    kind.type_name(),
-                ),
-            });
+            return Err(error_text::refused_view(
+                "byteOffset",
+                "typed array",
+                &byte_offset.to_string(),
+            ));
         }
 
         let remaining = buffer_len - byte_offset;
@@ -3838,7 +3822,7 @@ impl InterpreterCore {
                 if !remaining.is_multiple_of(element_size) {
                     return Err(InterpreterError::RangeError {
                         message: format!(
-                            "{} view byteLength {remaining} is not a multiple of element size {element_size}",
+                            "byte length of {} should be a multiple of {element_size}",
                             kind.type_name(),
                         ),
                     });
@@ -3858,10 +3842,7 @@ impl InterpreterCore {
                 })?;
         if end > buffer_len {
             return Err(InterpreterError::RangeError {
-                message: format!(
-                    "{} view range byteOffset {byte_offset} + byteLength {byte_length} exceeds ArrayBuffer byteLength {buffer_len}",
-                    kind.type_name(),
-                ),
+                message: format!("Invalid typed array length: {length}"),
             });
         }
 
@@ -4693,6 +4674,7 @@ impl InterpreterCore {
                 })?;
         let observation = self.begin_property_observation(args.start..end)?;
         let outcome = self.typed_array_set_observed(module, receiver, receiver_register, args);
+        let outcome = self.name_before_sealing(module, outcome);
         self.finish_property_read_observation(observation, outcome)
     }
 
@@ -4719,7 +4701,7 @@ impl InterpreterCore {
         let offset = if offset.is_nan() { 0.0 } else { offset.trunc() };
         if offset < 0.0 {
             return Err(InterpreterError::RangeError {
-                message: "TypedArray.prototype.set offset must not be negative".to_string(),
+                message: "offset is out of bounds".to_string(),
             });
         }
         // Keep +Infinity and large positive offsets until the source length
@@ -4741,7 +4723,6 @@ impl InterpreterCore {
     }
 
     fn checked_typed_array_set_offset(
-        kind: TypedArrayKind,
         target_length: usize,
         source_length: u64,
         offset: f64,
@@ -4750,10 +4731,7 @@ impl InterpreterCore {
             || source_length > (target_length - offset as usize) as u64
         {
             return Err(InterpreterError::RangeError {
-                message: format!(
-                    "{}.prototype.set source length {source_length} at offset {offset} exceeds target length {target_length}",
-                    kind.type_name(),
-                ),
+                message: "offset is out of bounds".to_string(),
             });
         }
         Ok(offset as usize)
@@ -4773,7 +4751,6 @@ impl InterpreterCore {
         self.observe_binary_source_object(source_id)?;
         let (_, source_view) = self.typed_array_receiver_view(Value::Object(source_id), "set")?;
         let offset = Self::checked_typed_array_set_offset(
-            target_view.kind,
             target_view.length,
             source_view.length as u64,
             target_offset,
@@ -4932,12 +4909,8 @@ impl InterpreterCore {
         } else {
             length.trunc().clamp(0.0, MAX_SAFE_INTEGER as f64) as u64
         };
-        let offset = Self::checked_typed_array_set_offset(
-            target_view.kind,
-            target_view.length,
-            source_length,
-            offset,
-        )?;
+        let offset =
+            Self::checked_typed_array_set_offset(target_view.length, source_length, offset)?;
         for index in 0..source_length {
             self.json_charge_work()?;
             let value = self.get_v(module, &source, &Self::generic_index_key(index))?;
@@ -5672,12 +5645,7 @@ impl InterpreterCore {
         if matches!(method, "sort" | "toSorted") {
             let comparator = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
             if !matches!(comparator, Value::Undefined) && !comparator.is_callable() {
-                return Err(InterpreterError::TypeError {
-                    expected: format!(
-                        "comparator function or undefined for TypedArray.prototype.{method}"
-                    ),
-                    got: comparator.type_name().to_string(),
-                });
+                return Err(self.refused_comparator(&comparator));
             }
         }
         if method == "reverse" {
@@ -5728,12 +5696,10 @@ impl InterpreterCore {
                 "map" | "filter" => {
                     let callback = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                     if !callback.is_callable() {
-                        return Err(InterpreterError::TypeError {
-                            expected: format!(
-                                "callable callback for TypedArray.prototype.{method}"
-                            ),
-                            got: callback.type_name().to_string(),
-                        });
+                        return Err(InterpreterError::type_error(format!(
+                            "{} is not a function",
+                            self.value_in_message(Some(module), &callback)
+                        )));
                     }
                     let this_arg = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                     let len = view.length;
@@ -5881,7 +5847,7 @@ impl InterpreterCore {
                         .join_arg_range_label(args)?
                         .join(&self.binary_storage_label(target_id));
                     let sorted =
-                        self.typed_array_sorted_values(module, args, values, method, &sort_label)?;
+                        self.typed_array_sorted_values(module, args, values, &sort_label)?;
                     if let Some(callback_label) = self.pending_hostcall_result_label.as_ref() {
                         sort_label = sort_label.join(callback_label);
                     }
@@ -5895,8 +5861,7 @@ impl InterpreterCore {
                     let mut label = self
                         .join_arg_range_label(args)?
                         .join(&self.binary_storage_label(target_id));
-                    let values =
-                        self.typed_array_sorted_values(module, args, values, method, &label)?;
+                    let values = self.typed_array_sorted_values(module, args, values, &label)?;
                     if let Some(callback_label) = self.pending_hostcall_result_label.as_ref() {
                         label = label.join(callback_label);
                     }
@@ -5947,7 +5912,6 @@ impl InterpreterCore {
         module: &Ir3Module,
         args: RegRange,
         mut values: Vec<Value>,
-        method: &str,
         context_label: &Label,
     ) -> Result<Vec<Value>, InterpreterError> {
         let comparator = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
@@ -5963,12 +5927,7 @@ impl InterpreterCore {
         } else if comparator.is_callable() {
             self.merge_sort_with_comparator(module, &comparator, values, context_label)
         } else {
-            Err(InterpreterError::TypeError {
-                expected: format!(
-                    "comparator function or undefined for TypedArray.prototype.{method}"
-                ),
-                got: comparator.type_name().to_string(),
-            })
+            Err(self.refused_comparator(&comparator))
         }
     }
 
@@ -6018,11 +5977,7 @@ impl InterpreterCore {
         let in_bounds = !current.bounds.is_some_and(|bounds| bounds.out_of_bounds);
         if !in_bounds || actual < 0.0 || actual >= current.length as f64 {
             return Err(InterpreterError::RangeError {
-                message: format!(
-                    "{}.prototype.with: index {relative} is out of range for length {}",
-                    view.kind.type_name(),
-                    current.length
-                ),
+                message: "Invalid typed array index".to_string(),
             });
         }
         if let Some(storage) = self.binary_storage_label_ref(target_id) {
@@ -9071,12 +9026,11 @@ impl InterpreterCore {
         value: &Value,
     ) -> Result<usize, InterpreterError> {
         let Some(index) = Self::to_index_value(value)? else {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "invalid DataView {field} {}; requested value must be an integer from 0 to 2^53 - 1",
-                    self.value_to_string(value),
-                ),
-            });
+            return Err(error_text::refused_view(
+                field,
+                "DataView",
+                &self.value_to_string(value),
+            ));
         };
         usize::try_from(index).map_err(|_| InterpreterError::RangeError {
             message: format!("DataView {field} {index} exceeds host addressable size"),
@@ -9124,11 +9078,11 @@ impl InterpreterCore {
         }
         let buffer_len = self.array_buffer_byte_length(buffer_id)?;
         if byte_offset > buffer_len {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "DataView byteOffset {byte_offset} exceeds ArrayBuffer byteLength {buffer_len}"
-                ),
-            });
+            return Err(error_text::refused_view(
+                "byteOffset",
+                "DataView",
+                &byte_offset.to_string(),
+            ));
         }
 
         let remaining = buffer_len - byte_offset;
@@ -9150,9 +9104,7 @@ impl InterpreterCore {
                 })?;
         if end > buffer_len {
             return Err(InterpreterError::RangeError {
-                message: format!(
-                    "DataView view range byteOffset {byte_offset} + byteLength {byte_length} exceeds ArrayBuffer byteLength {buffer_len}"
-                ),
+                message: format!("Invalid DataView length {byte_length}"),
             });
         }
 
@@ -9224,10 +9176,7 @@ impl InterpreterCore {
                 })?;
         if relative_end > view.byte_length {
             return Err(InterpreterError::RangeError {
-                message: format!(
-                    "DataView.prototype.{method_name} byteOffset {byte_offset} plus {byte_width} bytes is out of bounds for DataView byteLength {}",
-                    view.byte_length,
-                ),
+                message: "Offset is outside the bounds of the DataView".to_string(),
             });
         }
         let start = view.byte_offset.checked_add(byte_offset).ok_or_else(|| {
@@ -9441,10 +9390,7 @@ impl InterpreterCore {
                     self.throw_js_error("SyntaxError", format!("Cannot convert {text} to a BigInt"))
                 })
             }
-            other => Err(InterpreterError::TypeError {
-                expected: "value convertible to BigInt".to_string(),
-                got: other.type_name().to_string(),
-            }),
+            other => Err(self.not_a_bigint(&other)),
         }
     }
 
@@ -9606,6 +9552,11 @@ impl InterpreterCore {
         };
         if pad.is_empty() {
             return Ok(value.clone());
+        }
+        if target > error_text::MAX_JS_STRING_LENGTH {
+            return Err(InterpreterError::RangeError {
+                message: "Invalid string length".to_string(),
+            });
         }
         // Every UTF-16 unit contributes at least one projected UTF-8 byte.
         // This lower bound rejects huge targets without falsely refusing
@@ -9831,10 +9782,7 @@ impl InterpreterCore {
         };
 
         if !callback.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: "function".to_string(),
-                got: callback.type_name().to_string(),
-            });
+            return Err(InterpreterError::not_a_function(&callback));
         }
 
         let array_length = self.array_like_length(array_id)?;
@@ -10423,13 +10371,7 @@ impl InterpreterCore {
         value_label: &mut Label,
     ) -> Result<(), InterpreterError> {
         if !entry.is_object_like() {
-            return Err(InterpreterError::TypeError {
-                expected: "Object.fromEntries entry object".to_string(),
-                got: format!(
-                    "Iterator value {} is not an entry object",
-                    entry.type_name()
-                ),
-            });
+            return Err(self.not_an_entry(module, &entry));
         }
         if let Value::Object(entry_id) = &entry
             && let Some(bytes) = self.binary_storage_label_ref(*entry_id)
@@ -10499,10 +10441,9 @@ impl InterpreterCore {
                 source
             }
             Value::Undefined | Value::Null => {
-                return Err(InterpreterError::TypeError {
-                    expected: "iterable entries object".to_string(),
-                    got: type_name.to_string(),
-                });
+                return Err(InterpreterError::type_error(format!(
+                    "{type_name} is not iterable"
+                )));
             }
             other => {
                 let iterator = self.init_for_of_iterator(module, other)?;
@@ -10574,10 +10515,7 @@ impl InterpreterCore {
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
         let Some(property) = object.own_runtime_property_descriptor(&runtime_key) else {
             if !object.extensible() {
-                return Err(InterpreterError::TypeError {
-                    expected: "extensible object for CreateDataPropertyOrThrow".to_string(),
-                    got: format!("non-extensible object without property {key}"),
-                });
+                return Err(self.refused_definition(object_id, &runtime_key));
             }
             return self.set_object_property(object_id, key, value);
         };
@@ -10590,10 +10528,7 @@ impl InterpreterCore {
             return self.set_object_property(object_id, key, value);
         }
         if !attributes.configurable {
-            return Err(InterpreterError::TypeError {
-                expected: "configurable property for CreateDataPropertyOrThrow".to_string(),
-                got: format!("non-configurable property {key}"),
-            });
+            return Err(self.refused_definition(object_id, &runtime_key));
         }
         self.set_object_property(object_id, key, value)?;
         self.set_own_property_attributes(
@@ -11543,7 +11478,7 @@ impl InterpreterCore {
                 || !(0.0..=0x10FFFF as f64).contains(&number)
             {
                 return Err(InterpreterError::RangeError {
-                    message: format!("String.fromCodePoint invalid code point: {number}"),
+                    message: format!("Invalid code point {}", Float64::new(number)),
                 });
             }
             let code_point = number as u32;
@@ -11747,10 +11682,7 @@ impl InterpreterCore {
         // IsCallable(callbackfn) before the first element, so an empty or
         // all-holes array still throws.
         if !callback.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: format!("a callable callback for {method}"),
-                got: format!("{} is not a function", callback.type_name()),
-            });
+            return Err(InterpreterError::not_a_function(&callback));
         }
         Ok((arr_id, callback, this_arg, len))
     }
@@ -11805,10 +11737,7 @@ impl InterpreterCore {
         self.observe_array_reduction_length(arr_id, typed_array_method)?;
         let length = self.array_method_length(arr_id, typed_array_method)?;
         if !callback.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: format!("a callable callback for {method}"),
-                got: format!("{} is not a function", callback.type_name()),
-            });
+            return Err(InterpreterError::not_a_function(&callback));
         }
         let has_initial = args.count > 1;
         // Guest-selected sparse lengths must not allocate an index vector
@@ -12031,10 +11960,7 @@ impl InterpreterCore {
         };
         let callback = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         if !callback.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: format!("callable {tag}.prototype.forEach callback"),
-                got: callback.type_name().to_string(),
-            });
+            return Err(InterpreterError::not_a_function(&callback));
         }
         let this_arg = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let mut label = self.join_arg_range_label(args)?;
@@ -12138,10 +12064,12 @@ impl InterpreterCore {
         let object_id = self.url_search_params_receiver_id(receiver, "forEach")?;
         let callback = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         if !callback.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: "callable URLSearchParams.prototype.forEach callback".to_string(),
-                got: callback.type_name().to_string(),
-            });
+            let received = self.node_received_description(&callback);
+            return Err(self.throw_buffer_node_error(
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                format!("The \"callback\" argument must be of type function. Received {received}"),
+            ));
         }
         let this_arg = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let mut index = 0;
@@ -13692,10 +13620,7 @@ impl InterpreterCore {
             } else {
                 let mapper = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                 if !matches!(mapper, Value::Undefined) && !mapper.is_callable() {
-                    return Err(InterpreterError::TypeError {
-                        expected: "callable %TypedArray%.from mapper".to_string(),
-                        got: mapper.type_name().to_string(),
-                    });
+                    return Err(InterpreterError::not_a_function(&mapper));
                 }
                 let this_arg = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
                 let source = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
@@ -14128,10 +14053,16 @@ impl InterpreterCore {
             }
             callable if callable.is_callable() => {}
             other => {
-                return Err(InterpreterError::TypeError {
-                    expected: format!("callable {} method", symbol.name()),
-                    got: other.type_name().to_string(),
-                });
+                // The message quotes what the property held.
+                self.replace_pending_hostcall_result_label(Some(label))?;
+                return Err(
+                    if matches!(symbol, WellKnownSymbol::Match | WellKnownSymbol::Search) {
+                        let name = self.key_in_message(&key);
+                        self.refused_trap(Some(module), &pattern, &name, other)
+                    } else {
+                        InterpreterError::not_a_function(other)
+                    },
+                );
             }
         }
         let mut arguments = vec![receiver.clone()];
@@ -14612,7 +14543,10 @@ impl InterpreterCore {
             // 9.5.5). Its own record has none of the target's keys, so every
             // key read false; mobx's `hasOwnProperty.call(proxy, $mobx)`
             // then made a second administration and recursed (bd-9vouw.236).
-            if self.active_proxy_record(*object_id)?.is_some() {
+            if self
+                .active_proxy_record(*object_id, "getOwnPropertyDescriptor")?
+                .is_some()
+            {
                 let key = self.executable_property_key_from_value(property);
                 let descriptor =
                     self.proxy_aware_own_property_descriptor(module, *object_id, &key, 0)?;
@@ -15019,10 +14953,6 @@ impl InterpreterCore {
             ),
             got: receiver.type_name().to_string(),
         })?;
-        let invalid_token = |token: &Value| InterpreterError::TypeError {
-            expected: "unregister token that is an object or a non-registered symbol".to_string(),
-            got: token.type_name().to_string(),
-        };
         let call_label = self.join_arg_range_label(args)?;
         match method {
             "register" => {
@@ -15057,7 +14987,7 @@ impl InterpreterCore {
                             token.clone(),
                         )?;
                     }
-                    token => return Err(invalid_token(token)),
+                    token => return Err(self.invalid_token(token)),
                 }
                 if mutation_label != Label::Public {
                     self.join_object_mutation_label(registry_id, &mutation_label)?;
@@ -15068,7 +14998,7 @@ impl InterpreterCore {
             "unregister" => {
                 let token = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 if !self.can_be_held_weakly(&token) {
-                    return Err(invalid_token(&token));
+                    return Err(self.invalid_token(&token));
                 }
                 let mut result_label = self.join_value_intrinsic_ifc_label(call_label, &token)?;
                 if let Some(registry_label) = self.object_mutation_labels.get(&registry_id) {
@@ -15304,7 +15234,7 @@ impl InterpreterCore {
         // Guest code runs while native locals hold values: no collection
         // until this returns.
         self.gc_nested_request = None;
-        let prototype = match self.integrity_proxy_id(&target)? {
+        let prototype = match self.integrity_proxy_id(&target, "getPrototypeOf")? {
             Some(proxy) => self.object_get_prototype(Some(module), proxy, 0)?,
             None => self.function_value_prototype(Some(module), &target)?,
         };
@@ -15768,7 +15698,7 @@ impl InterpreterCore {
             .object_mutation_labels
             .get(&list)
             .is_some_and(|label| *label != Label::Public)
-            || self.active_proxy_record(list)?.is_some()
+            || self.active_proxy_record(list, "get")?.is_some()
         {
             return Ok(None);
         }
@@ -16009,10 +15939,7 @@ impl InterpreterCore {
             // CreateListFromArrayLike's elementTypes check precedes Get of
             // the next index. Proxy ownKeys may not read past an invalid key.
             if property_keys_only && !matches!(value, Value::Str(_) | Value::Symbol(_)) {
-                return Err(InterpreterError::TypeError {
-                    expected: "string or Symbol Proxy.ownKeys result key".into(),
-                    got: value.type_name().into(),
-                });
+                return Err(self.not_a_property_name(module, &value));
             }
             let bytes = Self::estimate_value_bytes(&value)
                 .saturating_add(Self::estimate_label_bytes(&label));
@@ -16608,13 +16535,13 @@ impl InterpreterCore {
 
         let Some(number) = number else {
             return Err(InterpreterError::RangeError {
-                message: format!("invalid array length {}", value.type_name()),
+                message: "Invalid array length".to_string(),
             });
         };
         if !number.is_finite() || number < 0.0 || number > u32::MAX as f64 || number.fract() != 0.0
         {
             return Err(InterpreterError::RangeError {
-                message: format!("invalid array length {value}"),
+                message: "Invalid array length".to_string(),
             });
         }
 

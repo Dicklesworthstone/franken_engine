@@ -620,16 +620,10 @@ impl InterpreterCore {
             .get(heap_index)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
         if !object.extensible() && !object.contains_own_runtime_property(&key) {
-            return Err(InterpreterError::TypeError {
-                expected: "existing property on non-extensible object".to_string(),
-                got: "new property".to_string(),
-            });
+            return Err(self.refused_write(None, object_id, &key));
         }
         if object.is_frozen {
-            return Err(InterpreterError::TypeError {
-                expected: "mutable object".to_string(),
-                got: "frozen object".to_string(),
-            });
+            return Err(self.refused_write(None, object_id, &key));
         }
         validate_symbol_value(&self.symbol_state, &func).map_err(|got| {
             InterpreterError::TypeError {
@@ -1105,10 +1099,10 @@ impl InterpreterCore {
         descriptor_val: &Value,
     ) -> Result<(PropertyDescriptorFields, Label, Label), InterpreterError> {
         if !descriptor_val.is_object_like() {
-            return Err(InterpreterError::TypeError {
-                expected: "object property descriptor".to_string(),
-                got: descriptor_val.type_name().to_string(),
-            });
+            return Err(InterpreterError::type_error(format!(
+                "Property description must be an object: {}",
+                self.value_in_message(module, descriptor_val)
+            )));
         }
         let prior_pending = self.take_pending_hostcall_result_label();
         let mut structural_label = Label::Public;
@@ -1175,10 +1169,11 @@ impl InterpreterCore {
              -> Result<Option<Value>, InterpreterError> {
                 match read_field(core, name, target_label)? {
                     Some(value) if !value.is_callable() && !matches!(value, Value::Undefined) => {
-                        Err(InterpreterError::TypeError {
-                            expected: format!("callable or undefined descriptor.{name}"),
-                            got: value.type_name().to_string(),
-                        })
+                        Err(InterpreterError::type_error(format!(
+                            "{} must be a function: {}",
+                            if name == "get" { "Getter" } else { "Setter" },
+                            core.value_in_message(module, &value)
+                        )))
                     }
                     field => Ok(field),
                 }
@@ -1194,10 +1189,11 @@ impl InterpreterCore {
                 configurable,
             };
             if descriptor.is_accessor() && descriptor.is_data() {
-                return Err(InterpreterError::TypeError {
-                    expected: "either data or accessor property descriptor".to_string(),
-                    got: "descriptor mixes value/writable with get/set".to_string(),
-                });
+                return Err(InterpreterError::type_error(format!(
+                    "Invalid property descriptor. Cannot both specify accessors and a value or \
+                     writable attribute, {}",
+                    self.value_in_message(module, descriptor_val)
+                )));
             }
             Ok(descriptor)
         })();
@@ -1472,7 +1468,7 @@ impl InterpreterCore {
         let as_number = self.array_length_number(module, value)?;
         if f64::from(as_uint32) != as_number {
             return Err(InterpreterError::RangeError {
-                message: format!("invalid array length {as_number}"),
+                message: "Invalid array length".to_string(),
             });
         }
         Ok(Value::Int(i64::from(as_uint32)))
@@ -1605,7 +1601,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         value: Value,
     ) -> Result<Value, InterpreterError> {
-        if let Some(proxy) = self.integrity_proxy_id(&value)? {
+        if let Some(proxy) = self.integrity_proxy_id(&value, "preventExtensions")? {
             if !self.proxy_set_integrity_level(module, proxy, false)? {
                 return Err(InterpreterError::TypeError {
                     expected: "successful preventExtensions".to_string(),
@@ -1631,7 +1627,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         value: &Value,
     ) -> Result<bool, InterpreterError> {
-        if let Some(proxy) = self.integrity_proxy_id(value)? {
+        if let Some(proxy) = self.integrity_proxy_id(value, "isExtensible")? {
             return self.proxy_test_integrity_level(module, proxy, false);
         }
         match value {
@@ -10655,10 +10651,7 @@ impl InterpreterCore {
                     });
                 }
                 match self.read_reg(args.start)? {
-                    Value::Bool(false) => Err(InterpreterError::TypeError {
-                        expected: "a deletable property in strict mode code".to_string(),
-                        got: "a property that cannot be deleted".to_string(),
-                    }),
+                    Value::Bool(false) => Err(self.refused_strict_deletion(module, args.start)),
                     _ => Ok(Value::Bool(true)),
                 }
             }
@@ -10699,13 +10692,10 @@ impl InterpreterCore {
                     // Step 6.g.ii: a superclass whose `prototype` is neither an
                     // object nor null is a TypeError (bd-9vouw.205).
                     _ if matches!(prototype, Value::Object(_)) => {
-                        let received = self.node_received_description(&parent);
-                        return Err(self.throw_js_error(
-                            "TypeError",
-                            format!(
-                                "Class extends value does not have valid prototype property {received}"
-                            ),
-                        ));
+                        return Err(InterpreterError::type_error(format!(
+                            "Class extends value does not have valid prototype property {}",
+                            self.value_in_message(module, &parent)
+                        )));
                     }
                     _ => None,
                 };
@@ -10786,11 +10776,7 @@ impl InterpreterCore {
                         && self.executable_property_key_from_value(&key).as_str()
                             == Some("prototype")
                     {
-                        return Err(InterpreterError::TypeError {
-                            expected: "a static class field not named prototype".to_string(),
-                            got: "Classes may not have a static property named 'prototype'"
-                                .to_string(),
-                        });
+                        return Err(InterpreterError::static_prototype());
                     }
                     let label = self
                         .get_register_label(args.start)?
@@ -11891,7 +11877,9 @@ impl InterpreterCore {
                         expected: "object-coercible argument for Object.keys".to_string(),
                         got: obj_val.type_name().to_string(),
                     }),
-                    Value::Object(obj_id) if self.active_proxy_record(obj_id)?.is_some() => {
+                    Value::Object(obj_id)
+                        if self.active_proxy_record(obj_id, "ownKeys")?.is_some() =>
+                    {
                         // bd-9trje: a Proxy receiver must surface keys through the
                         // ownKeys trap and per-key getOwnPropertyDescriptor trap.
                         let key_values = self
@@ -11936,11 +11924,14 @@ impl InterpreterCore {
                         if function.is_callable() || Self::has_exotic_backing_object(function) =>
                     {
                         let key_values = match self.own_property_holder(module, function, false)? {
-                            Some(backing) if self.active_proxy_record(backing)?.is_some() => self
-                                .proxy_own_enumerable_string_keys(module, backing)?
-                                .into_iter()
-                                .map(Value::Str)
-                                .collect::<Vec<_>>(),
+                            Some(backing)
+                                if self.active_proxy_record(backing, "ownKeys")?.is_some() =>
+                            {
+                                self.proxy_own_enumerable_string_keys(module, backing)?
+                                    .into_iter()
+                                    .map(Value::Str)
+                                    .collect::<Vec<_>>()
+                            }
                             Some(backing) => {
                                 self.join_pending_hostcall_stream_label(backing)?;
                                 self.heap
@@ -11997,7 +11988,9 @@ impl InterpreterCore {
                         expected: "object-coercible argument for Object.values".to_string(),
                         got: obj_val.type_name().to_string(),
                     }),
-                    Value::Object(obj_id) if self.active_proxy_record(obj_id)?.is_some() => {
+                    Value::Object(obj_id)
+                        if self.active_proxy_record(obj_id, "ownKeys")?.is_some() =>
+                    {
                         // bd-9trje: read each enumerable Proxy key's value through
                         // the get trap, in ownKeys-trap order, right after its
                         // descriptor (bd-9vouw.347).
@@ -12140,7 +12133,9 @@ impl InterpreterCore {
                         expected: "object-coercible argument for Object.entries".to_string(),
                         got: obj_val.type_name().to_string(),
                     }),
-                    Value::Object(obj_id) if self.active_proxy_record(obj_id)?.is_some() => {
+                    Value::Object(obj_id)
+                        if self.active_proxy_record(obj_id, "ownKeys")?.is_some() =>
+                    {
                         // bd-9trje: [key, value] pairs for each enumerable Proxy key,
                         // key order from the ownKeys trap, each value from the get
                         // trap right after its descriptor (bd-9vouw.347).
@@ -12427,11 +12422,7 @@ impl InterpreterCore {
                                 Some(&write_label),
                             )?;
                             if !committed {
-                                return Err(InterpreterError::TypeError {
-                                    expected: "writable target property for Object.assign"
-                                        .to_string(),
-                                    got: format!("Cannot assign to read only property '{key}'"),
-                                });
+                                return Err(self.refused_write(module, target_obj_id, &prop_key));
                             }
                             if write_label != Label::Public
                                 && !self.is_module_namespace(target_obj_id)
@@ -12547,7 +12538,7 @@ impl InterpreterCore {
 
                 let obj_val = self.read_reg(args.start)?;
                 // A Proxy freezes through its traps (ES2020 7.3.14).
-                if let Some(proxy) = self.integrity_proxy_id(&obj_val)? {
+                if let Some(proxy) = self.integrity_proxy_id(&obj_val, "preventExtensions")? {
                     if !self.proxy_set_integrity_level(module, proxy, true)? {
                         return Err(InterpreterError::TypeError {
                             expected: "successful preventExtensions".to_string(),
@@ -12642,7 +12633,7 @@ impl InterpreterCore {
                 }
 
                 let obj_val = self.read_reg(args.start)?;
-                if let Some(proxy) = self.integrity_proxy_id(&obj_val)? {
+                if let Some(proxy) = self.integrity_proxy_id(&obj_val, "isExtensible")? {
                     return Ok(Value::Bool(
                         self.proxy_test_integrity_level(module, proxy, true)?,
                     ));
@@ -12671,10 +12662,7 @@ impl InterpreterCore {
                 // (bd-9vouw.98: bundlers' `__toESM` does
                 // `Object.create(getPrototypeOf(DerivedClass))`).
                 let Some(prototype) = self.prototype_link_for_value(module, &prototype_arg)? else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "object or null prototype for Object.create".to_string(),
-                        got: prototype_arg.type_name().to_string(),
-                    });
+                    return Err(self.refused_prototype(&prototype_arg));
                 };
 
                 let obj_id = self.alloc_object_with_prototype(prototype)?;
@@ -14369,10 +14357,10 @@ impl InterpreterCore {
                     Value::Undefined
                 };
                 let Value::Symbol(symbol) = value else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "Symbol".to_string(),
-                        got: value.type_name().to_string(),
-                    });
+                    return Err(InterpreterError::type_error(format!(
+                        "{} is not a symbol",
+                        self.value_in_message(module, &value)
+                    )));
                 };
                 Ok(self
                     .symbol_state
@@ -14658,6 +14646,7 @@ impl InterpreterCore {
                         &structural_label,
                         &property_label,
                     )?;
+                    let defined = prop_name.clone();
                     if !self.proxy_aware_define_own_property_with_label(
                         module,
                         obj_id,
@@ -14666,11 +14655,7 @@ impl InterpreterCore {
                         &property_label,
                         0,
                     )? {
-                        return Err(InterpreterError::TypeError {
-                            expected: DEFINE_PROPERTY_REJECTED.to_string(),
-                            got: "non-configurable, non-writable or non-extensible target"
-                                .to_string(),
-                        });
+                        return Err(self.refused_definition(obj_id, &defined));
                     }
                     define_pending = self.take_pending_hostcall_result_label();
                     if !mapped_target {
@@ -15323,7 +15308,9 @@ impl InterpreterCore {
                         names.push(Value::str("length"));
                         Ok(Value::Object(self.alloc_array_from_values(&names)?))
                     }
-                    Value::Object(obj_id) if self.active_proxy_record(obj_id)?.is_some() => {
+                    Value::Object(obj_id)
+                        if self.active_proxy_record(obj_id, "ownKeys")?.is_some() =>
+                    {
                         // bd-9trje: getOwnPropertyNames returns EVERY own String key
                         // (enumerable or not) surfaced by the ownKeys trap — no
                         // per-key descriptor consultation.
@@ -17998,10 +17985,7 @@ impl InterpreterCore {
                 // start right after the callback.
                 let is_interval = cap == "builtin:SetInterval";
                 let is_immediate = cap == "builtin:SetImmediate";
-                if args.count < 2 {
-                    return Ok(Value::Int(0)); // Missing callback.
-                }
-                let callback_val = self.read_reg(args.start + 1)?;
+                let callback_val = self.arg_or_undefined(args, 1)?;
                 let delay_val = if is_immediate || args.count < 3 {
                     None
                 } else {
@@ -18058,13 +18042,7 @@ impl InterpreterCore {
                 // callbacks schedule onto the native microtask queue without
                 // requiring or granting Timer authority.
                 let slot = u32::from(cap != "builtin:FsQueueMicrotask");
-                if args.count <= slot {
-                    return Err(InterpreterError::TypeError {
-                        expected: "function".to_string(),
-                        got: "undefined".to_string(),
-                    });
-                }
-                let callback_val = self.read_reg(args.start + slot)?;
+                let callback_val = self.arg_or_undefined(args, slot)?;
                 let registration_label = self.join_arg_range_label(args)?;
                 self.queue_microtask_from_value_with_label(&callback_val, registration_label)
             }
@@ -18148,24 +18126,10 @@ impl InterpreterCore {
                 // queue without reading a clock or exposing process authority.
                 // Both paths preserve argument provenance, memory admission,
                 // cancellation and uncaught callback exceptions at the drain.
-                if args.count < 1 {
-                    return Err(InterpreterError::TypeError {
-                        expected: "process.nextTick callback function".to_string(),
-                        got: "undefined".to_string(),
-                    });
-                }
-                let callback = self.read_reg(args.start)?;
-                if !matches!(
-                    callback,
-                    Value::Closure(_)
-                        | Value::Function(_)
-                        | Value::BuiltinFunction(_)
-                        | Value::AsyncFunction(_)
-                ) {
-                    return Err(InterpreterError::TypeError {
-                        expected: "process.nextTick callback function".to_string(),
-                        got: callback.type_name().to_string(),
-                    });
+                let callback = self.arg_or_undefined(args, 0)?;
+                if !callback.is_callable() {
+                    let label = self.join_arg_range_label(args)?;
+                    return Err(self.refused_callback(&label, &callback));
                 }
                 let mut forwarded = Vec::with_capacity(args.count.saturating_sub(1) as usize);
                 for offset in 1..args.count {

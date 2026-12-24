@@ -1240,10 +1240,7 @@ impl InterpreterCore {
             return Ok(None);
         }
         if !method.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: "a callable iterator return method".into(),
-                got: method.type_name().into(),
-            });
+            return Err(InterpreterError::not_a_function(&method));
         }
         let arguments = match hint {
             Hint::Sync => Vec::new(),

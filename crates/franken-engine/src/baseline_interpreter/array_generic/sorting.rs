@@ -223,10 +223,7 @@ impl InterpreterCore {
     pub(super) fn sort_comparator(&self, args: RegRange) -> Result<Value, InterpreterError> {
         let comparator = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         if !matches!(comparator, Value::Undefined) && !comparator.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: "undefined or callable comparator".to_string(),
-                got: comparator.type_name().to_string(),
-            });
+            return Err(self.refused_comparator(&comparator));
         }
         Ok(comparator)
     }

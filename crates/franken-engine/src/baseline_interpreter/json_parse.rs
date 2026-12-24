@@ -11,6 +11,7 @@ mod document;
 mod raw_validation;
 mod reachable;
 mod records;
+mod syntax_error;
 
 /// Same interpreter and allocation policy in both arms. Eager skips only
 /// the watched-tree copy, leaving ordinary parsing and stringify reuse live.
@@ -768,7 +769,7 @@ impl InterpreterCore {
                 || padded(units.last())
                 || matches!(units.first(), Some(0x7B | 0x5B))
             {
-                return self.json_syntax_error(0);
+                return self.json_syntax_error(syntax_error::raw_refusal(&units));
             }
             self.json_parse_document(&units)?;
             drop(units);
@@ -856,7 +857,11 @@ impl InterpreterCore {
             }
         }
         self.rollback_json_parse(heap_checkpoint, memory_checkpoint);
-        self.json_syntax_error(pos)
+        let message = syntax_error::refusal(units).map_or_else(
+            || format!("Invalid JSON at position {pos}"),
+            |(_, message)| message,
+        );
+        self.json_syntax_error(message)
     }
 
     fn json_label_containers(&mut self, start: usize) -> Result<(), InterpreterError> {
@@ -904,14 +909,10 @@ impl InterpreterCore {
         outcome
     }
 
-    fn json_syntax_error(&mut self, position: usize) -> Result<Value, InterpreterError> {
+    fn json_syntax_error(&mut self, message: String) -> Result<Value, InterpreterError> {
         let prototype = self.ensure_builtin_prototype("SyntaxError")?;
         let object = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_like_object(
-            object,
-            "SyntaxError",
-            format!("Invalid JSON at UTF-16 position {position}"),
-        )?;
+        self.initialize_error_like_object(object, "SyntaxError", message)?;
         let label = self.json_parse_context_label()?;
         let thrown = Value::Object(object);
         self.replace_pending_abrupt_slots(Some((thrown.clone(), label)), None)?;

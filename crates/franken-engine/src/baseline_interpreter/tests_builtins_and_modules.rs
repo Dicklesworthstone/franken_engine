@@ -1422,10 +1422,9 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
         reference.mutate_heap(|heap| heap[reference_array.0 as usize].is_frozen = true);
         assert_eq!(reference.estimated_memory_bytes(), memory_before);
         let expected_error = reference
-            .scoped_native_error(&InterpreterError::TypeError {
-                expected: "configurable property 1".to_string(),
-                got: "a refused [[Delete]]".to_string(),
-            })
+            .scoped_native_error(&InterpreterError::type_error(
+                "Cannot delete property '1' of [object Array]",
+            ))
             .expect("reference TypeError construction should fit the test budget");
         assert!(
             matches!((&error, &expected_error),
@@ -3680,7 +3679,10 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
             if object_like {
                 continue;
             }
-            let expected_type = result.type_name();
+            let message = format!(
+                "Iterator result {} is not an object",
+                core.value_to_string(&result)
+            );
             let (handle, trace_index) =
                 closable_iterator_with_return_value(&mut core, result, name);
             let error = core
@@ -3688,8 +3690,8 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
                 .expect_err("primitive iterator.return result must be rejected");
             match error {
                 InterpreterError::TypeError { expected, got } => {
-                    assert_eq!(expected, "object returned by iterator.return", "{name}");
-                    assert_eq!(got, expected_type, "{name}");
+                    assert_eq!(expected, "", "{name}");
+                    assert_eq!(got, message, "{name}");
                 }
                 other => panic!("{name}: expected TypeError, got {other:?}"),
             }

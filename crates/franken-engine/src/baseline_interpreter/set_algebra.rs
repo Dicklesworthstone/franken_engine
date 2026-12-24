@@ -98,7 +98,8 @@ impl InterpreterCore {
         if let Err(error) = &outcome
             && Self::js_catchable_error_name(error).is_some()
         {
-            outcome = match self.scoped_native_error(error) {
+            let named = self.name_failed_callee(module, error.clone());
+            outcome = match self.scoped_native_error(&named) {
                 Ok(error) | Err(error) => Err(error),
             };
         }
@@ -292,7 +293,10 @@ impl InterpreterCore {
         let size = number.trunc();
         if size < 0.0 {
             return Err(InterpreterError::RangeError {
-                message: "set-like object size must not be negative".to_string(),
+                message: format!(
+                    "'{}' is an invalid size",
+                    self.value_to_string(&Value::Float(Float64::new(size)))
+                ),
             });
         }
         // Read in spec order without a temporary Vec. These are only two
@@ -381,10 +385,7 @@ impl InterpreterCore {
                 Vec::new(),
             )?;
             if !step.is_object_like() {
-                return Err(InterpreterError::TypeError {
-                    expected: "iterator result object".to_string(),
-                    got: step.type_name().to_string(),
-                });
+                return Err(self.not_an_iterator_result(Some(module), &step));
             }
             let done = self
                 .set_algebra_get(module, &step, &keys.done_key)?
@@ -415,10 +416,7 @@ impl InterpreterCore {
             return Ok(());
         }
         if !return_method.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: "callable iterator return".to_string(),
-                got: return_method.type_name().to_string(),
-            });
+            return Err(InterpreterError::not_a_function(&return_method));
         }
         let result = self.set_algebra_call(module, return_method, iterator, Vec::new())?;
         if !result.is_object_like() {

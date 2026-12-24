@@ -1812,10 +1812,10 @@ impl InterpreterCore {
                     )?));
                 }
                 other => {
-                    return Err(InterpreterError::TypeError {
-                        expected: "object-valued constructor prototype".into(),
-                        got: other.type_name().into(),
-                    });
+                    return Err(InterpreterError::type_error(format!(
+                        "Function has non-object prototype '{}' in instanceof check",
+                        self.value_in_message(Some(module), &other)
+                    )));
                 }
             }
         } else if let Some((value, _)) =
@@ -1833,10 +1833,10 @@ impl InterpreterCore {
                     )?));
                 }
                 _ => {
-                    return Err(InterpreterError::TypeError {
-                        expected: "object-valued constructor prototype".into(),
-                        got: value.type_name().into(),
-                    });
+                    return Err(InterpreterError::type_error(format!(
+                        "Function has non-object prototype '{}' in instanceof check",
+                        self.value_in_message(Some(module), &value)
+                    )));
                 }
             }
         } else {
@@ -1903,10 +1903,7 @@ impl InterpreterCore {
         // ES2020 12.10.3: a non-object right operand throws before
         // ToPropertyKey(left) runs its toString.
         if key_value.is_object_like() && !target.is_object_like() {
-            return Err(InterpreterError::TypeError {
-                expected: "object right operand of `in`".to_string(),
-                got: target.type_name().to_string(),
-            });
+            return Err(self.refused_in(module, &key_value, &target));
         }
         let key_value = self.property_key_primitive(module, key_value)?;
         let key = self.executable_property_key_from_value(&key_value);
@@ -1940,10 +1937,7 @@ impl InterpreterCore {
                 object_like,
                 &key,
             )?)),
-            other => Err(InterpreterError::TypeError {
-                expected: "object".to_string(),
-                got: other.type_name().to_string(),
-            }),
+            other => Err(self.refused_in(module, &key_value, &other)),
         }
     }
 
@@ -2550,10 +2544,7 @@ impl InterpreterCore {
             // Numeric properties and length do not make an object iterable.
             // GetMethod already performed the observable lookup above; do not
             // add a second lookup or a Proxy has trap when it was nullish.
-            return Err(InterpreterError::TypeError {
-                expected: "callable Symbol.iterator method".to_string(),
-                got: "null or undefined Symbol.iterator".to_string(),
-            });
+            return Err(InterpreterError::not_iterable(iterable));
         }
 
         let values = self.collect_for_of_values(iterable)?;
@@ -2829,13 +2820,10 @@ impl InterpreterCore {
         receiver: Value,
         key: &RuntimePropertyKey,
     ) -> Result<Option<Value>, InterpreterError> {
-        match self.iterator_protocol_value_property(Some(module), receiver, key)? {
+        match self.iterator_protocol_value_property(Some(module), receiver.clone(), key)? {
             Value::Undefined | Value::Null => Ok(None),
             value if value.is_callable() => Ok(Some(value)),
-            other => Err(InterpreterError::TypeError {
-                expected: format!("callable property '{}' or undefined", key.diagnostic()),
-                got: other.type_name().to_string(),
-            }),
+            other => Err(InterpreterError::refused_method(&receiver, key, &other)),
         }
     }
 
@@ -2846,14 +2834,11 @@ impl InterpreterCore {
         key: &RuntimePropertyKey,
         receiver: Value,
     ) -> Result<Option<Value>, InterpreterError> {
-        let value = self.iterator_protocol_property(module, object_id, key, receiver)?;
+        let value = self.iterator_protocol_property(module, object_id, key, receiver.clone())?;
         match value {
             Value::Undefined | Value::Null => Ok(None),
             value if value.is_callable() => Ok(Some(value)),
-            other => Err(InterpreterError::TypeError {
-                expected: format!("callable property '{}' or undefined", key.diagnostic()),
-                got: other.type_name().to_string(),
-            }),
+            other => Err(InterpreterError::refused_method(&receiver, key, &other)),
         }
     }
 
@@ -2970,10 +2955,7 @@ impl InterpreterCore {
         // Every object-like carrier is a valid iterator result, including a
         // function or generator with observable done/value properties.
         if !result.is_object_like() {
-            return Err(InterpreterError::TypeError {
-                expected: "iterator result object".to_string(),
-                got: result.type_name().to_string(),
-            });
+            return Err(self.not_an_iterator_result(Some(module), result));
         }
         self.iterator_protocol_value_property(
             Some(module),
@@ -3535,6 +3517,9 @@ impl InterpreterCore {
         module: &Ir3Module,
         error: InterpreterError,
     ) -> InterpreterError {
+        if let Some(named) = self.name_failed_operand(module, &error) {
+            return named;
+        }
         let InterpreterError::TypeError { expected, got } = error else {
             return error;
         };
@@ -3624,6 +3609,11 @@ impl InterpreterCore {
                 call: Some(_),
                 ..
             } => message.clone(),
+            InterpreterError::UninitializedBinding { name } if name == "this" => {
+                "Must call super constructor in derived class before accessing 'this' or \
+                 returning from derived constructor"
+                    .to_string()
+            }
             InterpreterError::UninitializedBinding { name } => format!(
                 "Cannot access '{}' before initialization",
                 crate::lowering_pipeline::binding_diagnostic_name(name)
@@ -5190,13 +5180,13 @@ impl InterpreterCore {
                 message: "Invalid count value: Infinity".to_string(),
             });
         }
-        let count_int = match count {
-            Some(arg) => Self::value_as_integer(&arg),
-            None => 0,
-        };
+        let count_int = count.as_ref().map_or(0, Self::value_as_integer);
         if count_int < 0 {
             return Err(InterpreterError::RangeError {
-                message: format!("repeat count must be non-negative (got {count_int})"),
+                message: format!(
+                    "Invalid count value: {}",
+                    self.value_to_string(&count.unwrap_or(Value::Undefined))
+                ),
             });
         }
         let count = usize::try_from(count_int).unwrap_or(usize::MAX);
@@ -5218,7 +5208,7 @@ impl InterpreterCore {
         }
         if result_len > 10_000_000 {
             return Err(InterpreterError::RangeError {
-                message: format!("repeat resulting length {result_len} exceeds maximum 10000000"),
+                message: "Invalid string length".to_string(),
             });
         }
         self.check_string_limit(result_len)?;
@@ -5504,6 +5494,11 @@ impl InterpreterCore {
             .borrow()
             .iter()
             .any(|(cached, cached_flags, _)| *cached == pattern && *cached_flags == flags);
+        if !compiled && !regexp_flags_are_valid(&flags) {
+            return Err(self.throw_syntax_error(format!(
+                "Invalid flags supplied to RegExp constructor '{flags}'"
+            )));
+        }
         if !compiled && let Some(message) = regexp_literal_early_error(&pattern, &flags) {
             return Err(self.throw_syntax_error(message));
         }
@@ -6861,10 +6856,7 @@ impl InterpreterCore {
                     IterationCompletion::InvalidResult,
                 );
             }
-            return Err(InterpreterError::TypeError {
-                expected: "object returned by iterator.return".to_string(),
-                got: result.type_name().to_string(),
-            });
+            return Err(self.not_an_iterator_result(Some(module), &result));
         }
         if callback_started {
             self.record_iterator_close_event(
@@ -9100,7 +9092,9 @@ impl InterpreterCore {
             Value::Bool(_) => "Boolean",
             Value::Int(_) | Value::Float(_) => "Number",
             Value::Str(_) => "String",
-            Value::Object(object_id) if self.active_proxy_record(*object_id)?.is_some() => {
+            Value::Object(object_id)
+                if self.active_proxy_record(*object_id, "IsArray")?.is_some() =>
+            {
                 if self.generic_is_array(*object_id)? {
                     "Array"
                 } else {
@@ -9574,16 +9568,17 @@ impl InterpreterCore {
         let items = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let callback = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         if matches!(items, Value::Undefined | Value::Null) {
-            return Err(InterpreterError::TypeError {
-                expected: "object-coercible items for groupBy".to_string(),
-                got: items.type_name().to_string(),
-            });
+            return Err(InterpreterError::type_error(if into_map {
+                "Map.groupBy called on null or undefined"
+            } else {
+                "Object.groupBy called on null or undefined"
+            }));
         }
         if !callback.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: "callable groupBy callback".to_string(),
-                got: callback.type_name().to_string(),
-            });
+            return Err(InterpreterError::type_error(format!(
+                "{} is not a function",
+                self.value_in_message(module, &callback)
+            )));
         }
         self.scoped_conversion(|core| {
             let context = core.join_arg_range_label(args)?;
@@ -9647,10 +9642,7 @@ impl InterpreterCore {
                 // cursor observes insertions and deletions by the callback.
                 self.init_for_of_iterator(Some(module), items)?
             } else {
-                return Err(InterpreterError::TypeError {
-                    expected: "iterable groupBy items".to_string(),
-                    got: "missing Symbol.iterator method".to_string(),
-                });
+                return Err(InterpreterError::not_iterable(&items));
             }
         } else {
             self.init_for_of_iterator(None, items)?
@@ -10003,10 +9995,10 @@ impl InterpreterCore {
             // (bd-9vouw.235); the other primitives have no enumerable own
             // keys to define.
             Value::Str(text) if text.utf16_len() > 0 => {
-                return Err(InterpreterError::TypeError {
-                    expected: format!("object property descriptors for {caller}"),
-                    got: "string".to_string(),
-                });
+                let first: String = text.as_utf8_projection().chars().take(1).collect();
+                return Err(InterpreterError::type_error(format!(
+                    "Property description must be an object: {first}"
+                )));
             }
             _ => match self.own_property_holder(module, &properties_arg, true)? {
                 Some(properties_id) => properties_id,
@@ -10103,6 +10095,7 @@ impl InterpreterCore {
                     &entry_structural_label,
                     &entry_property_label,
                 )?;
+                let defined = prop_name.clone();
                 if !self.proxy_aware_define_own_property_with_label(
                     module,
                     target_id,
@@ -10111,10 +10104,7 @@ impl InterpreterCore {
                     &entry_property_label,
                     0,
                 )? {
-                    return Err(InterpreterError::TypeError {
-                        expected: format!("definable property for {caller}"),
-                        got: "non-configurable, non-writable or non-extensible target".to_string(),
-                    });
+                    return Err(self.refused_definition(target_id, &defined));
                 }
                 if let Some(define_label) = self.take_pending_hostcall_result_label() {
                     props_structural_label = props_structural_label.join(&define_label);
@@ -10318,42 +10308,17 @@ impl InterpreterCore {
         Ok(Some((target, handler, revoked)))
     }
 
-    /// The TypeError a strict-code write throws when [[Set]] returns false
-    /// (ES2020 6.2.4.9 step 6.d), naming why: a Proxy's falsy set trap, a
-    /// frozen object, a non-extensible object without the property, or a
-    /// read-only property. Since sloppy writes fail silently (bd-9vouw.146),
-    /// [[Set]] reports false instead of erring, and every strict failure read
-    /// as a Proxy trap's.
-    pub(super) fn rejected_strict_set_error(
-        &self,
-        object_id: ObjectId,
-        key: &RuntimePropertyKey,
-    ) -> InterpreterError {
-        let type_error = |expected: &str, got: &str| InterpreterError::TypeError {
-            expected: expected.to_string(),
-            got: got.to_string(),
-        };
-        if matches!(self.proxy_record(object_id), Ok(Some(_))) {
-            return type_error("successful Proxy set trap", "falsy set trap result");
-        }
-        match self.heap.get(object_id.0 as usize) {
-            Some(object) if object.is_frozen => type_error("mutable object", "frozen object"),
-            Some(object) if !object.extensible() && !object.contains_own_runtime_property(key) => {
-                type_error("existing property on non-extensible object", "new property")
-            }
-            _ => type_error("writable property", "read-only property"),
-        }
-    }
-
+    /// The target and handler of a Proxy, on which `operation` (the name of a
+    /// trap, or `IsArray`) runs next: a revoked Proxy refuses it.
     pub(super) fn active_proxy_record(
         &self,
         object_id: ObjectId,
+        operation: &str,
     ) -> Result<Option<(ObjectId, Value)>, InterpreterError> {
         match self.proxy_record(object_id)? {
-            Some((_target, _handler, true)) => Err(InterpreterError::TypeError {
-                expected: "active Proxy object".to_string(),
-                got: "revoked Proxy".to_string(),
-            }),
+            Some((_target, _handler, true)) => Err(InterpreterError::type_error(format!(
+                "Cannot perform '{operation}' on a proxy that has been revoked"
+            ))),
             Some((target, handler, false)) => Ok(Some((target, handler))),
             None => Ok(None),
         }
@@ -10432,10 +10397,7 @@ impl InterpreterCore {
         match result? {
             Value::Undefined | Value::Null => Ok(None),
             trap if trap.is_callable() => Ok(Some(trap)),
-            other => Err(InterpreterError::TypeError {
-                expected: format!("callable Proxy.{trap_name} trap or undefined"),
-                got: other.type_name().to_string(),
-            }),
+            other => Err(self.refused_trap(module, handler, trap_name, &other)),
         }
     }
 
@@ -10500,14 +10462,15 @@ impl InterpreterCore {
     pub(super) fn callable_proxy_parts(
         &self,
         builtin: &BuiltinFunction,
+        operation: &str,
     ) -> Result<(ObjectId, Value, Value), InterpreterError> {
         let proxy = Self::callable_proxy_record_id(builtin)?;
-        let (_target, handler) =
-            self.active_proxy_record(proxy)?
-                .ok_or_else(|| InterpreterError::TypeError {
-                    expected: "callable Proxy record".to_string(),
-                    got: "ordinary object".to_string(),
-                })?;
+        let (_target, handler) = self.active_proxy_record(proxy, operation)?.ok_or_else(|| {
+            InterpreterError::TypeError {
+                expected: "callable Proxy record".to_string(),
+                got: "ordinary object".to_string(),
+            }
+        })?;
         let function =
             self.proxy_call_target(proxy)
                 .ok_or_else(|| InterpreterError::TypeError {
@@ -10528,7 +10491,7 @@ impl InterpreterCore {
         args: RegRange,
         receiver: Option<Value>,
     ) -> Result<Value, InterpreterError> {
-        let (_proxy, handler, function) = self.callable_proxy_parts(builtin)?;
+        let (_proxy, handler, function) = self.callable_proxy_parts(builtin, "apply")?;
         let this_argument = receiver.unwrap_or(Value::Undefined);
         let mut arguments = Vec::with_capacity(args.count as usize);
         for index in 0..args.count {
@@ -10578,7 +10541,7 @@ impl InterpreterCore {
         new_target: (Value, Label),
     ) -> Result<(Value, Label), InterpreterError> {
         let (new_target, new_target_label) = new_target;
-        let (_proxy, handler, function) = self.callable_proxy_parts(builtin)?;
+        let (_proxy, handler, function) = self.callable_proxy_parts(builtin, "construct")?;
         if !self.is_constructible_value(&function) {
             return Err(InterpreterError::TypeError {
                 expected: "Proxy with a constructor target".to_string(),
@@ -10605,10 +10568,10 @@ impl InterpreterCore {
                 Some(context_label.clone()),
             )?;
             if !result.is_object_like() {
-                return Err(InterpreterError::TypeError {
-                    expected: "object from the Proxy construct trap".to_string(),
-                    got: result.type_name().to_string(),
-                });
+                return Err(InterpreterError::type_error(format!(
+                    "'construct' on proxy: trap returned non-object ('{}')",
+                    self.value_in_message(Some(module), &result)
+                )));
             }
             let result_label = self
                 .pending_hostcall_result_label
@@ -10677,7 +10640,7 @@ impl InterpreterCore {
             // accessors and deletion through the same path as computed reads.
             self.record_import_meta_contract_access(key, true);
         }
-        let Some((target, handler)) = self.active_proxy_record(object_id)? else {
+        let Some((target, handler)) = self.active_proxy_record(object_id, "get")? else {
             self.observe_scoped_property_selection(object_id, key)?;
             return self.prototype_chain_get_with_receiver_runtime_at_depth(
                 module, object_id, key, receiver, depth,
@@ -11104,7 +11067,7 @@ impl InterpreterCore {
                     .map_or_else(|| key.diagnostic(), |key| format!("import.meta.{key}")),
             });
         }
-        let Some((target, handler)) = self.active_proxy_record(object_id)? else {
+        let Some((target, handler)) = self.active_proxy_record(object_id, "set")? else {
             if self.active_inline_callback_context_label.is_some() {
                 // A Proxy trap getter may have raised the context after the
                 // Reflect entry check and then returned undefined. Admission
@@ -11128,10 +11091,7 @@ impl InterpreterCore {
                 if let Some(new_proto) = self.prototype_link_for_value(module, &value)?
                     && !self.object_set_prototype(module, object_id, new_proto, 0)?
                 {
-                    return Err(InterpreterError::TypeError {
-                        expected: "a permitted __proto__ change".to_string(),
-                        got: "a cyclic or refused prototype".to_string(),
-                    });
+                    return Err(self.refused_prototype_change(module, object_id));
                 }
                 return Ok(true);
             }
@@ -11479,7 +11439,7 @@ impl InterpreterCore {
         };
         let mut depth = 0u32;
         while depth < MAX_PROTOTYPE_CHAIN_DEPTH {
-            let Some((target, _handler)) = self.active_proxy_record(object_id)? else {
+            let Some((target, _handler)) = self.active_proxy_record(object_id, "set")? else {
                 return Ok(Some(object_id));
             };
             object_id = target;
@@ -11512,7 +11472,7 @@ impl InterpreterCore {
                 got: format!("depth {depth}"),
             });
         }
-        let Some((target, handler)) = self.active_proxy_record(object_id)? else {
+        let Some((target, handler)) = self.active_proxy_record(object_id, "has")? else {
             if self.active_inline_callback_context_label.is_some() {
                 self.reflect_observe_selected_property(object_id, key)?;
             }
@@ -11624,7 +11584,7 @@ impl InterpreterCore {
                 got: format!("depth {depth}"),
             });
         }
-        let Some((target, handler)) = self.active_proxy_record(object_id)? else {
+        let Some((target, handler)) = self.active_proxy_record(object_id, "deleteProperty")? else {
             self.validate_executable_property_key(key)?;
             if key
                 .string()
@@ -11882,7 +11842,7 @@ impl InterpreterCore {
                 got: format!("depth {depth}"),
             });
         }
-        let Some((target, handler)) = self.active_proxy_record(object_id)? else {
+        let Some((target, handler)) = self.active_proxy_record(object_id, "ownKeys")? else {
             return self.ordinary_own_property_key_values(object_id);
         };
 
@@ -11896,18 +11856,14 @@ impl InterpreterCore {
             let mut seen = BTreeSet::new();
             for key_value in &key_values {
                 if !matches!(key_value, Value::Str(_) | Value::Symbol(_)) {
-                    return Err(InterpreterError::TypeError {
-                        expected: "string or Symbol Proxy.ownKeys result key".to_string(),
-                        got: key_value.type_name().to_string(),
-                    });
+                    return Err(self.not_a_property_name(module, key_value));
                 }
                 let key = self.executable_property_key_from_value(key_value);
                 self.validate_executable_property_key(&key)?;
                 if !seen.insert(key.clone()) {
-                    return Err(InterpreterError::TypeError {
-                        expected: "unique Proxy.ownKeys result keys".to_string(),
-                        got: format!("duplicate key {}", key.diagnostic()),
-                    });
+                    return Err(InterpreterError::type_error(
+                        "'ownKeys' on proxy: trap returned duplicate entries",
+                    ));
                 }
             }
             self.validate_proxy_own_keys_trap_result(module, object_id, target, seen, depth + 1)?;
@@ -11950,7 +11906,10 @@ impl InterpreterCore {
                 got: format!("depth {depth}"),
             });
         }
-        if self.active_proxy_record(object_id)?.is_none() {
+        if self
+            .active_proxy_record(object_id, "getOwnPropertyDescriptor")?
+            .is_none()
+        {
             if self.pending_namespace_export(object_id, key) {
                 return Err(InterpreterError::UninitializedBinding {
                     name: key.to_string(),
@@ -12075,7 +12034,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         object_id: ObjectId,
     ) -> Result<Option<ObjectId>, InterpreterError> {
-        let Some((target, handler)) = self.active_proxy_record(object_id)? else {
+        let Some((target, handler)) = self.active_proxy_record(object_id, "getPrototypeOf")? else {
             return Ok(self.observable_prototype_of(object_id));
         };
         match self.invoke_proxy_trap(
@@ -12341,7 +12300,10 @@ impl InterpreterCore {
             });
         }
         self.check_namespace_descriptor(object_id, key)?;
-        if self.active_proxy_record(object_id)?.is_some() {
+        if self
+            .active_proxy_record(object_id, "getOwnPropertyDescriptor")?
+            .is_some()
+        {
             // Copying consumes the same checked [[GetOwnProperty]] operation
             // as key/value enumeration, including Symbol-keyed descriptors.
             let descriptor = self.proxy_target_descriptor_fields(module, object_id, key, depth)?;
@@ -12425,10 +12387,7 @@ impl InterpreterCore {
                 0,
                 Some(&label),
             )? {
-                return Err(InterpreterError::TypeError {
-                    expected: "successful Object.assign property write".to_string(),
-                    got: key.diagnostic(),
-                });
+                return Err(self.refused_write(module, target_id, &key));
             }
         } else {
             self.set_object_runtime_property(target_id, key, value)?;
@@ -13446,7 +13405,7 @@ impl InterpreterCore {
     pub(super) fn require_object_coercible(value: Value) -> Result<Value, InterpreterError> {
         if matches!(value, Value::Null | Value::Undefined) {
             return Err(InterpreterError::TypeError {
-                expected: "non-nullish object destructuring source".to_string(),
+                expected: error_text::NULLISH_SOURCE.to_string(),
                 got: value.type_name().to_string(),
             });
         }
@@ -15237,6 +15196,12 @@ impl InterpreterCore {
                     got: receiver.type_name().to_string(),
                 });
             }
+            if matches!(receiver, Value::Undefined | Value::Null) {
+                return Err(InterpreterError::type_error(format!(
+                    "Cannot read properties of {} (reading 'then')",
+                    receiver.type_name()
+                )));
+            }
             // Guest code (a `then` getter, a user `then`) runs while native
             // locals hold values: no collection until this returns.
             self.gc_nested_request = None;
@@ -15254,11 +15219,7 @@ impl InterpreterCore {
                     if builtin.kind == BuiltinFunctionKind::PromiseThen);
             if !intrinsic {
                 if !then.is_callable() {
-                    return Err(InterpreterError::TypeError {
-                        expected: "callable then of a Promise.prototype.catch/finally receiver"
-                            .to_string(),
-                        got: then.type_name().to_string(),
-                    });
+                    return Err(InterpreterError::not_a_function(&then));
                 }
                 let handler = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let arguments = match kind {
@@ -16112,6 +16073,19 @@ impl InterpreterCore {
         reason: &ModuleResolutionFailureReason,
         style: ImportStyle,
     ) -> InterpreterError {
+        if specifier.starts_with("node:")
+            && matches!(
+                reason,
+                ModuleResolutionFailureReason::ModuleNotFound
+                    | ModuleResolutionFailureReason::BareSpecifiersNotSupported
+            )
+        {
+            return self.throw_module_error_with_code(
+                "Error",
+                format!("No such built-in module: {specifier}"),
+                "ERR_UNKNOWN_BUILTIN_MODULE",
+            );
+        }
         let (name, message) = match reason {
             ModuleResolutionFailureReason::PackagePathNotExported => (
                 "Error",
@@ -16281,7 +16255,7 @@ impl InterpreterCore {
                 };
                 let property = RuntimePropertyKey::String(key.clone());
                 self.reflect_observe_selected_property(holder, &property)?;
-                let string_index = self.active_proxy_record(holder)?.is_none()
+                let string_index = self.active_proxy_record(holder, "get")?.is_none()
                     && key.as_str().is_some_and(|name| {
                         name != "length" && self.string_wrapper_own_property(holder, name).is_some()
                     });

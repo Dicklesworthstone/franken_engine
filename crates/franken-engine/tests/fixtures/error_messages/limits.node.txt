@@ -1,0 +1,240 @@
+ab -1 | RangeError: Invalid array buffer length
+ab max | RangeError: Invalid array buffer max length
+ab max neg | RangeError: Invalid array buffer max length
+ab resize | RangeError: ArrayBuffer.prototype.resize: Invalid length parameter
+ab resize neg | RangeError: ArrayBuffer.prototype.resize: Invalid length parameter
+ab resize fixed | TypeError: Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>
+ab transfer | RangeError: Invalid array buffer length
+ta -1 | RangeError: Invalid typed array length: -1
+ta offset neg | RangeError: Start offset -1 is outside the bounds of the buffer
+ta offset big | RangeError: Start offset 9 is outside the bounds of the buffer
+ta misaligned | RangeError: start offset of Uint32Array should be a multiple of 4
+ta misaligned 16 | RangeError: start offset of Uint16Array should be a multiple of 2
+ta length neg | RangeError: Invalid typed array length: -1
+ta length big | RangeError: Invalid typed array length: 9
+ta length offset | RangeError: Invalid typed array length: 5
+ta rest | RangeError: byte length of Uint32Array should be a multiple of 4
+dv neg | RangeError: Start offset -1 is outside the bounds of the buffer
+dv big | RangeError: Start offset 9 is outside the bounds of the buffer
+dv len | RangeError: Invalid DataView length 5
+dv len neg | RangeError: Invalid DataView length -1
+dv get | RangeError: Offset is outside the bounds of the DataView
+dv get neg | RangeError: Offset is outside the bounds of the DataView
+dv get inf | RangeError: Offset is outside the bounds of the DataView
+dv set | RangeError: Offset is outside the bounds of the DataView
+dv not buffer | TypeError: First argument to DataView constructor must be an ArrayBuffer
+dv not buffer 2 | TypeError: First argument to DataView constructor must be an ArrayBuffer
+ta with | RangeError: Invalid typed array index
+ta set | RangeError: offset is out of bounds
+ta set neg | RangeError: offset is out of bounds
+ta set ta | RangeError: offset is out of bounds
+arr with | RangeError: Invalid index : 3
+arr with neg | RangeError: Invalid index : -3
+arr with str | RangeError: Invalid index : 5
+len 1.5 | RangeError: Invalid array length
+len str | RangeError: Invalid array length
+len obj | RangeError: Invalid array length
+Array -1 | RangeError: Invalid array length
+Array 1.5 | RangeError: Invalid array length
+define len | RangeError: Invalid array length
+define len get | TypeError: Cannot redefine property: length
+radix | RangeError: toString() radix argument must be between 2 and 36
+radix big | RangeError: toString() radix argument must be between 2 and 36
+fixed | RangeError: toFixed() digits argument must be between 0 and 100
+fixed neg | RangeError: toFixed() digits argument must be between 0 and 100
+precision | RangeError: toPrecision() argument must be between 1 and 100
+exponential | RangeError: toExponential() argument must be between 0 and 100
+repeat -1 | RangeError: Invalid count value: -1
+repeat -1.5 | RangeError: Invalid count value: -1.5
+repeat inf | RangeError: Invalid count value: Infinity
+repeat -inf | RangeError: Invalid count value: -Infinity
+repeat str | RangeError: Invalid count value: -2
+repeat huge | RangeError: Invalid string length
+code -1 | RangeError: Invalid code point -1
+code str | RangeError: Invalid code point NaN
+code 1.5 | RangeError: Invalid code point 1.5
+code big | RangeError: Invalid code point 1114112
+code inf | RangeError: Invalid code point Infinity
+code undefined | RangeError: Invalid code point NaN
+normalize | RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.
+regexp flags | SyntaxError: Invalid flags supplied to RegExp constructor 'zz'
+regexp flags dup | SyntaxError: Invalid flags supplied to RegExp constructor 'gg'
+regexp flags 5 | SyntaxError: Invalid flags supplied to RegExp constructor '5'
+big exp | RangeError: Exponent must be positive
+big div | RangeError: Division by zero
+big 1.5 | RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer
+big nan | RangeError: The number NaN cannot be converted to a BigInt because it is not an integer
+big undefined | TypeError: Cannot convert undefined to a BigInt
+big null | TypeError: Cannot convert null to a BigInt
+big sym | TypeError: Cannot convert Symbol(s) to a BigInt
+big obj | SyntaxError: Cannot convert [object Object] to a BigInt
+big str | SyntaxError: Cannot convert x to a BigInt
+big asInt | TypeError: Cannot convert 5 to a BigInt
+big asInt bits | RangeError: Invalid value: not (convertible to) a safe integer
+big ta | TypeError: Cannot convert 5 to a BigInt
+big ta from | TypeError: Cannot convert 1 to a BigInt
+big dv | TypeError: Cannot convert 5 to a BigInt
+num ta | TypeError: Cannot convert a BigInt value to a number
+big shift | TypeError: BigInts have no unsigned right shift, use >> instead
+big unary | TypeError: Cannot convert a BigInt value to a number
+big math | TypeError: Cannot convert a BigInt value to a number
+sym Number | TypeError: Cannot convert a Symbol value to a number
+sym num | TypeError: Cannot convert a Symbol value to a number
+sym str | TypeError: Cannot convert a Symbol value to a string
+str sym | TypeError: Cannot convert a Symbol value to a string
+sym minus | TypeError: Cannot convert a Symbol value to a number
+sym obj | TypeError: Cannot convert a Symbol value to a string
+sym template | TypeError: Cannot convert a Symbol value to a string
+sym neg | TypeError: Cannot convert a Symbol value to a number
+sym big | TypeError: Cannot convert a Symbol value to a number
+sym lt | TypeError: Cannot convert a Symbol value to a number
+sym sym | TypeError: Cannot convert a Symbol value to a number
+sym undefined | TypeError: Cannot convert a Symbol value to a number
+wm key | TypeError: Invalid value used as weak map key
+wm key str | TypeError: Invalid value used as weak map key
+wm seed | TypeError: Invalid value used as weak map key
+ws | TypeError: Invalid value used in weak set
+ws seed | TypeError: Invalid value used in weak set
+ws reg | TypeError: Invalid value used in weak set
+wr | TypeError: WeakRef: invalid target
+fr | TypeError: FinalizationRegistry: cleanup must be callable
+fr target | TypeError: FinalizationRegistry.prototype.register: invalid target
+fr same | TypeError: FinalizationRegistry.prototype.register: target and holdings must not be same
+fr token | TypeError: Invalid unregisterToken ('5')
+fr unregister | TypeError: Invalid unregisterToken ('5')
+promise 5 | TypeError: Promise resolver 5 is not a function
+promise none | TypeError: Promise resolver undefined is not a function
+promise obj | TypeError: Promise resolver #<Object> is not a function
+promise str | TypeError: Promise resolver a is not a function
+union 5 | TypeError: Set.prototype.union argument must be an object
+union undefined | TypeError: Set.prototype.union argument must be an object
+union arr | TypeError: The .size property is NaN
+union neg | RangeError: '-1' is an invalid size
+union has | TypeError: string "has" is not a function
+union has 5 | TypeError: string "has" is not a function
+union keys | TypeError: string "keys" is not a function
+union keys 5 | TypeError: string "keys" is not a function
+union iterator | TypeError: Result of the keys method is not an object
+union next | TypeError: Iterator result 5 is not an object
+union next none | TypeError: string "next" is not a function
+superset return | TypeError: number 5 is not a function
+superset return 5 | TypeError: return called on non-object
+subset 5 | TypeError: Set.prototype.isSubsetOf argument must be an object
+disjoint size | TypeError: The .size property is NaN
+priv read | TypeError: Cannot read private member #x from an object whose class did not declare it
+priv write | TypeError: Cannot write private member #x to an object whose class did not declare it
+priv call | TypeError: Receiver must be an instance of class P
+priv write method | TypeError: Private method '#m' is not writable
+priv set getter | TypeError: '#g' was defined without a setter
+priv get setter | TypeError: '#s' was defined without a getter
+priv in | TypeError: Cannot use 'in' operator to search for '#x' in 5
+priv static | TypeError: Cannot read private member #t from an object whose class did not declare it
+priv read 5 | TypeError: Cannot read private member #x from an object whose class did not declare it
+priv read undefined | TypeError: Cannot read properties of undefined (reading '#x')
+priv write null | TypeError: Cannot set properties of null (setting '#x')
+priv get accessor | TypeError: Receiver must be an instance of class P
+priv set accessor | TypeError: Receiver must be an instance of class P
+priv twice | TypeError: Cannot initialize #y twice on the same object
+extends 5 | TypeError: Class extends value 5 is not a constructor or null
+extends undefined | TypeError: Class extends value undefined is not a constructor or null
+extends str | TypeError: Class extends value abc is not a constructor or null
+extends obj | TypeError: Class extends value #<Object> is not a constructor or null
+extends arr | TypeError: Class extends value [object Array] is not a constructor or null
+extends arrow | TypeError: Class extends value () => 1 is not a constructor or null
+extends proto | TypeError: Class extends value does not have valid prototype property 5
+extends proto undefined | TypeError: Class extends value does not have valid prototype property undefined
+extends gen | TypeError: Class extends value function* F() {} is not a constructor or null
+extends date | TypeError: Class extends value [object Date] is not a constructor or null
+extends sym | TypeError: Class extends value Symbol(s) is not a constructor or null
+derived return | TypeError: Derived constructors may only return object or undefined
+derived no super | ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+super twice | ReferenceError: Super constructor may only be called once
+regexp exec | TypeError: RegExp exec method returned something other than an Object or null
+lastIndex frozen | TypeError: Cannot assign to read only property 'lastIndex' of object '[object RegExp]'
+species | TypeError: object.constructor[Symbol.species] is not a constructor
+species ctor | TypeError: object.constructor[Symbol.species] is not a constructor
+reduce | TypeError: Reduce of empty array with no initial value
+reduceRight | TypeError: Reduce of empty array with no initial value
+ta reduce | TypeError: Reduce of empty array with no initial value
+map 5 | TypeError: number 5 is not a function
+ta map 5 | TypeError: 5 is not a function
+ta find | TypeError: object is not a function
+forEach Map | TypeError: number 5 is not a function
+forEach usp | TypeError: The "callback" argument must be of type function. Received type number (5)
+from map | TypeError: number 5 is not a function
+ta from map | TypeError: number 5 is not a function
+flatMap | TypeError: number 5 is not a function
+sort 5 | TypeError: The comparison function must be either a function or undefined: 5
+ta sort 5 | TypeError: The comparison function must be either a function or undefined: 5
+replaceAll | TypeError: String.prototype.replaceAll called with a non-global RegExp argument
+matchAll | TypeError: String.prototype.matchAll called with a non-global RegExp argument
+startsWith | TypeError: First argument to String.prototype.startsWith must not be a regular expression
+Symbol new | TypeError: Symbol is not a constructor
+BigInt new | TypeError: BigInt is not a constructor
+keyFor | TypeError: a is not a symbol
+Symbol desc | TypeError: Cannot convert a Symbol value to a string
+Symbol.for | TypeError: Cannot convert a Symbol value to a string
+groupBy null | TypeError: Object.groupBy called on null or undefined
+groupBy cb | TypeError: 5 is not a function
+Map.groupBy null | TypeError: Map.groupBy called on null or undefined
+Map.groupBy cb | TypeError: 5 is not a function
+groupBy 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+from null | TypeError: object null is not iterable (cannot read property Symbol(Symbol.iterator))
+from undefined | TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+fromEntries undefined | TypeError: undefined is not iterable
+fromEntries 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+new Map 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+new Map [5] | TypeError: Iterator value 5 is not an entry object
+new Set 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+new WeakSet 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+Map set replaced | TypeError: '5' returned for property 'set' of object '#<Map>' is not a function
+setPrototypeOf u | TypeError: Object.setPrototypeOf called on null or undefined
+setPrototypeOf v | TypeError: Object prototype may only be an Object or null: 5
+setPrototypeOf none | TypeError: Object prototype may only be an Object or null: undefined
+getPrototypeOf | TypeError: Cannot convert undefined or null to object
+create | TypeError: Object prototype may only be an Object or null: 5
+create none | TypeError: Object prototype may only be an Object or null: undefined
+isPrototypeOf | TypeError: Cannot convert undefined or null to object
+assign | TypeError: Cannot convert undefined or null to object
+entries | TypeError: Cannot convert undefined or null to object
+gopds | TypeError: Cannot convert undefined or null to object
+gopn | TypeError: Cannot convert undefined or null to object
+gops | TypeError: Cannot convert undefined or null to object
+hasOwn | TypeError: Cannot convert undefined or null to object
+proto get | TypeError: Cannot convert undefined or null to object
+proto set | TypeError: set Object.prototype.__proto__ called on null or undefined
+revoked get | TypeError: Cannot perform 'get' on a proxy that has been revoked
+revoked set | TypeError: Cannot perform 'set' on a proxy that has been revoked
+revoked has | TypeError: Cannot perform 'has' on a proxy that has been revoked
+revoked del | TypeError: Cannot perform 'deleteProperty' on a proxy that has been revoked
+revoked call | TypeError: Cannot perform 'apply' on a proxy that has been revoked
+revoked new | TypeError: Cannot perform 'construct' on a proxy that has been revoked
+revoked keys | TypeError: Cannot perform 'ownKeys' on a proxy that has been revoked
+revoked proto | TypeError: Cannot perform 'getPrototypeOf' on a proxy that has been revoked
+revoked setProto | TypeError: Cannot perform 'setPrototypeOf' on a proxy that has been revoked
+revoked define | TypeError: Cannot perform 'defineProperty' on a proxy that has been revoked
+revoked gopd | TypeError: Cannot perform 'getOwnPropertyDescriptor' on a proxy that has been revoked
+revoked ext | TypeError: Cannot perform 'isExtensible' on a proxy that has been revoked
+revoked prevent | TypeError: Cannot perform 'preventExtensions' on a proxy that has been revoked
+revoked isArray | TypeError: Cannot perform 'IsArray' on a proxy that has been revoked
+revoked str | TypeError: Cannot perform 'get' on a proxy that has been revoked
+revoked instance | TypeError: Cannot perform 'getPrototypeOf' on a proxy that has been revoked
+revoked spread | TypeError: Cannot perform 'ownKeys' on a proxy that has been revoked
+revoked typeof | no error
+revoked json | TypeError: Cannot perform 'get' on a proxy that has been revoked
+revoked iterate | TypeError: Cannot perform 'get' on a proxy that has been revoked
+trap get | TypeError: '5' returned for property 'get' of object '#<Object>' is not a function
+trap set | TypeError: '5' returned for property 'set' of object '#<Object>' is not a function
+trap has | TypeError: '5' returned for property 'has' of object '#<Object>' is not a function
+trap ownKeys | TypeError: '5' returned for property 'ownKeys' of object '#<Object>' is not a function
+trap ownKeys 5 | TypeError: CreateListFromArrayLike called on non-object
+trap ownKeys [5] | TypeError: 5 is not a valid property name
+trap ownKeys dup | TypeError: 'ownKeys' on proxy: trap returned duplicate entries
+trap getPrototypeOf | TypeError: 'getPrototypeOf' on proxy: trap returned neither object nor null
+trap gopd | TypeError: 'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined for property 'a'
+trap apply | TypeError: p is not a function
+trap construct | TypeError: 'construct' on proxy: trap returned non-object ('5')
+trap preventExtensions | TypeError: 'preventExtensions' on proxy: trap returned falsish
+trap defineProperty | TypeError: 'defineProperty' on proxy: trap returned falsish for property 'a'
+trap isExtensible | TypeError: 'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is 'true')
+trap setPrototypeOf | TypeError: 'setPrototypeOf' on proxy: trap returned falsish for property 'undefined'

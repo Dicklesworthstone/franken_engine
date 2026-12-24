@@ -200,9 +200,12 @@ fn a_program_finds_its_arguments_in_process_argv_bd_8txao() {
         );
     }
 
-    // An ES module reaches them through an import.
+    // An ES module reaches them through imports.
     let module = root.join("greet.mjs");
-    let imports = ["import process from 'process'; console.log(process.argv.slice(2).join());"];
+    let imports = [
+        "import { argv } from 'node:process'; console.log(argv.slice(2).join());",
+        "import process from 'process'; console.log(process.argv.slice(2).join());",
+    ];
     for source in imports {
         fs::write(&module, source).expect("greet.mjs");
         let files = ["--input", utf8(&module), "--out", utf8(&report)];

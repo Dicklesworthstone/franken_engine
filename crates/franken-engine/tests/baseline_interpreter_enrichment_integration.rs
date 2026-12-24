@@ -39,6 +39,9 @@ use std::collections::BTreeSet;
 // Helpers
 // ============================================================================
 
+/// What a loop over an ordinary object answers when no source names it.
+const NOT_ITERABLE: &str = "object is not iterable (cannot read property Symbol(Symbol.iterator))";
+
 fn make_header() -> IrHeader {
     IrHeader {
         schema_version: IrSchemaVersion::CURRENT,
@@ -538,8 +541,8 @@ fn enrichment_for_of_indexed_properties() {
         vec!["0".to_string(), "1".to_string()],
     );
     match qjs_run(&m).unwrap_err() {
-        InterpreterError::TypeError { expected, .. } => {
-            assert_eq!(expected, "callable Symbol.iterator method");
+        InterpreterError::TypeError { got, .. } => {
+            assert_eq!(got, NOT_ITERABLE);
         }
         other => panic!("expected TypeError, got: {other:?}"),
     }
@@ -557,9 +560,11 @@ fn enrichment_for_of_type_error_on_non_iterable() {
     ]);
     let err = qjs_run(&m).unwrap_err();
     match err {
-        InterpreterError::TypeError { expected, got } => {
-            assert_eq!(expected, "iterable");
-            assert_eq!(got, "boolean");
+        InterpreterError::TypeError { got, .. } => {
+            assert_eq!(
+                got,
+                "boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"
+            );
         }
         other => panic!("expected TypeError, got: {other:?}"),
     }
@@ -587,9 +592,9 @@ fn enrichment_for_of_no_indices_type_error() {
     );
     let err = qjs_run(&m).unwrap_err();
     match err {
-        InterpreterError::TypeError { expected, .. } => {
+        InterpreterError::TypeError { got, .. } => {
             // GetIterator: an ordinary object has no callable @@iterator.
-            assert_eq!(expected, "callable Symbol.iterator method");
+            assert_eq!(got, NOT_ITERABLE);
         }
         other => panic!("expected TypeError, got: {other:?}"),
     }

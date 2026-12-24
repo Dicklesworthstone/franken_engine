@@ -436,6 +436,13 @@ impl InterpreterCore {
         Ok(Value::Object(iterator))
     }
 
+    fn not_a_regexp_iterator(&self, module: &Ir3Module, receiver: &Value) -> InterpreterError {
+        InterpreterError::type_error(format!(
+            "Method %RegExpStringIterator%.prototype.next called on incompatible receiver {}",
+            self.value_in_message(Some(module), receiver)
+        ))
+    }
+
     /// %RegExpStringIteratorPrototype%.next (ES2024 22.2.9.2.1): the next
     /// match, or done once exec finds none, or after the one match of a
     /// RegExp that is not global. An empty match of a global RegExp moves
@@ -458,19 +465,9 @@ impl InterpreterCore {
                 .cloned()
             {
                 Some(slots) => (*id, slots),
-                None => {
-                    return Err(InterpreterError::TypeError {
-                        expected: "a RegExp String Iterator for next".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                }
+                None => return Err(self.not_a_regexp_iterator(module, receiver)),
             },
-            other => {
-                return Err(InterpreterError::TypeError {
-                    expected: "a RegExp String Iterator for next".to_string(),
-                    got: other.type_name().to_string(),
-                });
-            }
+            other => return Err(self.not_a_regexp_iterator(module, other)),
         };
         let mut step_label = call_label.join(&rsi.subject_label);
         if let Some(iter_label) = self.object_mutation_labels.get(&iterator) {
@@ -627,10 +624,7 @@ impl InterpreterCore {
         )?;
         let base_label = iter_label.join(&next_label);
         if !result.is_object_like() {
-            return Err(InterpreterError::TypeError {
-                expected: "an iterator result object".to_string(),
-                got: result.type_name().to_string(),
-            });
+            return Err(self.not_an_iterator_result(Some(module), &result));
         }
         let done_key = string_key("done");
         let mut done_label = base_label.clone();
@@ -675,10 +669,7 @@ impl InterpreterCore {
             return Ok(());
         }
         if !return_method.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: "a callable iterator return method".to_string(),
-                got: return_method.type_name().to_string(),
-            });
+            return Err(InterpreterError::not_a_function(&return_method));
         }
         let result = self.invoke_inline_method_call(
             Some(module),
@@ -799,7 +790,7 @@ impl InterpreterCore {
                         module,
                         &receiver,
                         "RangeError",
-                        format!("{kind} limit must be a non-negative number"),
+                        format!("{} must be positive", Float64::new(number)),
                     ));
                 }
                 (Value::Undefined, Value::Float(Float64::new(limit)))
@@ -1342,10 +1333,11 @@ impl InterpreterCore {
     ) -> Result<(Value, Value, Label), InterpreterError> {
         let mut label = input_label.clone();
         if !value.is_object_like() && !(iterate_strings && matches!(value, Value::Str(_))) {
-            return Err(InterpreterError::TypeError {
-                expected: "an iterable or iterator object".to_string(),
-                got: value.type_name().to_string(),
-            });
+            return Err(InterpreterError::type_error(if iterate_strings {
+                "Iterator.from called on non-object"
+            } else {
+                "Iterator.prototype.flatMap called on non-object"
+            }));
         }
         // GetMethod observes String.prototype too, retaining the primitive as
         // the getter/call receiver and honoring replacement or missing hooks.
@@ -1629,7 +1621,7 @@ impl InterpreterCore {
                     let Some((first, first_label)) = step else {
                         return Err(self.throw_js_error(
                             "TypeError",
-                            "Reduce of empty iterator with no initial value".to_string(),
+                            "Reduce of a done iterator with no initial value".to_string(),
                         ));
                     };
                     accumulator = first;

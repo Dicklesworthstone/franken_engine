@@ -250,10 +250,10 @@ impl InterpreterCore {
             });
         }
         if !self.is_constructible_value(&constructor) {
-            return Err(InterpreterError::TypeError {
-                expected: "constructor for NewPromiseCapability".to_string(),
-                got: constructor.type_name().to_string(),
-            });
+            return Err(InterpreterError::type_error(format!(
+                "{} is not a constructor",
+                self.value_in_message(Some(module), &constructor)
+            )));
         }
         let holder = self.alloc_object_with_properties(&[
             (CAPABILITY_RESOLVE, Value::Undefined),
@@ -383,10 +383,7 @@ impl InterpreterCore {
                 )
             })
         } else {
-            Err(InterpreterError::TypeError {
-                expected: "callable Promise.try callback".to_owned(),
-                got: callback.type_name().to_owned(),
-            })
+            Err(InterpreterError::not_a_function(&callback))
         };
         let (settle, value, label) = match completion {
             Ok((value, label)) => (capability.resolve, value, label),

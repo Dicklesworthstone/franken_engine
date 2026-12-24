@@ -74,6 +74,16 @@ pub(crate) fn is_node_core_module_specifier(specifier: &str) -> bool {
     specifier.starts_with("node:") || NODE_CORE_MODULE_NAMES.contains(&specifier)
 }
 
+/// A `node:` specifier that names no module of Node: neither one of the names
+/// above, nor one that needs the prefix, nor an old internal one.
+pub(super) fn names_no_core_module(specifier: &str) -> bool {
+    specifier.strip_prefix("node:").is_some_and(|name| {
+        !NODE_CORE_MODULE_NAMES.contains(&name)
+            && !["sea", "sqlite", "test", "test/reporters"].contains(&name)
+            && !name.starts_with('_')
+    })
+}
+
 /// The Node profile and load style occupy two slots. Matching also recognizes
 /// the Node profile's built-in keywords, without growing the condition list.
 const REQUIRE_EXPORT_CONDITIONS: &[&str] = &["node", "require"];
@@ -1848,6 +1858,9 @@ impl InterpreterCore {
             specifier: specifier.to_string(),
             reason,
         };
+        if names_no_core_module(specifier) {
+            return Err(failed(ModuleResolutionFailureReason::ModuleNotFound));
+        }
         let core_name = specifier.strip_prefix("node:");
         if core_name.is_some() || NODE_CORE_MODULE_NAMES.contains(&specifier) {
             return Err(failed(ModuleResolutionFailureReason::Other(format!(

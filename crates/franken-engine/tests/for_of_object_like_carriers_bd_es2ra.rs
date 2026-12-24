@@ -69,8 +69,8 @@ fn function_like_iterator_result_steps_yield_undefined() {
 /// @@iterator, got function").
 ///
 /// The uncaught TypeError is observed through `eval_value`'s `Err` arm: the
-/// interpreter surfaces the uncaught error and its exact `type error: expected
-/// function, got undefined` message.
+/// interpreter surfaces the uncaught error with Node's text, `TypeError:
+/// undefined is not a function`.
 #[test]
 fn bare_function_iterator_rejects_on_missing_next() {
     let s = eval_value(
@@ -80,15 +80,15 @@ fn bare_function_iterator_rejects_on_missing_next() {
         "#,
     );
     assert!(
-        s.starts_with("ERR:") && s.contains("type error"),
+        s.starts_with("ERR:") && s.contains("TypeError: "),
         "bare-function iterator must surface a TypeError, got: {s}"
     );
     assert!(
-        s.contains("expected function, got undefined"),
+        s.contains("TypeError: undefined is not a function"),
         "rejection must be the missing-next callability check, not the carrier check: {s}"
     );
     assert!(
-        !s.contains("object returned by @@iterator"),
+        !s.contains("Result of the Symbol.iterator method"),
         "the object-like carrier itself must no longer be rejected: {s}"
     );
 }
@@ -103,11 +103,11 @@ fn primitive_iterator_still_rejects_as_non_object() {
         "#,
     );
     assert!(
-        s.starts_with("ERR:") && s.contains("type error"),
+        s.starts_with("ERR:") && s.contains("TypeError: "),
         "primitive iterator must surface a TypeError, got: {s}"
     );
     assert!(
-        s.contains("object returned by @@iterator"),
+        s.contains("Result of the Symbol.iterator method is not an object"),
         "primitive iterator must fail the carrier check: {s}"
     );
 }
@@ -123,11 +123,11 @@ fn primitive_iterator_result_still_rejects() {
         "#,
     );
     assert!(
-        s.starts_with("ERR:") && s.contains("type error"),
+        s.starts_with("ERR:") && s.contains("TypeError: "),
         "primitive iterator result must surface a TypeError, got: {s}"
     );
     assert!(
-        s.contains("iterator result object"),
+        s.contains("Iterator result 1 is not an object"),
         "primitive result must fail the result-carrier check: {s}"
     );
 }

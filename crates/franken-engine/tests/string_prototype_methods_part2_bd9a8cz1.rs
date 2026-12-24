@@ -108,7 +108,7 @@ fn repeat_negative_count_is_range_error_bd_8tsdh() {
     // the stdlib path. Previously the IR-dispatch path clamped to 0 and returned "".
     let out = eval(r#"let s = "x"; s.repeat(-1);"#);
     assert!(
-        out.contains("range error") && out.contains("non-negative"),
+        out.contains("RangeError: Invalid count value: -1"),
         "repeat(-1) should be a RangeError, got {out:?}"
     );
 }
@@ -119,7 +119,7 @@ fn repeat_oversize_is_range_error_bd_8tsdh() {
     // length 2 * count 10_000_000 exceeds the result-size guard.
     let out = eval(r#"let s = "ab"; s.repeat(10000000);"#);
     assert!(
-        out.contains("range error") && out.contains("exceeds maximum"),
+        out.contains("RangeError: Invalid string length"),
         "oversize repeat should be a RangeError, got {out:?}"
     );
 }

@@ -200,16 +200,10 @@ impl InterpreterCore {
             // IsCallable precedes GetMethod(items, @@iterator), including for
             // nullish items. Never execute a getter to validate the mapper.
             if !matches!(mapper, Value::Undefined) && !mapper.is_callable() {
-                return Err(InterpreterError::TypeError {
-                    expected: "function".to_string(),
-                    got: mapper.type_name().to_string(),
-                });
+                return Err(InterpreterError::not_a_function(&mapper));
             }
             if matches!(source, Value::Undefined | Value::Null) {
-                return Err(InterpreterError::TypeError {
-                    expected: "object-coercible Array.from source".to_string(),
-                    got: source.type_name().to_string(),
-                });
+                return Err(InterpreterError::not_iterable(&source));
             }
             let source_kind = match &source {
                 Value::Object(list)
@@ -394,12 +388,9 @@ impl InterpreterCore {
                     source_kind,
                 )?;
                 (target, count)
-            } else if let Value::Str(text) = source {
+            } else if let Value::Str(ref text) = source {
                 if explicit_iterator && source_kind == ArrayFromSourceKind::StringIterable {
-                    return Err(InterpreterError::TypeError {
-                        expected: "callable Symbol.iterator method".to_string(),
-                        got: "null or undefined Symbol.iterator".to_string(),
-                    });
+                    return Err(InterpreterError::not_iterable(&source));
                 }
                 // The implicit native string iterator is code-point based.
                 // An explicitly nullish @@iterator instead selects ToObject's
@@ -409,13 +400,10 @@ impl InterpreterCore {
                 let length = (!code_points).then(|| text.encode_utf16().count() as u64);
                 let target = self.array_from_target(module, constructor, length)?;
                 let count =
-                    self.array_from_string(module, &text, mapper, this_arg, &target, code_points)?;
+                    self.array_from_string(module, text, mapper, this_arg, &target, code_points)?;
                 (target, count)
             } else if source_kind != ArrayFromSourceKind::ArrayLikeOrIterable {
-                return Err(InterpreterError::TypeError {
-                    expected: "iterable".to_string(),
-                    got: source.type_name().to_string(),
-                });
+                return Err(InterpreterError::not_iterable(&source));
             } else {
                 self.array_from_array_like(module, source, backing, mapper, this_arg, constructor)?
             }
@@ -475,7 +463,7 @@ impl InterpreterCore {
             let length = self.json_reviver_array_length(Some(module), list, source.clone())?;
             if length > u64::from(u32::MAX) {
                 return Err(InterpreterError::RangeError {
-                    message: "invalid Array.from array length".to_string(),
+                    message: "Invalid array length".to_string(),
                 });
             }
             let target = self.array_from_target(Some(module), None, Some(length))?;
@@ -835,7 +823,7 @@ impl InterpreterCore {
         // host budget refusal. `new C(len)` decides for itself (step 12.a).
         if constructor.is_none() && length > u64::from(u32::MAX) {
             return Err(InterpreterError::RangeError {
-                message: "invalid Array.from array length".to_string(),
+                message: "Invalid array length".to_string(),
             });
         }
         let target = self.array_from_target(module, constructor, Some(length))?;
@@ -1178,10 +1166,10 @@ impl InterpreterCore {
         } = call;
         // IsCallable(mapfn) precedes GetMethod(items, @@asyncIterator).
         if !matches!(mapper, Value::Undefined) && !mapper.is_callable() {
-            return Err(InterpreterError::TypeError {
-                expected: "function".to_string(),
-                got: mapper.type_name().to_string(),
-            });
+            return Err(InterpreterError::type_error(format!(
+                "{} is not a function",
+                self.value_in_message(module, &mapper)
+            )));
         }
         if matches!(items, Value::Undefined | Value::Null) {
             return Err(InterpreterError::TypeError {
@@ -1358,10 +1346,7 @@ impl InterpreterCore {
         match self.get_v(module, value, key)? {
             Value::Undefined | Value::Null => Ok(None),
             method if method.is_callable() => Ok(Some(method)),
-            other => Err(InterpreterError::TypeError {
-                expected: format!("callable property '{}' or undefined", key.diagnostic()),
-                got: other.type_name().to_string(),
-            }),
+            other => Err(InterpreterError::refused_method(value, key, &other)),
         }
     }
 
@@ -1487,10 +1472,7 @@ impl InterpreterCore {
             FromAsyncAwait::Next => {
                 // IteratorComplete / IteratorValue of the awaited result.
                 if !settled.is_object_like() {
-                    return Err(InterpreterError::TypeError {
-                        expected: "iterator result object".to_string(),
-                        got: settled.type_name().to_string(),
-                    });
+                    return Err(self.not_an_iterator_result(Some(module), &settled));
                 }
                 self.array_from_async_join_control_label(holder, label)?;
                 self.clear_pending_hostcall_result_label();

@@ -1,0 +1,224 @@
+return 5 | TypeError: number 5 is not a function
+return result 5 | TypeError: Iterator result 5 is not an object
+yield* throw missing | TypeError: The iterator does not provide a 'throw' method.
+yield* throw 5 | TypeError: number 5 is not a function
+yield* next result | TypeError: Iterator result abc is not an object
+toPrimitive 5 | TypeError: number 5 is not a function
+match 5 | TypeError: '5' returned for property 'Symbol(Symbol.match)' of object '#<Object>' is not a function
+split 5 | TypeError: number 5 is not a function
+replace 5 | TypeError: number 5 is not a function
+proxy trap 5 | TypeError: '5' returned for property 'get' of object '#<Object>' is not a function
+proxy set false | TypeError: 'set' on proxy: trap returned falsish for property 'x'
+proxy delete false | TypeError: 'deleteProperty' on proxy: trap returned falsish for property 'x'
+proxy revoked | TypeError: Cannot perform 'get' on a proxy that has been revoked
+proxy revoked set | TypeError: Cannot perform 'set' on a proxy that has been revoked
+set point frozen | TypeError: Cannot assign to read only property 'x' of object '#<Point>'
+add point frozen | TypeError: Cannot add property y, object is not extensible
+delete point frozen | TypeError: Cannot delete property 'x' of #<Point>
+set map frozen | TypeError: Cannot add property x, object is not extensible
+set null proto | TypeError: Cannot assign to read only property 'x' of object '[object Object]'
+set inherited readonly | TypeError: Cannot assign to read only property 'x' of object '#<Object>'
+set inherited getter | TypeError: Cannot set property x of #<Object> which has only a getter
+set fn name | TypeError: Cannot assign to read only property 'name' of function 'function foo() { }'
+set class name | TypeError: Cannot assign to read only property 'name' of function 'class Point { constructor() { this.x = 1; } }'
+set builtin name | TypeError: Cannot assign to read only property 'name' of function 'function max() { [native code] }'
+set sym | TypeError: Cannot assign to read only property 'Symbol(q)' of object '#<Object>'
+set len | TypeError: Cannot assign to read only property 'length' of object '[object Array]'
+set regexp lastIndex | TypeError: Cannot assign to read only property 'lastIndex' of object '[object RegExp]'
+length nonwritable push | TypeError: Cannot assign to read only property 'length' of object '[object Array]'
+length nonwritable index | TypeError: Cannot assign to read only property 'length' of object '[object Array]'
+undefined assign | TypeError: Cannot assign to read only property 'undefined' of object '#<Object>'
+NaN assign | TypeError: Cannot assign to read only property 'NaN' of object '#<Object>'
+assign target | TypeError: Cannot assign to read only property 'x' of object '#<Object>'
+assign target new | TypeError: Cannot add property y, object is not extensible
+delete fn prototype | TypeError: Cannot delete property 'prototype' of class Point { constructor() { this.x = 1; } }
+delete array length | TypeError: Cannot delete property 'length' of [object Array]
+Map weak | TypeError: WeakRef: invalid target
+finalization | TypeError: FinalizationRegistry: cleanup must be callable
+finreg reg | TypeError: FinalizationRegistry.prototype.register: invalid target
+defineProperties | TypeError: Cannot define property a, object is not extensible
+defineProperties desc | TypeError: Property description must be an object: 1
+defineProperties 5 | TypeError: Object.defineProperties called on non-object
+create props | no error
+create props desc | TypeError: Property description must be an object: 5
+setter 5 | TypeError: Setter must be a function: x
+setPrototypeOf frozen | TypeError: #<Object> is not extensible
+setPrototypeOf undefined | TypeError: Object.setPrototypeOf called on null or undefined
+proto frozen | TypeError: #<Object> is not extensible
+proto cycle | TypeError: Cyclic __proto__ value
+Reflect.set | TypeError: Reflect.set called on non-object
+Reflect.has | TypeError: Reflect.has called on non-object
+Reflect.defineProperty | TypeError: Reflect.defineProperty called on non-object
+Reflect.deleteProperty | TypeError: Reflect.deleteProperty called on non-object
+Reflect.getPrototypeOf | TypeError: Reflect.getPrototypeOf called on non-object
+Reflect.setPrototypeOf | TypeError: Reflect.setPrototypeOf called on non-object
+Reflect.setPrototypeOf v | TypeError: Object prototype may only be an Object or null: 5
+Reflect.isExtensible | TypeError: Reflect.isExtensible called on non-object
+Reflect.preventExtensions | TypeError: Reflect.preventExtensions called on non-object
+Reflect.gopd | TypeError: Reflect.getOwnPropertyDescriptor called on non-object
+Object.gopd | TypeError: Cannot convert undefined or null to object
+Object.getPrototypeOf | TypeError: Cannot convert undefined or null to object
+Object.freeze trap | TypeError: 'preventExtensions' on proxy: trap returned falsish
+hasOwn | TypeError: Cannot convert undefined or null to object
+defineGetter | TypeError: Object.prototype.__defineGetter__: Expecting function
+call null method | TypeError: String.prototype.trim called on null or undefined
+call null array | TypeError: Array.prototype.map called on null or undefined
+call undefined toString | TypeError: Cannot convert undefined or null to object
+valueOf null | TypeError: Cannot convert undefined or null to object
+Number.toFixed recv | TypeError: Number.prototype.toFixed requires that 'this' be a Number
+Number.toString recv | TypeError: Number.prototype.toString requires that 'this' be a Number
+Boolean recv | TypeError: Boolean.prototype.valueOf requires that 'this' be a Boolean
+String recv | TypeError: String.prototype.toString requires that 'this' be a String
+Symbol recv | TypeError: Symbol.prototype.toString requires that 'this' be a Symbol
+Symbol desc recv | TypeError: Symbol.prototype.description requires that 'this' be a Symbol
+BigInt recv | TypeError: BigInt.prototype.toString requires that 'this' be a BigInt
+Date recv | TypeError: this is not a Date object.
+Date recv2 | TypeError: Method Date.prototype.toISOString called on incompatible receiver #<Object>
+RegExp exec recv | TypeError: Method RegExp.prototype.exec called on incompatible receiver #<Object>
+RegExp test recv | TypeError: Method RegExp.prototype.test called on incompatible receiver 5
+RegExp source recv | TypeError: RegExp.prototype.source getter called on non-RegExp object
+RegExp flags recv | TypeError: RegExp.prototype.flags getter called on non-object 5
+Promise then recv | TypeError: Method Promise.prototype.then called on incompatible receiver #<Object>
+Promise then recv 5 | TypeError: Method Promise.prototype.then called on incompatible receiver 5
+Promise.all recv | TypeError: Promise.all called on non-object
+Promise.reject recv | TypeError: PromiseReject called on non-object
+Promise.resolve recv | TypeError: PromiseResolve called on non-object
+Promise executor | TypeError: Promise resolver 5 is not a function
+Promise executor none | TypeError: Promise resolver undefined is not a function
+Map no new | TypeError: Constructor Map requires 'new'
+Set no new | TypeError: Constructor Set requires 'new'
+WeakMap no new | TypeError: Constructor WeakMap requires 'new'
+Uint8Array no new | TypeError: Constructor Uint8Array requires 'new'
+ArrayBuffer no new | TypeError: Constructor ArrayBuffer requires 'new'
+DataView no new | TypeError: Constructor DataView requires 'new'
+Proxy no new | TypeError: Constructor Proxy requires 'new'
+class no new | TypeError: Class constructor Point cannot be invoked without 'new'
+Symbol new | TypeError: Symbol is not a constructor
+BigInt new | TypeError: BigInt is not a constructor
+Math.max new | TypeError: Math.max is not a constructor
+DataView 5 | TypeError: First argument to DataView constructor must be an ArrayBuffer
+Map size recv | TypeError: Method get Map.prototype.size called on incompatible receiver #<Object>
+Map set point | TypeError: Method Map.prototype.set called on incompatible receiver #<Point>
+Map set str | TypeError: Method Map.prototype.set called on incompatible receiver abc
+Map has und | TypeError: Method Map.prototype.has called on incompatible receiver undefined
+WeakMap recv | TypeError: Method WeakMap.prototype.set called on incompatible receiver #<Object>
+Set union recv | TypeError: Method Set.prototype.union called on incompatible receiver #<Object>
+Set union arg | TypeError: The .size property is NaN
+Set union arg 5 | TypeError: Set.prototype.union argument must be an object
+TypedArray recv | TypeError: this is not a typed array.
+TypedArray recv 2 | TypeError: this is not a typed array.
+ArrayBuffer recv | TypeError: Method ArrayBuffer.prototype.slice called on incompatible receiver #<Object>
+DataView recv | TypeError: Method DataView.prototype.getInt8 called on incompatible receiver #<Object>
+Generator recv | TypeError: Method [Generator].prototype.next called on incompatible receiver #<Object>
+ArrayIterator recv | TypeError: Method Array Iterator.prototype.next called on incompatible receiver #<Object>
+MapIterator recv | TypeError: Method Map Iterator.prototype.next called on incompatible receiver #<Object>
+Error stack | TypeError: Method Error.prototype.toString called on incompatible receiver 5
+Function toString | TypeError: Function.prototype.toString requires that 'this' be a Function
+Function call | TypeError: Function.prototype.call was called on 5, which is a number and not a function
+Function apply | TypeError: Function.prototype.apply was called on 5, which is a number and not a function
+instanceof bind | TypeError: Function has non-object prototype 'undefined' in instanceof check
+instanceof proto | TypeError: Function has non-object prototype 'abc' in instanceof check
+BigInt 1.5 | RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer
+BigInt sym | TypeError: Cannot convert Symbol(s) to a BigInt
+BigInt null | TypeError: Cannot convert null to a BigInt
+BigInt obj | SyntaxError: Cannot convert [object Object] to a BigInt
+BigInt asUint | TypeError: Cannot convert 5 to a BigInt
+BigInt array | TypeError: Cannot convert 5 to a BigInt
+BigInt array str | SyntaxError: Cannot convert x to a BigInt
+BigInt div | RangeError: Division by zero
+BigInt exp | RangeError: Exponent must be positive
+BigInt unary | TypeError: Cannot convert a BigInt value to a number
+BigInt shift | TypeError: BigInts have no unsigned right shift, use >> instead
+sym plus | TypeError: Cannot convert a Symbol value to a number
+sym concat | TypeError: Cannot convert a Symbol value to a string
+sym join | TypeError: Cannot convert a Symbol value to a string
+sym Math | TypeError: Cannot convert a Symbol value to a number
+String.raw | TypeError: Cannot convert undefined or null to object
+toString radix | RangeError: toString() radix argument must be between 2 and 36
+toPrecision | RangeError: toPrecision() argument must be between 1 and 100
+toExponential | RangeError: toExponential() argument must be between 0 and 100
+repeat big | RangeError: Invalid count value: -1.5
+repeat inf | RangeError: Invalid count value: Infinity
+repeat huge | RangeError: Invalid string length
+fromCodePoint | RangeError: Invalid code point 1.5
+fromCodePoint NaN | RangeError: Invalid code point NaN
+padStart | RangeError: Invalid string length
+Array len str | RangeError: Invalid array length
+Array len obj | RangeError: Invalid array length
+Array with | RangeError: Invalid index : 3
+typed with | RangeError: Invalid typed array index
+toSpliced | TypeError: Cannot convert a BigInt value to a number
+Array.from length | RangeError: Invalid array length
+flatMap | TypeError: number 5 is not a function
+sort typed und | TypeError: The comparison function must be either a function or undefined: x
+Date iso | RangeError: Invalid time value
+Date toPrimitive | TypeError: Invalid hint: x
+Symbol.keyFor | TypeError: a is not a symbol
+Object.fromEntries null | TypeError: undefined is not iterable
+Object.groupBy | TypeError: Object.groupBy called on null or undefined
+Object.groupBy cb | TypeError: 5 is not a function
+Map.groupBy cb | TypeError: 5 is not a function
+structuredClone none | TypeError: The "The value argument must be specified" argument must be specified
+eval const | TypeError: Assignment to constant variable.
+super prop | TypeError: Cannot read properties of undefined (reading 'b')
+getter private | TypeError: '#x' was defined without a setter
+setter private | TypeError: '#x' was defined without a getter
+method private | TypeError: Private method '#m' is not writable
+static private | TypeError: Cannot read private member #x from an object whose class did not declare it
+private in 5 | TypeError: Cannot use 'in' operator to search for '#x' in 5
+private twice | TypeError: Cannot initialize #x twice on the same object
+derived return 5 | TypeError: Derived constructors may only return object or undefined
+extends undefined | TypeError: Class extends value undefined is not a constructor or null
+extends string | TypeError: Class extends value abc is not a constructor or null
+extends object | TypeError: Class extends value #<Object> is not a constructor or null
+extends array | TypeError: Class extends value [object Array] is not a constructor or null
+extends arrow | TypeError: Class extends value () => 1 is not a constructor or null
+extends proto | TypeError: Class extends value does not have valid prototype property 5
+static prototype | TypeError: Classes may not have a static property named 'prototype'
+atomics | TypeError: [object Array] is not an integer typed array.
+atomics range | RangeError: Invalid atomic access index
+ta set range | RangeError: offset is out of bounds
+ta set off | RangeError: offset is out of bounds
+ta len | RangeError: Start offset 5 is outside the bounds of the buffer
+ta len2 | RangeError: Invalid typed array length: 5
+ta len3 | RangeError: byte length of Uint32Array should be a multiple of 4
+ta len4 | no error
+dv neg | RangeError: Start offset -1 is outside the bounds of the buffer
+dv 5 | RangeError: Start offset 5 is outside the bounds of the buffer
+dv len | RangeError: Invalid DataView length 5
+dv get neg | RangeError: Offset is outside the bounds of the DataView
+dv get 5 | RangeError: Offset is outside the bounds of the DataView
+ab slice | RangeError: Invalid array buffer length
+normalize | RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.
+localeCompare | RangeError: Invalid language tag: x-y-z-!
+Intl | TypeError: Currency code is required with currency style.
+regexp | SyntaxError: Invalid regular expression: /(/: Unterminated group
+regexp flags | SyntaxError: Invalid flags supplied to RegExp constructor 'gg'
+regexp exec 5 | TypeError: RegExp exec method returned something other than an Object or null
+uri | URIError: URI malformed
+uri enc | URIError: URI malformed
+JSON cycle | TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'b' -> object with constructor 'Object'
+    --- property 'c' closes the circle
+JSON cycle arr | TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Array'
+    --- index 0 closes the circle
+rawJSON | SyntaxError: Unexpected token '{', "{}" is not valid JSON
+rawJSON 2 | SyntaxError: Unexpected token ' ', " 1" is not valid JSON
+rawJSON 3 | SyntaxError: Unexpected token 'a', "abc" is not valid JSON
+with undefined read | TypeError: Cannot read properties of undefined (reading 'b')
+undefined call | TypeError: Cannot read properties of undefined (reading 'f')
+null idx | TypeError: Cannot read properties of null (reading '0')
+null sym | TypeError: object null is not iterable (cannot read property Symbol(Symbol.iterator))
+null set | TypeError: Cannot set properties of null (setting 'x')
+undef delete | TypeError: Cannot convert undefined or null to object
+static prototype method | TypeError: Classes may not have a static property named 'prototype'
+static prototype getter | TypeError: Classes may not have a static property named 'prototype'
+static prototype field | TypeError: Classes may not have a static property named 'prototype'
+proto of closed | TypeError: #<Object> is not extensible
+proto in a circle | TypeError: Cyclic __proto__ value
+proto of Object.prototype | TypeError: Immutable prototype object 'Object.prototype' cannot have their prototype set
+proto of closed function | TypeError: function f() {} is not extensible
+take return 5 | TypeError: number 5 is not a function
+matchAll without g | TypeError: String.prototype.matchAll called with a non-global RegExp argument

@@ -878,10 +878,7 @@ impl InterpreterCore {
             self.set_own_runtime_property_label(global, &key, &previous_label)?;
         }
         if strict && !committed {
-            return Err(InterpreterError::TypeError {
-                expected: "writable global property".to_string(),
-                got: format!("the global object's read-only `{name}`"),
-            });
+            return Err(InterpreterError::read_only_global(name));
         }
         Ok(())
     }
@@ -1330,10 +1327,7 @@ impl InterpreterCore {
             return None;
         }
         Some(if strict {
-            Err(InterpreterError::TypeError {
-                expected: "writable global property".to_string(),
-                got: format!("the global object's read-only `{name}`"),
-            })
+            Err(InterpreterError::read_only_global(name))
         } else {
             Ok(())
         })
@@ -6504,16 +6498,10 @@ impl InterpreterCore {
             .get(object_id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
         if !object.extensible() && !object.properties.contains_key(key) {
-            return Err(InterpreterError::TypeError {
-                expected: "existing property on non-extensible object".to_string(),
-                got: "new property".to_string(),
-            });
+            return Err(self.refused_write(None, object_id, &RuntimePropertyKey::from(key)));
         }
         if object.is_frozen {
-            return Err(InterpreterError::TypeError {
-                expected: "mutable object".to_string(),
-                got: "frozen object".to_string(),
-            });
+            return Err(self.refused_write(None, object_id, &RuntimePropertyKey::from(key)));
         }
         let previous = object.properties.get(key).cloned();
         let exact_order_is_active = object.properties.exact_len() != object.properties.len();

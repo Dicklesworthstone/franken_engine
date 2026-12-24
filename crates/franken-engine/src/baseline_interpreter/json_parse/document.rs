@@ -2025,7 +2025,11 @@ mod tests {
                 // and its intrinsics may survive, with the exact source
                 // position. Construct them without parsing any rows.
                 let (mut reference, _, _) = ascii_parser("mixed-record");
-                assert_eq!(result, reference.json_syntax_error(position), "{text}");
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let (refused_at, message) =
+                    syntax_error::refusal(&units).expect("a text that is not JSON");
+                assert_eq!(refused_at, position, "{text}");
+                assert_eq!(result, reference.json_syntax_error(message), "{text}");
                 let Some(Value::Object(error)) = core.pending_exception.as_ref() else {
                     panic!("expected a catchable syntax error for {text}");
                 };

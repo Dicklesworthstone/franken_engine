@@ -662,7 +662,7 @@ impl InterpreterCore {
             Value::Symbol(_) => "Symbol",
             other => {
                 return Err(InterpreterError::TypeError {
-                    expected: "an object-coercible this for Object.prototype.__proto__".to_string(),
+                    expected: "object-coercible this for Object.prototype.__proto__".to_string(),
                     got: other.type_name().to_string(),
                 });
             }
@@ -683,10 +683,9 @@ impl InterpreterCore {
         proto: Value,
     ) -> Result<Value, InterpreterError> {
         if matches!(receiver, Value::Undefined | Value::Null) {
-            return Err(InterpreterError::TypeError {
-                expected: "an object-coercible this for Object.prototype.__proto__".to_string(),
-                got: receiver.type_name().to_string(),
-            });
+            return Err(InterpreterError::type_error(
+                "set Object.prototype.__proto__ called on null or undefined",
+            ));
         }
         let Some(link) = self.prototype_link_for_value(module, &proto)? else {
             return Ok(Value::Undefined);
@@ -694,24 +693,24 @@ impl InterpreterCore {
         if !receiver.is_object_like() {
             return Ok(Value::Undefined);
         }
-        let accepted = if Self::has_exotic_backing_object(&receiver)
+        let id = if Self::has_exotic_backing_object(&receiver)
             || (receiver.is_callable()
                 && self
                     .iterator_carrier_backing_id(&receiver, "object target")?
                     .is_none())
         {
-            self.set_function_value_prototype(module, &receiver, &proto)?
+            if self.set_function_value_prototype(module, &receiver, &proto)? {
+                return Ok(Value::Undefined);
+            }
+            self.reflection_target_object(&receiver)?
         } else {
             let id = self.reflection_target_object(&receiver)?;
-            self.object_set_prototype(module, id, link, 0)?
+            if self.object_set_prototype(module, id, link, 0)? {
+                return Ok(Value::Undefined);
+            }
+            id
         };
-        if !accepted {
-            return Err(InterpreterError::TypeError {
-                expected: "a permitted __proto__ change".to_string(),
-                got: "a cyclic or refused prototype".to_string(),
-            });
-        }
-        Ok(Value::Undefined)
+        Err(self.refused_prototype_change(module, id))
     }
 }
 

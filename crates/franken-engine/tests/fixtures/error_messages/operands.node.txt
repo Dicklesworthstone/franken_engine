@@ -1,0 +1,227 @@
+for of number | TypeError: 5 is not iterable
+for of o | TypeError: o is not iterable
+for of o.list | TypeError: o.list is not iterable
+for of o.f() | TypeError: o.f is not a function or its return value is not iterable
+for of undef | TypeError: undef is not iterable
+for of null | TypeError: null is not iterable
+for of {} | TypeError: {} is not iterable
+for of new K | TypeError: K is not a function or its return value is not iterable
+for of fn | TypeError: (intermediate value) is not iterable
+for of iterator 5 | TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+for of iterator returns 5 | TypeError: Result of the Symbol.iterator method is not an object
+for of next missing | TypeError: undefined is not a function
+for of next returns 5 | TypeError: Iterator result 5 is not an object
+destructure o | TypeError: o is not iterable
+destructure undef | TypeError: undef is not iterable
+destructure null | TypeError: null is not iterable
+destructure 5 | TypeError: 5 is not iterable
+destructure o.list | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+destructure call | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+destructure assign | TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+destructure assign o.x | TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+destructure param | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+destructure param undefined | TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+destructure nested | TypeError: Cannot destructure property 'Symbol(Symbol.iterator)' of 'o' as it is undefined.
+destructure for of | TypeError: .for is not iterable
+destructure default | TypeError: number 7 is not iterable (cannot read property Symbol(Symbol.iterator))
+spread array undef | TypeError: undef is not iterable
+spread array o | TypeError: o is not iterable
+spread array o.list | TypeError: o.list is not iterable
+spread array 5 | TypeError: 5 is not iterable
+spread call undef | TypeError: undef is not iterable (cannot read property undefined)
+spread call o | TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function
+spread call 5 | TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function
+spread call two | TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function
+spread new | TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function
+spread own | TypeError: undef is not iterable (cannot read property undefined)
+new Map 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+new Map o | TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+new Map [1] | TypeError: Iterator value 1 is not an entry object
+new Set 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+new Set true | TypeError: boolean true is not iterable (cannot read property Symbol(Symbol.iterator))
+new Set sym | TypeError: symbol is not iterable (cannot read property Symbol(Symbol.iterator))
+new Set o | TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+new Set fn | TypeError: function is not iterable (cannot read property Symbol(Symbol.iterator))
+new WeakSet 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+new WeakMap [1] | TypeError: Iterator value 1 is not an entry object
+Object.fromEntries 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+Object.fromEntries undefined | TypeError: undefined is not iterable
+Object.fromEntries [1] | TypeError: Iterator value 1 is not an entry object
+Array.from iterator 5 | TypeError: %Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function
+Array.from undefined | TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+yield* 5 | TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+yield* o | TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+destructure object null | TypeError: Cannot destructure property 'a' of 'null' as it is null.
+destructure object undef | TypeError: Cannot destructure property 'a' of 'undef' as it is undefined.
+destructure object o.x | TypeError: Cannot destructure property 'a' of 'o.x' as it is undefined.
+destructure object call | TypeError: Cannot destructure property 'a' of '(intermediate value)' as it is undefined.
+destructure object empty | TypeError: Cannot destructure 'null' as it is null.
+destructure object param | TypeError: Cannot destructure property 'a' of 'undefined' as it is undefined.
+destructure object param null | TypeError: Cannot destructure property 'a' of 'object null' as it is null.
+destructure object nested | TypeError: Cannot read properties of undefined (reading 'a')
+destructure object computed | TypeError: Cannot destructure 'undef' as it is undefined.
+destructure object rest | TypeError: Cannot destructure 'undef' as it is undefined.
+destructure object assign | TypeError: Cannot destructure property 'a' of 'undef' as it is undefined.
+in 5 | TypeError: Cannot use 'in' operator to search for 'x' in 5
+in undefined | TypeError: Cannot use 'in' operator to search for 'x' in undefined
+in string | TypeError: Cannot use 'in' operator to search for '1' in abc
+in symbol | TypeError: Cannot use 'in' operator to search for 'Symbol(s)' in 5
+in null | TypeError: Cannot use 'in' operator to search for 'undefined' in null
+instanceof 5 | TypeError: Right-hand side of 'instanceof' is not an object
+instanceof undef | TypeError: Right-hand side of 'instanceof' is not an object
+instanceof {} | TypeError: Right-hand side of 'instanceof' is not callable
+instanceof arrow | TypeError: Function has non-object prototype 'undefined' in instanceof check
+instanceof hasInstance 5 | TypeError: number 5 is not a function
+sort 5 | TypeError: The comparison function must be either a function or undefined: 5
+sort null | TypeError: The comparison function must be either a function or undefined: null
+toSorted {} | TypeError: The comparison function must be either a function or undefined: #<Object>
+sort string | TypeError: The comparison function must be either a function or undefined: abc
+typed sort | TypeError: The comparison function must be either a function or undefined: 5
+defineProperty frozen | TypeError: Cannot define property x, object is not extensible
+defineProperty fixed | TypeError: Cannot redefine property: x
+defineProperty 5 | TypeError: Object.defineProperty called on non-object
+defineProperty desc 5 | TypeError: Property description must be an object: 5
+defineProperty get 5 | TypeError: Getter must be a function: 5
+defineProperty both | TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>
+push frozen | TypeError: Cannot add property 1, object is not extensible
+push frozen empty | TypeError: Cannot add property 0, object is not extensible
+pop frozen | TypeError: Cannot delete property '0' of [object Array]
+shift frozen | TypeError: Cannot delete property '0' of [object Array]
+unshift frozen | TypeError: Cannot add property 1, object is not extensible
+splice frozen | TypeError: Cannot delete property '0' of [object Array]
+reverse frozen | TypeError: Cannot assign to read only property '0' of object '[object Array]'
+sort frozen | TypeError: Cannot assign to read only property '0' of object '[object Array]'
+fill frozen | TypeError: Cannot assign to read only property '0' of object '[object Array]'
+strict set frozen | TypeError: Cannot assign to read only property 'x' of object '#<Object>'
+strict add frozen | TypeError: Cannot add property x, object is not extensible
+strict delete frozen | TypeError: Cannot delete property 'x' of #<Object>
+strict set getter | TypeError: Cannot set property x of #<Object> which has only a getter
+strict set on 5 | TypeError: Cannot create property 'x' on number '5'
+strict index frozen | TypeError: Cannot assign to read only property '0' of object '[object Array]'
+reduce empty | TypeError: Reduce of empty array with no initial value
+reduceRight empty | TypeError: Reduce of empty array with no initial value
+new Array -1 | RangeError: Invalid array length
+new Array 1.5 | RangeError: Invalid array length
+length -1 | RangeError: Invalid array length
+repeat -1 | RangeError: Invalid count value: -1
+repeat Infinity | RangeError: Invalid count value: Infinity
+toFixed 101 | RangeError: toFixed() digits argument must be between 0 and 100
+toPrecision 0 | RangeError: toPrecision() argument must be between 1 and 100
+toExponential 101 | RangeError: toExponential() argument must be between 0 and 100
+toString 1 | RangeError: toString() radix argument must be between 2 and 36
+normalize x | RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.
+fromCodePoint -1 | RangeError: Invalid code point -1
+BigInt 1.5 | RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer
+BigInt x | SyntaxError: Cannot convert x to a BigInt
+BigInt mix | TypeError: Cannot mix BigInt and other types, use explicit conversions
+BigInt div 0 | RangeError: Division by zero
+BigInt undefined | TypeError: Cannot convert undefined to a BigInt
+Date invalid | RangeError: Invalid time value
+Object.create 5 | TypeError: Object prototype may only be an Object or null: 5
+Object.setPrototypeOf cycle | TypeError: Cyclic __proto__ value
+Object.setPrototypeOf 5 | TypeError: Object prototype may only be an Object or null: 5
+Object.keys null | TypeError: Cannot convert undefined or null to object
+Object.assign null | TypeError: Cannot convert undefined or null to object
+Object.entries undefined | TypeError: Cannot convert undefined or null to object
+Reflect.ownKeys 5 | TypeError: Reflect.ownKeys called on non-object
+Reflect.get 5 | TypeError: Reflect.get called on non-object
+new Proxy 5 | TypeError: Cannot create proxy with a non-object as target or handler
+new WeakMap set 5 | TypeError: Invalid value used as weak map key
+new WeakSet add 5 | TypeError: Invalid value used in weak set
+Map.prototype.get.call | TypeError: Method Map.prototype.get called on incompatible receiver #<Object>
+Set.prototype.add.call | TypeError: Method Set.prototype.add called on incompatible receiver [object Array]
+Promise.resolve.call | TypeError: PromiseResolve called on non-object
+Promise no new | TypeError: Promise constructor cannot be invoked without 'new'
+Promise no executor | TypeError: Promise resolver undefined is not a function
+class no new | TypeError: Class constructor K cannot be invoked without 'new'
+Map no new | TypeError: Constructor Map requires 'new'
+Symbol new | TypeError: Symbol is not a constructor
+Symbol + "" | TypeError: Cannot convert a Symbol value to a string
+Symbol template | TypeError: Cannot convert a Symbol value to a string
+Symbol number | TypeError: Cannot convert a Symbol value to a number
+toPrimitive object | TypeError: Cannot convert object to primitive value
+Symbol.toPrimitive object | TypeError: Cannot convert object to primitive value
+super twice | ReferenceError: Super constructor may only be called once
+super missing | ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+this before super | ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+extends 5 | TypeError: Class extends value 5 is not a constructor or null
+extends null call | TypeError: Super constructor null of A is not a constructor
+const assign | TypeError: Assignment to constant variable.
+tdz | ReferenceError: Cannot access 'q' before initialization
+undeclared | ReferenceError: nowhere is not defined
+undeclared typeof call | ReferenceError: nowhere is not defined
+private missing | TypeError: Cannot read private member #x from an object whose class did not declare it
+private write missing | TypeError: Cannot write private member #x to an object whose class did not declare it
+private method missing | TypeError: Receiver must be an instance of class P
+regexp bad | SyntaxError: Invalid regular expression: /(/: Unterminated group
+regexp flags | SyntaxError: Invalid flags supplied to RegExp constructor 'zz'
+matchAll no g | TypeError: String.prototype.matchAll called with a non-global RegExp argument
+replaceAll no g | TypeError: String.prototype.replaceAll called with a non-global RegExp argument
+decodeURIComponent | URIError: URI malformed
+startsWith regexp | TypeError: First argument to String.prototype.startsWith must not be a regular expression
+structuredClone fn | DOMException: () => 1 could not be cloned.
+structuredClone symbol | DOMException: Symbol(s) could not be cloned.
+generator running | TypeError: Generator is already running
+forEach undefined | TypeError: undefined is not a function
+map 5 | TypeError: number 5 is not a function
+filter null | TypeError: object null is not a function
+reduce o | TypeError: object is not a function
+find undefined | TypeError: undefined is not a function
+Array.from map 5 | TypeError: number 5 is not a function
+Map forEach | TypeError: number 5 is not a function
+JSON.stringify bigint | TypeError: Do not know how to serialize a BigInt
+bind 5 | TypeError: Bind must be called on a function
+apply list 5 | TypeError: CreateListFromArrayLike called on non-object
+Reflect.apply no list | TypeError: CreateListFromArrayLike called on non-object
+Reflect.construct arrow | TypeError: () => 1 is not a constructor
+getter call on null | TypeError: Cannot read properties of null (reading 'x')
+undef.x() | TypeError: Cannot read properties of undefined (reading 'x')
+o.x.y | TypeError: Cannot read properties of undefined (reading 'y')
+o.x.y = 1 | TypeError: Cannot set properties of undefined (setting 'y')
+delete undef.x | TypeError: Cannot convert undefined or null to object
+at BigInt | TypeError: Cannot convert a BigInt value to a number
+Math.max bigint | TypeError: Cannot convert a BigInt value to a number
+Uint8Array -1 | RangeError: Invalid typed array length: -1
+Uint32Array offset | RangeError: start offset of Uint32Array should be a multiple of 4
+ArrayBuffer -1 | RangeError: Invalid array buffer length
+DataView range | RangeError: Offset is outside the bounds of the DataView
+json "" | "SyntaxError: Unexpected end of JSON input"
+json "{" | "SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+json "{bad" | "SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+json "{\"a\"" | "SyntaxError: Expected ':' after property name in JSON at position 4 (line 1 column 5)"
+json "{\"a\":" | "SyntaxError: Unexpected end of JSON input"
+json "{\"a\":1" | "SyntaxError: Expected ',' or '}' after property value in JSON at position 6 (line 1 column 7)"
+json "{\"a\":1,}" | "SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)"
+json "[1,]" | "SyntaxError: Unexpected token ']', \"[1,]\" is not valid JSON"
+json "[1" | "SyntaxError: Expected ',' or ']' after array element in JSON at position 2 (line 1 column 3)"
+json "[1 2]" | "SyntaxError: Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)"
+json "01" | "SyntaxError: Unexpected number in JSON at position 1 (line 1 column 2)"
+json "1x" | "SyntaxError: Unexpected non-whitespace character after JSON at position 1 (line 1 column 2)"
+json "tru" | "SyntaxError: Unexpected end of JSON input"
+json "nul" | "SyntaxError: Unexpected end of JSON input"
+json "undefined" | "SyntaxError: \"undefined\" is not valid JSON"
+json "\"abc" | "SyntaxError: Unterminated string in JSON at position 4 (line 1 column 5)"
+json "\"a\nb\"" | "SyntaxError: Bad control character in string literal in JSON at position 2 (line 1 column 3)"
+json "\"\\x\"" | "SyntaxError: Bad escaped character in JSON at position 2 (line 1 column 3)"
+json "\"\\u12\"" | "SyntaxError: Bad Unicode escape in JSON at position 5 (line 1 column 6)"
+json "{'a':1}" | "SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+json "<html>" | "SyntaxError: Unexpected token '<', \"<html>\" is not valid JSON"
+json "NaN" | "SyntaxError: \"NaN\" is not valid JSON"
+json "-" | "SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)"
+json "1." | "SyntaxError: Unterminated fractional number in JSON at position 2 (line 1 column 3)"
+json "1e" | "SyntaxError: Exponent part is missing a number in JSON at position 2 (line 1 column 3)"
+json "{\"a\":1}}" | "SyntaxError: Unexpected non-whitespace character after JSON at position 7 (line 1 column 8)"
+json "[object Object]" | "SyntaxError: \"[object Object]\" is not valid JSON"
+json "é" | "SyntaxError: Unexpected token 'é', \"é\" is not valid JSON"
+json "{\"a\" 1}" | "SyntaxError: Expected ':' after property name in JSON at position 5 (line 1 column 6)"
+json "{,}" | "SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+json "[,]" | "SyntaxError: Unexpected token ',', \"[,]\" is not valid JSON"
+json "a" | "SyntaxError: Unexpected token 'a', \"a\" is not valid JSON"
+json " " | "SyntaxError: Unexpected end of JSON input"
+json "{\"a\":\"x\ty\"}" | "SyntaxError: Bad control character in string literal in JSON at position 7 (line 1 column 8)"
+json "{\"long key\":\"some long text that goes on\", bad: 1, \"more\":\"text after the bad part\"}" | "SyntaxError: Expected double-quoted property name in JSON at position 43 (line 1 column 44)"
+json of undefined | SyntaxError: "undefined" is not valid JSON
+json of {} | SyntaxError: "[object Object]" is not valid JSON
+json of [] | SyntaxError: Unexpected end of JSON input
+json of symbol | TypeError: Cannot convert a Symbol value to a string
+json of function | SyntaxError: Unexpected token '(', "() => 1" is not valid JSON

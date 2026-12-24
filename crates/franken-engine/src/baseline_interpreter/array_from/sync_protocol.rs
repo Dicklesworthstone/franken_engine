@@ -109,10 +109,7 @@ impl InterpreterCore {
                 let next = core.array_from_async_slot(holder, "__next")?;
                 let result = core.async_from_sync_call(module, next, iterator)?;
                 if !result.is_object_like() {
-                    return Err(InterpreterError::TypeError {
-                        expected: "sync iterator result object".to_string(),
-                        got: result.type_name().to_string(),
-                    });
+                    return Err(core.not_an_iterator_result(Some(module), &result));
                 }
                 let done = core
                     .async_from_sync_get(module, &result, "done")?

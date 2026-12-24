@@ -660,7 +660,7 @@ impl InterpreterCore {
                 let radix = digits.unwrap_or(10);
                 if !(2..=36).contains(&radix) {
                     return Err(InterpreterError::RangeError {
-                        message: format!("toString() radix must be between 2 and 36 (got {radix})"),
+                        message: "toString() radix argument must be between 2 and 36".to_string(),
                     });
                 }
                 self.number_to_string_impl(number, radix as i32)
@@ -670,9 +670,7 @@ impl InterpreterCore {
                 let digits = digits.unwrap_or(0);
                 if !(0..=100).contains(&digits) {
                     return Err(InterpreterError::RangeError {
-                        message: format!(
-                            "toFixed() digits must be between 0 and 100 (got {digits})"
-                        ),
+                        message: "toFixed() digits argument must be between 0 and 100".to_string(),
                     });
                 }
                 Ok(Value::str(number_to_fixed_string(number, digits as usize)))
@@ -929,10 +927,7 @@ impl InterpreterCore {
         entry: &Value,
     ) -> Result<(Value, Value), InterpreterError> {
         if !entry.is_object_like() {
-            return Err(InterpreterError::TypeError {
-                expected: "entry object ([key, value]) in the Map iterable".to_string(),
-                got: entry.type_name().to_string(),
-            });
+            return Err(self.not_an_entry(module, entry));
         }
         // Callable and exotic objects carry ordinary own properties too.
         // Use their real storage while retaining the original accessor receiver
@@ -1379,7 +1374,7 @@ impl InterpreterCore {
         // Validate radix according to ECMAScript's accepted range (2-36).
         if !(2..=36).contains(&radix) {
             return Err(InterpreterError::RangeError {
-                message: format!("toString() radix must be between 2 and 36 (got {radix})"),
+                message: "toString() radix argument must be between 2 and 36".to_string(),
             });
         }
 
@@ -8330,26 +8325,18 @@ impl InterpreterCore {
         };
 
         let Value::Object(buffer_id) = first_arg else {
-            return Err(InterpreterError::TypeError {
-                expected: "ArrayBuffer".to_string(),
-                got: first_arg.type_name().to_string(),
-            });
+            return Err(InterpreterError::type_error(
+                error_text::NOT_AN_ARRAY_BUFFER,
+            ));
         };
         if !self
             .heap
             .get(buffer_id.0 as usize)
             .is_some_and(|object| object.array_buffer.is_some())
         {
-            let got = self
-                .heap
-                .get(buffer_id.0 as usize)
-                .and_then(HeapObject::brand)
-                .unwrap_or("object")
-                .to_string();
-            return Err(InterpreterError::TypeError {
-                expected: "ArrayBuffer".to_string(),
-                got,
-            });
+            return Err(InterpreterError::type_error(
+                error_text::NOT_AN_ARRAY_BUFFER,
+            ));
         }
         self.observe_binary_source_object(buffer_id)?;
 
@@ -8386,13 +8373,14 @@ impl InterpreterCore {
             });
         }
         let buffer_len = backing.bytes.len();
-        let remaining = buffer_len.checked_sub(byte_offset).ok_or_else(|| {
-            InterpreterError::RangeError {
-                message: format!(
-                    "DataView byteOffset {byte_offset} exceeds ArrayBuffer byteLength {buffer_len}"
-                ),
-            }
-        })?;
+        let remaining =
+            buffer_len
+                .checked_sub(byte_offset)
+                .ok_or_else(|| InterpreterError::RangeError {
+                    message: format!(
+                        "Start offset {byte_offset} is outside the bounds of the buffer"
+                    ),
+                })?;
         let byte_length = if bounds.is_some_and(|bounds| bounds.fixed_length.is_none()) {
             // An auto-length view reflects the buffer's current size
             // and remains registered for subsequent resizes.
@@ -8401,9 +8389,7 @@ impl InterpreterCore {
             byte_length
         } else {
             return Err(InterpreterError::RangeError {
-                message: format!(
-                    "DataView view range byteOffset {byte_offset} + byteLength {byte_length} exceeds ArrayBuffer byteLength {buffer_len}"
-                ),
+                message: format!("Invalid DataView length {byte_length}"),
             });
         };
         let view = self.alloc_data_view_object(buffer, byte_offset, byte_length)?;
@@ -8649,7 +8635,7 @@ impl InterpreterCore {
             if depth >= MAX_PROTOTYPE_CHAIN_DEPTH || !visited.insert(id) {
                 break;
             }
-            if self.active_proxy_record(id)?.is_some() {
+            if self.active_proxy_record(id, "ownKeys")?.is_some() {
                 // bd-9trje: enumerate a Proxy level's enumerable String keys via
                 // the ownKeys + getOwnPropertyDescriptor traps.
                 for key in self.proxy_own_enumerable_string_keys(module, id)? {
@@ -8723,20 +8709,14 @@ impl InterpreterCore {
                     .collect::<Vec<_>>();
                 indexed_values.sort_by_key(|(index, _)| *index);
                 if indexed_values.is_empty() {
-                    return Err(InterpreterError::TypeError {
-                        expected: "iterable".to_string(),
-                        got: iterable.type_name().to_string(),
-                    });
+                    return Err(InterpreterError::not_iterable(iterable));
                 }
                 Ok(indexed_values
                     .into_iter()
                     .map(|(_, value)| value.clone())
                     .collect())
             }
-            other => Err(InterpreterError::TypeError {
-                expected: "iterable".to_string(),
-                got: other.type_name().to_string(),
-            }),
+            other => Err(InterpreterError::not_iterable(other)),
         }
     }
 
@@ -9076,16 +9056,10 @@ impl InterpreterCore {
                 .baseline_symbol_property(core_symbol_id(symbol))
                 .is_none()
         {
-            return Err(InterpreterError::TypeError {
-                expected: "existing property on non-extensible object".to_string(),
-                got: "new property".to_string(),
-            });
+            return Err(self.refused_write(None, object_id, &RuntimePropertyKey::Symbol(symbol)));
         }
         if object.is_frozen {
-            return Err(InterpreterError::TypeError {
-                expected: "mutable object".to_string(),
-                got: "frozen object".to_string(),
-            });
+            return Err(self.refused_write(None, object_id, &RuntimePropertyKey::Symbol(symbol)));
         }
         let validate_property_value = |value: &Value| {
             validate_symbol_value(&self.symbol_state, value).map_err(|got| {
@@ -9181,16 +9155,10 @@ impl InterpreterCore {
             .get(heap_index)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
         if !object.extensible() && !object.properties.contains_exact_key(&key) {
-            return Err(InterpreterError::TypeError {
-                expected: "existing property on non-extensible object".to_string(),
-                got: "new property".to_string(),
-            });
+            return Err(self.refused_write(None, object_id, &RuntimePropertyKey::String(key)));
         }
         if object.is_frozen {
-            return Err(InterpreterError::TypeError {
-                expected: "mutable object".to_string(),
-                got: "frozen object".to_string(),
-            });
+            return Err(self.refused_write(None, object_id, &RuntimePropertyKey::String(key)));
         }
 
         let mapped_accessor_key = if let Some(binding) = key
@@ -9323,16 +9291,18 @@ impl InterpreterCore {
             return self.set_object_projected_property(object_id, JsString::from(key), value);
         }
         if !object.extensible() && !object.properties.contains_key(&key) {
-            return Err(InterpreterError::TypeError {
-                expected: "existing property on non-extensible object".to_string(),
-                got: "new property".to_string(),
-            });
+            return Err(self.refused_write(
+                None,
+                object_id,
+                &RuntimePropertyKey::from(key.as_str()),
+            ));
         }
         if object.is_frozen {
-            return Err(InterpreterError::TypeError {
-                expected: "mutable object".to_string(),
-                got: "frozen object".to_string(),
-            });
+            return Err(self.refused_write(
+                None,
+                object_id,
+                &RuntimePropertyKey::from(key.as_str()),
+            ));
         }
         let mapped_accessor_key =
             if let Some(binding) = self.mapped_argument_binding(object_id, &key) {
@@ -9542,10 +9512,7 @@ impl InterpreterCore {
                 && !object.own_property_attributes(&property).configurable
         });
         if non_configurable {
-            return Err(InterpreterError::TypeError {
-                expected: "a configurable array element".to_string(),
-                got: format!("Cannot delete property '{key}' of [object Array]"),
-            });
+            return Err(self.refused_deletion(None, object_id, &property));
         }
         self.remove_object_property(object_id, key)
     }
@@ -9991,13 +9958,7 @@ impl InterpreterCore {
         if builtin.kind == BuiltinFunctionKind::PromiseConstructor {
             let executor = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
             if !executor.is_callable() {
-                return Err(InterpreterError::TypeError {
-                    expected: "a callable Promise executor".to_string(),
-                    got: format!(
-                        "Promise resolver {} is not a function",
-                        executor.type_name()
-                    ),
-                });
+                return Err(self.refused_executor(Some(module), &executor));
             }
         }
         let prepared_data_view = if standard_name == Some("DataView") {
@@ -10821,14 +10782,14 @@ impl InterpreterCore {
                 {
                     let proxy_id = Self::callable_proxy_record_id(builtin)?;
                     // `active_proxy_record` throws TypeError if revoked.
-                    let Some((target_id, _)) = self.active_proxy_record(proxy_id)? else {
+                    let Some((target_id, _)) = self.active_proxy_record(proxy_id, "get")? else {
                         return Ok(());
                     };
                     current = self.proxy_trap_target(proxy_id, target_id);
                 }
                 Value::Object(object_id) => {
                     // `active_proxy_record` throws TypeError if revoked.
-                    let Some((target_id, _)) = self.active_proxy_record(*object_id)? else {
+                    let Some((target_id, _)) = self.active_proxy_record(*object_id, "get")? else {
                         return Ok(());
                     };
                     current = self.proxy_trap_target(*object_id, target_id);
@@ -11682,13 +11643,10 @@ impl InterpreterCore {
             .private_elements()
             .is_some_and(|elements| elements.contains_key(&name))
         {
-            return Err(InterpreterError::TypeError {
-                expected: format!(
-                    "an object not yet initialized with private member {}",
-                    self.private_name_text(name)
-                ),
-                got: "an object that already has it".to_string(),
-            });
+            return Err(InterpreterError::type_error(format!(
+                "Cannot initialize {} twice on the same object",
+                self.private_name_text(name)
+            )));
         }
         for value in element.values() {
             validate_symbol_value(&self.symbol_state, value).map_err(|got| {
@@ -11768,18 +11726,12 @@ impl InterpreterCore {
                 None,
             ),
             Some((_, PrivateElement::Accessor { get: None, .. })) => {
-                Err(InterpreterError::TypeError {
-                    expected: format!("a getter for {}", self.private_name_text(name)),
-                    got: "an accessor defined without one".to_string(),
-                })
-            }
-            None => Err(InterpreterError::TypeError {
-                expected: format!(
-                    "an object whose class declared private member {}",
+                Err(InterpreterError::type_error(format!(
+                    "'{}' was defined without a getter",
                     self.private_name_text(name)
-                ),
-                got: value.type_name().to_string(),
-            }),
+                )))
+            }
+            None => Err(self.refused_private_access("read", value, name)),
         }
     }
 
@@ -11814,10 +11766,10 @@ impl InterpreterCore {
                 self.mutate_heap(|heap| heap[index].private_elements_mut().insert(name, element));
                 Ok(())
             }
-            Some((_, PrivateElement::Method { .. })) => Err(InterpreterError::TypeError {
-                expected: format!("a writable private member {}", self.private_name_text(name)),
-                got: "a private method".to_string(),
-            }),
+            Some((_, PrivateElement::Method { .. })) => Err(InterpreterError::type_error(format!(
+                "Private method '{}' is not writable",
+                self.private_name_text(name)
+            ))),
             Some((
                 _,
                 PrivateElement::Accessor {
@@ -11834,18 +11786,12 @@ impl InterpreterCore {
                 Ok(())
             }
             Some((_, PrivateElement::Accessor { set: None, .. })) => {
-                Err(InterpreterError::TypeError {
-                    expected: format!("a setter for {}", self.private_name_text(name)),
-                    got: "an accessor defined without one".to_string(),
-                })
-            }
-            None => Err(InterpreterError::TypeError {
-                expected: format!(
-                    "an object whose class declared private member {}",
+                Err(InterpreterError::type_error(format!(
+                    "'{}' was defined without a setter",
                     self.private_name_text(name)
-                ),
-                got: value.type_name().to_string(),
-            }),
+                )))
+            }
+            None => Err(self.refused_private_access("write", value, name)),
         }
     }
 
@@ -11868,13 +11814,11 @@ impl InterpreterCore {
                 | Value::BuiltinFunction(_)
         );
         if !is_object {
-            return Err(InterpreterError::TypeError {
-                expected: format!(
-                    "an object on the right of `{} in`",
-                    self.private_name_text(name)
-                ),
-                got: value.type_name().to_string(),
-            });
+            return Err(InterpreterError::type_error(format!(
+                "Cannot use 'in' operator to search for '{}' in {}",
+                self.private_name_text(name),
+                self.value_in_message(Some(module), value)
+            )));
         }
         Ok(self.find_private_element(module, value, name)?.is_some())
     }
@@ -11948,11 +11892,10 @@ impl InterpreterCore {
         // constructor; an arrow, a generator, an async function or a method
         // is not (bd-9vouw.205). A builtin parent arrives as its name.
         if !matches!(parent, Value::Null | Value::Str(_)) && !self.is_constructible_value(&parent) {
-            let received = self.node_received_description(&parent);
-            return Err(self.throw_js_error(
-                "TypeError",
-                format!("Class extends value {received} is not a constructor or null"),
-            ));
+            return Err(InterpreterError::type_error(format!(
+                "Class extends value {} is not a constructor or null",
+                self.value_in_message(Some(module), &parent)
+            )));
         }
         let parent = match &parent {
             Value::BuiltinFunction(builtin)
@@ -13925,7 +13868,7 @@ impl InterpreterCore {
         }
         if self.is_sloppy_ordinary_function(module, function)? {
             return if strict {
-                Err(Self::read_only_property_error(key))
+                Err(self.refused_function_write(module, function, key))
             } else {
                 Ok(true)
             };
@@ -13948,7 +13891,7 @@ impl InterpreterCore {
             None,
         )? && strict
         {
-            return Err(Self::read_only_property_error(key));
+            return Err(self.refused_function_write(module, function, key));
         }
         Ok(true)
     }
@@ -14471,15 +14414,6 @@ impl InterpreterCore {
         })
     }
 
-    /// bd-9vouw.146: the TypeError of a strict-mode write to a read-only
-    /// property (a function's `name` or `length`).
-    pub(super) fn read_only_property_error(key: &RuntimePropertyKey) -> InterpreterError {
-        InterpreterError::TypeError {
-            expected: "writable property".to_string(),
-            got: format!("read-only property {}", key.diagnostic()),
-        }
-    }
-
     /// Whether a function's backing object holds an own `key` (the program
     /// redefined it), without allocating a backing object. Runs no guest
     /// code.
@@ -14573,7 +14507,7 @@ impl InterpreterCore {
         let Some(backing) = self.own_property_holder(module, value, false)? else {
             return Ok((Vec::new(), Label::Public));
         };
-        if self.active_proxy_record(backing)?.is_some() {
+        if self.active_proxy_record(backing, "ownKeys")?.is_some() {
             return self.proxy_enumerable_own_entries(module, backing, value);
         }
         let prior_pending = self.take_pending_hostcall_result_label();
@@ -15163,11 +15097,7 @@ impl InterpreterCore {
             // ES2020 26.2.1.1: Proxy called without `new` throws; the
             // Construct arm builds proxies. So do WeakRef and
             // FinalizationRegistry (ES2021 26.1.1.1, 26.2.1.1).
-            "Proxy" => Err(InterpreterError::TypeError {
-                expected: "new Proxy(target, handler)".to_string(),
-                got: "Proxy called without new".to_string(),
-            }),
-            "WeakRef" | "FinalizationRegistry" | "SharedArrayBuffer" => {
+            "Proxy" | "WeakRef" | "FinalizationRegistry" | "SharedArrayBuffer" => {
                 Err(InterpreterError::TypeError {
                     expected: format!("new {name}(...)"),
                     got: format!("Constructor {name} requires 'new'"),
@@ -15361,10 +15291,7 @@ impl InterpreterCore {
     pub(super) fn coerce_to_bigint(&mut self, value: Value) -> Result<Value, InterpreterError> {
         match value {
             Value::Int(_) | Value::Float(_) | Value::Undefined | Value::Null | Value::Symbol(_) => {
-                Err(InterpreterError::TypeError {
-                    expected: "value convertible to BigInt".to_string(),
-                    got: value.type_name().to_string(),
-                })
+                Err(self.not_a_bigint(&value))
             }
             other => self.bigint_from_value(other),
         }
@@ -15399,10 +15326,7 @@ impl InterpreterCore {
                 }
             }
             other => {
-                return Err(InterpreterError::TypeError {
-                    expected: "value convertible to BigInt".to_string(),
-                    got: other.type_name().to_string(),
-                });
+                return Err(self.not_a_bigint(&other));
             }
         };
         Ok(Value::BigInt(Arc::from(digits.as_str())))
@@ -16043,10 +15967,7 @@ impl InterpreterCore {
             if !strict {
                 return Ok(());
             }
-            return Err(InterpreterError::TypeError {
-                expected: "successful builtin property write".to_string(),
-                got: "falsy set result".to_string(),
-            });
+            return Err(self.refused_write(Some(module), label_owner, property_key));
         }
         if !self.heap[label_owner.0 as usize].contains_own_runtime_property(property_key) {
             self.set_own_runtime_property_label(label_owner, property_key, &previous_label)?;

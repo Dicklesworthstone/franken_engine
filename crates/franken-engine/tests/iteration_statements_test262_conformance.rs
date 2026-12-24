@@ -1097,7 +1097,7 @@ mod tests {
                     const fixed = 1;
                     for (fixed of iterable) {}
                 "#,
-                "object returned by iterator.return",
+                "Iterator result 0 is not an object",
             ),
         ];
         for (label, source, displaced_diagnostic) in precedence_cases {

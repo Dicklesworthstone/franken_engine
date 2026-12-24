@@ -48,7 +48,7 @@ impl BigIntError {
     pub(super) fn message(self) -> &'static str {
         match self {
             Self::DivisionByZero => "Division by zero",
-            Self::NegativeExponent => "Exponent must be non-negative",
+            Self::NegativeExponent => "Exponent must be positive",
             Self::TooLarge => "Maximum BigInt size exceeded",
         }
     }

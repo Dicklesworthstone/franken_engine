@@ -808,6 +808,7 @@ impl InterpreterCore {
                     receiver.unwrap_or(Value::Undefined),
                     args,
                 );
+                let outcome = self.name_before_sealing(module, outcome);
                 self.finish_property_read_observation(observation, outcome)
             }
             BuiltinFunctionKind::WeakSetMethod => {
@@ -826,6 +827,7 @@ impl InterpreterCore {
                     receiver.unwrap_or(Value::Undefined),
                     args,
                 );
+                let outcome = self.name_before_sealing(module, outcome);
                 self.finish_property_read_observation(observation, outcome)
             }
             BuiltinFunctionKind::TextCodecMethod => {
@@ -1013,15 +1015,6 @@ impl InterpreterCore {
                 // `next.call({})`, detached `next()`, and cross-kind calls
                 // (e.g. `%StringIteratorPrototype%.next.call([][Symbol.iterator]())`)
                 // throw TypeError (bd-9vouw.310, bd-9vouw.121).
-                let incompatible = |name: &str| {
-                    let tag = match name {
-                        MAP_ITERATOR_PROTOTYPE => "Map Iterator",
-                        SET_ITERATOR_PROTOTYPE => "Set Iterator",
-                        STRING_ITERATOR_PROTOTYPE => "String Iterator",
-                        _ => "Array Iterator",
-                    };
-                    format!("Method {tag}.prototype.next called on incompatible receiver")
-                };
                 let expected_proto = if let Some(bound) = builtin.iterator_handle {
                     Some(self.iterator_intrinsic_prototype_name(bound))
                 } else {
@@ -1030,18 +1023,20 @@ impl InterpreterCore {
                 let iterator_handle = match (&receiver, expected_proto) {
                     (Some(Value::Iterator(handle)), Some(method_kind)) => {
                         if self.iterator_intrinsic_prototype_name(*handle) != method_kind {
-                            return Err(self.throw_js_error("TypeError", incompatible(method_kind)));
+                            return Err(self.refused_iterator_next(
+                                module,
+                                method_kind,
+                                receiver.as_ref(),
+                            ));
                         }
                         *handle
                     }
                     (Some(Value::Iterator(handle)), None) => *handle,
-                    (_, Some(method_kind)) => {
-                        return Err(self.throw_js_error("TypeError", incompatible(method_kind)));
-                    }
-                    (_, None) => {
-                        return Err(self.throw_js_error(
-                            "TypeError",
-                            incompatible(&builtin.module_specifier),
+                    (_, method_kind) => {
+                        return Err(self.refused_iterator_next(
+                            module,
+                            method_kind.unwrap_or(&builtin.module_specifier),
+                            receiver.as_ref(),
                         ));
                     }
                 };
@@ -2995,9 +2990,7 @@ impl InterpreterCore {
                 };
                 if actual < 0 || actual >= len as i64 {
                     return Err(InterpreterError::RangeError {
-                        message: format!(
-                            "Array.prototype.with: index {relative} is out of range for length {len}"
-                        ),
+                        message: format!("Invalid index : {relative}"),
                     });
                 }
                 let actual = actual as usize;
@@ -3187,6 +3180,7 @@ impl InterpreterCore {
                     receiver.unwrap_or(Value::Undefined),
                     args,
                 );
+                let outcome = self.name_before_sealing(module, outcome);
                 self.finish_property_read_observation(observation, outcome)
             }
             BuiltinFunctionKind::MapSet => {
@@ -5067,7 +5061,7 @@ impl InterpreterCore {
                 };
                 if !(2..=36).contains(&radix) {
                     return Err(InterpreterError::RangeError {
-                        message: format!("toString() radix must be between 2 and 36 (got {radix})"),
+                        message: "toString() radix argument must be between 2 and 36".to_string(),
                     });
                 }
                 Ok(Value::str(bigint_ops::to_string_radix(digits, radix as u32)))
@@ -5119,11 +5113,7 @@ impl InterpreterCore {
                     &RuntimePropertyKey::String(JsString::from("toString")),
                 )?;
                 if !method.is_callable() {
-                    return Err(InterpreterError::TypeError {
-                        expected: "callable toString for Object.prototype.toLocaleString"
-                            .to_string(),
-                        got: method.type_name().to_string(),
-                    });
+                    return Err(InterpreterError::not_a_function(&method));
                 }
                 self.call_conversion_method(module, method, &receiver, Vec::new())
             }
@@ -5191,7 +5181,7 @@ impl InterpreterCore {
                     // A Proxy answers through [[GetOwnProperty]] (its
                     // getOwnPropertyDescriptor trap, else its target's), as
                     // hasOwnProperty does (bd-9vouw.236); every key read false.
-                    if self.active_proxy_record(*object_id)?.is_some() {
+                    if self.active_proxy_record(*object_id, "getOwnPropertyDescriptor")?.is_some() {
                         let descriptor = self.proxy_aware_own_property_descriptor(
                             Some(module),
                             *object_id,
@@ -5333,18 +5323,19 @@ impl InterpreterCore {
                         got: receiver.type_name().to_string(),
                     });
                 }
-                let hint = match self.builtin_arg(args, 0)? {
-                    Some(Value::Str(hint)) => hint.to_string(),
+                let given = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                let hint = match &given {
+                    Value::Str(hint) => hint.to_string(),
                     _ => String::new(),
                 };
                 let prefer_string = match hint.as_str() {
                     "string" | "default" => true,
                     "number" => false,
                     _ => {
-                        return Err(InterpreterError::TypeError {
-                            expected: "hint \"string\", \"number\" or \"default\" for Date.prototype[Symbol.toPrimitive]".to_string(),
-                            got: hint,
-                        });
+                        return Err(InterpreterError::type_error(format!(
+                            "Invalid hint: {}",
+                            self.value_in_message(Some(module), &given)
+                        )));
                     }
                 };
                 match &receiver {
@@ -6335,9 +6326,7 @@ impl InterpreterCore {
             drop(state);
             let result = (|| {
                 let message = match resolution {
-                    ModuleExportResolution::Missing => format!(
-                        "The requested module '{specifier}' does not provide an export named '{name}'"
-                    ),
+                    ModuleExportResolution::Missing => self.missing_export(&specifier, name)?,
                     ModuleExportResolution::Ambiguous => format!(
                         "The requested module '{specifier}' has an ambiguous export named '{name}'"
                     ),
@@ -12415,8 +12404,9 @@ impl InterpreterCore {
             };
             (thrown, thrown_label)
         } else if Self::js_catchable_error_name(&err).is_some() {
+            let named = self.name_failed_callee(module, err.clone());
             (
-                self.native_error_to_thrown_value(&err)?,
+                self.native_error_to_thrown_value(&named)?,
                 self.clone_active_execution_context_label()?,
             )
         } else {
@@ -13714,7 +13704,8 @@ impl InterpreterCore {
                     receiver,
                 }) => self
                     .finish_builtin_dispatch(module, builtin, callee, args, dst, receiver)
-                    .map(|()| None),
+                    .map(|()| None)
+                    .map_err(|error| self.name_failed_callee(module, error)),
                 Ok(DispatchOutcome::GeneratorDelegate { source, resume_dst }) => {
                     self.finish_generator_delegate_dispatch(module, source, resume_dst)
                 }
@@ -16892,10 +16883,9 @@ impl InterpreterCore {
                                             0,
                                         )?
                                     {
-                                        return Err(InterpreterError::TypeError {
-                                            expected: "a permitted __proto__ change".to_string(),
-                                            got: "a cyclic or refused prototype".to_string(),
-                                        });
+                                        return Err(
+                                            self.refused_prototype_change(Some(module), oid)
+                                        );
                                     }
                                 } else {
                                     // Precharge and stage the label before the value
@@ -16962,9 +16952,11 @@ impl InterpreterCore {
                                                 &previous_label,
                                             )?;
                                         }
-                                        return Err(
-                                            self.rejected_strict_set_error(oid, &property_key)
-                                        );
+                                        return Err(self.refused_write(
+                                            Some(module),
+                                            oid,
+                                            &property_key,
+                                        ));
                                     }
                                     // A sloppy write that [[Set]] rejected left the
                                     // object as it was: restore the prior label.
@@ -17010,7 +17002,11 @@ impl InterpreterCore {
                                         module, &function, set_val, label,
                                     )?;
                                 } else if strict {
-                                    return Err(Self::read_only_property_error(&property_key));
+                                    return Err(self.refused_function_write(
+                                        module,
+                                        &function,
+                                        &property_key,
+                                    ));
                                 }
                             }
                             // Before storage exists, a built-in's initial
@@ -17028,7 +17024,11 @@ impl InterpreterCore {
                                         .is_none() =>
                             {
                                 if strict {
-                                    return Err(Self::read_only_property_error(&property_key));
+                                    return Err(self.refused_function_write(
+                                        module,
+                                        &Value::BuiltinFunction(builtin.clone()),
+                                        &property_key,
+                                    ));
                                 }
                             }
                             // bd-9vouw.272: a built-in or bound function inherits
@@ -17092,7 +17092,11 @@ impl InterpreterCore {
                                         .is_none() =>
                             {
                                 if strict {
-                                    return Err(Self::read_only_property_error(&property_key));
+                                    return Err(self.refused_function_write(
+                                        module,
+                                        function,
+                                        &property_key,
+                                    ));
                                 }
                             }
                             // bd-9vouw.272: `caller` / `arguments` the function
@@ -17181,6 +17185,14 @@ impl InterpreterCore {
                             | Value::Str(_)
                             | Value::Symbol(_)
                                 if !strict => {}
+                            Value::Bool(_)
+                            | Value::Int(_)
+                            | Value::Float(_)
+                            | Value::BigInt(_)
+                            | Value::Str(_)
+                            | Value::Symbol(_) => {
+                                return Err(self.refused_primitive_write(&obj_val, &property_key));
+                            }
                             _ => {
                                 return Err(InterpreterError::TypeError {
                                     expected: "object".to_string(),
@@ -17247,11 +17259,7 @@ impl InterpreterCore {
                             // `static get ['prototype']()` fails its
                             // DefinePropertyOrThrow (ES2020 14.6.13 step 21).
                             if property_key.as_str() == Some("prototype") {
-                                return Err(InterpreterError::TypeError {
-                                    expected: "a configurable property for a static class accessor"
-                                        .to_string(),
-                                    got: "the class's non-configurable `prototype`".to_string(),
-                                });
+                                return Err(InterpreterError::static_prototype());
                             }
                             let backing = self
                                 .ensure_function_own_property_object(module, function)?
@@ -17325,11 +17333,7 @@ impl InterpreterCore {
                             // fails its DefinePropertyOrThrow (ES2020
                             // 14.3.8 step 8, bd-9vouw.266).
                             if property_key.as_str() == Some("prototype") {
-                                return Err(InterpreterError::TypeError {
-                                    expected: "a configurable property for a static class method"
-                                        .to_string(),
-                                    got: "the class's non-configurable `prototype`".to_string(),
-                                });
+                                return Err(InterpreterError::static_prototype());
                             }
                             let backing = self
                                 .ensure_function_own_property_object(module, function)?
@@ -17492,12 +17496,7 @@ impl InterpreterCore {
                             };
                             self.write_reg(dst, Value::Bool(deleted))?;
                         }
-                        _ => {
-                            return Err(InterpreterError::TypeError {
-                                expected: "object".to_string(),
-                                got: obj_val.type_name().to_string(),
-                            });
-                        }
+                        _ => return Err(InterpreterError::no_object()),
                     }
                     self.ip += 1;
                 }
@@ -18015,16 +18014,10 @@ impl InterpreterCore {
                     }
 
                     if !self.is_constructible_value(&callee_value) {
-                        return Err(InterpreterError::TypeError {
-                            expected: "constructible Reflect.construct target".to_string(),
-                            got: callee_value.type_name().to_string(),
-                        });
+                        return Err(self.not_a_constructor(Some(module), &callee_value));
                     }
                     if !self.is_constructible_value(&new_target_value) {
-                        return Err(InterpreterError::TypeError {
-                            expected: "constructible Reflect.construct newTarget".to_string(),
-                            got: new_target_value.type_name().to_string(),
-                        });
+                        return Err(self.not_a_constructor(Some(module), &new_target_value));
                     }
 
                     if let Value::BuiltinFunction(builtin) = &callee_value

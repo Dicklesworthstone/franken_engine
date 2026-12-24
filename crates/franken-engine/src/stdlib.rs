@@ -3589,9 +3589,7 @@ pub(crate) fn normalize_unicode_string(input: &str, form: &str) -> Result<String
         "NFD" => Ok(input.chars().nfd().collect()),
         "NFKC" => Ok(input.chars().nfkc().collect()),
         "NFKD" => Ok(input.chars().nfkd().collect()),
-        _ => Err(format!(
-            "The normalization form must be one of NFC, NFD, NFKC, or NFKD; got {form}"
-        )),
+        _ => Err("The normalization form should be one of NFC, NFD, NFKC, NFKD.".to_string()),
     }
 }
 

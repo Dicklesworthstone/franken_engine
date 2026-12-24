@@ -1,0 +1,325 @@
+Map.get value {} | TypeError: Method Map.prototype.get called on incompatible receiver #<Object>
+Map.set value {} | TypeError: Method Map.prototype.set called on incompatible receiver #<Object>
+Map.has value {} | TypeError: Method Map.prototype.has called on incompatible receiver #<Object>
+Map.delete value {} | TypeError: Method Map.prototype.delete called on incompatible receiver #<Object>
+Map.clear value {} | TypeError: Method Map.prototype.clear called on incompatible receiver #<Object>
+Map.entries value {} | TypeError: Method Map.prototype.entries called on incompatible receiver #<Object>
+Map.forEach value {} | TypeError: Method Map.prototype.forEach called on incompatible receiver #<Object>
+Map.keys value {} | TypeError: Method Map.prototype.keys called on incompatible receiver #<Object>
+Map.size get {} | TypeError: Method get Map.prototype.size called on incompatible receiver #<Object>
+Map.values value {} | TypeError: Method Map.prototype.values called on incompatible receiver #<Object>
+Map.getOrInsert value {} | TypeError: Method Map.prototype.getOrInsert called on incompatible receiver #<Object>
+Map.getOrInsertComputed value {} | TypeError: Method Map.prototype.getOrInsertComputed called on incompatible receiver #<Object>
+Map.Symbol(Symbol.iterator) value {} | TypeError: Method Map.prototype.entries called on incompatible receiver #<Object>
+Set.has value {} | TypeError: Method Set.prototype.has called on incompatible receiver #<Object>
+Set.add value {} | TypeError: Method Set.prototype.add called on incompatible receiver #<Object>
+Set.delete value {} | TypeError: Method Set.prototype.delete called on incompatible receiver #<Object>
+Set.difference value {} | TypeError: Method Set.prototype.difference called on incompatible receiver #<Object>
+Set.clear value {} | TypeError: Method Set.prototype.clear called on incompatible receiver #<Object>
+Set.entries value {} | TypeError: Method Set.prototype.entries called on incompatible receiver #<Object>
+Set.forEach value {} | TypeError: Method Set.prototype.forEach called on incompatible receiver #<Object>
+Set.intersection value {} | TypeError: Method Set.prototype.intersection called on incompatible receiver #<Object>
+Set.isSubsetOf value {} | TypeError: Method Set.prototype.isSubsetOf called on incompatible receiver #<Object>
+Set.isSupersetOf value {} | TypeError: Method Set.prototype.isSupersetOf called on incompatible receiver #<Object>
+Set.isDisjointFrom value {} | TypeError: Method Set.prototype.isDisjointFrom called on incompatible receiver #<Object>
+Set.size get {} | TypeError: Method get Set.prototype.size called on incompatible receiver #<Object>
+Set.symmetricDifference value {} | TypeError: Method Set.prototype.symmetricDifference called on incompatible receiver #<Object>
+Set.union value {} | TypeError: Method Set.prototype.union called on incompatible receiver #<Object>
+Set.values value {} | TypeError: Method Set.prototype.values called on incompatible receiver #<Object>
+Set.keys value {} | TypeError: Method Set.prototype.values called on incompatible receiver #<Object>
+Set.Symbol(Symbol.iterator) value {} | TypeError: Method Set.prototype.values called on incompatible receiver #<Object>
+WeakMap.delete value {} | TypeError: Method WeakMap.prototype.delete called on incompatible receiver #<Object>
+WeakMap.get value {} | TypeError: Method WeakMap.prototype.get called on incompatible receiver #<Object>
+WeakMap.set value {} | TypeError: Method WeakMap.prototype.set called on incompatible receiver #<Object>
+WeakMap.has value {} | TypeError: Method WeakMap.prototype.has called on incompatible receiver #<Object>
+WeakMap.getOrInsert value {} | TypeError: Method WeakMap.prototype.getOrInsert called on incompatible receiver #<Object>
+WeakMap.getOrInsertComputed value {} | TypeError: Method WeakMap.prototype.getOrInsertComputed called on incompatible receiver #<Object>
+WeakSet.delete value {} | TypeError: Method WeakSet.prototype.delete called on incompatible receiver #<Object>
+WeakSet.has value {} | TypeError: Method WeakSet.prototype.has called on incompatible receiver #<Object>
+WeakSet.add value {} | TypeError: Method WeakSet.prototype.add called on incompatible receiver #<Object>
+WeakRef.deref value {} | TypeError: Method WeakRef.prototype.deref called on incompatible receiver #<Object>
+FinalizationRegistry.register value {} | TypeError: Method FinalizationRegistry.prototype.register called on incompatible receiver #<Object>
+FinalizationRegistry.unregister value {} | TypeError: Method FinalizationRegistry.prototype.unregister called on incompatible receiver #<Object>
+Date.toString value {} | TypeError: Method Date.prototype.toString called on incompatible receiver #<Object>
+Date.toDateString value {} | TypeError: Method Date.prototype.toDateString called on incompatible receiver #<Object>
+Date.toTimeString value {} | TypeError: Method Date.prototype.toTimeString called on incompatible receiver #<Object>
+Date.toISOString value {} | TypeError: Method Date.prototype.toISOString called on incompatible receiver #<Object>
+Date.toUTCString value {} | TypeError: Method Date.prototype.toUTCString called on incompatible receiver #<Object>
+Date.toGMTString value {} | TypeError: Method Date.prototype.toUTCString called on incompatible receiver #<Object>
+Date.getDate value {} | TypeError: this is not a Date object.
+Date.setDate value {} | TypeError: Method Date.prototype.setDate called on incompatible receiver #<Object>
+Date.getDay value {} | TypeError: this is not a Date object.
+Date.getFullYear value {} | TypeError: this is not a Date object.
+Date.setFullYear value {} | TypeError: Method Date.prototype.setFullYear called on incompatible receiver #<Object>
+Date.getHours value {} | TypeError: this is not a Date object.
+Date.setHours value {} | TypeError: Method Date.prototype.setHours called on incompatible receiver #<Object>
+Date.getMilliseconds value {} | TypeError: this is not a Date object.
+Date.setMilliseconds value {} | TypeError: Method Date.prototype.setMilliseconds called on incompatible receiver #<Object>
+Date.getMinutes value {} | TypeError: this is not a Date object.
+Date.setMinutes value {} | TypeError: Method Date.prototype.setMinutes called on incompatible receiver #<Object>
+Date.getMonth value {} | TypeError: this is not a Date object.
+Date.setMonth value {} | TypeError: Method Date.prototype.setMonth called on incompatible receiver #<Object>
+Date.getSeconds value {} | TypeError: this is not a Date object.
+Date.setSeconds value {} | TypeError: Method Date.prototype.setSeconds called on incompatible receiver #<Object>
+Date.getTime value {} | TypeError: this is not a Date object.
+Date.setTime value {} | TypeError: Method Date.prototype.setTime called on incompatible receiver #<Object>
+Date.getTimezoneOffset value {} | TypeError: this is not a Date object.
+Date.getUTCDate value {} | TypeError: this is not a Date object.
+Date.setUTCDate value {} | TypeError: Method Date.prototype.setUTCDate called on incompatible receiver #<Object>
+Date.getUTCDay value {} | TypeError: this is not a Date object.
+Date.getUTCFullYear value {} | TypeError: this is not a Date object.
+Date.setUTCFullYear value {} | TypeError: Method Date.prototype.setUTCFullYear called on incompatible receiver #<Object>
+Date.getUTCHours value {} | TypeError: this is not a Date object.
+Date.setUTCHours value {} | TypeError: Method Date.prototype.setUTCHours called on incompatible receiver #<Object>
+Date.getUTCMilliseconds value {} | TypeError: this is not a Date object.
+Date.setUTCMilliseconds value {} | TypeError: Method Date.prototype.setUTCMilliseconds called on incompatible receiver #<Object>
+Date.getUTCMinutes value {} | TypeError: this is not a Date object.
+Date.setUTCMinutes value {} | TypeError: Method Date.prototype.setUTCMinutes called on incompatible receiver #<Object>
+Date.getUTCMonth value {} | TypeError: this is not a Date object.
+Date.setUTCMonth value {} | TypeError: Method Date.prototype.setUTCMonth called on incompatible receiver #<Object>
+Date.getUTCSeconds value {} | TypeError: this is not a Date object.
+Date.setUTCSeconds value {} | TypeError: Method Date.prototype.setUTCSeconds called on incompatible receiver #<Object>
+Date.valueOf value {} | TypeError: this is not a Date object.
+Date.getYear value {} | TypeError: Method Date.prototype.getYear called on incompatible receiver #<Object>
+Date.setYear value {} | TypeError: Method Date.prototype.setYear called on incompatible receiver #<Object>
+Date.toJSON value {} | TypeError: toISOString is not a function
+Date.toLocaleString value {} | TypeError: Method Date.prototype.toLocaleString called on incompatible receiver #<Object>
+Date.toLocaleDateString value {} | TypeError: Method Date.prototype.toLocaleDateString called on incompatible receiver #<Object>
+Date.toLocaleTimeString value {} | TypeError: Method Date.prototype.toLocaleTimeString called on incompatible receiver #<Object>
+Date.toTemporalInstant value {} | TypeError: Method Date.prototype.toTemporalInstant called on incompatible receiver #<Object>
+Date.Symbol(Symbol.toPrimitive) value {} | TypeError: Invalid hint: 1
+RegExp.exec value {} | TypeError: Method RegExp.prototype.exec called on incompatible receiver #<Object>
+RegExp.dotAll get {} | TypeError: RegExp.prototype.dotAll getter called on non-RegExp object
+RegExp.flags get {} | ok
+RegExp.global get {} | TypeError: RegExp.prototype.global getter called on non-RegExp object
+RegExp.hasIndices get {} | TypeError: RegExp.prototype.hasIndices getter called on non-RegExp object
+RegExp.ignoreCase get {} | TypeError: RegExp.prototype.ignoreCase getter called on non-RegExp object
+RegExp.multiline get {} | TypeError: RegExp.prototype.multiline getter called on non-RegExp object
+RegExp.source get {} | TypeError: RegExp.prototype.source getter called on non-RegExp object
+RegExp.sticky get {} | TypeError: RegExp.prototype.sticky getter called on non-RegExp object
+RegExp.unicode get {} | TypeError: RegExp.prototype.unicode getter called on non-RegExp object
+RegExp.unicodeSets get {} | TypeError: RegExp.prototype.unicodeSets getter called on non-RegExp object
+RegExp.compile value {} | TypeError: Method RegExp.prototype.compile called on incompatible receiver #<Object>
+RegExp.toString value {} | ok
+RegExp.test value {} | TypeError: Method RegExp.prototype.exec called on incompatible receiver #<Object>
+RegExp.Symbol(Symbol.match) value {} | TypeError: Method RegExp.prototype.exec called on incompatible receiver #<Object>
+RegExp.Symbol(Symbol.matchAll) value {} | SyntaxError: Invalid flags supplied to RegExp constructor 'undefined'
+RegExp.Symbol(Symbol.replace) value {} | TypeError: Method RegExp.prototype.exec called on incompatible receiver #<Object>
+RegExp.Symbol(Symbol.search) value {} | TypeError: Method RegExp.prototype.exec called on incompatible receiver #<Object>
+RegExp.Symbol(Symbol.split) value {} | SyntaxError: Invalid flags supplied to RegExp constructor 'undefinedy'
+Promise.then value {} | TypeError: Method Promise.prototype.then called on incompatible receiver #<Object>
+Promise.catch value {} | TypeError: undefined is not a function
+Promise.finally value {} | TypeError: undefined is not a function
+ArrayBuffer.byteLength get {} | TypeError: Method get ArrayBuffer.prototype.byteLength called on incompatible receiver #<Object>
+ArrayBuffer.slice value {} | TypeError: Method ArrayBuffer.prototype.slice called on incompatible receiver #<Object>
+ArrayBuffer.maxByteLength get {} | TypeError: Method get ArrayBuffer.prototype.maxByteLength called on incompatible receiver #<Object>
+ArrayBuffer.resizable get {} | TypeError: Method get ArrayBuffer.prototype.resizable called on incompatible receiver #<Object>
+ArrayBuffer.resize value {} | TypeError: Method ArrayBuffer.prototype.resize called on incompatible receiver #<Object>
+ArrayBuffer.transfer value {} | TypeError: Method ArrayBuffer.prototype.transfer called on incompatible receiver #<Object>
+ArrayBuffer.transferToFixedLength value {} | TypeError: Method ArrayBuffer.prototype.transferToFixedLength called on incompatible receiver #<Object>
+ArrayBuffer.detached get {} | TypeError: Method get ArrayBuffer.prototype.detached called on incompatible receiver #<Object>
+DataView.buffer get {} | TypeError: Method get DataView.prototype.buffer called on incompatible receiver #<Object>
+DataView.byteLength get {} | TypeError: Method get DataView.prototype.byteLength called on incompatible receiver #<Object>
+DataView.byteOffset get {} | TypeError: Method get DataView.prototype.byteOffset called on incompatible receiver #<Object>
+DataView.getInt8 value {} | TypeError: Method DataView.prototype.getInt8 called on incompatible receiver #<Object>
+DataView.setInt8 value {} | TypeError: Method DataView.prototype.setInt8 called on incompatible receiver #<Object>
+DataView.getUint8 value {} | TypeError: Method DataView.prototype.getUint8 called on incompatible receiver #<Object>
+DataView.setUint8 value {} | TypeError: Method DataView.prototype.setUint8 called on incompatible receiver #<Object>
+DataView.getInt16 value {} | TypeError: Method DataView.prototype.getInt16 called on incompatible receiver #<Object>
+DataView.setInt16 value {} | TypeError: Method DataView.prototype.setInt16 called on incompatible receiver #<Object>
+DataView.getUint16 value {} | TypeError: Method DataView.prototype.getUint16 called on incompatible receiver #<Object>
+DataView.setUint16 value {} | TypeError: Method DataView.prototype.setUint16 called on incompatible receiver #<Object>
+DataView.getInt32 value {} | TypeError: Method DataView.prototype.getInt32 called on incompatible receiver #<Object>
+DataView.setInt32 value {} | TypeError: Method DataView.prototype.setInt32 called on incompatible receiver #<Object>
+DataView.getUint32 value {} | TypeError: Method DataView.prototype.getUint32 called on incompatible receiver #<Object>
+DataView.setUint32 value {} | TypeError: Method DataView.prototype.setUint32 called on incompatible receiver #<Object>
+DataView.getFloat16 value {} | TypeError: Method DataView.prototype.getFloat16 called on incompatible receiver #<Object>
+DataView.setFloat16 value {} | TypeError: Method DataView.prototype.setFloat16 called on incompatible receiver #<Object>
+DataView.getFloat32 value {} | TypeError: Method DataView.prototype.getFloat32 called on incompatible receiver #<Object>
+DataView.setFloat32 value {} | TypeError: Method DataView.prototype.setFloat32 called on incompatible receiver #<Object>
+DataView.getFloat64 value {} | TypeError: Method DataView.prototype.getFloat64 called on incompatible receiver #<Object>
+DataView.setFloat64 value {} | TypeError: Method DataView.prototype.setFloat64 called on incompatible receiver #<Object>
+DataView.getBigInt64 value {} | TypeError: Method DataView.prototype.getBigInt64 called on incompatible receiver #<Object>
+DataView.setBigInt64 value {} | TypeError: Method DataView.prototype.setBigInt64 called on incompatible receiver #<Object>
+DataView.getBigUint64 value {} | TypeError: Method DataView.prototype.getBigUint64 called on incompatible receiver #<Object>
+DataView.setBigUint64 value {} | TypeError: Method DataView.prototype.setBigUint64 called on incompatible receiver #<Object>
+TypedArray.buffer get {} | TypeError: Method get %TypedArray%.prototype.buffer called on incompatible receiver #<Object>
+TypedArray.byteLength get {} | TypeError: Method get TypedArray.prototype.byteLength called on incompatible receiver #<Object>
+TypedArray.byteOffset get {} | TypeError: Method get TypedArray.prototype.byteOffset called on incompatible receiver #<Object>
+TypedArray.length get {} | TypeError: Method get TypedArray.prototype.length called on incompatible receiver #<Object>
+TypedArray.entries value {} | TypeError: this is not a typed array.
+TypedArray.keys value {} | TypeError: this is not a typed array.
+TypedArray.values value {} | TypeError: this is not a typed array.
+TypedArray.at value {} | TypeError: Method %TypedArray%.prototype.at called on incompatible receiver #<Object>
+TypedArray.copyWithin value {} | TypeError: this is not a typed array.
+TypedArray.every value {} | TypeError: this is not a typed array.
+TypedArray.fill value {} | TypeError: this is not a typed array.
+TypedArray.filter value {} | TypeError: this is not a typed array.
+TypedArray.find value {} | TypeError: this is not a typed array.
+TypedArray.findIndex value {} | TypeError: this is not a typed array.
+TypedArray.findLast value {} | TypeError: this is not a typed array.
+TypedArray.findLastIndex value {} | TypeError: this is not a typed array.
+TypedArray.forEach value {} | TypeError: this is not a typed array.
+TypedArray.includes value {} | TypeError: this is not a typed array.
+TypedArray.indexOf value {} | TypeError: this is not a typed array.
+TypedArray.join value {} | TypeError: Method %TypedArray%.prototype.join called on incompatible receiver #<Object>
+TypedArray.lastIndexOf value {} | TypeError: this is not a typed array.
+TypedArray.map value {} | TypeError: this is not a typed array.
+TypedArray.reverse value {} | TypeError: this is not a typed array.
+TypedArray.reduce value {} | TypeError: this is not a typed array.
+TypedArray.reduceRight value {} | TypeError: this is not a typed array.
+TypedArray.set value {} | TypeError: this is not a typed array.
+TypedArray.slice value {} | TypeError: Method %TypedArray%.prototype.slice called on incompatible receiver #<Object>
+TypedArray.some value {} | TypeError: this is not a typed array.
+TypedArray.sort value {} | TypeError: The comparison function must be either a function or undefined: 1
+TypedArray.subarray value {} | TypeError: Method %TypedArray%.prototype.subarray called on incompatible receiver #<Object>
+TypedArray.toReversed value {} | TypeError: Method %TypedArray%.prototype.toReversed called on incompatible receiver #<Object>
+TypedArray.toSorted value {} | TypeError: The comparison function must be either a function or undefined: 1
+TypedArray.with value {} | TypeError: this is not a typed array.
+TypedArray.toLocaleString value {} | TypeError: Method %TypedArray%.prototype.toLocaleString called on incompatible receiver #<Object>
+TypedArray.toString value {} | ok
+TypedArray.Symbol(Symbol.toStringTag) get {} | ok
+TypedArray.Symbol(Symbol.iterator) value {} | TypeError: this is not a typed array.
+Number.toExponential value {} | TypeError: Number.prototype.toExponential requires that 'this' be a Number
+Number.toFixed value {} | TypeError: Number.prototype.toFixed requires that 'this' be a Number
+Number.toPrecision value {} | TypeError: Number.prototype.toPrecision requires that 'this' be a Number
+Number.toString value {} | TypeError: Number.prototype.toString requires that 'this' be a Number
+Number.valueOf value {} | TypeError: Number.prototype.valueOf requires that 'this' be a Number
+Number.toLocaleString value {} | TypeError: Number.prototype.toLocaleString requires that 'this' be a Number
+String.anchor value {} | ok
+String.at value {} | ok
+String.big value {} | ok
+String.blink value {} | ok
+String.bold value {} | ok
+String.charAt value {} | ok
+String.charCodeAt value {} | ok
+String.codePointAt value {} | ok
+String.concat value {} | ok
+String.endsWith value {} | ok
+String.fontcolor value {} | ok
+String.fontsize value {} | ok
+String.fixed value {} | ok
+String.includes value {} | ok
+String.indexOf value {} | ok
+String.isWellFormed value {} | ok
+String.italics value {} | ok
+String.lastIndexOf value {} | ok
+String.link value {} | ok
+String.localeCompare value {} | ok
+String.match value {} | ok
+String.matchAll value {} | ok
+String.normalize value {} | RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.
+String.padEnd value {} | ok
+String.padStart value {} | ok
+String.repeat value {} | ok
+String.replace value {} | ok
+String.replaceAll value {} | ok
+String.search value {} | ok
+String.slice value {} | ok
+String.small value {} | ok
+String.split value {} | ok
+String.strike value {} | ok
+String.sub value {} | ok
+String.substr value {} | ok
+String.substring value {} | ok
+String.sup value {} | ok
+String.startsWith value {} | ok
+String.toString value {} | TypeError: String.prototype.toString requires that 'this' be a String
+String.toWellFormed value {} | ok
+String.trim value {} | ok
+String.trimStart value {} | ok
+String.trimLeft value {} | ok
+String.trimEnd value {} | ok
+String.trimRight value {} | ok
+String.toLocaleLowerCase value {} | ok
+String.toLocaleUpperCase value {} | ok
+String.toLowerCase value {} | ok
+String.toUpperCase value {} | ok
+String.valueOf value {} | TypeError: String.prototype.valueOf requires that 'this' be a String
+String.Symbol(Symbol.iterator) value {} | ok
+Boolean.toString value {} | TypeError: Boolean.prototype.toString requires that 'this' be a Boolean
+Boolean.valueOf value {} | TypeError: Boolean.prototype.valueOf requires that 'this' be a Boolean
+Symbol.toString value {} | TypeError: Symbol.prototype.toString requires that 'this' be a Symbol
+Symbol.valueOf value {} | TypeError: Symbol.prototype.valueOf requires that 'this' be a Symbol
+Symbol.description get {} | TypeError: Symbol.prototype.description requires that 'this' be a Symbol
+Symbol.Symbol(Symbol.toPrimitive) value {} | TypeError: Symbol.prototype [ @@toPrimitive ] requires that 'this' be a Symbol
+BigInt.toLocaleString value {} | TypeError: BigInt.prototype.toLocaleString requires that 'this' be a BigInt
+BigInt.toString value {} | TypeError: BigInt.prototype.toString requires that 'this' be a BigInt
+BigInt.valueOf value {} | TypeError: BigInt.prototype.valueOf requires that 'this' be a BigInt
+Function.apply value {} | TypeError: Function.prototype.apply was called on #<Object>, which is an object and not a function
+Function.bind value {} | TypeError: Bind must be called on a function
+Function.call value {} | TypeError: Function.prototype.call was called on #<Object>, which is an object and not a function
+Function.toString value {} | TypeError: Function.prototype.toString requires that 'this' be a Function
+Function.arguments get {} | TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them
+Function.caller get {} | TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them
+Function.Symbol(Symbol.hasInstance) value {} | ok
+Error.toString value {} | ok
+Object.hasOwnProperty value {} | ok
+Object.isPrototypeOf value {} | ok
+Object.propertyIsEnumerable value {} | ok
+Object.toString value {} | ok
+Object.valueOf value {} | ok
+Object.toLocaleString value {} | ok
+Array.at value {} | ok
+Array.concat value {} | ok
+Array.copyWithin value {} | ok
+Array.fill value {} | ok
+Array.find value {} | ok
+Array.findIndex value {} | ok
+Array.findLast value {} | ok
+Array.findLastIndex value {} | ok
+Array.lastIndexOf value {} | ok
+Array.pop value {} | ok
+Array.push value {} | ok
+Array.reverse value {} | ok
+Array.shift value {} | ok
+Array.unshift value {} | ok
+Array.slice value {} | ok
+Array.sort value {} | ok
+Array.splice value {} | ok
+Array.includes value {} | ok
+Array.indexOf value {} | ok
+Array.join value {} | ok
+Array.keys value {} | ok
+Array.entries value {} | ok
+Array.values value {} | ok
+Array.forEach value {} | ok
+Array.filter value {} | ok
+Array.flat value {} | ok
+Array.flatMap value {} | ok
+Array.map value {} | ok
+Array.every value {} | ok
+Array.some value {} | ok
+Array.reduce value {} | ok
+Array.reduceRight value {} | ok
+Array.toReversed value {} | ok
+Array.toSorted value {} | ok
+Array.toSpliced value {} | ok
+Array.with value {} | ok
+Array.toLocaleString value {} | ok
+Array.toString value {} | ok
+Array.Symbol(Symbol.iterator) value {} | ok
+Generator.next value {} | TypeError: Method [Generator].prototype.next called on incompatible receiver #<Object>
+Generator.return value {} | TypeError: Method [Generator].prototype.return called on incompatible receiver #<Object>
+Generator.throw value {} | TypeError: Method [Generator].prototype.throw called on incompatible receiver #<Object>
+AsyncGenerator.next value {} | ok
+AsyncGenerator.return value {} | ok
+AsyncGenerator.throw value {} | ok
+ArrayIterator.next value {} | TypeError: Method Array Iterator.prototype.next called on incompatible receiver #<Object>
+MapIterator.next value {} | TypeError: Method Map Iterator.prototype.next called on incompatible receiver #<Object>
+SetIterator.next value {} | TypeError: Method Set Iterator.prototype.next called on incompatible receiver #<Object>
+StringIterator.next value {} | TypeError: Method String Iterator.prototype.next called on incompatible receiver #<Object>
+Iterator.reduce value {} | TypeError: undefined is not a function
+Iterator.toArray value {} | TypeError: undefined is not a function
+Iterator.forEach value {} | TypeError: undefined is not a function
+Iterator.some value {} | TypeError: undefined is not a function
+Iterator.every value {} | TypeError: undefined is not a function
+Iterator.find value {} | TypeError: undefined is not a function
+Iterator.map value {} | ok
+Iterator.filter value {} | ok
+Iterator.take value {} | RangeError: (v) => v must be positive
+Iterator.drop value {} | RangeError: (v) => v must be positive
+Iterator.flatMap value {} | ok
+Iterator.Symbol(Symbol.iterator) value {} | ok
+Iterator.Symbol(Symbol.toStringTag) get {} | ok
+Iterator.Symbol(Symbol.dispose) value {} | ok

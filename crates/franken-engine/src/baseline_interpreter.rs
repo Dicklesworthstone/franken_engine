@@ -90,6 +90,7 @@ mod collector;
 mod commonjs_exports;
 mod date_locale;
 mod disposal;
+mod error_text;
 mod event_target;
 mod export_calls;
 mod fetch;
@@ -1767,6 +1768,17 @@ fn recordable_capability_tag(tag: &str) -> std::borrow::Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Known flags, each once, and not `u` with `v`.
+fn regexp_flags_are_valid(flags: &str) -> bool {
+    const FLAGS: &str = "dgimsuvy";
+    let mut seen = [false; FLAGS.len()];
+    flags.chars().all(|flag| {
+        FLAGS
+            .find(flag)
+            .is_some_and(|index| !std::mem::replace(&mut seen[index], true))
+    }) && !(flags.contains('u') && flags.contains('v'))
+}
+
 /// The early SyntaxError of a regular expression literal (ES2020 12.2.8.1),
 /// or `None` when it may be valid: duplicate or unknown flags, `u` with `v`,
 /// a Unicode property escape with a name JavaScript does not define, or a
@@ -1774,15 +1786,8 @@ fn recordable_capability_tag(tag: &str) -> std::borrow::Cow<'_, str> {
 /// reject. A pattern either one accepts is left to the runtime, which runs
 /// it there, so no program that runs today is refused at parse time.
 pub(crate) fn regexp_literal_early_error(pattern: &str, flags: &str) -> Option<String> {
-    const FLAGS: &str = "dgimsuvy";
-    let mut seen = [false; FLAGS.len()];
-    let flags_valid = flags.chars().all(|flag| {
-        FLAGS
-            .find(flag)
-            .is_some_and(|index| !std::mem::replace(&mut seen[index], true))
-    }) && !(flags.contains('u') && flags.contains('v'));
-    if !flags_valid {
-        return Some(format!("Invalid regular expression flags '{flags}'"));
+    if !regexp_flags_are_valid(flags) {
+        return Some("Invalid regular expression flags".to_string());
     }
     // Checked before any pass materializes the pattern (franken_engine#2);
     // the message does not echo a pattern this large.
@@ -17261,7 +17266,7 @@ impl fmt::Display for InterpreterError {
                 Some(message) => write!(f, "TypeError: {message}"),
                 None => write!(f, "type error: expected {expected}, got {got}"),
             },
-            Self::RangeError { message } => write!(f, "range error: {message}"),
+            Self::RangeError { message } => write!(f, "RangeError: {message}"),
             Self::DivisionByZero => write!(f, "division by zero"),
             Self::UndefinedRegister { register } => {
                 write!(f, "undefined register r{register}")
@@ -17892,6 +17897,9 @@ impl InterpreterError {
                 return Some(format!("Cannot {action} properties of {got}"));
             }
         }
+        if let Some(message) = error_text::type_error_text(expected, got) {
+            return Some(message);
+        }
         match (expected.as_str(), got.as_str()) {
             // JSON.stringify of a cycle: Node's first line, which code
             // matching on "circular structure" reads. Node goes on to name
@@ -17900,23 +17908,10 @@ impl InterpreterError {
             ("acyclic JSON value", "circular structure") => {
                 Some("Converting circular structure to JSON".to_string())
             }
-            ("Promise resolver function", "undefined") => {
-                Some("Promise resolver undefined is not a function".to_string())
-            }
             ("number or string", operands)
                 if operands.contains("bigint") && !operands.contains("symbol") =>
             {
                 Some("Cannot mix BigInt and other types, use explicit conversions".to_string())
-            }
-            (callback, "undefined is not a function")
-                if callback.starts_with("a callable callback for ") =>
-            {
-                Some(got.clone())
-            }
-            (callback, "null is not a function")
-                if callback.starts_with("a callable callback for ") =>
-            {
-                Some(format!("object {got}"))
             }
             // `Symbol (Cannot convert a Symbol value to a string)`
             _ => got

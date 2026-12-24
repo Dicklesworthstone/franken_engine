@@ -252,7 +252,18 @@ fn long_property_words(
     .chain((0..end.div_ceil(8)).map(move |i| u64::from_le_bytes(tail.as_chunks::<8>().0[i])))
 }
 
-/// Fold a found string property at arbitrary depth without allocating a payload.
+/// Compact property reads hold the raw JS string. In a full witness a
+/// literal "~pk~..." must be escaped so it cannot impersonate a symbol or
+/// lone surrogate. Use the same writer as the generic lookup.
+#[cold]
+fn reserved_property_payload(key: &str, object_id: ObjectId, depth: u32) -> Vec<u8> {
+    let key = RuntimePropertyKey::String(JsString::from(key));
+    let mut payload = Vec::new();
+    super::write_property_resolution_found_payload(&mut payload, &key, object_id, depth);
+    payload
+}
+
+/// Fold a found string property without allocating a payload for plain keys.
 #[inline]
 pub(super) fn fold_string_property_found_at_depth(
     witness: &mut DeterministicEventWitness,
@@ -260,7 +271,10 @@ pub(super) fn fold_string_property_found_at_depth(
     object_id: ObjectId,
     depth: u32,
 ) {
-    if key.len() <= STACK_KEY_LIMIT {
+    if key.starts_with("~pk~") {
+        let payload = reserved_property_payload(key, object_id, depth);
+        fold_property_resolution_bytes_into(witness, &payload);
+    } else if key.len() <= STACK_KEY_LIMIT {
         let mut buf = [0; 128];
         let payload = stack_property_payload(&mut buf, key, object_id, depth);
         fold_property_resolution_bytes_into(witness, payload);
@@ -364,7 +378,7 @@ fn short_string_digest(key: &str, object_id: ObjectId, prefix: impl FnOnce(usize
 
 #[inline]
 fn composable_own_string_digest(key: &str, object_id: ObjectId) -> u64 {
-    if key.len() <= SHORT_KEY_BYTES {
+    if key.len() <= SHORT_KEY_BYTES && !key.starts_with("~pk~") {
         return short_string_digest(key, object_id, composable_own_prefix);
     }
     let mut event = DeterministicEventWitness::default();
@@ -378,7 +392,7 @@ pub(super) fn fold_own_string_property_found(
     key: &str,
     object_id: ObjectId,
 ) {
-    if key.len() <= SHORT_KEY_BYTES {
+    if key.len() <= SHORT_KEY_BYTES && !key.starts_with("~pk~") {
         witness.digest = short_string_digest(key, object_id, |len| own_prefix(witness.digest, len));
         witness.event_count = witness.event_count.saturating_add(1);
     } else {
@@ -585,7 +599,9 @@ impl PropertyWitnessWords {
     }
 
     pub(super) fn for_string_at_depth(key: &str, object_id: ObjectId, depth: u32) -> Self {
-        if key.len() <= STACK_KEY_LIMIT {
+        if key.starts_with("~pk~") {
+            Self::from_payload_bytes(&reserved_property_payload(key, object_id, depth))
+        } else if key.len() <= STACK_KEY_LIMIT {
             let mut buf = [0; 128];
             Self::from_payload_bytes(stack_property_payload(&mut buf, key, object_id, depth))
         } else {
@@ -2505,6 +2521,84 @@ mod tests {
                     assert_eq!(batch, single, "{seed:x} {n} words {count} trips");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn property_witness_reserved_names_match_generic_reads_in_every_mode() {
+        for mode in [
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::ComposableV1,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::BoundaryOnly,
+        ] {
+            let mut reference = crate::deterministic_replay::NondeterminismTrace::new("reference");
+            let mut direct = DeterministicEventWitness::default();
+            let mut cached = direct;
+            let owner = ObjectId(42);
+            for name in ["~pk~", "~pk~s:9", "~pk~x:D800", "~pk~☃", &"~pk~".repeat(80)] {
+                let key = RuntimePropertyKey::String(JsString::from(name));
+                for depth in [0, 1, u32::MAX] {
+                    match mode {
+                        WitnessMode::BoundaryOnly => {}
+                        WitnessMode::CompactDiagnosticTuple => {
+                            reference.deterministic_witness.fold_compact_tuple(
+                                COMPACT_TAG_STRING_FOUND,
+                                owner.0,
+                                compact_runtime_property_key_word(&key),
+                                depth.min(u16::MAX as u32) as u16,
+                            );
+                        }
+                        WitnessMode::CanonicalPropertyResolution | WitnessMode::ComposableV1 => {
+                            let payload = format!(
+                                "property_found:key={},object_id=42,depth={depth}",
+                                key.diagnostic()
+                            );
+                            reference.witness_full_payload(
+                                mode,
+                                NondeterminismSource::PropertyResolution,
+                                payload.as_bytes(),
+                            );
+                        }
+                    }
+                    fold_string_property_found_at_depth_mode(mode, &mut direct, name, owner, depth);
+                    PropertyWitnessWords::for_string_at_depth_mode(mode, name, owner, depth)
+                        .fold_into_mode(mode, &mut cached);
+                    assert_eq!(direct, reference.deterministic_witness, "{mode:?} {name}");
+                    assert_eq!(cached, direct, "{mode:?} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn property_witness_computed_reserved_names_match_scalar_execution() {
+        use crate::{HybridRouter, PreparedTierDispatchPolicy};
+        let prepared = HybridRouter::prepare_eval(
+            "var keys = ['~pk~x:D800', '~pk~s:9'];
+             var obj = {};
+             obj[keys[0]] = 7; obj[keys[1]] = 11;
+             var total = 0, i = 0;
+             while (i < 4096) { total += obj[keys[i & 1]]; i++; }
+             total;",
+        )
+        .unwrap();
+        let evaluate = |policy| {
+            HybridRouter::default()
+                .eval_prepared_with_budgets_and_dispatch_policy(&prepared, 500_000, None, policy)
+                .unwrap()
+        };
+        let scalar = evaluate(PreparedTierDispatchPolicy::ForceTierR);
+        assert_eq!(scalar.outcome.value, "36864");
+        for _ in 0..2 {
+            let compact = evaluate(PreparedTierDispatchPolicy::Production);
+            assert!(compact.outcome.tier_i_specialized_instructions_executed > 0);
+            assert_eq!(compact.outcome.value, scalar.outcome.value);
+            assert_eq!(compact.deterministic_witness, scalar.deterministic_witness);
+            assert_eq!(
+                compact.tier_neutral_execution_artifact_sha256,
+                scalar.tier_neutral_execution_artifact_sha256
+            );
         }
     }
 

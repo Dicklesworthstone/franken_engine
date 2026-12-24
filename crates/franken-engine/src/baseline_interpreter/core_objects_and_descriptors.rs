@@ -3,6 +3,28 @@ pub(super) mod brotli_codec;
 use super::core_math_and_registers::{NumberFormat, PreparedDataView};
 use super::*;
 
+/// Evaluates `$body` with `$cipher` as the AES that `$key` is long enough
+/// for. `$body` may leave the function, as may a key of another length.
+macro_rules! with_aes_of {
+    ($key:expr, $cipher:ident => $body:expr) => {
+        match $key.len() {
+            16 => {
+                type $cipher = aes::Aes128;
+                $body
+            }
+            24 => {
+                type $cipher = aes::Aes192;
+                $body
+            }
+            32 => {
+                type $cipher = aes::Aes256;
+                $body
+            }
+            _ => return Err("invalid AES key length"),
+        }
+    };
+}
+
 // The operation has already admitted and reserved the full output cap.
 // Initialize one writable window at a time, keeping all prior bytes and
 // the same allocation through publication. At the cap the codec must
@@ -4582,12 +4604,12 @@ impl InterpreterCore {
             ],
             Some(
                 CryptoObjectState::CipherActive {
-                    algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+                    mode: CryptoCipherMode::Gcm,
                     direction: CryptoCipherDirection::Encrypt,
                     ..
                 }
                 | CryptoObjectState::CipherFinalized {
-                    algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+                    mode: CryptoCipherMode::Gcm,
                     direction: CryptoCipherDirection::Encrypt,
                     ..
                 },
@@ -4598,12 +4620,12 @@ impl InterpreterCore {
             ],
             Some(
                 CryptoObjectState::CipherActive {
-                    algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+                    mode: CryptoCipherMode::Gcm,
                     direction: CryptoCipherDirection::Decrypt,
                     ..
                 }
                 | CryptoObjectState::CipherFinalized {
-                    algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+                    mode: CryptoCipherMode::Gcm,
                     direction: CryptoCipherDirection::Decrypt,
                     ..
                 },
@@ -4827,7 +4849,9 @@ impl InterpreterCore {
         match algorithm {
             CryptoHashAlgorithm::Md5 => Zeroizing::new(Md5::digest(input).to_vec()),
             CryptoHashAlgorithm::Sha1 => Zeroizing::new(Sha1::digest(input).to_vec()),
+            CryptoHashAlgorithm::Sha224 => Zeroizing::new(Sha224::digest(input).to_vec()),
             CryptoHashAlgorithm::Sha256 => Zeroizing::new(Sha256::digest(input).to_vec()),
+            CryptoHashAlgorithm::Sha384 => Zeroizing::new(Sha384::digest(input).to_vec()),
             CryptoHashAlgorithm::Sha512 => Zeroizing::new(Sha512::digest(input).to_vec()),
         }
     }
@@ -4852,7 +4876,9 @@ impl InterpreterCore {
         match algorithm {
             CryptoHashAlgorithm::Md5 => finish_hmac!(Md5),
             CryptoHashAlgorithm::Sha1 => finish_hmac!(Sha1),
+            CryptoHashAlgorithm::Sha224 => finish_hmac!(Sha224),
             CryptoHashAlgorithm::Sha256 => finish_hmac!(Sha256),
+            CryptoHashAlgorithm::Sha384 => finish_hmac!(Sha384),
             CryptoHashAlgorithm::Sha512 => finish_hmac!(Sha512),
         }
     }
@@ -5439,7 +5465,9 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         let prf_hash = match algorithm {
             CryptoHashAlgorithm::Sha1 => crate::crypto_kdf_zeroized::PrfHash::Sha1,
+            CryptoHashAlgorithm::Sha224 => crate::crypto_kdf_zeroized::PrfHash::Sha224,
             CryptoHashAlgorithm::Sha256 => crate::crypto_kdf_zeroized::PrfHash::Sha256,
+            CryptoHashAlgorithm::Sha384 => crate::crypto_kdf_zeroized::PrfHash::Sha384,
             CryptoHashAlgorithm::Sha512 => crate::crypto_kdf_zeroized::PrfHash::Sha512,
             CryptoHashAlgorithm::Md5 => crate::crypto_kdf_zeroized::PrfHash::Md5,
         };
@@ -5765,12 +5793,12 @@ impl InterpreterCore {
     }
 
     pub(super) fn crypto_get_hashes(&mut self) -> Result<Value, InterpreterError> {
-        let values = ["md5", "sha1", "sha256", "sha512"].map(Value::str);
+        let values = CRYPTO_HASHES.map(|(name, _)| Value::str(name));
         Ok(Value::Object(self.alloc_array_from_values(&values)?))
     }
 
     pub(super) fn crypto_get_ciphers(&mut self) -> Result<Value, InterpreterError> {
-        let values = ["aes-128-ctr", "aes-256-cbc", "aes-256-gcm"].map(Value::str);
+        let values = CRYPTO_CIPHERS.map(|(name, _, _)| Value::str(name));
         Ok(Value::Object(self.alloc_array_from_values(&values)?))
     }
 
@@ -6261,46 +6289,18 @@ impl InterpreterCore {
         ))
     }
 
-    pub(super) fn crypto_cipher_algorithm(
-        name: &str,
-        _direction: CryptoCipherDirection,
-    ) -> Option<CryptoCipherAlgorithm> {
-        if name.eq_ignore_ascii_case("aes-256-cbc") {
-            Some(CryptoCipherAlgorithm::Aes256Cbc)
-        } else if name.eq_ignore_ascii_case("aes-128-ctr") {
-            Some(CryptoCipherAlgorithm::Aes128Ctr)
-        } else if name.eq_ignore_ascii_case("aes-256-gcm") {
-            Some(CryptoCipherAlgorithm::Aes256Gcm)
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn crypto_cipher_key_iv_lengths(algorithm: CryptoCipherAlgorithm) -> (usize, usize) {
-        match algorithm {
-            CryptoCipherAlgorithm::Aes256Cbc => (32, 16),
-            CryptoCipherAlgorithm::Aes128Ctr => (16, 16),
-            CryptoCipherAlgorithm::Aes256Gcm => (32, 12),
-        }
-    }
-
-    /// Upper bound of the bounded variable-length AES-256-GCM initialization
+    /// Upper bound of the bounded variable-length AES-GCM initialization
     /// vector window (bd-lnqta). Live Node/Bun probes (2026-08-26; OpenSSL-
     /// and BoringSSL-backed runtimes) emit byte-for-byte identical tags for
     /// IV lengths 1..=128 and reject 0 and >=129 with ERR_CRYPTO_INVALID_IV.
     pub(super) const CRYPTO_GCM_MAX_IV_LEN: usize = 128;
 
-    /// bd-lnqta: AES-256-GCM admits the bounded variable-length window
-    /// above; every other algorithm keeps its exact-length contract.
-    pub(super) fn crypto_cipher_iv_length_ok(
-        algorithm: CryptoCipherAlgorithm,
-        iv_len: usize,
-    ) -> bool {
-        if algorithm == CryptoCipherAlgorithm::Aes256Gcm {
-            (1..=Self::CRYPTO_GCM_MAX_IV_LEN).contains(&iv_len)
-        } else {
-            let (_, expected_iv) = Self::crypto_cipher_key_iv_lengths(algorithm);
-            iv_len == expected_iv
+    /// bd-lnqta: AES-GCM admits the bounded variable-length window above;
+    /// the other modes take exactly one block.
+    pub(super) fn crypto_cipher_iv_length_ok(mode: CryptoCipherMode, iv_len: usize) -> bool {
+        match mode {
+            CryptoCipherMode::Gcm => (1..=Self::CRYPTO_GCM_MAX_IV_LEN).contains(&iv_len),
+            CryptoCipherMode::Cbc | CryptoCipherMode::Ctr => iv_len == 16,
         }
     }
 
@@ -7472,14 +7472,14 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
         let algorithm_name = self.crypto_required_string_arg(args, 0, "cipher algorithm")?;
-        let Some(algorithm) = Self::crypto_cipher_algorithm(&algorithm_name, direction) else {
+        let Some((_, mode, key_len)) = CRYPTO_CIPHERS
+            .into_iter()
+            .find(|(known, _, _)| algorithm_name.eq_ignore_ascii_case(known))
+        else {
             return Err(self.crypto_throw_node_error(
                 "Error",
                 "ERR_CRYPTO_UNKNOWN_CIPHER",
-                format!(
-                    "Unknown cipher: {}",
-                    Self::crypto_diagnostic_fragment(&algorithm_name)
-                ),
+                "Unknown cipher".to_string(),
                 &invocation_label,
             ));
         };
@@ -7493,36 +7493,28 @@ impl InterpreterCore {
         )?;
         let key = Zeroizing::new(self.crypto_input_bytes(&key_value, None)?);
         let iv = Zeroizing::new(self.crypto_input_bytes(&iv_value, None)?);
-        let (expected_key, expected_iv) = Self::crypto_cipher_key_iv_lengths(algorithm);
-        if key.len() != expected_key {
+        if key.len() != key_len {
             drop(key);
             drop(iv);
             return Err(self.crypto_throw_node_error(
                 "RangeError",
                 "ERR_CRYPTO_INVALID_KEYLEN",
-                format!("Invalid key length: expected {expected_key} bytes"),
+                "Invalid key length".to_string(),
                 &invocation_label,
             ));
         }
-        if !Self::crypto_cipher_iv_length_ok(algorithm, iv.len()) {
+        if !Self::crypto_cipher_iv_length_ok(mode, iv.len()) {
             drop(key);
             drop(iv);
-            let detail = if algorithm == CryptoCipherAlgorithm::Aes256Gcm {
-                // Node/Bun variable-length GCM rejection carries no expected
-                // count because every length outside the window fails.
-                "Invalid initialization vector".to_string()
-            } else {
-                format!("Invalid initialization vector: expected {expected_iv} bytes")
-            };
             return Err(self.crypto_throw_node_error(
                 "TypeError",
                 "ERR_CRYPTO_INVALID_IV",
-                detail,
+                "Invalid initialization vector".to_string(),
                 &invocation_label,
             ));
         }
         self.crypto_alloc_object(CryptoObjectState::CipherActive {
-            algorithm,
+            mode,
             direction,
             key,
             iv,
@@ -7536,46 +7528,52 @@ impl InterpreterCore {
     }
 
     pub(super) fn crypto_transform_cipher_all(
-        algorithm: CryptoCipherAlgorithm,
+        mode: CryptoCipherMode,
         direction: CryptoCipherDirection,
         key: &[u8],
         iv: &[u8],
         input: &[u8],
         auth_tag: Option<&[u8]>,
     ) -> Result<CryptoCipherOutput, &'static str> {
-        match (algorithm, direction) {
-            (CryptoCipherAlgorithm::Aes256Cbc, CryptoCipherDirection::Encrypt) => {
+        match (mode, direction) {
+            (CryptoCipherMode::Cbc, CryptoCipherDirection::Encrypt) => {
                 let mut output = Zeroizing::new(Vec::with_capacity(input.len().saturating_add(16)));
                 output.extend_from_slice(input);
                 let input_len = output.len();
                 output.resize(input_len.saturating_add(16), 0);
-                let output_len = cbc::Encryptor::<aes::Aes256>::new_from_slices(key, iv)
-                    .map_err(|_| "invalid AES-256-CBC key or IV")?
-                    .encrypt_padded_mut::<Pkcs7>(&mut output, input_len)
-                    .map_err(|_| "AES-256-CBC padding failed")?
-                    .len();
+                let output_len = with_aes_of!(key, Aes => {
+                    cbc::Encryptor::<Aes>::new_from_slices(key, iv)
+                        .map_err(|_| "invalid AES-CBC key or IV")?
+                        .encrypt_padded_mut::<Pkcs7>(&mut output, input_len)
+                        .map_err(|_| "AES-CBC padding failed")?
+                        .len()
+                });
                 output.truncate(output_len);
                 Ok((output, None))
             }
-            (CryptoCipherAlgorithm::Aes256Cbc, CryptoCipherDirection::Decrypt) => {
+            (CryptoCipherMode::Cbc, CryptoCipherDirection::Decrypt) => {
                 let mut output = Zeroizing::new(input.to_vec());
-                let output_len = cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
-                    .map_err(|_| "invalid AES-256-CBC key or IV")?
-                    .decrypt_padded_mut::<Pkcs7>(&mut output)
-                    .map_err(|_| "bad decrypt")?
-                    .len();
+                let output_len = with_aes_of!(key, Aes => {
+                    cbc::Decryptor::<Aes>::new_from_slices(key, iv)
+                        .map_err(|_| "invalid AES-CBC key or IV")?
+                        .decrypt_padded_mut::<Pkcs7>(&mut output)
+                        .map_err(|_| "bad decrypt")?
+                        .len()
+                });
                 output.truncate(output_len);
                 Ok((output, None))
             }
-            (CryptoCipherAlgorithm::Aes128Ctr, _) => {
+            (CryptoCipherMode::Ctr, _) => {
                 let mut output = Zeroizing::new(input.to_vec());
-                let mut cipher = ctr::Ctr128BE::<aes::Aes128>::new_from_slices(key, iv)
-                    .map_err(|_| "invalid AES-128-CTR key or IV")?;
-                cipher.apply_keystream(&mut output);
+                with_aes_of!(key, Aes => {
+                    ctr::Ctr128BE::<Aes>::new_from_slices(key, iv)
+                        .map_err(|_| "invalid AES-CTR key or IV")?
+                        .apply_keystream(&mut output);
+                });
                 Ok((output, None))
             }
-            (CryptoCipherAlgorithm::Aes256Gcm, CryptoCipherDirection::Encrypt) => {
-                if iv.len() == 12 {
+            (CryptoCipherMode::Gcm, CryptoCipherDirection::Encrypt) => {
+                if iv.len() == 12 && key.len() == 32 {
                     let cipher = <aes_gcm::Aes256Gcm as AeadKeyInit>::new_from_slice(key)
                         .map_err(|_| "invalid AES-256-GCM key")?;
                     let nonce = aes_gcm::Nonce::<aes::cipher::consts::U12>::from_slice(iv);
@@ -7585,11 +7583,11 @@ impl InterpreterCore {
                         .map_err(|_| "AES-256-GCM encryption failed")?;
                     Ok((output, Some(Zeroizing::new(tag.to_vec()))))
                 } else {
-                    Self::crypto_gcm_variable_nonce_transform(key, iv, input, direction, auth_tag)
+                    Self::crypto_gcm_kernel_transform(key, iv, input, direction, auth_tag)
                 }
             }
-            (CryptoCipherAlgorithm::Aes256Gcm, CryptoCipherDirection::Decrypt) => {
-                if iv.len() == 12 {
+            (CryptoCipherMode::Gcm, CryptoCipherDirection::Decrypt) => {
+                if iv.len() == 12 && key.len() == 32 {
                     let cipher = <aes_gcm::Aes256Gcm as AeadKeyInit>::new_from_slice(key)
                         .map_err(|_| "invalid AES-256-GCM key")?;
                     let nonce = aes_gcm::Nonce::<aes::cipher::consts::U12>::from_slice(iv);
@@ -7601,7 +7599,7 @@ impl InterpreterCore {
                         .map_err(|_| "unable to authenticate data")?;
                     Ok((output, None))
                 } else {
-                    Self::crypto_gcm_variable_nonce_transform(key, iv, input, direction, auth_tag)
+                    Self::crypto_gcm_kernel_transform(key, iv, input, direction, auth_tag)
                 }
             }
         }
@@ -7661,10 +7659,11 @@ impl InterpreterCore {
         Ok(verifying_key.verify(message, &signature).is_ok())
     }
 
-    /// bd-lnqta: the shared GCM kernel covers non-96-bit initialization
-    /// vectors while preserving Node's no-AAD, full-tag contract. The
-    /// kernel authenticates ciphertext before allocating plaintext.
-    pub(super) fn crypto_gcm_variable_nonce_transform(
+    /// bd-lnqta: the shared GCM kernel covers every key size and also
+    /// initialization vectors that are not 96 bits long, while preserving
+    /// Node's no-AAD, full-tag contract. The kernel authenticates ciphertext
+    /// before allocating plaintext.
+    pub(super) fn crypto_gcm_kernel_transform(
         key: &[u8],
         iv: &[u8],
         input: &[u8],
@@ -7672,21 +7671,18 @@ impl InterpreterCore {
         auth_tag: Option<&[u8]>,
     ) -> Result<CryptoCipherOutput, &'static str> {
         debug_assert!(
-            (1..=Self::CRYPTO_GCM_MAX_IV_LEN).contains(&iv.len()) && iv.len() != 12,
+            (1..=Self::CRYPTO_GCM_MAX_IV_LEN).contains(&iv.len()),
             "caller must bound-check the GCM IV window before dispatching here"
         );
-        if key.len() != 32 {
-            return Err("invalid AES-256-GCM key");
-        }
         let map_error = |error| match error {
-            crate::crypto_aead::AesGcmError::InvalidKeyLength => "invalid AES-256-GCM key",
-            crate::crypto_aead::AesGcmError::InvalidIvLength => "invalid AES-256-GCM IV",
+            crate::crypto_aead::AesGcmError::InvalidKeyLength => "invalid AES-GCM key",
+            crate::crypto_aead::AesGcmError::InvalidIvLength => "invalid AES-GCM IV",
             crate::crypto_aead::AesGcmError::InvalidTagLength
             | crate::crypto_aead::AesGcmError::AuthenticationFailed => {
                 "unable to authenticate data"
             }
-            crate::crypto_aead::AesGcmError::InputTooLong => "AES-256-GCM input too long",
-            crate::crypto_aead::AesGcmError::AllocationFailed => "AES-256-GCM allocation failed",
+            crate::crypto_aead::AesGcmError::InputTooLong => "AES-GCM input too long",
+            crate::crypto_aead::AesGcmError::AllocationFailed => "AES-GCM allocation failed",
         };
         match direction {
             CryptoCipherDirection::Encrypt => {
@@ -7717,25 +7713,21 @@ impl InterpreterCore {
             return Ok(Zeroizing::new(Vec::new()));
         }
         let Some(prefix) = input.get(..prefix_len) else {
-            return Err("AES-256-CBC prefix exceeds buffered input");
+            return Err("AES-CBC prefix exceeds buffered input");
         };
         let mut output = Zeroizing::new(prefix.to_vec());
-        let output_len = match direction {
-            CryptoCipherDirection::Encrypt => {
-                cbc::Encryptor::<aes::Aes256>::new_from_slices(key, iv)
-                    .map_err(|_| "invalid AES-256-CBC key or IV")?
-                    .encrypt_padded_mut::<NoPadding>(&mut output, prefix_len)
-                    .map_err(|_| "AES-256-CBC block encryption failed")?
-                    .len()
-            }
-            CryptoCipherDirection::Decrypt => {
-                cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
-                    .map_err(|_| "invalid AES-256-CBC key or IV")?
-                    .decrypt_padded_mut::<NoPadding>(&mut output)
-                    .map_err(|_| "AES-256-CBC block decryption failed")?
-                    .len()
-            }
-        };
+        let output_len = with_aes_of!(key, Aes => match direction {
+            CryptoCipherDirection::Encrypt => cbc::Encryptor::<Aes>::new_from_slices(key, iv)
+                .map_err(|_| "invalid AES-CBC key or IV")?
+                .encrypt_padded_mut::<NoPadding>(&mut output, prefix_len)
+                .map_err(|_| "AES-CBC block encryption failed")?
+                .len(),
+            CryptoCipherDirection::Decrypt => cbc::Decryptor::<Aes>::new_from_slices(key, iv)
+                .map_err(|_| "invalid AES-CBC key or IV")?
+                .decrypt_padded_mut::<NoPadding>(&mut output)
+                .map_err(|_| "AES-CBC block decryption failed")?
+                .len(),
+        });
         output.truncate(output_len);
         Ok(output)
     }
@@ -7788,7 +7780,7 @@ impl InterpreterCore {
         let bytes =
             Zeroizing::new(self.crypto_update_input_bytes(&input_value, input_encoding.as_ref())?);
         let CryptoObjectState::CipherActive {
-            algorithm,
+            mode,
             direction,
             key,
             iv,
@@ -7864,8 +7856,8 @@ impl InterpreterCore {
         let mut next_input = Zeroizing::new(Vec::with_capacity(next_input_len));
         next_input.extend_from_slice(input);
         next_input.extend_from_slice(&bytes);
-        let full_output = match algorithm {
-            CryptoCipherAlgorithm::Aes256Cbc => {
+        let full_output = match mode {
+            CryptoCipherMode::Cbc => {
                 let complete_blocks = next_input.len() / 16;
                 let emitted_blocks = match direction {
                     CryptoCipherDirection::Encrypt => complete_blocks,
@@ -7884,14 +7876,14 @@ impl InterpreterCore {
                     details: message.to_string(),
                 })?
             }
-            CryptoCipherAlgorithm::Aes256Gcm if *direction == CryptoCipherDirection::Decrypt => {
+            CryptoCipherMode::Gcm if *direction == CryptoCipherDirection::Decrypt => {
                 // Authenticated plaintext cannot escape before final verifies
                 // the caller-supplied tag.
                 Zeroizing::new(Vec::new())
             }
-            CryptoCipherAlgorithm::Aes128Ctr | CryptoCipherAlgorithm::Aes256Gcm => {
+            CryptoCipherMode::Ctr | CryptoCipherMode::Gcm => {
                 Self::crypto_transform_cipher_all(
-                    *algorithm,
+                    *mode,
                     *direction,
                     key,
                     iv,
@@ -7948,7 +7940,7 @@ impl InterpreterCore {
                 }
             };
         let next = CryptoObjectState::CipherActive {
-            algorithm: *algorithm,
+            mode: *mode,
             direction: *direction,
             key: key.clone(),
             iv: iv.clone(),
@@ -8023,7 +8015,7 @@ impl InterpreterCore {
         )?;
         let previous = self.crypto_state_snapshot(object_id)?;
         let CryptoObjectState::CipherActive {
-            algorithm,
+            mode,
             direction,
             key,
             iv,
@@ -8076,7 +8068,7 @@ impl InterpreterCore {
         )?;
         self.charge_crypto_work(Self::crypto_byte_work(input.len()))?;
         let transformed = Self::crypto_transform_cipher_all(
-            *algorithm,
+            *mode,
             *direction,
             key,
             iv,
@@ -8091,7 +8083,7 @@ impl InterpreterCore {
                 // keyless tombstone before exposing the native error so retrying
                 // final/update cannot reuse key, IV, or buffered ciphertext.
                 let next = CryptoObjectState::CipherFinalized {
-                    algorithm: *algorithm,
+                    mode: *mode,
                     direction: *direction,
                     auth_tag: None,
                     lifecycle_label: next_lifecycle_label.clone(),
@@ -8101,7 +8093,7 @@ impl InterpreterCore {
                     Self::estimate_crypto_object_state_bytes(&next),
                 )?;
                 self.crypto_objects.insert(object_id, next);
-                let error_code = if *algorithm == CryptoCipherAlgorithm::Aes256Cbc
+                let error_code = if *mode == CryptoCipherMode::Cbc
                     && *direction == CryptoCipherDirection::Decrypt
                     && (input.is_empty() || input.len() % 16 != 0)
                 {
@@ -8145,7 +8137,7 @@ impl InterpreterCore {
             }
         };
         let next = CryptoObjectState::CipherFinalized {
-            algorithm: *algorithm,
+            mode: *mode,
             direction: *direction,
             auth_tag,
             lifecycle_label: next_lifecycle_label.clone(),
@@ -8217,7 +8209,7 @@ impl InterpreterCore {
                 .saturating_add(Self::estimate_label_bytes(&invocation_label)),
         )?;
         let CryptoObjectState::CipherFinalized {
-            algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+            mode: CryptoCipherMode::Gcm,
             direction: CryptoCipherDirection::Encrypt,
             auth_tag: Some(auth_tag),
             ..
@@ -8286,7 +8278,7 @@ impl InterpreterCore {
         let tag = Zeroizing::new(self.crypto_input_bytes(&tag_value, None)?);
         let previous = self.crypto_state_snapshot(object_id)?;
         let CryptoObjectState::CipherActive {
-            algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+            mode: CryptoCipherMode::Gcm,
             direction: CryptoCipherDirection::Decrypt,
             key,
             iv,
@@ -8344,7 +8336,7 @@ impl InterpreterCore {
             ));
         }
         let next = CryptoObjectState::CipherActive {
-            algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+            mode: CryptoCipherMode::Gcm,
             direction: CryptoCipherDirection::Decrypt,
             key: key.clone(),
             iv: iv.clone(),

@@ -6114,7 +6114,7 @@ fn crypto_gcm_variable_nonce_matches_node_bun_goldens_bd_lnqta() {
     for &(iv_len, ciphertext_hex, tag_hex) in goldens {
         let iv = vec![7u8; iv_len];
         let (ciphertext, tag) = InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherAlgorithm::Aes256Gcm,
+            CryptoCipherMode::Gcm,
             CryptoCipherDirection::Encrypt,
             &KEY,
             &iv,
@@ -6134,7 +6134,7 @@ fn crypto_gcm_variable_nonce_matches_node_bun_goldens_bd_lnqta() {
             "tag divergence at IV length {iv_len}"
         );
         let (plaintext, decrypted_tag) = InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherAlgorithm::Aes256Gcm,
+            CryptoCipherMode::Gcm,
             CryptoCipherDirection::Decrypt,
             &KEY,
             &iv,
@@ -6155,7 +6155,7 @@ fn crypto_gcm_variable_nonce_matches_node_bun_goldens_bd_lnqta() {
     for &(iv_len, tag_hex) in empty_goldens {
         let iv = vec![7u8; iv_len];
         let (ciphertext, tag) = InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherAlgorithm::Aes256Gcm,
+            CryptoCipherMode::Gcm,
             CryptoCipherDirection::Encrypt,
             &KEY,
             &iv,
@@ -6176,7 +6176,7 @@ fn crypto_gcm_variable_nonce_refuses_tampered_material_bd_lnqta() {
     let iv = vec![7u8; 13];
     let encrypt = |plaintext: &[u8]| {
         InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherAlgorithm::Aes256Gcm,
+            CryptoCipherMode::Gcm,
             CryptoCipherDirection::Encrypt,
             &KEY,
             &iv,
@@ -6192,7 +6192,7 @@ fn crypto_gcm_variable_nonce_refuses_tampered_material_bd_lnqta() {
     tag[15] ^= 0x01;
     assert!(matches!(
         InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherAlgorithm::Aes256Gcm,
+            CryptoCipherMode::Gcm,
             CryptoCipherDirection::Decrypt,
             &KEY,
             &iv,
@@ -6209,7 +6209,7 @@ fn crypto_gcm_variable_nonce_refuses_tampered_material_bd_lnqta() {
     tampered[last] ^= 0x80;
     assert!(matches!(
         InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherAlgorithm::Aes256Gcm,
+            CryptoCipherMode::Gcm,
             CryptoCipherDirection::Decrypt,
             &KEY,
             &iv,

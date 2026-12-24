@@ -70,7 +70,7 @@ use regexp_backtrack::{
 use regexp_input::{RegExpInput, RegExpOutput};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
 use url::{Url, form_urlencoded};
 use zeroize::Zeroizing;
@@ -1215,41 +1215,82 @@ impl ZlibOperationFailure {
 enum CryptoHashAlgorithm {
     Md5,
     Sha1,
+    Sha224,
     Sha256,
+    Sha384,
     Sha512,
 }
 
+/// The names OpenSSL has for the supported digests, in `getHashes()` order.
+/// An `RSA-` name means the digest that such a signature uses.
+const CRYPTO_HASHES: [(&str, CryptoHashAlgorithm); 17] = [
+    ("RSA-MD5", CryptoHashAlgorithm::Md5),
+    ("RSA-SHA1", CryptoHashAlgorithm::Sha1),
+    ("RSA-SHA224", CryptoHashAlgorithm::Sha224),
+    ("RSA-SHA256", CryptoHashAlgorithm::Sha256),
+    ("RSA-SHA384", CryptoHashAlgorithm::Sha384),
+    ("RSA-SHA512", CryptoHashAlgorithm::Sha512),
+    ("md5", CryptoHashAlgorithm::Md5),
+    ("sha-1", CryptoHashAlgorithm::Sha1),
+    ("sha-224", CryptoHashAlgorithm::Sha224),
+    ("sha-256", CryptoHashAlgorithm::Sha256),
+    ("sha-384", CryptoHashAlgorithm::Sha384),
+    ("sha-512", CryptoHashAlgorithm::Sha512),
+    ("sha1", CryptoHashAlgorithm::Sha1),
+    ("sha224", CryptoHashAlgorithm::Sha224),
+    ("sha256", CryptoHashAlgorithm::Sha256),
+    ("sha384", CryptoHashAlgorithm::Sha384),
+    ("sha512", CryptoHashAlgorithm::Sha512),
+];
+
 impl CryptoHashAlgorithm {
     fn parse(name: &str) -> Option<Self> {
-        if name.eq_ignore_ascii_case("md5") {
-            Some(Self::Md5)
-        } else if name.eq_ignore_ascii_case("sha1") || name.eq_ignore_ascii_case("sha-1") {
-            Some(Self::Sha1)
-        } else if name.eq_ignore_ascii_case("sha256") || name.eq_ignore_ascii_case("sha-256") {
-            Some(Self::Sha256)
-        } else if name.eq_ignore_ascii_case("sha512") || name.eq_ignore_ascii_case("sha-512") {
-            Some(Self::Sha512)
-        } else {
-            None
-        }
+        CRYPTO_HASHES
+            .iter()
+            .find(|(known, _)| name.eq_ignore_ascii_case(known))
+            .map(|(_, algorithm)| *algorithm)
     }
 
     fn output_len(self) -> usize {
         match self {
             Self::Md5 => 16,
             Self::Sha1 => 20,
+            Self::Sha224 => 28,
             Self::Sha256 => 32,
+            Self::Sha384 => 48,
             Self::Sha512 => 64,
         }
     }
 }
 
+/// How AES is applied. The length of the key, which was checked when the
+/// cipher was made, selects AES-128, AES-192 or AES-256.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CryptoCipherAlgorithm {
-    Aes256Cbc,
-    Aes128Ctr,
-    Aes256Gcm,
+enum CryptoCipherMode {
+    Cbc,
+    Ctr,
+    Gcm,
 }
+
+/// The names OpenSSL has for the supported ciphers, in `getCiphers()` order,
+/// with their key length in bytes.
+const CRYPTO_CIPHERS: [(&str, CryptoCipherMode, usize); 15] = [
+    ("aes-128-cbc", CryptoCipherMode::Cbc, 16),
+    ("aes-128-ctr", CryptoCipherMode::Ctr, 16),
+    ("aes-128-gcm", CryptoCipherMode::Gcm, 16),
+    ("aes-192-cbc", CryptoCipherMode::Cbc, 24),
+    ("aes-192-ctr", CryptoCipherMode::Ctr, 24),
+    ("aes-192-gcm", CryptoCipherMode::Gcm, 24),
+    ("aes-256-cbc", CryptoCipherMode::Cbc, 32),
+    ("aes-256-ctr", CryptoCipherMode::Ctr, 32),
+    ("aes-256-gcm", CryptoCipherMode::Gcm, 32),
+    ("aes128", CryptoCipherMode::Cbc, 16),
+    ("aes192", CryptoCipherMode::Cbc, 24),
+    ("aes256", CryptoCipherMode::Cbc, 32),
+    ("id-aes128-gcm", CryptoCipherMode::Gcm, 16),
+    ("id-aes192-gcm", CryptoCipherMode::Gcm, 24),
+    ("id-aes256-gcm", CryptoCipherMode::Gcm, 32),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CryptoCipherDirection {
@@ -1291,7 +1332,7 @@ enum CryptoObjectState {
         lifecycle_label: Label,
     },
     CipherActive {
-        algorithm: CryptoCipherAlgorithm,
+        mode: CryptoCipherMode,
         direction: CryptoCipherDirection,
         key: Zeroizing<Vec<u8>>,
         iv: Zeroizing<Vec<u8>>,
@@ -1303,7 +1344,7 @@ enum CryptoObjectState {
         lifecycle_label: Label,
     },
     CipherFinalized {
-        algorithm: CryptoCipherAlgorithm,
+        mode: CryptoCipherMode,
         direction: CryptoCipherDirection,
         auth_tag: Option<Zeroizing<Vec<u8>>>,
         lifecycle_label: Label,
@@ -1446,23 +1487,17 @@ impl CryptoObjectState {
                     )
             }
             Self::CipherActive {
-                algorithm,
-                direction,
-                ..
+                mode, direction, ..
             }
             | Self::CipherFinalized {
-                algorithm,
-                direction,
-                ..
+                mode, direction, ..
             } => match capability {
                 "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectFinal" => true,
                 "builtin:CryptoObjectGetAuthTag" => {
-                    *algorithm == CryptoCipherAlgorithm::Aes256Gcm
-                        && *direction == CryptoCipherDirection::Encrypt
+                    *mode == CryptoCipherMode::Gcm && *direction == CryptoCipherDirection::Encrypt
                 }
                 "builtin:CryptoObjectSetAuthTag" => {
-                    *algorithm == CryptoCipherAlgorithm::Aes256Gcm
-                        && *direction == CryptoCipherDirection::Decrypt
+                    *mode == CryptoCipherMode::Gcm && *direction == CryptoCipherDirection::Decrypt
                 }
                 _ => false,
             },

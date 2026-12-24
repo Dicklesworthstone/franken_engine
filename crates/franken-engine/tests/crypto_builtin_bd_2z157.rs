@@ -645,6 +645,126 @@ fn aes_cbc_ctr_gcm_and_bad_padding_match_node() {
     );
 }
 
+/// bd-q8kge: AES with each key size, in pieces and back. The answers are
+/// those of Node 26.15.1 and 25.9.0, which use OpenSSL.
+#[test]
+fn every_aes_key_size_matches_node() {
+    let output = eval_console(
+        r#"
+        const crypto = require('crypto');
+        const text = 'attack at dawn, bring forty-two umbrellas';
+        for (const name of ['aes-128-cbc', 'aes-192-cbc', 'aes-256-cbc', 'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr',
+          'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'aes128', 'AES192', 'aes256', 'id-aes128-GCM']) {
+          const bits = name.includes('128') ? 16 : name.includes('192') ? 24 : 32;
+          const authenticated = name.toLowerCase().endsWith('gcm');
+          const key = Buffer.alloc(bits, 7);
+          const iv = Buffer.alloc(authenticated ? 12 : 16, 9);
+          const cipher = crypto.createCipheriv(name, key, iv);
+          const parts = [cipher.update(text.slice(0, 5)), cipher.update(text.slice(5, 30)), cipher.update(text.slice(30)), cipher.final()];
+          const secret = Buffer.concat(parts);
+          const decipher = crypto.createDecipheriv(name, key, iv);
+          let tag = '';
+          if (authenticated) { tag = cipher.getAuthTag(); decipher.setAuthTag(tag); }
+          const plain = Buffer.concat([decipher.update(secret.subarray(0, 20)), decipher.update(secret.subarray(20)), decipher.final()]);
+          console.log(name, secret.toString('hex'), tag.toString('hex'), plain.toString() === text);
+        }
+        "#,
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "aes-128-cbc dcb124df6c981f78d5bbc2e9481c4afdc898cecc5396784c9f3b134ba97613e38ba89d02c969c0c728cbeb1f85d5b12c  true\n",
+            "aes-192-cbc 7e0508d97f00d549f71a4131412b96a402fa1263785f5e94ae2a9028e005dcb6fba0b704b5370db68f48547bc881b73b  true\n",
+            "aes-256-cbc 617f73912304d7f9d29ae783a6e86ba2640f75c4f7b555aa0fc2b519fa7cbb004343fa9d712f1ce1e599d27fbe81029d  true\n",
+            "aes-128-ctr f03b66e1cace0f0a3219351cfba3fe9c2544ee7314f0a36d6d15064470c8a70fa469f2dbdcf4e1050b  true\n",
+            "aes-192-ctr a1ca73cec5aa7964a750e8f31532731bfcb0fcf1a0a38aada9a93710a3ce7fbea7af833ff5b59912df  true\n",
+            "aes-256-ctr 66cd8c439659fc3eaa40ab9604afbff0dd62e8bb86b494f2f15ca735f406947ebf73c2fb72b1bce967  true\n",
+            "aes-128-gcm c3da1e303abeecca7e413c61be2198505b571846fa19240d2c68afa6fac8368a37656904d7c47c70a7 8dc353863246a725468b3dd42261f007 true\n",
+            "aes-192-gcm e555f96b2a18514f233710d5fed8a73c4ac7f4794be4fc578a2153cb1e9c7df307ab8382915771b328 6d9dc7cf1d9f15e35ce099cbfd63d6a0 true\n",
+            "aes-256-gcm 46f1f0f5dd9be100d442af5991848fffb6c20a9d53ce91af1dda3f8ba1036e5aa68885b1873e46710c 097d10049a8e13813cae3b4b4a4be8a6 true\n",
+            "aes128 dcb124df6c981f78d5bbc2e9481c4afdc898cecc5396784c9f3b134ba97613e38ba89d02c969c0c728cbeb1f85d5b12c  true\n",
+            "AES192 7e0508d97f00d549f71a4131412b96a402fa1263785f5e94ae2a9028e005dcb6fba0b704b5370db68f48547bc881b73b  true\n",
+            "aes256 617f73912304d7f9d29ae783a6e86ba2640f75c4f7b555aa0fc2b519fa7cbb004343fa9d712f1ce1e599d27fbe81029d  true\n",
+            "id-aes128-GCM c3da1e303abeecca7e413c61be2198505b571846fa19240d2c68afa6fac8368a37656904d7c47c70a7 8dc353863246a725468b3dd42261f007 true",
+        )
+    );
+}
+
+#[test]
+fn cipher_parameters_and_changed_tags_are_refused_as_in_node() {
+    let output = eval_console(
+        r#"
+        const crypto = require('crypto');
+        const shown = (run) => { try { run(); console.log('no error'); } catch (error) { console.log(error.name, error.code, error.message); } };
+        shown(() => crypto.createCipheriv('aes-512-cbc', Buffer.alloc(64), Buffer.alloc(16)));
+        shown(() => crypto.createCipheriv('aes-128-cbc', Buffer.alloc(32), Buffer.alloc(16)));
+        shown(() => crypto.createCipheriv('aes-256-ctr', Buffer.alloc(16), Buffer.alloc(16)));
+        shown(() => crypto.createDecipheriv('aes-192-gcm', Buffer.alloc(32), Buffer.alloc(12)));
+        shown(() => crypto.createCipheriv('aes-128-cbc', Buffer.alloc(16), Buffer.alloc(12)));
+        shown(() => crypto.createCipheriv('aes-192-gcm', Buffer.alloc(24), Buffer.alloc(0)));
+        for (const bits of [16, 24]) {
+          const name = `aes-${bits * 8}-gcm`;
+          const key = Buffer.alloc(bits, 7);
+          const iv = Buffer.alloc(12, 9);
+          const cipher = crypto.createCipheriv(name, key, iv);
+          const secret = Buffer.concat([cipher.update('payload'), cipher.final()]);
+          const tag = cipher.getAuthTag();
+          tag[15] ^= 1;
+          const decipher = crypto.createDecipheriv(name, key, iv);
+          decipher.setAuthTag(tag);
+          decipher.update(secret);
+          try { decipher.final(); console.log('accepted'); } catch (error) { console.log('refused'); }
+        }
+        "#,
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "Error ERR_CRYPTO_UNKNOWN_CIPHER Unknown cipher\n",
+            "RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length\n",
+            "RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length\n",
+            "RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length\n",
+            "TypeError ERR_CRYPTO_INVALID_IV Invalid initialization vector\n",
+            "TypeError ERR_CRYPTO_INVALID_IV Invalid initialization vector\n",
+            "refused\n",
+            "refused",
+        )
+    );
+}
+
+#[test]
+fn sha224_sha384_and_openssl_digest_names_match_node() {
+    let output = eval_console(
+        r#"
+        const crypto = require('crypto');
+        for (const name of ['sha224', 'SHA384', 'sha-384', 'RSA-SHA224', 'RSA-SHA256', 'rsa-md5']) {
+          console.log(name, crypto.createHash(name).update('attack at ').update('dawn').digest('hex'));
+        }
+        for (const name of ['sha224', 'sha384']) {
+          console.log(crypto.pbkdf2Sync('public-input', 'salt', 3, 60, name).toString('hex'));
+        }
+        for (const name of ['sha224', 'sha384']) {
+          console.log(crypto.createHmac(name, 'k'.repeat(200)).update('message').digest('hex'));
+        }
+        "#,
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "sha224 25533e5c526834a7db90bca92193464dfc74627125585b69f8c5fb37\n",
+            "SHA384 62a3ba26b1247ae8d3e0ec5759604688f0d33c528dc21ab52676685f1f006562d74cb75be8eac73857801db51e685f95\n",
+            "sha-384 62a3ba26b1247ae8d3e0ec5759604688f0d33c528dc21ab52676685f1f006562d74cb75be8eac73857801db51e685f95\n",
+            "RSA-SHA224 25533e5c526834a7db90bca92193464dfc74627125585b69f8c5fb37\n",
+            "RSA-SHA256 d502810c71aeb17e5ea1cbf930b46b87bb645a75df45f500230d061992aeb90a\n",
+            "rsa-md5 fa961e42a869e6e045cae5f9fd20cadc\n",
+            "4e16c2824efce36cc5261df197d015ee79070bc60e579fcd60e1dbda61ad0585963d7469fb5219196511a36884c895e76f75cac49cee77cc4c6e0885\n",
+            "c5b1ecf22afae297729bd684cb43a342375cabcc131c749e2b7ba71796538e294e4be9863b33472d3c9350094b4fdf9f4062761162526b696215ad65\n",
+            "092aaa7a140482d47e39e13c874c327735ad2c6651dc7ce86174444e\n",
+            "88ad23d17655fc698faa8ea2a7d868b941eaba84c622f1ffcc0cd2ea224e10cc99834446a734cb131eb14f05978e2150",
+        )
+    );
+}
+
 #[test]
 fn secret_inputs_remain_fail_closed_across_kdf_and_cipher_egress() {
     // bd-9vouw.19: each secret input (password, plaintext) is an entropy read;
@@ -834,10 +954,14 @@ fn metadata_constants_and_static_invalid_random_int_match_node() {
         console.log(crypto.constants.RSA_PKCS1_PADDING);
         console.log(crypto.getHashes().includes('sha256'), crypto.getHashes().includes('sha512'));
         console.log(crypto.getCiphers().includes('aes-256-cbc'), crypto.getCiphers().includes('aes-128-ctr'));
+        console.log(crypto.getHashes().includes('sha384'), crypto.getCiphers().includes('aes-256-ctr'));
         try { crypto.randomInt(5, 5); } catch (error) { console.log(error instanceof RangeError, error.code); }
         "#,
     );
-    assert_eq!(output, "1\ntrue true\ntrue true\ntrue ERR_OUT_OF_RANGE");
+    assert_eq!(
+        output,
+        "1\ntrue true\ntrue true\ntrue true\ntrue ERR_OUT_OF_RANGE"
+    );
 }
 
 #[test]

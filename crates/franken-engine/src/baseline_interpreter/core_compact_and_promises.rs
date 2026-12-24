@@ -8232,12 +8232,12 @@ impl InterpreterCore {
             ) => BuiltinFunctionKind::CryptoCipherFinal,
             (
                 CryptoObjectState::CipherActive {
-                    algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+                    mode: CryptoCipherMode::Gcm,
                     direction: CryptoCipherDirection::Encrypt,
                     ..
                 }
                 | CryptoObjectState::CipherFinalized {
-                    algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+                    mode: CryptoCipherMode::Gcm,
                     direction: CryptoCipherDirection::Encrypt,
                     ..
                 },
@@ -8245,12 +8245,12 @@ impl InterpreterCore {
             ) => BuiltinFunctionKind::CryptoGetAuthTag,
             (
                 CryptoObjectState::CipherActive {
-                    algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+                    mode: CryptoCipherMode::Gcm,
                     direction: CryptoCipherDirection::Decrypt,
                     ..
                 }
                 | CryptoObjectState::CipherFinalized {
-                    algorithm: CryptoCipherAlgorithm::Aes256Gcm,
+                    mode: CryptoCipherMode::Gcm,
                     direction: CryptoCipherDirection::Decrypt,
                     ..
                 },

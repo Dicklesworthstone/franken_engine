@@ -45,6 +45,7 @@ pub(crate) struct HmacPrfZeroized {
 pub(crate) enum PrfHash {
     Md5,
     Sha1,
+    Sha224,
     Sha256,
     Sha384,
     Sha512,
@@ -53,12 +54,13 @@ pub(crate) enum PrfHash {
 mod hashes {
     pub type Md5 = md5::Md5;
     pub type Sha1 = sha1::Sha1;
+    pub type Sha224 = sha2::Sha224;
     pub type Sha256 = sha2::Sha256;
     pub type Sha384 = sha2::Sha384;
     pub type Sha512 = sha2::Sha512;
 }
 
-use hashes::{Md5, Sha1, Sha256, Sha384, Sha512};
+use hashes::{Md5, Sha1, Sha224, Sha256, Sha384, Sha512};
 
 use digest::Digest;
 
@@ -68,6 +70,7 @@ use digest::Digest;
 enum H {
     Md5(Md5),
     Sha1(Sha1),
+    Sha224(Sha224),
     Sha256(Sha256),
     Sha384(Sha384),
     Sha512(Sha512),
@@ -78,6 +81,7 @@ impl H {
         match kind {
             PrfHash::Md5 => H::Md5(Md5::new()),
             PrfHash::Sha1 => H::Sha1(Sha1::new()),
+            PrfHash::Sha224 => H::Sha224(Sha224::new()),
             PrfHash::Sha256 => H::Sha256(Sha256::new()),
             PrfHash::Sha384 => H::Sha384(Sha384::new()),
             PrfHash::Sha512 => H::Sha512(Sha512::new()),
@@ -88,6 +92,7 @@ impl H {
         match &mut self {
             H::Md5(h) => h.update(data),
             H::Sha1(h) => h.update(data),
+            H::Sha224(h) => h.update(data),
             H::Sha256(h) => h.update(data),
             H::Sha384(h) => h.update(data),
             H::Sha512(h) => h.update(data),
@@ -99,6 +104,7 @@ impl H {
         match self {
             H::Md5(h) => h.update(data),
             H::Sha1(h) => h.update(data),
+            H::Sha224(h) => h.update(data),
             H::Sha256(h) => h.update(data),
             H::Sha384(h) => h.update(data),
             H::Sha512(h) => h.update(data),
@@ -109,6 +115,7 @@ impl H {
         match self {
             H::Md5(h) => out.copy_from_slice(&h.finalize()),
             H::Sha1(h) => out.copy_from_slice(&h.finalize()),
+            H::Sha224(h) => out.copy_from_slice(&h.finalize()),
             H::Sha256(h) => out.copy_from_slice(&h.finalize()),
             H::Sha384(h) => out.copy_from_slice(&h.finalize()),
             H::Sha512(h) => out.copy_from_slice(&h.finalize()),
@@ -119,6 +126,7 @@ impl H {
         match kind {
             PrfHash::Md5 => 16,
             PrfHash::Sha1 => 20,
+            PrfHash::Sha224 => 28,
             PrfHash::Sha256 => 32,
             PrfHash::Sha384 => 48,
             PrfHash::Sha512 => 64,
@@ -127,7 +135,7 @@ impl H {
 
     fn block_len(kind: PrfHash) -> usize {
         match kind {
-            PrfHash::Md5 | PrfHash::Sha1 | PrfHash::Sha256 => 64,
+            PrfHash::Md5 | PrfHash::Sha1 | PrfHash::Sha224 | PrfHash::Sha256 => 64,
             PrfHash::Sha384 | PrfHash::Sha512 => 128,
         }
     }
@@ -470,6 +478,7 @@ mod tests {
         match kind {
             PrfHash::Md5 => pbkdf2::pbkdf2_hmac::<Md5>(pw, salt, rounds, &mut theirs),
             PrfHash::Sha1 => pbkdf2::pbkdf2_hmac::<Sha1>(pw, salt, rounds, &mut theirs),
+            PrfHash::Sha224 => pbkdf2::pbkdf2_hmac::<Sha224>(pw, salt, rounds, &mut theirs),
             PrfHash::Sha256 => pbkdf2::pbkdf2_hmac::<Sha256>(pw, salt, rounds, &mut theirs),
             PrfHash::Sha384 => pbkdf2::pbkdf2_hmac::<Sha384>(pw, salt, rounds, &mut theirs),
             PrfHash::Sha512 => pbkdf2::pbkdf2_hmac::<Sha512>(pw, salt, rounds, &mut theirs),
@@ -488,6 +497,7 @@ mod tests {
         for kind in [
             PrfHash::Md5,
             PrfHash::Sha1,
+            PrfHash::Sha224,
             PrfHash::Sha256,
             PrfHash::Sha384,
             PrfHash::Sha512,

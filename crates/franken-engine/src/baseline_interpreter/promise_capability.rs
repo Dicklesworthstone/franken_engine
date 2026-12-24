@@ -688,7 +688,9 @@ impl InterpreterCore {
         let Some(array) = self.heap.get(array_id.0 as usize) else {
             return Ok(false);
         };
-        if !self.promise_combinator_metadata_is_public(*array_id)
+        // The label of an element goes with the element.
+        if self.own_stored_runtime_property_label(*array_id, &Self::generic_length_key())
+            != Label::Public
             || !array.is_array
             || array.is_null_prototype
             || array
@@ -910,6 +912,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let constructor = Self::promise_static_this(receiver, name)?;
         let iterable = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let observed = self.pending_hostcall_result_label.clone();
         let mut registration_label = self.join_arg_range_with_object_mutation_label(args)?;
         if let Some(exec_ctx) = self.active_execution_context_label() {
             registration_label = registration_label.join(exec_ctx);
@@ -930,6 +933,7 @@ impl InterpreterCore {
         let capability = if intrinsic {
             None
         } else {
+            self.raise_run_label(&registration_label)?;
             Some(self.new_promise_capability_record(
                 module,
                 constructor.clone(),
@@ -946,8 +950,11 @@ impl InterpreterCore {
             && self.fresh_array_resolution_is_inert()
             && self.promise_combinator_has_native_inputs(module, &constructor, &iterable)?
         {
+            self.replace_pending_hostcall_result_label(observed)?;
             return self.dispatch_promise_hostcall(capability_tag, args, Some(module));
         }
+        // The general algorithm runs code of the program between the inputs.
+        self.raise_run_label(&registration_label)?;
         let capability = match capability {
             Some(capability) => capability,
             None => self.new_promise_capability_record(

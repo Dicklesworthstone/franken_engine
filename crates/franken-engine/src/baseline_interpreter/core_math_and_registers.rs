@@ -4585,12 +4585,24 @@ impl InterpreterCore {
     }
 
     pub(super) fn estimate_promise_combinator_bytes(state: &PromiseCombinatorState) -> u64 {
-        match state {
-            PromiseCombinatorState::All(tracker) => tracker.estimated_memory_bytes(),
-            PromiseCombinatorState::AllSettled(tracker) => tracker.estimated_memory_bytes(),
+        let elements = match state {
+            PromiseCombinatorState::All(tracker, _) => tracker.estimated_memory_bytes(),
+            PromiseCombinatorState::AllSettled(tracker, _) => tracker.estimated_memory_bytes(),
             PromiseCombinatorState::Race(tracker) => tracker.estimated_memory_bytes(),
-            PromiseCombinatorState::Any(tracker) => tracker.estimated_memory_bytes(),
+            PromiseCombinatorState::Any(tracker, _) => tracker.estimated_memory_bytes(),
+        };
+        let labels = state.element_labels().map_or(0, |labels| {
+            Self::saturating_sum(labels.values().map(Self::element_label_bytes))
+        });
+        elements.saturating_add(labels)
+    }
+
+    /// What a combinator's tracker needs to keep the label of one element.
+    pub(super) fn element_label_bytes(label: &Label) -> u64 {
+        if *label == Label::Public {
+            return 0;
         }
+        MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_add(Self::estimate_label_bytes(label))
     }
 
     /// The combinator map's memory estimate: its running total

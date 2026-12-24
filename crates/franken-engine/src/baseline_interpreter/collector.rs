@@ -1053,28 +1053,22 @@ impl GcMarker {
     }
 
     fn combinator(&mut self, state: &PromiseCombinatorState) {
-        let result_promise = match state {
-            PromiseCombinatorState::All(tracker) => tracker.result_promise,
-            PromiseCombinatorState::AllSettled(tracker) => tracker.result_promise,
-            PromiseCombinatorState::Race(tracker) => tracker.result_promise,
-            PromiseCombinatorState::Any(tracker) => tracker.result_promise,
-        };
-        self.promise(result_promise.0);
+        self.promise(state.result_promise().0);
         match state {
-            PromiseCombinatorState::All(tracker) => {
+            PromiseCombinatorState::All(tracker, _) => {
                 tracker
                     .values
                     .values()
                     .for_each(|value| self.js_value(value));
             }
-            PromiseCombinatorState::AllSettled(tracker) => {
+            PromiseCombinatorState::AllSettled(tracker, _) => {
                 tracker
                     .outcomes
                     .values()
                     .for_each(|outcome| self.js_value(&outcome.value));
             }
             PromiseCombinatorState::Race(_) => {}
-            PromiseCombinatorState::Any(tracker) => {
+            PromiseCombinatorState::Any(tracker, _) => {
                 tracker
                     .errors
                     .values()

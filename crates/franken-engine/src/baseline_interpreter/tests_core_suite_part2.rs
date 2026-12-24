@@ -12282,11 +12282,9 @@ fn native_combinator_budget_failure_closes_labeled_dependents_bd_9vouw_295() {
     let result = core
         .dispatch_promise_combinator_inputs(
             PromiseCombinatorKind::All,
-            vec![
-                Value::Promise(first.0),
-                Value::Promise(second.0),
-                Value::Promise(second.0),
-            ],
+            [first, second, second]
+                .map(|input| (Value::Promise(input.0), Label::Public))
+                .to_vec(),
             Label::Internal,
         )
         .unwrap();
@@ -12301,7 +12299,17 @@ fn native_combinator_budget_failure_closes_labeled_dependents_bd_9vouw_295() {
     core.fulfill_promise(first, crate::object_model::JsValue::Int(1), secret.clone())
         .unwrap();
     core.drain_microtasks(None).unwrap();
-    assert_eq!(core.promise_store.get(result).unwrap().label, secret);
+    // The label waits with the element (bd-va58y). A failure below joins it.
+    assert_eq!(
+        core.promise_store.get(result).unwrap().label,
+        Label::Internal
+    );
+    let recorded: Vec<_> = core
+        .promise_combinators
+        .values()
+        .filter_map(PromiseCombinatorState::element_labels)
+        .collect();
+    assert_eq!(recorded, [&BTreeMap::from([(0, secret)])]);
     assert_eq!(
         core.promise_store.get(result).unwrap().state,
         crate::promise_model::PromiseState::Pending
@@ -12372,6 +12380,7 @@ fn native_combinator_terminal_payload_copy_requires_scratch_bd_9vouw_295() {
                 resolved_count: 1,
                 settled: true,
             },
+            BTreeMap::new(),
         ))
         .unwrap();
     let before = core.sync_estimated_memory_bytes().unwrap();

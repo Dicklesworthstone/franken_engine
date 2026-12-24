@@ -952,10 +952,13 @@ impl InterpreterCore {
             let reason = self.promise_value(&reason)?;
             self.reject_promise(promise, reason, reason_label)?;
         }
+        // The promise is new. What the start has read labels the elements, or
+        // has been counted.
+        let _ = self.take_pending_hostcall_result_label();
         Ok(Value::Promise(promise.0))
     }
 
-    fn with_array_from_async_control_context<T>(
+    pub(super) fn with_array_from_async_control_context<T>(
         &mut self,
         control_label: &Label,
         f: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
@@ -999,6 +1002,8 @@ impl InterpreterCore {
         )
     }
 
+    /// `label` belongs to something that decides which steps the call takes,
+    /// and so when its promise settles. That counts for the run.
     fn array_from_async_join_control_label(
         &mut self,
         holder: ObjectId,
@@ -1006,6 +1011,7 @@ impl InterpreterCore {
     ) -> Result<Label, InterpreterError> {
         let joined = self.array_from_async_control_label(holder).join(label);
         if joined != Label::Public {
+            self.raise_run_label(&joined)?;
             self.set_own_runtime_property_label(
                 holder,
                 &RuntimePropertyKey::String(JsString::from("__promise")),
@@ -1046,9 +1052,10 @@ impl InterpreterCore {
             got: "missing module context".to_string(),
         })?;
         let mut control_label = label.clone();
+        // How many elements there are. Their bytes have a label of their own.
         if let Value::Object(items_id) = &items {
-            if let Some(storage) = self.binary_storage_label_ref(*items_id) {
-                control_label = control_label.join(storage);
+            if let Some(size) = self.binary_size_label_ref(*items_id) {
+                control_label = control_label.join(size);
             }
         }
         self.clear_pending_hostcall_result_label();
@@ -1294,6 +1301,12 @@ impl InterpreterCore {
                 })?;
         let settled = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let label = self.join_arg_range_label(args)?;
+        // From here on the label goes with the value. A step runs functions
+        // that the call was given whatever the value holds, and the frame of
+        // the reaction would count its argument for each of them.
+        for offset in 0..args.count {
+            self.set_register_label(args.start + offset, Label::Public)?;
+        }
         self.json_charge_work()?;
         let awaiting = match self.array_from_async_slot(holder, "__await")? {
             Value::Int(code) => usize::try_from(code)
@@ -1315,6 +1328,7 @@ impl InterpreterCore {
             let _ = self.take_pending_hostcall_result_label();
             self.array_from_async_reject(holder, reason, reason_label)?;
         }
+        let _ = self.take_pending_hostcall_result_label();
         Ok(Value::Undefined)
     }
 
@@ -1336,6 +1350,7 @@ impl InterpreterCore {
                         got: settled.type_name().to_string(),
                     });
                 }
+                self.array_from_async_join_control_label(holder, label)?;
                 self.clear_pending_hostcall_result_label();
                 let done = self
                     .get_v(
@@ -1347,9 +1362,7 @@ impl InterpreterCore {
                 let done_obs = self
                     .take_pending_hostcall_result_label()
                     .unwrap_or(Label::Public);
-                let step_control =
-                    self.array_from_async_join_control_label(holder, &label.join(&done_obs))?;
-                self.raise_run_label(&step_control)?;
+                let step_control = self.array_from_async_join_control_label(holder, &done_obs)?;
                 if done {
                     return self.array_from_async_finish(module, holder, &step_control);
                 }
@@ -1383,7 +1396,10 @@ impl InterpreterCore {
                 self.array_from_async_set(holder, "__value", Value::Undefined)?;
                 let step_label = control_label.join(label);
                 if self.array_from_async_slot(holder, "__done")?.is_truthy() {
-                    return self.array_from_async_finish(module, holder, &step_label);
+                    // The value of the last step is not part of the list.
+                    return self.with_array_from_async_control_context(&control_label, |core| {
+                        core.array_from_async_finish(module, holder, &control_label)
+                    });
                 }
                 self.array_from_async_add(module, holder, value, &step_label)
             }
@@ -1411,23 +1427,14 @@ impl InterpreterCore {
                         core.array_from_async_next_element(module, holder, &control_label)
                     });
                 }
-                let this_arg = self.array_from_async_slot(holder, "__this")?;
-                let k = self.array_from_async_slot(holder, "__k")?;
-                let arg_label = (elem_label != Label::Public).then_some(elem_label.clone());
-                let (mapped, mapped_label) = self.invoke_inline_method_call_with_argument_label(
-                    Some(module),
-                    mapper,
-                    this_arg,
-                    vec![settled, k],
-                    arg_label,
-                )?;
-                let out_label = elem_label.join(&mapped_label);
+                let (mapped, mapped_label) =
+                    self.array_from_async_map(module, holder, mapper, settled, elem_label)?;
                 self.array_from_async_await(
                     module,
                     holder,
                     mapped,
                     FromAsyncAwait::MappedElement,
-                    &out_label,
+                    &mapped_label,
                 )
             }
             FromAsyncAwait::MappedElement => {
@@ -1511,28 +1518,43 @@ impl InterpreterCore {
                 core.array_from_async_request_next(module, holder, &control_label)
             });
         }
+        match self.array_from_async_map(module, holder, mapper, value, elem_label) {
+            Ok((mapped, mapped_label)) => self.array_from_async_await(
+                module,
+                holder,
+                mapped,
+                FromAsyncAwait::Mapped,
+                &mapped_label,
+            ),
+            Err(error) => self.array_from_async_close(module, holder, error, &control_label),
+        }
+    }
+
+    /// What the mapper returns for an element, and its label. The mapper runs
+    /// for every element, whatever the element holds.
+    fn array_from_async_map(
+        &mut self,
+        module: &Ir3Module,
+        holder: ObjectId,
+        mapper: Value,
+        value: Value,
+        label: Label,
+    ) -> Result<(Value, Label), InterpreterError> {
         let this_arg = self.array_from_async_slot(holder, "__this")?;
         let k = self.array_from_async_slot(holder, "__k")?;
-        let arg_label = (elem_label != Label::Public).then_some(elem_label.clone());
-        match self.invoke_inline_method_call_with_argument_label(
+        let control_label = self.array_from_async_control_label(holder);
+        let (mapped, mapped_label) = self.invoke_callback_with_labels(
             Some(module),
             mapper,
             this_arg,
             vec![value, k],
-            arg_label,
-        ) {
-            Ok((mapped, mapped_label)) => {
-                let out_label = elem_label.join(&mapped_label);
-                self.array_from_async_await(
-                    module,
-                    holder,
-                    mapped,
-                    FromAsyncAwait::Mapped,
-                    &out_label,
-                )
-            }
-            Err(error) => self.array_from_async_close(module, holder, error, &elem_label),
-        }
+            IsolatedCallLabels {
+                receiver: control_label.clone(),
+                arguments: IsolatedArgumentLabels::Exact(vec![label, control_label.clone()]),
+            },
+            CallbackResult::Settles,
+        )?;
+        Ok((mapped, control_label.join(&mapped_label)))
     }
 
     /// The next iterator step: Await(Call(next, iterator)) for an async
@@ -1662,6 +1684,10 @@ impl InterpreterCore {
         awaiting: FromAsyncAwait,
         label: &Label,
     ) -> Result<(), InterpreterError> {
+        // Which promise or thenable it waits for decides when it goes on.
+        if *label != Label::Public && self.may_settle_later(&value) {
+            self.raise_run_label(label)?;
+        }
         let awaited = match value {
             Value::Promise(handle) => crate::promise_model::PromiseHandle(handle),
             other => {

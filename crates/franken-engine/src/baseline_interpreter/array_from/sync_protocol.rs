@@ -77,14 +77,18 @@ impl InterpreterCore {
         method: Value,
         iterator: Value,
     ) -> Result<Value, InterpreterError> {
+        // What the iterator reads is not an observation of this step: it
+        // labels what the iterator returns.
         let label = self.json_parse_context_label()?;
-        let (value, observed) = self.invoke_inline_method_call_with_argument_label(
-            Some(module),
-            method,
-            iterator,
-            Vec::new(),
-            Some(label),
-        )?;
+        let (value, observed) = self.with_array_from_async_control_context(&label, |core| {
+            core.invoke_inline_method_call_with_argument_label(
+                Some(module),
+                method,
+                iterator,
+                Vec::new(),
+                (label != Label::Public).then(|| label.clone()),
+            )
+        })?;
         self.json_observe_label(observed)?;
         self.observe_scoped_callback_result()?;
         Ok(value)
@@ -113,6 +117,9 @@ impl InterpreterCore {
                 let done = core
                     .async_from_sync_get(module, &result, "done")?
                     .is_truthy();
+                // Whether there is another step. The value has its own label.
+                let decided = core.json_parse_context_label()?;
+                core.raise_run_label(&decided)?;
                 let value = core.async_from_sync_get(module, &result, "value")?;
                 core.array_from_async_set(holder, "__done", Value::Bool(done))?;
                 Ok(value)

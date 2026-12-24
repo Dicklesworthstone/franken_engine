@@ -447,7 +447,7 @@ impl InterpreterCore {
                     // (bd-9vouw.351). Awaiting the result again took one more
                     // job than Node, and `return;` two.
                     self.complete_async_generator_activation(id);
-                    return self.settle_async_generator_request(id, Ok(value), true, result_label);
+                    return self.fulfill_async_generator_request(id, value, true, result_label);
                 }
                 self.await_async_generator_value(id, AwaitKind::Yield, value, result_label)
             }
@@ -511,6 +511,10 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         let outcome = (|| {
             self.check_async_generator_cancellation(id)?;
+            // Which promise or thenable it waits for decides when it goes on.
+            if label != Label::Public && self.may_settle_later(&value) {
+                self.raise_run_label(&label)?;
+            }
             // Await argument conversion is observable. In particular, a completed
             // generator's .return(thenable) must not let a reentrant .next() drain
             // the still-active return request while its then getter is executing.
@@ -921,7 +925,7 @@ impl InterpreterCore {
                     label,
                 )?,
                 (AwaitKind::Yield, Ok(value)) => {
-                    self.settle_async_generator_request(id, Ok(value), false, label)?
+                    self.fulfill_async_generator_request(id, value, false, label)?
                 }
                 (AwaitKind::ReturnResult, result) => {
                     self.complete_async_generator_activation(id);
@@ -936,11 +940,35 @@ impl InterpreterCore {
         outcome
     }
 
+    /// The body has yielded or returned `value` itself. Only the value has its
+    /// label: that the body got there, and with it `done`, counts for the run
+    /// where the body branches.
+    fn fulfill_async_generator_request(
+        &mut self,
+        id: u32,
+        value: Value,
+        done: bool,
+        value_label: Label,
+    ) -> Result<(), InterpreterError> {
+        self.settle_async_generator_step(id, Ok(value), done, value_label, Label::Public)
+    }
+
     fn settle_async_generator_request(
         &mut self,
         id: u32,
         result: Result<Value, Value>,
         done: bool,
+        label: Label,
+    ) -> Result<(), InterpreterError> {
+        self.settle_async_generator_step(id, result, done, label.clone(), label)
+    }
+
+    fn settle_async_generator_step(
+        &mut self,
+        id: u32,
+        result: Result<Value, Value>,
+        done: bool,
+        value_label: Label,
         label: Label,
     ) -> Result<(), InterpreterError> {
         self.check_async_generator_cancellation(id)?;
@@ -956,7 +984,15 @@ impl InterpreterCore {
         let label = self.join_owned_label_with_temporary_budget(label, &request.label)?;
         match result {
             Ok(value) => {
-                let result = self.async_generator_result_object(value, done, &label)?;
+                let result = if value_label == label {
+                    self.async_generator_result_object(value, done, &label)?
+                } else {
+                    let object = self.create_iterator_result_object(value, &value_label, done)?;
+                    if label != Label::Public {
+                        self.join_direct_object_mutation_label(object, &label)?;
+                    }
+                    Value::Object(object)
+                };
                 self.fulfill_promise(promise, Self::value_to_js_value(&result), label)?;
             }
             Err(reason) => {

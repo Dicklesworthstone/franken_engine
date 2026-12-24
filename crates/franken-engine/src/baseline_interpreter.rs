@@ -19545,19 +19545,47 @@ struct ArgumentOverflow {
 
 #[derive(Debug, Clone)]
 enum PromiseCombinatorState {
-    All(crate::promise_model::PromiseAllTracker),
-    AllSettled(crate::promise_model::PromiseAllSettledTracker),
+    All(crate::promise_model::PromiseAllTracker, ElementLabels),
+    AllSettled(
+        crate::promise_model::PromiseAllSettledTracker,
+        ElementLabels,
+    ),
     Race(crate::promise_model::PromiseRaceTracker),
-    Any(crate::promise_model::PromiseAnyTracker),
+    Any(crate::promise_model::PromiseAnyTracker, ElementLabels),
 }
+
+/// Labels of the recorded elements that have one other than public. The list
+/// a combinator settles with takes them over element by element.
+type ElementLabels = BTreeMap<u32, Label>;
 
 impl PromiseCombinatorState {
     fn result_promise(&self) -> crate::promise_model::PromiseHandle {
         match self {
-            Self::All(tracker) => tracker.result_promise,
-            Self::AllSettled(tracker) => tracker.result_promise,
+            Self::All(tracker, _) => tracker.result_promise,
+            Self::AllSettled(tracker, _) => tracker.result_promise,
             Self::Race(tracker) => tracker.result_promise,
-            Self::Any(tracker) => tracker.result_promise,
+            Self::Any(tracker, _) => tracker.result_promise,
+        }
+    }
+
+    fn element_labels(&self) -> Option<&ElementLabels> {
+        match self {
+            Self::All(_, labels) | Self::AllSettled(_, labels) | Self::Any(_, labels) => {
+                Some(labels)
+            }
+            Self::Race(_) => None,
+        }
+    }
+
+    /// Whether an input that settles this way becomes an element of a list.
+    /// Any other settles the result itself.
+    fn records_element(&self, kind: crate::promise_model::ReactionKind) -> bool {
+        let rejected = kind == crate::promise_model::ReactionKind::Reject;
+        match self {
+            Self::All(..) => !rejected,
+            Self::AllSettled(..) => true,
+            Self::Race(_) => false,
+            Self::Any(..) => rejected,
         }
     }
 
@@ -19573,7 +19601,7 @@ impl PromiseCombinatorState {
             .saturating_add(crate::promise_model::estimate_js_value_memory_bytes(value));
         let rejected = kind == crate::promise_model::ReactionKind::Reject;
         match self {
-            Self::All(tracker) if !tracker.settled && index < tracker.total => {
+            Self::All(tracker, _) if !tracker.settled && index < tracker.total => {
                 if rejected {
                     Some(0)
                 } else if !tracker.values.contains_key(&index) {
@@ -19582,7 +19610,7 @@ impl PromiseCombinatorState {
                     None
                 }
             }
-            Self::AllSettled(tracker)
+            Self::AllSettled(tracker, _)
                 if index < tracker.total && !tracker.outcomes.contains_key(&index) =>
             {
                 let status = if rejected { "rejected" } else { "fulfilled" };
@@ -19593,7 +19621,7 @@ impl PromiseCombinatorState {
                 )
             }
             Self::Race(tracker) if !tracker.settled => Some(0),
-            Self::Any(tracker) if !tracker.settled && index < tracker.total => {
+            Self::Any(tracker, _) if !tracker.settled && index < tracker.total => {
                 if !rejected {
                     Some(0)
                 } else if !tracker.errors.contains_key(&index) {

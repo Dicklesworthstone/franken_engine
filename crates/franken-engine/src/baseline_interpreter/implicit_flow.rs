@@ -661,7 +661,9 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
             // given ones; it reads nothing in them. What a source or descriptor
             // holds is counted where it is read (`raise_for_definition`,
             // `copy_data_property_write`).
-            "builtin:Proxy"
+            // `Array.fromAsync` counts by itself what decides how it goes on.
+            "builtin:ArrayFromAsync"
+            | "builtin:Proxy"
             | "builtin:ProxyRevocable"
             | "builtin:WeakRef"
             | "builtin:ObjectAssign"
@@ -733,6 +735,12 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
             BuiltinUse::Checked
         }
         K::PromiseResolve | K::PromiseReject => BuiltinUse::Settles,
+        // Every input keeps its own label. `dispatch_promise_combinator`
+        // counts those that decide when the result settles, and
+        // `promise_combinator_call` all of them if it runs code between them.
+        K::PromiseAll | K::PromiseAllSettled | K::PromiseRace | K::PromiseAny => {
+            BuiltinUse::Stores(1)
+        }
         K::RegExpTest | K::RegExpPrototypeExec => BuiltinUse::Matches,
         K::StringMatch => BuiltinUse::Searches,
         // The request keeps the label of its body and is checked when sent.
@@ -755,6 +763,9 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         },
         // It moves on by one, whatever it returns.
         K::IteratorNext => BuiltinUse::Stores(0),
+        // The next step of the call. As `builtin:ArrayFromAsync`, it counts by
+        // itself what decides how it goes on.
+        K::ArrayFromAsyncFulfilled | K::ArrayFromAsyncRejected => BuiltinUse::Stores(0),
         K::IntlMethod if &*builtin.module_specifier == "Segments.next" => BuiltinUse::Stores(0),
         // The bytes of a buffer share one label, and so do the parameters of
         // a query: every write joins it, every read reports it.
@@ -1697,7 +1708,7 @@ impl InterpreterCore {
 
     /// Whether settling a promise with this value takes extra steps: it is a
     /// promise, or an object with a `then` to call. Reads no guest code.
-    fn may_settle_later(&self, value: &Value) -> bool {
+    pub(super) fn may_settle_later(&self, value: &Value) -> bool {
         let Value::Object(id) = value else {
             return value.is_object_like();
         };
@@ -1879,13 +1890,13 @@ impl InterpreterCore {
         // emitter and event name when `emit` was called.
         let found_inside = match self.running(module)? {
             Running::Guest => return Ok(()),
-            _ if result == CallbackResult::Copied => false,
             Running::Builtin(builtin) if builtin.kind == BuiltinFunctionKind::EmitterEmit => {
                 return match self.pending_hostcall_result_label.clone() {
                     Some(observed) => self.raise_run_label(&observed),
                     None => Ok(()),
                 };
             }
+            _ if result == CallbackResult::Copied => false,
             Running::Unknown => false,
             Running::Builtin(_) => !self.is_direct_argument(module, entered)?,
             Running::HostCall(_) => !self.is_direct_argument(module, entered)?,
@@ -1995,6 +2006,11 @@ impl InterpreterCore {
             if !self.steps_report_labels(builtin, *handle) {
                 return Ok(None);
             }
+            let chosen = self.higher_registers(None, [Some(callee), receiver])?;
+            return Ok(Some(chosen.cloned().unwrap_or(Label::Public)));
+        }
+        if builtin.kind == BuiltinFunctionKind::IteratorNext {
+            // A new object. What the iterator reported is on its properties.
             let chosen = self.higher_registers(None, [Some(callee), receiver])?;
             return Ok(Some(chosen.cloned().unwrap_or(Label::Public)));
         }

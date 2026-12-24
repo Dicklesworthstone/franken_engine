@@ -13541,26 +13541,42 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
-    ) -> Result<Vec<Value>, InterpreterError> {
+    ) -> Result<Vec<(Value, Label)>, InterpreterError> {
         if args.count == 0 {
             return Ok(Vec::new());
         }
-        let first = self.read_reg(args.start)?;
-        if args.count == 1 {
-            return self.promise_combinator_iterable_values(module, first);
+        // Only the first argument counts: `Promise.all([1, 2], 3)` resolved
+        // to `[[1, 2], 3]`.
+        let iterable = self.read_reg(args.start)?;
+        if let Value::Object(array_id) = iterable
+            && self
+                .heap
+                .get(array_id.0 as usize)
+                .is_some_and(|object| object.is_array)
+            && !self.array_from_has_explicit_iterator(array_id)?
+        {
+            let values = self.array_like_values(array_id)?;
+            return Ok(values
+                .into_iter()
+                .enumerate()
+                .map(|(index, value)| (value, self.array_element_label(array_id, index)))
+                .collect());
         }
-        let mut values = Vec::with_capacity(args.count as usize);
-        for i in 0..args.count {
-            let reg = args
-                .start
-                .checked_add(i)
-                .ok_or(InterpreterError::RegisterOutOfBounds {
-                    register: args.start,
-                    max: self.config.max_registers,
-                })?;
-            values.push(self.read_reg(reg)?);
-        }
-        Ok(values)
+        let iterator = self.init_for_of_iterator(module, iterable)?;
+        let before = self.take_pending_hostcall_result_label();
+        let mut inputs = Vec::new();
+        let outcome = loop {
+            match self.advance_for_of_iterator(module, iterator.clone()) {
+                Ok(Some(value)) => {
+                    let label = self.take_pending_hostcall_result_label();
+                    inputs.push((value, label.unwrap_or(Label::Public)));
+                }
+                Ok(None) => break Ok(inputs),
+                Err(error) => break Err(error),
+            }
+        };
+        self.join_into_pending_hostcall_result_label(before)?;
+        outcome
     }
 
     /// IterableToList of a Promise combinator's argument (ES2020 25.6.4.1
@@ -13891,14 +13907,14 @@ impl InterpreterCore {
         index: u32,
     ) -> Option<(&crate::object_model::JsValue, Option<&str>)> {
         match self.promise_combinators.get(&combinator_id)? {
-            PromiseCombinatorState::All(tracker) => {
+            PromiseCombinatorState::All(tracker, _) => {
                 tracker.values.get(&index).map(|value| (value, None))
             }
-            PromiseCombinatorState::AllSettled(tracker) => tracker
+            PromiseCombinatorState::AllSettled(tracker, _) => tracker
                 .outcomes
                 .get(&index)
                 .map(|outcome| (&outcome.value, Some(outcome.status.as_str()))),
-            PromiseCombinatorState::Any(tracker) => {
+            PromiseCombinatorState::Any(tracker, _) => {
                 tracker.errors.get(&index).map(|value| (value, None))
             }
             PromiseCombinatorState::Race(_) => None,
@@ -13914,9 +13930,9 @@ impl InterpreterCore {
         combinator_id: u64,
     ) -> Result<crate::object_model::JsValue, InterpreterError> {
         let (total, aggregate_error) = match self.promise_combinators.get(&combinator_id) {
-            Some(PromiseCombinatorState::All(tracker)) => (tracker.total, false),
-            Some(PromiseCombinatorState::AllSettled(tracker)) => (tracker.total, false),
-            Some(PromiseCombinatorState::Any(tracker)) => (tracker.total, true),
+            Some(PromiseCombinatorState::All(tracker, _)) => (tracker.total, false),
+            Some(PromiseCombinatorState::AllSettled(tracker, _)) => (tracker.total, false),
+            Some(PromiseCombinatorState::Any(tracker, _)) => (tracker.total, true),
             _ => {
                 return Err(InterpreterError::InternalError {
                     details: "missing completed native combinator tracker".to_string(),
@@ -13940,29 +13956,43 @@ impl InterpreterCore {
             let index_digits = u64::from(index.checked_ilog10().unwrap_or(0) + 1);
             let key_bytes = MEMORY_ESTIMATE_STRING_BASE_BYTES.saturating_add(index_digits.max(6));
             let status_bytes = status.map_or(0, Self::estimate_string_bytes);
+            let label = self
+                .promise_combinators
+                .get(&combinator_id)
+                .and_then(PromiseCombinatorState::element_labels)
+                .and_then(|labels| labels.get(&index));
+            let label_bytes = label.map_or(0, Self::estimate_label_bytes);
+            let label = label.cloned();
             self.with_promise_temporary_bytes(
                 value_bytes
                     .saturating_add(key_bytes)
-                    .saturating_add(status_bytes),
+                    .saturating_add(status_bytes)
+                    .saturating_add(label_bytes),
                 |core| {
                     let (value, status) = core
                         .native_combinator_element(combinator_id, index)
                         .expect("native construction invokes no guest code");
                     let value = core.js_value_to_value(value);
                     let status = status.map(|status| (Value::str(status), status == "fulfilled"));
-                    let element = if let Some((status, fulfilled)) = status {
+                    // The label goes with the value itself. The list, and
+                    // the entry `allSettled` makes, are new objects.
+                    let (holder, key) = if let Some((status, fulfilled)) = status {
                         let entry = core.alloc_object_with_prototype(None)?;
                         core.set_object_property(entry, "status".to_string(), status)?;
-                        core.set_object_property(
-                            entry,
-                            if fulfilled { "value" } else { "reason" }.to_string(),
-                            value,
-                        )?;
-                        Value::Object(entry)
+                        let key = if fulfilled { "value" } else { "reason" };
+                        core.set_object_property(entry, key.to_string(), value)?;
+                        core.set_object_property(array, index.to_string(), Value::Object(entry))?;
+                        (entry, key.to_string())
                     } else {
-                        value
+                        core.set_object_property(array, index.to_string(), value)?;
+                        (array, index.to_string())
                     };
-                    core.set_object_property(array, index.to_string(), element)
+                    if let Some(label) = &label {
+                        let key = RuntimePropertyKey::String(JsString::from(key));
+                        core.set_own_runtime_property_label(holder, &key, label)?;
+                        core.join_object_mutation_label(holder, label)?;
+                    }
+                    Ok(())
                 },
             )?;
         }
@@ -14152,6 +14182,13 @@ impl InterpreterCore {
         let Some(entry_bytes) = state.observation_memory_growth(index, kind, value) else {
             return Ok(None);
         };
+        if state.records_element(kind) {
+            // The label stays with the element. When the inputs settle, and
+            // so when the result does, is not up to what is in them.
+            let growth = entry_bytes.saturating_add(Self::element_label_bytes(label));
+            self.apply_memory_component_delta(0, growth)?;
+            return Ok(Some(growth));
+        }
         let result_promise = state.result_promise();
         let previous_store_bytes = self.promise_store.estimated_memory_bytes();
         let next_store_bytes = self
@@ -14178,6 +14215,17 @@ impl InterpreterCore {
         result_promise: crate::promise_model::PromiseHandle,
         job_label: &Label,
     ) {
+        let recorded = self
+            .promise_combinators
+            .values()
+            .filter(|state| state.result_promise() == result_promise)
+            .filter_map(PromiseCombinatorState::element_labels)
+            .flat_map(BTreeMap::values)
+            .max_by_key(|label| label.level());
+        let job_label = match recorded {
+            Some(label) if label.level() > job_label.level() => label,
+            _ => job_label,
+        };
         let label = self
             .promise_store
             .get(result_promise)
@@ -14539,13 +14587,15 @@ impl InterpreterCore {
         if let Some(state) = self.promise_combinators.get_mut(&combinator_id) {
             self.promise_combinators_bytes = self.promise_combinators_bytes.saturating_add(growth);
             match state {
-                PromiseCombinatorState::All(tracker) => {
+                PromiseCombinatorState::All(tracker, labels) => {
+                    Self::keep_element_label(labels, index, label);
                     if tracker.record_fulfillment(index, value.clone()) {
                         tracker.mark_settled();
                         resolution = Some((tracker.result_promise, true));
                     }
                 }
-                PromiseCombinatorState::AllSettled(tracker) => {
+                PromiseCombinatorState::AllSettled(tracker, labels) => {
+                    Self::keep_element_label(labels, index, label);
                     if tracker.record_fulfillment(index, value.clone()) {
                         resolution = Some((tracker.result_promise, true));
                     }
@@ -14555,7 +14605,7 @@ impl InterpreterCore {
                         resolution = Some((tracker.result_promise, false));
                     }
                 }
-                PromiseCombinatorState::Any(tracker) => {
+                PromiseCombinatorState::Any(tracker, _) => {
                     tracker.mark_settled();
                     resolution = Some((tracker.result_promise, false));
                 }
@@ -14596,6 +14646,12 @@ impl InterpreterCore {
         Ok(())
     }
 
+    fn keep_element_label(labels: &mut ElementLabels, index: u32, label: &Label) {
+        if *label != Label::Public {
+            labels.insert(index, label.clone());
+        }
+    }
+
     pub(super) fn update_combinator_rejection(
         &mut self,
         module: Option<&Ir3Module>,
@@ -14619,11 +14675,12 @@ impl InterpreterCore {
             // The record grows the tracker by exactly the admitted `growth`.
             self.promise_combinators_bytes = self.promise_combinators_bytes.saturating_add(growth);
             match state {
-                PromiseCombinatorState::All(tracker) => {
+                PromiseCombinatorState::All(tracker, _) => {
                     tracker.mark_settled();
                     resolution = Some((tracker.result_promise, false, false));
                 }
-                PromiseCombinatorState::AllSettled(tracker) => {
+                PromiseCombinatorState::AllSettled(tracker, labels) => {
+                    Self::keep_element_label(labels, index, label);
                     if tracker.record_rejection(index, reason.clone()) {
                         resolution = Some((tracker.result_promise, true, true));
                     }
@@ -14633,7 +14690,8 @@ impl InterpreterCore {
                         resolution = Some((tracker.result_promise, false, false));
                     }
                 }
-                PromiseCombinatorState::Any(tracker) => {
+                PromiseCombinatorState::Any(tracker, labels) => {
+                    Self::keep_element_label(labels, index, label);
                     if tracker.record_rejection(index, reason.clone()) {
                         tracker.mark_settled();
                         resolution = Some((tracker.result_promise, true, false));
@@ -14686,27 +14744,43 @@ impl InterpreterCore {
         args: RegRange,
         module: Option<&Ir3Module>,
     ) -> Result<Value, InterpreterError> {
-        let label = self.join_arg_range_with_object_mutation_label(args)?.join(
-            self.pending_hostcall_result_label
-                .as_ref()
-                .unwrap_or(&Label::Public),
-        );
+        // Which list was given. Every input has a label of its own.
+        let label = self
+            .join_arg_range_label(RegRange {
+                count: args.count.min(1),
+                ..args
+            })?
+            .join(&self.clone_active_execution_context_label()?)
+            .join(
+                self.pending_hostcall_result_label
+                    .as_ref()
+                    .unwrap_or(&Label::Public),
+            );
         let mut inputs = match self.collect_promise_combinator_inputs(module, args) {
             Ok(inputs) => inputs,
-            Err(error) => return self.reject_promise_combinator_input(error, label),
+            Err(error) => {
+                let held = self.join_arg_range_with_object_mutation_label(args)?;
+                return self.reject_promise_combinator_input(error, label.join(&held));
+            }
         };
+        // Which promise or thenable it waits for decides when it settles.
+        for (input, chosen) in &inputs {
+            if *chosen != Label::Public && self.may_settle_later(input) {
+                self.raise_run_label(chosen)?;
+            }
+        }
         // Each element goes through PromiseResolve (ES2020 25.6.4.1.1 step
         // 8.i, Promise.resolve): a thenable becomes a promise that adopts it
         // (bd-9vouw.174). This runs before the rollback snapshot below: a
         // `then` getter is guest code whose effects stay.
-        for input in &mut inputs {
+        for (input, chosen) in &mut inputs {
             if matches!(input, Value::Object(_)) {
                 let handle = self.create_promise()?;
                 let element = std::mem::replace(input, Value::Promise(handle.0));
-                self.resolve_promise_with_value(module, handle, element, label.clone())?;
+                self.resolve_promise_with_value(module, handle, element, label.join(chosen))?;
             }
         }
-        for input in &inputs {
+        for (input, _) in &inputs {
             if let Value::Promise(handle) = input {
                 // The combinator observes every input's rejection, as the
                 // spec's `then` on each input would, including inputs after
@@ -14762,7 +14836,7 @@ impl InterpreterCore {
     pub(super) fn dispatch_promise_combinator_inputs(
         &mut self,
         kind: PromiseCombinatorKind,
-        inputs: Vec<Value>,
+        inputs: Vec<(Value, Label)>,
         label: Label,
     ) -> Result<Value, InterpreterError> {
         let total = inputs.len() as u32;
@@ -14788,21 +14862,23 @@ impl InterpreterCore {
 
         let state = match kind {
             PromiseCombinatorKind::All => {
-                PromiseCombinatorState::All(crate::promise_model::PromiseAllTracker {
+                let tracker = crate::promise_model::PromiseAllTracker {
                     result_promise,
                     values: BTreeMap::new(),
                     total,
                     resolved_count: 0,
                     settled: false,
-                })
+                };
+                PromiseCombinatorState::All(tracker, ElementLabels::new())
             }
             PromiseCombinatorKind::AllSettled => {
-                PromiseCombinatorState::AllSettled(crate::promise_model::PromiseAllSettledTracker {
+                let tracker = crate::promise_model::PromiseAllSettledTracker {
                     result_promise,
                     outcomes: BTreeMap::new(),
                     total,
                     settled_count: 0,
-                })
+                };
+                PromiseCombinatorState::AllSettled(tracker, ElementLabels::new())
             }
             PromiseCombinatorKind::Race => {
                 PromiseCombinatorState::Race(crate::promise_model::PromiseRaceTracker {
@@ -14811,20 +14887,22 @@ impl InterpreterCore {
                 })
             }
             PromiseCombinatorKind::Any => {
-                PromiseCombinatorState::Any(crate::promise_model::PromiseAnyTracker {
+                let tracker = crate::promise_model::PromiseAnyTracker {
                     result_promise,
                     errors: BTreeMap::new(),
                     total,
                     rejected_count: 0,
                     settled: false,
-                })
+                };
+                PromiseCombinatorState::Any(tracker, ElementLabels::new())
             }
         };
 
         let combinator_id = self.register_combinator(state)?;
 
-        for (index, input) in inputs.into_iter().enumerate() {
+        for (index, (input, own)) in inputs.into_iter().enumerate() {
             let index = index as u32;
+            let label = label.join(&own);
             match input {
                 Value::Promise(handle) => {
                     let promise_handle = crate::promise_model::PromiseHandle(handle);
@@ -14835,7 +14913,7 @@ impl InterpreterCore {
                             combinator_id,
                             index,
                         },
-                        label.clone(),
+                        label,
                     )?;
                 }
                 other => {
@@ -14849,7 +14927,7 @@ impl InterpreterCore {
                             kind: crate::promise_model::ReactionKind::Fulfill,
                             argument: js_val,
                             result_promise,
-                            label: label.clone(),
+                            label,
                         },
                     )?;
                 }

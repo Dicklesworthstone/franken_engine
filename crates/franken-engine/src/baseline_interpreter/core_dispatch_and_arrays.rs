@@ -1045,9 +1045,28 @@ impl InterpreterCore {
                         ));
                     }
                 };
-                let next_value =
-                    self.advance_for_of_iterator(Some(module), Value::Iterator(iterator_handle))?;
-                self.alloc_iterator_result_object(next_value)
+                let before = self.take_pending_hostcall_result_label();
+                let step =
+                    self.advance_for_of_iterator(Some(module), Value::Iterator(iterator_handle));
+                let next_value = match step {
+                    Ok(next_value) => next_value,
+                    Err(error) => {
+                        self.join_into_pending_hostcall_result_label(before)?;
+                        return Err(error);
+                    }
+                };
+                // What the step reported belongs to the value it found, or to
+                // `done` if it found none.
+                let observed = self
+                    .take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public);
+                self.join_into_pending_hostcall_result_label(before)?;
+                let (value_label, done_label) = if next_value.is_some() {
+                    (observed, Label::Public)
+                } else {
+                    (Label::Public, observed)
+                };
+                self.alloc_iterator_result_object_with_label(next_value, &value_label, &done_label)
             }
             BuiltinFunctionKind::IteratorSelf => {
                 let iterator_handle =
@@ -11203,14 +11222,8 @@ impl InterpreterCore {
                         let Some(state) = combinators.remove(&entry.combinator_id) else {
                             continue;
                         };
-                        let result_promise = match &state {
-                            PromiseCombinatorState::All(tracker) => tracker.result_promise,
-                            PromiseCombinatorState::AllSettled(tracker) => tracker.result_promise,
-                            PromiseCombinatorState::Race(tracker) => tracker.result_promise,
-                            PromiseCombinatorState::Any(tracker) => tracker.result_promise,
-                        };
                         let _ = promise_store.extend_terminal_rejection_without_jobs(
-                            result_promise,
+                            state.result_promise(),
                             label,
                             terminal_epoch,
                         );

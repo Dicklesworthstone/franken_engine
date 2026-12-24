@@ -1824,10 +1824,25 @@ fn assert_still_sends(programs: &[&str]) {
 
 /// The same with `prologue`, which selects the kind of program.
 fn assert_sends_after(prologue: &str, programs: &[&str]) {
+    let bodies: Vec<String> = programs
+        .iter()
+        .map(|program| format!("{program} send('ok');"))
+        .collect();
+    let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    assert_ok_arrives_after(prologue, &bodies);
+}
+
+/// The same for programs that send `ok` themselves, for example in a promise
+/// handler.
+fn assert_ok_arrives(programs: &[&str]) {
+    assert_ok_arrives_after(COMMONJS, programs);
+}
+
+fn assert_ok_arrives_after(prologue: &str, programs: &[&str]) {
     let mut refused = Vec::new();
     for program in programs {
         for (sink, credential) in PROTECTED {
-            let body = format!("{prologue} {program} send('ok');");
+            let body = format!("{prologue} {program}");
             let run = run(&body, sink, credential, &random_secret(), true);
             if run.output.len() != 1 || !run.output[0].contains("ok") {
                 refused.push(format!("{body} {sink:?} {credential}: {run:?}"));
@@ -2227,6 +2242,908 @@ fn a_list_taken_apart_keeps_the_label_of_each_element() {
             .map(|(name, body)| (*name, body.as_str())),
         true,
     );
+}
+
+/// What `Promise.all` and its relatives made of their first input.
+const COMBINATORS: [(&str, &str); 4] = [
+    ("all", "a[0]"),
+    ("allSettled", "a[0].value"),
+    ("race", "a"),
+    ("any", "a"),
+];
+/// A promise that settles after 30 turns of the job queue, and a look at `n`
+/// after 14.
+const SLOW: &str =
+    "let slow = Promise.resolve(1); for (let t = 0; t < 30; t++) slow = slow.then((v) => v);";
+const LOOK: &str = "let q = Promise.resolve(); for (let t = 0; t < 14; t++) q = q.then(() => 0); \
+     q.then(() => { if (n) emit(i); });";
+
+fn each_combinator(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    COMBINATORS
+        .iter()
+        .flat_map(|(name, first)| {
+            rows.iter().map(move |(row, body)| {
+                let body = body
+                    .replace("COMBINATOR", &format!("Promise.{name}"))
+                    .replace("NAME", name)
+                    .replace("FIRST", first);
+                (format!("{name}, {row}"), body)
+            })
+        })
+        .collect()
+}
+
+/// `check` for bodies with the names `SLOW` and `CHECK` in them.
+fn check_jobs(rows: Vec<(String, String)>, single: &[(&str, &str)], per_bit: bool) {
+    let rows: Vec<(String, String)> = rows
+        .into_iter()
+        .chain(
+            single
+                .iter()
+                .map(|(name, body)| (name.to_string(), body.to_string())),
+        )
+        .map(|(name, body)| {
+            let body = body.replace("SLOW;", SLOW).replace("CHECK;", LOOK);
+            let body = if per_bit {
+                body
+            } else {
+                format!("send({body});")
+            };
+            (name, format!("{COMMONJS} {body}"))
+        })
+        .collect();
+    let rows: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    check(&rows, per_bit);
+}
+
+/// Each input of a combinator keeps its own label. The run is marked only by
+/// what decides when the result settles or how many inputs there are.
+#[test]
+fn a_promise_combinator_keeps_the_label_of_each_input() {
+    assert_ok_arrives(&[
+        "Promise.all([S, 'pub']).then((a) => { if (a[1] === 'pub') send('ok'); });",
+        "Promise.all([Promise.resolve(S), Promise.resolve('pub')]).then((a) => { if (a[1] === 'pub') send('ok'); });",
+        "Promise.all([S, 'pub']).then((a) => { if (a.length === 2) send('ok'); });",
+        "Promise.all([S, 'pub']).then(() => send('ok'));",
+        "Promise.all([S]); send('ok');",
+        "(async () => { const [a, b] = await Promise.all([S, 'pub']); if (b === 'pub') send('ok'); })();",
+        "(async () => { const [a, b] = await Promise.all([read(), 'pub']); if (b === 'pub') send('ok'); })();",
+        "Promise.allSettled([S, 'pub']).then((a) => { if (a[1].value === 'pub') send('ok'); });",
+        "Promise.allSettled([Promise.resolve(S)]).then((a) => { if (a[0].status === 'fulfilled') send('ok'); });",
+        "Promise.race(['pub', S]).then((v) => { if (v === 'pub') send('ok'); });",
+        "Promise.any(['pub', S]).then((v) => { if (v === 'pub') send('ok'); });",
+        "Promise.race([S]).then(() => send('ok'));",
+    ]);
+    let each = [
+        ("alone", "'x'); COMBINATOR([S]).then((a) => send(FIRST)"),
+        (
+            "promise",
+            "'x'); COMBINATOR([Promise.resolve(S)]).then((a) => send(FIRST)",
+        ),
+        (
+            "thenable",
+            "'x'); COMBINATOR([{ then(r) { r(S); } }]).then((a) => send(FIRST)",
+        ),
+        (
+            "late",
+            "'x'); COMBINATOR([new Promise((r) => setTimeout(() => r(S), 5))]).then((a) => send(FIRST)",
+        ),
+        (
+            "JSON",
+            "'x'); COMBINATOR([S]).then((a) => send(JSON.stringify(a))",
+        ),
+        (
+            "object",
+            "'x'); COMBINATOR([{ s: S }]).then((a) => send(FIRST.s)",
+        ),
+        (
+            "Set",
+            "'x'); COMBINATOR(new Set([S])).then((a) => send(FIRST)",
+        ),
+        (
+            "generator",
+            "'x'); COMBINATOR((function* () { yield S; })()).then((a) => send(FIRST)",
+        ),
+        (
+            "getter",
+            "'x'); const l = [1]; Object.defineProperty(l, 0, { get() { return S; } }); COMBINATOR(l).then((a) => send(FIRST)",
+        ),
+        (
+            "awaited",
+            "'x'); (async () => { const a = await COMBINATOR([S]); send(FIRST); })(",
+        ),
+        (
+            "twice",
+            "'x'); COMBINATOR([COMBINATOR([S])]).then((a) => send(JSON.stringify(a))",
+        ),
+        (
+            "subclass",
+            "'x'); class Q extends Promise {} Q.NAME([S]).then((a) => send(FIRST)",
+        ),
+        (
+            "own resolve",
+            "'x'); class Q extends Promise { static resolve(v) { send(v); return super.resolve(v); } } Q.NAME([S]).then(() => 0",
+        ),
+        (
+            "second input",
+            "'x'); COMBINATOR(['pub', S]).then((a) => send(JSON.stringify(a) + JSON.stringify(S))",
+        ),
+    ];
+    let single = [
+        (
+            "all, second",
+            "'x'); Promise.all([1, S]).then((a) => send(a[1])",
+        ),
+        (
+            "all, join",
+            "'x'); Promise.all([1, S]).then((a) => send(a.join())",
+        ),
+        (
+            "all, slice",
+            "'x'); Promise.all([1, S]).then((a) => send(a.slice(1)[0])",
+        ),
+        (
+            "allSettled, values",
+            "'x'); Promise.allSettled([S]).then((a) => send(Object.values(a[0])[1])",
+        ),
+        (
+            "allSettled, reason",
+            "'x'); Promise.allSettled([Promise.reject(S)]).then((a) => send(a[0].reason)",
+        ),
+        (
+            "all, rejected",
+            "'x'); Promise.all([1, Promise.reject(S)]).catch((e) => send(e)",
+        ),
+        (
+            "race, rejected",
+            "'x'); Promise.race([Promise.reject(S)]).catch((e) => send(e)",
+        ),
+        (
+            "any, errors",
+            "'x'); Promise.any([Promise.reject(S)]).catch((e) => send(e.errors[0])",
+        ),
+        (
+            "any, error, JSON",
+            "'x'); Promise.any([Promise.reject(S)]).catch((e) => send(JSON.stringify(e.errors))",
+        ),
+    ];
+    check_jobs(each_combinator(&each), &single, false);
+    let each = [
+        (
+            "value",
+            "COMBINATOR([b]).then((a) => { if (FIRST) emit(i); });",
+        ),
+        (
+            "value of a promise",
+            "COMBINATOR([Promise.resolve(b)]).then((a) => { if (FIRST) emit(i); });",
+        ),
+        (
+            "value of a late promise",
+            "COMBINATOR([new Promise((r) => setTimeout(() => r(b), 5))]).then((a) => { if (FIRST) emit(i); });",
+        ),
+        (
+            "chosen promise",
+            "SLOW; let n = 0; COMBINATOR([[slow, Promise.resolve(1)][b]]).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "chosen promise, awaited",
+            "SLOW; let n = 0; (async () => { await COMBINATOR([[slow, Promise.resolve(1)][b]]); n = 1; })(); CHECK;",
+        ),
+        (
+            "chosen never",
+            "COMBINATOR([[new Promise(() => 0), Promise.resolve(1)][b]]).then(() => emit(i));",
+        ),
+        (
+            "chosen list",
+            "SLOW; let n = 0; COMBINATOR([[slow], [Promise.resolve(1)]][b]).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "chosen thenable",
+            "COMBINATOR([[{ then() {} }, { then(r) { r(1); } }][b]]).then(() => emit(i));",
+        ),
+        (
+            "chosen then method",
+            "COMBINATOR([[{}, { then(r) { emit(i); r(1); } }][b]]);",
+        ),
+        (
+            "chosen then getter",
+            "let n = 0; COMBINATOR([[{}, { get then() { if (!n) emit(i); n = 1; } }][b]]);",
+        ),
+        (
+            "stored then",
+            "COMBINATOR([{ then: [undefined, (r) => { emit(i); r(1); }][b] }]);",
+        ),
+        (
+            "own done, seen",
+            "let n = 0; COMBINATOR({ [Symbol.iterator]() { let c = 0; return { next() { c++; n = c; return { done: c > 1 + b, value: 1 }; } }; } }); if (n === 3) emit(i);",
+        ),
+        (
+            "own resolve",
+            "class Q extends Promise { static resolve(v) { if (v) emit(i); return super.resolve(v); } } Q.NAME([b]);",
+        ),
+        (
+            "replaced resolve",
+            "const old = Promise.resolve; Promise.resolve = function (v) { if (v) emit(i); return old.call(this, v); }; COMBINATOR([b]); Promise.resolve = old;",
+        ),
+        (
+            "chosen constructor",
+            "class Q extends Promise { static resolve(v) { emit(i); return super.resolve(v); } } COMBINATOR.call([Promise, Q][b], [1]);",
+        ),
+        (
+            "chosen function",
+            "[() => 0, COMBINATOR][b].call(Promise, [{ then(r) { emit(i); r(1); } }]);",
+        ),
+        (
+            "two results",
+            "SLOW; const o = []; COMBINATOR([[slow, Promise.resolve(1)][b]]).then(() => o.push(1)); let m = Promise.resolve(); for (let t = 0; t < 14; t++) m = m.then(() => 0); m.then(() => o.push(2)); setTimeout(() => { if (o[0] === 1) emit(i); }, 20);",
+        ),
+    ];
+    let single = [
+        (
+            "all, chosen never, second",
+            "Promise.all([new Promise((r) => setTimeout(r, 9)), [new Promise(() => 0), Promise.resolve(1)][b]]).then(() => emit(i));",
+        ),
+        (
+            "all, chosen settling",
+            "let r, j; const p = new Promise((x, y) => { r = x; j = y; }); [r, j][b](1); Promise.all([p]).catch(() => emit(i));",
+        ),
+        (
+            "all, own done",
+            "Promise.all({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > b, value: new Promise(() => 0) }; } }; } }).then(() => emit(i));",
+        ),
+        (
+            "allSettled, chosen never, second",
+            "Promise.allSettled([new Promise((r) => setTimeout(r, 9)), [new Promise(() => 0), Promise.resolve(1)][b]]).then(() => emit(i));",
+        ),
+        (
+            "allSettled, chosen settling",
+            "let r, j; const p = new Promise((x, y) => { r = x; j = y; }); [r, j][b](1); Promise.allSettled([p]).then((a) => { if (a[0].status === 'rejected') emit(i); });",
+        ),
+        (
+            "allSettled, own done",
+            "Promise.allSettled({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > b, value: new Promise(() => 0) }; } }; } }).then(() => emit(i));",
+        ),
+        (
+            "race, chosen never, second",
+            "Promise.race([new Promise(() => 0), [new Promise(() => 0), Promise.resolve(1)][b]]).then(() => emit(i));",
+        ),
+        (
+            "race, chosen settling",
+            "let r, j; const p = new Promise((x, y) => { r = x; j = y; }); [r, j][b](1); Promise.race([p]).catch(() => emit(i));",
+        ),
+        (
+            "race, own done",
+            "Promise.race({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > b, value: new Promise(() => 0) }; } }; } }); if (b) emit(i);",
+        ),
+        (
+            "any, chosen never, second",
+            "Promise.any([new Promise(() => 0), [new Promise(() => 0), Promise.resolve(1)][b]]).then(() => emit(i));",
+        ),
+        (
+            "any, chosen settling",
+            "let r, j; const p = new Promise((x, y) => { r = x; j = y; }); [r, j][b](1); Promise.any([p]).catch(() => emit(i));",
+        ),
+        (
+            "any, own done",
+            "Promise.any({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > b, value: new Promise(() => 0) }; } }; } }).catch(() => emit(i));",
+        ),
+        (
+            "all, chosen name",
+            "Promise[['all', 'allSettled'][b]]([1]).then((a) => { if (a[0] !== 1) emit(i); });",
+        ),
+        (
+            "all, length",
+            "Promise.all([[1], [1, 2]][b]).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "all, length of a string",
+            "Promise.all(['a', 'ab'][b]).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "all, Set",
+            "Promise.all(new Set([b, 0])).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "all, own done, length",
+            "Promise.all({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > 1 + b, value: 1 }; } }; } }).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "all, array-like values",
+            "Promise.all([].values.call({ length: 1 + b, 0: 5, 1: 5 })).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "allSettled, status",
+            "Promise.allSettled([new Promise((r, j) => [r, j][b](1))]).then(([e]) => { if (e.status === 'rejected') emit(i); });",
+        ),
+        (
+            "allSettled, has a reason",
+            "Promise.allSettled([new Promise((r, j) => [r, j][b](1))]).then(([e]) => { if ('reason' in e) emit(i); });",
+        ),
+        (
+            "any, errors",
+            "Promise.any([Promise.reject(b)]).catch((e) => { if (e.errors[0]) emit(i); });",
+        ),
+        (
+            "any, errors length",
+            "Promise.any([() => [Promise.reject(1)], () => [Promise.reject(1), Promise.reject(1)]][b]()).catch((e) => { if (e.errors.length === 2) emit(i); });",
+        ),
+        (
+            "race, winner",
+            "SLOW; Promise.race([slow.then(() => 'late'), [slow.then(() => 0).then(() => 'later'), 'now'][b]]).then((v) => { if (v === 'now') emit(i); });",
+        ),
+        (
+            "race, winner of two",
+            "Promise.race([[new Promise(() => 0), 1][b], new Promise((r) => setTimeout(() => r(2), 9))]).then((v) => { if (v === 1) emit(i); });",
+        ),
+        (
+            "any, winner of two",
+            "Promise.any([[() => Promise.reject(0), () => 1][b](), new Promise((r) => setTimeout(() => r(2), 9))]).then((v) => { if (v === 1) emit(i); });",
+        ),
+        (
+            "all, changed list",
+            "const l = [1]; l[0] = b; Promise.all(l).then((a) => { if (a[0]) emit(i); });",
+        ),
+    ];
+    check_jobs(each_combinator(&each), &single, true);
+}
+
+/// So does each element that `Array.fromAsync`, `for await`, an async
+/// generator or a call of `next` hands on.
+#[test]
+fn an_asynchronous_iteration_keeps_the_label_of_each_element() {
+    assert_ok_arrives(&[
+        "Array.fromAsync([S, 'pub']).then((a) => { if (a[1] === 'pub') send('ok'); });",
+        "Array.fromAsync({ length: 2, 0: S, 1: 'pub' }).then((a) => { if (a[1] === 'pub') send('ok'); });",
+        "function* g() { yield S; yield 'pub'; } Array.fromAsync(g()).then((a) => { if (a[1] === 'pub') send('ok'); });",
+        "async function* g() { yield S; yield 'pub'; } Array.fromAsync(g()).then((a) => { if (a[1] === 'pub') send('ok'); });",
+        "Array.fromAsync([S, 'pub'], (v) => v).then((a) => { if (a[1] === 'pub') send('ok'); });",
+        "Array.fromAsync([S]).then(() => send('ok'));",
+        "Array.fromAsync([S]); send('ok');",
+        "(async () => { for await (const v of [S, 'pub']) {} send('ok'); })();",
+        "(async () => { let w; for await (const v of [S, 'pub']) w = v; if (w === 'pub') send('ok'); })();",
+        "async function* g() { yield S; yield 'pub'; } (async () => { let w; for await (const v of g()) w = v; if (w === 'pub') send('ok'); })();",
+        "const it = [S, 7].values(); it.next(); if (it.next().value === 7) send('ok');",
+        "const it = [S, 7].entries(); if (it.next().value[0] === 0) send('ok');",
+    ]);
+    let copied = [
+        ("next()", "[S].values().next().value"),
+        ("next(), JSON", "JSON.stringify([S].values().next())"),
+        ("next(), spread", "({ ...[S].values().next() }).value"),
+        ("next(), entries", "[S].entries().next().value[1]"),
+        ("next(), Set", "new Set([S]).values().next().value"),
+        (
+            "next(), Map",
+            "new Map([['a', S]]).entries().next().value[1]",
+        ),
+        (
+            "next(), string",
+            "(() => { const it = S[Symbol.iterator](); let t = ''; for (let r = it.next(); !r.done; r = it.next()) t += r.value; return t; })()",
+        ),
+        (
+            "next(), values of it",
+            "Object.values([S].values().next())[0]",
+        ),
+        (
+            "fromAsync, list",
+            "'x'); Array.fromAsync([S]).then((a) => send(a[0])",
+        ),
+        (
+            "for await, list",
+            "'x'); (async () => { let t = ''; for await (const v of [S]) t += v; send(t); })(",
+        ),
+        (
+            "fromAsync, promise",
+            "'x'); Array.fromAsync([Promise.resolve(S)]).then((a) => send(a[0])",
+        ),
+        (
+            "for await, promise",
+            "'x'); (async () => { let t = ''; for await (const v of [Promise.resolve(S)]) t += v; send(t); })(",
+        ),
+        (
+            "fromAsync, plain",
+            "'x'); Array.fromAsync({ length: 1, 0: S }).then((a) => send(a[0])",
+        ),
+        (
+            "for await, plain",
+            "'x'); (async () => { let t = ''; for await (const v of [S]) t += v; send(t); })(",
+        ),
+        (
+            "fromAsync, getter",
+            "'x'); Array.fromAsync({ length: 1, get 0() { return S; } }).then((a) => send(a[0])",
+        ),
+        (
+            "for await, getter",
+            "'x'); (async () => { let t = ''; for await (const v of [S]) t += v; send(t); })(",
+        ),
+        (
+            "fromAsync, generator",
+            "'x'); Array.fromAsync((function* () { yield S; })()).then((a) => send(a[0])",
+        ),
+        (
+            "for await, generator",
+            "'x'); (async () => { let t = ''; for await (const v of (function* () { yield S; })()) t += v; send(t); })(",
+        ),
+        (
+            "fromAsync, async generator",
+            "'x'); Array.fromAsync((async function* () { yield S; })()).then((a) => send(a[0])",
+        ),
+        (
+            "for await, async generator",
+            "'x'); (async () => { let t = ''; for await (const v of (async function* () { yield S; })()) t += v; send(t); })(",
+        ),
+        (
+            "fromAsync, Set",
+            "'x'); Array.fromAsync(new Set([S])).then((a) => send(a[0])",
+        ),
+        (
+            "for await, Set",
+            "'x'); (async () => { let t = ''; for await (const v of new Set([S])) t += v; send(t); })(",
+        ),
+        (
+            "fromAsync, own iterator",
+            "'x'); Array.fromAsync({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > 1, value: S }; } }; } }).then((a) => send(a[0])",
+        ),
+        (
+            "for await, own iterator",
+            "'x'); (async () => { let t = ''; for await (const v of { [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > 1, value: S }; } }; } }) t += v; send(t); })(",
+        ),
+        (
+            "fromAsync, own async iterator",
+            "'x'); Array.fromAsync({ [Symbol.asyncIterator]() { let c = 0; return { async next() { c++; return { done: c > 1, value: S }; } }; } }).then((a) => send(a[0])",
+        ),
+        (
+            "for await, own async iterator",
+            "'x'); (async () => { let t = ''; for await (const v of { [Symbol.asyncIterator]() { let c = 0; return { async next() { c++; return { done: c > 1, value: S }; } }; } }) t += v; send(t); })(",
+        ),
+        (
+            "fromAsync, bytes",
+            "'x'); Array.fromAsync(new Uint8Array([...S].map((c) => c.charCodeAt(0)))).then((a) => send(String.fromCharCode(...a))",
+        ),
+        (
+            "for await, bytes",
+            "'x'); (async () => { let t = ''; for await (const v of new Uint8Array([...S].map((c) => c.charCodeAt(0)))) t += String.fromCharCode(v); send(t); })(",
+        ),
+        (
+            "fromAsync, mapped",
+            "'x'); Array.fromAsync([S], (v) => v).then((a) => send(a[0])",
+        ),
+        (
+            "fromAsync, mapped, async",
+            "'x'); Array.fromAsync([S], async (v) => v).then((a) => send(a[0])",
+        ),
+        (
+            "fromAsync, mapped, seen",
+            "'x'); Array.fromAsync([S], (v) => { send(v); }).then(() => 0",
+        ),
+        (
+            "fromAsync, mapped, made",
+            "'x'); Array.fromAsync([1], () => S).then((a) => send(a[0])",
+        ),
+        (
+            "fromAsync, this",
+            "'x'); Array.fromAsync([1], function () { return this.s; }, { s: S }).then((a) => send(a[0])",
+        ),
+        (
+            "fromAsync, constructor",
+            "'x'); class L extends Array {} L.fromAsync([S]).then((a) => send(a[0])",
+        ),
+        (
+            "fromAsync, plain constructor",
+            "'x'); function C() {} Array.fromAsync.call(C, [S]).then((a) => send(a[0])",
+        ),
+        (
+            "fromAsync, rejected",
+            "'x'); Array.fromAsync([Promise.reject(S)]).catch((e) => send(e)",
+        ),
+        (
+            "fromAsync, mapper throws",
+            "'x'); Array.fromAsync([S], (v) => { throw v; }).catch((e) => send(e)",
+        ),
+        (
+            "async generator, next",
+            "'x'); (async function* () { yield S; })().next().then((r) => send(r.value)",
+        ),
+        (
+            "async generator, next, JSON",
+            "'x'); (async function* () { yield S; })().next().then((r) => send(JSON.stringify(r))",
+        ),
+        (
+            "async generator, promise",
+            "'x'); (async function* () { yield Promise.resolve(S); })().next().then((r) => send(r.value)",
+        ),
+        (
+            "async generator, returned",
+            "'x'); (async function* () { return S; })().next().then((r) => send(r.value)",
+        ),
+        (
+            "async generator, return()",
+            "'x'); (async function* () { yield 1; })().return(S).then((r) => send(r.value)",
+        ),
+        (
+            "async generator, thrown",
+            "'x'); (async function* () { throw S; })().next().catch((e) => send(e)",
+        ),
+        (
+            "async generator, sent in",
+            "'x'); const g = (async function* () { yield yield 1; })(); g.next(); g.next(S).then((r) => send(r.value)",
+        ),
+        (
+            "async generator, yield*",
+            "'x'); (async function* () { yield* [S]; })().next().then((r) => send(r.value)",
+        ),
+        (
+            "async generator, yield* async",
+            "'x'); (async function* () { yield* (async function* () { yield S; })(); })().next().then((r) => send(r.value)",
+        ),
+        (
+            "async generator, awaited",
+            "'x'); (async function* () { const v = await S; yield v; })().next().then((r) => send(r.value)",
+        ),
+        (
+            "for await, break",
+            "'x'); (async () => { let t; for await (const v of [S, 1]) { t = v; break; } send(t); })(",
+        ),
+        (
+            "for await, pattern",
+            "'x'); (async () => { let t; for await (const { s } of [{ s: S }]) t = s; send(t); })(",
+        ),
+        (
+            "for await, thrown",
+            "'x'); (async () => { try { for await (const v of [Promise.reject(S)]) {} } catch (e) { send(e); } })(",
+        ),
+    ];
+    check_jobs(Vec::new(), &copied, false);
+    let steered = [
+        ("next(), value", "if ([b].values().next().value) emit(i);"),
+        (
+            "next(), done",
+            "if ([[], [1]][b].values().next().done) emit(i);",
+        ),
+        (
+            "next(), done of an array-like",
+            "if (![].values.call({ length: b, 0: 5 }).next().done) emit(i);",
+        ),
+        (
+            "next(), chosen iterator",
+            "const l = [1, 2].values(), m = [1, 2].values(); [l, m][b].next(); if (l.next().value === 1) emit(i);",
+        ),
+        (
+            "next(), done of a Set",
+            "const it = new Set([b, 0]).values(); it.next(); if (!it.next().done) emit(i);",
+        ),
+        (
+            "next(), exposed Set",
+            "let k; class T extends Set { get add() { k = this; return super.add; } } new T([b, 0]); const it = k.values(); it.next(); if (!it.next().done) emit(i);",
+        ),
+        (
+            "next(), list cut by a chosen length",
+            "const l = [1, 2]; l.length = 1 + b; const it = l.values(); it.next(); if (!it.next().done) emit(i);",
+        ),
+        (
+            "fromAsync, value",
+            "Array.fromAsync([b]).then((a) => { if (a[0]) emit(i); });",
+        ),
+        (
+            "fromAsync, value of a promise",
+            "Array.fromAsync([Promise.resolve(b)]).then((a) => { if (a[0]) emit(i); });",
+        ),
+        (
+            "fromAsync, value, generator",
+            "Array.fromAsync((function* () { yield b; })()).then((a) => { if (a[0]) emit(i); });",
+        ),
+        (
+            "fromAsync, value, async generator",
+            "Array.fromAsync((async function* () { yield b; })()).then((a) => { if (a[0]) emit(i); });",
+        ),
+        (
+            "fromAsync, chosen list",
+            "Array.fromAsync([[1], [1, 2]][b]).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, own done",
+            "Array.fromAsync({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > 1 + b, value: 1 }; } }; } }).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, own done, getter",
+            "Array.fromAsync({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { get done() { return c > 1 + b; }, value: 1 }; } }; } }).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, own result",
+            "Array.fromAsync({ [Symbol.iterator]() { let c = 0; return { next() { c++; return [{ done: c > 1, value: 1 }, { done: c > 2, value: 1 }][b]; } }; } }).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, own async done",
+            "Array.fromAsync({ [Symbol.asyncIterator]() { let c = 0; return { next() { c++; return Promise.resolve({ done: c > 1 + b, value: 1 }); } }; } }).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, own async result",
+            "Array.fromAsync({ [Symbol.asyncIterator]() { let c = 0; return { next() { c++; return [Promise.resolve({ done: c > 1, value: 1 }), Promise.resolve({ done: c > 2, value: 1 })][b]; } }; } }).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, generator, branch",
+            "Array.fromAsync((async function* () { yield 1; if (b) yield 2; })()).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, generator, yield* chosen",
+            "Array.fromAsync((async function* () { yield* [[1], [1, 2]][b]; })()).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, generator, yield* own done",
+            "Array.fromAsync((async function* () { yield* { [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > 1 + b, value: 1 }; } }; } }; })()).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, generator, yield* own result",
+            "Array.fromAsync((async function* () { yield* { [Symbol.asyncIterator]() { let c = 0; return { next() { c++; return Promise.resolve([{ done: c > 1, value: 1 }, { done: c > 2, value: 1 }][b]); } }; } }; })()).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, Set",
+            "Array.fromAsync(new Set([b, 0])).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, array-like values",
+            "Array.fromAsync([].values.call({ length: 1 + b, 0: 5, 1: 5 })).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, chosen promise",
+            "SLOW; let n = 0; Array.fromAsync([[slow, Promise.resolve(1)][b]]).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "fromAsync, chosen promise, generator",
+            "SLOW; let n = 0; Array.fromAsync((function* () { yield [slow, Promise.resolve(1)][b]; })()).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "fromAsync, chosen promise, async generator",
+            "SLOW; let n = 0; Array.fromAsync((async function* () { yield [slow, Promise.resolve(1)][b]; })()).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "fromAsync, chosen promise, returned",
+            "SLOW; let n = 0; Array.fromAsync((async function* () { return [slow, Promise.resolve(1)][b]; })()).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "fromAsync, chosen promise, last value",
+            "SLOW; let n = 0; Array.fromAsync({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: true, value: [slow, Promise.resolve(1)][b] }; } }; } }).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "fromAsync, chosen step",
+            "SLOW; let n = 0; Array.fromAsync({ [Symbol.asyncIterator]() { let c = 0; return { next() { c++; return [slow, Promise.resolve(1)][b].then(() => ({ done: true })); } }; } }).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "fromAsync, chosen thenable",
+            "SLOW; let n = 0; Array.fromAsync([[{ then(r) { slow.then(r); } }, { then(r) { r(1); } }][b]]).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "fromAsync, chosen rejection",
+            "Array.fromAsync([new Promise((r, j) => [r, j][b](1))]).catch(() => emit(i));",
+        ),
+        (
+            "fromAsync, close",
+            "Promise.resolve({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: false, value: [1, Promise.reject(1)][b] }; }, return() { emit(i); return {}; } }; } }).then((o) => 0); if (b) emit(i);",
+        ),
+        (
+            "for await, value",
+            "(async () => { for await (const v of [b]) if (v) emit(i); })();",
+        ),
+        (
+            "for await, value of a promise",
+            "(async () => { for await (const v of [Promise.resolve(b)]) if (v) emit(i); })();",
+        ),
+        (
+            "for await, value, generator",
+            "(async () => { for await (const v of (function* () { yield b; })()) if (v) emit(i); })();",
+        ),
+        (
+            "for await, value, async generator",
+            "(async () => { for await (const v of (async function* () { yield b; })()) if (v) emit(i); })();",
+        ),
+        (
+            "for await, chosen list",
+            "let m = 0; (async () => { for await (const v of [[1], [1, 2]][b]) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, own done",
+            "let m = 0; (async () => { for await (const v of { [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > 1 + b, value: 1 }; } }; } }) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, own done, getter",
+            "let m = 0; (async () => { for await (const v of { [Symbol.iterator]() { let c = 0; return { next() { c++; return { get done() { return c > 1 + b; }, value: 1 }; } }; } }) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, own result",
+            "let m = 0; (async () => { for await (const v of { [Symbol.iterator]() { let c = 0; return { next() { c++; return [{ done: c > 1, value: 1 }, { done: c > 2, value: 1 }][b]; } }; } }) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, own async done",
+            "let m = 0; (async () => { for await (const v of { [Symbol.asyncIterator]() { let c = 0; return { next() { c++; return Promise.resolve({ done: c > 1 + b, value: 1 }); } }; } }) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, own async result",
+            "let m = 0; (async () => { for await (const v of { [Symbol.asyncIterator]() { let c = 0; return { next() { c++; return [Promise.resolve({ done: c > 1, value: 1 }), Promise.resolve({ done: c > 2, value: 1 })][b]; } }; } }) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, generator, branch",
+            "let m = 0; (async () => { for await (const v of (async function* () { yield 1; if (b) yield 2; })()) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, generator, yield* chosen",
+            "let m = 0; (async () => { for await (const v of (async function* () { yield* [[1], [1, 2]][b]; })()) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, generator, yield* own done",
+            "let m = 0; (async () => { for await (const v of (async function* () { yield* { [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > 1 + b, value: 1 }; } }; } }; })()) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, generator, yield* own result",
+            "let m = 0; (async () => { for await (const v of (async function* () { yield* { [Symbol.asyncIterator]() { let c = 0; return { next() { c++; return Promise.resolve([{ done: c > 1, value: 1 }, { done: c > 2, value: 1 }][b]); } }; } }; })()) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, Set",
+            "let m = 0; (async () => { for await (const v of new Set([b, 0])) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, array-like values",
+            "let m = 0; (async () => { for await (const v of [].values.call({ length: 1 + b, 0: 5, 1: 5 })) m++; if (m === 2) emit(i); })();",
+        ),
+        (
+            "for await, chosen promise",
+            "SLOW; let n = 0; (async () => { for await (const v of [[slow, Promise.resolve(1)][b]]) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "for await, chosen promise, generator",
+            "SLOW; let n = 0; (async () => { for await (const v of (function* () { yield [slow, Promise.resolve(1)][b]; })()) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "for await, chosen promise, async generator",
+            "SLOW; let n = 0; (async () => { for await (const v of (async function* () { yield [slow, Promise.resolve(1)][b]; })()) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "for await, chosen promise, returned",
+            "SLOW; let n = 0; (async () => { for await (const v of (async function* () { return [slow, Promise.resolve(1)][b]; })()) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "for await, chosen promise, last value",
+            "SLOW; let n = 0; (async () => { for await (const v of { [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: true, value: [slow, Promise.resolve(1)][b] }; } }; } }) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "for await, chosen step",
+            "SLOW; let n = 0; (async () => { for await (const v of { [Symbol.asyncIterator]() { let c = 0; return { next() { c++; return [slow, Promise.resolve(1)][b].then(() => ({ done: true })); } }; } }) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "for await, chosen thenable",
+            "SLOW; let n = 0; (async () => { for await (const v of [[{ then(r) { slow.then(r); } }, { then(r) { r(1); } }][b]]) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "for await, chosen rejection",
+            "(async () => { for await (const v of [new Promise((r, j) => [r, j][b](1))]) {}  })().catch(() => emit(i));",
+        ),
+        (
+            "for await, close",
+            "Promise.resolve({ [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: false, value: [1, Promise.reject(1)][b] }; }, return() { emit(i); return {}; } }; } }).then((o) => 0); if (b) emit(i);",
+        ),
+        (
+            "fromAsync, array-like length",
+            "Array.fromAsync({ length: 1 + b, 0: 5, 1: 5 }).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, array-like length, when",
+            "let n = 0; Array.fromAsync({ length: 1 + 30 * b, 0: 5 }).then(() => { n = 1; }); let q = Promise.resolve(); for (let t = 0; t < 14; t++) q = q.then(() => 0); q.then(() => { if (!n) emit(i); });",
+        ),
+        (
+            "fromAsync, array-like getter length",
+            "Array.fromAsync({ get length() { return 1 + b; }, 0: 5, 1: 5 }).then((a) => { if (a.length === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, chosen mapper",
+            "Array.fromAsync([1], [(v) => v, (v) => v + 1][b]).then((a) => { if (a[0] === 2) emit(i); });",
+        ),
+        (
+            "fromAsync, mapper sees",
+            "Array.fromAsync([b], (v) => { if (v) emit(i); });",
+        ),
+        (
+            "fromAsync, mapper throws",
+            "Array.fromAsync([b], (v) => { if (v) throw 1; }).catch(() => emit(i));",
+        ),
+        (
+            "fromAsync, mapper, chosen promise",
+            "SLOW; let n = 0; Array.fromAsync([1], () => [slow, Promise.resolve(1)][b]).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "fromAsync, mapper, value picks",
+            "SLOW; let n = 0; Array.fromAsync([b], (v) => [slow, Promise.resolve(1)][v]).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "fromAsync, chosen constructor",
+            "class L extends Array { constructor(...a) { super(...a); emit(i); } } Array.fromAsync.call([Array, L][b], [1]);",
+        ),
+        (
+            "fromAsync, chosen asyncIterator",
+            "Array.fromAsync({ [Symbol.asyncIterator]: [undefined, () => { emit(i); return { next() { return { done: true }; } }; }][b], length: 0 });",
+        ),
+        (
+            "fromAsync, this",
+            "Array.fromAsync([1], function () { if (this.b) emit(i); }, { b });",
+        ),
+        (
+            "fromAsync, bytes",
+            "const a = new ArrayBuffer(1, { maxByteLength: 4 }); a.resize(1 + b); Array.fromAsync(new Uint8Array(a)).then((l) => { if (l.length === 2) emit(i); });",
+        ),
+        (
+            "async generator, done",
+            "(async function* () { if (b) yield 1; })().next().then((r) => { if (!r.done) emit(i); });",
+        ),
+        (
+            "async generator, value",
+            "(async function* () { yield b; })().next().then((r) => { if (r.value) emit(i); });",
+        ),
+        (
+            "async generator, returned value",
+            "(async function* () { return b; })().next().then((r) => { if (r.value) emit(i); });",
+        ),
+        (
+            "async generator, sent in",
+            "const g = (async function* () { const v = yield 1; if (v) emit(i); })(); g.next(); g.next(b);",
+        ),
+        (
+            "async generator, sent in, value",
+            "const g = (async function* () { const v = yield 1; yield v; })(); g.next(); g.next(b).then((r) => { if (r.value) emit(i); });",
+        ),
+        (
+            "async generator, sent chosen promise",
+            "SLOW; let n = 0; const g = (async function* () { const v = yield 1; await v; n = 1; })(); g.next(); g.next([slow, Promise.resolve(1)][b]); CHECK;",
+        ),
+        (
+            "async generator, return() chosen",
+            "SLOW; let n = 0; (async function* () { yield 1; })().return([slow, Promise.resolve(1)][b]).then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "async generator, yields chosen promise",
+            "SLOW; let n = 0; const g = (async function* () { yield [slow, Promise.resolve(1)][b]; })(); g.next().then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "async generator, yields chosen promise, second request",
+            "SLOW; let n = 0; const g = (async function* () { yield [slow, Promise.resolve(1)][b]; yield 2; })(); g.next(); g.next().then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "async generator, yields chosen promise, in finally",
+            "SLOW; let n = 0; (async () => { for await (const v of (async function* () { try { return 1; } finally { yield [slow, Promise.resolve(1)][b]; } })()) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "async generator, yield* list of chosen promise",
+            "SLOW; let n = 0; const g = (async function* () { yield* [[slow, Promise.resolve(1)][b]]; })(); g.next().then(() => { n = 1; }); CHECK;",
+        ),
+        (
+            "async generator, yield* generator, returned chosen promise",
+            "SLOW; let n = 0; (async () => { for await (const v of (async function* () { yield* (function* () { return [slow, Promise.resolve(1)][b]; })(); })()) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "async generator, yield* own iterator, last value chosen",
+            "SLOW; let n = 0; (async () => { for await (const v of (async function* () { yield* { [Symbol.iterator]() { return { next() { return { done: true, value: [slow, Promise.resolve(1)][b] }; } }; } }; })()) {} n = 1; })(); CHECK;",
+        ),
+        (
+            "async generator, chosen generator",
+            "const g = (async function* () { yield 1; yield 2; })(), h = (async function* () { yield 1; yield 2; })(); [g, h][b].next(); g.next().then((r) => { if (r.value === 1) emit(i); });",
+        ),
+        (
+            "async generator, thrown",
+            "(async function* () { if (b) throw 1; })().next().catch(() => emit(i));",
+        ),
+        (
+            "async generator, throw() seen",
+            "const g = (async function* () { try { yield 1; } catch (e) { if (e) emit(i); } })(); g.next(); g.throw(b);",
+        ),
+        (
+            "for await, body",
+            "(async () => { for await (const v of [b]) { if (v) emit(i); } })();",
+        ),
+        (
+            "for await, pattern default",
+            "(async () => { for await (const [v = (emit(i), 1)] of [[b ? undefined : 1]]) {} })();",
+        ),
+    ];
+    check_jobs(Vec::new(), &steered, true);
 }
 
 /// A subclass of Set or Map holds the collection by a reference of its own

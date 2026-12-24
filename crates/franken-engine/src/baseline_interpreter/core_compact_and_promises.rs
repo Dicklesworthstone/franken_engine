@@ -7067,14 +7067,18 @@ impl InterpreterCore {
     }
 
     /// The collection whose `size` accessor a [[Get]] or HasProperty of
-    /// `size` on `object_id` reaches: a Map or Set instance's (implicit
-    /// prototype link), or one whose chain reaches %Map.prototype% /
-    /// %Set.prototype% (a subclass instance, `Object.create(Map.prototype)`).
+    /// `size` on `object_id` reaches: a Map, Set or URLSearchParams
+    /// instance's (implicit prototype link), or one whose chain reaches
+    /// that prototype (a subclass instance, `Object.create(Map.prototype)`).
     /// An instance whose prototype was replaced has lost it (bd-qv1p8).
     pub(super) fn collection_size_owner(&self, object_id: ObjectId) -> Option<&'static str> {
-        ["Map", "Set"].into_iter().find(|owner| {
-            (self.collection_storage_id(object_id, owner).is_some()
-                && !self.lost_standard_prototype(object_id, owner))
+        ["Map", "Set", "URLSearchParams"].into_iter().find(|owner| {
+            let instance = if *owner == "URLSearchParams" {
+                self.url_search_params.contains_key(&object_id)
+            } else {
+                self.collection_storage_id(object_id, owner).is_some()
+            };
+            (instance && !self.lost_standard_prototype(object_id, owner))
                 || self.chain_reaches_canonical_prototype(object_id, owner)
         })
     }
@@ -8183,6 +8187,7 @@ impl InterpreterCore {
                 | "ArrayBuffer"
                 | "SharedArrayBuffer"
                 | "DataView"
+                | "URLSearchParams"
         ) && self.heap.get(object_id.0 as usize).is_some_and(|object| {
             object.is_null_prototype
                 || (object.prototype.is_some()
@@ -12515,8 +12520,15 @@ impl InterpreterCore {
     /// Whether conversion needs observable property operations: a guest
     /// `toString` / `valueOf`, an array's `join`, an `@@toPrimitive` hook,
     /// an observable `@@toStringTag`, a deleted intrinsic conversion method,
-    /// or a Proxy boundary (bd-9vouw.37).
+    /// or a Proxy boundary (bd-9vouw.37). A URL and a URLSearchParams always
+    /// do: their own prototypes' `toString` gives the address or the query,
+    /// not the "[object URL]" of the direct string form.
     pub(super) fn object_has_user_conversion_hook(&self, object_id: ObjectId) -> bool {
+        if self.url_objects.contains_key(&object_id)
+            || self.url_search_params.contains_key(&object_id)
+        {
+            return true;
+        }
         let to_primitive = WellKnownSymbol::ToPrimitive.id();
         let to_string_tag = core_symbol_id(WellKnownSymbol::ToStringTag.id());
         // A Date converts through Date.prototype[@@toPrimitive]: the

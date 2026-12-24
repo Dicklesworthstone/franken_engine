@@ -218,6 +218,57 @@ fn url_subclass() {
     assert_eq!(eval(source), "tagged:sub.example /path true true true");
 }
 
+/// Where the language converts an object to text by itself, a URL gives its
+/// address and a URLSearchParams its query, as their `toString` does. The
+/// engine's shortcut for objects without a guest hook gave "[object URL]", so
+/// `fetch(base + '?' + params)` asked for the wrong address. Observed on Node
+/// v26.15.1, like the next test.
+#[test]
+fn urls_and_queries_convert_to_their_text() {
+    assert_eq!(
+        eval(
+            r#"const u = new URL('http://a/?k=1'), p = new URLSearchParams({ q: 'a b' });
+const out = [];
+for (const x of [u, p]) {
+  let text = 'x'; text += x;
+  out.push(x + '', `${x}`, text, x == String(x), x < '~', [x, x].join('|'), Object.keys({ [x]: 1 })[0], encodeURIComponent(x), 'x'.concat(x));
+}
+class Tagged extends URLSearchParams { toString() { return 'tagged:' + super.toString(); } }
+out.push(`${new Tagged('a=1')}`, `${new (class extends URL {})('http://b/')}`);
+const own = new URLSearchParams('a=1'); own.toString = () => 'mine';
+const hinted = new URL('http://c/'); hinted[Symbol.toPrimitive] = (hint) => hint;
+out.push(own + '', `${hinted}`, hinted + '', +hinted);
+out.join(' ');"#
+        ),
+        "http://a/?k=1 http://a/?k=1 xhttp://a/?k=1 true true http://a/?k=1|http://a/?k=1 http://a/?k=1 http%3A%2F%2Fa%2F%3Fk%3D1 xhttp://a/?k=1 q=a+b q=a+b xq=a+b true true q=a+b|q=a+b q=a+b q%3Da%2Bb xq=a+b tagged:a=1 http://b/ mine string default NaN"
+    );
+}
+
+/// `URLSearchParams.prototype.size` is an accessor over the live pairs.
+#[test]
+fn url_search_params_have_a_size() {
+    assert_eq!(
+        eval(
+            r#"const p = new URLSearchParams('a=1&a=2&b=3');
+const u = new URL('http://a/?k=1');
+const out = [p.size, 'size' in p, u.searchParams.size, new URLSearchParams().size];
+p.append('c', '4'); p.delete('a'); u.search = '?x&y&z';
+out.push(p.size, u.searchParams.size);
+p.size = 9; out.push(p.size, Object.keys(p).length);
+const { get, set, enumerable, configurable } = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size');
+out.push(get.call(p), typeof set, enumerable, configurable);
+for (const other of [{}, new Map(), URLSearchParams.prototype, u]) {
+  try { get.call(other); out.push('answered'); } catch (error) { out.push(error.name); }
+}
+class Sized extends URLSearchParams { get size() { return 'own ' + super.size; } }
+out.push(new Sized('a=1').size, Object.create(p, { size: { value: 7 } }).size);
+Object.setPrototypeOf(p, null); out.push(p.size);
+out.join(' ');"#
+        ),
+        "3 true 1 0 2 3 2 0 2 undefined true true TypeError TypeError TypeError TypeError own 1 7 "
+    );
+}
+
 /// Expected outputs in the conversion tests were observed on Node 24.22.3.
 /// Both global URL and the node:url export must reach the same native path.
 #[test]

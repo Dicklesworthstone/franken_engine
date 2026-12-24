@@ -19,7 +19,7 @@ use super::*;
 /// are real own properties of the prototype, installed when it is created.
 /// The [`SPECIES_GETTER_KEY`] rows are the constructors' own
 /// `get [Symbol.species]` (bd-9vouw.278), installed on the constructor.
-pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 88] = [
+pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 89] = [
     // Annex B.2.2.1 (bd-9vouw.284): the one accessor here with a setter
     // ([`InterpreterCore::prototype_accessor_setter`]). Ordinary `o.__proto__`
     // reads and writes keep their direct path while they reach it.
@@ -111,6 +111,8 @@ pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 88] = [
     ("Request", "integrity", "get integrity"),
     ("Request", "keepalive", "get keepalive"),
     ("Request", "duplex", "get duplex"),
+    // WHATWG URL: the number of name-value pairs.
+    ("URLSearchParams", "size", "get size"),
     // WHATWG Encoding (bd-3l74k, bd-9vouw.150).
     ("TextEncoder", "encoding", "get encoding"),
     ("TextDecoder", "encoding", "get encoding"),
@@ -246,7 +248,10 @@ impl InterpreterCore {
             ("set", setter),
             (
                 "enumerable",
-                Value::Bool(matches!(*owner, "TextEncoder" | "TextDecoder")),
+                Value::Bool(matches!(
+                    *owner,
+                    "TextEncoder" | "TextDecoder" | "URLSearchParams"
+                )),
             ),
             ("configurable", Value::Bool(true)),
         ])?;
@@ -405,6 +410,15 @@ impl InterpreterCore {
             && storage_label != Label::Public
         {
             self.join_into_pending_hostcall_result_label(Some(storage_label))?;
+        }
+        // The pairs of a URLSearchParams have a label of their own.
+        if owner == "URLSearchParams"
+            && let Some(state) = self.url_search_params.get(&id)
+        {
+            let size = state.pairs.len();
+            let label = state.lifecycle_label.clone();
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+            return Ok(Value::Int(i64::try_from(size).unwrap_or(i64::MAX)));
         }
         // A RegExp keeps `source` and `flags`; each boolean flag getter
         // reads its letter from `flags` (ES2020 21.2.5.4, ...).
@@ -592,6 +606,7 @@ impl InterpreterCore {
                 self.has_event_family_brand(id, owner)
             }
             "Blob" => object.blob().is_some(),
+            "URLSearchParams" => self.url_search_params.contains_key(&id),
             "Response" => object.fetch_response_slots().is_some(),
             "Request" => object.fetch_request_slots().is_some(),
             "TextEncoder" => object.brand() == Some(text_codec::TEXT_ENCODER_TYPE),

@@ -8185,6 +8185,9 @@ fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static s
         })
         // Native `Readable.from` kernel read as a static hostcall value (bd-305gi.2).
         .or_else(|| (tag == "builtin:StreamReadableFrom").then_some(("Readable", "from")))
+        // What `isUtf8` and `isAscii` of `require('buffer')` call for long
+        // input (bd-5g52h).
+        .or_else(|| (tag == "builtin:BufferValidateBytes").then_some(("buffer", "validateBytes")))
         // querystring's native methods, including the parse/decode and
         // stringify/encode identity aliases (bd-305gi).
         .or_else(|| {
@@ -8292,7 +8295,7 @@ const SLOT0_STATIC_GLOBALS: [&str; 10] = [
     "Number",
     "Buffer",
 ];
-const SLOT0_STATIC_MEMBERS: [&str; 46] = [
+const SLOT0_STATIC_MEMBERS: [&str; 48] = [
     "keys",
     "hasOwn",
     "values",
@@ -8334,6 +8337,8 @@ const SLOT0_STATIC_MEMBERS: [&str; 46] = [
     "parseFloat",
     "alloc",
     "allocUnsafe",
+    "allocUnsafeSlow",
+    "copyBytesFrom",
     "byteLength",
     "concat",
     "compare",

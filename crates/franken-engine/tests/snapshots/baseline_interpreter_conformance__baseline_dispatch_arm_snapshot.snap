@@ -60,14 +60,17 @@ builtin:Boolean
 builtin:Btoa
 builtin:BufferAlloc
 builtin:BufferAllocUnsafe
+builtin:BufferAllocUnsafeSlow
 builtin:BufferByteLength
 builtin:BufferCompare
 builtin:BufferConcat
+builtin:BufferCopyBytesFrom
 builtin:BufferFrom
 builtin:BufferIsBuffer
 builtin:BufferIsEncoding
 builtin:BufferObjectReadUInt32LE
 builtin:BufferObjectToString
+builtin:BufferOf
 builtin:BufferValidateBytes
 builtin:ClassDefineField
 builtin:ClassInitStaticFields

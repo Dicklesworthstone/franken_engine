@@ -1958,6 +1958,8 @@ fn ordinary_built_ins_keep_protected_data_in_their_results() {
         ("buffer made of bytes", "send(Buffer.alloc(64, Buffer.from(S)).toString('latin1'));"),
         ("bytes copied", "const t = Buffer.alloc(64); Buffer.from(S).copy(t); send(t.toString('latin1'));"),
         ("bytes set", "const t = new Uint8Array(64); t.set(Buffer.from(S)); send(t.join());"),
+        ("bytes listed", "send(Buffer.of(...Buffer.from(S)).toString());"),
+        ("bytes behind elements", "send(Buffer.copyBytesFrom(new Uint16Array(Buffer.from(S))).toString('utf16le'));"),
         ("query", "const p = new URLSearchParams(); p.append('k', S); send('' + p);"),
         ("size of a query", "send(String(new URLSearchParams(S.replace(/a/g, '&x')).size));"),
         ("address", "const u = new URL('http://a/'); u.searchParams.set('k', S); send('' + u);"),
@@ -1989,6 +1991,12 @@ fn ordinary_built_ins_keep_protected_data_in_their_results() {
         ("range of a buffer to fill", "const t = Buffer.alloc(2); t.fill('x', b); if (t[0] === 0) emit(i);"),
         ("byte a buffer is filled with", "const t = Buffer.alloc(2); t.fill(b); if (t[1]) emit(i);"),
         ("fill that is refused", "try { Buffer.alloc(2).fill(['00', 'zz'][b], 'hex'); } catch { emit(i); }"),
+        ("byte listed", "if (Buffer.of(b)[0]) emit(i);"),
+        ("item that is refused", "try { Buffer.of([1, 1n][b]); } catch { emit(i); }"),
+        ("size without a pool", "if (Buffer.allocUnsafeSlow(b).length) emit(i);"),
+        ("size that is refused", "try { Buffer.allocUnsafeSlow(-b); } catch { emit(i); }"),
+        ("elements left out", "if (!Buffer.copyBytesFrom(new Uint8Array(1), b).length) emit(i);"),
+        ("elements looked at", "try { Buffer.copyBytesFrom(new Uint8Array(b), -1); } catch { emit(i); }"),
         ("key to delete", "const m = new Map([['x', 1], ['y', 1]]); m.delete(['x', 'y'][b]); if (!m.has('y')) emit(i);"),
         ("map to clear", "const m = [new Map([[1, 1]]), new Map([[1, 1]])]; m[b].clear(); if (!m[1].size) emit(i);"),
         ("object to freeze", "const o = [{}, {}]; Object.freeze(o[b]); if (Object.isFrozen(o[1])) emit(i);"),
@@ -3757,6 +3765,7 @@ fn an_object_stored_while_printing_is_checked_when_it_is_printed() {
 #[test]
 fn the_size_of_a_buffer_is_public_when_only_its_bytes_are_protected() {
     assert_still_sends(&[
+        "const g = Buffer.alloc(512); g.write(S); const valid = require('buffer').isUtf8(g);",
         "const g = Buffer.alloc(8); g.write(S.slice(0, 4)); if (g.length === 8 && g.byteLength === 8)",
         "const g = new Uint8Array(new ArrayBuffer(8), 4); g[0] = S.charCodeAt(0); if (g.byteOffset === 4)",
         "const g = new Uint8Array(4); for (let k = 0; k < g.length; k++) g[k] = S.charCodeAt(k);",
@@ -3771,6 +3780,7 @@ fn the_size_of_a_buffer_is_public_when_only_its_bytes_are_protected() {
         ("write", "const g = Buffer.alloc(64); send(g.toString('utf8', 0, g.write(S)));"),
         ("index", "const g = Buffer.alloc(S.length); for (let k = 0; k < S.length; k++) g[k] = S.charCodeAt(k); send(g.toString());"),
         ("encodeInto", "const g = Buffer.alloc(S.length); new TextEncoder().encodeInto(S, g); send(g.toString());"),
+        ("copy", "send(Buffer.from(Buffer.from(S)).toString());"),
         ("another view", "const g = new Uint8Array(S.length); g.set(Buffer.from(S)); send(new TextDecoder().decode(new Uint8Array(g.buffer)));"),
         ("descriptor", "const g = new Uint8Array(S.length); g.set(Buffer.from(S)); let r = ''; for (let k = 0; k < S.length; k++) r += String.fromCharCode(Object.getOwnPropertyDescriptor(g, k).value); send(r);"),
     ]
@@ -3792,6 +3802,8 @@ fn the_size_of_a_buffer_is_public_when_only_its_bytes_are_protected() {
         ("concat", "const o = { g: Buffer.concat([Buffer.alloc(4)], b) }; if (o.g.length) emit(i);"),
         ("filter", "const o = { g: new Uint8Array([b]).filter((v) => v) }; if (o.g.length) emit(i);"),
         ("structuredClone", "const s = { g: new Uint8Array(1 + b) }; s.g[0] = 1; const o = structuredClone(s); if (o.g.length === 2) emit(i);"),
+        ("validation", "const g = Buffer.alloc(512); g[b] = 128; if (require('buffer').isAscii(g.subarray(1))) emit(i);"),
+        ("own valueOf", "const g = Buffer.alloc(1); g.valueOf = [() => g, () => 'ab'][b]; if (Buffer.from(g).length === 2) emit(i);"),
         ("the bytes", "const g = new Uint8Array(2); g[b] = 1; if (g[1]) emit(i);"),
     ]
     .map(|(name, body)| (name, format!("{COMMONJS} {body}")));

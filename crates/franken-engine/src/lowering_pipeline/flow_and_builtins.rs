@@ -8877,6 +8877,9 @@ pub(crate) fn slot0_static_member_capability(global: &str, member: &str) -> Opti
         ("Buffer", "from") => Some("builtin:BufferFrom"),
         ("Buffer", "alloc") => Some("builtin:BufferAlloc"),
         ("Buffer", "allocUnsafe") => Some("builtin:BufferAllocUnsafe"),
+        ("Buffer", "allocUnsafeSlow") => Some("builtin:BufferAllocUnsafeSlow"),
+        ("Buffer", "of") => Some("builtin:BufferOf"),
+        ("Buffer", "copyBytesFrom") => Some("builtin:BufferCopyBytesFrom"),
         ("Buffer", "byteLength") => Some("builtin:BufferByteLength"),
         ("Buffer", "concat") => Some("builtin:BufferConcat"),
         ("Buffer", "compare") => Some("builtin:BufferCompare"),
@@ -9064,6 +9067,9 @@ pub(super) fn buffer_static_builtin_call_capability(
         "from" => Some("builtin:BufferFrom"),
         "alloc" => Some("builtin:BufferAlloc"),
         "allocUnsafe" => Some("builtin:BufferAllocUnsafe"),
+        "allocUnsafeSlow" => Some("builtin:BufferAllocUnsafeSlow"),
+        "of" => Some("builtin:BufferOf"),
+        "copyBytesFrom" => Some("builtin:BufferCopyBytesFrom"),
         "byteLength" => Some("builtin:BufferByteLength"),
         "concat" => Some("builtin:BufferConcat"),
         "compare" => Some("builtin:BufferCompare"),
@@ -12198,7 +12204,11 @@ pub(super) fn hostcall_exception_is_operand_derived(
         // iterables can carry accessors or unsummarized backing stores.
         // Buffer.alloc/allocUnsafe keep primitive-only arguments; their
         // allocation-size coercion is a different contract.
-        "builtin:BufferFrom" | "builtin:BufferAlloc" | "builtin:BufferAllocUnsafe" => {
+        "builtin:BufferFrom"
+        | "builtin:BufferAlloc"
+        | "builtin:BufferAllocUnsafe"
+        | "builtin:BufferAllocUnsafeSlow"
+        | "builtin:BufferOf" => {
             !inputs.is_empty()
                 && inputs.iter().all(|value| match value.shape {
                     FlowValueShape::Primitive => true,
@@ -12413,6 +12423,9 @@ fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
                 | "builtin:BufferFrom"
                 | "builtin:BufferAlloc"
                 | "builtin:BufferAllocUnsafe"
+                | "builtin:BufferAllocUnsafeSlow"
+                | "builtin:BufferOf"
+                | "builtin:BufferCopyBytesFrom"
                 | "builtin:BufferConcat"
                 | "builtin:ArrayBuffer"
                 | "builtin:Uint8Array"
@@ -13756,6 +13769,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                                         "from"
                                             | "alloc"
                                             | "allocUnsafe"
+                                            | "allocUnsafeSlow"
+                                            | "of"
+                                            | "copyBytesFrom"
                                             | "concat"
                                             | "byteLength"
                                             | "compare"
@@ -13804,7 +13820,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                             Some("from") => FlowValueShape::BufferStaticFactoryMethod(
                                 BufferStaticFactoryKind::From,
                             ),
-                            Some("alloc" | "allocUnsafe") => {
+                            Some("alloc" | "allocUnsafe" | "allocUnsafeSlow") => {
                                 FlowValueShape::BufferStaticFactoryMethod(
                                     BufferStaticFactoryKind::Alloc,
                                 )
@@ -15106,6 +15122,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     && matches!(
                         capability.as_str(),
                         "builtin:BufferAllocUnsafe"
+                            | "builtin:BufferAllocUnsafeSlow"
+                            | "builtin:BufferOf"
                             | "builtin:BufferConcat"
                             // bd-dign3: an engine-owned zero-filled ArrayBuffer
                             // is a closed aggregate of primitive bytes, same as

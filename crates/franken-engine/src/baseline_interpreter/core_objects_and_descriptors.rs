@@ -13398,7 +13398,18 @@ impl InterpreterCore {
                 Ok(Value::Object(view_id))
             }
             "builtin:BufferFrom" => self.buffer_from(module, args),
-            "builtin:BufferAlloc" | "builtin:BufferAllocUnsafe" => self.buffer_alloc(module, args),
+            "builtin:BufferAlloc" => self.buffer_alloc(module, args),
+            // Only the size counts. The bytes that Node leaves as they were
+            // are zero here.
+            "builtin:BufferAllocUnsafe" | "builtin:BufferAllocUnsafeSlow" => {
+                let size = RegRange {
+                    count: args.count.min(1),
+                    ..args
+                };
+                self.buffer_alloc(module, size)
+            }
+            "builtin:BufferOf" => self.buffer_of(module, args),
+            "builtin:BufferCopyBytesFrom" => self.buffer_copy_bytes_from(args),
             "builtin:BufferByteLength" => self.buffer_byte_length(args),
             "builtin:BufferConcat" => self.buffer_concat(args),
             "builtin:BufferCompare" => self.buffer_static_compare(args),

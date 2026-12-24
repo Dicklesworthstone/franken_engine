@@ -6879,23 +6879,69 @@ impl InterpreterCore {
         Ok(truncated as usize)
     }
 
-    pub(super) fn required_buffer_size_arg(
-        &self,
-        args: RegRange,
-    ) -> Result<usize, InterpreterError> {
-        let Some(value) = self.builtin_arg(args, 0)? else {
-            return Err(InterpreterError::TypeError {
-                expected: "Buffer size argument of type number".to_string(),
-                got: "undefined".to_string(),
-            });
+    /// The size argument of `Buffer.alloc` and its variants. As in Node, a
+    /// fraction is dropped and anything but a number from 0 to 2 ** 53 - 1 is
+    /// refused. A legal size above this engine's own limit is a RangeError too.
+    fn required_buffer_size_arg(&mut self, args: RegRange) -> Result<usize, InterpreterError> {
+        let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let number = match &value {
+            Value::Int(number) => *number as f64,
+            Value::Float(number) => number.inner(),
+            other => return Err(self.buffer_number_expected("size", other)),
         };
-        self.buffer_numeric_length(&value, "size", false)
+        if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&number) {
+            let wanted = format!(">= 0 && <= {MAX_SAFE_INTEGER}");
+            return Err(self.buffer_number_out_of_range("size", &wanted, number));
+        }
+        match self.buffer_numeric_length(&value, "size", false) {
+            Err(InterpreterError::RangeError { message }) => {
+                Err(self.throw_buffer_node_error("RangeError", "ERR_OUT_OF_RANGE", message))
+            }
+            length => length,
+        }
+    }
+
+    /// Node's complaint about an argument that has to be a number.
+    fn buffer_number_expected(&mut self, name: &str, value: &Value) -> InterpreterError {
+        let received = self.node_received_description(value);
+        self.throw_buffer_node_error(
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            format!("The \"{name}\" argument must be of type number. Received {received}"),
+        )
+    }
+
+    /// Node's complaint about a number that is not what `wanted` says.
+    fn buffer_number_out_of_range(
+        &mut self,
+        name: &str,
+        wanted: &str,
+        number: f64,
+    ) -> InterpreterError {
+        self.throw_buffer_node_error(
+            "RangeError",
+            "ERR_OUT_OF_RANGE",
+            format!(
+                "The value of \"{name}\" is out of range. It must be {wanted}. Received {}",
+                node_out_of_range_received(number)
+            ),
+        )
     }
 
     pub(super) fn buffer_from(
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        self.observe_buffer_arguments(args, |core| core.buffer_from_observed(module, args))
+    }
+
+    /// Run `make` with the labels of `args` and of all that it reads through
+    /// them counted for what it returns.
+    fn observe_buffer_arguments(
+        &mut self,
+        args: RegRange,
+        make: impl FnOnce(&mut Self) -> Result<Value, InterpreterError>,
     ) -> Result<Value, InterpreterError> {
         let end =
             args.start
@@ -6905,8 +6951,103 @@ impl InterpreterCore {
                     max: self.config.max_registers,
                 })?;
         let observation = self.begin_property_observation(args.start..end)?;
-        let outcome = self.buffer_from_observed(module, args);
+        let outcome = make(self);
         self.finish_property_read_observation(observation, outcome)
+    }
+
+    /// `Buffer.of(...items)`: a byte for each item, converted as if it were
+    /// stored in a Uint8Array.
+    pub(super) fn buffer_of(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        self.observe_buffer_arguments(args, |core| {
+            // As in buffer_from_observed: collect only while a conversion runs.
+            core.gc_nested_request = None;
+            let created = core.alloc_zeroed_buffer(args.count as usize, 0)?;
+            for index in 0..args.count {
+                core.json_charge_work()?;
+                let item = core.arg_or_undefined(args, index)?;
+                let number = core.with_gc_nested_request(vec![Value::Object(created)], |core| {
+                    core.conversion_to_number(module, item, false)
+                })?;
+                core.observe_scoped_callback_result()?;
+                let byte = Self::typed_array_unsigned_mod_f64(number, 256) as u8;
+                let label = core.json_parse_context_label()?;
+                core.join_binary_storage_label(created, &label)?;
+                let view = core.typed_array_view_for_object(created)?.ok_or_else(|| {
+                    InterpreterError::InternalError {
+                        details: "fresh Buffer has no Uint8Array backing view".to_string(),
+                    }
+                })?;
+                core.with_array_buffer_bytes_mut(view.buffer, |bytes| {
+                    bytes[view.byte_offset + index as usize] = byte;
+                })?;
+            }
+            core.buffer_from_result(created)
+        })
+    }
+
+    /// `Buffer.copyBytesFrom(view, offset, length)`: a copy of the memory
+    /// behind `length` elements of a typed array, from element `offset` on.
+    pub(super) fn buffer_copy_bytes_from(
+        &mut self,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let source = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let view = match &source {
+            Value::Object(id) => self.typed_array_view_for_object(*id)?,
+            _ => None,
+        };
+        let Some(view) = view else {
+            let received = self.node_received_description(&source);
+            return Err(self.throw_buffer_node_error(
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                format!(
+                    "The \"view\" argument must be an instance of TypedArray. Received {received}"
+                ),
+            ));
+        };
+        let label = self.join_arg_range_label(args)?.join(
+            self.binary_storage_label_ref(view.buffer)
+                .unwrap_or(&Label::Public),
+        );
+        // It also decides which of the checks below are reached.
+        self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        let mut elements = 0..0;
+        if view.length > 0 {
+            let start = match self.builtin_arg(args, 1)? {
+                None | Some(Value::Undefined) => 0,
+                Some(offset) => {
+                    self.buffer_fill_bound("offset", &offset, MAX_SAFE_INTEGER as usize)?
+                }
+            };
+            if start < view.length {
+                let end = match self.builtin_arg(args, 2)? {
+                    None | Some(Value::Undefined) => view.length,
+                    Some(length) => self
+                        .buffer_fill_bound("length", &length, MAX_SAFE_INTEGER as usize)?
+                        .saturating_add(start)
+                        .min(view.length),
+                };
+                elements = start..end;
+            }
+        }
+        let width = view.kind.element_size();
+        let copied = TypedArrayView {
+            kind: TypedArrayKind::Uint8,
+            byte_offset: view.byte_offset + elements.start * width,
+            byte_length: elements.len() * width,
+            length: elements.len() * width,
+            ..view
+        };
+        self.check_buffer_temporary_bytes(copied.byte_length)?;
+        let bytes = self.typed_array_view_bytes(&copied)?.to_vec();
+        let copy = self.alloc_buffer_from_bytes(&bytes)?;
+        self.join_binary_storage_label(copy, &label)?;
+        Ok(Value::Object(copy))
     }
 
     fn buffer_from_observed(
@@ -6965,13 +7106,12 @@ impl InterpreterCore {
                 .is_truthy()
             {
                 let method = self.buffer_from_property(module, &source, &value_of)?;
-                let converted = if module.is_none()
-                    && matches!(&method, Value::BuiltinFunction(builtin)
-                        if builtin.kind == BuiltinFunctionKind::ObjectPrototypeValueOf)
+                let converted = if matches!(&method, Value::BuiltinFunction(builtin)
+                    if builtin.kind == BuiltinFunctionKind::ObjectPrototypeValueOf)
                 {
-                    // Internal callers without guest bytecode can still copy
-                    // ordinary arrays and typed arrays. Run the exact native
-                    // intrinsic body; every guest hook retains normal dispatch.
+                    // The method that nearly every object inherits answers the
+                    // object itself, so nothing depends on what is in it. An
+                    // internal caller has no guest bytecode to call it from.
                     self.object_prototype_value_of_value(source.clone())?
                 } else {
                     self.invoke_inline_method_call(module, method, source.clone(), Vec::new())?
@@ -7196,17 +7336,7 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let mut label = self.join_arg_range_label(args)?;
-        let length = match self.required_buffer_size_arg(args) {
-            Ok(length) => length,
-            Err(InterpreterError::RangeError { message }) => {
-                return Err(self.throw_buffer_node_error(
-                    "RangeError",
-                    "ERR_OUT_OF_RANGE",
-                    message,
-                ));
-            }
-            Err(err) => return Err(err),
-        };
+        let length = self.required_buffer_size_arg(args)?;
         let fill = self.builtin_arg(args, 1)?;
         if let Some(Value::Object(fill_id)) = fill {
             if let Some(storage) = self.binary_storage_label_ref(fill_id) {
@@ -8684,7 +8814,8 @@ impl InterpreterCore {
         }
     }
 
-    /// The `offset` or `end` of a fill: an integer from 0 to `maximum`.
+    /// The `offset` or `end` of a fill, or a bound of
+    /// `Buffer.copyBytesFrom`: an integer from 0 to `maximum`.
     fn buffer_fill_bound(
         &mut self,
         name: &str,
@@ -8694,14 +8825,7 @@ impl InterpreterCore {
         let number = match value {
             Value::Int(number) => *number as f64,
             Value::Float(number) => number.inner(),
-            other => {
-                let received = self.node_received_description(other);
-                return Err(self.throw_buffer_node_error(
-                    "TypeError",
-                    "ERR_INVALID_ARG_TYPE",
-                    format!("The \"{name}\" argument must be of type number. Received {received}"),
-                ));
-            }
+            other => return Err(self.buffer_number_expected(name, other)),
         };
         let wanted = if !number.is_finite() || number.fract() != 0.0 {
             "an integer".to_string()
@@ -8710,14 +8834,7 @@ impl InterpreterCore {
         } else {
             return Ok(number as usize);
         };
-        Err(self.throw_buffer_node_error(
-            "RangeError",
-            "ERR_OUT_OF_RANGE",
-            format!(
-                "The value of \"{name}\" is out of range. It must be {wanted}. Received {}",
-                node_out_of_range_received(number)
-            ),
-        ))
+        Err(self.buffer_number_out_of_range(name, &wanted, number))
     }
 
     pub(super) fn buffer_copy(

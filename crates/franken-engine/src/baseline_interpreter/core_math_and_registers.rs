@@ -14785,7 +14785,9 @@ impl InterpreterCore {
     /// `prototype` and the value properties (`Number.MAX_SAFE_INTEGER`,
     /// `Symbol.iterator`, `Uint8Array.BYTES_PER_ELEMENT`) are read-only, the
     /// static methods writable and configurable, all non-enumerable (ES2020
-    /// clause 17); V8's `Error.stackTraceLimit` is a plain data property.
+    /// clause 17); V8's `Error.stackTraceLimit` and Node's members of `Buffer`
+    /// are plain data properties. Packages such as `safe-buffer` copy the
+    /// latter with a `for...in` loop.
     /// `None` for a key the constructor only inherits (Function.prototype's
     /// members, %TypedArray%'s `from` and `of` on a concrete typed array
     /// constructor) and for one it does not have.
@@ -14812,6 +14814,7 @@ impl InterpreterCore {
                     "canParse" | "parse" | "createObjectURL" | "revokeObjectURL"
                 ))
             || (name == "Response" && matches!(key, "error" | "json" | "redirect"))
+            || (name == "Buffer" && key != "prototype")
         {
             PropertyAttributes {
                 writable: true,
@@ -14846,6 +14849,24 @@ impl InterpreterCore {
                     .iter()
                     .filter_map(|&(_, owner, key)| (owner == name).then_some(key)),
             );
+            return keys;
+        }
+        if name == "Buffer" {
+            // In the order in which Node adds them.
+            keys.extend([
+                "poolSize",
+                "from",
+                "copyBytesFrom",
+                "of",
+                "alloc",
+                "allocUnsafe",
+                "allocUnsafeSlow",
+                "isBuffer",
+                "compare",
+                "isEncoding",
+                "concat",
+                "byteLength",
+            ]);
             return keys;
         }
         keys.extend(

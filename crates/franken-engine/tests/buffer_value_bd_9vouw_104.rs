@@ -10,9 +10,7 @@
 //! linked to it. Expected strings are Node v22.2.0's output for the same
 //! programs.
 //!
-//! No-claim: `buf.map(...)` and the other species-creating methods return a
-//! Uint8Array, not a Buffer (Node: Buffer); `Buffer.isEncoding`,
-//! `Buffer.allocUnsafeSlow` and `class X extends Buffer` are not covered;
+//! No-claim: `class X extends Buffer` is not covered and
 //! `Object.getPrototypeOf(Buffer)` is not `Uint8Array`. The alias regressions
 //! also cover source-eval authority admission (bd-9vouw.166); they do not grant
 //! filesystem, network, environment, or process authority.
@@ -262,6 +260,69 @@ fn buffer_statics_as_values() {
         eval(source),
         "ab 0707 ab true false 3 -1 from/3,alloc/3,allocUnsafe/1,byteLength/2,concat/2,compare/2,isBuffer/1"
     );
+}
+
+/// The factories that take items, a size or a typed array, with their errors,
+/// and the list of all statics. `safe-buffer`, which many packages use, wants
+/// `allocUnsafeSlow` or else copies the statics with a `for...in` loop. The
+/// expected lines were printed by Node v25.9.0.
+#[test]
+fn buffer_has_and_lists_every_static_of_node() {
+    let source = r#"const tried = (make) => { try { const made = make(); return Buffer.isBuffer(made) ? made.toString('hex') || 'empty' : String(made); }
+  catch (error) { return error.name + ' ' + error.code + ' ' + error.message; } };
+const words = new Uint16Array([1, 2, 0xffff]);
+const copy = {}; for (const name in Buffer) copy[name] = Buffer[name];
+const { of, allocUnsafeSlow, copyBytesFrom } = Buffer;
+[
+  () => Buffer.of(1, 2, 300, -1), () => Buffer.of('7', 'x', { valueOf() { return 9; } }), () => Buffer.of(),
+  () => of(5, 6), () => Buffer.of === Uint8Array.of, () => Buffer.of(1n),
+  () => Buffer.allocUnsafeSlow(3), () => allocUnsafeSlow(2.9), () => Buffer.allocUnsafe(2, 7).length,
+  () => Buffer.alloc(-1), () => Buffer.alloc('3'), () => Buffer.allocUnsafe(), () => Buffer.allocUnsafeSlow(NaN),
+  () => Buffer.alloc(2 ** 60),
+  () => Buffer.copyBytesFrom(words), () => copyBytesFrom(words, 1), () => Buffer.copyBytesFrom(words, 1, 1),
+  () => Buffer.copyBytesFrom(words, 1, 9), () => Buffer.copyBytesFrom(words, 3), () => Buffer.copyBytesFrom(words, 3, -1),
+  () => Buffer.copyBytesFrom(words, undefined, 2), () => Buffer.copyBytesFrom(words.subarray(1, 2)),
+  () => Buffer.copyBytesFrom([1, 2]), () => Buffer.copyBytesFrom(words, -1), () => Buffer.copyBytesFrom(words, '1'),
+  () => Buffer.copyBytesFrom(words, 1, 1.5), () => Buffer.copyBytesFrom(new Uint8Array(0), -1),
+  () => { const from = new Uint8Array([1]); const made = Buffer.copyBytesFrom(from); from[0] = 9; return made; },
+  () => Object.keys(Buffer), () => Object.keys(copy).length, () => copy.isBuffer(copy.concat([copy.from('a')])),
+  () => [of, allocUnsafeSlow, copyBytesFrom].map((f) => f.name + '/' + f.length),
+  () => JSON.stringify(Object.getOwnPropertyDescriptor(Buffer, 'poolSize')),
+].map(tried).join('\n');"#;
+    let expected = r#"01022cff
+070009
+empty
+0506
+false
+TypeError undefined Cannot convert a BigInt value to a number
+000000
+0000
+2
+RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+TypeError ERR_INVALID_ARG_TYPE The "size" argument must be of type number. Received type string ('3')
+TypeError ERR_INVALID_ARG_TYPE The "size" argument must be of type number. Received undefined
+RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received NaN
+RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received 1_152_921_504_606_847_000
+01000200ffff
+0200ffff
+0200
+0200ffff
+empty
+empty
+01000200
+0200
+TypeError ERR_INVALID_ARG_TYPE The "view" argument must be an instance of TypedArray. Received an instance of Array
+RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be an integer. Received 1.5
+empty
+01
+poolSize,from,copyBytesFrom,of,alloc,allocUnsafe,allocUnsafeSlow,isBuffer,compare,isEncoding,concat,byteLength
+12
+true
+of/0,allocUnsafeSlow/1,copyBytesFrom/3
+{"value":8192,"writable":true,"enumerable":true,"configurable":true}"#;
+    assert_eq!(eval(source), expected);
 }
 
 /// Instances inherit from Buffer.prototype, which inherits from Uint8Array.prototype.

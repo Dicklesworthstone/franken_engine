@@ -854,13 +854,14 @@ impl InterpreterCore {
         self.join_object_mutation_label(global, label)?;
         let previous_label = self.own_stored_runtime_property_label(global, &key);
         self.set_own_runtime_property_label(global, &key, label)?;
-        let committed = match self.proxy_aware_set_runtime_property(
+        let committed = match self.proxy_aware_set_labelled(
             module,
             global,
             &key,
             value,
             Value::Object(global),
             0,
+            Some(label),
         ) {
             Ok(committed) => committed,
             Err(error) => {
@@ -4648,7 +4649,7 @@ impl InterpreterCore {
                                 &Value::Int(i64::from(*byte)),
                             )?;
                         }
-                        self.join_binary_storage_label(*buffer_id, &filesystem_result_label)?;
+                        self.join_written_bytes_label(*buffer_id, &filesystem_result_label)?;
                     }
                     Value::Int(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
                 }

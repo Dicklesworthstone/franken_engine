@@ -496,7 +496,8 @@ impl InterpreterCore {
         args: RegRange,
         module: Option<&Ir3Module>,
     ) -> Result<Value, InterpreterError> {
-        let label = self.join_arg_range_with_object_mutation_label(args)?;
+        // What is inside a value keeps its own label.
+        let label = self.join_arg_range_label(args)?;
         match cap {
             "promise:constructor" => {
                 // Create a new pending promise and return its handle.
@@ -1455,7 +1456,7 @@ impl InterpreterCore {
         {
             return Ok(Value::Undefined);
         }
-        let label = self.join_arg_range_with_object_mutation_label(args)?;
+        let label = self.join_arg_range_label(args)?;
         if is_resolve {
             self.resolve_promise_with_value(module, promise, argument, label)?;
         } else {
@@ -4471,7 +4472,7 @@ impl InterpreterCore {
             }
             self.typed_array_indexed_set_property(object_id, key, &converted)?;
             if combined != Label::Public {
-                self.join_binary_storage_label(object_id, &combined)?;
+                self.join_written_bytes_label(object_id, &combined)?;
                 self.join_object_mutation_label(object_id, &combined)?;
             }
         }
@@ -4798,7 +4799,7 @@ impl InterpreterCore {
                 if copied == 0 {
                     // A failed label allocation must precede any byte write.
                     let label = self.json_parse_context_label()?;
-                    self.join_binary_storage_label(target_id, &label)?;
+                    self.join_written_bytes_label(target_id, &label)?;
                 }
                 let width = (count - copied).min(group);
                 let relative = if backwards {
@@ -4865,7 +4866,7 @@ impl InterpreterCore {
                 };
                 if index == 0 {
                     let label = self.json_parse_context_label()?;
-                    self.join_binary_storage_label(target_id, &label)?;
+                    self.join_written_bytes_label(target_id, &label)?;
                 }
                 self.with_array_buffer_bytes_mut(target_view.buffer, |bytes| {
                     Self::write_typed_array_element_bytes_at_offset(
@@ -4929,7 +4930,7 @@ impl InterpreterCore {
                 self.typed_array_element_value(Some(module), target_view.kind, value)?;
             self.observe_scoped_callback_result()?;
             let label = self.json_parse_context_label()?;
-            self.join_binary_storage_label(target_id, &label)?;
+            self.join_written_bytes_label(target_id, &label)?;
             // Re-read the view after conversion. A detached/shrunken target
             // skips the write, but later source getters and conversions run.
             self.typed_array_indexed_set_property(
@@ -5647,7 +5648,7 @@ impl InterpreterCore {
             })?;
             let reverse_label = self.clone_active_execution_context_label()?;
             if reverse_label != Label::Public {
-                self.join_binary_storage_label(target_id, &reverse_label)?;
+                self.join_written_bytes_label(target_id, &reverse_label)?;
                 self.join_into_pending_hostcall_result_label(Some(reverse_label))?;
             }
             return Ok(Value::Object(target_id));
@@ -5883,7 +5884,7 @@ impl InterpreterCore {
                 Ok::<(), InterpreterError>(())
             })??;
             if sort_label != Label::Public {
-                self.join_binary_storage_label(target_id, &sort_label)?;
+                self.join_written_bytes_label(target_id, &sort_label)?;
                 self.join_into_pending_hostcall_result_label(Some(sort_label))?;
             }
             Ok(Value::Object(target_id))
@@ -8133,7 +8134,7 @@ impl InterpreterCore {
             let offset = self.buffer_offset_arg(args, 1, &view, width)?;
             let range = self.buffer_integer_range(&view, offset, width)?;
             let label = self.json_parse_context_label()?;
-            self.join_binary_storage_label(target_id, &label)?;
+            self.join_written_bytes_label(target_id, &label)?;
             self.with_array_buffer_bytes_mut(view.buffer, |storage| {
                 let slot = storage
                     .get_mut(range)
@@ -8665,7 +8666,7 @@ impl InterpreterCore {
             && self.binary_storage_label_ref(source_id) > self.binary_storage_label_ref(target_id)
         {
             let label = self.authenticated_buffer_backing_label(source_id, 2)?;
-            self.join_binary_storage_label(target_id, &label)?;
+            self.join_written_bytes_label(target_id, &label)?;
         }
         self.copy_buffer_range(
             source_view.buffer,
@@ -9640,19 +9641,11 @@ impl InterpreterCore {
             expected: "array callback index within i64".to_string(),
             got: element_index.to_string(),
         })?;
-        // The element's stored label (and the array's own) labels the
-        // callback's first argument.
-        let element_label = self
-            .array_element_label(array_id, element_index)
-            .join(
-                self.object_mutation_labels
-                    .get(&array_id)
-                    .unwrap_or(&Label::Public),
-            )
-            .join(
-                self.binary_storage_label_ref(array_id)
-                    .unwrap_or(&Label::Public),
-            );
+        // The element's stored label labels the callback's first argument.
+        let element_label = self.array_element_label(array_id, element_index).join(
+            self.binary_storage_label_ref(array_id)
+                .unwrap_or(&Label::Public),
+        );
         let element_label = match self.element_getter_label.take() {
             Some(returned) => element_label.join(&returned),
             None => element_label,
@@ -10146,16 +10139,12 @@ impl InterpreterCore {
         }
         let mut entry_label = match &entry {
             Value::Object(entry_id) => self
-                .object_mutation_labels
-                .get(entry_id)
-                .into_iter()
-                .chain(self.binary_storage_label_ref(*entry_id))
-                .max()
+                .binary_storage_label_ref(*entry_id)
                 .cloned()
                 .unwrap_or(Label::Public),
             _ => Label::Public,
         };
-        // Preserve descriptor, shape and callback provenance before the next
+        // Preserve descriptor and callback provenance before the next
         // Get or key conversion can replace the pending result carrier.
         let key_value = self.iterator_protocol_value_property(
             module,
@@ -10207,11 +10196,7 @@ impl InterpreterCore {
         // (a Map has no `length`).
         let mut observed_label = match &source {
             Value::Object(source_id) => self
-                .object_mutation_labels
-                .get(source_id)
-                .into_iter()
-                .chain(self.binary_storage_label_ref(*source_id))
-                .max()
+                .binary_storage_label_ref(*source_id)
                 .cloned()
                 .unwrap_or(Label::Public),
             _ => Label::Public,
@@ -10475,7 +10460,7 @@ impl InterpreterCore {
     }
 
     /// Join provenance already observed while compacting an array result.
-    /// The source length and mutation state matter even when it has no elements.
+    /// The source length matters even when it has no elements.
     pub(super) fn array_result_prefix_label(
         &self,
         source: ObjectId,
@@ -10486,8 +10471,7 @@ impl InterpreterCore {
         let mut winner = input_label;
         for candidate in [
             self.array_string_property_label_ref(source, &length_key),
-            self.object_mutation_labels.get(&source),
-            self.object_mutation_labels.get(&result),
+            self.array_string_property_label_ref(result, &length_key),
             self.pending_hostcall_result_label.as_ref(),
         ]
         .into_iter()
@@ -14307,7 +14291,7 @@ impl InterpreterCore {
         property: &Value,
     ) -> Result<bool, InterpreterError> {
         if let Value::Object(object_id) = receiver {
-            self.join_pending_hostcall_object_state_label(*object_id)?;
+            self.join_pending_hostcall_stream_label(*object_id)?;
             // A typed array owns exactly its valid integer indices among
             // the numeric keys (ES2024 10.4.5.1).
             let key = self.executable_property_key_from_value(property);
@@ -14358,7 +14342,7 @@ impl InterpreterCore {
         }
         if let Some(own) = self.function_own_property_exists(module, receiver, &key)? {
             if let Some(backing) = self.own_property_holder(Some(module), receiver, false)? {
-                self.join_pending_hostcall_object_state_label(backing)?;
+                self.join_pending_hostcall_stream_label(backing)?;
             }
             return Ok(own);
         }
@@ -14367,7 +14351,7 @@ impl InterpreterCore {
         }
         let backing = self.own_property_holder(Some(module), receiver, false)?;
         if let Some(backing) = backing {
-            self.join_pending_hostcall_object_state_label(backing)?;
+            self.join_pending_hostcall_stream_label(backing)?;
             return Ok(self.object_own_property_contains(&Value::Object(backing), property));
         }
         Ok(false)

@@ -2806,32 +2806,9 @@ impl InterpreterCore {
         value: &Value,
     ) -> Result<ObjectId, InterpreterError> {
         match self.own_property_holder(module, value, false)? {
-            Some(backing) => {
-                self.observe_exotic_backing_shape(backing)?;
-                Ok(backing)
-            }
+            Some(backing) => Ok(backing),
             None => self.initial_exotic_prototype_link(value),
         }
-    }
-
-    /// Prototype selection is observable even without an inline callback
-    /// scope, as for direct `in` and `instanceof` bytecodes.
-    pub(super) fn observe_exotic_backing_shape(
-        &mut self,
-        backing: ObjectId,
-    ) -> Result<(), InterpreterError> {
-        if let Some(shape) = self.object_mutation_labels.get(&backing) {
-            let label = self.clone_dominant_label_with_temporary_budget(
-                self.pending_hostcall_result_label
-                    .as_ref()
-                    .unwrap_or(&Label::Public),
-                shape,
-                0,
-            )?;
-            self.replace_pending_hostcall_result_label(Some(label))?;
-            self.observe_scoped_callback_result()?;
-        }
-        Ok(())
     }
 
     /// GetMethod for optional iterator hooks. `next` acquisition deliberately
@@ -3223,18 +3200,11 @@ impl InterpreterCore {
             }
             ForOfStep::Array { iterator, index } => {
                 let receiver = iterator.receiver.clone();
-                if let Value::Object(object_id) = &receiver {
-                    if let Some(array_label) = self
-                        .object_mutation_labels
-                        .get(object_id)
-                        .into_iter()
-                        .chain(self.binary_storage_label_ref(*object_id))
-                        .max()
-                        .cloned()
-                        && array_label != Label::Public
-                    {
-                        self.join_into_pending_hostcall_result_label(Some(array_label))?;
-                    }
+                if let Value::Object(object_id) = &receiver
+                    && let Some(bytes) = self.binary_storage_label_ref(*object_id).cloned()
+                    && bytes != Label::Public
+                {
+                    self.join_into_pending_hostcall_result_label(Some(bytes))?;
                 }
                 // A typed array iterated by Array.prototype.values / keys /
                 // entries reads its view's length each step, and a view out
@@ -3864,9 +3834,6 @@ impl InterpreterCore {
             for root in presence_roots.into_iter().flatten() {
                 let mut current = root;
                 for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-                    if let Some(mut_label) = self.object_mutation_labels.get(&current) {
-                        presence_label = presence_label.join(mut_label);
-                    }
                     if let Some(storage) = self.binary_storage_label_ref(current) {
                         presence_label = presence_label.join(storage);
                     }
@@ -7234,9 +7201,13 @@ impl InterpreterCore {
     /// A read of the object itself joins this for the object it names. A Proxy
     /// has no such state, so forwarding to its target reports the target's.
     /// (`stream_state_label` follows a Proxy by itself.)
-    fn observe_native_state(&mut self, object_id: ObjectId) -> Result<(), InterpreterError> {
+    fn observe_native_state(
+        &mut self,
+        object_id: ObjectId,
+        key: &RuntimePropertyKey,
+    ) -> Result<(), InterpreterError> {
         let label = [
-            self.binary_storage_label_ref(object_id),
+            self.binary_read_label_ref(object_id, key),
             self.url_state_label_ref(object_id),
             self.cluster_state_label_ref(object_id),
         ]
@@ -7356,7 +7327,9 @@ impl InterpreterCore {
                     && let Some(value) = self.view_internal_slot(*view, "TypedArray", name)
                 {
                     self.capture_property_resolution_found(key, id, depth);
-                    self.observe_binary_source_object(*view)?;
+                    if let Some(label) = self.binary_size_label_ref(*view).cloned() {
+                        self.json_observe_label(label)?;
+                    }
                     return Ok(value);
                 }
             }
@@ -9105,12 +9078,6 @@ impl InterpreterCore {
         // hold values: no collection until this returns.
         self.gc_nested_request = None;
         let key = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
-        if let Value::Object(object_id) = receiver
-            && let Some(mut_label) = self.object_mutation_labels.get(object_id).cloned()
-            && mut_label != Label::Public
-        {
-            self.join_into_pending_hostcall_result_label(Some(mut_label))?;
-        }
         Ok(match self.get_v(module, receiver, &key)? {
             Value::Str(tag) => Value::str(format!("[object {tag}]")),
             _ => Value::str(format!("[object {builtin_tag}]")),
@@ -10691,7 +10658,7 @@ impl InterpreterCore {
         {
             return self.get_v_with_receiver(module, &function, key, receiver, depth + 1);
         }
-        self.observe_native_state(target)?;
+        self.observe_native_state(target, key)?;
         self.proxy_aware_get_runtime_property(module, target, key, receiver, depth + 1)
     }
 
@@ -11025,6 +10992,25 @@ impl InterpreterCore {
         receiver: Value,
         depth: u32,
     ) -> Result<bool, InterpreterError> {
+        self.proxy_aware_set_labelled(module, object_id, key, value, receiver, depth, None)
+    }
+
+    /// The same for a caller that knows the label of the assigned value; see
+    /// `resolve_accessor_set`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "[[Set]] with its receiver, its depth and the label of the value"
+    )]
+    pub(super) fn proxy_aware_set_labelled(
+        &mut self,
+        module: Option<&Ir3Module>,
+        object_id: ObjectId,
+        key: &RuntimePropertyKey,
+        value: Value,
+        receiver: Value,
+        depth: u32,
+        assigned: Option<&Label>,
+    ) -> Result<bool, InterpreterError> {
         // ECMA-262 10.4.6.9: namespace [[Set]] always refuses, without
         // inspecting Receiver, including a distinct object, inheritance or
         // transparent Proxy forwarding. Writable export descriptors support
@@ -11144,13 +11130,14 @@ impl InterpreterCore {
                                 .get(owner.0 as usize)
                                 .is_some_and(|object| object.typed_array.is_some()))
                     {
-                        return self.proxy_aware_set_runtime_property(
+                        return self.proxy_aware_set_labelled(
                             module,
                             owner,
                             key,
                             value,
                             receiver,
                             owner_depth,
+                            assigned,
                         );
                     }
                     let Some(object) = self.heap.get(owner.0 as usize) else {
@@ -11165,7 +11152,8 @@ impl InterpreterCore {
                     if !slot && object.contains_own_runtime_property(key) {
                         if let Some(property) = Self::own_accessor_for_set(object, key) {
                             self.observe_stored_label(owner, key)?;
-                            return self.resolve_accessor_set(module, property, receiver, value);
+                            return self
+                                .resolve_accessor_set(module, property, receiver, value, assigned);
                         }
                         // ES2020 9.1.9.2 OrdinarySetWithOwnDescriptor: an own or
                         // inherited non-writable data property rejects the write.
@@ -11422,7 +11410,7 @@ impl InterpreterCore {
             return Ok(true);
         }
 
-        self.proxy_aware_set_runtime_property(module, target, key, value, receiver, depth + 1)
+        self.proxy_aware_set_labelled(module, target, key, value, receiver, depth + 1, assigned)
     }
 
     /// Resolve the object on which ordinary `[[Set]]` creates/replaces a data
@@ -12168,17 +12156,9 @@ impl InterpreterCore {
         if let Some(storage) = self.binary_storage_label_ref(source_id) {
             structural_label = structural_label.join(storage);
         }
-        // Check the live bound for each source. A previous source can
-        // have run getters or setters since the last property copy.
-        if self.dynamic_labels_may_exceed(&structural_label)
-            && let Some(label) = self.dynamic_argument_label_ref(&source)
-            && label > &structural_label
-        {
-            structural_label = label.clone();
-        }
-        // What decides which properties are read. The values in the source do
-        // not, though their label may be part of `structural_label` by now.
-        let mut chosen_label = source_label.join(&self.stream_state_label(source_id));
+        // `structural_label` is what decides which properties are copied, and
+        // labels the copy itself. The values keep their own labels; a caller
+        // that sees this fail learns of all it had read.
         let mut accumulated_label = structural_label.clone();
         let mut key_bytes = 0u64;
         let result: Result<(), InterpreterError> = (|| {
@@ -12198,7 +12178,6 @@ impl InterpreterCore {
                 };
             if let Some(keys_label) = self.take_pending_hostcall_result_label() {
                 structural_label = structural_label.join(&keys_label);
-                chosen_label = chosen_label.join(&keys_label);
                 accumulated_label = accumulated_label.join(&keys_label);
             }
             // Retain the key snapshot under the shared memory budget throughout
@@ -12222,7 +12201,6 @@ impl InterpreterCore {
                 let enumerable = self.copy_own_key_is_enumerable(module, source_id, &key, 0)?;
                 if let Some(desc_label) = self.take_pending_hostcall_result_label() {
                     structural_label = structural_label.join(&desc_label);
-                    chosen_label = chosen_label.join(&desc_label);
                     accumulated_label = accumulated_label.join(&desc_label);
                 }
                 if !enumerable {
@@ -12239,7 +12217,7 @@ impl InterpreterCore {
                     source_id,
                     &key,
                     source.clone(),
-                    &chosen_label,
+                    &structural_label,
                 )?;
                 let (value, getter_label) = match copied {
                     Some(read) => read,
@@ -12272,9 +12250,14 @@ impl InterpreterCore {
             Ok(())
         })();
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(key_bytes);
+        let observed = if result.is_ok() {
+            structural_label
+        } else {
+            accumulated_label
+        };
         let restored = match prior_pending {
-            Some(prev) => prev.join(&accumulated_label),
-            None => accumulated_label,
+            Some(prev) => prev.join(&observed),
+            None => observed,
         };
         if restored != Label::Public {
             self.join_into_pending_hostcall_result_label(Some(restored))?;
@@ -12368,11 +12351,6 @@ impl InterpreterCore {
                     .as_ref()
                     .unwrap_or(&Label::Public),
             )
-            .join(
-                self.object_mutation_labels
-                    .get(&target_id)
-                    .unwrap_or(&Label::Public),
-            )
             .join(&self.clone_active_execution_context_label()?);
         if use_target_set {
             self.raise_for_shaping_value(target_id, &key, &label)?;
@@ -12391,9 +12369,15 @@ impl InterpreterCore {
             // value. Set must expose that value to setters and Proxy traps;
             // recovering its identity here does not invoke guest code.
             let receiver = self.prototype_value_for_link(module, Some(target_id));
-            if !self
-                .proxy_aware_set_runtime_property(module, target_id, &key, value, receiver, 0)?
-            {
+            if !self.proxy_aware_set_labelled(
+                module,
+                target_id,
+                &key,
+                value,
+                receiver,
+                0,
+                Some(&label),
+            )? {
                 return Err(InterpreterError::TypeError {
                     expected: "successful Object.assign property write".to_string(),
                     got: key.diagnostic(),

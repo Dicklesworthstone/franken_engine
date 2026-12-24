@@ -7812,6 +7812,36 @@ impl InterpreterCore {
             .unwrap_or(Label::Public)
     }
 
+    /// The label of the sizes of `object_id`, a buffer or a view of one.
+    /// Bytes written into it do not count.
+    pub(super) fn binary_size_label_ref(&self, object_id: ObjectId) -> Option<&Label> {
+        self.array_buffer_id_for_object(object_id)
+            .and_then(|buffer_id| self.heap.get(buffer_id.0 as usize))
+            .and_then(|object| object.array_buffer.as_deref())
+            .filter(|backing| !backing.sizes_public)
+            .map(|backing| &backing.label)
+    }
+
+    /// The label of what a read of `key` tells about the storage of
+    /// `object_id`, a buffer or a view of one: an element is made of its
+    /// bytes, any other property says at most how large it is.
+    pub(super) fn binary_read_label_ref(
+        &self,
+        object_id: ObjectId,
+        key: &RuntimePropertyKey,
+    ) -> Option<&Label> {
+        let bytes = self.binary_storage_label_ref(object_id)?;
+        let is_element = *bytes != Label::Public
+            && key
+                .as_str()
+                .is_some_and(Self::canonical_numeric_index_string);
+        if is_element {
+            Some(bytes)
+        } else {
+            self.binary_size_label_ref(object_id)
+        }
+    }
+
     pub(super) fn url_state_label_ref(&self, object_id: ObjectId) -> Option<&Label> {
         self.url_objects
             .get(&object_id)
@@ -7945,10 +7975,30 @@ impl InterpreterCore {
         Ok(label.clone())
     }
 
+    /// `label` counts for the bytes of a buffer and for its sizes.
     pub(super) fn join_binary_storage_label(
         &mut self,
         object_id: ObjectId,
         label: &Label,
+    ) -> Result<(), InterpreterError> {
+        self.join_buffer_label(object_id, label, true)
+    }
+
+    /// Bytes labelled `label` were written into a buffer that exists, which
+    /// changes none of its sizes.
+    pub(super) fn join_written_bytes_label(
+        &mut self,
+        object_id: ObjectId,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        self.join_buffer_label(object_id, label, false)
+    }
+
+    fn join_buffer_label(
+        &mut self,
+        object_id: ObjectId,
+        label: &Label,
+        for_sizes: bool,
     ) -> Result<(), InterpreterError> {
         let Some(buffer_id) = self.array_buffer_id_for_object(object_id) else {
             return Ok(());
@@ -7972,6 +8022,7 @@ impl InterpreterCore {
                 .and_then(|object| object.array_buffer.as_deref_mut())
             {
                 backing.label = next_label;
+                backing.sizes_public &= !for_sizes || *label == Label::Public;
             }
         });
         Ok(())
@@ -8091,14 +8142,14 @@ impl InterpreterCore {
                     Some("reverse" | "sort")
                 ));
         if mutates_receiver && let Value::Object(object_id) = receiver {
-            self.join_binary_storage_label(*object_id, label)?;
+            self.join_written_bytes_label(*object_id, label)?;
         }
 
         if builtin.kind == Kind::BufferCopy
             && args.count > 0
             && let Value::Object(target_id) = self.read_reg(args.start)?
         {
-            self.join_binary_storage_label(target_id, label)?;
+            self.join_written_bytes_label(target_id, label)?;
         }
 
         if matches!(

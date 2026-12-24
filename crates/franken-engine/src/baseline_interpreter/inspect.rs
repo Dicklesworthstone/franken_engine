@@ -2526,6 +2526,7 @@ impl InterpreterCore {
                 _ => break,
             }
         }
+        self.console_observe_shown_object(id)?;
         let identity = InspectIdentity::Object(id.0);
         if state.seen.contains(&identity) {
             let index = state.circular_index(identity);

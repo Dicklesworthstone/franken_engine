@@ -4867,7 +4867,7 @@ impl InterpreterCore {
                 {
                     return self.dispatch_promise_hostcall("promise:resolve", args, Some(module));
                 }
-                let label = self.join_arg_range_with_object_mutation_label(args)?;
+                let label = self.join_arg_range_label(args)?;
                 self.promise_resolve_with_constructor(module, constructor, value, label)
             }
             BuiltinFunctionKind::PromiseReject => {
@@ -12628,13 +12628,19 @@ impl InterpreterCore {
                 Some(receiver),
             )?;
             self.mark_inline_callback_started();
+            // The getters of a buffer and of a view answer their sizes.
+            let answers_a_size = builtin.kind == BuiltinFunctionKind::PrototypeGetter;
             let receiver_state_label = |core: &Self| -> Label {
                 match &receiver_val {
-                    Value::Object(object_id) => core
-                        .binary_storage_label(*object_id)
-                        .join(&core.stream_state_label(*object_id))
-                        .join(&core.url_state_label(*object_id))
-                        .join(&core.cluster_state_label(*object_id)),
+                    Value::Object(object_id) => if answers_a_size {
+                        core.binary_size_label_ref(*object_id)
+                    } else {
+                        core.binary_storage_label_ref(*object_id)
+                    }
+                    .unwrap_or(&Label::Public)
+                    .join(&core.stream_state_label(*object_id))
+                    .join(&core.url_state_label(*object_id))
+                    .join(&core.cluster_state_label(*object_id)),
                     _ => Label::Public,
                 }
             };
@@ -16143,12 +16149,12 @@ impl InterpreterCore {
                         })?;
                         break 'get;
                     } else {
-                        if let Some(binary_storage_label) =
-                            object_id.and_then(|id| self.binary_storage_label_ref(id))
+                        if let Some(binary_label) =
+                            object_id.and_then(|id| self.binary_read_label_ref(id, &property_key))
                         {
                             result_label = self.join_owned_label_with_temporary_budget(
                                 result_label,
-                                binary_storage_label,
+                                binary_label,
                             )?;
                         }
                         if let Some(url_state_label) =
@@ -16273,7 +16279,10 @@ impl InterpreterCore {
                                 {
                                     if self.active_inline_callback_context_label.is_some() {
                                         for &id in &read.prefix[..read.depth] {
-                                            self.reflect_observe_property_shape(id)?;
+                                            self.reflect_observe_property_shape(
+                                                id,
+                                                Some(&property_key),
+                                            )?;
                                         }
                                         self.reflect_observe_own_data_property(
                                             read.owner,
@@ -16868,13 +16877,14 @@ impl InterpreterCore {
                                             &value_label,
                                         )?;
                                     }
-                                    let set_result = self.proxy_aware_set_runtime_property(
+                                    let set_result = self.proxy_aware_set_labelled(
                                         Some(module),
                                         oid,
                                         &property_key,
                                         set_val,
                                         Value::Object(oid),
                                         0,
+                                        Some(&mutation_label),
                                     );
                                     let committed = match set_result {
                                         Ok(committed) => committed,
@@ -17137,7 +17147,7 @@ impl InterpreterCore {
                             if let Some(ctx) = self.active_execution_context_label() {
                                 mutation_label = mutation_label.join(ctx);
                             }
-                            self.join_binary_storage_label(object_id, &mutation_label)?;
+                            self.join_written_bytes_label(object_id, &mutation_label)?;
                         }
                         Ok(())
                     })();
@@ -18808,10 +18818,6 @@ impl InterpreterCore {
                                 .map_or(Value::Null, Value::Object),
                         };
                         if let Some(home_label) = self.binary_storage_label_ref(home_object) {
-                            super_label = self
-                                .join_owned_label_with_temporary_budget(super_label, home_label)?;
-                        }
-                        if let Some(home_label) = self.object_mutation_labels.get(&home_object) {
                             super_label = self
                                 .join_owned_label_with_temporary_budget(super_label, home_label)?;
                         }

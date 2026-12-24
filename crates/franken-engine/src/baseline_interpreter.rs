@@ -8608,6 +8608,12 @@ pub struct ArrayBufferBacking {
     /// alias of the same backing store.
     #[serde(default = "public_ifc_label")]
     pub label: Label,
+    /// All that raised `label` was written into the existing bytes, so the
+    /// sizes of the buffer and its views stay public: `pool.length` after
+    /// `randomFillSync(pool)`. False once a size may depend on protected
+    /// data, as after `resize` or a creation from such data.
+    #[serde(default)]
+    pub sizes_public: bool,
     /// ES2024 25.1.3.1 [[ArrayBufferMaxByteLength]]: present for a resizable
     /// ArrayBuffer or a growable SharedArrayBuffer (bd-9vouw.256).
     #[serde(default)]
@@ -8647,6 +8653,7 @@ impl ArrayBufferBacking {
         Self {
             bytes,
             label: Label::Public,
+            sizes_public: true,
             max_byte_length: None,
             detached: false,
             views: Vec::new(),

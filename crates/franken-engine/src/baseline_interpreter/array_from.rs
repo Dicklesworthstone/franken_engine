@@ -1047,9 +1047,6 @@ impl InterpreterCore {
         })?;
         let mut control_label = label.clone();
         if let Value::Object(items_id) = &items {
-            if let Some(mut_label) = self.object_mutation_labels.get(items_id) {
-                control_label = control_label.join(mut_label);
-            }
             if let Some(storage) = self.binary_storage_label_ref(*items_id) {
                 control_label = control_label.join(storage);
             }

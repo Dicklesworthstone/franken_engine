@@ -92,7 +92,7 @@ impl InterpreterCore {
             if depth >= MAX_PROTOTYPE_CHAIN_DEPTH {
                 break;
             }
-            self.join_pending_hostcall_object_state_label(id)?;
+            self.join_pending_hostcall_stream_label(id)?;
             let descriptor = self.proxy_aware_own_property_descriptor(Some(module), id, &key, 0)?;
             if let Value::Object(descriptor_id) = descriptor {
                 return self.proxy_aware_get_runtime_property(
@@ -511,7 +511,6 @@ impl InterpreterCore {
     ) -> Result<Option<ObjectId>, InterpreterError> {
         if let Some(backing) = self.own_property_holder(module, value, false)? {
             self.integrity_step(backing, 0)?;
-            self.observe_exotic_backing_shape(backing)?;
             return self.ordinary_get_prototype_of(backing);
         }
         self.initial_exotic_prototype_link(value).map(Some)
@@ -735,15 +734,7 @@ impl InterpreterCore {
         self.heap
             .get(id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?;
-        self.observe_scoped_callback_result()?;
-        if self.active_inline_callback_context_label.is_some()
-            && let Some(label) = self.object_mutation_labels.get(&id)
-        {
-            self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
-            let label = label.clone();
-            self.json_observe_label(label)?;
-        }
-        Ok(())
+        self.observe_scoped_callback_result()
     }
 
     pub(super) fn object_get_prototype(
@@ -874,7 +865,7 @@ impl InterpreterCore {
     ) -> Result<bool, InterpreterError> {
         self.integrity_step(id, depth)?;
         let Some((target, handler)) = self.active_proxy_record(id)? else {
-            self.join_pending_hostcall_object_state_label(id)?;
+            self.join_pending_hostcall_stream_label(id)?;
             return Ok(self.heap[id.0 as usize].extensible());
         };
         let Some(result) = self.invoke_proxy_trap(
@@ -1118,11 +1109,6 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         let stored = self.own_stored_runtime_property_label(object, key);
         let label = stored
-            .join(
-                self.object_mutation_labels
-                    .get(&object)
-                    .unwrap_or(&Label::Public),
-            )
             .join(
                 self.binary_storage_label_ref(object)
                     .unwrap_or(&Label::Public),

@@ -535,18 +535,20 @@ impl InterpreterCore {
         value: Value,
         receiver: Value,
         assigned: Value,
+        assigned_label: Option<&Label>,
     ) -> Result<bool, InterpreterError> {
         match value {
             Value::Accessor { set: Some(set), .. } => {
-                // A property write already joined the assigned scalar's
-                // label into its receiver. Carry that context into the setter
-                // frame, where the value-only callback arguments otherwise
-                // start Public (including inherited setters, bd-9vouw.280).
+                // The setter's argument has the label of the assigned value
+                // (including inherited setters, bd-9vouw.280). A caller that
+                // does not know it has joined it into its receiver.
                 // Reflect.set may supply any receiver, including a primitive
                 // or null: an inherited setter still receives that exact this.
                 let receiver_object = self.own_property_holder(module, &receiver, false)?;
-                let argument_label = receiver_object
-                    .and_then(|object| self.object_mutation_labels.get(&object))
+                let argument_label = assigned_label
+                    .or_else(|| {
+                        receiver_object.and_then(|object| self.object_mutation_labels.get(&object))
+                    })
                     .map(|label| {
                         self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
                         Ok::<_, InterpreterError>(label.clone())
@@ -1597,22 +1599,6 @@ impl InterpreterCore {
         Ok(value)
     }
 
-    /// Join both stream-state and structural `object_mutation_labels` for
-    /// `object_id` into `pending_hostcall_result_label` so integrity and
-    /// property-key reflection queries observe branch-tainted mutations.
-    pub(super) fn join_pending_hostcall_object_state_label(
-        &mut self,
-        object_id: ObjectId,
-    ) -> Result<(), InterpreterError> {
-        self.join_pending_hostcall_stream_label(object_id)?;
-        if let Some(mutation_label) = self.object_mutation_labels.get(&object_id).cloned()
-            && mutation_label != Label::Public
-        {
-            self.join_into_pending_hostcall_result_label(Some(mutation_label))?;
-        }
-        Ok(())
-    }
-
     /// Object.isSealed(O), ES2020 19.1.2.15 / 7.3.15 TestIntegrityLevel: a
     /// Proxy through its traps, an object, or a function's (promise's,
     /// generator's, iterator's) backing object; any other value is sealed.
@@ -1627,7 +1613,7 @@ impl InterpreterCore {
         }
         match value {
             Value::Object(object_id) => {
-                self.join_pending_hostcall_object_state_label(*object_id)?;
+                self.join_pending_hostcall_stream_label(*object_id)?;
                 self.object_has_integrity_level(*object_id, false)
             }
             holder if Self::stores_own_properties_on_backing(holder) => {
@@ -1648,7 +1634,7 @@ impl InterpreterCore {
     ) -> Result<bool, InterpreterError> {
         match self.own_property_holder(module, value, false)? {
             Some(backing) => {
-                self.join_pending_hostcall_object_state_label(backing)?;
+                self.join_pending_hostcall_stream_label(backing)?;
                 self.object_has_integrity_level(backing, frozen)
             }
             None => Ok(false),
@@ -6211,7 +6197,7 @@ impl InterpreterCore {
             destination.copy_from_slice(&bytes);
             Ok::<(), InterpreterError>(())
         })??;
-        self.join_binary_storage_label(buffer, &output_label)?;
+        self.join_written_bytes_label(buffer, &output_label)?;
         self.replace_pending_hostcall_result_label(Some(output_label))?;
         Ok(target)
     }
@@ -11073,7 +11059,7 @@ impl InterpreterCore {
                     });
                 }
                 let source = Self::require_object_coercible(self.read_reg(args.start)?)?;
-                let label = self.join_arg_range_with_object_mutation_label(args)?;
+                let label = self.join_arg_range_label(args)?;
                 let mut exclusion_bytes = 0u64;
                 for offset in 1..args.count {
                     let register = args.start.checked_add(offset).ok_or(
@@ -11922,7 +11908,7 @@ impl InterpreterCore {
                     }
                     Value::Object(obj_id) => {
                         if let Some(names) = self.linked_namespace_names(obj_id, true)? {
-                            self.join_pending_hostcall_object_state_label(obj_id)?;
+                            self.join_pending_hostcall_stream_label(obj_id)?;
                             let keys: Vec<_> = names.into_iter().map(Value::Str).collect();
                             return Ok(Value::Object(self.alloc_array_from_values(&keys)?));
                         }
@@ -11943,7 +11929,7 @@ impl InterpreterCore {
                                 })
                                 .map(Value::Str),
                         );
-                        self.join_pending_hostcall_object_state_label(obj_id)?;
+                        self.join_pending_hostcall_stream_label(obj_id)?;
                         let array_id = self.alloc_array_from_values(&key_values)?;
                         Ok(Value::Object(array_id))
                     }
@@ -11960,7 +11946,7 @@ impl InterpreterCore {
                                 .map(Value::Str)
                                 .collect::<Vec<_>>(),
                             Some(backing) => {
-                                self.join_pending_hostcall_object_state_label(backing)?;
+                                self.join_pending_hostcall_stream_label(backing)?;
                                 self.heap
                                     .get(backing.0 as usize)
                                     .ok_or(InterpreterError::ObjectNotFound { id: backing.0 })?
@@ -12184,18 +12170,10 @@ impl InterpreterCore {
                             entry_values.push(Value::Object(entry_array_id));
                             entry_labels.push(elem_label);
                         }
+                        // Each pair keeps the label of its value inside it.
                         let array_id = self.alloc_array_from_values(&entry_values)?;
-                        for (index, elem_label) in entry_labels.into_iter().enumerate() {
-                            if elem_label != Label::Public {
-                                let dst_key =
-                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
-                                self.set_own_runtime_property_label(
-                                    array_id,
-                                    &dst_key,
-                                    &elem_label,
-                                )?;
-                                self.join_object_mutation_label(array_id, &elem_label)?;
-                            }
+                        for elem_label in &entry_labels {
+                            self.join_object_mutation_label(array_id, elem_label)?;
                         }
                         if structural_label != Label::Public {
                             self.join_object_mutation_label(array_id, &structural_label)?;
@@ -12261,18 +12239,10 @@ impl InterpreterCore {
                             entry_values.push(Value::Object(entry_array_id));
                             entry_labels.push(elem_label);
                         }
+                        // Each pair keeps the label of its value inside it.
                         let array_id = self.alloc_array_from_values(&entry_values)?;
-                        for (index, elem_label) in entry_labels.into_iter().enumerate() {
-                            if elem_label != Label::Public {
-                                let dst_key =
-                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
-                                self.set_own_runtime_property_label(
-                                    array_id,
-                                    &dst_key,
-                                    &elem_label,
-                                )?;
-                                self.join_object_mutation_label(array_id, &elem_label)?;
-                            }
+                        for elem_label in &entry_labels {
+                            self.join_object_mutation_label(array_id, elem_label)?;
                         }
                         if structural_label != Label::Public {
                             self.join_object_mutation_label(array_id, &structural_label)?;
@@ -12310,18 +12280,10 @@ impl InterpreterCore {
                             entry_values.push(Value::Object(entry_array_id));
                             entry_labels.push(elem_label);
                         }
+                        // Each pair keeps the label of its value inside it.
                         let array_id = self.alloc_array_from_values(&entry_values)?;
-                        for (index, elem_label) in entry_labels.into_iter().enumerate() {
-                            if elem_label != Label::Public {
-                                let dst_key =
-                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
-                                self.set_own_runtime_property_label(
-                                    array_id,
-                                    &dst_key,
-                                    &elem_label,
-                                )?;
-                                self.join_object_mutation_label(array_id, &elem_label)?;
-                            }
+                        for elem_label in &entry_labels {
+                            self.join_object_mutation_label(array_id, elem_label)?;
                         }
                         if structural_label != Label::Public {
                             self.join_object_mutation_label(array_id, &structural_label)?;
@@ -12459,13 +12421,14 @@ impl InterpreterCore {
                             let prop_key = RuntimePropertyKey::String(key.clone());
                             // [[Set]] grows an array target's length
                             // (`Object.assign([], 'hi')`).
-                            let committed = self.proxy_aware_set_runtime_property(
+                            let committed = self.proxy_aware_set_labelled(
                                 module,
                                 target_obj_id,
                                 &prop_key,
                                 value,
                                 Value::Object(target_obj_id),
                                 0,
+                                Some(&write_label),
                             )?;
                             if !committed {
                                 return Err(InterpreterError::TypeError {
@@ -12690,7 +12653,7 @@ impl InterpreterCore {
                 }
                 match obj_val {
                     Value::Object(obj_id) => {
-                        self.join_pending_hostcall_object_state_label(obj_id)?;
+                        self.join_pending_hostcall_stream_label(obj_id)?;
                         Ok(Value::Bool(self.object_has_integrity_level(obj_id, true)?))
                     }
                     ref holder if Self::stores_own_properties_on_backing(holder) => Ok(
@@ -14822,7 +14785,7 @@ impl InterpreterCore {
                 if !matches!(value, Value::Object(_)) && value.is_callable() {
                     let keys = self.function_own_property_keys(module, &value, 0)?;
                     if let Some(backing) = self.own_property_holder(module, &value, false)? {
-                        self.join_pending_hostcall_object_state_label(backing)?;
+                        self.join_pending_hostcall_stream_label(backing)?;
                     }
                     let array_id = self.alloc_array_from_values(&keys)?;
                     return Ok(Value::Object(array_id));
@@ -14831,14 +14794,14 @@ impl InterpreterCore {
                 if Self::has_exotic_backing_object(&value) {
                     let keys = self.exotic_own_property_keys(module, &value)?;
                     if let Some(backing) = self.own_property_holder(module, &value, false)? {
-                        self.join_pending_hostcall_object_state_label(backing)?;
+                        self.join_pending_hostcall_stream_label(backing)?;
                     }
                     let array_id = self.alloc_array_from_values(&keys)?;
                     return Ok(Value::Object(array_id));
                 }
                 let target = self.read_object_argument(args, 0, "Reflect.ownKeys target object")?;
                 let keys = self.proxy_aware_own_property_keys(module, target, 0)?;
-                self.join_pending_hostcall_object_state_label(target)?;
+                self.join_pending_hostcall_stream_label(target)?;
                 let array_id = self.alloc_array_from_values(&keys)?;
                 Ok(Value::Object(array_id))
             }
@@ -15364,14 +15327,14 @@ impl InterpreterCore {
                     }
                     Value::Object(obj_id) => {
                         let property_name_values = self.ordinary_own_keys(obj_id, false)?;
-                        self.join_pending_hostcall_object_state_label(obj_id)?;
+                        self.join_pending_hostcall_stream_label(obj_id)?;
                         let array_id = self.alloc_array_from_values(&property_name_values)?;
                         Ok(Value::Object(array_id))
                     }
                     ref function if function.is_callable() => {
                         let names = self.function_own_property_names(module, function)?;
                         if let Some(backing) = self.own_property_holder(module, function, false)? {
-                            self.join_pending_hostcall_object_state_label(backing)?;
+                            self.join_pending_hostcall_stream_label(backing)?;
                         }
                         let array_id = self.alloc_array_from_values(&names)?;
                         Ok(Value::Object(array_id))
@@ -15383,7 +15346,7 @@ impl InterpreterCore {
                             .filter(|key| matches!(key, Value::Str(_)))
                             .collect::<Vec<_>>();
                         if let Some(backing) = self.own_property_holder(module, exotic, false)? {
-                            self.join_pending_hostcall_object_state_label(backing)?;
+                            self.join_pending_hostcall_stream_label(backing)?;
                         }
                         let array_id = self.alloc_array_from_values(&names)?;
                         Ok(Value::Object(array_id))
@@ -15411,13 +15374,13 @@ impl InterpreterCore {
                             .into_iter()
                             .filter(|key| matches!(key, Value::Symbol(_)))
                             .collect::<Vec<_>>();
-                        self.join_pending_hostcall_object_state_label(object_id)?;
+                        self.join_pending_hostcall_stream_label(object_id)?;
                         symbols
                     }
                     ref function if function.is_callable() => {
                         let symbols = self.function_own_property_symbols(module, function)?;
                         if let Some(backing) = self.own_property_holder(module, function, false)? {
-                            self.join_pending_hostcall_object_state_label(backing)?;
+                            self.join_pending_hostcall_stream_label(backing)?;
                         }
                         symbols
                     }
@@ -15428,7 +15391,7 @@ impl InterpreterCore {
                             .filter(|key| matches!(key, Value::Symbol(_)))
                             .collect();
                         if let Some(backing) = self.own_property_holder(module, exotic, false)? {
-                            self.join_pending_hostcall_object_state_label(backing)?;
+                            self.join_pending_hostcall_stream_label(backing)?;
                         }
                         symbols
                     }
@@ -16394,7 +16357,7 @@ impl InterpreterCore {
                 let prop_val = self.read_reg(args.start + 1)?;
                 // All ordinary own properties are enumerable in this simplified
                 // model; Writable state mirrors are inherited accessors.
-                self.join_pending_hostcall_object_state_label(object_id)?;
+                self.join_pending_hostcall_stream_label(object_id)?;
                 let key = self.executable_property_key_from_value(&prop_val);
                 self.check_namespace_descriptor(object_id, &key)?;
                 Ok(Value::Bool(self.object_own_property_contains(

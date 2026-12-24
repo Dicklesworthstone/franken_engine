@@ -612,10 +612,9 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
             "promise:resolve" | "promise:reject" => BuiltinUse::Settles,
             _ => BuiltinUse::Acts,
         },
-        Binding::ModuleRequire
-        | Binding::ModuleImport
-        | Binding::Timer
-        | Binding::ClientRequest => BuiltinUse::Acts,
+        // The callback gets the arguments after the delay with their labels.
+        Binding::Timer => BuiltinUse::Stores(u32::MAX),
+        Binding::ModuleRequire | Binding::ModuleImport | Binding::ClientRequest => BuiltinUse::Acts,
         Binding::Builtin => match tag {
             "builtin:ConsoleLog"
             | "builtin:ConsoleError"
@@ -651,9 +650,14 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
             | "builtin:ObjectSeal"
             | "builtin:ObjectPreventExtensions"
             | "builtin:ReflectPreventExtensions" => BuiltinUse::Stores(1),
-            // What a source or descriptor holds is counted where it is read
-            // (`raise_for_definition`, `copy_data_property_write`).
-            "builtin:ObjectAssign"
+            // A Proxy or weak reference is a new object that leads to the
+            // given ones; it reads nothing in them. What a source or descriptor
+            // holds is counted where it is read (`raise_for_definition`,
+            // `copy_data_property_write`).
+            "builtin:Proxy"
+            | "builtin:ProxyRevocable"
+            | "builtin:WeakRef"
+            | "builtin:ObjectAssign"
             | "builtin:ObjectCreate"
             | "builtin:ObjectDefineProperties"
             | "builtin:ObjectDefineProperty"

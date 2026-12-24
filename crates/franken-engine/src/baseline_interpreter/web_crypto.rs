@@ -513,7 +513,7 @@ impl InterpreterCore {
             // These admissions precede the effect and byte mutation. In
             // particular, an older Public alias can never see random bytes
             // whose backing-store label failed to allocate.
-            self.join_binary_storage_label(buffer, &output_label)?;
+            self.join_written_bytes_label(buffer, &output_label)?;
             self.join_into_pending_hostcall_result_label(Some(output_label))?;
             let bytes = if length == 0 {
                 Vec::new()

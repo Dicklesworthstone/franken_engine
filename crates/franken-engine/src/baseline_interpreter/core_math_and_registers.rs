@@ -769,11 +769,7 @@ impl InterpreterCore {
             return Ok(CollectionSeedSource::Empty);
         }
         if let Value::Object(array_id) = &iterable {
-            let mut seed_label = self
-                .object_mutation_labels
-                .get(array_id)
-                .cloned()
-                .unwrap_or(Label::Public);
+            let mut seed_label = Label::Public;
             if self
                 .heap
                 .get(array_id.0 as usize)
@@ -941,14 +937,7 @@ impl InterpreterCore {
         // Callable and exotic objects carry ordinary own properties too.
         // Use their real storage while retaining the original accessor receiver
         // and each Get's provenance before the following callback executes.
-        let mut label = match entry {
-            Value::Object(entry_id) => self
-                .object_mutation_labels
-                .get(entry_id)
-                .cloned()
-                .unwrap_or(Label::Public),
-            _ => Label::Public,
-        };
+        let mut label = Label::Public;
         let key = self.iterator_protocol_value_property(
             module,
             entry.clone(),
@@ -10744,11 +10733,6 @@ impl InterpreterCore {
                 dominant_label = home_label;
             }
         }
-        if let Some(home_label) = self.object_mutation_labels.get(&home_object) {
-            if home_label > dominant_label {
-                dominant_label = home_label;
-            }
-        }
         let callee_label = self.get_register_label(callee_register)?;
         if callee_label > dominant_label {
             dominant_label = callee_label;
@@ -11010,7 +10994,7 @@ impl InterpreterCore {
     ) -> Result<Vec<Value>, InterpreterError> {
         let mut names = match self.own_property_holder(module, function, true)? {
             Some(backing) => {
-                self.join_pending_hostcall_object_state_label(backing)?;
+                self.join_pending_hostcall_stream_label(backing)?;
                 self.proxy_aware_own_property_keys(module, backing, depth)?
             }
             None => Vec::new(),
@@ -11071,7 +11055,7 @@ impl InterpreterCore {
             return Ok(None);
         }
         if let Some(backing) = self.function_own_property_object(module, function)? {
-            self.join_pending_hostcall_object_state_label(backing)?;
+            self.join_pending_hostcall_stream_label(backing)?;
             if let Some(fields) = self.ordinary_own_property_descriptor_fields(
                 backing,
                 &RuntimePropertyKey::String(JsString::from("prototype")),
@@ -12803,7 +12787,7 @@ impl InterpreterCore {
                 let entries_id = self.alloc_object_with_prototype(None)?;
                 self.set_object_brand(object_id, "Map")?;
                 self.set_collection_storage(object_id, entries_id)?;
-                let mut input_label = self.join_arg_range_with_object_mutation_label(args)?;
+                let mut input_label = self.join_arg_range_label(args)?;
                 if let Some(exec_ctx) = self.active_execution_context_label() {
                     input_label = input_label.join(exec_ctx);
                 }
@@ -12833,7 +12817,7 @@ impl InterpreterCore {
                 let values_id = self.alloc_object_with_prototype(None)?;
                 self.set_object_brand(object_id, "Set")?;
                 self.set_collection_storage(object_id, values_id)?;
-                let mut input_label = self.join_arg_range_with_object_mutation_label(args)?;
+                let mut input_label = self.join_arg_range_label(args)?;
                 if let Some(exec_ctx) = self.active_execution_context_label() {
                     input_label = input_label.join(exec_ctx);
                 }
@@ -13908,8 +13892,15 @@ impl InterpreterCore {
         let Some(accessor @ Value::Accessor { .. }) = inherited else {
             return Ok(false);
         };
-        if !self.resolve_accessor_set(Some(module), accessor, function.clone(), value.clone())?
-            && strict
+        // A function without property storage has nowhere else to keep the
+        // label. The setter that runs here always throws.
+        if !self.resolve_accessor_set(
+            Some(module),
+            accessor,
+            function.clone(),
+            value.clone(),
+            None,
+        )? && strict
         {
             return Err(Self::read_only_property_error(key));
         }
@@ -14510,7 +14501,7 @@ impl InterpreterCore {
         let Some(backing) = self.own_property_holder(module, value, false)? else {
             return Ok(Vec::new());
         };
-        self.join_pending_hostcall_object_state_label(backing)?;
+        self.join_pending_hostcall_stream_label(backing)?;
         self.proxy_aware_own_property_keys(module, backing, 0)
     }
 
@@ -15948,19 +15939,21 @@ impl InterpreterCore {
         if let Some(context) = self.active_execution_context_label() {
             value_label = value_label.join(context);
         }
+        let assigned_label = value_label.clone();
         if (value_label != Label::Public || previous_label != Label::Public)
             && self.owns_accessor(label_owner, property_key)
         {
             value_label = previous_label.clone();
         }
         self.set_own_runtime_property_label(label_owner, property_key, &value_label)?;
-        let set_result = self.proxy_aware_set_runtime_property(
+        let set_result = self.proxy_aware_set_labelled(
             Some(module),
             property_object,
             property_key,
             set_val,
             receiver,
             0,
+            Some(&assigned_label),
         );
         let committed = match set_result {
             Ok(committed) => committed,

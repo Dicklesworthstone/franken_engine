@@ -655,7 +655,7 @@ impl InterpreterCore {
                 if fresh {
                     self.label_fresh_byte_view(id, &label)?;
                 } else if prefix.written != 0 {
-                    self.join_binary_storage_label(id, &label)?;
+                    self.join_written_bytes_label(id, &label)?;
                     self.join_object_mutation_label(id, &label)?;
                 }
             }

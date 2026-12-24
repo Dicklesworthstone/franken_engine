@@ -2269,6 +2269,219 @@ fn a_value_kept_on_the_global_object_labels_only_itself() {
     );
 }
 
+/// Which properties an object or a list has says nothing about the values it
+/// holds, so a program may ask. Protected data that decides the shape, or the
+/// order of a list, still counts for the run.
+#[test]
+fn the_shape_of_an_object_is_public_beside_a_protected_value() {
+    assert_still_sends(&[
+        "const g = { set a(v) { this.b = v; } }; g.q = S; g.a = 1; if (g.b)",
+        "class C { constructor(q) { this.q = q; this.a = 1; } set a(v) { this.b = v; } } if (new C(S).b)",
+        "const g = {}; g.q = S; g.n = 0; g.n += 2; g.m ??= 3; delete g.n; g.n = 2; if (g.n === 2)",
+        "const g = [S]; g.push(1); g[g.length] = 2; if (g[2] === 2) g.length = 1; if (g.length === 1)",
+        "const g = {}; g.q = S; Object.defineProperties(g, { a: { value: 1, enumerable: true } }); if (g.a && 'a' in g && Object.hasOwn(g, 'a'))",
+        "const g = { q: S, a: 1 }; const h = { ...g, b: 1 }; const { q, ...r } = h; if (r.a && r.b)",
+        "const g = { q: S, a: 1 }; let n = 0; for (const k in g) n++; if (n === 2 && Object.keys(g).length === 2 && delete g.a)",
+        "const g = Object.freeze({ q: S }); try { (() => { 'use strict'; g.a = 1; })(); } catch (e) { if (e instanceof TypeError) send('ok'); } if (0)",
+        "const e = Object.entries({ q: S, a: 1 }); if (e.length === 2 && e[0][0] === 'q' && e[1][1] === 1)",
+        "[S, 1].forEach((x, k) => { if (k === 1) { if (x === 1) { } } }); if ([S, 1].map((x, k) => k)[1] === 1)",
+        "const l = [{ q: S, a: 2 }, { q: S, a: 1 }]; if (l.filter((r) => r.a === 1).length === 1 && l.find((r) => r.a === 1) && l.some((r) => r.a > 1))",
+        "const l = [{ q: S, a: 2 }, { a: 1 }].sort((x, y) => x.a - y.a); let n = 0; for (const { a } of l) n += a; if (l[0].a === 1 && n === 3)",
+        "if ([S, 1].filter(() => true)[1] === 1)",
+        "const m = new Map(); m.set('q', { q: S, a: 1 }); if (m.size === 1 && m.has('q') && m.get('q').a === 1)",
+        "const t = { k: S, a: 1 }; const h = new Proxy(t, {}); h.b = 1; if (h.a && h.b)",
+        "const t = { k: S }; new WeakRef(t); new WeakSet([t]); new Object(t); Object.seal(t); Object.setPrototypeOf({}, t); Object.create(t);",
+        "const t = { k: S }; const f = function (x) { return 1; }.bind(t); f(t); Promise.resolve(t); queueMicrotask(() => { t; });",
+        "Promise.resolve({ q: S, a: 1 }).then((r) => { if (r.a) send('ok'); }); if (0)",
+        "(async () => { const r = await (async () => ({ q: S, a: 1 }))(); if (r.a) send('ok'); })(); if (0)",
+        "class C { constructor(q) { this.q = q; } } const c = new C(S); if (c instanceof C && c.constructor.name === 'C' && Object.prototype.toString.call(c) === '[object Object]')",
+        "const e = new (require('events'))(); let n; e.on('x', (r) => { n = r.a; }); e.emit('x', { q: S, a: 1 }); if (n === 1)",
+        "const { join } = require('path'); join('a', S); if (join('a', 'b') === 'a/b')",
+    ]);
+    let copied = [
+        ("filter", "send(['', S].filter(() => true)[1]);"),
+        (
+            "filter of a rest list",
+            "send(((...l) => l)('', S).filter((x, k) => k === 1)[0]);",
+        ),
+        (
+            "filter of a definition",
+            "send(Object.defineProperties([0], { 0: { value: S } }).filter(() => true)[0]);",
+        ),
+        (
+            "filter that changes the list",
+            "send([S].filter((x, k, l) => { l[0] = ''; return true; })[0]);",
+        ),
+        ("filter, then join", "send([S].filter(() => true).join());"),
+        (
+            "filter, then JSON",
+            "send(JSON.stringify([S].filter(() => true)));",
+        ),
+        (
+            "filter of an array-like",
+            "send([].filter.call({ length: 1, 0: S }, () => true)[0]);",
+        ),
+        ("map", "send([S].map((x) => x)[0]);"),
+        ("entries", "send(Object.entries({ q: S })[0][1]);"),
+        ("joined entries", "send(Object.entries({ q: S }).join());"),
+        ("keys", "send(Object.keys({ [S]: 1 })[0]);"),
+        ("spread", "send(({ ...{ q: S } }).q);"),
+        (
+            "setter",
+            "const g = { set a(v) { this.b = v; } }; g.a = S; send(g.b);",
+        ),
+        (
+            "setter through Object.assign",
+            "const g = { set a(v) { this.b = v; } }; Object.assign(g, { a: S }); send(g.b);",
+        ),
+        (
+            "setter through a Proxy",
+            "let k; const g = new Proxy({ set a(v) { k = v; } }, {}); g.a = S; send(k);",
+        ),
+        ("reduce", "send([S, ''].reduce((x, y) => x + y));"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("key", "const g = {}; g[['x', 'a'][b]] = 1; if (g.a) emit(i);"),
+        ("object", "const g = {}; [{}, g][b].a = 1; if ('a' in g) emit(i);"),
+        ("setter", "const g = {}; Object.defineProperty(g, 'a', [{ set() {} }, { set() { g.c = 1; } }][b]); g.a = 1; if (g.c) emit(i);"),
+        ("writable", "const g = {}; Object.defineProperty(g, 'a', { value: 1, writable: !b }); if (!Reflect.set(g, 'a', 2)) emit(i);"),
+        ("frozen target", "const g = { a: 1 }; Object.freeze([{}, g][b]); g.a = 2; if (g.a === 1) emit(i);"),
+        ("length", "const o = { l: [b].filter((v) => v) }; if (o.l.length) emit(i);"),
+        ("order of pairs", "const l = [[['1', '3'][b], 'x'], ['2', 'y']].sort(); if (l[0][1] === 'y') emit(i);"),
+        ("order of records", "const l = [{ k: b, t: 0 }, { k: 0.5, t: 1 }].sort((p, q) => p.k - q.k); if (l[0].t) emit(i);"),
+        ("order of keys", "const o = { ...[{}, { y: 1 }][b], x: 1 }; if (Object.keys(o)[0] === 'y') emit(i);"),
+        ("keys of parsed text", r#"const o = { l: JSON.parse(['{"x":1}', '{"y":1}'][b]) }; if (o.l.y) emit(i);"#),
+        ("length of parsed text", "const o = { l: JSON.parse(['[1]', '[1,1]'][b]) }; if (o.l.length === 2) emit(i);"),
+        ("match", "const o = { l: ['xa', 'a'][b].match(/a/) }; if (o.l.index === 0) emit(i);"),
+        ("key of a map", "if (new Map([[b, 1]]).has(1)) emit(i);"),
+        ("size of a set", "if (new Set([b, 1]).size === 1) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// The labels of what is printed are collected before the text is made. A print
+/// method, a getter or a comparator that runs in between can store an object
+/// that holds protected data in one that is printed later.
+#[test]
+fn an_object_stored_while_printing_is_checked_when_it_is_printed() {
+    let runs = [
+        (
+            "print method",
+            "[{ [Symbol.for('nodejs.util.inspect.custom')]() { STORE return ''; } }, o]",
+            "{ depth: 9, showHidden: true }",
+        ),
+        (
+            "getter",
+            "[{ get a() { STORE return 1; } }, o]",
+            "{ depth: 9, getters: true }",
+        ),
+        (
+            "comparator",
+            "[{ a: 1, b: 2 }, o]",
+            "{ depth: 9, sorted() { STORE return 0; } }",
+        ),
+    ];
+    let stores = [
+        ("object", "{}", "o.h = H;"),
+        ("deeper object", "{ i: {} }", "o.i.h = { j: [H] };"),
+        ("list", "[1]", "o.push(H);"),
+        ("map", "new Map()", "o.set('a', H);"),
+        ("key of a map", "new Map()", "o.set(H, 1);"),
+        ("set", "new Set()", "o.add(H);"),
+        ("symbol", "{}", "o[Symbol('k')] = H;"),
+        ("Proxy", "{}", "o.h = new Proxy(H, {});"),
+        ("cause", "new Error('m')", "o.cause = H;"),
+        ("error", "{}", "o.h = H.e;"),
+        (
+            "inherited stack",
+            "new Error('m')",
+            "delete o.stack; Object.setPrototypeOf(o, Object.create(Error.prototype, { stack: { value: H.x } }));",
+        ),
+        ("text", "{}", "o.h = H.x;"),
+    ];
+    let mut rows = Vec::new();
+    for (run, list, options) in runs {
+        for (what, target, store) in stores {
+            let list = list.replace("STORE", store);
+            let options = options.replace("STORE", store);
+            rows.push((
+                format!("{run}, {what}"),
+                format!(
+                    "{COMMONJS} const H = {{ x: S, e: new Error(S) }}; const o = {target}; send(require('util').inspect({list}, {options}));"
+                ),
+            ));
+        }
+    }
+    let rows: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    check(&rows, false);
+}
+
+/// Writing protected bytes into a buffer changes none of its sizes, so asking
+/// for `length` says nothing about them. A size that was chosen by protected
+/// data keeps the label, wherever the buffer is kept.
+#[test]
+fn the_size_of_a_buffer_is_public_when_only_its_bytes_are_protected() {
+    assert_still_sends(&[
+        "const g = Buffer.alloc(8); g.write(S.slice(0, 4)); if (g.length === 8 && g.byteLength === 8)",
+        "const g = new Uint8Array(new ArrayBuffer(8), 4); g[0] = S.charCodeAt(0); if (g.byteOffset === 4)",
+        "const g = new Uint8Array(4); for (let k = 0; k < g.length; k++) g[k] = S.charCodeAt(k);",
+        "const g = new Uint8Array(4); g.set([S.charCodeAt(0)]); g.fill(S.charCodeAt(1)); g.reverse(); if (g.length === 4)",
+        "const g = Buffer.alloc(4); Buffer.from(S).copy(g); g.writeUInt16BE(S.charCodeAt(0)); g.fill(S); if (g.length === 4)",
+        "const v = new DataView(new ArrayBuffer(4)); v.setUint8(0, S.charCodeAt(0)); if (v.byteLength === 4)",
+        "const g = new Uint8Array(4); new TextEncoder().encodeInto(S, g); if (new Uint16Array(g.buffer).length === 2)",
+        "const g = new Uint8Array(4); Reflect.set(g, 0, S.charCodeAt(0)); Object.defineProperty(g, 1, { value: S.charCodeAt(0) }); if (g.length === 4)",
+        "const a = new ArrayBuffer(4, { maxByteLength: 8 }); new Uint8Array(a)[0] = S.charCodeAt(0); if (a.byteLength === 4)",
+    ]);
+    let copied = [
+        ("write", "const g = Buffer.alloc(64); send(g.toString('utf8', 0, g.write(S)));"),
+        ("index", "const g = Buffer.alloc(S.length); for (let k = 0; k < S.length; k++) g[k] = S.charCodeAt(k); send(g.toString());"),
+        ("encodeInto", "const g = Buffer.alloc(S.length); new TextEncoder().encodeInto(S, g); send(g.toString());"),
+        ("another view", "const g = new Uint8Array(S.length); g.set(Buffer.from(S)); send(new TextDecoder().decode(new Uint8Array(g.buffer)));"),
+        ("descriptor", "const g = new Uint8Array(S.length); g.set(Buffer.from(S)); let r = ''; for (let k = 0; k < S.length; k++) r += String.fromCharCode(Object.getOwnPropertyDescriptor(g, k).value); send(r);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("length", "const o = { g: new Uint8Array(b) }; if (o.g.length) emit(i);"),
+        ("length after a write", "const o = { g: new Uint8Array(b) }; o.g[0] = 1; if (o.g.length) emit(i);"),
+        ("length in a closure", "const f = ((g) => () => g.length)(Buffer.alloc(b)); if (f()) emit(i);"),
+        ("length of a view", "const a = new ArrayBuffer(2); const o = { v: new Uint8Array(a, b) }; if (o.v.length === 1) emit(i);"),
+        ("offset of a view", "const a = new ArrayBuffer(2); const o = { v: new DataView(a, b) }; if (o.v.byteOffset) emit(i);"),
+        ("resize", "const a = new ArrayBuffer(1, { maxByteLength: 8 }); const v = new Uint8Array(a); v[0] = b; a.resize(1 + b); if (v.length === 2) emit(i);"),
+        ("grow", "const a = new SharedArrayBuffer(0, { maxByteLength: 8 }); a.grow(b); if (a.byteLength) emit(i);"),
+        ("transfer", "const a = new ArrayBuffer(1).transfer(b); if (a.byteLength) emit(i);"),
+        ("subarray", "const o = { g: Buffer.from('abc').subarray(0, b) }; if (o.g.length) emit(i);"),
+        ("concat", "const o = { g: Buffer.concat([Buffer.alloc(4)], b) }; if (o.g.length) emit(i);"),
+        ("filter", "const o = { g: new Uint8Array([b]).filter((v) => v) }; if (o.g.length) emit(i);"),
+        ("structuredClone", "const s = { g: new Uint8Array(1 + b) }; s.g[0] = 1; const o = structuredClone(s); if (o.g.length === 2) emit(i);"),
+        ("the bytes", "const g = new Uint8Array(2); g[b] = 1; if (g[1]) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// A built-in that only copies what a getter returns copies the label as well.
 /// One that decides something with it, or finds the getter through protected
 /// data, still counts for the run.

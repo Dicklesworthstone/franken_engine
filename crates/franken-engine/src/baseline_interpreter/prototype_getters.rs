@@ -401,15 +401,18 @@ impl InterpreterCore {
         // provenance lives on the receiver's mutation/storage label rather than
         // an own property entry. Publish it so `m.size`, `s.size`, `blob.size`,
         // `blob.type`, and binary-view getters cannot declassify Secret state.
-        if let Some(mutation_label) = self.object_mutation_labels.get(&id).cloned()
+        // Those of a view answer its sizes from private slots, which nothing
+        // stored in the view changes.
+        if !matches!(owner, "TypedArray" | "DataView")
+            && let Some(mutation_label) = self.object_mutation_labels.get(&id).cloned()
             && mutation_label != Label::Public
         {
             self.join_into_pending_hostcall_result_label(Some(mutation_label))?;
         }
-        if let Some(storage_label) = self.binary_storage_label_ref(id).cloned()
-            && storage_label != Label::Public
+        if let Some(size_label) = self.binary_size_label_ref(id).cloned()
+            && size_label != Label::Public
         {
-            self.join_into_pending_hostcall_result_label(Some(storage_label))?;
+            self.join_into_pending_hostcall_result_label(Some(size_label))?;
         }
         // The pairs of a URLSearchParams have a label of their own.
         if owner == "URLSearchParams"
@@ -524,7 +527,6 @@ impl InterpreterCore {
             Self::reject_out_of_bounds_data_view(view, key)?;
         }
         if let Some(value) = self.view_internal_slot(id, owner, key) {
-            self.observe_binary_source_object(id)?;
             return Ok(value);
         }
         self.prototype_getter_own_slot(module, id, key, receiver)

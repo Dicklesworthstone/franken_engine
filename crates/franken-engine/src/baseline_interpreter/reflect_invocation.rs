@@ -384,8 +384,15 @@ impl InterpreterCore {
                         Value::Object(id) => Some(*id),
                         _ => None,
                     };
-                    let written = self.proxy_aware_set_runtime_property(
-                        module, target, &key, value, receiver, 0,
+                    let assigned = self.json_parse_context_label()?;
+                    let written = self.proxy_aware_set_labelled(
+                        module,
+                        target,
+                        &key,
+                        value,
+                        receiver,
+                        0,
+                        Some(&assigned),
                     )?;
                     if written {
                         let write_label = self.json_parse_context_label()?;
@@ -608,7 +615,7 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         let mut current = object;
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-            self.reflect_observe_property_shape(current)?;
+            self.reflect_observe_property_shape(current, Some(key))?;
             match self.proxy_record(current)? {
                 Some((target, _, false)) => current = target,
                 // Revocation is still checked by the requested internal
@@ -651,7 +658,7 @@ impl InterpreterCore {
         object: ObjectId,
         stored_label: &Label,
     ) -> Result<(), InterpreterError> {
-        self.reflect_observe_property_shape(object)?;
+        self.reflect_observe_property_shape(object, None)?;
         if self
             .active_inline_callback_context_label
             .as_ref()
@@ -662,36 +669,27 @@ impl InterpreterCore {
         self.json_observe_label(stored_label.clone())
     }
 
-    /// A secret definition key can label the shape without labelling the
-    /// stored value. Charge and observe every visited object in order, even
-    /// when a later owner's stored label will dominate all earlier ones.
-    ///
-    /// The global object is left out: every use of a global reads it, so one
-    /// protected value kept there would label them all. The value's own label
-    /// covers it, and storing or defining under a protected name has already
-    /// raised the run label.
+    /// Which properties an object has is public: storing, defining or deleting
+    /// under a protected key has raised the run label, and so has choosing the
+    /// object by protected data. The label in `object_mutation_labels` says
+    /// what is inside the values, so it does not count here. The bytes of a
+    /// buffer share one label, and that one does unless `key` names something
+    /// other than an element. Charge every visited object.
     #[inline]
     pub(super) fn reflect_observe_property_shape(
         &mut self,
         object: ObjectId,
+        key: Option<&RuntimePropertyKey>,
     ) -> Result<(), InterpreterError> {
         self.json_charge_work()?;
-        let mutation_label =
-            if self.object_mutation_labels.is_empty() || self.realm_global_object == Some(object) {
-                None
-            } else {
-                self.object_mutation_labels.get(&object)
-            };
-        let binary_label = self.binary_storage_label_ref(object);
-        let shape = match (mutation_label, binary_label) {
-            (None, None) => None,
-            (Some(label), None) | (None, Some(label)) => Some(label),
-            (Some(left), Some(right)) => Some(left.max(right)),
+        let storage = match key {
+            Some(key) => self.binary_read_label_ref(object, key),
+            None => self.binary_storage_label_ref(object),
         };
-        if let Some(shape) = shape {
-            self.check_temporary_memory_budget(Self::estimate_label_bytes(shape))?;
-            let shape = shape.clone();
-            self.json_observe_label(shape)?;
+        if let Some(bytes) = storage {
+            self.check_temporary_memory_budget(Self::estimate_label_bytes(bytes))?;
+            let bytes = bytes.clone();
+            self.json_observe_label(bytes)?;
         }
         Ok(())
     }
@@ -725,7 +723,7 @@ impl InterpreterCore {
             for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
                 self.json_charge_work()?;
                 self.join_direct_object_mutation_label(current, &label)?;
-                self.join_binary_storage_label(current, &label)?;
+                self.join_written_bytes_label(current, &label)?;
                 match self.proxy_record(current)? {
                     Some((target, _, false)) => current = target,
                     _ => return Ok(()),

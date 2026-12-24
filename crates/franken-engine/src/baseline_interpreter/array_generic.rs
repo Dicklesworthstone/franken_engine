@@ -1113,14 +1113,7 @@ impl InterpreterCore {
                         }
                         self.observe_scoped_callback_result()?;
                         let element = element_result?;
-                        let mut elem_label = self
-                            .runtime_property_label(o, &key)
-                            .join(
-                                self.object_mutation_labels
-                                    .get(&o)
-                                    .unwrap_or(&Label::Public),
-                            )
-                            .join(&get_label);
+                        let mut elem_label = self.runtime_property_label(o, &key).join(&get_label);
                         if let Some(storage) = self.binary_storage_label_ref(o) {
                             elem_label = elem_label.join(storage);
                         }
@@ -1878,14 +1871,7 @@ impl InterpreterCore {
             if let Some(result) = filter_result {
                 self.generic_filter_admit_prefix(o, result)?;
             }
-            let mut element_label = self
-                .runtime_property_label(o, &key)
-                .join(
-                    self.object_mutation_labels
-                        .get(&o)
-                        .unwrap_or(&Label::Public),
-                )
-                .join(&get_label);
+            let mut element_label = self.runtime_property_label(o, &key).join(&get_label);
             if let Some(storage) = self.binary_storage_label_ref(o) {
                 element_label = element_label.join(storage);
             }

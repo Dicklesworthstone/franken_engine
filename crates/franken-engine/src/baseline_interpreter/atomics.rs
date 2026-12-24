@@ -167,7 +167,7 @@ impl InterpreterCore {
         if !matches!(method, "load" | "wait" | "waitAsync" | "notify")
             && observed_label != Label::Public
         {
-            self.join_binary_storage_label(view.buffer, &observed_label)?;
+            self.join_written_bytes_label(view.buffer, &observed_label)?;
             self.join_object_mutation_label(view.buffer, &observed_label)?;
         }
         let storage = self.binary_storage_label(view.buffer);

@@ -94,14 +94,8 @@ impl InterpreterCore {
                 self.observe_scoped_callback_result()?;
                 let mut element = element_result?;
                 if mapped && let Some((mapper, this_arg)) = mapper {
-                    let mut element_label = self
-                        .runtime_property_label(from, &key)
-                        .join(
-                            self.object_mutation_labels
-                                .get(&from)
-                                .unwrap_or(&Label::Public),
-                        )
-                        .join(&get_label);
+                    let mut element_label =
+                        self.runtime_property_label(from, &key).join(&get_label);
                     if let Some(storage) = self.binary_storage_label_ref(from) {
                         element_label = element_label.join(storage);
                     }

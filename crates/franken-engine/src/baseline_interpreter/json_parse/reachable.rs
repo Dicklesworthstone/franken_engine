@@ -626,6 +626,125 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// The highest label of what `object` itself holds, without what the
+    /// objects it refers to hold.
+    fn held_label_ref(
+        &self,
+        object: ObjectId,
+        function_backing: bool,
+        edges: ReachableEdges,
+    ) -> Option<&Label> {
+        let heap_object = self.heap.get(object.0 as usize);
+        if function_backing {
+            self.object_mutation_labels
+                .get(&object)
+                .into_iter()
+                .chain(
+                    heap_object
+                        .and_then(HeapObject::property_labels)
+                        .into_iter()
+                        .flat_map(|labels| {
+                            labels
+                                .well_formed_data_entries()
+                                .filter(|(key, _)| key.as_str() != "prototype")
+                                .map(|(_, label)| label)
+                                .chain(labels.exact_only_data_entries().map(|(_, label)| label))
+                                .chain(labels.baseline_symbol_properties().filter_map(
+                                    |(_, property)| match property {
+                                        BaselineSymbolProperty::Data(label) => Some(label),
+                                        BaselineSymbolProperty::Accessor { .. } => None,
+                                    },
+                                ))
+                        }),
+                )
+                .max()
+        } else {
+            self.object_mutation_labels
+                .get(&object)
+                .into_iter()
+                .chain(self.binary_storage_label_ref(object))
+                .chain(self.url_state_label_ref(object))
+                .chain(self.cluster_state_label_ref(object))
+                .chain(self.stream_state_label_ref(object))
+                .chain(
+                    self.crypto_objects
+                        .get(&object)
+                        .map(CryptoObjectState::lifecycle_label),
+                )
+                .chain(
+                    heap_object
+                        .and_then(HeapObject::weak_ref_target)
+                        .map(|target| &target.label),
+                )
+                .chain(
+                    heap_object
+                        .and_then(HeapObject::host_slots)
+                        .and_then(|slots| match slots {
+                            HostObjectSlots::DisposableStack(stack) => Some(&stack.label),
+                            HostObjectSlots::RegExpStringIterator(rsi) => Some(&rsi.subject_label),
+                            _ => None,
+                        }),
+                )
+                .chain(
+                    heap_object
+                        .and_then(HeapObject::property_labels)
+                        .into_iter()
+                        .flat_map(OrderedStringMap::all_data_values),
+                )
+                .chain(
+                    matches!(edges, ReachableEdges::Inspect)
+                        .then_some(heap_object)
+                        .flatten()
+                        .and_then(HeapObject::property_labels)
+                        .into_iter()
+                        .flat_map(|labels| {
+                            labels
+                                .baseline_symbol_properties()
+                                .filter_map(|(_, property)| match property {
+                                    BaselineSymbolProperty::Data(label) => Some(label),
+                                    BaselineSymbolProperty::Accessor { .. } => None,
+                                })
+                        }),
+                )
+                .max()
+        }
+    }
+
+    /// Observe what `object` holds at the point where it is printed. The walk
+    /// before the formatter saw the objects of that moment; a print method, a
+    /// getter or a comparator that ran since may have stored another one.
+    pub(in crate::baseline_interpreter) fn console_observe_shown_object(
+        &mut self,
+        object: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        // Without an operation that collects labels there is nothing to join.
+        if self.active_inline_callback_context_label.is_none() {
+            return Ok(());
+        }
+        // An error also shows the name, the message and the stack it inherits.
+        let inherits = self.inspect_is_error(object);
+        let mut current = Some(object);
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            let Some(id) = current else { break };
+            let owner = self.heap.get(id.0 as usize);
+            let storage = owner.and_then(HeapObject::collection_storage);
+            current = owner
+                .filter(|_| inherits)
+                .and_then(|owner| self.observable_prototype_link(owner, id));
+            for holder in [Some(id), storage].into_iter().flatten() {
+                let held = self.held_label_ref(holder, false, ReachableEdges::Inspect);
+                if held <= self.active_inline_callback_context_label.as_ref() {
+                    continue;
+                }
+                if let Some(label) = held.cloned() {
+                    self.check_temporary_memory_budget(Self::estimate_label_bytes(&label))?;
+                    self.json_observe_label(label)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::baseline_interpreter) fn console_observe_reachable_value_in_module(
         &mut self,
         module: Option<&Ir3Module>,
@@ -815,85 +934,7 @@ impl InterpreterCore {
                 // A rare slot, missing object, backing store or other label
                 // source cannot be proved public by an ordinary slot watch.
                 watching = None;
-                let label = if function_backing {
-                    self.object_mutation_labels
-                        .get(&object)
-                        .into_iter()
-                        .chain(
-                            heap_object
-                                .and_then(HeapObject::property_labels)
-                                .into_iter()
-                                .flat_map(|labels| {
-                                    labels
-                                        .well_formed_data_entries()
-                                        .filter(|(key, _)| key.as_str() != "prototype")
-                                        .map(|(_, label)| label)
-                                        .chain(
-                                            labels
-                                                .exact_only_data_entries()
-                                                .map(|(_, label)| label),
-                                        )
-                                        .chain(labels.baseline_symbol_properties().filter_map(
-                                            |(_, property)| match property {
-                                                BaselineSymbolProperty::Data(label) => Some(label),
-                                                BaselineSymbolProperty::Accessor { .. } => None,
-                                            },
-                                        ))
-                                }),
-                        )
-                        .max()
-                } else {
-                    self.object_mutation_labels
-                        .get(&object)
-                        .into_iter()
-                        .chain(self.binary_storage_label_ref(object))
-                        .chain(self.url_state_label_ref(object))
-                        .chain(self.cluster_state_label_ref(object))
-                        .chain(self.stream_state_label_ref(object))
-                        .chain(
-                            self.crypto_objects
-                                .get(&object)
-                                .map(CryptoObjectState::lifecycle_label),
-                        )
-                        .chain(
-                            heap_object
-                                .and_then(HeapObject::weak_ref_target)
-                                .map(|target| &target.label),
-                        )
-                        .chain(
-                            heap_object
-                                .and_then(HeapObject::host_slots)
-                                .and_then(|slots| match slots {
-                                    HostObjectSlots::DisposableStack(stack) => Some(&stack.label),
-                                    HostObjectSlots::RegExpStringIterator(rsi) => {
-                                        Some(&rsi.subject_label)
-                                    }
-                                    _ => None,
-                                }),
-                        )
-                        .chain(
-                            heap_object
-                                .and_then(HeapObject::property_labels)
-                                .into_iter()
-                                .flat_map(OrderedStringMap::all_data_values),
-                        )
-                        .chain(
-                            matches!(edges, ReachableEdges::Inspect)
-                                .then_some(heap_object)
-                                .flatten()
-                                .and_then(HeapObject::property_labels)
-                                .into_iter()
-                                .flat_map(|labels| {
-                                    labels.baseline_symbol_properties().filter_map(
-                                        |(_, property)| match property {
-                                            BaselineSymbolProperty::Data(label) => Some(label),
-                                            BaselineSymbolProperty::Accessor { .. } => None,
-                                        },
-                                    )
-                                }),
-                        )
-                        .max()
-                };
+                let label = self.held_label_ref(object, function_backing, edges);
                 if let Some(label) = label {
                     self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
                     let label = label.clone();

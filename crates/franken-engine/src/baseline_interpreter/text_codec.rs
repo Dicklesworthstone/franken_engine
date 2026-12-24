@@ -251,7 +251,7 @@ impl InterpreterCore {
                 }
                 label = label.join(&self.binary_storage_label(dest_id));
                 if label != Label::Public {
-                    self.join_binary_storage_label(dest_id, &label)?;
+                    self.join_written_bytes_label(dest_id, &label)?;
                 }
                 let result = self.alloc_object_with_prototype(None)?;
                 self.set_object_property(

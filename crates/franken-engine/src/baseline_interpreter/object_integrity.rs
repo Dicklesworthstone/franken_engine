@@ -574,6 +574,15 @@ impl InterpreterCore {
                 BuiltinFunction::standard_constructor(TYPED_ARRAY_INTRINSIC),
             ));
         }
+        // Node: `Object.setPrototypeOf(Buffer, Uint8Array)`.
+        if let Value::BuiltinFunction(builtin) = function
+            && builtin.kind == BuiltinFunctionKind::StandardConstructor
+            && Self::standard_constructor_name(builtin).is_ok_and(|name| name == "Buffer")
+        {
+            return Ok(Value::BuiltinFunction(
+                BuiltinFunction::standard_constructor("Uint8Array"),
+            ));
+        }
         if let Some(parent) = Self::native_error_constructor_parent(function) {
             return Ok(parent);
         }

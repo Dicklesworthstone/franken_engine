@@ -822,6 +822,11 @@ fn an_exception_caused_by_a_secret_is_confined() {
                 "let f = 0; try { new Array(-b); } catch (e) { f = 1; } emit(i + '?' + f);",
             ),
             (
+                "an option of an emitter",
+                "let f = 0; try { require('events').call({}, { captureRejections: [true, 1][b] }); } \
+                 catch (e) { f = 1; } emit(i + '?' + f);",
+            ),
+            (
                 "JSON.parse",
                 "let f = 0; try { JSON.parse(['1', '}'][b]); } catch (e) { f = 1; } \
                  emit(i + '?' + f);",

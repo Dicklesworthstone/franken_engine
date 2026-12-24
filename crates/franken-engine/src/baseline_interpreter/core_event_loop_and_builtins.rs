@@ -6556,6 +6556,66 @@ impl InterpreterCore {
         }
     }
 
+    /// `EventEmitter.call(object, options)`, as a constructor written without
+    /// `class` calls its parent. The listeners of an object are kept from its
+    /// first `on`, so there is nothing to prepare. It returns nothing:
+    /// `_this = EventEmitter.call(this) || this`, which Babel writes for a
+    /// class, goes on with whatever object it gets.
+    pub(super) fn initialize_event_emitter(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+        receiver: Option<Value>,
+    ) -> Result<Value, InterpreterError> {
+        match receiver.unwrap_or(Value::Undefined) {
+            nullish @ (Value::Undefined | Value::Null) => Err(InterpreterError::type_error(
+                format!("Cannot read properties of {nullish} (reading '_events')"),
+            )),
+            object if object.is_object_like() => {
+                self.check_event_emitter_options(Some(module), args)?;
+                Ok(Value::Undefined)
+            }
+            primitive => Err(InterpreterError::type_error(format!(
+                "Cannot create property '_events' on {} '{}'",
+                primitive.type_name(),
+                self.value_to_string(&primitive)
+            ))),
+        }
+    }
+
+    /// `options.captureRejections` of a new emitter may be missing or falsy,
+    /// and is a boolean otherwise. Whether this throws depends on the value.
+    pub(super) fn check_event_emitter_options(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<(), InterpreterError> {
+        let options = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let Some(module) = module.filter(|_| options.is_object_like()) else {
+            return Ok(());
+        };
+        let key = RuntimePropertyKey::String(JsString::from("captureRejections"));
+        let observation = self.begin_property_observation([])?;
+        let read = self.get_v(module, &options, &key);
+        let read = self.finish_property_read_observation(observation, read);
+        if let Some(label) = self.take_pending_hostcall_result_label() {
+            self.raise_run_label(&label)?;
+        }
+        let value = read?;
+        if matches!(value, Value::Bool(_)) || !value.is_truthy() {
+            return Ok(());
+        }
+        let received = self.node_received_description(&value);
+        Err(self.throw_buffer_node_error(
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            format!(
+                "The \"options.captureRejections\" property must be of type boolean. \
+                 Received {received}"
+            ),
+        ))
+    }
+
     /// The listener of `on`, `once`, `off` and the like: Node refuses
     /// anything but a function, before it looks at the event name.
     pub(super) fn event_listener_arg(&mut self, args: RegRange) -> Result<Value, InterpreterError> {

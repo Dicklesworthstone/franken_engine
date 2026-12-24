@@ -653,3 +653,65 @@ fn reentrant_public_abort_listener_cannot_publish_success_after_cancellation() {
         false,
     );
 }
+
+/// `EventEmitter.call(this)`, which constructors without `class` and Babel's
+/// output for `class extends EventEmitter` rely on, prepares that object and
+/// returns undefined; it returned a new emitter (bd-rzohg). The expected lines
+/// are Node 26.15.1's.
+#[test]
+fn events_called_on_an_object() {
+    let source = r#"const EventEmitter = require('events');
+const show = (name, f) => { try { console.log(name, f()); } catch (e) { console.log(name, e.name, e.code, e.message); } };
+show('result', () => EventEmitter.call({}));
+show('babel', () => {
+  function Door() { var _this = EventEmitter.call(this) || this; _this.open = 0; return _this; }
+  Door.prototype = Object.create(EventEmitter.prototype, { constructor: { value: Door } });
+  Object.setPrototypeOf(Door, EventEmitter);
+  Door.prototype.push = function () { this.open += 1; this.emit('open', this.open); };
+  const door = new Door();
+  door.on('open', (n) => console.log('open', n));
+  door.push(); door.push();
+  return [door instanceof Door, door.open, door.listenerCount('open')].join();
+});
+show('twice', () => { const e = new EventEmitter(); e.on('a', () => {}); EventEmitter.call(e); return e.listenerCount('a'); });
+show('apply', () => EventEmitter.apply(Object.create(EventEmitter.prototype), []));
+show('reflect', () => Reflect.apply(EventEmitter, {}, []));
+show('method', () => EventEmitter.EventEmitter());
+show('none', () => (0, EventEmitter)());
+show('null', () => EventEmitter.call(null));
+show('number', () => EventEmitter.call(5));
+show('new', () => new EventEmitter() instanceof EventEmitter);
+show('saved', () => { const Saved = [EventEmitter][0]; return new Saved({ captureRejections: true }) instanceof EventEmitter; });
+show('construct', () => Reflect.construct(EventEmitter, [], class X {}) instanceof EventEmitter);
+show('class', () => { class B extends EventEmitter { constructor(o) { super(o); this.z = 1; } } return new B({ captureRejections: false }).z; });
+for (const value of [1, 'yes', {}]) {
+  show('option', () => new EventEmitter({ captureRejections: value }));
+  show('option of a call', () => EventEmitter.call({}, { captureRejections: value }));
+}
+show('unset option', () => [0, '', null, undefined].map((captureRejections) => typeof new EventEmitter({ captureRejections })).join());
+show('getter', () => new EventEmitter({ get captureRejections() { throw new RangeError('read'); } }));"#;
+    let expected = r#"result undefined
+open 1
+open 2
+babel true,2,1
+twice 1
+apply undefined
+reflect undefined
+method undefined
+none TypeError undefined Cannot read properties of undefined (reading '_events')
+null TypeError undefined Cannot read properties of null (reading '_events')
+number TypeError undefined Cannot create property '_events' on number '5'
+new true
+saved true
+construct false
+class 1
+option TypeError ERR_INVALID_ARG_TYPE The "options.captureRejections" property must be of type boolean. Received type number (1)
+option of a call TypeError ERR_INVALID_ARG_TYPE The "options.captureRejections" property must be of type boolean. Received type number (1)
+option TypeError ERR_INVALID_ARG_TYPE The "options.captureRejections" property must be of type boolean. Received type string ('yes')
+option of a call TypeError ERR_INVALID_ARG_TYPE The "options.captureRejections" property must be of type boolean. Received type string ('yes')
+option TypeError ERR_INVALID_ARG_TYPE The "options.captureRejections" property must be of type boolean. Received an instance of Object
+option of a call TypeError ERR_INVALID_ARG_TYPE The "options.captureRejections" property must be of type boolean. Received an instance of Object
+unset option object,object,object,object
+getter RangeError undefined read"#;
+    assert_eq!(console_output(source), expected);
+}

@@ -19,7 +19,7 @@ use super::*;
 /// are real own properties of the prototype, installed when it is created.
 /// The [`SPECIES_GETTER_KEY`] rows are the constructors' own
 /// `get [Symbol.species]` (bd-9vouw.278), installed on the constructor.
-pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 89] = [
+pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 90] = [
     // Annex B.2.2.1 (bd-9vouw.284): the one accessor here with a setter
     // ([`InterpreterCore::prototype_accessor_setter`]). Ordinary `o.__proto__`
     // reads and writes keep their direct path while they reach it.
@@ -124,6 +124,7 @@ pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 89] = [
     // constructors inherit %TypedArray%'s.
     ("Array", SPECIES_GETTER_KEY, "get [Symbol.species]"),
     ("ArrayBuffer", SPECIES_GETTER_KEY, "get [Symbol.species]"),
+    ("Buffer", SPECIES_GETTER_KEY, "get [Symbol.species]"),
     ("Map", SPECIES_GETTER_KEY, "get [Symbol.species]"),
     ("Promise", SPECIES_GETTER_KEY, "get [Symbol.species]"),
     ("RegExp", SPECIES_GETTER_KEY, "get [Symbol.species]"),

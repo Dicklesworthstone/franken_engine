@@ -3298,7 +3298,7 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::PromiseConstructor => self.construct_promise(module, args),
             BuiltinFunctionKind::EventEmitterConstructor => {
-                self.dispatch_builtin_hostcall("builtin:EventEmitter", args, Some(module))
+                self.initialize_event_emitter(module, args, receiver)
             }
             BuiltinFunctionKind::StandardConstructor => {
                 self.call_standard_constructor(module, builtin, args)
@@ -18360,6 +18360,13 @@ impl InterpreterCore {
                                 )?,
                             Some(name) if event_target::EVENT_TARGET_FAMILY.contains(&name) => {
                                 self.construct_event_target_family(module, name, args)?
+                            }
+                            _ if builtin.kind == BuiltinFunctionKind::EventEmitterConstructor => {
+                                self.dispatch_builtin_hostcall(
+                                    "builtin:EventEmitter",
+                                    args,
+                                    Some(module),
+                                )?
                             }
                             Some("Blob") => self.construct_blob(module, args)?,
                             Some("Headers") => self.construct_fetch_headers(module, args)?,

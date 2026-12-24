@@ -10,10 +10,10 @@
 //! linked to it. Expected strings are Node v22.2.0's output for the same
 //! programs.
 //!
-//! No-claim: `class X extends Buffer` is not covered and
-//! `Object.getPrototypeOf(Buffer)` is not `Uint8Array`. The alias regressions
-//! also cover source-eval authority admission (bd-9vouw.166); they do not grant
-//! filesystem, network, environment, or process authority.
+//! No-claim: `class X extends Buffer` is not covered, and the class behind
+//! `Buffer[Symbol.species]` is `Buffer` itself (`FastBuffer` in Node). The alias
+//! regressions also cover source-eval authority admission (bd-9vouw.166); they
+//! do not grant filesystem, network, environment, or process authority.
 
 #![forbid(unsafe_code)]
 
@@ -689,4 +689,29 @@ fn buffer_call_and_construct() {
     let source = "[new Buffer('ab').toString(), Buffer('cd').toString(), new Buffer(3).length, Buffer(2).toString('hex'),\n\
           new Buffer([1, 2]) instanceof Buffer].join(' ');";
     assert_eq!(eval(source), "ab cd 3 0000 true");
+}
+
+/// `ws` makes a view of each frame with `new Buffer[Symbol.species](bytes,
+/// offset, length)`; the property was missing, and so was Buffer's parent
+/// `Uint8Array` (bd-rzohg). The expected line is Node 26.15.1's.
+#[test]
+fn buffer_species_and_parent() {
+    let source = r#"const Bytes = Buffer[Symbol.species];
+const frame = Buffer.from('hello');
+const part = new Bytes(frame.buffer, frame.byteOffset + 1, 3);
+part[0] = 69;
+const own = Object.getOwnPropertyDescriptor(Buffer, Symbol.species);
+[
+  part.toString(), frame.toString(), Buffer.isBuffer(part), part instanceof Buffer, part.constructor === Buffer,
+  new Bytes(3).toString('hex'), new Bytes([1, 300]).toString('hex'), Bytes === Buffer[Symbol.species],
+  typeof own.get, own.set, own.enumerable, own.configurable,
+  Object.getPrototypeOf(Buffer) === Uint8Array, 'BYTES_PER_ELEMENT' in Buffer, Buffer.BYTES_PER_ELEMENT,
+  Object.hasOwn(Buffer, 'BYTES_PER_ELEMENT'), Buffer.of === Uint8Array.of, Uint8Array.isPrototypeOf(Buffer),
+  Buffer.isBuffer(frame.map((x) => x)), Buffer.isBuffer(frame.filter(() => true)),
+  Buffer.isBuffer(Uint8Array.prototype.slice.call(frame, 1)), Uint8Array.prototype.slice.call(frame, 1).toString(),
+].join(' ');"#;
+    assert_eq!(
+        eval(source),
+        "Ell hEllo true true true 000000 012c true function  false true true true 1 false false true true true true Ello"
+    );
 }

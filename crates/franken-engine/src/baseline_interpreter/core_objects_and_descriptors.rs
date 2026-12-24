@@ -11244,6 +11244,7 @@ impl InterpreterCore {
                 // references share one canonical prototype. The private method
                 // table still resolves through `__type`; prototype membership
                 // is identity semantics, never an authority decision.
+                self.check_event_emitter_options(module, args)?;
                 let prototype = self.ensure_builtin_prototype("EventEmitter")?;
                 let previous_heap_len = self.heap.len();
                 let previous_estimated_bytes = self.estimated_memory_bytes;

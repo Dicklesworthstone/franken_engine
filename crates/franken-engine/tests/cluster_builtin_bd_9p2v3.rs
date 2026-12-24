@@ -134,7 +134,8 @@ fn event_emitter_constructor_and_prototype_identity_are_shared_bd_dspwz() {
         const EventEmitter = require('events').EventEmitter;
         const { EventEmitter: NodeEventEmitter } = require('node:events');
         const emitter = new EventEmitter();
-        const calledEmitter = EventEmitter();
+        const calledEmitter = Object.create(EventEmitter.prototype);
+        EventEmitter.call(calledEmitter);
         console.log(typeof EventEmitter, EventEmitter === NodeEventEmitter);
         console.log(emitter instanceof EventEmitter, calledEmitter instanceof EventEmitter);
         console.log(cluster instanceof EventEmitter);

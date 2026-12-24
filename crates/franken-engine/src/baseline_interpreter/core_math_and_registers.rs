@@ -10080,6 +10080,9 @@ impl InterpreterCore {
                 Some(name) if event_target::EVENT_TARGET_FAMILY.contains(&name) => {
                     self.construct_event_target_family(module, name, args)?
                 }
+                _ if builtin.kind == BuiltinFunctionKind::EventEmitterConstructor => {
+                    self.dispatch_builtin_hostcall("builtin:EventEmitter", args, Some(module))?
+                }
                 Some("Blob") => self.construct_blob(module, args)?,
                 Some("Headers") => self.construct_fetch_headers(module, args)?,
                 Some("Response") => self.construct_fetch_response(module, args)?,
@@ -13396,7 +13399,9 @@ impl InterpreterCore {
     /// bd-9vouw.94: built-in constructors whose `get [Symbol.species]()`
     /// returns `this` (ES2020 22.1.2.5, 22.2.2.4, 23.1.2.2, 23.2.2.2,
     /// 24.1.3.3, 24.2.3.2, 25.6.4.6, 21.2.4.2). The concrete typed array
-    /// constructors inherit %TypedArray%'s.
+    /// constructors inherit %TypedArray%'s. Node's `Buffer` has a getter of its
+    /// own: it returns the class behind Buffer, which `new Buffer(bytes,
+    /// offset, length)` constructs here.
     pub(super) fn builtin_has_default_species(builtin: &BuiltinFunction) -> bool {
         if let Some(name) = Self::materialized_global_prototype_name(builtin) {
             return name == "Promise";
@@ -13412,6 +13417,7 @@ impl InterpreterCore {
                         | "ArrayBuffer"
                         | "SharedArrayBuffer"
                         | "Promise"
+                        | "Buffer"
                 ) || name == TYPED_ARRAY_INTRINSIC
                     || TypedArrayKind::from_type_name(name).is_some()
             })

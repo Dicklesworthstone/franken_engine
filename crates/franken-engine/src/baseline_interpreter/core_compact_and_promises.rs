@@ -7833,20 +7833,6 @@ impl InterpreterCore {
             crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
             | crate::deterministic_replay::WitnessMode::ComposableV1 => {}
         }
-        // A plain UTF-8 key is already its canonical diagnostic. Keep the
-        // escaping encoder for symbols, lone surrogates and reserved names.
-        if let Some(name) = key.as_str()
-            && !name.starts_with("~pk~")
-        {
-            super::shape_ic::fold_string_property_found_at_depth_mode(
-                self.config.witness_mode,
-                &mut self.nondeterminism_trace.deterministic_witness,
-                name,
-                object_id,
-                depth,
-            );
-            return;
-        }
         self.capture_property_resolution_payload(|payload| {
             write_property_resolution_found_payload(payload, key, object_id, depth);
         });

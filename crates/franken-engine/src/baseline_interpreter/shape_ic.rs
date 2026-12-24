@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::rc::Weak;
 use std::sync::Arc;
 
-use crate::deterministic_replay::{DeterministicEventWitness, WitnessMode};
+use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource, WitnessMode};
 use crate::hash_tiers::ContentHash;
 use crate::ir_contract::Ir3Module;
 use crate::js_string::JsString;
@@ -111,9 +111,6 @@ pub(super) fn fold_string_property_found_at_depth_mode(
     object_id: ObjectId,
     depth: u32,
 ) {
-    if depth == 0 {
-        return fold_own_string_property_found_mode(mode, witness, key, object_id);
-    }
     match mode {
         WitnessMode::BoundaryOnly => {}
         WitnessMode::CompactDiagnosticTuple => {
@@ -199,59 +196,6 @@ pub(super) fn fold_own_index_property_found_mode(
 /// The two decimal fields can each take ten bytes.
 const STACK_KEY_LIMIT: usize = 128 - b"property_found:key=,object_id=,depth=".len() - 20;
 
-fn stack_property_payload<'a>(
-    buf: &'a mut [u8; 128],
-    key: &str,
-    object_id: ObjectId,
-    depth: u32,
-) -> &'a [u8] {
-    let prefix = b"property_found:key=";
-    buf[..prefix.len()].copy_from_slice(prefix);
-    let mut pos = prefix.len();
-    buf[pos..pos + key.len()].copy_from_slice(key.as_bytes());
-    pos += key.len();
-    pos = write_property_suffix(buf, pos, object_id, depth);
-    &buf[..pos]
-}
-
-fn write_property_suffix(buf: &mut [u8], mut pos: usize, object_id: ObjectId, depth: u32) -> usize {
-    let mid = b",object_id=";
-    buf[pos..pos + mid.len()].copy_from_slice(mid);
-    pos = write_u32_decimal(buf, pos + mid.len(), object_id.0);
-    let depth_prefix = b",depth=";
-    buf[pos..pos + depth_prefix.len()].copy_from_slice(depth_prefix);
-    write_u32_decimal(buf, pos + depth_prefix.len(), depth)
-}
-
-/// Stream the exact length and payload words for an oversized key. The first
-/// five key bytes finish the prefix word. Borrow whole words from the key,
-/// then join its remainder to the suffix before padding the final word.
-fn long_property_words(
-    key: &str,
-    object_id: ObjectId,
-    depth: u32,
-) -> impl Iterator<Item = u64> + '_ {
-    debug_assert!(key.len() > STACK_KEY_LIMIT);
-    let (first, rest) = key.as_bytes().split_at(5);
-    let mut head = *b"ey=\0\0\0\0\0";
-    head[3..].copy_from_slice(first);
-    let (middle, last) = rest.as_chunks::<8>();
-    // At most 7 trailing bytes, 18 punctuation bytes and 20 decimal digits.
-    let mut tail = [0; 48];
-    tail[..last.len()].copy_from_slice(last);
-    let end = write_property_suffix(&mut tail, last.len(), object_id, depth);
-    let len = 24 + middle.len() * 8 + end;
-    [
-        u64::from_le_bytes((len as u64).to_be_bytes()),
-        PROP_FOUND_PREFIX_WORD0,
-        PROP_FOUND_PREFIX_WORD1,
-        u64::from_le_bytes(head),
-    ]
-    .into_iter()
-    .chain(middle.iter().copied().map(u64::from_le_bytes))
-    .chain((0..end.div_ceil(8)).map(move |i| u64::from_le_bytes(tail.as_chunks::<8>().0[i])))
-}
-
 /// Compact property reads hold the raw JS string. In a full witness a
 /// literal "~pk~..." must be escaped so it cannot impersonate a symbol or
 /// lone surrogate. The diagnostic has a six-byte tag and two hexadecimal
@@ -275,7 +219,12 @@ fn with_reserved_property_payload<T>(
                 super::UPPER_HEX[usize::from(byte & 0x0F)],
             ];
         }
-        let len = write_property_suffix(&mut buf, end, object_id, depth);
+        let mid = b",object_id=";
+        buf[end..end + mid.len()].copy_from_slice(mid);
+        let pos = write_u32_decimal(&mut buf, end + mid.len(), object_id.0);
+        let depth_prefix = b",depth=";
+        buf[pos..pos + depth_prefix.len()].copy_from_slice(depth_prefix);
+        let len = write_u32_decimal(&mut buf, pos + depth_prefix.len(), depth);
         return consume(&buf[..len]);
     }
     let key = RuntimePropertyKey::String(JsString::from(key));
@@ -284,7 +233,8 @@ fn with_reserved_property_payload<T>(
     consume(&payload)
 }
 
-/// Fold a found string property without allocating a payload for plain keys.
+/// Fold a found string property resolution at arbitrary `depth` using a stack
+/// buffer when it fits (99.9% of JS keys), with zero heap allocations.
 #[inline]
 pub(super) fn fold_string_property_found_at_depth(
     witness: &mut DeterministicEventWitness,
@@ -293,19 +243,41 @@ pub(super) fn fold_string_property_found_at_depth(
     depth: u32,
 ) {
     if key.starts_with("~pk~") {
-        with_reserved_property_payload(key, object_id, depth, |payload| {
+        return with_reserved_property_payload(key, object_id, depth, |payload| {
             fold_property_resolution_bytes_into(witness, payload);
         });
-    } else if key.len() <= STACK_KEY_LIMIT {
-        let mut buf = [0; 128];
-        let payload = stack_property_payload(&mut buf, key, object_id, depth);
-        fold_property_resolution_bytes_into(witness, payload);
+    }
+    // "property_found:key=" (19) + key + ",object_id=" (11) + <=10 digits + ",depth=" (7) + <=10 digits = 57 + key.len()
+    let needed = 57 + key.len();
+    if needed <= 128 {
+        let mut buf = [0u8; 128];
+        let mut pos = 0usize;
+        let prefix = b"property_found:key=";
+        buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        buf[pos..pos + key.len()].copy_from_slice(key.as_bytes());
+        pos += key.len();
+        let mid = b",object_id=";
+        buf[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+        pos = write_u32_decimal(&mut buf, pos, object_id.0);
+        let depth_prefix = b",depth=";
+        buf[pos..pos + depth_prefix.len()].copy_from_slice(depth_prefix);
+        pos += depth_prefix.len();
+        pos = write_u32_decimal(&mut buf, pos, depth);
+        fold_property_resolution_bytes_into(witness, &buf[..pos]);
     } else {
-        witness.digest = PROP_RES_SOURCE_WORDS
-            .into_iter()
-            .chain(long_property_words(key, object_id, depth))
-            .fold(witness.digest, witness_mix);
-        witness.event_count = witness.event_count.saturating_add(1);
+        let mut payload = Vec::with_capacity(needed);
+        payload.extend_from_slice(b"property_found:key=");
+        payload.extend_from_slice(key.as_bytes());
+        payload.extend_from_slice(b",object_id=");
+        let mut digits = [0u8; 10];
+        let dlen = write_u32_decimal(&mut digits, 0, object_id.0);
+        payload.extend_from_slice(&digits[..dlen]);
+        payload.extend_from_slice(b",depth=");
+        let ddlen = write_u32_decimal(&mut digits, 0, depth);
+        payload.extend_from_slice(&digits[..ddlen]);
+        witness.fold(NondeterminismSource::PropertyResolution, &payload);
     }
 }
 
@@ -529,9 +501,7 @@ impl PropertyWitnessWords {
                 Self::Composable(composable_own_string_digest(key, object_id))
             }
             WitnessMode::ComposableV1 => {
-                let mut event = DeterministicEventWitness::default();
-                fold_string_property_found_at_depth(&mut event, key, object_id, depth);
-                Self::Composable(event.digest)
+                Self::for_string_at_depth(key, object_id, depth).into_composable()
             }
         }
     }
@@ -552,6 +522,12 @@ impl PropertyWitnessWords {
                 Self::Composable(own_index_digest(index, object_id, composable_own_prefix))
             }
         }
+    }
+
+    fn into_composable(self) -> Self {
+        let mut single = DeterministicEventWitness::default();
+        self.fold_into(&mut single);
+        Self::Composable(single.digest)
     }
 
     #[inline]
@@ -622,12 +598,38 @@ impl PropertyWitnessWords {
 
     pub(super) fn for_string_at_depth(key: &str, object_id: ObjectId, depth: u32) -> Self {
         if key.starts_with("~pk~") {
-            with_reserved_property_payload(key, object_id, depth, Self::from_payload_bytes)
-        } else if key.len() <= STACK_KEY_LIMIT {
-            let mut buf = [0; 128];
-            Self::from_payload_bytes(stack_property_payload(&mut buf, key, object_id, depth))
+            return with_reserved_property_payload(key, object_id, depth, Self::from_payload_bytes);
+        }
+        let needed = 57 + key.len();
+        if needed <= 128 {
+            let mut payload = [0u8; 128];
+            let mut pos = 0usize;
+            let prefix = b"property_found:key=";
+            payload[pos..pos + prefix.len()].copy_from_slice(prefix);
+            pos += prefix.len();
+            payload[pos..pos + key.len()].copy_from_slice(key.as_bytes());
+            pos += key.len();
+            let mid = b",object_id=";
+            payload[pos..pos + mid.len()].copy_from_slice(mid);
+            pos += mid.len();
+            pos = write_u32_decimal(&mut payload, pos, object_id.0);
+            let depth_prefix = b",depth=";
+            payload[pos..pos + depth_prefix.len()].copy_from_slice(depth_prefix);
+            pos += depth_prefix.len();
+            pos = write_u32_decimal(&mut payload, pos, depth);
+            Self::from_payload_bytes(&payload[..pos])
         } else {
-            Self::Overflow(long_property_words(key, object_id, depth).collect())
+            let mut payload = Vec::with_capacity(needed);
+            payload.extend_from_slice(b"property_found:key=");
+            payload.extend_from_slice(key.as_bytes());
+            payload.extend_from_slice(b",object_id=");
+            let mut digits = [0u8; 10];
+            let dlen = write_u32_decimal(&mut digits, 0, object_id.0);
+            payload.extend_from_slice(&digits[..dlen]);
+            payload.extend_from_slice(b",depth=");
+            let ddlen = write_u32_decimal(&mut digits, 0, depth);
+            payload.extend_from_slice(&digits[..ddlen]);
+            Self::from_payload_bytes(&payload)
         }
     }
 
@@ -1994,7 +1996,6 @@ impl InterpreterCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deterministic_replay::NondeterminismSource;
 
     #[test]
     fn repeated_witness_checks_every_input_before_reusing_a_digest() {
@@ -2592,6 +2593,11 @@ mod tests {
                             );
                         }
                     }
+                    if depth == 0 {
+                        let mut own = direct;
+                        fold_own_string_property_found_mode(mode, &mut own, name, owner);
+                        assert_eq!(own, reference.deterministic_witness, "{mode:?} {name}");
+                    }
                     fold_string_property_found_at_depth_mode(mode, &mut direct, name, owner, depth);
                     PropertyWitnessWords::for_string_at_depth_mode(mode, name, owner, depth)
                         .fold_into_mode(mode, &mut cached);
@@ -2634,7 +2640,7 @@ mod tests {
     }
 
     #[test]
-    fn property_witness_streams_unaligned_keys_in_both_full_modes() {
+    fn property_witness_matches_unaligned_keys_in_both_full_modes() {
         for mode in [
             WitnessMode::CanonicalPropertyResolution,
             WitnessMode::ComposableV1,

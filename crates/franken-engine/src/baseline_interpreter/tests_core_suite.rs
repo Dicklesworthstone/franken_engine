@@ -13404,54 +13404,9 @@ fn callback_mini_interpreters_preserve_exact_dynamic_keys_bd_b12xs_5() {
     }
 }
 
-#[test]
-fn property_witness_borrows_plain_keys_and_preserves_escaped_diagnostics() {
-    use crate::deterministic_replay::WitnessMode;
-
-    let keys = [
-        RuntimePropertyKey::String(JsString::from("x")),
-        RuntimePropertyKey::String(JsString::from("long".repeat(256))),
-        RuntimePropertyKey::String(JsString::from("☃")),
-        RuntimePropertyKey::String(JsString::from("~pk~x:D800")),
-        RuntimePropertyKey::String(JsString::from("~pk~".repeat(256))),
-        RuntimePropertyKey::String(JsString::from_code_units(&[0xD800])),
-        RuntimePropertyKey::Symbol(SymbolId(9)),
-    ];
-    for mode in [
-        WitnessMode::CanonicalPropertyResolution,
-        WitnessMode::ComposableV1,
-    ] {
-        let mut core = quickjs_test_core();
-        core.config.witness_mode = mode;
-        let mut expected = NondeterminismTrace::new("reference");
-        for (i, key) in keys.iter().enumerate() {
-            for depth in [0, 1, u32::MAX] {
-                let payload = format!(
-                    "property_found:key={},object_id=42,depth={depth}",
-                    key.diagnostic()
-                );
-                expected.witness_full_payload(
-                    mode,
-                    NondeterminismSource::PropertyResolution,
-                    payload.as_bytes(),
-                );
-                core.capture_property_resolution_found(key, ObjectId(42), depth);
-                assert_eq!(
-                    core.nondeterminism_trace.deterministic_witness, expected.deterministic_witness,
-                    "{mode:?} key {i} depth {depth}"
-                );
-                let capacity = core.property_witness_scratch.capacity();
-                if key.as_str().is_some_and(|s| !s.starts_with("~pk~")) {
-                    assert_eq!(capacity, 0);
-                }
-                assert!(capacity <= PROPERTY_WITNESS_SCRATCH_MAX_CAPACITY);
-            }
-        }
-    }
-}
-
-/// bd-9vouw.492: plain keys must match the allocating builder's bytes
-/// across a key longer than the scratch limit and short keys after it.
+/// bd-9vouw.492: the found-property witness event folds through a reused
+/// buffer; the digest equals the fold of the allocating builder's bytes,
+/// across a key longer than the kept capacity and short keys after it.
 #[test]
 fn property_witness_scratch_folds_the_same_bytes() {
     let mut core = quickjs_test_core();

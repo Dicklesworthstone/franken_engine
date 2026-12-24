@@ -2622,22 +2622,35 @@ mod tests {
         }
 
         let parse = |extra| compare_records(counter, text, u64::MAX, extra, None, |_| {});
-        let (mut low, mut high) = (0, 64 * 1024);
-        while low + 1 < high {
-            let mid = low + (high - low) / 2;
-            if parse(mid).1.is_ok() {
-                high = mid;
-            } else {
-                low = mid;
+        let smallest = |wanted_hits: usize| {
+            let (mut low, mut high) = (0, 64 * 1024);
+            while low + 1 < high {
+                let mid = low + (high - low) / 2;
+                let (_, result, hits) = parse(mid);
+                if result.is_ok() && hits >= wanted_hits {
+                    high = mid;
+                } else {
+                    low = mid;
+                }
             }
-        }
+            high
+        };
+        let least = smallest(0);
         assert!(matches!(
-            parse(low).1,
+            parse(least - 1).1,
             Err(InterpreterError::MemoryBudgetExceeded { .. })
         ));
-        let (_, result, hits) = parse(high);
+        // This parser reserves eight traversal frames at once, the ordinary
+        // one a single frame first. A small document that has too little
+        // memory for the eight is rolled back and parsed by the ordinary one:
+        // `compare_records` checks that nothing of the first attempt is left.
+        let batched = smallest(expected_hits);
+        let (_, result, hits) = parse(batched);
         assert!(result.is_ok());
         assert_eq!(hits, expected_hits);
+        if batched > least {
+            assert!(parse(batched - 1).1.is_ok());
+        }
     }
 
     #[test]

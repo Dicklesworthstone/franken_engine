@@ -452,6 +452,73 @@ fn explicit_instruction_policy_retains_its_scope_and_containment() {
     }
 }
 
+#[test]
+fn full_instruction_monitoring_keeps_the_evidence_of_a_loop_short_bd_vn1bd() {
+    // The last read is a name that the guard scores. It must still stop the
+    // program and be on record after thousands of routine operations.
+    let source = "const o = { a: 1 }; const add = (x, y) => x + y; let n = 0; \
+         for (let i = 0; i < 2000; i++) { n = add(n, o.a); } \
+         const list = []; for (let i = 0; i < 500; i++) { list.push({ i }); } \
+         console.log(n, list.length); o.__proto__; console.log('not reached');";
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let mut orchestrator = ExecutionOrchestrator::new_lab(OrchestratorConfig {
+            force_lane: Some(lane),
+            ..OrchestratorConfig::default()
+        });
+        let result = orchestrator
+            .execute(&package(
+                source,
+                &[("guardplane.enable_instruction_hooks", "true")],
+            ))
+            .expect("the guard stops the program with a structured result");
+        assert_eq!(result.console_output.len(), 1, "{lane:?}");
+        assert_eq!(result.console_output[0].message, "2000 500");
+        let of_kind = |label: &str| {
+            result
+                .evidence_entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .metadata
+                        .get("guardplane_operation")
+                        .is_some_and(|operation| operation == label)
+                })
+                .count()
+        };
+        let main = &result.evidence_entries[0].metadata;
+        let unrecorded = |kind: &str| {
+            main[&format!("guardplane_unrecorded_{kind}")]
+                .parse::<usize>()
+                .expect("a count")
+        };
+        // 64 of each kind, and the one read of `__proto__`.
+        for (label, kind, at_least, recorded) in [
+            ("property_access", "property_accesses", 2_000, 65),
+            ("call", "calls", 2_000, 64),
+            ("allocation", "allocations", 500, 64),
+        ] {
+            assert_eq!(of_kind(label), recorded, "{lane:?} {label}");
+            assert!(
+                unrecorded(kind) + recorded >= at_least,
+                "{lane:?} {label}: {}",
+                unrecorded(kind)
+            );
+        }
+        assert_eq!(
+            main["guardplane_hook_decisions"],
+            result.guardplane_signal_latencies.len().to_string()
+        );
+        let last = result.guardplane_signal_latencies.last().unwrap();
+        assert_eq!(
+            last.operation,
+            GuardplaneOperation::PropertyAccess {
+                key: "__proto__".to_string(),
+            }
+        );
+        assert_ne!(last.action, HookAction::Allow);
+    }
+}
+
 fn sandbox_runtime_config() -> RuntimeConfig {
     // The real neutral-hostcall threshold policy selects Sandbox at this
     // anomalous prior. No action override or fabricated risk observation.

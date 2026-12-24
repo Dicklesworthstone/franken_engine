@@ -2095,6 +2095,7 @@ struct GuardplaneHookReport {
     signal_latencies: Vec<GuardplaneSignalLatencyRecord>,
     hook_scope: GuardplaneHookScope,
     tripwire_stats: Option<crate::guardplane_adapter::GuardplaneTripwireStats>,
+    unrecorded: crate::guardplane_adapter::GuardplaneUnrecordedOperations,
 }
 
 #[derive(Debug, Clone)]
@@ -5170,8 +5171,9 @@ impl ExecutionOrchestrator {
         .map(|bytes| ContentHash::compute(&bytes))
     }
 
-    /// Every decision the guard made in the latest attempt, in order. A failed
-    /// run signs only how it ended, so this is the only record of them.
+    /// Every decision the guard recorded in the latest attempt, in order. A
+    /// failed run signs only how it ended, so this is the only record of them.
+    /// Later routine operations are judged but not recorded (bd-vn1bd).
     #[must_use]
     pub fn last_guardplane_decisions(&self) -> Vec<GuardplaneDecisionRecord> {
         self.last_guardplane
@@ -7696,6 +7698,7 @@ impl ExecutionOrchestrator {
             signal_latencies: guardplane_adapter.signal_latency_records(),
             hook_scope: guardplane_adapter.hook_scope(),
             tripwire_stats: guardplane_adapter.tripwire_stats(),
+            unrecorded: guardplane_adapter.unrecorded_operations(),
         };
         Ok((routed, Some(report)))
     }
@@ -8592,6 +8595,21 @@ impl ExecutionOrchestrator {
                     ("guardplane_tripwire_calls", stats.calls),
                     ("guardplane_tripwire_allocations", stats.allocations),
                     ("guardplane_tripwire_observations", stats.observations),
+                ] {
+                    builder = builder.meta(key.to_string(), count.to_string());
+                }
+            }
+            if let Some(unrecorded) = guardplane_report
+                .filter(|_| hook_scope == GuardplaneHookScope::InstructionsAndHostEffects)
+                .map(|report| report.unrecorded)
+            {
+                for (key, count) in [
+                    (
+                        "guardplane_unrecorded_property_accesses",
+                        unrecorded.property_accesses,
+                    ),
+                    ("guardplane_unrecorded_calls", unrecorded.calls),
+                    ("guardplane_unrecorded_allocations", unrecorded.allocations),
                 ] {
                     builder = builder.meta(key.to_string(), count.to_string());
                 }

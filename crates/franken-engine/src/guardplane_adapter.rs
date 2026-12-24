@@ -46,6 +46,9 @@ const SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS: i64 = 500_000;
 /// code generation and witness denials never depend on this sampling budget.
 const TRIPWIRE_SAMPLE_INTERVAL: u64 = 1_024;
 const TRIPWIRE_NEUTRAL_SAMPLES_PER_KIND: u64 = 64;
+/// How many routine operations of one kind full instruction monitoring records
+/// one by one. It judges the later ones too, and counts them (bd-vn1bd).
+const RECORDED_ROUTINE_OPERATIONS_PER_KIND: u64 = 64;
 const TRUST_LEVEL_METADATA_KEYS: &[&str] = &[
     "capability_witness.trust_level",
     "guardplane.trust_level",
@@ -682,6 +685,57 @@ pub struct GuardplaneTripwireStats {
     pub observations: u64,
 }
 
+/// Routine operations that full instruction monitoring judged but did not
+/// record one by one. Such an operation is a property access, call or
+/// allocation that is no evidence for or against the program and is allowed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardplaneUnrecordedOperations {
+    pub property_accesses: u64,
+    pub calls: u64,
+    pub allocations: u64,
+}
+
+/// Routine operations so far, by what was done with them.
+#[derive(Debug, Default)]
+struct RoutineOperations {
+    recorded: GuardplaneUnrecordedOperations,
+    unrecorded: GuardplaneUnrecordedOperations,
+}
+
+impl GuardplaneUnrecordedOperations {
+    /// The counter for this kind of operation. Imports and host calls have
+    /// none: each of them is recorded.
+    fn counter(&mut self, operation: &GuardplaneOperation) -> Option<&mut u64> {
+        match operation {
+            GuardplaneOperation::PropertyAccess { .. }
+            | GuardplaneOperation::SymbolPropertyAccess { .. } => Some(&mut self.property_accesses),
+            GuardplaneOperation::Call { .. } => Some(&mut self.calls),
+            GuardplaneOperation::Allocation { .. } => Some(&mut self.allocations),
+            GuardplaneOperation::Import { .. } | GuardplaneOperation::Hostcall { .. } => None,
+        }
+    }
+}
+
+impl RoutineOperations {
+    /// Count a routine operation, and say whether to record it. What the
+    /// engine's own modules do while they load is not the program's behavior,
+    /// so none of it takes a place in the record.
+    fn admit(&mut self, context: &HookContext, operation: &GuardplaneOperation) -> bool {
+        let Some(recorded) = self.recorded.counter(operation) else {
+            return true;
+        };
+        let engine_module = context.extension_id.starts_with('\0');
+        if !engine_module && *recorded < RECORDED_ROUTINE_OPERATIONS_PER_KIND {
+            *recorded += 1;
+            return true;
+        }
+        if let Some(unrecorded) = self.unrecorded.counter(operation) {
+            *unrecorded = unrecorded.saturating_add(1);
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardplaneLatencyReport {
     pub schema_version: String,
@@ -713,6 +767,9 @@ struct GuardplaneAdapterState {
     suspicious_operation_count: u64,
     decisions: Vec<GuardplaneDecisionRecord>,
     signal_latencies: Vec<GuardplaneSignalLatencyRecord>,
+    routine: RoutineOperations,
+    /// The latest decision, if it was not recorded.
+    last_unrecorded: Option<GuardplaneDecisionRecord>,
     diagnostics: Vec<GuardplaneDiagnosticRecord>,
 }
 
@@ -857,6 +914,8 @@ impl GuardplaneAdapter {
                 suspicious_operation_count: 0,
                 decisions: Vec::new(),
                 signal_latencies: Vec::new(),
+                routine: RoutineOperations::default(),
+                last_unrecorded: None,
                 diagnostics: Vec::new(),
             }),
         }
@@ -934,7 +993,7 @@ impl GuardplaneAdapter {
 
     pub fn summary(&self) -> GuardplaneExecutionSummary {
         let state = self.lock_state("summary");
-        let last = state.decisions.last();
+        let last = state.last_unrecorded.as_ref().or(state.decisions.last());
         GuardplaneExecutionSummary {
             decision_count: state.decisions.len(),
             last_action: last.map(|decision| decision.action.clone()),
@@ -948,6 +1007,11 @@ impl GuardplaneAdapter {
             last_posterior: last.map(|decision| decision.posterior.clone()),
             last_risk_state: last.map(|decision| decision.risk_state),
         }
+    }
+
+    /// What full instruction monitoring judged without recording it.
+    pub fn unrecorded_operations(&self) -> GuardplaneUnrecordedOperations {
+        self.lock_state("unrecorded_operations").routine.unrecorded
     }
 
     pub fn decision_records(&self) -> Vec<GuardplaneDecisionRecord> {
@@ -1090,18 +1154,24 @@ impl GuardplaneAdapter {
         );
 
         let final_action = stricter_hook_action(action, unified_action);
-        let signal_to_action_latency_ns =
-            u64::try_from(decision_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let decision_index = state.decisions.len();
-        state.signal_latencies.push(GuardplaneSignalLatencyRecord {
-            decision_index,
-            instruction_index: hook_context.instruction_count,
-            operation: operation.clone(),
-            action: final_action.clone(),
-            signal_to_action_latency_ns,
-        });
+        let routine = operation_evidence_neutral
+            && matches!(final_action, HookAction::Allow)
+            && self.instruction_hooks_enabled();
+        let recorded = !routine || state.routine.admit(hook_context, &operation);
+        if recorded {
+            let signal_to_action_latency_ns =
+                u64::try_from(decision_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let decision_index = state.decisions.len();
+            state.signal_latencies.push(GuardplaneSignalLatencyRecord {
+                decision_index,
+                instruction_index: hook_context.instruction_count,
+                operation: operation.clone(),
+                action: final_action.clone(),
+                signal_to_action_latency_ns,
+            });
+        }
 
-        state.decisions.push(GuardplaneDecisionRecord {
+        let decision = GuardplaneDecisionRecord {
             hook_context: hook_context.clone(),
             operation,
             posterior: update.posterior.clone(),
@@ -1112,7 +1182,13 @@ impl GuardplaneAdapter {
             threshold_action,
             action: final_action.clone(), // Use combined decision from unified substrate
             expected_loss_millionths: decision.expected_loss_millionths,
-        });
+        };
+        if recorded {
+            state.last_unrecorded = None;
+            state.decisions.push(decision);
+        } else {
+            state.last_unrecorded = Some(decision);
+        }
 
         final_action
     }
@@ -1185,6 +1261,7 @@ impl GuardplaneAdapter {
                 signal_to_action_latency_ns,
             });
             let log_likelihood_ratio_millionths = state.updater.log_likelihood_ratio();
+            state.last_unrecorded = None;
             state.decisions.push(GuardplaneDecisionRecord {
                 hook_context: hook_context.clone(),
                 operation,
@@ -1864,6 +1941,91 @@ mod tests {
                 && decision.posterior == before.posterior
                 && decision.log_likelihood_ratio_millionths == before.log_likelihood_ratio
         }));
+    }
+
+    #[test]
+    fn full_monitoring_counts_later_routine_operations_and_records_the_rest_bd_vn1bd() {
+        let adapter = adapter_with_metadata(&[]);
+        let before = admission_evidence(&adapter);
+        let limit = RECORDED_ROUTINE_OPERATIONS_PER_KIND;
+        let count = limit + 40;
+        let callee = FunctionRef::Function {
+            function_index: 1,
+            name: Some("add".to_string()),
+        };
+        let read = |context: &HookContext, key: &str| {
+            adapter.pre_property_access(context, &ObjectId(0), &key.to_string())
+        };
+        for index in 1..=count {
+            let context = test_hook_context(index);
+            assert_eq!(read(&context, "size"), HookAction::Allow);
+            assert_eq!(adapter.pre_call(&context, &callee, &[]), HookAction::Allow);
+            assert_eq!(
+                adapter.pre_allocation(&context, AllocKind::Object, 2),
+                HookAction::Allow
+            );
+        }
+        // Every one was judged, and none moved the judgment.
+        let after = admission_evidence(&adapter);
+        assert_eq!(after.operations, before.operations + 3 * count);
+        assert_eq!(after.posterior, before.posterior);
+        let recorded = usize::try_from(3 * limit).unwrap();
+        assert_eq!(adapter.decision_records().len(), recorded);
+        assert_eq!(adapter.signal_latency_records().len(), recorded);
+        let mut unrecorded = GuardplaneUnrecordedOperations {
+            property_accesses: 40,
+            calls: 40,
+            allocations: 40,
+        };
+        assert_eq!(adapter.unrecorded_operations(), unrecorded);
+
+        // The engine's own modules take no place in the record.
+        let engine_module = HookContext {
+            extension_id: "\0franken-engine/native-fs".to_string(),
+            ..test_hook_context(count + 1)
+        };
+        let fresh = adapter_with_metadata(&[]);
+        assert_eq!(
+            fresh.pre_allocation(&engine_module, AllocKind::Closure, 0),
+            HookAction::Allow
+        );
+        assert!(fresh.decision_records().is_empty());
+        assert_eq!(fresh.unrecorded_operations().allocations, 1);
+        // The summary still tells what the guard did last.
+        assert_eq!(fresh.summary().last_action, Some(HookAction::Allow));
+
+        // What says something about the program is recorded one by one, also
+        // when the engine's module does it.
+        for (index, context) in [test_hook_context(count + 2), engine_module]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = read(&context, "__proto__");
+            let _ = adapter.pre_hostcall(&context, "network_egress", false);
+            let records = adapter.decision_records();
+            assert_eq!(records.len(), recorded + 2 * (index + 1));
+            assert_eq!(
+                records[records.len() - 2].operation,
+                GuardplaneOperation::PropertyAccess {
+                    key: "__proto__".to_string()
+                }
+            );
+            assert!(matches!(
+                records[records.len() - 1].operation,
+                GuardplaneOperation::Hostcall { allowed: false, .. }
+            ));
+            for (index, latency) in adapter.signal_latency_records().iter().enumerate() {
+                assert_eq!(latency.decision_index, index);
+                assert_eq!(latency.operation, records[index].operation);
+            }
+        }
+        // By now the guard no longer allows an ordinary read, so that is no
+        // routine operation: it is recorded with the action it led to.
+        let stopped = read(&test_hook_context(count + 3), "size");
+        assert_ne!(stopped, HookAction::Allow);
+        assert_eq!(adapter.decision_records().last().unwrap().action, stopped);
+        unrecorded.property_accesses = 40;
+        assert_eq!(adapter.unrecorded_operations(), unrecorded);
     }
 
     #[test]

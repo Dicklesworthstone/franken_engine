@@ -495,14 +495,26 @@ impl InterpreterCore {
         value: Value,
         receiver: Value,
     ) -> Result<Value, InterpreterError> {
+        self.resolve_accessor_get_as(module, value, receiver, CallbackResult::ByInstruction)
+    }
+
+    /// The same for a caller that says what it does with the value.
+    pub(super) fn resolve_accessor_get_as(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: Value,
+        receiver: Value,
+        result: CallbackResult,
+    ) -> Result<Value, InterpreterError> {
         match value {
             Value::Accessor { get: Some(get), .. } => {
-                let (value, label) = self.invoke_inline_method_call_with_argument_label(
+                let (value, label) = self.invoke_callback(
                     module,
                     get.as_ref().clone(),
                     receiver,
                     Vec::new(),
                     None,
+                    result,
                 )?;
                 let label = self
                     .pending_hostcall_result_label
@@ -1103,7 +1115,33 @@ impl InterpreterCore {
                 .map(|value| value.is_truthy());
             let configurable = read_field(self, "configurable", &mut structural_label)?
                 .map(|value| value.is_truthy());
-            let value = read_field(self, "value", &mut value_label)?;
+            let value_key = RuntimePropertyKey::String(JsString::from("value"));
+            let value = match *descriptor_val {
+                // The value only moves into the property, with its label.
+                Value::Object(id) if self.own_getter(id, &value_key).is_some() => {
+                    self.clear_pending_hostcall_result_label();
+                    self.proxy_aware_has_runtime_property(module, id, &value_key, 0)?;
+                    let mut chosen = self
+                        .take_pending_hostcall_result_label()
+                        .unwrap_or(Label::Public)
+                        .join(&structural_label);
+                    if let Some(prior) = &prior_pending {
+                        chosen = chosen.join(prior);
+                    }
+                    let read = self.copied_from_getter(
+                        module,
+                        id,
+                        &value_key,
+                        Value::Object(id),
+                        &chosen,
+                    )?;
+                    read.map(|(value, label)| {
+                        value_label = value_label.join(&label);
+                        value
+                    })
+                }
+                _ => read_field(self, "value", &mut value_label)?,
+            };
             let writable =
                 read_field(self, "writable", &mut structural_label)?.map(|value| value.is_truthy());
             let endpoint = |core: &mut Self,
@@ -10663,10 +10701,7 @@ impl InterpreterCore {
                 // A body entered without staging (a generator resumed by
                 // `next()`) sees an empty arguments object.
                 match self.pending_arguments_object.take() {
-                    Some((depth, value, label)) if depth == self.call_stack.len() => {
-                        self.replace_pending_hostcall_result_label(Some(label))?;
-                        Ok(value)
-                    }
+                    Some((depth, value)) if depth == self.call_stack.len() => Ok(value),
                     _ => Ok(Value::Object(
                         self.alloc_arguments_object(&[], ArgumentsCallee::Omitted)?,
                     )),

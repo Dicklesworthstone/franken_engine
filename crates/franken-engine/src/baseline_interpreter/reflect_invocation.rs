@@ -665,17 +665,23 @@ impl InterpreterCore {
     /// A secret definition key can label the shape without labelling the
     /// stored value. Charge and observe every visited object in order, even
     /// when a later owner's stored label will dominate all earlier ones.
+    ///
+    /// The global object is left out: every use of a global reads it, so one
+    /// protected value kept there would label them all. The value's own label
+    /// covers it, and storing or defining under a protected name has already
+    /// raised the run label.
     #[inline]
     pub(super) fn reflect_observe_property_shape(
         &mut self,
         object: ObjectId,
     ) -> Result<(), InterpreterError> {
         self.json_charge_work()?;
-        let mutation_label = if self.object_mutation_labels.is_empty() {
-            None
-        } else {
-            self.object_mutation_labels.get(&object)
-        };
+        let mutation_label =
+            if self.object_mutation_labels.is_empty() || self.realm_global_object == Some(object) {
+                None
+            } else {
+                self.object_mutation_labels.get(&object)
+            };
         let binary_label = self.binary_storage_label_ref(object);
         let shape = match (mutation_label, binary_label) {
             (None, None) => None,
@@ -984,9 +990,11 @@ impl InterpreterCore {
         let mut outcome = (|| {
             self.json_charge_work()?;
             // A guest function's parameters keep the labels of the list's
-            // elements. What chose the function and the list counts for the run.
+            // elements, and so does a new error. What chose the function and
+            // the list counts for the run.
             let to_guest = if construct {
                 matches!(target, Value::Closure(_) | Value::Function(_))
+                    || Self::constructs_error(&target)
             } else {
                 !matches!(target, Value::BuiltinFunction(_))
             };

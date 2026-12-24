@@ -15,7 +15,9 @@
 //! per ES2020 §13.3 `new X(a).b` == `(new X(a)).b`).
 
 use frankenengine_engine::HybridRouter;
-use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+use frankenengine_engine::baseline_interpreter::{
+    InterpreterConfig, InterpreterCore, InterpreterError, Value,
+};
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::{
@@ -59,6 +61,27 @@ fn error_cores() -> impl Iterator<Item = InterpreterCore> {
         .collect();
         InterpreterCore::new(config, "error-constructor-regression")
     })
+}
+
+/// `console.log` of the constant in `register`.
+fn send_constant(register: u32) -> Ir3Instruction {
+    Ir3Instruction::HostCall {
+        capability: CapabilityTag("console:log".into()),
+        args: RegRange {
+            start: register,
+            count: 1,
+        },
+        dst: 13,
+    }
+}
+
+fn assert_nothing_is_sent(core: &mut InterpreterCore, module: &Ir3Module) {
+    assert!(matches!(
+        core.execute(module),
+        Err(InterpreterError::CapabilityDenied { capability })
+            if capability == "console:log:confidentiality"
+    ));
+    assert!(core.console_output().is_empty());
 }
 
 fn assert_native_error_output(source: &str, expected: &[&str]) {
@@ -646,7 +669,10 @@ fn error_cause_preserves_stored_property_labels_through_public_options_aliases()
 #[test]
 fn error_cause_observes_inherited_callable_and_generator_labels_without_own_storage() {
     for generator in [false, true] {
-        for source in ["data", "getter", "absent shape"] {
+        for (source, sends) in ["data", "getter", "absent shape"]
+            .into_iter()
+            .flat_map(|source| [(source, false), (source, true)])
+        {
             for mut core in error_cores() {
                 let property = if source == "absent shape" {
                     "unrelated"
@@ -667,6 +693,7 @@ fn error_cause_observes_inherited_callable_and_generator_labels_without_own_stor
                     (5, Value::str(property)),
                     (6, stored),
                     (9, Value::str("cause")),
+                    (12, Value::str("sent")),
                 ] {
                     core.seed_register(register, value).unwrap();
                 }
@@ -717,8 +744,13 @@ fn error_cause_observes_inherited_callable_and_generator_labels_without_own_stor
                         key: 9,
                         dst: 4,
                     },
-                    Ir3Instruction::Return { value: 4 },
                 ]);
+                if sends {
+                    module.instructions.push(send_constant(12));
+                }
+                module
+                    .instructions
+                    .push(Ir3Instruction::Return { value: 4 });
                 let entry = module.instructions.len() as u32;
                 module.instructions.extend([
                     Ir3Instruction::LoadUndefined { dst: 0 },
@@ -744,9 +776,16 @@ fn error_cause_observes_inherited_callable_and_generator_labels_without_own_stor
                         rest_param_index: None,
                     },
                 ];
+                // A stored value keeps its label. Which getter runs, and which
+                // names a public object has, only the run label can cover.
+                if sends && source != "data" {
+                    assert_nothing_is_sent(&mut core, &module);
+                    continue;
+                }
                 let result = core
                     .execute(&module)
                     .expect("inherited carrier cause executes");
+                assert_eq!(result.console_output.len(), usize::from(sends));
                 let expected = if source == "absent shape" {
                     Value::Undefined
                 } else {
@@ -756,9 +795,13 @@ fn error_cause_observes_inherited_callable_and_generator_labels_without_own_stor
                     result.value, expected,
                     "generator={generator}, source={source}"
                 );
+                let expected_label = if source == "absent shape" {
+                    Label::Public
+                } else {
+                    Label::Secret
+                };
                 assert_eq!(
-                    result.completion_label,
-                    Label::Secret,
+                    result.completion_label, expected_label,
                     "generator={generator}, source={source}"
                 );
                 assert_eq!(core.get_register_label(7).unwrap(), &Label::Public);
@@ -773,7 +816,10 @@ fn error_cause_observes_inherited_callable_and_generator_labels_without_own_stor
 
 #[test]
 fn error_cause_observes_proxy_prototype_shape_when_has_hides_the_property() {
-    for mut core in error_cores() {
+    for (mut core, sends) in error_cores()
+        .map(|core| (core, false))
+        .chain(error_cores().map(|core| (core, true)))
+    {
         let target = core.alloc_object_with_prototype(None).unwrap();
         let handler = core.alloc_object_with_prototype(None).unwrap();
         core.set_object_property(handler, "has".into(), Value::Function(1))
@@ -785,6 +831,7 @@ fn error_cause_observes_proxy_prototype_shape_when_has_hides_the_property() {
             (11, Value::str("prototype")),
             (14, Value::Object(target)),
             (15, Value::Object(handler)),
+            (18, Value::str("sent")),
         ] {
             core.seed_register(register, value).unwrap();
         }
@@ -828,6 +875,11 @@ fn error_cause_observes_proxy_prototype_shape_when_has_hides_the_property() {
                 args: RegRange { start: 0, count: 2 },
                 dst: 3,
             },
+            if sends {
+                send_constant(18)
+            } else {
+                Ir3Instruction::Return { value: 3 }
+            },
             Ir3Instruction::Return { value: 3 },
             Ir3Instruction::LoadUndefined { dst: 0 },
             Ir3Instruction::Return { value: 0 },
@@ -839,7 +891,7 @@ fn error_cause_observes_proxy_prototype_shape_when_has_hides_the_property() {
         ];
         module.function_table = vec![
             Ir3FunctionDesc {
-                entry: 8,
+                entry: 9,
                 arity: 0,
                 frame_size: 1,
                 name: Some("options".into()),
@@ -847,7 +899,7 @@ fn error_cause_observes_proxy_prototype_shape_when_has_hides_the_property() {
                 rest_param_index: None,
             },
             Ir3FunctionDesc {
-                entry: 10,
+                entry: 11,
                 arity: 2,
                 frame_size: 2,
                 name: Some("hide_cause".into()),
@@ -855,11 +907,18 @@ fn error_cause_observes_proxy_prototype_shape_when_has_hides_the_property() {
                 rest_param_index: None,
             },
         ];
+        // The protected name is part of the target's shape, and the trap's
+        // answer decided that the error has no cause. Both label the run. The
+        // error holds nothing of it.
+        if sends {
+            assert_nothing_is_sent(&mut core, &module);
+            continue;
+        }
         let result = core
             .execute(&module)
             .expect("Proxy prototype cause executes");
         assert!(matches!(result.value, Value::Object(_)));
-        assert_eq!(result.completion_label, Label::Secret);
+        assert_eq!(result.completion_label, Label::Public);
         assert_eq!(core.get_register_label(7).unwrap(), &Label::Public);
         assert_eq!(
             core.estimated_memory_bytes(),

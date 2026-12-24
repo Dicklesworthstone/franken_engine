@@ -1620,11 +1620,29 @@ impl InterpreterCore {
                 if let Some(storage) = self.binary_storage_label_ref(backing) {
                     elem_label = elem_label.join(storage);
                 }
-                let value = self.iterator_protocol_property(Some(module), backing, &key, items)?;
-                if let Some(obs) = self.take_pending_hostcall_result_label() {
-                    elem_label = elem_label.join(&obs);
+                if self.own_getter(backing, &key).is_some() {
+                    self.run_pre_runtime_property_access_hook(module, backing, &key)?;
                 }
-                value
+                // An element only moves into the promise that the call waits
+                // for, with its label.
+                let copied = self.copied_from_getter(
+                    Some(module),
+                    backing,
+                    &key,
+                    items.clone(),
+                    &elem_label,
+                )?;
+                if let Some((value, label)) = copied {
+                    elem_label = elem_label.join(&label);
+                    value
+                } else {
+                    let value =
+                        self.iterator_protocol_property(Some(module), backing, &key, items)?;
+                    if let Some(obs) = self.take_pending_hostcall_result_label() {
+                        elem_label = elem_label.join(&obs);
+                    }
+                    value
+                }
             }
             None => Value::Undefined,
         };

@@ -550,15 +550,38 @@ fn hostcall_derives_result(tag: &str) -> bool {
     )
 }
 
-/// The arguments of a new crypto object that are data: a key and an
-/// initialization vector. The object keeps their label with them, and so does
-/// a copied hash. The others decide which or what kind of object it is. `None`
-/// for any other host call.
-fn crypto_data_arguments(tag: &str) -> Option<std::ops::Range<u32>> {
+/// The arguments of a new object that are data: the key and initialization
+/// vector of a crypto object, the message of an error. The object keeps their
+/// label with them, and so does a copied hash. The others decide which or what
+/// kind of object it is. `None` for any other host call.
+fn data_arguments(tag: &str) -> Option<std::ops::Range<u32>> {
     match tag {
         "builtin:CryptoCreateHmac" => Some(1..2),
         "builtin:CryptoCreateCipheriv" | "builtin:CryptoCreateDecipheriv" => Some(1..3),
         "builtin:CryptoObjectCopy" => Some(0..0),
+        _ => error_data_arguments(tag.strip_prefix("builtin:")?),
+    }
+}
+
+/// The same for the error constructor `name`. The options after the message
+/// decide whether there is a `cause`.
+fn error_data_arguments(name: &str) -> Option<std::ops::Range<u32>> {
+    match name {
+        "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError"
+        | "URIError" => Some(0..1),
+        "AggregateError" => Some(0..2),
+        _ => None,
+    }
+}
+
+fn constructed_error_data(constructor: &Value) -> Option<std::ops::Range<u32>> {
+    match constructor {
+        Value::Str(name) => error_data_arguments(name.as_str()?),
+        Value::BuiltinFunction(builtin)
+            if builtin.kind == BuiltinFunctionKind::StandardConstructor =>
+        {
+            error_data_arguments(&builtin.module_specifier)
+        }
         _ => None,
     }
 }
@@ -709,6 +732,8 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
             BuiltinUse::Stores(0)
         }
         K::ArraySplice => BuiltinUse::Stores(2),
+        // `stack` keeps the label of the text.
+        K::ErrorCaptureStackTrace => BuiltinUse::Stores(1),
         K::ArrayCopyWithin => BuiltinUse::Stores(3),
         K::ArrayFill => BuiltinUse::Except(0),
         K::MapDelete | K::SetAdd | K::SetDelete => BuiltinUse::Stores(1),
@@ -1028,6 +1053,10 @@ pub(super) enum CallbackResult {
     /// target through `call`, `apply`, `bind` or `Reflect`. The instruction's
     /// own operands covered the choice of the target.
     Forwarded,
+    /// A getter returned it, and it goes into the result with its own label
+    /// whatever it is. The pending label says what the choice of the getter
+    /// depended on.
+    Copied,
 }
 
 /// What the current instruction runs.
@@ -1838,6 +1867,7 @@ impl InterpreterCore {
         // emitter and event name when `emit` was called.
         let found_inside = match self.running(module)? {
             Running::Guest => return Ok(()),
+            _ if result == CallbackResult::Copied => false,
             Running::Builtin(builtin) if builtin.kind == BuiltinFunctionKind::EmitterEmit => {
                 return match self.pending_hostcall_result_label.clone() {
                     Some(observed) => self.raise_run_label(&observed),
@@ -1920,7 +1950,7 @@ impl InterpreterCore {
         {
             return Ok(());
         }
-        let decides = result != CallbackResult::Settles
+        let decides = !matches!(result, CallbackResult::Settles | CallbackResult::Copied)
             && match self.running(module)? {
                 Running::Guest => false,
                 Running::Builtin(builtin) => !builtin_keeps_callback_result(&builtin),
@@ -1956,14 +1986,17 @@ impl InterpreterCore {
             let chosen = self.higher_registers(None, [Some(callee), receiver])?;
             return Ok(Some(chosen.cloned().unwrap_or(Label::Public)));
         }
-        let tag = match builtin.kind {
-            BuiltinFunctionKind::StaticHostcall => &*builtin.module_specifier,
-            BuiltinFunctionKind::CryptoCopy => "builtin:CryptoObjectCopy",
-            _ => "",
+        let data = match builtin.kind {
+            BuiltinFunctionKind::StaticHostcall => data_arguments(&builtin.module_specifier),
+            BuiltinFunctionKind::StandardConstructor => {
+                error_data_arguments(&builtin.module_specifier)
+            }
+            BuiltinFunctionKind::CryptoCopy => Some(0..0),
+            _ => None,
         };
         self.returned_object_label(
             builtin_use(builtin),
-            tag,
+            data,
             [Some(callee), receiver],
             args,
             result,
@@ -1981,7 +2014,42 @@ impl InterpreterCore {
         if !self.may_label_object(result, observed) {
             return Ok(None);
         }
-        self.returned_object_label(hostcall_use(tag), tag, NONE, args, result)
+        self.returned_object_label(hostcall_use(tag), data_arguments(tag), NONE, args, result)
+    }
+
+    /// Whether `constructor` makes errors. A class's builtin parent is known
+    /// by its name alone.
+    pub(super) fn constructs_error(constructor: &Value) -> bool {
+        constructed_error_data(constructor).is_some()
+    }
+
+    /// What `args` say about the reference to the error `constructor` has just
+    /// made from them, or `None` if it makes something else.
+    pub(super) fn new_error_label(
+        &self,
+        constructor: &Value,
+        args: RegRange,
+    ) -> Result<Option<Label>, InterpreterError> {
+        let Some(data) = constructed_error_data(constructor) else {
+            return Ok(None);
+        };
+        let label = self.higher_beside(None, &data, args)?;
+        Ok(Some(label.cloned().unwrap_or(Label::Public)))
+    }
+
+    /// The labels of the arguments outside `data`.
+    fn higher_beside<'a>(
+        &'a self,
+        current: Option<&'a Label>,
+        data: &std::ops::Range<u32>,
+        args: RegRange,
+    ) -> Result<Option<&'a Label>, InterpreterError> {
+        self.higher_registers(
+            current,
+            (0..args.count)
+                .filter(|index| !data.contains(index))
+                .map(|index| args.start.checked_add(index)),
+        )
     }
 
     /// Most calls involve no label at all. Do not look those up.
@@ -2020,17 +2088,17 @@ impl InterpreterCore {
     }
 
     /// A method that returns its receiver returns it whatever was stored, and
-    /// a new crypto object is one whatever its key is.
+    /// a new object with `data` among its arguments is one whatever that is.
     fn returned_object_label(
         &self,
         usage: BuiltinUse,
-        tag: &str,
+        data: Option<std::ops::Range<u32>>,
         [callee, receiver]: [Option<Reg>; 2],
         args: RegRange,
         result: &Value,
     ) -> Result<Option<Label>, InterpreterError> {
         let chosen = self.higher_registers(None, [callee, receiver])?;
-        let label = match (usage, crypto_data_arguments(tag)) {
+        let label = match (usage, data) {
             (BuiltinUse::Stores(keys), _) => {
                 let target = receiver.or((args.count > 0).then_some(args.start));
                 if !matches!(target, Some(register) if self.read_reg_ref(register)? == result) {
@@ -2044,12 +2112,7 @@ impl InterpreterCore {
                     },
                 )?
             }
-            (_, Some(data)) => self.higher_registers(
-                chosen,
-                (0..args.count)
-                    .filter(|index| !data.contains(index))
-                    .map(|index| args.start.checked_add(index)),
-            )?,
+            (_, Some(data)) => self.higher_beside(chosen, &data, args)?,
             _ => return Ok(None),
         };
         Ok(Some(label.cloned().unwrap_or(Label::Public)))

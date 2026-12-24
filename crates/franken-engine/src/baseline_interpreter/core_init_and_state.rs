@@ -13009,6 +13009,10 @@ impl InterpreterCore {
         };
         let prior_pending = self.take_pending_hostcall_result_label();
         let structural_label = self.stream_state_label(object_id);
+        let chosen_label = prior_pending
+            .as_ref()
+            .unwrap_or(&Label::Public)
+            .join(&structural_label);
         let mut entries = Vec::with_capacity(keys.len());
         for key in keys {
             if !self.ordinary_own_string_key_is_enumerable(object_id, &key) {
@@ -13016,16 +13020,24 @@ impl InterpreterCore {
             }
             self.clear_pending_hostcall_result_label();
             let prop_key = RuntimePropertyKey::String(key.clone());
-            let value = self.proxy_aware_get_runtime_property(
+            let receiver = Value::Object(object_id);
+            let copied = self.copied_from_getter(
                 module,
                 object_id,
                 &prop_key,
-                Value::Object(object_id),
-                0,
+                receiver.clone(),
+                &chosen_label,
             )?;
-            let getter_label = self
-                .take_pending_hostcall_result_label()
-                .unwrap_or(Label::Public);
+            let (value, getter_label) = match copied {
+                Some(read) => read,
+                None => {
+                    let value = self.proxy_aware_get_runtime_property(
+                        module, object_id, &prop_key, receiver, 0,
+                    )?;
+                    let label = self.take_pending_hostcall_result_label();
+                    (value, label.unwrap_or(Label::Public))
+                }
+            };
             let stored_label = self.runtime_property_label(object_id, &prop_key);
             let entry_label = structural_label.join(&stored_label).join(&getter_label);
             entries.push((key, value, entry_label));

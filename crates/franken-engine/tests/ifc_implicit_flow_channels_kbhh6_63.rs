@@ -1500,6 +1500,17 @@ fn a_program_that_does_not_depend_on_the_secret_still_sends() {
             "constructs an object from it through Reflect",
             "class C { constructor(b) { this.b = b; } } Reflect.construct(C, [S]); send('ok');",
         ),
+        (
+            "constructs an object from a list with it",
+            "class C { constructor(...a) { this.n = a.length; } } \
+             class D extends C { constructor(...a) { super(...a); } } \
+             if (new D(...[S, 1]).n === 2) send('ok');",
+        ),
+        (
+            "builds an error from it",
+            "class E extends Error { constructor(...a) { super(...a); this.code = 7; } } \
+             if (new E(S).code === 7) send('ok');",
+        ),
         ("spreads it", "const f = (v) => v; f(...[S]); send('ok');"),
         (
             "spreads it into an array",
@@ -1973,6 +1984,365 @@ fn ordinary_built_ins_keep_protected_data_in_their_results() {
         ("segments to step through", "const m = new Intl.Segmenter('en').segment('ab'); const x = [m[Symbol.iterator](), m[Symbol.iterator]()]; x[b].next(); if (x[1].next().value.segment === 'b') emit(i);"),
         ("number of matches", "if ('aa'.match([/b/g, /a/g][b])) emit(i);"),
         ("end of an iterator", "const s = new Set([1]); if (b) s.clear(); for (const x of s) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// Protected data among the arguments of a call labels its own entry in a
+/// rest parameter or in `arguments`. How many there are and what the others
+/// hold is as public as before, so passing the list on decides nothing.
+#[test]
+fn a_list_of_arguments_labels_each_entry() {
+    assert_still_sends(&[
+        "const f = (v) => v; const w = (...a) => f(...a); w(S);",
+        "const f = (v, n) => n; const w = (...a) => f(...a); if (w(S, 7) === 7)",
+        "const o = { m(v) { return v; } }; const w = (...a) => o.m(...a); w(S);",
+        "const f = (v) => v; function w() { return f.apply(null, arguments); } w(S);",
+        "const f = (v) => v; const w = (...a) => f.apply(null, a); w(S);",
+        "const f = (v) => v; const w = (...a) => Reflect.apply(f, null, a); w(S);",
+        "const w = (...a) => a.length; if (w(S, 1) === 2)",
+        "function w() { return arguments.length; } if (w(S, 1) === 2)",
+        "const w = (...a) => a[1]; if (w(S, 7) === 7)",
+        "function w() { return arguments[1]; } if (w(S, 7) === 7)",
+        "const w = (...[a, b]) => b; if (w(S, 7) === 7)",
+        "class C { constructor(b, c) { this.b = b; this.c = c; } } const w = (...a) => new C(...a); w(S);",
+        "class C { constructor(b, c) { this.b = b; this.c = c; } } class D extends C { constructor(...a) { super(...a); } } new D(S);",
+        "class C { constructor(b, c) { this.b = b; this.c = c; } } class D extends C { constructor(...a) { super(...a); } } if (new D(S, 7).c === 7)",
+        "class E extends Error { constructor(m) { super(m); this.code = 7; } } if (new E(S).code === 7)",
+        "class E extends Error { constructor(m) { super(m); this.name = 'E'; } } if (new E(S).name === 'E')",
+        "function* g(...a) { yield a[1]; } if ([...g(S, 7)][0] === 7)",
+        "async function g(...a) { return a[1]; } g(S, 7).then(() => 0);",
+        "const c = (f, ...a) => (...b) => f(...a, ...b); c((x, y) => y, S)(7);",
+        "const w = (...a) => { a.push(1); a[2] = 3; return a.length; }; if (w(S) === 3)",
+    ]);
+    let copied = [
+        ("entry", "send(((...a) => a[0])(S));"),
+        ("entry of arguments", "send((function () { return arguments[0]; })(S));"),
+        ("joined", "send(((...a) => a.join(''))(S));"),
+        ("joined, public first", "send(((...a) => a.join(''))('', S));"),
+        ("text of the list", "send(((...a) => '' + a)(S));"),
+        ("JSON of the list", "send(JSON.parse(((...a) => JSON.stringify(a))(S))[0]);"),
+        ("destructured", "send(((...[a]) => a)(S));"),
+        ("spread again", "send(((...a) => [...a][0])(S));"),
+        ("for of", "send(((...a) => { let r = ''; for (const x of a) r += x; return r; })(S));"),
+        ("for of arguments", "send((function () { let r = ''; for (const x of arguments) r += x; return r; })(S));"),
+        ("for in", "send(((...a) => { let r = ''; for (const k in a) r += a[k]; return r; })(S));"),
+        ("mapped", "send(((...a) => a.map((v) => v)[0])(S));"),
+        ("sliced", "send(((...a) => a.slice(0)[0])(S));"),
+        ("sliced arguments", "send((function () { return [].slice.call(arguments)[0]; })(S));"),
+        ("concat", "send(((...a) => [].concat(a)[0])(S));"),
+        ("shifted", "send(((...a) => a.shift())(S));"),
+        ("popped", "send(((...a) => a.pop())(S));"),
+        ("reduced", "send(((...a) => a.reduce((x, y) => x + y))(S, ''));"),
+        ("found", "send(((...a) => a.find(() => true))(S));"),
+        ("forwarded", "send(((...a) => ((v) => v)(...a))(S));"),
+        ("forwarded arguments", "send((function () { return ((v) => v).apply(null, arguments); })(S));"),
+        ("kept list", "send((() => { let k; ((...a) => { k = a; })(S); return k[0]; })());"),
+        ("kept arguments", "send((() => { let k; (function () { k = arguments; })(S); return k[0]; })());"),
+        ("stored in an object", "send(((...a) => ({ a }))(S).a[0]);"),
+        ("Object.values", "send(((...a) => Object.values(a)[0])(S));"),
+        ("Object.assign", "send(((...a) => Object.assign({}, a)[0])(S));"),
+        ("Array.from", "send(((...a) => Array.from(a)[0])(S));"),
+        ("Array.from arguments", "send((function () { return Array.from(arguments)[0]; })(S));"),
+        ("generator", "send([...(function* (...a) { yield a[0]; })(S)][0]);"),
+        ("generator arguments", "send([...(function* () { yield arguments[0]; })(S)][0]);"),
+        ("constructor", "send(new (class { constructor(...a) { this.v = a[0]; } })(S).v);"),
+        ("constructor arguments", "send(new (function () { this.v = arguments[0]; })(S).v);"),
+        ("mapped parameter", "send((function (v) { arguments[0] += ''; return v; })(S));"),
+        ("mapped parameter, other way", "send((function (v) { v += ''; return arguments[0]; })(S));"),
+        ("callback", "send([S].map((...a) => a[0])[0]);"),
+        ("bound", "send(((...a) => a[0]).bind(null, S)());"),
+        ("error message", "send((() => { class E extends Error { constructor(...a) { super(...a); } } return new E(S).message; })());"),
+        ("error message, plain", "send((() => { class E extends Error { constructor(m) { super(m); } } return new E(S).message; })());"),
+        ("error text", "send((() => { class E extends Error { constructor(m) { super(m); } } return String(new E(S)).slice(7); })());"),
+        ("through a Proxy", "send(new Proxy((...a) => a[0], {})(S));"),
+        ("Function.prototype.call", "send(((...a) => a[0]).call(null, S));"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("count of a chosen list", "const w = (...a) => { if (a.length) emit(i); }; w(...[[], [1]][b]);"),
+        ("count of a chosen list, arguments", "function w() { if (arguments.length) emit(i); } w(...[[], [1]][b]);"),
+        ("count of a chosen list, kept", "let k; const w = (...a) => { k = a; }; w(...[[], [1]][b]); if (k.length) emit(i);"),
+        ("count of a chosen apply", "const w = (...a) => { if (a.length) emit(i); }; w.apply(null, [[], [1]][b]);"),
+        ("entry decides", "const w = (...a) => { if (a[0]) emit(i); }; w(b);"),
+        ("entry of arguments decides", "function w() { if (arguments[0]) emit(i); } w(b);"),
+        ("entry as a length", "const w = (...a) => { a.length = a[0]; return a.length; }; if (w(b, 1)) emit(i);"),
+        ("sorted", "const w = (...a) => a.sort()[0]; if (w([2, 0][b], 1) === 0) emit(i);"),
+        ("found position", "const w = (...a) => a.indexOf(1); if (w(b, 5) === 0) emit(i);"),
+        ("filtered", "const w = (...a) => a.filter((x) => x).length; if (w(b)) emit(i);"),
+        ("function in the list", "const w = (...a) => a[0](); w([() => 0, () => emit(i)][b]);"),
+        ("function in arguments", "function w() { arguments[0](); } w([() => 0, () => emit(i)][b]);"),
+        ("functions called in turn", "const w = (...a) => a.forEach((f) => f()); w([() => 0, () => emit(i)][b]);"),
+        ("destructured default", "const w = (...[a = emit(i)]) => 0; w([1, undefined][b]);"),
+        ("deleted entry of arguments", "function w() { delete arguments[arguments[0]]; return 1 in arguments; } if (!w(b, 1)) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// The text of a new error labels its `message` and `stack`. The error itself
+/// is one whatever the text is. Whether it has a message or a cause at all
+/// is another matter.
+#[test]
+fn an_error_keeps_the_label_of_its_text() {
+    assert_still_sends(&[
+        "new Error(S);",
+        "Error(S);",
+        "new TypeError(S);",
+        "const e = new Error(S); e.code = 7; if (e.code === 7)",
+        "const e = Object.assign(new Error(S), { code: 7 }); if (e.code === 7)",
+        "const e = new Error(S); e.name = 'X'; if (e.name === 'X')",
+        "const e = new Error(`bad ${S}`); e.code = 7; if (e.code === 7)",
+        "if (new RangeError(S).name === 'RangeError')",
+        "if (new TypeError(S) instanceof TypeError)",
+        "class E extends Error { constructor(m) { super(m); } } const e = new E(S); e.code = 7; if (e.code === 7)",
+        "class E extends Error { constructor(m) { super(m); this.code = 7; } } if (new E(S).code === 7)",
+        "class E extends Error { constructor(m, o) { super(m, o); this.code = 7; } } if (new E(S).code === 7)",
+        "class E extends Error { constructor(m) { super(m); this.name = this.constructor.name; } } if (new E(S).name === 'E')",
+        "function E(m) { Error.call(this, m); this.code = 7; } E.prototype = Object.create(Error.prototype); if (new E(S).code === 7)",
+        "const e = Reflect.construct(Error, [S]); e.code = 7; if (e.code === 7)",
+        "const l = []; l.push(new Error(S)); if (l.length === 1)",
+        "try { throw new Error(S); } catch (e) { }",
+        "const f = () => { const e = new Error(S); e.code = 7; throw e; }; let c; try { f(); } catch (e) { c = e.code; } if (c === 7)",
+        "const f = async () => { const e = new Error(S); e.code = 7; throw e; }; f().catch((e) => { if (e.code !== 7) throw e; });",
+        "class E extends Error { constructor(m) { super(m); Error.captureStackTrace(this, E); } } new E(S);",
+    ]);
+    let copied = [
+        ("message", "send(new Error(S).message);"),
+        ("message of a call", "send(Error(S).message);"),
+        ("message of a TypeError", "send(new TypeError(S).message);"),
+        ("stack", "send(new Error(S).stack.split('\\n')[0].slice(7));"),
+        ("text", "send(String(new Error(S)).slice(7));"),
+        ("template", "send(`${new Error(S)}`.slice(7));"),
+        ("concatenated", "send(('' + new Error(S)).slice(7));"),
+        ("toString", "send(new Error(S).toString().slice(7));"),
+        ("toString.call", "send(Error.prototype.toString.call(new Error(S)).slice(7));"),
+        ("destructured", "send((() => { const { message } = new Error(S); return message; })());"),
+        ("own names", "send((() => { const e = new Error(S); return Object.getOwnPropertyNames(e).map((k) => e[k])[1]; })());"),
+        ("descriptor", "send(Object.getOwnPropertyDescriptor(new Error(S), 'message').value);"),
+        ("descriptors", "send(Object.getOwnPropertyDescriptors(new Error(S)).message.value);"),
+        ("Reflect.get", "send(Reflect.get(new Error(S), 'message'));"),
+        ("inherited", "send(Object.create(new Error(S)).message);"),
+        ("through a Proxy", "send(new Proxy(new Error(S), {}).message);"),
+        ("cause", "send(new Error('x', { cause: S }).cause);"),
+        ("cause of a message", "send(new Error('x', { cause: new Error(S) }).cause.message);"),
+        ("cause next to a message", "send(new Error(S, { cause: 1 }).message);"),
+        ("errors", "send(new AggregateError([S]).errors[0]);"),
+        ("errors, message", "send(new AggregateError([], S).message);"),
+        ("subclass", "send((() => { class E extends Error { constructor(m) { super(m); } } return new E(S).message; })());"),
+        ("subclass, stack", "send((() => { class E extends Error { constructor(m) { super(m); } } return new E(S).stack.split('\\n')[0].slice(7); })());"),
+        ("subclass, text", "send((() => { class E extends Error { constructor(m) { super(m); } } return String(new E(S)).slice(7); })());"),
+        ("subclass, spread", "send((() => { class E extends Error { constructor(...a) { super(...a); } } return new E(S).message; })());"),
+        ("subclass, spread, text", "send((() => { class E extends Error { constructor(...a) { super(...a); } } return String(new E(S)).slice(7); })());"),
+        ("subclass, inherited constructor", "send((() => { class E extends Error {} return new E(S).message; })());"),
+        ("name in the text", "send((() => { const e = new Error(''); e.name = S; return String(e); })());"),
+        ("name in the stack", "send((() => { class E extends Error {} E.prototype.name = S; return new E().stack.split('\\n')[0]; })());"),
+        ("caught", "send((() => { try { throw new Error(S); } catch (e) { return e.message; } })());"),
+        ("caught text", "send((() => { try { throw new Error(S); } catch (e) { return String(e).slice(7); } })());"),
+        ("caught from a function", "send((() => { const f = () => { throw new Error(S); }; try { f(); } catch (e) { return e.message; } })());"),
+        ("caught from a callback", "send((() => { try { [1].forEach(() => { throw new Error(S); }); } catch (e) { return e.message; } })());"),
+        ("cloned", "send(structuredClone(new Error(S)).message);"),
+        ("cloned stack", "send(structuredClone(new Error(S)).stack.split('\\n')[0].slice(7));"),
+        ("inspected", "send(require('util').inspect(new Error(S)).split('\\n')[0].slice(7));"),
+        ("formatted", "send(require('util').format('%s', new Error(S)).split('\\n')[0].slice(7));"),
+        ("JSON", "send((() => { const e = new Error(S); return JSON.parse(JSON.stringify(e, ['message'])).message; })());"),
+        ("converted message", "send(new Error({ toString() { return S; } }).message);"),
+        ("Reflect.construct", "send(Reflect.construct(Error, [S]).message);"),
+        ("bound", "send(new (Error.bind(null, S))().message);"),
+        ("engine error", "send((() => { try { null[S]; } catch (e) { return e.message; } })());"),
+        ("assert", "send((() => { try { require('assert')(0, S); } catch (e) { return e.message; } })());"),
+        ("kept in a Map", "send(new Map([['k', new Error(S)]]).get('k').message);"),
+        ("kept in a class", "send((() => { class H { constructor() { this.e = new Error(S); } } return new H().e.message; })());"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("message there or not", "if (Object.hasOwn(new Error([undefined, 'x'][b]), 'message')) emit(i);"),
+        ("message there or not, in", "const e = new Error([undefined, 'x'][b]); if (Object.keys(Object.getOwnPropertyDescriptors(e)).length === 2) emit(i);"),
+        ("message there or not, subclass", "class E extends Error {} if (Object.hasOwn(new E([undefined, 'x'][b]), 'message')) emit(i);"),
+        ("message there or not, spread", "class E extends Error { constructor(...a) { super(...a); } } if (Object.hasOwn(new E([undefined, 'x'][b]), 'message')) emit(i);"),
+        ("message inherited", "Error.prototype.message = 'inherited'; if (new Error([undefined, 'x'][b]).message !== 'x') { } else emit(i);"),
+        ("cause there or not", "if (Object.hasOwn(new Error('x', [{}, { cause: 1 }][b]), 'cause')) emit(i);"),
+        ("cause there or not, chosen key", "if (Object.hasOwn(new Error('x', { [['a', 'cause'][b]]: 1 }), 'cause')) emit(i);"),
+        ("cause there or not, undefined options", "if ('cause' in new Error('x', [undefined, { cause: 1 }][b])) emit(i);"),
+        ("Symbol as a message", "let n = 0; try { new Error(['x', Symbol()][b]); } catch (e) { n = 1; } if (n) emit(i);"),
+        ("converting the message", "new Error(['x', { toString() { emit(i); return ''; } }][b]);"),
+        ("constructor chosen", "if (new ([Error, TypeError][b])('x') instanceof TypeError) emit(i);"),
+        ("error chosen", "if ([new Error('x'), new TypeError('x')][b] instanceof TypeError) emit(i);"),
+        ("stored in the chosen error", "const l = [new Error('x'), new Error('y')]; l[b].code = 1; if (l[1].code) emit(i);"),
+        ("text decides", "if (new Error(b).message === '1') emit(i);"),
+        ("text length decides", "if (String(new Error(['', 'x'][b])).length > 5) emit(i);"),
+        ("thrown or not", "let n = 0; try { if (b) throw new Error('x'); } catch (e) { n = 1; } if (n) emit(i);"),
+        ("errors count", "if (new AggregateError([[], [1]][b]).errors.length) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// Every use of a global looks it up on the global object. A protected value
+/// kept there labels itself, and only a name that protected data chose counts
+/// for what else is found there.
+#[test]
+fn a_value_kept_on_the_global_object_labels_only_itself() {
+    assert_still_sends(&[
+        "const g = { a: 1 }; g.q = S; if (g.a)",
+        "globalThis.q = S; if (Object)",
+        "globalThis.q = S; if (globalThis.Object)",
+        "globalThis.q = S; if (Object.values)",
+        "globalThis.q = S; if (Math.max(1, 2) === 2)",
+        "globalThis.q = S; if (Object.keys({ a: 1 }).length === 1)",
+        "globalThis.q = S; if (parseInt('1') === 1)",
+        "globalThis.q = S; if (new Map([[1, 2]]).size === 1)",
+        "globalThis.q = S; if (JSON.stringify([1]) === '[1]')",
+        "var q = S; if (Object.keys({ a: 1 }).length === 1)",
+        "(function () { q = S; })(); if (Object.keys({ a: 1 }).length === 1)",
+        "globalThis.state = { q: S }; if (Object.keys({ a: 1 }).length === 1)",
+        "globalThis.q = S; globalThis.f = () => 1; if (f() === 1)",
+        "globalThis.q = S; if (globalThis.parseInt('7') === 7)",
+        "globalThis.q = S; globalThis.f = () => 1; if (globalThis.f() === 1)",
+        "Object.defineProperty(globalThis, 'q', { value: S, configurable: true }); if (Math.abs(-1) === 1)",
+        "globalThis.q = S; if (typeof missing === 'undefined')",
+    ]);
+    let copied = [
+        ("by name", "send((globalThis.q = S, q));"),
+        ("property", "send((globalThis.q = S, globalThis.q));"),
+        ("Reflect.get", "send((globalThis.q = S, Reflect.get(globalThis, 'q')));"),
+        ("in a function", "send((globalThis.q = S, (() => q)()));"),
+        ("inside an object", "send((globalThis.q = { s: S }, q.s));"),
+        ("getter", "send((Object.defineProperty(globalThis, 'q', { get() { return S; }, configurable: true }), q));"),
+        ("descriptor", "send((globalThis.q = S, Object.getOwnPropertyDescriptor(globalThis, 'q').value));"),
+        ("destructured", "send((() => { globalThis.q = S; const { q: v } = globalThis; return v; })());"),
+        ("spread", "send((globalThis.q = S, { ...globalThis }.q));"),
+        ("through a Proxy", "send((globalThis.q = S, new Proxy(globalThis, {}).q));"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("store / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; globalThis[['zx', 'zy'][b]] = 1; if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("define / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; Object.defineProperty(globalThis, ['zx', 'zy'][b], { value: 1, configurable: true }); if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("define several / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; Object.defineProperties(globalThis, { [['zx', 'zy'][b]]: { value: 1, configurable: true } }); if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("assign literal / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; Object.assign(globalThis, { [['zx', 'zy'][b]]: 1 }); if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("assign parsed / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; Object.assign(globalThis, JSON.parse('{\"' + ['zx', 'zy'][b] + '\":1}')); if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("assign chosen / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; Object.assign(globalThis, [{ zx: 1 }, { zy: 1 }][b]); if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("delete / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; globalThis.zx = 1; globalThis.zy = 1; delete globalThis[['zy', 'zx'][b]]; if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("Reflect.set / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; Reflect.set(globalThis, ['zx', 'zy'][b], 1); if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("Reflect.deleteProperty / missing name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; globalThis.zx = 1; globalThis.zy = 1; Reflect.deleteProperty(globalThis, ['zy', 'zx'][b]); try { zy; emit(i); } catch { }"),
+        ("getter / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; Object.defineProperty(globalThis, ['zx', 'zy'][b], { get() { return 1; }, configurable: true }); if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("conditional / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; if (b) globalThis.zy = 1; else globalThis.zx = 1; if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("optional call / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; [() => 0, () => { globalThis.zy = 1; }][b](); if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("store on a chosen target / by name", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; [{}, globalThis][b].zy = 1; if (typeof zy !== 'undefined' && zy) emit(i);"),
+        ("store / in", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; globalThis[['zx', 'zy'][b]] = 1; if ('zy' in globalThis) emit(i);"),
+        ("define / property", "delete globalThis.zx; delete globalThis.zy; delete globalThis.zz; Object.defineProperty(globalThis, ['zx', 'zy'][b], { value: 1, configurable: true }); if (globalThis.zy) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// A built-in that only copies what a getter returns copies the label as well.
+/// One that decides something with it, or finds the getter through protected
+/// data, still counts for the run.
+#[test]
+fn a_getter_that_a_built_in_runs_labels_the_copy() {
+    assert_still_sends(&[
+        "const o = { get a() { return S; }, get b() { return 'pub'; } }; if (Object.values(o)[1] === 'pub')",
+        "const o = { get a() { return S; }, get b() { return 'pub'; } }; if (Object.entries(o)[1][1] === 'pub')",
+        "const o = { get a() { return S; }, get b() { return 'pub'; } }; if (Object.assign({}, o).b === 'pub')",
+        "const o = { get a() { return S; }, get b() { return 'pub'; } }; if ({ ...o }.b === 'pub')",
+        "const p = {}; Object.defineProperty(p, 'x', { get value() { return S; }, enumerable: true }); p.y = 1; if (p.y === 1)",
+        "const e = new Error('x', { get cause() { return S; } }); e.code = 7; if (e.code === 7)",
+        "const l = [1, 'pub']; Object.defineProperty(l, 0, { get() { return S; } }); if (l.slice()[1] === 'pub')",
+        "const { a, ...rest } = { a: 1, get b() { return S; }, get c() { return 'pub'; } }; if (rest.c === 'pub')",
+    ]);
+    let copied = [
+        ("Object.values", "send(Object.values(({ get a() { return S; }, get b() { return 'pub'; } }))[0]);"),
+        ("Object.assign", "send(Object.assign({}, { get a() { return S; } }).a);"),
+        ("spread", "send(({ ...{ get a() { return S; } } }).a);"),
+        ("JSON.stringify", "send(JSON.parse(JSON.stringify({ get a() { return S; } })).a);"),
+        ("structuredClone", "send(structuredClone({ get a() { return S; } }).a);"),
+        ("Array.from", "send(Array.from({ length: 1, get 0() { return S; } })[0]);"),
+        ("slice", "send([].slice.call({ length: 1, get 0() { return S; } })[0]);"),
+        ("join", "send([].join.call({ length: 1, get 0() { return S; } }));"),
+        ("concat", "send([].concat({ length: 1, [Symbol.isConcatSpreadable]: true, get 0() { return S; } })[0]);"),
+        ("Reflect.get", "send(Reflect.get({ get a() { return S; } }, 'a'));"),
+        ("descriptor", "send(Object.defineProperty({}, 'x', { get value() { return S; } }).x);"),
+        ("cause", "send(new Error('x', { get cause() { return S; } }).cause);"),
+        ("query", "send(new URLSearchParams({ get a() { return S; } }).get('a'));"),
+        ("find", "send([].find.call({ length: 1, get 0() { return S; } }, () => true));"),
+        ("map", "send([].map.call({ length: 1, get 0() { return S; } }, (v) => v)[0]);"),
+        ("Function.prototype.apply", "send(((v) => v).apply(null, { length: 1, get 0() { return S; } }));"),
+        ("raw", "send(String.raw({ get raw() { return [S]; } }));"),
+        ("error text", "send(String(Object.create(new Error('x'), { message: { get() { return S; } } })).slice(7));"),
+        ("Map from entries", "send(new Map([{ get 0() { return 'k'; }, get 1() { return S; } }]).get('k'));"),
+        ("fromEntries", "send(Object.fromEntries([{ get 0() { return 'k'; }, get 1() { return S; } }]).k);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("length", "if (Array.from({ get length() { return b; } }).length) emit(i);"),
+        ("length of slice", "if ([].slice.call({ get length() { return b; }, 0: 1 }).length) emit(i);"),
+        ("length to pop", "const o = { get length() { return b; }, set length(v) {}, 0: 5 }; [].pop.call(o); if (!(0 in o)) emit(i);"),
+        ("length to push", "const o = { get length() { return b; }, set length(v) {} }; [].push.call(o, 7); if (1 in o) emit(i);"),
+        ("length of apply", "(function () { if (arguments.length) emit(i); }).apply(null, { get length() { return b; } });"),
+        ("key of an entry", "if ('y' in Object.fromEntries([{ get 0() { return ['x', 'y'][b]; }, 1: 1 }])) emit(i);"),
+        ("key of a Map entry", "if (new Map([{ get 0() { return ['x', 'y'][b]; }, 1: 1 }]).has('y')) emit(i);"),
+        ("enumerable", "const p = Object.defineProperty({}, 'x', { get enumerable() { return b === 1; }, value: 1 }); if (Object.keys(p).length) emit(i);"),
+        ("writable", "const p = Object.defineProperty({}, 'x', { get writable() { return b === 1; }, value: 1 }); p.x = 2; if (p.x === 2) emit(i);"),
+        ("getter of a descriptor", "const p = Object.defineProperty({}, 'x', { get get() { return [() => 0, () => emit(i)][b]; } }); p.x;"),
+        ("option of structuredClone", "const x = new ArrayBuffer(1); structuredClone(1, { get transfer() { return [[], [x]][b]; } }); if (x.byteLength === 0) emit(i);"),
+        ("option of once", "const t = new EventTarget(); let n = 0; t.addEventListener('x', () => { n++; }, { get once() { return b === 1; } }); t.dispatchEvent(new Event('x')); t.dispatchEvent(new Event('x')); if (n === 1) emit(i);"),
+        ("species", "const a = [1]; a.constructor = { get [Symbol.species]() { return [Array, function () { emit(i); return []; }][b]; } }; a.map((v) => v);"),
+        ("isConcatSpreadable", "if ([].concat({ length: 2, get [Symbol.isConcatSpreadable]() { return b === 1; } }).length === 2) emit(i);"),
+        ("toJSON", "JSON.stringify({ get toJSON() { return [() => 0, () => emit(i)][b]; } });"),
+        ("iterator method", "for (const x of { get [Symbol.iterator]() { return [[], [1]][b].values.bind([[], [1]][b]); } }) emit(i);"),
+        ("done of an iterator", "for (const x of { [Symbol.iterator]() { let n = 0; return { next() { return { get done() { return n++ || !b; }, value: 1 }; } }; } }) emit(i);"),
+        ("then", "Promise.resolve({ get then() { return [undefined, (r) => { emit(i); r(1); }][b]; } });"),
+        ("constructor of a promise", "const p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { return [Promise, { [Symbol.species]: function (f) { emit(i); f(() => 0, () => 0); } }][b]; } }); p.then(() => 1);"),
+        ("lastIndex", "const r = /a/g; r.lastIndex = { valueOf() { return b; } }; if (!r.test('a')) emit(i);"),
+        ("exec", "const r = /a/; Object.defineProperty(r, 'exec', { get() { return [() => null, () => { emit(i); return null; }][b]; } }); r.test('a');"),
+        ("prototype of new.target", "const F = function () {}.bind(); Object.defineProperty(F, 'prototype', { get() { return [Array.prototype, Date.prototype][b]; } }); if (Reflect.construct(Object, [], F) instanceof Date) emit(i);"),
+        ("hasInstance", "if ({} instanceof { get [Symbol.hasInstance]() { return [() => false, () => true][b]; } }) emit(i);"),
+        ("sorted", "const l = { length: 2, get 0() { return [1, 3][b]; }, set 0(v) { this.z = v; }, get 1() { return 2; }, set 1(v) {} }; [].sort.call(l); if (l.z === 2) emit(i);"),
+        ("indexOf", "if ([].indexOf.call({ length: 1, get 0() { return b; } }, 1) === 0) emit(i);"),
+        ("flat", "if ([].flat.call({ length: 1, get 0() { return [1, [1, 2]][b]; } }).length === 2) emit(i);"),
+        ("Array.from of an iterable", "if (Array.from({ get [Symbol.iterator]() { return b ? undefined : Array.prototype.values.bind([]); }, length: 1 }).length) emit(i);"),
+        ("trap", "if (Object.keys(new Proxy({ a: 1 }, { get ownKeys() { return [() => [], undefined][b]; } })).length) emit(i);"),
+        ("Object.keys after assign", "const t = {}; Object.assign(t, { get x() { return b; } }); if (t.x) emit(i);"),
+        ("getter that throws", "try { Object.assign({}, { get x() { if (b) throw 1; return 0; } }); } catch { emit(i); }"),
+        ("value refused", "try { Object.defineProperty([], 'length', { get value() { return [0, -1][b]; } }); } catch { emit(i); }"),
     ]
     .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
     check(

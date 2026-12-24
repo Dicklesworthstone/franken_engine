@@ -2685,7 +2685,12 @@ impl InterpreterCore {
                     // A hole stays a hole in the result (step 10.c: only a
                     // present element is created); `length` counts it.
                     self.clear_pending_hostcall_result_label();
-                    if let Some(element) = self.array_index_get(Some(module), arr_id, index)? {
+                    if let Some(element) = self.array_index_get_as(
+                        Some(module),
+                        arr_id,
+                        index,
+                        CallbackResult::Copied,
+                    )? {
                         let getter_label = self
                             .pending_hostcall_result_label
                             .clone()
@@ -3469,18 +3474,23 @@ impl InterpreterCore {
                     Value::Str(header) => header.to_string(),
                     other => self.value_to_string(&other),
                 };
+                let header_label = self
+                    .pending_hostcall_result_label
+                    .clone()
+                    .unwrap_or(Label::Public);
                 let frames = self.format_stack_trace();
                 let stack = if frames.is_empty() {
                     header
                 } else {
                     format!("{header}\n{frames}")
                 };
+                let key = RuntimePropertyKey::String(JsString::from("stack"));
                 self.set_object_property(object_id, "stack".to_string(), Value::str(stack))?;
-                self.set_own_property_attributes(
-                    object_id,
-                    &RuntimePropertyKey::String(JsString::from("stack")),
-                    NON_ENUMERABLE_DATA_ATTRIBUTES,
-                )?;
+                self.set_own_runtime_property_label(object_id, &key, &header_label)?;
+                if header_label != Label::Public {
+                    self.join_object_mutation_label(object_id, &header_label)?;
+                }
+                self.set_own_property_attributes(object_id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
                 Ok(Value::Undefined)
             }
             BuiltinFunctionKind::DateNow => {
@@ -10190,7 +10200,13 @@ impl InterpreterCore {
             None => (None, None),
         };
         if let Some(result) = builtin_parent_object {
-            let args_label = self.join_arg_range_label(args)?;
+            let args_label = match self.new_error_label(&active_callee, args)? {
+                Some(label) => {
+                    self.clear_pending_hostcall_result_label();
+                    label
+                }
+                None => self.join_arg_range_label(args)?,
+            };
             let result_label =
                 self.join_owned_label_with_temporary_budget(args_label, &new_target_label)?;
             let result_label =
@@ -10320,7 +10336,7 @@ impl InterpreterCore {
             argument_labels.push(self.get_register_label(register)?.clone());
         }
         self.apply_rest_param(&mut argument_values, function.rest_param_index, args)?;
-        self.apply_rest_param_labels(&mut argument_labels, function.rest_param_index, args)?;
+        Self::apply_rest_param_labels(&mut argument_labels, function.rest_param_index);
         self.stage_arguments_object(module, function, function_index, &active_callee, args)?;
         self.run_pre_call_hook(module, &active_callee, function_index, &argument_values)?;
         let super_home_object =
@@ -10644,11 +10660,6 @@ impl InterpreterCore {
         let rest_values = arguments
             .get(rest_slot..)
             .map_or_else(Vec::new, |values| values.to_vec());
-        let rest_label = labels
-            .get(rest_slot..)
-            .unwrap_or(&[])
-            .iter()
-            .fold(Label::Public, |joined, label| joined.join(label));
         let array_id = self.alloc_array_with_prototype(None)?;
         for (index, value) in rest_values.into_iter().enumerate() {
             self.set_object_property(array_id, index.to_string(), value)?;
@@ -10665,13 +10676,12 @@ impl InterpreterCore {
                 object.cached_dense_length = Some(dense_length);
             }
         });
+        self.label_argument_list(array_id, labels.get(rest_slot..).unwrap_or(&[]))?;
 
         arguments.resize(rest_slot + 1, Value::Undefined);
         arguments.truncate(rest_slot + 1);
         arguments[rest_slot] = Value::Object(array_id);
-        labels.resize(rest_slot + 1, Label::Public);
-        labels.truncate(rest_slot + 1);
-        labels[rest_slot] = rest_label;
+        Self::apply_rest_param_labels(&mut labels, Some(rest_index));
         Ok((arguments, labels))
     }
 
@@ -10702,10 +10712,6 @@ impl InterpreterCore {
             Some(Ir3Instruction::HostCall { capability, .. })
                 if capability.0 == crate::lowering_pipeline::ARGUMENTS_OBJECT_CAPABILITY
         ) {
-            let label = invocation
-                .argument_labels
-                .iter()
-                .fold(Label::Public, |joined, label| joined.join(label));
             // bd-9vouw.272: a strict generator's or one with a non-simple
             // parameter list's `callee` is the %ThrowTypeError% accessor.
             // No-claim: a sloppy generator with a simple parameter list gets
@@ -10714,10 +10720,9 @@ impl InterpreterCore {
                 Some(true) => ArgumentsCallee::Omitted,
                 _ => ArgumentsCallee::ThrowTypeError,
             };
-            Some((
-                self.alloc_arguments_object(&invocation.arguments, callee)?,
-                label,
-            ))
+            let object = self.alloc_arguments_object(&invocation.arguments, callee)?;
+            self.label_argument_list(object, &invocation.argument_labels)?;
+            Some(object)
         } else {
             None
         };
@@ -10827,8 +10832,8 @@ impl InterpreterCore {
         };
         execution.trim_cleared_register_tail();
         self.check_temporary_memory_budget(Self::estimate_generator_execution_bytes(&execution))?;
-        if let Some((object, label)) = arguments_object {
-            self.pending_arguments_object = Some((1, Value::Object(object), label));
+        if let Some(object) = arguments_object {
+            self.pending_arguments_object = Some((1, Value::Object(object)));
         }
         Ok(execution)
     }
@@ -14655,7 +14660,7 @@ impl InterpreterCore {
                             arg_labels.push(self.get_register_label(reg)?.clone());
                         }
                         self.apply_rest_param(&mut arg_vals, func.rest_param_index, args)?;
-                        self.apply_rest_param_labels(&mut arg_labels, func.rest_param_index, args)?;
+                        Self::apply_rest_param_labels(&mut arg_labels, func.rest_param_index);
                         self.stage_arguments_object(module, func, func_idx, &callee_val, args)?;
 
                         self.run_pre_call_hook(module, &callee_val, func_idx, &arg_vals)?;
@@ -14932,11 +14937,7 @@ impl InterpreterCore {
                                 arg_labels.push(self.get_register_label(reg)?.clone());
                             }
                             self.apply_rest_param(&mut arg_vals, func.rest_param_index, args)?;
-                            self.apply_rest_param_labels(
-                                &mut arg_labels,
-                                func.rest_param_index,
-                                args,
-                            )?;
+                            Self::apply_rest_param_labels(&mut arg_labels, func.rest_param_index);
                             self.stage_arguments_object(module, func, func_idx, &callee_val, args)?;
 
                             self.run_pre_call_hook(module, &callee_val, func_idx, &arg_vals)?;
@@ -15384,7 +15385,7 @@ impl InterpreterCore {
                         }
                         self.mark_inline_callback_started();
                         self.apply_rest_param(&mut arg_vals, func.rest_param_index, args)?;
-                        self.apply_rest_param_labels(&mut arg_labels, func.rest_param_index, args)?;
+                        Self::apply_rest_param_labels(&mut arg_labels, func.rest_param_index);
                         self.stage_arguments_object(module, func, func_idx, &callee_val, args)?;
 
                         self.run_pre_call_hook(module, &callee_val, func_idx, &arg_vals)?;
@@ -15630,7 +15631,7 @@ impl InterpreterCore {
                         }
                         self.mark_inline_callback_started();
                         self.apply_rest_param(&mut arg_vals, func.rest_param_index, args)?;
-                        self.apply_rest_param_labels(&mut arg_labels, func.rest_param_index, args)?;
+                        Self::apply_rest_param_labels(&mut arg_labels, func.rest_param_index);
                         self.stage_arguments_object(module, func, func_idx, &callee_val, args)
                     })();
                     if let Some(depth) = overflow_depth {
@@ -18339,7 +18340,13 @@ impl InterpreterCore {
                         // `new String(secret)` would read as Public and leak via
                         // a later egress hostcall (same under-tainting family as
                         // bd-n2mjy / bd-0zybl / bd-ooaka.1).
-                        let args_label = self.join_arg_range_label(args)?;
+                        let args_label = match self.new_error_label(&callee_val, args)? {
+                            Some(label) => {
+                                self.clear_pending_hostcall_result_label();
+                                label
+                            }
+                            None => self.join_arg_range_label(args)?,
+                        };
                         let result_label =
                             if Self::builtin_constructor_observes_callback_labels(builtin) {
                                 let observed = self
@@ -18504,11 +18511,10 @@ impl InterpreterCore {
                                     arg_labels.push(self.get_register_label(reg)?.clone());
                                 }
                                 self.apply_rest_param(&mut arg_vals, func.rest_param_index, args)?;
-                                self.apply_rest_param_labels(
+                                Self::apply_rest_param_labels(
                                     &mut arg_labels,
                                     func.rest_param_index,
-                                    args,
-                                )?;
+                                );
                                 self.stage_arguments_object(
                                     module,
                                     func,

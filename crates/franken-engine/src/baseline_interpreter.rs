@@ -20752,8 +20752,8 @@ pub struct InterpreterCore {
     /// Pending lazy seeds to materialize on next write.
     pending_lazy_seeds: Vec<std::rc::Weak<ExecutionSeedShared>>,
     /// `arguments` object staged by call setup for the callee's entry marker
-    /// (bd-9vouw.25): (call-stack depth of the callee frame, object, label).
-    pending_arguments_object: Option<(usize, Value, Label)>,
+    /// (bd-9vouw.25): (call-stack depth of the callee frame, object).
+    pending_arguments_object: Option<(usize, Value)>,
     /// Private [[ParameterMap]] of sloppy simple-parameter arguments objects.
     /// Indexed properties mirror these cells; aliases never expose accessors.
     mapped_argument_bindings: BTreeMap<ObjectId, BTreeMap<u32, ScopeBinding>>,

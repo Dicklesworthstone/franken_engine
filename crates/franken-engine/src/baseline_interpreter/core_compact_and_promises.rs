@@ -3736,6 +3736,9 @@ impl InterpreterCore {
             label = label.join(&iteration_label);
         }
         self.set_own_runtime_property_label(error_id, &key, &label)?;
+        if label != Label::Public {
+            self.join_object_mutation_label(error_id, &label)?;
+        }
         self.set_object_property(error_id, "errors".to_string(), errors)?;
         let combined_pending = prior_pending.join(&label);
         if combined_pending != Label::Public {
@@ -3857,6 +3860,7 @@ impl InterpreterCore {
             if let Some(callback_label) = has_callback_label {
                 presence_label = presence_label.join(&callback_label);
             }
+            let mut asked_proxy = Self::is_callable_proxy(&options);
             for root in presence_roots.into_iter().flatten() {
                 let mut current = root;
                 for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
@@ -3867,6 +3871,7 @@ impl InterpreterCore {
                         presence_label = presence_label.join(storage);
                     }
                     if let Some((target, _, false)) = self.proxy_record(current)? {
+                        asked_proxy = true;
                         current = target;
                         continue;
                     }
@@ -3880,12 +3885,33 @@ impl InterpreterCore {
                 }
             }
             published_presence_label = presence_label.clone();
+            if asked_proxy {
+                // Its answer decided whether the error has a `cause`.
+                self.raise_run_label(&presence_label)?;
+            }
             if !has_cause {
                 return Ok(());
             }
             // HasProperty may have changed the selected descriptor or its
             // prototype. Read it again with the original options receiver.
             let cause = self.with_gc_nested_request(held, |core| {
+                // The value only moves into the error, with its label.
+                if let Value::Object(id) = &options
+                    && core.own_getter(*id, &key).is_some()
+                {
+                    if let Some(module) = module {
+                        core.run_pre_runtime_property_access_hook(module, *id, &key)?;
+                    }
+                    let chosen = core
+                        .get_register_label(options_register)?
+                        .join(&caller_exec_ctx);
+                    if let Some((cause, label)) =
+                        core.copied_from_getter(module, *id, &key, options.clone(), &chosen)?
+                    {
+                        core.join_into_pending_hostcall_result_label(Some(label))?;
+                        return Ok(cause);
+                    }
+                }
                 core.iterator_protocol_value_property(module, options.clone(), &key)
             })?;
             self.observe_scoped_callback_result()?;
@@ -3895,6 +3921,9 @@ impl InterpreterCore {
             }
             label = label.join(&presence_label);
             self.set_own_runtime_property_label(object_id, &key, &label)?;
+            if label != Label::Public {
+                self.join_object_mutation_label(object_id, &label)?;
+            }
             self.set_object_property(object_id, "cause".to_string(), cause)?;
             self.set_own_property_attributes(object_id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)
         })();
@@ -3936,6 +3965,7 @@ impl InterpreterCore {
                 &RuntimePropertyKey::String(JsString::from("stack")),
                 &stack_label,
             )?;
+            self.join_object_mutation_label(object_id, &stack_label)?;
         }
         Ok(())
     }
@@ -7140,6 +7170,64 @@ impl InterpreterCore {
             }
         }
         Ok(())
+    }
+
+    /// The getter of `key`, if [[Get]] of it on this very object does nothing
+    /// but run it.
+    pub(super) fn own_getter(
+        &self,
+        object_id: ObjectId,
+        key: &RuntimePropertyKey,
+    ) -> Option<Value> {
+        let object = self.heap.get(object_id.0 as usize)?;
+        if object.is_import_meta
+            || object.typed_array.is_some()
+            || object.primitive_value().is_some()
+            || object.brand() == Some(PROXY_TYPE_TAG)
+            || self.writable_streams.contains_key(&object_id)
+            || self.writable_terminal_states.contains_key(&object_id)
+        {
+            return None;
+        }
+        match object.own_runtime_property_value(key)? {
+            Value::Accessor { get: Some(get), .. } => Some(get.as_ref().clone()),
+            _ => None,
+        }
+    }
+
+    /// [[Get]] through an own getter, for native code that puts the value into
+    /// its result together with the returned label, whatever the value is.
+    /// `None` if `key` is anything but such a getter: read it as usual then.
+    ///
+    /// `chosen` is the label of everything that selected this read. The getter
+    /// counts for the run as far as that and the label of the property do. The
+    /// caller must not decide anything with the value.
+    pub(super) fn copied_from_getter(
+        &mut self,
+        module: Option<&Ir3Module>,
+        object_id: ObjectId,
+        key: &RuntimePropertyKey,
+        receiver: Value,
+        chosen: &Label,
+    ) -> Result<Option<(Value, Label)>, InterpreterError> {
+        let Some(getter) = self.own_getter(object_id, key) else {
+            return Ok(None);
+        };
+        self.observe_scoped_property_selection(object_id, key)?;
+        self.capture_property_resolution_found(key, object_id, 0);
+        let stored = self.own_stored_runtime_property_label(object_id, key);
+        self.clear_pending_hostcall_result_label();
+        self.join_into_pending_hostcall_result_label(Some(stored.join(chosen)))?;
+        let (value, label) = self.invoke_callback(
+            module,
+            getter,
+            receiver,
+            Vec::new(),
+            None,
+            CallbackResult::Copied,
+        )?;
+        self.clear_pending_hostcall_result_label();
+        Ok(Some((value, stored.join(&label))))
     }
 
     /// What the bytes, URL or cluster state behind an object was derived from.
@@ -12088,6 +12176,9 @@ impl InterpreterCore {
         {
             structural_label = label.clone();
         }
+        // What decides which properties are read. The values in the source do
+        // not, though their label may be part of `structural_label` by now.
+        let mut chosen_label = source_label.join(&self.stream_state_label(source_id));
         let mut accumulated_label = structural_label.clone();
         let mut key_bytes = 0u64;
         let result: Result<(), InterpreterError> = (|| {
@@ -12107,6 +12198,7 @@ impl InterpreterCore {
                 };
             if let Some(keys_label) = self.take_pending_hostcall_result_label() {
                 structural_label = structural_label.join(&keys_label);
+                chosen_label = chosen_label.join(&keys_label);
                 accumulated_label = accumulated_label.join(&keys_label);
             }
             // Retain the key snapshot under the shared memory budget throughout
@@ -12130,6 +12222,7 @@ impl InterpreterCore {
                 let enumerable = self.copy_own_key_is_enumerable(module, source_id, &key, 0)?;
                 if let Some(desc_label) = self.take_pending_hostcall_result_label() {
                     structural_label = structural_label.join(&desc_label);
+                    chosen_label = chosen_label.join(&desc_label);
                     accumulated_label = accumulated_label.join(&desc_label);
                 }
                 if !enumerable {
@@ -12141,16 +12234,27 @@ impl InterpreterCore {
                 self.clear_pending_hostcall_result_label();
                 let stored_label = self.runtime_property_label(source_id, &key);
                 accumulated_label = accumulated_label.join(&stored_label);
-                let value = self.proxy_aware_get_runtime_property(
+                let copied = self.copied_from_getter(
                     module,
                     source_id,
                     &key,
                     source.clone(),
-                    0,
+                    &chosen_label,
                 )?;
-                let getter_label = self
-                    .take_pending_hostcall_result_label()
-                    .unwrap_or(Label::Public);
+                let (value, getter_label) = match copied {
+                    Some(read) => read,
+                    None => {
+                        let value = self.proxy_aware_get_runtime_property(
+                            module,
+                            source_id,
+                            &key,
+                            source.clone(),
+                            0,
+                        )?;
+                        let label = self.take_pending_hostcall_result_label();
+                        (value, label.unwrap_or(Label::Public))
+                    }
+                };
                 let label = structural_label.join(&stored_label).join(&getter_label);
                 accumulated_label = accumulated_label.join(&label);
                 self.copy_data_property_write(

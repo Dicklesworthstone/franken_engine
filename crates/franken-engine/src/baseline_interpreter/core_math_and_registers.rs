@@ -12884,7 +12884,12 @@ impl InterpreterCore {
         let prior_pending = self.take_pending_hostcall_result_label();
         let outcome: Result<Option<JsString>, InterpreterError> =
             (|| match self.read_reg(args.start)? {
-                Value::Undefined => Ok(None),
+                Value::Undefined => {
+                    // The error then has no `message` of its own, and that
+                    // shows without reading any text.
+                    self.raise_run_label(&arg_label)?;
+                    Ok(None)
+                }
                 Value::Str(s) => Ok(Some(s)),
                 other => Ok(Some(self.scoped_conversion(|this| {
                     this.conversion_to_string(module, other)
@@ -12932,7 +12937,6 @@ impl InterpreterCore {
             return Ok(());
         }
         let mut values = Vec::with_capacity(args.count as usize);
-        let mut label = Label::Public;
         for offset in 0..args.count {
             let register =
                 args.start
@@ -12942,8 +12946,8 @@ impl InterpreterCore {
                         max: self.config.max_registers,
                     })?;
             values.push(self.read_reg(register)?);
-            label = label.join(self.get_register_label(register)?);
         }
+        let labels = self.trailing_argument_labels(args, 0)?;
         // bd-9vouw.272: a sloppy function with a simple parameter list gets
         // a `callee` data property (CreateMappedArgumentsObject), any other
         // function the %ThrowTypeError% accessor.
@@ -12977,12 +12981,57 @@ impl InterpreterCore {
             _ => ArgumentsCallee::ThrowTypeError,
         };
         let object = self.alloc_arguments_object(&values, callee)?;
+        self.label_argument_list(object, &labels)?;
         self.pending_arguments_object = Some((
             self.call_stack.len().saturating_add(1),
             Value::Object(object),
-            label,
         ));
         Ok(())
+    }
+
+    /// The labels of a call's arguments from index `first` on, or nothing
+    /// when none can carry one.
+    fn trailing_argument_labels(
+        &self,
+        args: RegRange,
+        first: u32,
+    ) -> Result<Vec<Label>, InterpreterError> {
+        if !self.may_have_labeled_operands() {
+            return Ok(Vec::new());
+        }
+        (first..args.count)
+            .map(|offset| {
+                let register = args.start.checked_add(offset).ok_or(
+                    InterpreterError::RegisterOutOfBounds {
+                        register: args.start,
+                        max: self.config.max_registers,
+                    },
+                )?;
+                self.get_register_label(register).cloned()
+            })
+            .collect()
+    }
+
+    /// Label the entries of a list the engine just made from the arguments of
+    /// a call. As in `[a, b]`, one entry says nothing about the others or
+    /// about how many there are, so the list itself stays public.
+    pub(super) fn label_argument_list(
+        &mut self,
+        list: ObjectId,
+        labels: &[Label],
+    ) -> Result<(), InterpreterError> {
+        let mut held = Label::Public;
+        for (index, label) in labels.iter().enumerate() {
+            if *label != Label::Public {
+                let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+                self.set_own_runtime_property_label(list, &key, label)?;
+                held = held.join(label);
+            }
+        }
+        if held == Label::Public {
+            return Ok(());
+        }
+        self.join_object_mutation_label(list, &held)
     }
 
     /// An arguments object (ES2020 9.4.4.6-7): indexed elements, a
@@ -13141,6 +13190,8 @@ impl InterpreterCore {
                 obj.cached_dense_length = Some(len);
             }
         });
+        let labels = self.trailing_argument_labels(args, rest_idx)?;
+        self.label_argument_list(array_id, &labels)?;
         let rest_slot = rest_idx as usize;
         while arg_vals.len() <= rest_slot {
             arg_vals.push(Value::Undefined);
@@ -13150,37 +13201,16 @@ impl InterpreterCore {
         Ok(())
     }
 
-    /// Label-file twin of [`Self::apply_rest_param`]. A rest array depends on
-    /// every trailing argument, so its register receives their lattice join.
+    /// Label-file twin of [`Self::apply_rest_param`], which labelled the
+    /// entries: the array itself is public.
     pub(super) fn apply_rest_param_labels(
-        &self,
         arg_labels: &mut Vec<Label>,
         rest_param_index: Option<u32>,
-        args: RegRange,
-    ) -> Result<(), InterpreterError> {
-        let Some(rest_idx) = rest_param_index else {
-            return Ok(());
-        };
-        let mut rest_label = Label::Public;
-        let mut i = rest_idx;
-        while i < args.count {
-            let reg = args
-                .start
-                .checked_add(i)
-                .ok_or(InterpreterError::RegisterOutOfBounds {
-                    register: args.start,
-                    max: self.config.max_registers,
-                })?;
-            rest_label = rest_label.join(self.get_register_label(reg)?);
-            i = i.checked_add(1).unwrap_or(args.count);
+    ) {
+        if let Some(rest_idx) = rest_param_index {
+            arg_labels.resize(rest_idx as usize, Label::Public);
+            arg_labels.push(Label::Public);
         }
-        let rest_slot = rest_idx as usize;
-        if arg_labels.len() <= rest_slot {
-            arg_labels.resize(rest_slot + 1, Label::Public);
-        }
-        arg_labels.truncate(rest_slot + 1);
-        arg_labels[rest_slot] = rest_label;
-        Ok(())
     }
 
     /// Resolve a property read on a function value. Functions are objects whose

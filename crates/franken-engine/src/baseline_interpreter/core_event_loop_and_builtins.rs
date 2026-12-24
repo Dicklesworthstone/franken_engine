@@ -10013,6 +10013,22 @@ impl InterpreterCore {
         array_id: ObjectId,
         element_index: usize,
     ) -> Result<Option<Value>, InterpreterError> {
+        self.array_index_get_as(
+            module,
+            array_id,
+            element_index,
+            CallbackResult::ByInstruction,
+        )
+    }
+
+    /// The same for a loop that says what it does with the element.
+    pub(super) fn array_index_get_as(
+        &mut self,
+        module: Option<&Ir3Module>,
+        array_id: ObjectId,
+        element_index: usize,
+        result: CallbackResult,
+    ) -> Result<Option<Value>, InterpreterError> {
         match self.array_index_value(array_id, element_index)? {
             Some(accessor @ Value::Accessor { .. }) => {
                 let earlier = self.take_pending_hostcall_result_label();
@@ -10020,7 +10036,8 @@ impl InterpreterCore {
                 if chosen != Label::Public {
                     self.replace_pending_hostcall_result_label(Some(chosen))?;
                 }
-                let value = self.resolve_accessor_get(module, accessor, Value::Object(array_id));
+                let value =
+                    self.resolve_accessor_get_as(module, accessor, Value::Object(array_id), result);
                 self.element_getter_label = self.pending_hostcall_result_label.clone();
                 self.join_into_pending_hostcall_result_label(earlier)?;
                 value.map(Some)

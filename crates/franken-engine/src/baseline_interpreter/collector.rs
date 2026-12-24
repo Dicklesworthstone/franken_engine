@@ -2655,7 +2655,7 @@ impl InterpreterCore {
                 m.object(*stdin);
             }
         }
-        if let Some((_, value, _)) = pending_arguments_object {
+        if let Some((_, value)) = pending_arguments_object {
             m.value(value);
         }
         // Every active call site's out-of-band arguments (bd-9vouw.50): an

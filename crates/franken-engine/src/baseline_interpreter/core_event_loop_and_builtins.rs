@@ -9759,11 +9759,33 @@ impl InterpreterCore {
             Some(returned) => element_label.join(&returned),
             None => element_label,
         };
+        let result = self.call_with_labeled_element(
+            module,
+            callback,
+            this_arg,
+            [element, Value::Int(index), Value::Object(array_id)],
+            element_label,
+        )?;
+        // Join instead of replacing, so a later Public callback cannot erase an
+        // earlier Secret return.
+        self.join_pending_array_result_label(&result.1)?;
+        Ok(result)
+    }
+
+    /// Call `callback` with an element, which keeps its label, and what comes
+    /// after it. The label of the returned value is not pending.
+    pub(super) fn call_with_labeled_element<const N: usize>(
+        &mut self,
+        module: Option<&Ir3Module>,
+        callback: &Value,
+        this_arg: Value,
+        arguments: [Value; N],
+        element_label: Label,
+    ) -> Result<(Value, Label), InterpreterError> {
         // Getters' and earlier callbacks' results, for the final result.
         let observed = self.take_pending_hostcall_result_label();
         let held = self.gc_nested_request.take().unwrap_or_default();
         let result = self.with_gc_nested_request(held, |core| {
-            let arguments = [element, Value::Int(index), Value::Object(array_id)];
             if element_label == Label::Public {
                 return core.invoke_inline_method_call_with_argument_label(
                     module,
@@ -9776,6 +9798,8 @@ impl InterpreterCore {
             // How often this runs, and which array and `this` it gets, are
             // counted by `raise_for_guest_entry`. The array's elements keep
             // their own labels.
+            let mut labels = vec![Label::Public; N];
+            labels[0] = element_label;
             core.invoke_callback_with_labels(
                 module,
                 callback.clone(),
@@ -9783,11 +9807,7 @@ impl InterpreterCore {
                 arguments.into(),
                 IsolatedCallLabels {
                     receiver: Label::Public,
-                    arguments: IsolatedArgumentLabels::Exact(vec![
-                        element_label,
-                        Label::Public,
-                        Label::Public,
-                    ]),
+                    arguments: IsolatedArgumentLabels::Exact(labels),
                 },
                 CallbackResult::ByInstruction,
             )
@@ -9795,11 +9815,7 @@ impl InterpreterCore {
         if let Some(observed) = observed {
             self.join_into_pending_hostcall_result_label(Some(observed))?;
         }
-        let result = result?;
-        // Join instead of replacing, so a later Public callback cannot erase an
-        // earlier Secret return.
-        self.join_pending_array_result_label(&result.1)?;
-        Ok(result)
+        result
     }
 
     pub(super) fn join_pending_array_result_label(
@@ -9849,8 +9865,9 @@ impl InterpreterCore {
         self.observe_array_reduction_length(array_id, false)?;
         let length = self.array_like_length(array_id)?;
         let mut next_index = 0usize;
+        // The observation that is open includes the label of the initial value.
         let mut accumulator = if args.count > 2 {
-            self.read_reg(args.start + 2)?
+            (self.read_reg(args.start + 2)?, Label::Public)
         } else {
             let mut first_present = None;
             for element_index in 0..length {
@@ -9887,7 +9904,7 @@ impl InterpreterCore {
             )?;
         }
 
-        Ok(accumulator)
+        self.finish_reduction(accumulator)
     }
 
     pub(super) fn array_prototype_reduce_right(
@@ -9920,8 +9937,9 @@ impl InterpreterCore {
         self.observe_array_reduction_length(array_id, false)?;
         let length = self.array_like_length(array_id)?;
         let mut next_index_exclusive = length;
+        // The observation that is open includes the label of the initial value.
         let mut accumulator = if args.count > 2 {
-            self.read_reg(args.start + 2)?
+            (self.read_reg(args.start + 2)?, Label::Public)
         } else {
             let mut first_present = None;
             for element_index in (0..length).rev() {
@@ -9958,7 +9976,7 @@ impl InterpreterCore {
             )?;
         }
 
-        Ok(accumulator)
+        self.finish_reduction(accumulator)
     }
 
     /// `length` of an array-like receiver, read through its prototype chain
@@ -11628,8 +11646,10 @@ impl InterpreterCore {
         // Guest-selected sparse lengths must not allocate an index vector
         // before the first bounded property observation.
         let mut iter = (0..length).map(|offset| if reverse { length - 1 - offset } else { offset });
+        // The observation that is open includes the label of the initial value.
         let mut accumulator = if has_initial {
-            self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined)
+            let initial = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+            (initial, Label::Public)
         } else {
             let mut seed = None;
             for idx in iter.by_ref() {
@@ -11665,7 +11685,16 @@ impl InterpreterCore {
                 arr_id,
             )?;
         }
-        Ok(accumulator)
+        self.finish_reduction(accumulator)
+    }
+
+    /// The value of a reduction. What the last reducer returned labels it.
+    fn finish_reduction(
+        &mut self,
+        (value, label): (Value, Label),
+    ) -> Result<Value, InterpreterError> {
+        self.join_pending_array_result_label(&label)?;
+        Ok(value)
     }
 
     /// Default `Array.prototype.sort` ordering key: the element's string form
@@ -16527,15 +16556,17 @@ impl InterpreterCore {
         }
     }
 
+    /// Call a reducer. The accumulator and the element come with their labels,
+    /// and what it returns is given back with its own.
     pub(super) fn invoke_simple_reduce_callback(
         &mut self,
         module: Option<&Ir3Module>,
         callback: &Value,
-        accumulator: Value,
-        current_value: Value,
+        accumulator: (Value, Label),
+        current_value: (Value, Label),
         element_index: usize,
         array_id: ObjectId,
-    ) -> Result<Value, InterpreterError> {
+    ) -> Result<(Value, Label), InterpreterError> {
         let previous_callback_temporary_bytes = self.simple_callback_temporary_bytes;
         let result = self.invoke_simple_reduce_callback_inner(
             module,
@@ -16629,11 +16660,11 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         callback: &Value,
-        accumulator: Value,
-        current_value: Value,
+        (accumulator, accumulator_label): (Value, Label),
+        (current_value, element_label): (Value, Label),
         element_index: usize,
         array_id: ObjectId,
-    ) -> Result<Value, InterpreterError> {
+    ) -> Result<(Value, Label), InterpreterError> {
         let module = module.ok_or_else(|| InterpreterError::TypeError {
             expected: "module-backed reducer callback".to_string(),
             got: "Array.prototype.reduce called without module context".to_string(),
@@ -16664,6 +16695,7 @@ impl InterpreterCore {
                         Value::Int(element_index),
                         Value::Object(array_id),
                     ],
+                    [accumulator_label, element_label],
                 );
             }
             other => {
@@ -16697,8 +16729,10 @@ impl InterpreterCore {
                     Value::Int(element_index),
                     Value::Object(array_id),
                 ],
+                [accumulator_label, element_label],
             );
         }
+        let operands = accumulator_label.join(&element_label);
         let previous_callback_temporary_bytes = self.simple_callback_temporary_bytes;
         let register_count = self.config.max_registers as usize;
         let register_carrier_bytes = u64::try_from(register_count)
@@ -16932,6 +16966,7 @@ impl InterpreterCore {
                         instruction_pointer = target as usize;
                     }
                     Ir3Instruction::JumpIf { cond, target } => {
+                        self.raise_run_label(&operands)?;
                         let value = Self::read_local_register(&local_registers, cond)?;
                         if value.is_truthy() {
                             instruction_pointer = target as usize;
@@ -16940,6 +16975,7 @@ impl InterpreterCore {
                         }
                     }
                     Ir3Instruction::JumpIfNot { cond, target } => {
+                        self.raise_run_label(&operands)?;
                         let value = Self::read_local_register(&local_registers, cond)?;
                         if !value.is_truthy() {
                             instruction_pointer = target as usize;
@@ -16970,10 +17006,10 @@ impl InterpreterCore {
                         // routes it through `route_isolated_explicit_throw` into the
                         // caller's catch frames, re-raising the preserved value. This
                         // pure mini-lane's inputs are bounded by the reduction's
-                        // live observation context, including earlier accumulator
-                        // and element observations.
+                        // live observation context and the labels of the two
+                        // operands.
                         let thrown = Self::read_local_register(&local_registers, value)?;
-                        let label = self.json_parse_context_label()?;
+                        let label = self.json_parse_context_label()?.join(&operands);
                         self.replace_pending_abrupt_slots(Some((thrown.clone(), label)), None)?;
                         return Err(InterpreterError::UncaughtException {
                             value: self.uncaught_exception_description(&thrown),
@@ -16994,7 +17030,12 @@ impl InterpreterCore {
             })
         })();
         self.return_simple_callback_registers(local_registers);
-        outcome
+        // This lane computes with its two operands and does nothing else. That
+        // it failed can depend on them too.
+        if outcome.is_err() {
+            self.raise_run_label(&operands)?;
+        }
+        outcome.map(|value| (value, operands))
     }
 
     /// The reducer lane's register file: the pooled one when it has

@@ -351,6 +351,16 @@ impl InterpreterCore {
             return Ok(true);
         }
         let length_key = Self::generic_length_key();
+        // These give each element of the new Array the label of the element or
+        // argument it is, when there is no hole and no getter.
+        let labels_copies = matches!(
+            kind,
+            K::ArrayConcat
+                | K::ArraySliceMethod
+                | K::ArrayToReversed
+                | K::ArrayWith
+                | K::ArrayToSpliced
+        ) && self.array_has_dense_data_elements(array_id);
         let mut current = Some(array_id);
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
             let Some(id) = current else {
@@ -361,6 +371,7 @@ impl InterpreterCore {
             };
             if self.own_stored_runtime_property_label(id, &length_key) != Label::Public
                 || (moves_or_copies_elements
+                    && !(labels_copies && id == array_id)
                     && object
                         .property_labels()
                         .is_some_and(OrderedStringMap::has_index_keys))
@@ -373,6 +384,7 @@ impl InterpreterCore {
             return Ok(true);
         }
         if !self.all_register_labels_public
+            && !labels_copies
             && matches!(
                 kind,
                 K::ArrayUnshift
@@ -503,6 +515,42 @@ impl InterpreterCore {
         mutation::plain_writable_range(object, 0, length)
     }
 
+    /// Whether nothing but the labels of its elements says anything about a
+    /// list, and reading them asks no Proxy, no buffer and no prototype.
+    pub(super) fn labels_only_its_elements(
+        &self,
+        list: ObjectId,
+    ) -> Result<bool, InterpreterError> {
+        let Some(object) = self.heap.get(list.0 as usize) else {
+            return Ok(false);
+        };
+        Ok(object.brand() != Some(PROXY_TYPE_TAG)
+            && object.typed_array.is_none()
+            && object.primitive_value().is_none()
+            && self.binary_storage_label_ref(list).is_none()
+            && !self.mapped_argument_bindings.contains_key(&list)
+            && self.own_stored_runtime_property_label(list, &Self::generic_length_key())
+                == Label::Public
+            && self.array_mutation_plain_prototypes(list)?)
+    }
+
+    /// Append an element to a new intrinsic Array. The caller owns its length.
+    pub(super) fn append_labeled_element(
+        &mut self,
+        array: ObjectId,
+        index: u64,
+        element: Value,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        if label == &Label::Public {
+            self.define_array_callback_result(array, index as usize, element, label)?;
+            return Ok(());
+        }
+        self.create_data_property_or_throw(array, index.to_string(), element)?;
+        self.set_own_runtime_property_label(array, &Self::generic_index_key(index), label)?;
+        self.join_object_mutation_label(array, label)
+    }
+
     /// Whether concat on the Array `receiver` must spread generically: an
     /// argument is a Proxy, or the receiver or an argument has an
     /// @@isConcatSpreadable property. Read without running guest code: a
@@ -539,6 +587,10 @@ impl InterpreterCore {
         {
             return Ok(true);
         }
+        // The storage copy labels each element.
+        let labels_copies = self.array_has_dense_data_elements(*object_id)
+            && self.own_stored_runtime_property_label(*object_id, &Self::generic_length_key())
+                == Label::Public;
         let key = RuntimePropertyKey::Symbol(WellKnownSymbol::IsConcatSpreadable.id());
         let mut current = Some(*object_id);
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
@@ -552,9 +604,10 @@ impl InterpreterCore {
             let Some(object) = self.heap.get(id.0 as usize) else {
                 return Ok(true);
             };
-            if object
-                .property_labels()
-                .is_some_and(OrderedStringMap::has_index_keys)
+            if (!(labels_copies && id == *object_id)
+                && object
+                    .property_labels()
+                    .is_some_and(OrderedStringMap::has_index_keys))
                 || object.contains_own_runtime_property(&key)
             {
                 return Ok(true);
@@ -681,6 +734,9 @@ impl InterpreterCore {
         // A collection request is for one guest call; none may run while
         // this method holds values in native locals.
         self.gc_nested_request = None;
+        if let Some(value) = self.move_labeled_elements(kind, object, args)? {
+            return Ok(Some(value));
+        }
         let m = Some(module);
         let o = object;
         let arg = |core: &Self, index: u32| -> Result<Value, InterpreterError> {
@@ -1310,11 +1366,11 @@ impl InterpreterCore {
                     (1.0, Some(mapper), arg(self, 1)?)
                 };
                 self.observe_scoped_callback_result()?;
-                let result = self.array_species_result(module, o, 0)?;
+                let result = self.array_species_allocation(module, o, 0)?;
                 self.observe_scoped_callback_result()?;
                 let mapper = mapper.as_ref().map(|mapper| (mapper, &this_arg));
                 self.generic_flatten_into(m, result, o, len, depth, mapper)?;
-                Value::Object(result)
+                Value::Object(result.object)
             }
             K::ArrayKeys | K::ArrayValues | K::ArrayEntries => {
                 let projection = match kind {
@@ -1471,8 +1527,14 @@ impl InterpreterCore {
                 self.observe_generic_array_argument(args, index)?;
             }
         }
-        let removed = self.array_species_result(module, o, delete_count)?;
+        let allocation = self.array_species_allocation(module, o, delete_count)?;
+        let removed = allocation.object;
         self.observe_scoped_callback_result()?;
+        if allocation.intrinsic
+            && self.splice_labeled_elements(o, removed, [len, start, delete_count], args)?
+        {
+            return Ok(Value::Object(removed));
+        }
         // A species definition can mutate the source, including when it
         // returns that source itself. Keep only the unread interval, never a
         // snapshot of its keys. Holes keep their original result positions.

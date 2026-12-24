@@ -28,6 +28,8 @@ struct ArrayFromTarget {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArrayFromSourceKind {
     ArrayLikeOrIterable,
+    /// The same for a list without another label than those of its elements.
+    LabeledElements,
     Iterable,
     StringIterable,
 }
@@ -209,7 +211,24 @@ impl InterpreterCore {
                     got: source.type_name().to_string(),
                 });
             }
-            for value in [&source, &mapper, &this_arg] {
+            let source_kind = match &source {
+                Value::Object(list)
+                    if module.is_some()
+                        && constructor.is_none()
+                        && source_kind == ArrayFromSourceKind::ArrayLikeOrIterable
+                        && self.may_have_labeled_operands()
+                        && self.collection_storage_id(*list, "Set").is_none()
+                        && self.collection_storage_id(*list, "Map").is_none()
+                        && self.labels_only_its_elements(*list)? =>
+                {
+                    ArrayFromSourceKind::LabeledElements
+                }
+                _ => {
+                    self.json_observe_reachable_value(&source)?;
+                    source_kind
+                }
+            };
+            for value in [&mapper, &this_arg] {
                 self.json_observe_reachable_value(value)?;
             }
             if let Some(constructor) = &constructor {
@@ -273,7 +292,7 @@ impl InterpreterCore {
         source: Value,
         mapper: &Value,
         this_arg: &Value,
-        source_kind: ArrayFromSourceKind,
+        mut source_kind: ArrayFromSourceKind,
         constructor: Option<&Value>,
     ) -> Result<Value, InterpreterError> {
         let backing = self.array_from_source_backing(&source)?;
@@ -292,6 +311,17 @@ impl InterpreterCore {
             },
         };
         self.observe_scoped_callback_result()?;
+        if source_kind == ArrayFromSourceKind::LabeledElements {
+            if let (Some(module), Value::Object(list)) = (module, &source)
+                && let Some(list) =
+                    self.array_from_elements(module, *list, method.as_ref(), mapper, this_arg)?
+            {
+                return Ok(list);
+            }
+            // The iterator can hand over anything the source holds.
+            self.json_observe_reachable_value(&source)?;
+            source_kind = ArrayFromSourceKind::ArrayLikeOrIterable;
+        }
         let (target, count) = if let Some(method) = method {
             let module = module.ok_or_else(|| InterpreterError::TypeError {
                 expected: "module-backed Array.from iterator invocation".to_string(),
@@ -406,6 +436,100 @@ impl InterpreterCore {
             )?;
         }
         Ok(target.value)
+    }
+
+    /// `Array.from` of a list that says nothing beside its elements. Each of them
+    /// keeps its own label, and what the mapper returns the one it is returned
+    /// with, so a protected element does not label those after it. `None` if
+    /// guest code decides what comes next.
+    fn array_from_elements(
+        &mut self,
+        module: &Ir3Module,
+        list: ObjectId,
+        method: Option<&Value>,
+        mapper: &Value,
+        this_arg: &Value,
+    ) -> Result<Option<Value>, InterpreterError> {
+        // The lookup of the method may have run a getter.
+        if !self.labels_only_its_elements(list)? {
+            return Ok(None);
+        }
+        let iterated = match method {
+            None => false,
+            Some(Value::BuiltinFunction(builtin))
+                if builtin.kind == BuiltinFunctionKind::ArrayValues
+                    && self.array_iterator_next_is_intrinsic() =>
+            {
+                true
+            }
+            Some(_) => return Ok(None),
+        };
+        let source = Value::Object(list);
+        let (target, iterator, length) = if iterated {
+            let target = self.array_from_target(Some(module), None, None)?;
+            let steps = RuntimeForOfInit::from_array(list);
+            let iterator =
+                self.init_iterator_from_state(source.clone(), steps, IterationKind::ForOf)?;
+            (target, Some(iterator), u64::MAX)
+        } else {
+            let length = self.json_reviver_array_length(Some(module), list, source.clone())?;
+            if length > u64::from(u32::MAX) {
+                return Err(InterpreterError::RangeError {
+                    message: "invalid Array.from array length".to_string(),
+                });
+            }
+            let target = self.array_from_target(Some(module), None, Some(length))?;
+            (target, None, length)
+        };
+        let mut index = 0_u64;
+        while index < length {
+            self.json_charge_work()?;
+            let key = Self::generic_index_key(index);
+            let stored = self.runtime_property_label(list, &key);
+            let earlier = self.take_pending_hostcall_result_label();
+            let read = match &iterator {
+                Some(iterator) => self.advance_for_of_iterator(Some(module), iterator.clone()),
+                None => self
+                    .iterator_protocol_value_property(Some(module), source.clone(), &key)
+                    .map(Some),
+            };
+            let observed = self.take_pending_hostcall_result_label();
+            self.join_into_pending_hostcall_result_label(earlier)?;
+            let element = match read {
+                Ok(Some(element)) => element,
+                // What ends the iteration is counted in the run label.
+                Ok(None) => break,
+                Err(error) => {
+                    self.join_into_pending_hostcall_result_label(observed)?;
+                    return Err(error);
+                }
+            };
+            let label = match observed {
+                Some(observed) => observed.join(&stored),
+                None => stored,
+            };
+            let mut held = vec![source.clone(), target.value.clone()];
+            held.extend(iterator.clone());
+            let appended = self.with_gc_nested_request(held, |core| {
+                let element = (element, Some(label));
+                core.array_from_append(Some(module), mapper, this_arg, &target, index, element)
+            });
+            if let Err(error) = appended {
+                return match iterator {
+                    Some(iterator) => {
+                        self.array_from_close_after_error(Some(module), iterator, error)
+                    }
+                    None => Err(error),
+                };
+            }
+            index += 1;
+        }
+        self.json_store_parsed_property(
+            target.id,
+            JsString::from("length"),
+            Value::Int(index as i64),
+        )?;
+        Ok(Some(target.value))
     }
 
     /// The object Array.from fills: `new C()` (an iterable) or `new C(len)`
@@ -609,7 +733,7 @@ impl InterpreterCore {
                         core.json_release_temporary(scratch);
                         validation?;
                     }
-                    core.array_from_append(module, mapper, this_arg, target, index, element)
+                    core.array_from_append(module, mapper, this_arg, target, index, (element, None))
                 })
             {
                 return self.array_from_close_after_error(module, iterator, error);
@@ -723,7 +847,7 @@ impl InterpreterCore {
             // The source receiver and destination are live across the
             // mapper even when no JavaScript register holds the target yet.
             self.with_gc_nested_request(vec![receiver.clone(), target.value.clone()], |core| {
-                core.array_from_append(module, mapper, this_arg, &target, index, element)
+                core.array_from_append(module, mapper, this_arg, &target, index, (element, None))
             })?;
         }
         Ok((target, length))
@@ -760,7 +884,7 @@ impl InterpreterCore {
             self.json_reserve_temporary(256)?;
             let element = Value::Str(JsString::from_code_units(&pair[..length]));
             let outcome = self.with_gc_nested_request(vec![target.value.clone()], |core| {
-                core.array_from_append(module, mapper, this_arg, target, index, element)
+                core.array_from_append(module, mapper, this_arg, target, index, (element, None))
             });
             self.json_release_temporary(256);
             outcome?;
@@ -769,6 +893,8 @@ impl InterpreterCore {
         Ok(index)
     }
 
+    /// Map one element and define the result. With a label of its own, the
+    /// element and what the mapper returns for it label nothing else.
     fn array_from_append(
         &mut self,
         module: Option<&Ir3Module>,
@@ -776,7 +902,7 @@ impl InterpreterCore {
         this_arg: &Value,
         target: &ArrayFromTarget,
         index: u64,
-        element: Value,
+        (element, label): (Value, Option<Label>),
     ) -> Result<(), InterpreterError> {
         // Keep a live element and the call's explicit argument vector admitted
         // while an arbitrary nested callback allocates or resynchronizes state.
@@ -786,9 +912,21 @@ impl InterpreterCore {
             .saturating_add(2 * std::mem::size_of::<Value>() as u64);
         self.json_reserve_temporary(scratch)?;
         let outcome = (|| {
-            self.json_observe_reachable_value(&element)?;
-            let mapped = if matches!(mapper, Value::Undefined) {
-                element
+            if label.is_none() {
+                self.json_observe_reachable_value(&element)?;
+            }
+            let (mapped, label) = if matches!(mapper, Value::Undefined) {
+                (element, label)
+            } else if let Some(label) = label {
+                let arguments = [element, Value::Int(index as i64)];
+                let (value, label) = self.call_with_labeled_element(
+                    module,
+                    mapper,
+                    this_arg.clone(),
+                    arguments,
+                    label,
+                )?;
+                (value, Some(label))
             } else {
                 let context = self.json_parse_context_label()?;
                 let (value, label) = self.invoke_inline_method_call_with_argument_label(
@@ -801,12 +939,16 @@ impl InterpreterCore {
                 // Do not discard a returned label or let a later public
                 // callback replace observations from an earlier element.
                 self.json_observe_label(label)?;
-                value
+                (value, None)
             };
             self.observe_scoped_callback_result()?;
             let mapped_bytes = Self::estimate_value_bytes(&mapped);
             self.json_reserve_temporary(mapped_bytes)?;
             let stored = (|| {
+                if let Some(label) = &label {
+                    let label = label.join(&self.json_parse_context_label()?);
+                    return self.append_labeled_element(target.id, index, mapped, &label);
+                }
                 self.json_observe_reachable_value(&mapped)?;
                 if target.constructed {
                     // CreateDataPropertyOrThrow on `new C(...)`'s result: its

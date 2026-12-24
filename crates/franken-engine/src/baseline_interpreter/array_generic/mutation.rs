@@ -99,7 +99,10 @@ impl InterpreterCore {
     /// Reject exotic prototypes without asking their traps or getters anything.
     /// No receiver scan: normal push remains proportional to the appended count
     /// plus the bounded prototype depth, irrespective of the array's length.
-    fn array_mutation_plain_prototypes(&self, array: ObjectId) -> Result<bool, InterpreterError> {
+    pub(super) fn array_mutation_plain_prototypes(
+        &self,
+        array: ObjectId,
+    ) -> Result<bool, InterpreterError> {
         let Some(object) = self.heap.get(array.0 as usize) else {
             return Ok(false);
         };
@@ -130,7 +133,7 @@ pub(super) fn mutation_length(object: &HeapObject) -> Option<u32> {
     u32::try_from(object.properties.get_ordinary_int("length")?).ok()
 }
 
-fn primitive_index(value: Option<Value>, length: u32, default: u32) -> Option<u32> {
+pub(super) fn primitive_index(value: Option<Value>, length: u32, default: u32) -> Option<u32> {
     let number = match value {
         None | Some(Value::Undefined) => return Some(default),
         Some(Value::Int(value)) => value as f64,

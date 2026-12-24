@@ -4352,24 +4352,24 @@ fn reducer_register_file_is_reused_clean_and_its_bytes_released() {
         .invoke_simple_reduce_callback(
             Some(&module),
             &Value::Function(0),
-            Value::Int(0),
-            Value::Int(1),
+            (Value::Int(0), Label::Public),
+            (Value::Int(1), Label::Public),
             0,
             ObjectId(0),
         )
         .expect("first reducer callback");
-    assert!(matches!(first, Value::BigInt(_)));
+    assert!(matches!(first, (Value::BigInt(_), Label::Public)));
     let second = core
         .invoke_simple_reduce_callback(
             Some(&module),
             &Value::Function(1),
-            Value::Int(0),
-            Value::Int(1),
+            (Value::Int(0), Label::Public),
+            (Value::Int(1), Label::Public),
             1,
             ObjectId(0),
         )
         .expect("second reducer callback");
-    assert_eq!(second, Value::Undefined);
+    assert_eq!(second, (Value::Undefined, Label::Public));
     assert_eq!(core.simple_callback_temporary_bytes, 0);
     assert!(
         core.simple_callback_register_pool
@@ -4393,8 +4393,8 @@ fn callback_bigints_reserve_cumulative_locals_and_construction_peak_bd_aw8td() {
         reduce_short.invoke_simple_reduce_callback(
             Some(&module),
             &Value::Function(0),
-            Value::Int(0),
-            Value::Int(1),
+            (Value::Int(0), Label::Public),
+            (Value::Int(1), Label::Public),
             0,
             ObjectId(0),
         ),
@@ -4415,13 +4415,13 @@ fn callback_bigints_reserve_cumulative_locals_and_construction_peak_bd_aw8td() {
             .invoke_simple_reduce_callback(
                 Some(&module),
                 &Value::Function(0),
-                Value::Int(0),
-                Value::Int(1),
+                (Value::Int(0), Label::Public),
+                (Value::Int(1), Label::Public),
                 0,
                 ObjectId(0),
             )
             .expect("reducer callback at exact construction ceiling"),
-        Value::BigInt(_)
+        (Value::BigInt(_), Label::Public)
     ));
     assert_eq!(reduce_exact.simple_callback_temporary_bytes, 0);
 

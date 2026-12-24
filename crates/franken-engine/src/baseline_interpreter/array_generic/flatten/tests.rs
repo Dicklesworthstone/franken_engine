@@ -27,6 +27,12 @@ fn flatten(
     len: u64,
     depth: f64,
 ) -> Result<(), InterpreterError> {
+    // Written through ordinary property definitions, as into the result of a
+    // species constructor.
+    let target = ArraySpeciesAllocation {
+        object: target,
+        intrinsic: false,
+    };
     core.generic_species_scope(|core| {
         core.generic_flatten_into(None, target, source, len, depth, None)
     })

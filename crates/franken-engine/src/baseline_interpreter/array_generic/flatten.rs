@@ -36,15 +36,22 @@ impl InterpreterCore {
     /// The caller owns the species/provenance scope. Only the top frame is
     /// mapped: pin its source and species result while the mapper runs.
     /// Getters and traps still run without a nested collection request.
+    ///
+    /// In a new intrinsic Array, an element from a source that has no other
+    /// label than those of its elements keeps its own.
     pub(super) fn generic_flatten_into(
         &mut self,
         module: Option<&Ir3Module>,
-        target: ObjectId,
+        target: ArraySpeciesAllocation,
         source: ObjectId,
         source_len: u64,
         depth: f64,
         mapper: Option<(&Value, &Value)>,
     ) -> Result<(), InterpreterError> {
+        let ArraySpeciesAllocation {
+            object: target,
+            intrinsic,
+        } = target;
         let mut stack = Vec::new();
         let mut reserved = 0;
         let outcome = (|| {
@@ -61,11 +68,12 @@ impl InterpreterCore {
                 let from = frame.source;
                 let depth_left = frame.depth;
                 let mapped = frame.mapped;
+                let by_element = intrinsic && self.labels_only_its_elements(from)?;
                 // An empty nested Array still controls the compacted output's
                 // shape. Retain its length/mutation provenance on a species
                 // result that may already have a Public alias, including when
                 // this frame emits no element at all.
-                {
+                if !by_element {
                     let prefix_label =
                         self.array_result_prefix_label(from, target, &Label::Public)?;
                     self.record_array_result_prefix_label(target, &prefix_label)?;
@@ -76,29 +84,63 @@ impl InterpreterCore {
                     continue;
                 };
                 let key = Self::generic_index_key(index);
-                let present = self.generic_has(module, from, &key)?;
-                self.observe_scoped_callback_result()?;
-                if !present {
-                    continue;
-                }
-                let prior_pending = self.take_pending_hostcall_result_label();
-                let element_result = self.generic_get(module, from, &key);
-                let get_label = self
-                    .pending_hostcall_result_label
-                    .clone()
-                    .unwrap_or(Label::Public);
-                if let Some(prev) = prior_pending {
-                    let merged = prev.join(&get_label);
-                    self.replace_pending_hostcall_result_label(Some(merged))?;
-                }
-                self.observe_scoped_callback_result()?;
-                let mut element = element_result?;
-                if mapped && let Some((mapper, this_arg)) = mapper {
-                    let mut element_label =
-                        self.runtime_property_label(from, &key).join(&get_label);
+                let mut element;
+                let mut element_label;
+                if by_element {
+                    // What a getter observed stays observed for the rest.
+                    let read = self.array_index_get(module, from, index as usize)?;
+                    element_label = self.array_element_label(from, index as usize);
+                    self.observe_scoped_callback_result()?;
+                    let Some(value) = read else {
+                        continue;
+                    };
+                    element = value;
+                } else {
+                    let present = self.generic_has(module, from, &key)?;
+                    self.observe_scoped_callback_result()?;
+                    if !present {
+                        continue;
+                    }
+                    let prior_pending = self.take_pending_hostcall_result_label();
+                    let element_result = self.generic_get(module, from, &key);
+                    let get_label = self
+                        .pending_hostcall_result_label
+                        .clone()
+                        .unwrap_or(Label::Public);
+                    if let Some(prev) = prior_pending {
+                        let merged = prev.join(&get_label);
+                        self.replace_pending_hostcall_result_label(Some(merged))?;
+                    }
+                    self.observe_scoped_callback_result()?;
+                    element = element_result?;
+                    element_label = self.runtime_property_label(from, &key).join(&get_label);
                     if let Some(storage) = self.binary_storage_label_ref(from) {
                         element_label = element_label.join(storage);
                     }
+                }
+                if mapped
+                    && by_element
+                    && let Some((mapper, this_arg)) = mapper
+                {
+                    let arguments = [
+                        element,
+                        Self::generic_length_value(index),
+                        self.generic_object_value(from),
+                    ];
+                    (element, element_label) = self.with_gc_nested_request(
+                        vec![Value::Object(target), Value::Object(source)],
+                        |core| {
+                            core.call_with_labeled_element(
+                                module,
+                                mapper,
+                                this_arg.clone(),
+                                arguments,
+                                element_label,
+                            )
+                        },
+                    )?;
+                    self.observe_scoped_callback_result()?;
+                } else if mapped && let Some((mapper, this_arg)) = mapper {
                     let argument_label = (element_label != Label::Public).then_some(element_label);
                     // Child frames are never mapped. These are the only
                     // traversal-owned objects outside interpreter state;
@@ -122,12 +164,21 @@ impl InterpreterCore {
                     element = mapped_element;
                     self.join_pending_array_result_label(&mapped_label)?;
                     self.observe_scoped_callback_result()?;
+                    element_label = mapped_label;
                 }
                 if depth_left > 0.0
                     && let Value::Object(inner) = element
                     && self.generic_is_array(inner)?
                 {
-                    let inner_len = self.generic_length(module, inner)?;
+                    // An element is one element, unless it is an Array.
+                    if by_element && element_label != Label::Public {
+                        self.raise_run_label(&element_label)?;
+                    }
+                    let inner_len = if intrinsic && self.labels_only_its_elements(inner)? {
+                        self.array_like_length(inner)? as u64
+                    } else {
+                        self.generic_length(module, inner)?
+                    };
                     self.observe_scoped_callback_result()?;
                     self.push_flatten_frame(
                         &mut stack,
@@ -139,8 +190,17 @@ impl InterpreterCore {
                 if target_index >= MAX_SAFE_LENGTH {
                     return Err(Self::generic_length_error());
                 }
-                self.generic_create_data_property(module, target, target_index, element)?;
+                if intrinsic {
+                    let label = element_label.join(&self.json_parse_context_label()?);
+                    self.append_labeled_element(target, target_index, element, &label)?;
+                } else {
+                    self.generic_create_data_property(module, target, target_index, element)?;
+                }
                 target_index += 1;
+            }
+            if intrinsic {
+                let length = Self::generic_length_value(target_index);
+                self.set_object_property(target, "length".to_string(), length)?;
             }
             Ok(())
         })();

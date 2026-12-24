@@ -166,6 +166,264 @@ fn candidate_offset(candidate: NextIndex, base: u64, edge: u64) -> Option<u64> {
 }
 
 impl InterpreterCore {
+    /// The length of an Array whose elements can move in storage, without any
+    /// guest code, if one of them or an argument may have a label. The property
+    /// path runs a whole method under one label, which each protected element
+    /// it meets raises for everything written afterwards.
+    fn labeled_elements_length(&self, array: ObjectId) -> Result<Option<u32>, InterpreterError> {
+        let Some(object) = self.heap.get(array.0 as usize) else {
+            return Ok(None);
+        };
+        let Some(length) = mutation::mutation_length(object) else {
+            return Ok(None);
+        };
+        let labeled = !self.all_register_labels_public
+            || object
+                .property_labels()
+                .is_some_and(OrderedStringMap::has_index_keys);
+        let moves_in_storage = labeled
+            && object.is_array
+            && object.brand() != Some(PROXY_TYPE_TAG)
+            && object.typed_array.is_none()
+            && !object.is_frozen
+            && !object.is_non_extensible
+            && object.property_attributes_is_empty()
+            && object
+                .properties
+                .probe_index_key(length..u32::MAX, false)
+                .0
+                .is_none()
+            && !self.mapped_argument_bindings.contains_key(&array)
+            && self.array_has_dense_data_elements(array)
+            && self.own_stored_runtime_property_label(array, &Self::generic_length_key())
+                == Label::Public
+            && self.array_mutation_plain_prototypes(array)?
+            && self.json_parse_context_label()? == Label::Public;
+        Ok(moves_in_storage.then_some(length))
+    }
+
+    /// `shift`, `unshift`, `reverse`, `fill` or `copyWithin` in storage, each
+    /// element with its label. `None` has changed nothing and leaves the method
+    /// to the property path.
+    pub(super) fn move_labeled_elements(
+        &mut self,
+        kind: BuiltinFunctionKind,
+        array: ObjectId,
+        args: RegRange,
+    ) -> Result<Option<Value>, InterpreterError> {
+        use BuiltinFunctionKind as K;
+        if !matches!(
+            kind,
+            K::ArrayShift | K::ArrayUnshift | K::ArrayReverse | K::ArrayFill | K::ArrayCopyWithin
+        ) {
+            return Ok(None);
+        }
+        let Some(length) = self.labeled_elements_length(array)? else {
+            return Ok(None);
+        };
+        let bound = |core: &Self, index: u32, default: u32| {
+            if core.generic_argument_label(args, index)? != Label::Public {
+                return Ok::<_, InterpreterError>(None);
+            }
+            let value = core.builtin_arg(args, index)?;
+            Ok(mutation::primitive_index(value, length, default))
+        };
+        let result = match kind {
+            K::ArrayShift => {
+                if length == 0 {
+                    return Ok(None);
+                }
+                let (first, label) = self.labeled_element(array, 0)?;
+                let rest = self.labeled_elements(array, 1..length)?;
+                self.store_labeled_elements(array, 0, rest, [length, length - 1])?;
+                self.join_pending_array_result_label(&label)?;
+                first
+            }
+            K::ArrayUnshift => {
+                let new_length = length
+                    .checked_add(args.count)
+                    .filter(|new_length| *new_length != u32::MAX && args.count > 0);
+                let Some(new_length) = new_length else {
+                    return Ok(None);
+                };
+                let mut elements = self.labeled_arguments(args, 0)?;
+                elements.append(&mut self.labeled_elements(array, 0..length)?);
+                self.store_labeled_elements(array, 0, elements, [length, new_length])?;
+                Value::Int(i64::from(new_length))
+            }
+            K::ArrayReverse => {
+                let mut elements = self.labeled_elements(array, 0..length)?;
+                elements.reverse();
+                self.store_labeled_elements(array, 0, elements, [length, length])?;
+                Value::Object(array)
+            }
+            K::ArrayFill => {
+                let (Some(start), Some(end)) = (bound(self, 1, 0)?, bound(self, 2, length)?) else {
+                    return Ok(None);
+                };
+                let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                let label = self.generic_argument_label(args, 0)?;
+                let count = end.saturating_sub(start) as usize;
+                self.check_temporary_memory_budget(
+                    Self::estimate_label_bytes(&label).saturating_mul(count as u64),
+                )?;
+                let mut elements = self.element_buffer(count)?;
+                elements.resize(count, (value, label));
+                self.store_labeled_elements(array, start, elements, [length, length])?;
+                Value::Object(array)
+            }
+            _ => {
+                let (Some(target), Some(start), Some(end)) = (
+                    bound(self, 0, 0)?,
+                    bound(self, 1, 0)?,
+                    bound(self, 2, length)?,
+                ) else {
+                    return Ok(None);
+                };
+                let count = end.saturating_sub(start).min(length - target);
+                let elements = self.labeled_elements(array, start..start + count)?;
+                self.store_labeled_elements(array, target, elements, [length, length])?;
+                Value::Object(array)
+            }
+        };
+        Ok(Some(result))
+    }
+
+    /// The same for `splice`, once its bounds are known and `removed`, a new
+    /// Array, is allocated. `false` has changed nothing.
+    pub(super) fn splice_labeled_elements(
+        &mut self,
+        array: ObjectId,
+        removed: ObjectId,
+        [length, start, count]: [u64; 3],
+        args: RegRange,
+    ) -> Result<bool, InterpreterError> {
+        // The getter of `constructor` may have changed the Array.
+        let Some(old_length) = self
+            .labeled_elements_length(array)?
+            .filter(|old_length| u64::from(*old_length) == length)
+        else {
+            return Ok(false);
+        };
+        // Both are within the length.
+        let (Ok(start), Ok(count)) = (u32::try_from(start), u32::try_from(count)) else {
+            return Ok(false);
+        };
+        let new_length = (old_length - count)
+            .checked_add(args.count.saturating_sub(2))
+            .filter(|new_length| *new_length != u32::MAX);
+        let Some(new_length) = new_length else {
+            return Ok(false);
+        };
+        for (index, (value, label)) in
+            (0u64..).zip(self.labeled_elements(array, start..start + count)?)
+        {
+            self.create_data_property_or_throw(removed, index.to_string(), value)?;
+            if label != Label::Public {
+                self.set_own_runtime_property_label(
+                    removed,
+                    &Self::generic_index_key(index),
+                    &label,
+                )?;
+                self.join_object_mutation_label(removed, &label)?;
+            }
+        }
+        self.set_object_property(removed, "length".to_string(), Value::Int(i64::from(count)))?;
+        let mut elements = self.labeled_arguments(args, 2)?;
+        if new_length != old_length {
+            elements.append(&mut self.labeled_elements(array, start + count..old_length)?);
+        }
+        self.store_labeled_elements(array, start, elements, [old_length, new_length])?;
+        Ok(true)
+    }
+
+    fn labeled_element(
+        &self,
+        array: ObjectId,
+        index: u32,
+    ) -> Result<(Value, Label), InterpreterError> {
+        let value = self
+            .array_index_value(array, index as usize)?
+            .unwrap_or(Value::Undefined);
+        let label = self.own_array_element_label(array, index as usize);
+        Ok((value, label.cloned().unwrap_or(Label::Public)))
+    }
+
+    fn labeled_elements(
+        &self,
+        array: ObjectId,
+        range: std::ops::Range<u32>,
+    ) -> Result<Vec<(Value, Label)>, InterpreterError> {
+        let mut elements = self.element_buffer(range.len())?;
+        let mut label_bytes = 0u64;
+        for index in range {
+            let element = self.labeled_element(array, index)?;
+            if element.1 != Label::Public {
+                label_bytes = label_bytes.saturating_add(Self::estimate_label_bytes(&element.1));
+                self.check_temporary_memory_budget(label_bytes)?;
+            }
+            elements.push(element);
+        }
+        Ok(elements)
+    }
+
+    /// The arguments from `first` on.
+    fn labeled_arguments(
+        &self,
+        args: RegRange,
+        first: u32,
+    ) -> Result<Vec<(Value, Label)>, InterpreterError> {
+        (first..args.count.max(first))
+            .map(|index| {
+                let value = self.builtin_arg(args, index)?.unwrap_or(Value::Undefined);
+                Ok((value, self.generic_argument_label(args, index)?))
+            })
+            .collect()
+    }
+
+    /// Write `elements` from `start` on and change the length of the Array from
+    /// `old_length` to `new_length`.
+    fn store_labeled_elements(
+        &mut self,
+        array: ObjectId,
+        start: u32,
+        elements: Vec<(Value, Label)>,
+        [old_length, new_length]: [u32; 2],
+    ) -> Result<(), InterpreterError> {
+        for _ in &elements {
+            self.charge_native_hole_read()?;
+        }
+        let highest = elements.iter().map(|(_, label)| label).max().cloned();
+        let highest = highest.unwrap_or(Label::Public);
+        if highest != Label::Public {
+            self.join_object_mutation_label(array, &highest)?;
+        }
+        let outcome = (|| {
+            for (index, (value, label)) in (start..).zip(elements) {
+                self.set_object_property(array, index.to_string(), value)?;
+                let key = Self::generic_index_key(u64::from(index));
+                self.set_own_runtime_property_label(array, &key, &label)?;
+            }
+            for index in (new_length..old_length).rev() {
+                self.array_delete_or_throw(array, &index.to_string())?;
+                let key = Self::generic_index_key(u64::from(index));
+                self.set_own_runtime_property_label(array, &key, &Label::Public)?;
+            }
+            if new_length != old_length {
+                let length = Value::Int(i64::from(new_length));
+                self.set_object_property(array, "length".to_string(), length)?;
+            }
+            Ok(())
+        })();
+        if outcome.is_err() {
+            // An element may be stored without its label.
+            self.raise_run_label(&highest)?;
+            return outcome;
+        }
+        self.refresh_dense_length_cache(array, new_length as usize, true);
+        Ok(())
+    }
+
     /// Reverse visits lower Has/Get before upper Has/Get, then writes in the
     /// specification's order. A move in each direction would read changed
     /// values and reorder getters. Hold both values before either write.

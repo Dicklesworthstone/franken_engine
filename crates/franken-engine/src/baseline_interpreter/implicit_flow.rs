@@ -566,7 +566,21 @@ fn data_arguments(tag: &str) -> Option<std::ops::Range<u32>> {
         | "builtin:CryptoCreatePrivateKey"
         | "builtin:CryptoCreatePublicKey" => Some(0..1),
         "builtin:CryptoObjectCopy" => Some(0..0),
+        "builtin:ArrayOf" => Some(0..u32::MAX),
         _ => error_data_arguments(tag.strip_prefix("builtin:")?),
+    }
+}
+
+/// The same for an Array method that returns an Array which labels each of its
+/// elements, or how many there are now.
+fn list_data_arguments(kind: BuiltinFunctionKind) -> Option<std::ops::Range<u32>> {
+    use BuiltinFunctionKind as K;
+    match kind {
+        K::ArrayPush | K::ArrayUnshift => Some(0..u32::MAX),
+        K::ArrayFill => Some(0..1),
+        K::ArrayWith => Some(1..2),
+        K::ArraySplice | K::ArrayToSpliced => Some(2..u32::MAX),
+        _ => None,
     }
 }
 
@@ -1031,6 +1045,7 @@ fn builtin_keeps_callback_result(builtin: &BuiltinFunction) -> bool {
     match builtin.kind {
         K::ArrayForEach
         | K::ArrayMap
+        | K::ArrayFlatMap
         | K::ArrayReduce
         | K::ArrayReduceRight
         | K::MapForEach
@@ -1999,6 +2014,17 @@ impl InterpreterCore {
         result: &Value,
         observed: &Label,
     ) -> Result<Option<Label>, InterpreterError> {
+        if let Some(data) = list_data_arguments(builtin.kind) {
+            if *observed == Label::Public && !self.may_have_labeled_operands() {
+                return Ok(None);
+            }
+            // The length of a list is public. The elements that these methods
+            // read on the way are in `observed` if they do not keep their own
+            // labels.
+            let chosen = self.higher_registers(None, [Some(callee), receiver])?;
+            let label = self.higher_beside(higher(chosen, observed), &data, args)?;
+            return Ok(Some(label.cloned().unwrap_or(Label::Public)));
+        }
         if !self.may_label_object(result, observed) {
             return Ok(None);
         }
@@ -2022,13 +2048,20 @@ impl InterpreterCore {
             BuiltinFunctionKind::CryptoCopy => Some(0..0),
             _ => None,
         };
-        self.returned_object_label(
+        let label = self.returned_object_label(
             builtin_use(builtin),
             data,
             [Some(callee), receiver],
             args,
             result,
-        )
+        )?;
+        if builtin.kind == BuiltinFunctionKind::StaticHostcall
+            && &*builtin.module_specifier == "builtin:ArrayOf"
+        {
+            // Another constructor than `Array` runs its own code.
+            return Ok(label.map(|label| label.join(observed)));
+        }
+        Ok(label)
     }
 
     /// The same for a host call.

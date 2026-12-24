@@ -11492,10 +11492,16 @@ impl InterpreterCore {
                 // Create array object to hold the arguments
                 let array_id = self.alloc_array_with_prototype(None)?;
 
-                // Add each argument as an array element
+                // Add each argument as an array element, with its label
                 for i in 0..args.count {
                     let element = self.read_reg(args.start + i)?;
                     self.set_object_property(array_id, i.to_string(), element)?;
+                    let label = self.get_register_label(args.start + i)?.clone();
+                    if label != Label::Public {
+                        let key = Self::generic_index_key(u64::from(i));
+                        self.set_own_runtime_property_label(array_id, &key, &label)?;
+                        self.join_object_mutation_label(array_id, &label)?;
+                    }
                 }
 
                 // Set length property

@@ -67,19 +67,28 @@ impl InterpreterCore {
         }
     }
 
+    /// The next element and its label. The reducer decides what it does with
+    /// it, so only what a getter or a prototype adds is an observation of the
+    /// whole reduction.
     pub(super) fn array_reduction_element(
         &mut self,
         module: Option<&Ir3Module>,
         array: ObjectId,
         index: usize,
         typed_array_method: bool,
-    ) -> Result<Option<Value>, InterpreterError> {
+    ) -> Result<Option<(Value, Label)>, InterpreterError> {
+        let mut label = self.own_array_element_label(array, index).cloned();
+        if label.as_ref().is_some_and(|label| label != &Label::Public)
+            && matches!(
+                self.array_index_value(array, index)?,
+                Some(Value::Accessor { .. })
+            )
+        {
+            label = None;
+        }
         // Observe descriptor/shape provenance before a getter can run.
         // Missing indices also decide callback count and the final result.
-        if matches!(
-            self.own_array_element_label(array, index),
-            Some(Label::Public)
-        ) {
+        if label.is_some() {
             // Selection stops at this non-proxy receiver. Observe shape,
             // backing store and the descriptor label first. The ordinary
             // element read below still resolves any getter exactly once.
@@ -90,7 +99,7 @@ impl InterpreterCore {
         }
         let value = self.array_loop_element(module, array, index, typed_array_method)?;
         self.observe_scoped_callback_result()?;
-        Ok(value)
+        Ok(value.map(|value| (value, label.unwrap_or(Label::Public))))
     }
 
     pub(super) fn invoke_labeled_reduce_callback(
@@ -99,12 +108,13 @@ impl InterpreterCore {
         callee: Value,
         receiver: Value,
         arguments: [Value; 4],
-    ) -> Result<Value, InterpreterError> {
-        // The accumulator and the element get the label of everything the
-        // reduction has read so far. How often this runs, and which array it
-        // gets, are counted by `raise_for_guest_entry`. Preserve the
-        // independently returned label too: captured cells need not appear
-        // in the receiver/argument registers.
+        [accumulator, element]: [Label; 2],
+    ) -> Result<(Value, Label), InterpreterError> {
+        // The accumulator and the element keep their labels and get that of
+        // everything the reduction has observed so far. How often this runs,
+        // and which array it gets, are counted by `raise_for_guest_entry`.
+        // Preserve the independently returned label too: captured cells need
+        // not appear in the receiver/argument registers.
         // The canonical call pins its callee, receiver and arguments, including
         // the accumulator and source array. Permit collection in the callback
         // just as the generic reducer does: a bounded live accumulator must
@@ -112,13 +122,15 @@ impl InterpreterCore {
         // Carry any enclosing builtin's explicit roots through this request.
         let held = self.gc_nested_request.take().unwrap_or_default();
         let observed = self.json_parse_context_label()?;
-        let (value, label) = if observed == Label::Public {
+        let labels = [accumulator.join(&observed), element.join(&observed)];
+        let returned = if labels == [Label::Public, Label::Public] {
             self.with_gc_nested_request(held, |core| {
                 core.invoke_inline_method_call_with_argument_label(
                     module, callee, receiver, arguments, None,
                 )
             })?
         } else {
+            let [accumulator, element] = labels;
             let pending = self.take_pending_hostcall_result_label();
             let outcome = self.outside_observation(|core| {
                 core.with_gc_nested_request(held, |core| {
@@ -130,8 +142,8 @@ impl InterpreterCore {
                         IsolatedCallLabels {
                             receiver: Label::Public,
                             arguments: IsolatedArgumentLabels::Exact(vec![
-                                observed.clone(),
-                                observed,
+                                accumulator,
+                                element,
                                 Label::Public,
                                 Label::Public,
                             ]),
@@ -145,9 +157,8 @@ impl InterpreterCore {
             }
             outcome?
         };
-        self.join_pending_array_result_label(&label)?;
         self.observe_scoped_callback_result()?;
-        Ok(value)
+        Ok(returned)
     }
 }
 
@@ -381,10 +392,11 @@ mod tests {
             assert_eq!(vm.array_like_length(array), Ok(elements.len()));
             for (index, expected) in elements.iter().enumerate() {
                 assert_eq!(vm.array_element_label(array, index), Label::Public);
-                let value = vm
+                let (value, label) = vm
                     .array_reduction_element(None, array, index, false)
                     .expect("packed read")
                     .expect("present slot");
+                assert_eq!(label, Label::Public);
                 assert_eq!(&value, expected);
                 if let (Value::Float(actual), Value::Float(input)) = (value, expected) {
                     assert_eq!(actual.0.to_bits(), input.0.to_bits());
@@ -440,7 +452,16 @@ mod tests {
             vm.active_inline_callback_context_label = Some(Label::Public);
             vm.config.instruction_budget = budget;
             let result = if numeric {
+                // The label of the element stays with it. Together with what
+                // is observed, that is what the descriptor says.
                 vm.array_reduction_element(None, array, index, false)
+                    .and_then(|element| {
+                        let Some((value, label)) = element else {
+                            return Ok(None);
+                        };
+                        vm.json_observe_label(label)?;
+                        Ok(Some(value))
+                    })
             } else {
                 let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
                 vm.reflect_observe_selected_property(array, &key)
@@ -691,11 +712,12 @@ mod tests {
                 core.invoke_simple_reduce_callback(
                     Some(&module),
                     &Value::Function(0),
-                    Value::Int(1),
-                    Value::Int(2),
+                    (Value::Int(1), Label::Public),
+                    (Value::Int(2), Label::Public),
                     0,
                     array,
                 )
+                .map(|(value, _)| value)
             },
         );
         assert!(matches!(
@@ -722,11 +744,12 @@ mod tests {
                 core.invoke_simple_reduce_callback(
                     Some(&module),
                     &Value::Function(0),
-                    Value::Int(1),
-                    Value::Int(2),
+                    (Value::Int(1), Label::Public),
+                    (Value::Int(2), Label::Public),
                     0,
                     array,
                 )
+                .map(|(value, _)| value)
             })
             .unwrap();
         assert_eq!(value, Value::Int(3));

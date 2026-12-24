@@ -65,6 +65,8 @@ mod diagnostics_channel_module_tests;
 mod fs_module;
 #[path = "native_module_loader.rs"]
 mod native_module_loader;
+#[path = "process_module.rs"]
+mod process_module;
 #[cfg(test)]
 #[path = "readline_module_tests.rs"]
 mod readline_module_tests;
@@ -134,6 +136,7 @@ enum PureModule {
     Vm,
     Tty,
     Punycode,
+    Process,
     Buffer,
     Querystring,
     Zlib,
@@ -157,6 +160,7 @@ impl PureModule {
             Self::Vm => VM_MODULE_BINDING,
             Self::Tty => TTY_MODULE_BINDING,
             Self::Punycode => PUNYCODE_MODULE_BINDING,
+            Self::Process => process_module::BINDING,
             Self::Buffer => BUFFER_MODULE_BINDING,
             Self::Querystring => QUERYSTRING_MODULE_BINDING,
             Self::Zlib => zlib_module::BINDING,
@@ -223,7 +227,8 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%NativeStreamModule" => Some("builtin:NativeStreamModule"),
         "%NativeWebStreamsModule" => Some("builtin:NativeWebStreamsModule"),
         _ => fs_module::intrinsic_capability(name)
-            .or_else(|| zlib_module::intrinsic_capability(name)),
+            .or_else(|| zlib_module::intrinsic_capability(name))
+            .or_else(|| process_module::intrinsic_capability(name)),
     }
 }
 
@@ -436,6 +441,8 @@ fn builtin_require_member(expression: &Expression) -> Option<(PureModule, Option
         Some((PureModule::Tty, None))
     } else if *specifier == "punycode" || *specifier == "node:punycode" {
         Some((PureModule::Punycode, None))
+    } else if *specifier == "process" || *specifier == "node:process" {
+        Some((PureModule::Process, None))
     } else if *specifier == "buffer" || *specifier == "node:buffer" {
         Some((PureModule::Buffer, None))
     } else if *specifier == "querystring" || *specifier == "node:querystring" {
@@ -674,6 +681,7 @@ pub(super) fn is_module_binding(name: &str) -> bool {
             | BUFFER_MODULE_BINDING
             | QUERYSTRING_MODULE_BINDING
             | fs_module::MODULE_BINDING
+            | process_module::BINDING
             | zlib_module::BINDING
     )
 }
@@ -979,6 +987,10 @@ fn native_runtime_wrapper(native: NativeBuiltinModule) -> Option<(&'static str, 
             "module.exports = require('punycode');",
             PUNYCODE_SOURCE.len() + loader_bytes,
         )),
+        NativeBuiltinModule::Process => Some((
+            "module.exports = require('process');",
+            process_module::SOURCE.len() + loader_bytes,
+        )),
         _ => None,
     }
 }
@@ -1033,6 +1045,7 @@ fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
                 include_str!("native_module_loader.js"),
             ),
             ("path_module.js", include_str!("path_module.js")),
+            ("process_module.js", include_str!("process_module.js")),
             ("punycode_module.js", include_str!("punycode_module.js")),
             ("readline_cursor.js", include_str!("readline_cursor.js")),
             ("readline_module.js", include_str!("readline_module.js")),
@@ -1339,6 +1352,7 @@ fn rewrite_module_objects_with_substitutions(
         scopes: vec![root.clone()],
         modules: BTreeSet::new(),
         preserve_runtime_requires,
+        engine_module: retain_runtime_sources,
     };
     // Every free CJS stream load uses the shared module. Constructor syntax
     // cannot prove the methods, iterator protocol or lifecycle a stream will
@@ -1936,6 +1950,8 @@ fn module_syntax_source(module: PureModule) -> &'static NativeModuleSource {
     static TTY: NativeModuleSource = NativeModuleSource::new("franken:tty", TTY_SOURCE);
     static PUNYCODE: NativeModuleSource =
         NativeModuleSource::new("franken:punycode", PUNYCODE_SOURCE);
+    static PROCESS: NativeModuleSource =
+        NativeModuleSource::new("franken:process", process_module::SOURCE);
     static READLINE: NativeModuleSource =
         NativeModuleSource::new("franken:readline", READLINE_SOURCE);
     static DIAGNOSTICS_CHANNEL: NativeModuleSource =
@@ -1963,6 +1979,7 @@ fn module_syntax_source(module: PureModule) -> &'static NativeModuleSource {
         PureModule::Vm => &VM,
         PureModule::Tty => &TTY,
         PureModule::Punycode => &PUNYCODE,
+        PureModule::Process => &PROCESS,
         PureModule::Buffer => &BUFFER,
         PureModule::Querystring => &QUERYSTRING,
         PureModule::Zlib => &ZLIB,
@@ -2040,6 +2057,7 @@ fn module_source_with_runtime_sources(
         PureModule::Vm => &VM_GLOBALS,
         PureModule::Tty => &TTY_GLOBALS,
         PureModule::Punycode => &PUNYCODE_GLOBALS,
+        PureModule::Process => &process_module::GLOBALS,
         PureModule::Buffer => &BUFFER_GLOBALS,
         PureModule::Querystring => &[],
         PureModule::Zlib => &zlib_module::GLOBALS,
@@ -2171,6 +2189,8 @@ impl Walk for ModuleRenamer {
                 .find(|(placeholder, _)| placeholder == name)
             {
                 *name = (*intrinsic).to_string();
+            } else if let Some(intrinsic) = process_module::placeholder_intrinsic(name) {
+                *name = intrinsic.to_string();
             } else if self.through_global_object.contains(name.as_str()) {
                 let property = Expression::Identifier(std::mem::take(name));
                 *expression = Expression::Member {
@@ -2191,6 +2211,8 @@ struct BuiltinRewriter {
     scopes: Vec<BTreeSet<String>>,
     modules: BTreeSet<PureModule>,
     preserve_runtime_requires: bool,
+    /// The source is the wrapper of a runtime module, not a program.
+    engine_module: bool,
 }
 
 impl BuiltinRewriter {
@@ -2214,6 +2236,11 @@ impl BuiltinRewriter {
             return None;
         }
         let request = builtin_require_member(expression)?;
+        // A program loads `process` at run time in every goal, so its files
+        // and imports share one object.
+        if request.0 == PureModule::Process && !self.engine_module {
+            return None;
+        }
         if self.preserve_runtime_requires
             && matches!(
                 request.0,
@@ -2771,6 +2798,11 @@ mod tests {
             (PureModule::Vm, "franken:vm", VM_SOURCE),
             (PureModule::Tty, "franken:tty", TTY_SOURCE),
             (PureModule::Punycode, "franken:punycode", PUNYCODE_SOURCE),
+            (
+                PureModule::Process,
+                "franken:process",
+                process_module::SOURCE,
+            ),
             (PureModule::Buffer, "franken:buffer", BUFFER_SOURCE),
             (
                 PureModule::Querystring,

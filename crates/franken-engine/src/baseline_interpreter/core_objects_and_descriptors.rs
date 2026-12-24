@@ -447,6 +447,11 @@ impl InterpreterCore {
             "console:error" => ConsoleLevel::Error,
             "console:warn" => ConsoleLevel::Warn,
             "console:info" => ConsoleLevel::Info,
+            crate::capability::PROCESS_STDOUT_CAPABILITY
+            | crate::capability::PROCESS_STDERR_CAPABILITY => {
+                self.check_console_confidentiality_in_module(module, args, cap)?;
+                return self.write_process_output(cap, args);
+            }
             other => {
                 let Some(method) = other
                     .strip_prefix("console:")
@@ -18060,12 +18065,24 @@ impl InterpreterCore {
                 let requested = if args.count == 0 {
                     None
                 } else {
-                    Self::process_exit_code_from_value(&self.read_reg(args.start)?)?
+                    let code = self.read_reg(args.start)?;
+                    self.process_exit_code_from_value(&code)?
                 };
                 Err(InterpreterError::ProcessExit {
                     code: requested.or(self.process_exit_code).unwrap_or(0),
                 })
             }
+
+            "builtin:ProcessGetExitCode" => {
+                self.join_into_pending_hostcall_result_label(Some(self.process_exit_code_label()))?;
+                Ok(self
+                    .process_exit_code
+                    .map_or(Value::Undefined, |code| Value::Int(i64::from(code))))
+            }
+
+            // The two parts that `process_module.js` starts from.
+            "builtin:ProcessObject" => self.process_core_module(),
+            "builtin:ProcessEnvironment" => self.process_environment(args),
 
             "builtin:ProcessSetExitCode" => {
                 // process.exitCode = value (bd-my9hk): the status a normal
@@ -18080,7 +18097,7 @@ impl InterpreterCore {
                 let label = self.join_arg_range_label(args)?;
                 self.evaluate_sink_flow_decision("process:exit", &label, &Label::Internal)?;
                 let value = self.read_reg(args.start)?;
-                self.process_exit_code = Self::process_exit_code_from_value(&value)?;
+                self.process_exit_code = self.process_exit_code_from_value(&value)?;
                 Ok(value)
             }
 

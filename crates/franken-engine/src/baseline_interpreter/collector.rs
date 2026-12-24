@@ -2545,6 +2545,7 @@ impl InterpreterCore {
             console_output: _,
             dropped_console_entries: _,
             console_output_bytes: _,
+            open_console_lines: _,
             // Labels, counts and timer ticks: no heap references.
             console_group_depth: _,
             console_counts: _,

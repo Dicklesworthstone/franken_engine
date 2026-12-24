@@ -9847,6 +9847,7 @@ impl InterpreterCore {
         level: ConsoleLevel,
         message: String,
     ) -> Result<(), InterpreterError> {
+        let message = self.finish_open_console_line(level, message);
         let max_entries = self.config.max_console_entries;
         if max_entries == 0 {
             self.dropped_console_entries = self.dropped_console_entries.saturating_add(1);
@@ -10104,6 +10105,10 @@ impl InterpreterCore {
             }
             other => other,
         };
+        let result = self.emit_process_exit(module, result);
+        // The program's own error comes before one about a full record.
+        let flushed = self.flush_open_console_lines();
+        let result = result.and_then(|completion| flushed.map(|()| completion));
         self.top_level_compact_tier1 = previous_compact_tier1;
         self.entry_frame_widths = previous_entry_frame_widths;
         // Final capture opportunity: a request equal to the trace's final
@@ -10986,6 +10991,7 @@ impl InterpreterCore {
         self.dropped_event_count = 0;
         self.console_output.clear();
         self.console_output_bytes = 0;
+        self.open_console_lines = Default::default();
         self.dropped_console_entries = 0;
         self.console_counts.clear();
         self.console_timers.clear();
@@ -11113,7 +11119,12 @@ impl InterpreterCore {
     /// Run what the entry left to do, or serve a host that calls its exports.
     fn run_loaded_program(&mut self, module: &Ir3Module) -> Result<(), InterpreterError> {
         if self.export_calls.is_none() {
-            return self.run_event_loop_until_idle_with_module(Some(module));
+            self.run_event_loop_until_idle_with_module(Some(module))?;
+            return if self.top_level_await_resumption_contexts.is_empty() {
+                self.emit_before_exit(module)
+            } else {
+                Ok(())
+            };
         }
         // The host calls as soon as the entry is evaluated. Timers the entry
         // started go on during calls that wait.
@@ -12696,7 +12707,8 @@ impl InterpreterCore {
         self.inject_non_process_runtime_globals(process)
     }
 
-    /// The process module is an ordinary per-realm facade. Returning the
+    /// The native part of the process module, which `process_module.js`
+    /// completes. It is an ordinary per-realm facade. Returning the
     /// private global receiver would make its arguments accessible through
     /// arbitrary aliases without a ProcessShapeRead check. Reuse util's
     /// checked reads even when a getter is detached or the grant changes.
@@ -12723,7 +12735,27 @@ impl InterpreterCore {
                 "execArgv",
                 getter(crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY),
             ),
+            (
+                "exitCode",
+                Value::Accessor {
+                    get: Some(Arc::new(Value::BuiltinFunction(
+                        BuiltinFunction::static_hostcall("builtin:ProcessGetExitCode"),
+                    ))),
+                    set: Some(Arc::new(Value::BuiltinFunction(
+                        BuiltinFunction::static_hostcall("builtin:ProcessSetExitCode"),
+                    ))),
+                },
+            ),
         ])?;
+        // The same two members as the global object, under the same grant.
+        if self.config.process_shape_read_allowed {
+            self.set_object_property(object, "pid".to_string(), Value::Int(1))?;
+            self.set_object_property(
+                object,
+                "stdin".to_string(),
+                getter(crate::capability::PROCESS_STDIN_CAPABILITY),
+            )?;
+        }
         self.mutate_builtin_prototypes(|prototypes| {
             prototypes.insert(PROCESS_MODULE_KEY.to_string(), object);
         });
@@ -14782,10 +14814,9 @@ impl InterpreterCore {
                     }
                     let mut ir0 = Ir0Module::from_syntax_tree(syntax_tree, resolved);
                     ir0.script_strict = Some(script_strict);
-                    let lowered = crate::lowering_pipeline::lower_ir0_to_ir3_with_hash(
+                    let lowered = crate::lowering_pipeline::lower_engine_module_to_ir3_with_hash(
                         &ir0,
                         &lowering_ctx,
-                        import_bound.is_some(),
                     );
                     let (lowering_output, ir3_hash) = match lowered {
                         Ok(output) => output,
@@ -16681,7 +16712,6 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         match native {
             NativeBuiltinModule::Console => self.console_core_module(),
-            NativeBuiltinModule::Process => self.process_core_module(),
             NativeBuiltinModule::Crypto => self.crypto_core_module(),
             NativeBuiltinModule::Zlib => self.zlib_core_module(),
             NativeBuiltinModule::Http => self.http_core_module(module, false),
@@ -16715,6 +16745,7 @@ impl InterpreterCore {
             | NativeBuiltinModule::Readline
             | NativeBuiltinModule::ReadlinePromises
             | NativeBuiltinModule::AsyncHooks
+            | NativeBuiltinModule::Process
             | NativeBuiltinModule::Tty
             | NativeBuiltinModule::Punycode
             | NativeBuiltinModule::DiagnosticsChannel => {
@@ -16730,6 +16761,19 @@ impl InterpreterCore {
         native: NativeBuiltinModule,
     ) -> Vec<&'static str> {
         let mut names = Self::native_builtin_export_names(native);
+        // A namespace reads its members when it is made, and these reads need
+        // the grant. Without it they stay reachable through the default
+        // export, which refuses at the read.
+        if native == NativeBuiltinModule::Process && self.config.process_shape_read_allowed {
+            names.extend(["argv", "execArgv", "pid"]);
+            if self
+                .config
+                .granted_capabilities
+                .contains(&RuntimeCapability::Timer)
+            {
+                names.push("stdin");
+            }
+        }
         names.retain(|name| Self::release_exports(self.config.node_builtins, native, name));
         names
     }
@@ -16755,7 +16799,23 @@ impl InterpreterCore {
         match native {
             // Namespace initialization snapshots named values. Never read
             // protected arguments just to import the scheduler or default.
-            NativeBuiltinModule::Process => vec!["nextTick"],
+            NativeBuiltinModule::Process => vec![
+                "nextTick",
+                "arch",
+                "cwd",
+                "emitWarning",
+                "env",
+                "exit",
+                "hrtime",
+                "platform",
+                "release",
+                "stderr",
+                "stdout",
+                "title",
+                "uptime",
+                "version",
+                "versions",
+            ],
             NativeBuiltinModule::Console => ["log", "error", "warn", "info"]
                 .into_iter()
                 .chain(CONSOLE_EXTRA_METHODS)
@@ -17209,7 +17269,11 @@ impl InterpreterCore {
                 temporary_bytes.saturating_add(Self::estimate_label_bytes(&label)),
             )?;
             visited.insert((object_id, snapshot_lookup, follow_prototype));
-            if object.brand() == Some(PROXY_TYPE_TAG)
+            let environment = self
+                .builtin_prototypes
+                .get(process_module::PROCESS_ENVIRONMENT_KEY)
+                == Some(&object_id);
+            if (object.brand() == Some(PROXY_TYPE_TAG) && !environment)
                 || !object.private_elements_is_empty()
                 || object.primitive_value().is_some()
                 || object.blob().is_some()
@@ -17302,16 +17366,16 @@ impl InterpreterCore {
                     && exports == object_id
                     && let Value::Accessor {
                         get: Some(getter),
-                        set: None,
+                        set: setter,
                     } = value
-                    && let Some(key) = self.snapshot_getter_key(native, getter)
+                    && let Some(key) = self.snapshot_accessor_key(native, getter, setter.as_deref())
                     && object
                         .properties
                         .get(key)
                         .is_some_and(|entry| std::ptr::eq(entry, value))
                 {
                     if native == NativeBuiltinModule::Process {
-                        // Only nextTick is snapshotted. Argument reads remain
+                        // No accessor is snapshotted. Argument reads remain
                         // behind the live grant. Count the private receiver,
                         // its current arrays and their labels without running
                         // a getter or acquiring any new authority.
@@ -17320,8 +17384,10 @@ impl InterpreterCore {
                         };
                         pending.push((receiver, false, true));
                     }
-                    opaque |=
-                        self.queue_native_builtin_value(module, getter, false, &mut pending)?;
+                    for function in std::iter::once(getter).chain(setter) {
+                        opaque |=
+                            self.queue_native_builtin_value(module, function, false, &mut pending)?;
+                    }
                     continue;
                 }
                 opaque |=
@@ -17546,28 +17612,40 @@ impl InterpreterCore {
         Some((FACTORIES[provider].0, code, source))
     }
 
-    fn snapshot_getter_key(
+    fn snapshot_accessor_key(
         &self,
         native: NativeBuiltinModule,
         function: &Value,
+        setter: Option<&Value>,
     ) -> Option<&'static str> {
         if native == NativeBuiltinModule::Process {
-            let Value::BuiltinFunction(BuiltinFunction {
-                kind: BuiltinFunctionKind::StaticHostcall,
-                module_specifier,
-                iterator_handle: None,
-                bound_object: None,
-            }) = function
-            else {
-                return None;
+            fn hostcall(function: &Value) -> Option<&str> {
+                let Value::BuiltinFunction(BuiltinFunction {
+                    kind: BuiltinFunctionKind::StaticHostcall,
+                    module_specifier,
+                    iterator_handle: None,
+                    bound_object: None,
+                }) = function
+                else {
+                    return None;
+                };
+                module_specifier.0.as_deref()
+            }
+            let setter = match setter {
+                Some(setter) => Some(hostcall(setter)?),
+                None => None,
             };
-            return match module_specifier.0.as_deref()? {
-                crate::capability::UTIL_PROCESS_ARGV_CAPABILITY => Some("argv"),
-                crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY => Some("execArgv"),
+            return match (hostcall(function)?, setter) {
+                (crate::capability::UTIL_PROCESS_ARGV_CAPABILITY, None) => Some("argv"),
+                (crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY, None) => Some("execArgv"),
+                (crate::capability::PROCESS_STDIN_CAPABILITY, None) => Some("stdin"),
+                ("builtin:ProcessGetExitCode", Some("builtin:ProcessSetExitCode")) => {
+                    Some("exitCode")
+                }
                 _ => None,
             };
         }
-        if native != NativeBuiltinModule::Fs {
+        if native != NativeBuiltinModule::Fs || setter.is_some() {
             return None;
         }
         let (NativeBuiltinModule::Fs, code, Some(source)) =
@@ -18526,6 +18604,11 @@ impl InterpreterCore {
             NativeBuiltinModule::Tty => (
                 NativeBuiltinModule::Tty,
                 "\0franken-engine/native-tty",
+                None,
+            ),
+            NativeBuiltinModule::Process => (
+                NativeBuiltinModule::Process,
+                "\0franken-engine/native-process",
                 None,
             ),
             NativeBuiltinModule::Punycode => (

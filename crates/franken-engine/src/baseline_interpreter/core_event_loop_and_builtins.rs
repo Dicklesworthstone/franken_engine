@@ -3538,30 +3538,45 @@ impl InterpreterCore {
     }
 
     /// Node's `process.exit(code)` / `process.exitCode` validation: an integer
-    /// or a string holding one; `undefined`/`null` mean "not set".
+    /// or a string holding one; `undefined`/`null` mean "not set". The status
+    /// keeps the low 32 bits.
     pub(super) fn process_exit_code_from_value(
+        &mut self,
         value: &Value,
     ) -> Result<Option<i32>, InterpreterError> {
-        let integer = match value {
+        let is_integer = |number: &f64| number.is_finite() && number.fract() == 0.0;
+        let number = match value {
             Value::Undefined | Value::Null => return Ok(None),
-            Value::Int(n) => Some(*n),
-            Value::Float(f) if f.inner().fract() == 0.0 && f.inner().is_finite() => {
-                Some(f.inner() as i64)
+            Value::Int(number) => Some(*number as f64),
+            Value::Float(number) => Some(number.inner()),
+            Value::Str(text) if !text.is_empty() => {
+                Some(primitive_conversion::string_number(text)).filter(is_integer)
             }
-            Value::Str(s) => s.as_str().and_then(|text| text.trim().parse::<i64>().ok()),
             _ => None,
         };
-        let Some(integer) = integer else {
-            return Err(InterpreterError::TypeError {
-                expected: "process exit code as an integer or integer string".to_string(),
-                got: value.type_name().to_string(),
-            });
+        let Some(number) = number else {
+            let received = self.node_received_description(value);
+            return Err(self.throw_buffer_node_error(
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                format!("The \"code\" argument must be of type number. Received {received}"),
+            ));
         };
-        i32::try_from(integer)
-            .map(Some)
-            .map_err(|_| InterpreterError::RangeError {
-                message: format!("process exit code {integer} is out of the 32-bit range"),
-            })
+        let bounds = if !is_integer(&number) {
+            "an integer"
+        } else if number.abs() > MAX_SAFE_INTEGER as f64 {
+            ">= -9007199254740991 && <= 9007199254740991"
+        } else {
+            return Ok(Some(number as i64 as i32));
+        };
+        Err(self.throw_buffer_node_error(
+            "RangeError",
+            "ERR_OUT_OF_RANGE",
+            format!(
+                "The value of \"code\" is out of range. It must be {bounds}. Received {}",
+                node_out_of_range_received(number)
+            ),
+        ))
     }
 
     #[allow(dead_code)] // Kept for potential integer-only operations; tested below

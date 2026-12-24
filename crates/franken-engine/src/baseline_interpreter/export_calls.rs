@@ -38,7 +38,9 @@ impl InterpreterCore {
             };
             let started = self.instructions_executed;
             self.config.instruction_budget = started.saturating_add(call.instruction_budget);
-            let outcome = self.run_export_call(module, &call);
+            let outcome = self
+                .run_export_call(module, &call)
+                .and_then(|outcome| self.flush_open_console_lines().map(|()| outcome));
             calls.finish_call(&ExportReply {
                 instructions: self.instructions_executed.saturating_sub(started),
                 console: self.take_console_output(),
@@ -57,7 +59,8 @@ impl InterpreterCore {
             outcome?;
         }
         self.config.instruction_budget = self.instructions_executed.saturating_add(left_by_load);
-        self.run_event_loop_until_idle_with_module(Some(module))
+        self.run_event_loop_until_idle_with_module(Some(module))?;
+        self.emit_before_exit(module)
     }
 
     fn run_export_call(

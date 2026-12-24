@@ -129,6 +129,7 @@ pub mod packed_taint;
 mod primitive_conversion;
 #[cfg(test)]
 mod process_lifecycle_tests;
+mod process_module;
 mod promise_capability;
 mod prototype_getters;
 mod reflect_invocation;
@@ -8111,6 +8112,8 @@ fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static s
                 Some(("process", "get execArgv"))
             }
             crate::capability::PROCESS_STDIN_CAPABILITY => Some(("process", "get stdin")),
+            "builtin:ProcessGetExitCode" => Some(("process", "get exitCode")),
+            "builtin:ProcessSetExitCode" => Some(("process", "set exitCode")),
             _ => None,
         })
         // Native `Readable.from` kernel read as a static hostcall value (bd-305gi.2).
@@ -21317,6 +21320,9 @@ pub struct InterpreterCore {
     /// Total message bytes in `console_output`, held under
     /// `config.max_console_bytes`.
     console_output_bytes: usize,
+    /// Text of `process.stdout.write` and `process.stderr.write` that no line
+    /// break has ended.
+    open_console_lines: process_module::OpenLines,
     /// `console.group` nesting (bd-9vouw.158): later console output is
     /// indented two spaces per level.
     console_group_depth: usize,

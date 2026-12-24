@@ -1646,6 +1646,7 @@ impl InterpreterCore {
             console_output: Vec::new(),
             dropped_console_entries: 0,
             console_output_bytes: 0,
+            open_console_lines: Default::default(),
             console_group_depth: 0,
             console_counts: BTreeMap::new(),
             console_timers: BTreeMap::new(),
@@ -2647,13 +2648,16 @@ impl InterpreterCore {
         hostcall_result_contract("process_spawn").result_label(&Label::Public, None)
     }
 
-    /// The label of a failure to run one, whose text an unknown provider may
-    /// have taken from anywhere.
+    /// The label of a failure to run one, whose text an unknown provider, or
+    /// a replay journal nobody vouches for, may have taken from anywhere.
     fn child_process_failure_label(&self) -> Label {
-        let provenance = self
-            .process_spawn
-            .as_ref()
-            .map(|provider| provider.exception_provenance());
+        let provenance = self.process_spawn.as_ref().map(|provider| {
+            let provenance = provider.exception_provenance();
+            match &self.host_effect_journal {
+                Some(journal) => provenance.combine(journal.filesystem_exception_provenance()),
+                None => provenance,
+            }
+        });
         match provenance {
             Some(HostIoExceptionProvenance::ProviderInternal) => self.child_process_label(),
             _ => Label::TopSecret,

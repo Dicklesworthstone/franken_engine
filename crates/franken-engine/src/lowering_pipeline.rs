@@ -1272,6 +1272,20 @@ pub(crate) fn lower_ir0_to_ir3_with_hash(
     }
 }
 
+/// Lower the source of one of the engine's own modules (bd-zfara). The static
+/// check refuses a program early; there is no program to refuse here. Without
+/// the code that uses the module, the check can only see that `process` both
+/// reads the environment and writes output, and would refuse all of it. Every
+/// flow it cannot admit waits for the label the data has at the sink, as in a
+/// builtin that is written in Rust.
+pub(crate) fn lower_engine_module_to_ir3_with_hash(
+    ir0: &Ir0Module,
+    context: &LoweringContext,
+) -> Result<(LoweringPipelineOutput, ContentHash), LoweringPipelineError> {
+    debug_assert!(!ir0_has_bounded_import(ir0), "it imports no program file");
+    lower_ir0_to_ir3_unit(ir0, context, false, false, UndeterminedFlows::LeaveAllToRun)
+}
+
 /// What to do with a flow whose data the analysis cannot follow, so that its
 /// label is a guess (bd-pfen7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1281,6 +1295,9 @@ enum UndeterminedFlows {
     /// Record it in [`Ir2FlowProofArtifact::deferred_flows`]. The sink checks
     /// the label the data really has.
     LeaveToRun,
+    /// Record every flow that is not admitted there, also a certain one. Only
+    /// for the engine's own modules.
+    LeaveAllToRun,
 }
 
 /// Crate-private Test262 conformance lowering entrypoint enabling isolated
@@ -16067,8 +16084,16 @@ fn build_ir2_flow_proof_artifact_with_fixpoint(
     undetermined_flows: UndeterminedFlows,
 ) -> Result<Ir2FlowProofArtifact, LoweringPipelineError> {
     let mut artifact = check_ir2_flows(ir2, context, precomputed_fixpoint)?;
-    if undetermined_flows == UndeterminedFlows::LeaveToRun && !artifact.denied_flows.is_empty() {
-        artifact.defer_denied_flows_except(&certainly_denied_flows(ir2, context)?);
+    if !artifact.denied_flows.is_empty() {
+        match undetermined_flows {
+            UndeterminedFlows::Refuse => {}
+            UndeterminedFlows::LeaveToRun => {
+                artifact.defer_denied_flows_except(&certainly_denied_flows(ir2, context)?);
+            }
+            UndeterminedFlows::LeaveAllToRun => {
+                artifact.defer_denied_flows_except(&BTreeSet::new());
+            }
+        }
     }
     let artifact = artifact.finalize();
     if let Some(first_denied) = artifact.denied_flows.first() {

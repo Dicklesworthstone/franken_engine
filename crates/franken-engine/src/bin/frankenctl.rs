@@ -1344,6 +1344,11 @@ struct RunCommandOutput<'a> {
     console_output: Vec<ConsoleEntry>,
     #[serde(default)]
     dropped_console_entries: u64,
+    /// The status that the program ended with, if it set one with
+    /// `process.exit(n)` or `process.exitCode = n`. This command's own exit
+    /// code says how the engine ended the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program_exit_code: Option<i32>,
     /// `--calls`: length and head of the call chain, as in the signed evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     calls: Option<CallChain>,
@@ -1494,6 +1499,8 @@ struct UnsignedExecutionContent {
     console_output: Vec<ConsoleEntry>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     dropped_console_entries: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program_exit_code: Option<i32>,
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -1515,6 +1522,8 @@ struct ReplayableRunReport<Artifact = EvidenceChainArtifact> {
     console_output: Vec<ConsoleEntry>,
     #[serde(default)]
     dropped_console_entries: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program_exit_code: Option<i32>,
     replay_input: RunReplayInput,
     // Older reports still support unauthenticated deterministic re-execution,
     // but authenticated replay requires the complete signed input envelope.
@@ -9716,6 +9725,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         instructions_executed: result.instructions_executed,
         console_output: result.console_output.clone(),
         dropped_console_entries: result.dropped_console_entries,
+        program_exit_code: result.exit_code,
     };
     let replay_input = RunReplayInput {
         source: package.source.clone(),
@@ -9796,6 +9806,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         replay_input_signature,
         console_output: result.console_output.clone(),
         dropped_console_entries: result.dropped_console_entries,
+        program_exit_code: result.exit_code,
         calls: call_session.as_deref().map(CallSession::chain),
         observability_mode: default_capture_observability_mode(),
     };
@@ -10968,6 +10979,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         instructions_executed: result.instructions_executed,
         console_output: result.console_output.clone(),
         dropped_console_entries: result.dropped_console_entries,
+        program_exit_code: result.exit_code,
     };
     let replay_input = RunReplayInput {
         source: package.source.clone(),
@@ -11027,6 +11039,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         instructions_executed: result.instructions_executed,
         console_output: result.console_output.clone(),
         dropped_console_entries: result.dropped_console_entries,
+        program_exit_code: result.exit_code,
         replay_input,
         replay_input_signature: Some(replay_input_signature),
         lane: result.lane.to_string(),
@@ -16498,6 +16511,7 @@ fn validate_authenticated_sandbox_shape(raw: &serde_json::Value) -> Result<(), S
     let shadow_execution = present(&[
         "/console_output",
         "/dropped_console_entries",
+        "/program_exit_code",
         "/execution_value",
         "/instructions_executed",
         "/execution",
@@ -16977,6 +16991,7 @@ fn replay_run_report(
         instructions_executed: report.instructions_executed,
         console_output: report.console_output.clone(),
         dropped_console_entries: report.dropped_console_entries,
+        program_exit_code: report.program_exit_code,
     };
     let mut divergences = Vec::new();
     if report.extension_id != input.extension_id {
@@ -17031,6 +17046,7 @@ fn replay_run_report(
         instructions_executed: replayed.instructions_executed,
         console_output: replayed.console_output.clone(),
         dropped_console_entries: replayed.dropped_console_entries,
+        program_exit_code: replayed.exit_code,
     };
     let ir3_hash_match = input.ir3_hash == replayed.ir4_witness.executed_ir3_hash.to_hex();
     let unsigned_execution_content_match = input.unsigned_execution_content == actual_unsigned;

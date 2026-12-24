@@ -838,3 +838,155 @@ fn environment_values_and_presence_cannot_flow_to_console_bd_omckp() {
     assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
     assert_eq!(interpreter.get_register_label(1).unwrap(), &Label::Secret);
 }
+
+/// `require('process')` hands out one object, and every member keeps the grant
+/// and the sink of its direct form (bd-zfara). Each row says which grants the
+/// program has besides those of `package`, what it prints, where it is refused
+/// and how often it read the host's environment.
+#[test]
+fn the_process_module_checks_each_member_where_it_is_used_bd_zfara() {
+    type Row = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        Option<&'static str>,
+        usize,
+    );
+    let rows: [Row; 13] = [
+        // Nothing is asked for when the module is loaded.
+        (
+            "console.log(p.env.NODE_ENV === undefined, 'CI' in p.env); p.env.PRIVATE_KEY;",
+            &["module_load"],
+            &["true false"],
+            Some("env_read"),
+            0,
+        ),
+        (
+            "p.env.PRIVATE_KEY = 'mine'; console.log(p.env.PRIVATE_KEY);",
+            &["module_load"],
+            &["mine"],
+            None,
+            0,
+        ),
+        // The callback of a write reads no clock, so it needs no timer grant.
+        (
+            "p.stdout.write('a\\n'); p.stdout.write('b\\n', () => console.log('c'));",
+            &["module_load"],
+            &["a", "b", "c"],
+            None,
+            0,
+        ),
+        (
+            "console.log(p.platform, typeof p.kill, typeof p.binding, typeof p.pid);",
+            &["module_load"],
+            &["linux undefined undefined undefined"],
+            None,
+            0,
+        ),
+        // A value of the host is Secret and stops at every way out.
+        (
+            "p.stdout.write('first\\n'); p.stdout.write(p.env.PRIVATE_KEY);",
+            &["module_load", "env_read"],
+            &["first"],
+            Some("console:write_stdout:confidentiality"),
+            1,
+        ),
+        (
+            "p.stderr.write(`${p.env.PRIVATE_KEY}\\n`);",
+            &["module_load", "env_read"],
+            &[],
+            Some("console:write_stderr:confidentiality"),
+            1,
+        ),
+        (
+            "console.log(p.env.PRIVATE_KEY);",
+            &["module_load", "env_read"],
+            &[],
+            Some("console:log:confidentiality"),
+            1,
+        ),
+        (
+            "p.exitCode = p.env.PRIVATE_KEY.length;",
+            &["module_load", "env_read"],
+            &[],
+            Some("process:exit:confidentiality"),
+            1,
+        ),
+        (
+            "p.exit(p.env.PRIVATE_KEY.length);",
+            &["module_load", "env_read"],
+            &[],
+            Some("builtin:ProcessExit:confidentiality"),
+            1,
+        ),
+        // So does anything that depends on it.
+        (
+            "if (p.env.PRIVATE_KEY.length === 23) p.stdout.write('yes\\n');",
+            &["module_load", "env_read"],
+            &[],
+            Some("console:write_stdout:confidentiality"),
+            1,
+        ),
+        (
+            "p.on('exit', () => console.log('ends')); if (p.env.PRIVATE_KEY) p.exit(0);",
+            &["module_load", "env_read"],
+            &[],
+            Some("builtin:ProcessExit:confidentiality"),
+            1,
+        ),
+        (
+            "p.env.COPY = p.env.PRIVATE_KEY; p.stdout.write(p.env.COPY);",
+            &["module_load", "env_read"],
+            &[],
+            Some("console:write_stdout:confidentiality"),
+            1,
+        ),
+        // The host is asked for one name at a time, never for the list.
+        (
+            "for (const list of [Object.keys, (env) => ({ ...env }), (env) => { for (const k in env); }]) { \
+             try { list(p.env); } catch (e) { console.log(e.code); } }",
+            &["module_load", "env_read"],
+            &[
+                "ERR_ACCESS_DENIED",
+                "ERR_ACCESS_DENIED",
+                "ERR_ACCESS_DENIED",
+            ],
+            None,
+            0,
+        ),
+    ];
+    for (body, grants, printed, refused, reads) in rows {
+        let provider = CountedProvider::snapshot();
+        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+            commonjs_entry: true,
+            ..OrchestratorConfig::default()
+        });
+        orchestrator.set_host_io(
+            provider.clone(),
+            Some(Arc::new(InMemoryHostIoTranscript::recording())),
+        );
+        let mut package = package(&format!("const p = require('process'); {body}"), false);
+        package
+            .capabilities
+            .extend(grants.iter().map(ToString::to_string));
+        let (console, refusal) = match orchestrator.execute(&package) {
+            Ok(result) => (result.console_output, None),
+            Err(error) => {
+                let OrchestratorError::Interpreter(InterpreterError::CapabilityDenied {
+                    capability,
+                }) = error.primary_error()
+                else {
+                    panic!("{body}: {error:?}")
+                };
+                (
+                    orchestrator.last_failed_console_output(),
+                    Some(capability.clone()),
+                )
+            }
+        };
+        let lines: Vec<_> = console.iter().map(|entry| entry.message.as_str()).collect();
+        assert_eq!(lines, printed, "{body}");
+        assert_eq!(refusal.as_deref(), refused, "{body}");
+        assert_eq!(provider.calls.load(Ordering::Relaxed), reads, "{body}");
+    }
+}

@@ -344,6 +344,323 @@ console.log('sync');
     );
 }
 
+/// `require('process')` member by member (bd-zfara). The lines are Node
+/// v26.15.1's, standard error included.
+const PROCESS_MODULE_ROWS: [(&str, &str, &[&str]); 17] = [
+    (
+        "fixed values",
+        r#"const p = require('node:process');
+console.log(p.platform === process.platform, p.arch === process.arch);
+console.log(p.version === process.version, p.versions.node === process.versions.node);
+console.log(p.release.name, p.title, Object.prototype.toString.call(p));
+try { (function () { 'use strict'; p.platform = 'other'; })(); } catch (e) { console.log(e.name); }"#,
+        &[
+            "true true",
+            "true true",
+            "node node [object process]",
+            "TypeError",
+        ],
+    ),
+    (
+        "output need not end a line",
+        r#"const p = require('process');
+p.stdout.write('a'); p.stdout.write('b\nc'); console.log('d');
+p.stdout.write('\n'); p.stdout.write(''); p.stdout.write('e\n\nf\n'); p.stdout.write('tail');"#,
+        &["ab", "cd", "", "e", "", "f", "tail"],
+    ),
+    (
+        "output from bytes",
+        r#"const p = require('process');
+p.stdout.write(Buffer.from([0xe2, 0x82])); p.stdout.write(Buffer.from([0xac, 10]));
+p.stdout.write(new Uint8Array([104, 105, 10])); p.stdout.write('6869', 'hex'); p.stdout.write('\n');"#,
+        &["€", "hi", "hi"],
+    ),
+    (
+        "output callbacks and wrong chunks",
+        r#"const p = require('process');
+console.log(p.stdout.write('x\n', (e) => console.log('done', e)), p.stdout.fd, p.stdout.isTTY, p.stdout.columns);
+for (const chunk of [5, null, undefined, {}]) {
+  try { p.stdout.write(chunk); } catch (e) { console.log(e.name, e.code, e.message); }
+}"#,
+        &[
+            "x",
+            "true 1 undefined undefined",
+            "TypeError ERR_INVALID_ARG_TYPE The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)",
+            "TypeError ERR_STREAM_NULL_VALUES May not write null values to stream",
+            "TypeError ERR_INVALID_ARG_TYPE The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received undefined",
+            "TypeError ERR_INVALID_ARG_TYPE The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of Object",
+            "done null",
+        ],
+    ),
+    (
+        "output after its end",
+        r#"const p = require('process');
+p.stdout.on('error', (e) => p.stderr.write(`${e.code}\n`));
+p.stdout.end('bye\n', () => p.stderr.write('finished\n'));
+p.stderr.write(`${p.stdout.writableEnded} ${p.stdout.write('late\n')}\n`);
+setTimeout(() => p.stdout.write('open again\n'), 5);"#,
+        &[
+            "bye",
+            "true false",
+            "finished",
+            "ERR_STREAM_WRITE_AFTER_END",
+            "open again",
+        ],
+    ),
+    (
+        "assigned environment names",
+        r#"const { env } = require('process');
+env.MY_NAME = 5; console.log(env.MY_NAME, typeof env.MY_NAME, 'MY_NAME' in env, delete env.MY_NAME);
+env.NODE_ENV = 'test'; console.log(env.NODE_ENV, env === require('process').env);
+delete env.NODE_ENV; console.log(env.NODE_ENV, 'NODE_ENV' in env, typeof env.toString);
+try { env.X = Symbol('s'); } catch (e) { console.log(e.name); }
+try { Object.defineProperty(env, 'Y', { value: 'x' }); } catch (e) { console.log(e.code); }"#,
+        &[
+            "5 string true true",
+            "test true",
+            "undefined false function",
+            "TypeError",
+            "ERR_INVALID_OBJECT_DEFINE_PROPERTY",
+        ],
+    ),
+    (
+        "time",
+        r#"const p = require('process');
+const start = p.hrtime(); const [s, n] = p.hrtime(start);
+console.log(s >= 0, n >= 0 && n < 1e9, typeof p.hrtime.bigint(), p.uptime() >= 0);
+try { p.hrtime(5); } catch (e) { console.log(e.code, e.message); }
+try { p.hrtime([1]); } catch (e) { console.log(e.code, e.message); }"#,
+        &[
+            "true true bigint true",
+            "ERR_INVALID_ARG_TYPE The \"time\" argument must be an instance of Array. Received type number (5)",
+            "ERR_OUT_OF_RANGE The value of \"time\" is out of range. It must be 2. Received 1",
+        ],
+    ),
+    (
+        "folder",
+        r#"const p = require('process');
+const path = require('path');
+console.log(p.cwd() === path.resolve(), path.isAbsolute(p.cwd()));"#,
+        &["true true"],
+    ),
+    (
+        "listeners",
+        r#"const p = require('process');
+const note = (...a) => console.log('note', ...a);
+p.on('custom', note).once('custom', () => console.log('once'));
+console.log(p.emit('custom', 1, 2), p.listenerCount('custom'), p.off('custom', note) === p, p.emit('custom'));
+console.log(p instanceof require('events'), p.on === require('events').prototype.on);"#,
+        &["note 1 2", "once", "true 1 true false", "true true"],
+    ),
+    (
+        "exit events",
+        r#"const p = require('process');
+p.on('exit', (code) => { console.log('exit', code); setTimeout(() => console.log('never')); p.stdout.write('last'); });
+Promise.resolve().then(() => console.log('micro'));
+setTimeout(() => console.log('timer'), 1);
+console.log('sync');"#,
+        &["sync", "micro", "timer", "exit 0", "last"],
+    ),
+    (
+        "beforeExit runs again after new work",
+        r#"const p = require('process'); let rounds = 0;
+p.on('beforeExit', (code) => { console.log('before', code, ++rounds); if (rounds < 3) setTimeout(() => console.log('work'), 1); });
+p.on('exit', () => console.log('exit'));"#,
+        &[
+            "before 0 1",
+            "work",
+            "before 0 2",
+            "work",
+            "before 0 3",
+            "exit",
+        ],
+    ),
+    (
+        "warnings",
+        r#"const p = require('process');
+p.on('warning', (w) => console.log('heard', w.name, w.message, w.code));
+p.emitWarning('careful', 'Custom', 'C1'); p.emitWarning(new TypeError('mine')); console.log('first');
+try { p.emitWarning(5); } catch (e) { console.log(e.code); }"#,
+        &[
+            "first",
+            "ERR_INVALID_ARG_TYPE",
+            "(node:1) [C1] Custom: careful",
+            "heard Custom careful C1",
+            "(node:1) TypeError: mine",
+            "heard TypeError mine undefined",
+        ],
+    ),
+    (
+        "a local name that shadows the global",
+        r#"const process = require('node:process');
+const { stdout, nextTick } = process;
+nextTick(() => stdout.write('tick\n')); stdout.write('sync\n');"#,
+        &["sync", "tick"],
+    ),
+    (
+        "one object for every file",
+        r#"const p = require('process'); p.shared = 'yes';
+console.log(require('./lib.js')(), require('./lib.js').same(p));"#,
+        &["yes true"],
+    ),
+    (
+        "an import of the default",
+        r#"import p from 'node:process';
+p.stdout.write(`${typeof p.exit} ${typeof p.nextTick}\n`);"#,
+        &["function function"],
+    ),
+    (
+        "an import of names",
+        r#"import { env, exit, platform, stdout, hrtime, cwd, versions } from 'process';
+import p from 'process';
+stdout.write(`${env === p.env} ${exit === p.exit} ${platform === p.platform} ${hrtime === p.hrtime}\n`);
+stdout.write(`${cwd() === p.cwd()} ${versions === p.versions}\n`);"#,
+        &["true true true true", "true true"],
+    ),
+    (
+        "an import of everything",
+        r#"import * as all from 'process';
+console.log(all.default.env === all.env, typeof all.emitWarning, all.stdout === all.default.stdout);"#,
+        &["true function true"],
+    ),
+];
+
+/// How a program ends through the module: the source, its lines and the exit
+/// code in the report.
+const PROCESS_EXIT_ROWS: [(&str, &str, &[&str], i64); 8] = [
+    (
+        "exit with a code",
+        r#"const p = require('process');
+p.on('exit', (code) => console.log('exit', code)); p.stdout.write('open ');
+p.exit(4); console.log('never');"#,
+        &["open exit 4"],
+        4,
+    ),
+    (
+        "exit with the assigned code",
+        r#"const p = require('process'); p.exitCode = 5;
+setTimeout(() => { p.exit(); console.log('never'); }, 1);"#,
+        &[],
+        5,
+    ),
+    (
+        "an assigned code alone",
+        r#"const p = require('process'); p.exitCode = '3';
+console.log(typeof p.exitCode, p.exitCode);"#,
+        &["number 3"],
+        3,
+    ),
+    (
+        "a listener changes the code",
+        r#"const p = require('process');
+p.on('exit', (code) => { console.log(code); p.exitCode = 7; });"#,
+        &["0"],
+        7,
+    ),
+    (
+        "a listener exits",
+        r#"const p = require('process'); const { exit } = p;
+p.on('exit', () => { console.log('first'); exit(6); }); p.on('exit', () => console.log('never'));"#,
+        &["first"],
+        6,
+    ),
+    (
+        "exit from a callback skips beforeExit",
+        r#"const p = require('process');
+p.on('beforeExit', () => console.log('never')); p.on('exit', (code) => console.log('exit', code));
+p.nextTick(() => p.exit(2));"#,
+        &["exit 2"],
+        2,
+    ),
+    (
+        "beforeExit ends the run",
+        r#"const p = require('process');
+p.on('beforeExit', () => { console.log('before'); p.exit(9); });"#,
+        &["before"],
+        9,
+    ),
+    (
+        "wrong codes",
+        r#"const p = require('process');
+const failure = (use) => { try { use(); return 'accepted'; } catch (e) { return `${e.name} ${e.code} ${e.message}`; } };
+for (const code of [1.5, 'x', '', {}, true, 2 ** 60]) {
+  const assigned = failure(() => { p.exitCode = code; });
+  console.log(assigned, assigned === failure(() => p.exit(code)));
+}
+for (const code of [' 7 ', '0x10', '-2']) { p.exitCode = code; }
+console.log(p.exitCode === undefined);
+p.exit(1);"#,
+        &[
+            "RangeError ERR_OUT_OF_RANGE The value of \"code\" is out of range. It must be an integer. Received 1.5 true",
+            "TypeError ERR_INVALID_ARG_TYPE The \"code\" argument must be of type number. Received type string ('x') true",
+            "TypeError ERR_INVALID_ARG_TYPE The \"code\" argument must be of type number. Received type string ('') true",
+            "TypeError ERR_INVALID_ARG_TYPE The \"code\" argument must be of type number. Received an instance of Object true",
+            "TypeError ERR_INVALID_ARG_TYPE The \"code\" argument must be of type number. Received type boolean (true) true",
+            "RangeError ERR_OUT_OF_RANGE The value of \"code\" is out of range. It must be >= -9007199254740991 && <= 9007199254740991. Received 1_152_921_504_606_847_000 true",
+            "false",
+        ],
+        1,
+    ),
+];
+
+/// Runs `source` beside `lib.js` as `run` takes a file: an ES module when it
+/// starts with an import. Returns the lines and the exit code of the report.
+fn run_process_program(name: &str, source: &str) -> (Vec<String>, Option<i64>) {
+    let root = temp_dir("fe_process_module");
+    fs::write(
+        root.join("lib.js"),
+        "const load = require; const p = load('node:process');\n\
+         module.exports = () => p.shared; module.exports.same = (q) => q === p;\n",
+    )
+    .expect("write lib.js");
+    let entry = root.join(if source.starts_with("import") {
+        "app.mjs"
+    } else {
+        "app.js"
+    });
+    fs::write(&entry, source).expect("write program");
+    let report = root.join("run.json");
+    let output = frankenctl(&[
+        "run",
+        "--input",
+        utf8(&entry),
+        "--extension-id",
+        "process-module",
+        "--out",
+        utf8(&report),
+    ]);
+    let bytes =
+        fs::read(&report).unwrap_or_else(|error| panic!("{name}: {error} {}", stderr_of(&output)));
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("report json");
+    assert!(
+        parsed.get("error").is_none_or(serde_json::Value::is_null),
+        "{name}: {}",
+        stderr_of(&output)
+    );
+    (
+        console_messages(&report),
+        parsed["program_exit_code"].as_i64(),
+    )
+}
+
+#[test]
+fn process_module_members_print_what_node_prints_bd_zfara() {
+    for (name, source, expected) in PROCESS_MODULE_ROWS {
+        let (lines, code) = run_process_program(name, source);
+        assert_eq!(lines, expected, "{name}");
+        assert_eq!(code.unwrap_or(0), 0, "{name}");
+    }
+}
+
+#[test]
+fn process_module_ends_a_run_as_node_does_bd_zfara() {
+    for (name, source, expected, exit_code) in PROCESS_EXIT_ROWS {
+        let (lines, code) = run_process_program(name, source);
+        assert_eq!(lines, expected, "{name}");
+        assert_eq!(code, Some(exit_code), "{name}");
+    }
+}
+
 /// Node 24.22 and 26.15 reject the entire static graph before any module
 /// executes. An ESM import of that same graph remains valid.
 #[test]

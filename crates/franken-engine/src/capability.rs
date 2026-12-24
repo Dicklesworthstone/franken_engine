@@ -417,6 +417,10 @@ pub const UTIL_PROCESS_EXEC_ARGV_CAPABILITY: &str = "builtin:UtilProcessExecArgv
 /// A realm-local readable at EOF. Never consult a descriptor or a host
 /// provider. Like the argument getters, each read checks the live shape grant.
 pub const PROCESS_STDIN_CAPABILITY: &str = "builtin:ProcessStdin";
+/// `process.stdout.write` and `process.stderr.write` of the process module:
+/// console output that need not end a line.
+pub const PROCESS_STDOUT_CAPABILITY: &str = "console:write_stdout";
+pub const PROCESS_STDERR_CAPABILITY: &str = "console:write_stderr";
 
 /// Reads of the environment names in [`ENVIRONMENT_MODE_NAMES`]. With the
 /// `env_read` grant the interpreter runs them as `env:read` and `env:has`:

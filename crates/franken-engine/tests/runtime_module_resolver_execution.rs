@@ -3539,7 +3539,7 @@ import('process').then(ns => console.log(ns.default === proc, ns.nextTick === ne
             .expect("importing nextTick must not require argument or environment access");
         assert_eq!(
             lines(&result),
-            ["true true undefined undefined", "42", "true true"]
+            ["true true object undefined", "42", "true true"]
         );
         assert!(result.host_effect_journal.is_empty());
     }

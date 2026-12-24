@@ -6907,14 +6907,15 @@ impl InterpreterCore {
                 {
                     // A real ArrayBuffer is a shared view and bypasses
                     // valueOf and @@toPrimitive, as Node's Buffer.from does.
-                    let (byte_offset, byte_length, _, _) = self.typed_array_buffer_view_shape(
-                        module,
-                        TypedArrayKind::Uint8,
-                        object_id,
-                        args,
-                    )?;
+                    // Without a length, a view of a resizable buffer follows its size.
+                    let (byte_offset, byte_length, _, bounds) = self
+                        .typed_array_buffer_view_shape(
+                            module,
+                            TypedArrayKind::Uint8,
+                            object_id,
+                            args,
+                        )?;
                     self.observe_scoped_callback_result()?;
-                    let bounds = self.new_view_bounds(object_id, Some(byte_length))?;
                     let view =
                         self.alloc_buffer_view_object(object_id, byte_offset, byte_length)?;
                     self.register_buffer_view(view, bounds)?;
@@ -7155,7 +7156,13 @@ impl InterpreterCore {
         self.buffer_from_result(created)
     }
 
-    pub(super) fn buffer_alloc(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+    /// `Buffer.alloc(size, fill, encoding)`. The fill has the forms
+    /// `buf.fill` takes ([`Self::buffer_fill_pattern`]).
+    pub(super) fn buffer_alloc(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
         let mut label = self.join_arg_range_label(args)?;
         let length = match self.required_buffer_size_arg(args) {
             Ok(length) => length,
@@ -7177,27 +7184,21 @@ impl InterpreterCore {
                 label = label.join(mutation);
             }
         }
-        let pattern = if length == 0 {
+        let pattern = if length == 0 || matches!(fill, None | Some(Value::Undefined)) {
             None
         } else {
-            match fill {
-                None | Some(Value::Undefined) => None,
-                Some(Value::Str(text)) => {
-                    let encoding = self.buffer_encoding(self.builtin_arg(args, 2)?, "utf8")?;
-                    Some(self.decode_buffer_string(&text, &encoding)?)
+            let encoding = match fill {
+                Some(Value::Str(_)) => {
+                    let encoding = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
+                    self.buffer_fill_encoding(encoding)?
                 }
-                Some(fill @ Value::Object(_)) => Some(self.bytes_for_buffer_like(&fill)?),
-                Some(Value::BigInt(_)) => {
-                    return Err(InterpreterError::TypeError {
-                        expected: "Buffer fill value convertible to number".to_string(),
-                        got: "bigint".to_string(),
-                    });
-                }
-                Some(other) => {
-                    self.check_buffer_temporary_bytes(1)?;
-                    Some(vec![Self::typed_array_u8_value(&other)])
-                }
+                _ => "utf8".to_string(),
+            };
+            let pattern = self.buffer_fill_pattern(module, args, 1, &encoding)?;
+            if let Some(observed) = self.pending_hostcall_result_label.as_ref() {
+                label = label.join(observed);
             }
+            Some(pattern)
         };
         let temporary_bytes = pattern.as_ref().map_or(0, Vec::len);
         let view_id = self.alloc_zeroed_buffer(length, temporary_bytes)?;
@@ -8164,6 +8165,9 @@ impl InterpreterCore {
         if name == "write" {
             return self.buffer_write_string(receiver, args);
         }
+        if name == "fill" {
+            return self.buffer_fill(module, receiver, args);
+        }
         let Some((write, format, little_endian)) = BufferNumberFormat::parse(name) else {
             return Err(InterpreterError::TypeError {
                 expected: "Buffer numeric accessor".to_string(),
@@ -8409,6 +8413,201 @@ impl InterpreterCore {
             Ok::<(), InterpreterError>(())
         })??;
         Ok(Value::Int(i64::try_from(written).unwrap_or(i64::MAX)))
+    }
+
+    /// `buf.fill(value[, offset[, end]][, encoding])`: a string, a Buffer
+    /// or another view repeats its bytes over the range; any other value
+    /// stores the one byte it converts to. %TypedArray%.prototype.fill, which
+    /// a Buffer had before, stored NaN (0) for each of the first three.
+    fn buffer_fill(
+        &mut self,
+        module: &Ir3Module,
+        receiver: Value,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let (target_id, view) = self.typed_array_receiver_view(receiver, "fill")?;
+        if view.kind != TypedArrayKind::Uint8 {
+            return Err(InterpreterError::TypeError {
+                expected: "Buffer or Uint8Array receiver for Buffer.prototype.fill".to_string(),
+                got: view.kind.type_name().to_string(),
+            });
+        }
+        let mut offset = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let mut end = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
+        let mut encoding = "utf8".to_string();
+        if matches!(self.builtin_arg(args, 0)?, Some(Value::Str(_))) {
+            let name = if matches!(offset, Value::Undefined | Value::Str(_)) {
+                std::mem::replace(&mut offset, Value::Undefined)
+            } else if matches!(end, Value::Str(_)) {
+                std::mem::replace(&mut end, Value::Undefined)
+            } else {
+                self.builtin_arg(args, 3)?.unwrap_or(Value::Undefined)
+            };
+            encoding = self.buffer_fill_encoding(name)?;
+        }
+        let (offset, end) = if matches!(offset, Value::Undefined) {
+            (0, view.byte_length)
+        } else {
+            let offset = self.buffer_fill_bound("offset", &offset, 9_007_199_254_740_991)?;
+            let end = if matches!(end, Value::Undefined) {
+                view.byte_length
+            } else {
+                self.buffer_fill_bound("end", &end, view.byte_length)?
+            };
+            (offset, end)
+        };
+        if offset >= end {
+            return Ok(Value::Object(target_id));
+        }
+        let pattern = self.buffer_fill_pattern(Some(module), args, 0, &encoding)?;
+        // Converting the value may have resized or detached the buffer.
+        let view = self.typed_array_view_for_object(target_id)?.unwrap_or(view);
+        Self::reject_out_of_bounds_typed_array(&view, "fill")?;
+        let end = end.min(view.byte_length);
+        if offset < end {
+            self.with_array_buffer_bytes_mut(view.buffer, |storage| {
+                let range = view.byte_offset + offset..view.byte_offset + end;
+                let slot = storage
+                    .get_mut(range)
+                    .ok_or_else(|| InterpreterError::RangeError {
+                        message: "Buffer fill exceeds backing storage".to_string(),
+                    })?;
+                for (byte, value) in slot.iter_mut().zip(pattern.iter().cycle()) {
+                    *byte = *value;
+                }
+                Ok::<(), InterpreterError>(())
+            })??;
+        }
+        Ok(Value::Object(target_id))
+    }
+
+    /// The bytes a fill repeats, from the argument at `index`: a string's
+    /// in `encoding` (a zero for an empty one), those a view covers, or the
+    /// one byte any other value converts to. A string or a view without a
+    /// byte to repeat is refused, as in Node.
+    fn buffer_fill_pattern(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+        index: u32,
+        encoding: &str,
+    ) -> Result<Vec<u8>, InterpreterError> {
+        let value = self.builtin_arg(args, index)?.unwrap_or(Value::Undefined);
+        let source_view = match &value {
+            Value::Object(id) => self
+                .heap
+                .get(id.0 as usize)
+                .filter(|object| object.typed_array.is_some() || object.data_view.is_some())
+                .map(|_| *id),
+            _ => None,
+        };
+        let bytes = if let Value::Str(text) = &value {
+            if text.utf16_len() == 0 {
+                vec![0]
+            } else {
+                self.decode_buffer_string(text, encoding)?
+            }
+        } else if let Some(source) = source_view {
+            // The bytes keep the source's label in whatever they fill.
+            let contents = self
+                .object_mutation_labels
+                .get(&source)
+                .cloned()
+                .unwrap_or(Label::Public)
+                .join(&self.binary_storage_label(source));
+            if contents != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(contents))?;
+            }
+            self.crypto_binary_view_bytes_with_mode(&value, false)?
+        } else {
+            let number = self
+                .builtin_number_arg_in(module, args, index)?
+                .unwrap_or(Value::Undefined);
+            self.check_buffer_temporary_bytes(1)?;
+            vec![Self::typed_array_u8_value(&number)]
+        };
+        if bytes.is_empty() {
+            let inspected = self.inspect_with_depth(None, &value, 0)?;
+            let received = if inspected.chars().count() > 128 {
+                format!("{}...", inspected.chars().take(128).collect::<String>())
+            } else {
+                inspected
+            };
+            return Err(self.throw_buffer_node_error(
+                "TypeError",
+                "ERR_INVALID_ARG_VALUE",
+                format!("The argument 'value' is invalid. Received {received}"),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// The lowercase name of a fill's encoding argument; undefined, null
+    /// and an empty name are utf8. Checked before the range and the value.
+    fn buffer_fill_encoding(&mut self, encoding: Value) -> Result<String, InterpreterError> {
+        let name = match encoding {
+            Value::Undefined | Value::Null => String::new(),
+            Value::Str(name) => name.to_string(),
+            other => {
+                let received = self.node_received_description(&other);
+                return Err(self.throw_buffer_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    format!(
+                        "The \"encoding\" argument must be of type string. Received {received}"
+                    ),
+                ));
+            }
+        };
+        if name.is_empty() {
+            return Ok("utf8".to_string());
+        }
+        let encoding = name.to_ascii_lowercase();
+        match self.decode_buffer_string(&JsString::from(""), &encoding) {
+            Ok(_) => Ok(encoding),
+            Err(InterpreterError::TypeError { .. }) => Err(self.throw_buffer_node_error(
+                "TypeError",
+                "ERR_UNKNOWN_ENCODING",
+                format!("Unknown encoding: {name}"),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The `offset` or `end` of a fill: an integer from 0 to `maximum`.
+    fn buffer_fill_bound(
+        &mut self,
+        name: &str,
+        value: &Value,
+        maximum: usize,
+    ) -> Result<usize, InterpreterError> {
+        let number = match value {
+            Value::Int(number) => *number as f64,
+            Value::Float(number) => number.inner(),
+            other => {
+                let received = self.node_received_description(other);
+                return Err(self.throw_buffer_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    format!("The \"{name}\" argument must be of type number. Received {received}"),
+                ));
+            }
+        };
+        let wanted = if !number.is_finite() || number.fract() != 0.0 {
+            "an integer".to_string()
+        } else if number < 0.0 || number > maximum as f64 {
+            format!(">= 0 && <= {maximum}")
+        } else {
+            return Ok(number as usize);
+        };
+        Err(self.throw_buffer_node_error(
+            "RangeError",
+            "ERR_OUT_OF_RANGE",
+            format!(
+                "The value of \"{name}\" is out of range. It must be {wanted}. Received {}",
+                node_out_of_range_received(number)
+            ),
+        ))
     }
 
     pub(super) fn buffer_copy(

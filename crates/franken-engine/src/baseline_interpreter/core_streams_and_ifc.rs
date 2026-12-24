@@ -8084,7 +8084,7 @@ impl InterpreterCore {
                     .module_specifier
                     .0
                     .as_deref()
-                    .is_some_and(|name| name.starts_with("write")))
+                    .is_some_and(|name| name.starts_with("write") || name == "fill"))
             || (builtin.kind == Kind::TypedArrayMethod
                 && matches!(
                     builtin.module_specifier.0.as_deref(),

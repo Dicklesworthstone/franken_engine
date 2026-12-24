@@ -3126,9 +3126,13 @@ impl InterpreterCore {
 
     fn inspect_buffer(&self, view: &TypedArrayView) -> Result<String, InterpreterError> {
         let bytes = self.typed_array_view_bytes(view)?;
-        let mut out = String::from("<Buffer");
-        for byte in bytes.iter().take(INSPECT_MAX_BUFFER_BYTES) {
-            out.push_str(&format!(" {byte:02x}"));
+        // An empty one keeps the space: `<Buffer >`.
+        let mut out = String::from("<Buffer ");
+        for (index, byte) in bytes.iter().take(INSPECT_MAX_BUFFER_BYTES).enumerate() {
+            if index > 0 {
+                out.push(' ');
+            }
+            out.push_str(&format!("{byte:02x}"));
         }
         if bytes.len() > INSPECT_MAX_BUFFER_BYTES {
             let remaining = bytes.len() - INSPECT_MAX_BUFFER_BYTES;

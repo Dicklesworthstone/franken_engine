@@ -8871,11 +8871,12 @@ const DATA_VIEW_METHODS: [&str; 14] = [
 
 /// `Buffer.prototype` methods served by
 /// [`BuiltinFunctionKind::BufferNumericMethod`] (bd-9vouw.437): `write`,
-/// and the numeric accessors the dedicated kinds do not serve: 8- and 16-bit
+/// `fill`, and the numeric accessors the dedicated kinds do not serve: 8- and 16-bit
 /// signed, variable width (`readIntLE(offset, byteLength)`), float, double
 /// and 64-bit BigInt, and the lowercase `Uint` aliases Node also defines.
 const BUFFER_NUMERIC_METHODS: &[&str] = &[
     "write",
+    "fill",
     "readInt8",
     "writeInt8",
     "readUint8",

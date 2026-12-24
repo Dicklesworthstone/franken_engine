@@ -6,10 +6,14 @@
 //! "expected function, got undefined". Binary protocol code uses them all.
 //! Expected lines are Node v22.2.0's for the same program, values, return
 //! offsets and Node's error codes and messages included.
+//!
+//! `buf.fill` with a string or bytes went to %TypedArray%.prototype.fill and
+//! wrote zeros without a word; its rows are the last ones.
 
 use std::process::Command;
 
 const PROGRAM: &str = r#"import { Buffer } from 'node:buffer';
+import { inspect } from 'node:util';
 const out = [];
 const t = (name, f) => {
   try { out.push(name + ' = ' + f()); } catch (e) { out.push(name + ' ! ' + e.name + ' ' + (e.code || '') + ' ' + e.message); }
@@ -54,6 +58,34 @@ t('write partial utf8', () => [Buffer.alloc(2).write('€'), Buffer.alloc(4).wri
 t('write ucs2', () => { const u = Buffer.alloc(3); return [u.write('ab', 'ucs2'), u[0], u[1], u[2]].join(); });
 t('write base64', () => { const u = Buffer.alloc(4); return [u.write('aGk=', 'base64'), u.toString('latin1', 0, 2)].join(); });
 t('write return chain', () => { const c = Buffer.alloc(8); let o = c.writeInt8(1, 0); o = c.writeInt16BE(2, o); o = c.writeFloatLE(3, o); return [o, c.readInt8(0), c.readInt16BE(1), c.readFloatLE(3)].join(); });
+const full = () => Buffer.alloc(6, 0xff);
+const hex = (buffer) => buffer.toString('hex');
+t('fill text', () => [full().fill('ab'), full().fill('ab', 1), full().fill('ab', 1, 4), full().fill('')].map(hex).join());
+t('fill encodings', () => [full().fill('6162', 'hex'), full().fill('6162', 1, 'hex'), full().fill('6162', 1, 5, 'hex'), full().fill('YWI=', 'base64'), full().fill('é'), full().fill('é', 'LATIN1'), full().fill('é', 'utf16le'), full().fill('x', 0, 2, null)].map(hex).join());
+t('fill bytes', () => [full().fill(Buffer.from('xyz')), full().fill(new Uint8Array([1, 2])), full().fill(new Uint16Array([0x0102])), full().fill(new DataView(new ArrayBuffer(2)), 2), full().fill(new ArrayBuffer(2))].map(hex).join());
+t('fill itself', () => { const own = Buffer.from('abcd'); return hex(own.fill(own.subarray(1, 3))); });
+t('fill numbers', () => [full().fill(65), full().fill(321, 2, 3), full().fill(-1.5), full().fill(true), full().fill(null), full().fill(), full().fill({ valueOf() { return 66; } }), full().fill([7]), full().fill(1, undefined, 2)].map(hex).join());
+t('fill nothing', () => [full().fill('x', 4, 2), full().fill('x', 9), Buffer.alloc(0).fill('zz', 'hex')].map(hex).join());
+t('fill returns', () => { const same = full(); return same.fill(1) === same; });
+t('fill on bytes', () => [Buffer.prototype.fill.call(new Uint8Array(3), 'ab').join(), new Uint8Array(3).fill('7').join(), Buffer.prototype.fill === Uint8Array.prototype.fill].join(' '));
+t('fill resized', () => { const store = new ArrayBuffer(6, { maxByteLength: 6 }); const view = Buffer.from(store); view.fill({ valueOf() { store.resize(2); return 5; } }); return hex(Buffer.from(store)); });
+t('from resizable', () => { const store = new ArrayBuffer(6, { maxByteLength: 8 }); const views = [Buffer.from(store), Buffer.from(store, 2), Buffer.from(store, 0, 4)]; const sizes = () => views.map((view) => view.length).join(); const seen = []; for (const size of [8, 3, 1]) { store.resize(size); seen.push(sizes()); } return seen.join(' '); });
+t('print', () => inspect([Buffer.alloc(0), Buffer.from('a')]));
+t('err fill hex', () => full().fill('zz', 'hex'));
+t('err fill empty', () => full().fill(Buffer.alloc(0)));
+t('err fill encoding', () => full().fill('x', 9, 'nope'));
+t('err fill encoding text', () => full().fill('x', '1'));
+t('err fill encoding type', () => full().fill('x', 0, 2, 5));
+t('err fill offset', () => full().fill('x', -1));
+t('err fill offset part', () => full().fill('x', 1.5));
+t('err fill offset type', () => full().fill(1, '1'));
+t('err fill end', () => full().fill('x', 0, 7));
+t('err fill end type', () => full().fill(1, 0, null));
+t('fill refused', () => { const kept = full(); try { kept.fill('zz', 0, 6, 'hex'); } catch { return hex(kept); } });
+t('alloc fill', () => [Buffer.alloc(5, 'ab'), Buffer.alloc(5, '6162', 'hex'), Buffer.alloc(3, new Uint16Array([0x0102])), Buffer.alloc(3, ''), Buffer.alloc(3, { valueOf() { return 66; } }), Buffer.alloc(0, 'ab', 'nope')].map(hex).join());
+t('err alloc hex', () => Buffer.alloc(3, 'zz', 'hex'));
+t('err alloc empty', () => Buffer.alloc(3, Buffer.alloc(0)));
+t('err alloc encoding', () => Buffer.alloc(3, 'ab', 'nope'));
 console.log(out.join('\n'));
 "#;
 
@@ -96,6 +128,33 @@ const EXPECTED: &[&str] = &[
     "write ucs2 = 2,97,0,0",
     "write base64 = 2,hi",
     "write return chain = 7,1,2,3",
+    // `fill` and the fill of `Buffer.alloc`: observed on Node v26.15.1.
+    "fill text = 616261626162,ff6162616261,ff616261ffff,000000000000",
+    "fill encodings = 616261626162,ff6162616261,ff61626162ff,616261626162,c3a9c3a9c3a9,e9e9e9e9e9e9,e900e900e900,7878ffffffff",
+    "fill bytes = 78797a78797a,010201020102,020102010201,ffff00000000,000000000000",
+    "fill itself = 62636263",
+    "fill numbers = 414141414141,ffff41ffffff,ffffffffffff,010101010101,000000000000,000000000000,424242424242,070707070707,010101010101",
+    "fill nothing = ffffffffffff,ffffffffffff,",
+    "fill returns = true",
+    "fill on bytes = 97,98,97 7,7,7 false",
+    "fill resized = 0505",
+    "from resizable = 8,6,4 3,1,0 1,0,0",
+    "print = [ <Buffer >, <Buffer 61> ]",
+    "err fill hex ! TypeError ERR_INVALID_ARG_VALUE The argument 'value' is invalid. Received 'zz'",
+    "err fill empty ! TypeError ERR_INVALID_ARG_VALUE The argument 'value' is invalid. Received <Buffer >",
+    "err fill encoding ! TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope",
+    "err fill encoding text ! TypeError ERR_UNKNOWN_ENCODING Unknown encoding: 1",
+    "err fill encoding type ! TypeError ERR_INVALID_ARG_TYPE The \"encoding\" argument must be of type string. Received type number (5)",
+    "err fill offset ! RangeError ERR_OUT_OF_RANGE The value of \"offset\" is out of range. It must be >= 0 && <= 9007199254740991. Received -1",
+    "err fill offset part ! RangeError ERR_OUT_OF_RANGE The value of \"offset\" is out of range. It must be an integer. Received 1.5",
+    "err fill offset type ! TypeError ERR_INVALID_ARG_TYPE The \"offset\" argument must be of type number. Received type string ('1')",
+    "err fill end ! RangeError ERR_OUT_OF_RANGE The value of \"end\" is out of range. It must be >= 0 && <= 6. Received 7",
+    "err fill end type ! TypeError ERR_INVALID_ARG_TYPE The \"end\" argument must be of type number. Received null",
+    "fill refused = ffffffffffff",
+    "alloc fill = 6162616261,6162616261,020102,000000,424242,",
+    "err alloc hex ! TypeError ERR_INVALID_ARG_VALUE The argument 'value' is invalid. Received 'zz'",
+    "err alloc empty ! TypeError ERR_INVALID_ARG_VALUE The argument 'value' is invalid. Received <Buffer >",
+    "err alloc encoding ! TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope",
 ];
 
 #[test]

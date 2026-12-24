@@ -13401,7 +13401,7 @@ impl InterpreterCore {
                 Ok(Value::Object(view_id))
             }
             "builtin:BufferFrom" => self.buffer_from(module, args),
-            "builtin:BufferAlloc" | "builtin:BufferAllocUnsafe" => self.buffer_alloc(args),
+            "builtin:BufferAlloc" | "builtin:BufferAllocUnsafe" => self.buffer_alloc(module, args),
             "builtin:BufferByteLength" => self.buffer_byte_length(args),
             "builtin:BufferConcat" => self.buffer_concat(args),
             "builtin:BufferCompare" => self.buffer_static_compare(args),

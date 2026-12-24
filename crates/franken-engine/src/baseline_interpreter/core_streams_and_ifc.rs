@@ -9624,7 +9624,7 @@ impl InterpreterCore {
                 } else {
                     format!("Trace: {message}")
                 };
-                let frames = self.format_stack_trace();
+                let frames = self.format_stack_trace()?;
                 if !frames.is_empty() {
                     text.push('\n');
                     text.push_str(&frames);
@@ -10752,7 +10752,8 @@ impl InterpreterCore {
                         // This projection follows ordinary object values;
                         // callable and exotic internals keep their IFC rules.
                         | HostObjectSlots::CallableIdentity(_)
-                        | HostObjectSlots::ExoticIdentity(_) => {}
+                        | HostObjectSlots::ExoticIdentity(_)
+                        | HostObjectSlots::CallSites(_) => {}
                     }
                 }
                 if let Some(prototype) = object.prototype {

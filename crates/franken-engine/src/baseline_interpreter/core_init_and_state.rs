@@ -1454,6 +1454,7 @@ impl InterpreterCore {
             prototype_owner_ids: std::cell::RefCell::new(Vec::new()),
             lexical_super_functions: std::cell::RefCell::new(Vec::new()),
             builtin_function_backings: false,
+            stack_hook_running: false,
             virtual_property_deletions: false,
             builtin_prototypes: SeedTrackedField::new(BTreeMap::new()),
             builtin_prototype_ids: BuiltinPrototypeFilter::default(),

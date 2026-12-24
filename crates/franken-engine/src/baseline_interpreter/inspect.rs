@@ -2625,7 +2625,11 @@ impl InterpreterCore {
     }
 
     /// `fn.name` without running guest code.
-    fn inspect_function_name(&self, module: Option<&Ir3Module>, value: &Value) -> String {
+    pub(super) fn inspect_function_name(
+        &self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+    ) -> String {
         match value {
             Value::BuiltinFunction(builtin) => match builtin.kind {
                 BuiltinFunctionKind::BoundFunction => {
@@ -2783,7 +2787,7 @@ impl InterpreterCore {
     }
 
     /// The value and label of an exception that is handled here.
-    fn take_thrown_value(&mut self, text: String) -> (Value, Label) {
+    pub(super) fn take_thrown_value(&mut self, text: String) -> (Value, Label) {
         if let Some(thrown) = self.take_pending_exception_slot() {
             return thrown;
         }
@@ -3297,6 +3301,10 @@ impl InterpreterCore {
             braces = ("{".to_string(), "}");
             body = Body::Plain;
         } else if self.inspect_is_error(id) {
+            let thrown = self.run_shown_stack_hook(state.module, id)?;
+            let stack = self.shown_stack(id);
+            let shown = stack.map_or(Label::Public, |(_, label)| label);
+            self.observe_shown(thrown.join(&shown))?;
             let text = self.inspect_error(state, id, constructor.as_deref(), &tag, &mut properties);
             if properties.is_empty() {
                 return Ok(text);
@@ -3698,8 +3706,8 @@ impl InterpreterCore {
             None | Some(Value::Undefined) => String::new(),
             Some(value) => self.value_to_string(&value),
         };
-        let mut stack = match read("stack") {
-            Some(Value::Str(stack)) if !stack.is_empty() => stack.to_string(),
+        let mut stack = match self.shown_stack(id) {
+            Some((Value::Str(stack), _)) if !stack.is_empty() => stack.to_string(),
             _ if message.is_empty() => name.clone(),
             _ => format!("{name}: {message}"),
         };
@@ -3768,8 +3776,8 @@ impl InterpreterCore {
                 let frames_at = search_from + offset + 1;
                 let cause_stack = match read("cause") {
                     Some(Value::Object(cause)) if self.inspect_is_error(cause) => {
-                        match self.chain_data_property(cause, "stack") {
-                            Some(Value::Str(text)) => Some(text.to_string()),
+                        match self.shown_stack(cause) {
+                            Some((Value::Str(text), _)) => Some(text.to_string()),
                             _ => None,
                         }
                     }

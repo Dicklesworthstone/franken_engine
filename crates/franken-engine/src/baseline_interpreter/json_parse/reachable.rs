@@ -525,7 +525,8 @@ impl InterpreterCore {
                 | HostObjectSlots::FsEntryKind(_)
                 | HostObjectSlots::TimerHandle(_)
                 | HostObjectSlots::CallableIdentity(_)
-                | HostObjectSlots::ExoticIdentity(_) => {}
+                | HostObjectSlots::ExoticIdentity(_)
+                | HostObjectSlots::CallSites(_) => {}
             }
         }
         if let Some(url) = self.url_objects.get(&object) {

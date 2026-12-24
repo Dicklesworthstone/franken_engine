@@ -772,8 +772,10 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
             BuiltinUse::Stores(0)
         }
         K::ArraySplice => BuiltinUse::Stores(2),
-        // `stack` keeps the label of the text.
-        K::ErrorCaptureStackTrace => BuiltinUse::Stores(1),
+        // `stack` keeps the label of the text. The second argument selects
+        // the frames.
+        K::ErrorCaptureStackTrace => BuiltinUse::Stores(2),
+        K::ErrorStackSetter => BuiltinUse::Stores(0),
         K::ArrayCopyWithin => BuiltinUse::Stores(3),
         K::ArrayFill => BuiltinUse::Except(0),
         K::MapDelete | K::SetAdd | K::SetDelete => BuiltinUse::Stores(1),
@@ -1015,6 +1017,8 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::BufferToJson
         | K::CryptoCopy
         | K::KeyObjectMethod
+        | K::ErrorStackGetter
+        | K::CallSiteMethod
         | K::MathAbs
         | K::MathCeil
         | K::MathFloor
@@ -1895,6 +1899,14 @@ impl InterpreterCore {
             || (self.pending_hostcall_result_label.is_none() && !self.may_have_labeled_operands())
         {
             return Ok(());
+        }
+        // The first read of an error's `stack` settles whether the program's
+        // hook runs for this error, and a later read shows it.
+        if let Value::BuiltinFunction(builtin) = entered
+            && builtin.kind == BuiltinFunctionKind::ErrorStackGetter
+            && !self.error_stack_is_settled(builtin)
+        {
+            return self.raise_for_operands(module, false);
         }
         // Neither is guest code. A native iterator moves on, which only shows
         // when the program had it before: then it returned itself first.

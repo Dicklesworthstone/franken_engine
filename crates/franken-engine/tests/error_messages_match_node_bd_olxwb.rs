@@ -211,3 +211,9 @@ fn protocols_that_are_not_kept() {
 fn methods_on_a_receiver_of_another_kind() {
     check("receivers");
 }
+
+/// `depd`, which express uses, and other packages find their caller this way.
+#[test]
+fn stacks_and_the_hook_that_makes_them() {
+    check("stacks");
+}

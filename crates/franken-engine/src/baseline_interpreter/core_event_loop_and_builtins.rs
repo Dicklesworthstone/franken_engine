@@ -16311,7 +16311,8 @@ impl InterpreterCore {
                         // Recovering identity does not inspect captured
                         // environments or an exotic object's runtime state.
                         | HostObjectSlots::CallableIdentity(_)
-                        | HostObjectSlots::ExoticIdentity(_) => {}
+                        | HostObjectSlots::ExoticIdentity(_)
+                        | HostObjectSlots::CallSites(_) => {}
                     }
                 }
             }

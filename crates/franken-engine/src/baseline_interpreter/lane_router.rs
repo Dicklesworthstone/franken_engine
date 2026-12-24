@@ -76,13 +76,15 @@ impl InterpreterCore {
     /// label of that knowledge. An uncaught Error object says it itself: the
     /// first frame of its `stack`, also when a promise carried it here.
     pub(super) fn failure_place(&self, error: &InterpreterError) -> Option<(String, Label)> {
+        let mut shown = Label::Public;
         let place = if matches!(error, InterpreterError::UncaughtException { .. }) {
             let Some(Value::Object(id)) = &self.pending_exception else {
                 return None;
             };
-            let Some(Value::Str(stack)) = self.chain_data_property(*id, "stack") else {
+            let Some((Value::Str(stack), label)) = self.shown_stack(*id) else {
                 return None;
             };
+            shown = label;
             let stack = stack.to_string();
             let frame = stack
                 .lines()
@@ -97,19 +99,32 @@ impl InterpreterCore {
         // A capability denial prints engine constants, but where it happened
         // can depend on what the program read.
         let label = self.failure_text_label(error).join(&self.run_label);
-        Some((place, label))
+        Some((place, label.join(&shown)))
     }
 
     /// The active frame, when its position is known.
     pub(super) fn innermost_frame(&self) -> Option<String> {
-        let (frames, _) = self.capture_stack_frames(&StackTraceConfig {
-            max_frames: 1,
+        self.capture_stack_frames(&StackTraceConfig {
             include_async_frames: false,
-        });
-        frames
-            .first()
-            .filter(|frame| frame.line_number > 0)
-            .map(StackFrameInfo::format)
+            ..StackTraceConfig::first(1)
+        })
+        .first()
+        .filter(|frame| frame.line_number > 0)
+        .map(StackFrameInfo::format)
+    }
+}
+
+/// Frames taken so far, newest first.
+struct StackWalk<'a> {
+    config: &'a StackTraceConfig,
+    /// The function that everything up to it is left out for has not come yet.
+    waiting: bool,
+    frames: Vec<StackFrameInfo>,
+}
+
+impl StackWalk<'_> {
+    fn is_full(&self) -> bool {
+        self.frames.len() >= self.config.max_frames
     }
 }
 
@@ -2753,23 +2768,59 @@ impl ExecutionEngine for V8Lane {
 // Stack trace formatting (bd-2fx18)
 // ---------------------------------------------------------------------------
 
-/// Stack trace formatting configuration.
+/// Which frames of the present call stack to take.
 #[derive(Debug, Clone)]
 pub(super) struct StackTraceConfig {
-    /// Maximum number of frames to include before truncation.
-    max_frames: usize,
+    pub(super) max_frames: usize,
     /// Whether to include async frame boundaries.
-    include_async_frames: bool,
+    pub(super) include_async_frames: bool,
+    /// Also find out of which class a method's receiver was.
+    pub(super) with_receivers: bool,
+    /// Leave out the newest call of this function and all it led to.
+    pub(super) below: Option<StackFunction>,
 }
 
-impl Default for StackTraceConfig {
-    fn default() -> Self {
+impl StackTraceConfig {
+    pub(super) fn first(max_frames: usize) -> Self {
         Self {
-            max_frames: 50,
+            max_frames,
             include_async_frames: true,
+            with_receivers: false,
+            below: None,
         }
     }
 }
+
+/// A function as a frame knows it: its place in the function table of its
+/// program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StackFunction {
+    program: IrHeader,
+    index: u32,
+}
+
+impl StackFunction {
+    pub(super) fn new(program: &Ir3Module, index: u32) -> Self {
+        Self {
+            program: program.header.clone(),
+            index,
+        }
+    }
+
+    fn runs_in(
+        &self,
+        segment: &StackSegmentView<'_>,
+        activation: Option<&SuspendedCallFrame>,
+    ) -> bool {
+        activation.and_then(|frame| frame.function_index) == Some(self.index)
+            && segment
+                .module
+                .is_some_and(|module| module.header == self.program)
+    }
+}
+
+/// How a stack prints a function without a name.
+const ANONYMOUS: &str = "<anonymous>";
 
 /// Information about a single stack frame for formatting.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2784,6 +2835,11 @@ pub(super) struct StackFrameInfo {
     column_number: u32,
     /// Whether this frame represents an async boundary.
     is_async_boundary: bool,
+    /// Whether the function was called by `new` or `super`.
+    constructs: bool,
+    /// The receiver's class, if that was asked for and the function is one of
+    /// its methods.
+    type_name: Option<String>,
 }
 
 impl StackFrameInfo {
@@ -2795,6 +2851,8 @@ impl StackFrameInfo {
             line_number: 0,
             column_number: 0,
             is_async_boundary: false,
+            constructs: false,
+            type_name: None,
         }
     }
 
@@ -2811,6 +2869,8 @@ impl StackFrameInfo {
             line_number,
             column_number,
             is_async_boundary: false,
+            constructs: false,
+            type_name: None,
         }
     }
 
@@ -2818,6 +2878,19 @@ impl StackFrameInfo {
     pub(super) fn into_async_boundary(mut self) -> Self {
         self.is_async_boundary = true;
         self
+    }
+
+    /// This frame for `Error.prepareStackTrace`, unless it only marks an
+    /// async boundary.
+    pub(super) fn call_site(&self) -> Option<call_sites::CallSite> {
+        (!self.is_async_boundary).then(|| call_sites::CallSite {
+            function_name: Some(self.function_name.clone()).filter(|name| name != ANONYMOUS),
+            file_name: self.file_name.clone(),
+            line: self.line_number,
+            column: self.column_number,
+            type_name: self.type_name.clone(),
+            is_constructor: self.constructs,
+        })
     }
 
     /// Format this frame in V8 style: "    at funcName (file:line:col)".
@@ -2883,17 +2956,6 @@ impl InterpreterCore {
         });
     }
 
-    /// Capture current call stack and format it as a stack trace string.
-    pub(super) fn format_stack_trace(&self) -> String {
-        self.format_stack_trace_with_config(&StackTraceConfig::default())
-    }
-
-    /// Capture and format call stack with custom configuration.
-    pub(super) fn format_stack_trace_with_config(&self, config: &StackTraceConfig) -> String {
-        let (frames, omitted) = self.capture_stack_frames(config);
-        self.format_captured_frames(&frames, omitted)
-    }
-
     /// Record a suspended caller's stack segment across an isolated
     /// cross-module, inline callback, or generated-function call (bd-9vouw.502).
     pub(super) fn push_suspended_caller_stack_from_snapshot(
@@ -2921,11 +2983,7 @@ impl InterpreterCore {
         let frames = snapshot
             .call_stack
             .iter()
-            .map(|frame| SuspendedCallFrame {
-                function_index: frame.function_index,
-                return_ip: frame.return_ip,
-                is_async: frame.async_function_id.is_some(),
-            })
+            .map(SuspendedCallFrame::of)
             .collect();
         self.suspended_caller_stacks.push(SuspendedStackSegment {
             module_specifier: snapshot.current_module_specifier.clone(),
@@ -2977,113 +3035,109 @@ impl InterpreterCore {
     /// innermost function and report the remaining callers in reverse order.
     /// Isolated cross-program callbacks have their own stack; their synthetic
     /// return trampoline is not a JavaScript caller and must not be printed.
-    pub(super) fn capture_stack_frames(
-        &self,
-        config: &StackTraceConfig,
-    ) -> (Vec<StackFrameInfo>, usize) {
-        let mut frames = Vec::new();
-        let mut omitted = 0;
-
-        let active_module = self.stack_trace_module();
-        let active_frames: Vec<SuspendedCallFrame> = self
-            .call_stack
+    pub(super) fn capture_stack_frames(&self, config: &StackTraceConfig) -> Vec<StackFrameInfo> {
+        let active_frames: Vec<SuspendedCallFrame> =
+            self.call_stack.iter().map(SuspendedCallFrame::of).collect();
+        let active = StackSegmentView {
+            module: self.stack_trace_module(),
+            fallback_specifier: self.current_module_specifier.as_deref(),
+            active_ip: self.ip,
+            call_frames: &active_frames,
+        };
+        let suspended = self
+            .suspended_caller_stacks
             .iter()
-            .map(|frame| SuspendedCallFrame {
-                function_index: frame.function_index,
-                return_ip: frame.return_ip,
-                is_async: frame.async_function_id.is_some(),
-            })
-            .collect();
-        self.append_stack_segment(
+            .rev()
+            .map(|segment| StackSegmentView {
+                module: self.resolve_stack_trace_module(
+                    segment.module_specifier.as_deref(),
+                    segment.generated_artifact,
+                ),
+                fallback_specifier: segment.module_specifier.as_deref(),
+                active_ip: segment.active_ip,
+                call_frames: &segment.frames,
+            });
+        let mut walk = StackWalk {
             config,
-            StackSegmentView {
-                module: active_module,
-                fallback_specifier: self.current_module_specifier.as_deref(),
-                active_ip: self.ip,
-                call_frames: &active_frames,
-            },
-            &mut frames,
-            &mut omitted,
-        );
-
-        for segment in self.suspended_caller_stacks.iter().rev() {
-            let segment_module = self.resolve_stack_trace_module(
-                segment.module_specifier.as_deref(),
-                segment.generated_artifact,
-            );
-            self.append_stack_segment(
-                config,
-                StackSegmentView {
-                    module: segment_module,
-                    fallback_specifier: segment.module_specifier.as_deref(),
-                    active_ip: segment.active_ip,
-                    call_frames: &segment.frames,
-                },
-                &mut frames,
-                &mut omitted,
-            );
+            waiting: config.below.is_some(),
+            frames: Vec::new(),
+        };
+        for segment in std::iter::once(active).chain(suspended) {
+            if walk.is_full() {
+                break;
+            }
+            self.append_stack_segment(&segment, &mut walk);
         }
-
-        (frames, omitted)
+        walk.frames
     }
 
-    fn append_stack_segment(
-        &self,
-        config: &StackTraceConfig,
-        segment: StackSegmentView<'_>,
-        out_frames: &mut Vec<StackFrameInfo>,
-        omitted: &mut usize,
-    ) {
-        let active_name = segment
-            .call_frames
-            .last()
-            .and_then(|frame| self.stack_trace_function_name(segment.module, frame.function_index))
-            .unwrap_or_else(|| "<anonymous>".to_string());
-        if out_frames.len() < config.max_frames {
-            out_frames.push(self.stack_frame_with_program_and_ip(
-                active_name,
-                segment.module,
-                segment.fallback_specifier,
-                segment.active_ip,
-            ));
-        } else {
-            *omitted += 1;
-        }
-
+    fn append_stack_segment(&self, segment: &StackSegmentView<'_>, walk: &mut StackWalk<'_>) {
+        self.append_stack_frame(segment, segment.call_frames.last(), segment.active_ip, walk);
         for (index, call_frame) in segment.call_frames.iter().enumerate().rev() {
+            if walk.is_full() {
+                return;
+            }
             if segment
                 .module
                 .is_some_and(|module| call_frame.return_ip >= module.instructions.len())
             {
                 continue;
             }
-            if config.include_async_frames && call_frame.is_async {
-                if out_frames.len() < config.max_frames {
-                    out_frames
-                        .push(StackFrameInfo::new("<async>".to_string()).into_async_boundary());
-                } else {
-                    *omitted += 1;
-                }
+            if walk.config.include_async_frames && call_frame.is_async && !walk.waiting {
+                walk.frames
+                    .push(StackFrameInfo::new("<async>".to_string()).into_async_boundary());
             }
-            let caller_name = index
+            let caller = index
                 .checked_sub(1)
-                .and_then(|prev| segment.call_frames.get(prev))
-                .and_then(|frame| {
-                    self.stack_trace_function_name(segment.module, frame.function_index)
-                })
-                .unwrap_or_else(|| "<anonymous>".to_string());
-            let call_ip = call_frame.return_ip.saturating_sub(1);
-            if out_frames.len() < config.max_frames {
-                out_frames.push(self.stack_frame_with_program_and_ip(
-                    caller_name,
-                    segment.module,
-                    segment.fallback_specifier,
-                    call_ip,
-                ));
-            } else {
-                *omitted += 1;
-            }
+                .and_then(|caller| segment.call_frames.get(caller));
+            self.append_stack_frame(
+                segment,
+                caller,
+                call_frame.return_ip.saturating_sub(1),
+                walk,
+            );
         }
+    }
+
+    /// The frame that runs `activation`, or the program's own code without one.
+    fn append_stack_frame(
+        &self,
+        segment: &StackSegmentView<'_>,
+        activation: Option<&SuspendedCallFrame>,
+        ip: usize,
+        walk: &mut StackWalk<'_>,
+    ) {
+        if walk.waiting {
+            let below = walk.config.below.as_ref();
+            walk.waiting = !below.is_some_and(|below| below.runs_in(segment, activation));
+            return;
+        }
+        if walk.is_full() {
+            return;
+        }
+        let index = activation.and_then(|frame| frame.function_index);
+        let name = self.stack_trace_function_name(segment.module, index);
+        let constructs = activation.is_some_and(|frame| frame.constructs);
+        let type_name = match (segment.module, index, &name) {
+            (Some(module), Some(index), Some(name))
+                if walk.config.with_receivers && !constructs =>
+            {
+                activation
+                    .and_then(|frame| frame.receiver)
+                    .and_then(|receiver| self.receiver_type_name(module, receiver, index, name))
+            }
+            _ => None,
+        };
+        walk.frames.push(StackFrameInfo {
+            constructs,
+            type_name,
+            ..self.stack_frame_with_program_and_ip(
+                name.unwrap_or_else(|| ANONYMOUS.to_string()),
+                segment.module,
+                segment.fallback_specifier,
+                ip,
+            )
+        });
     }
 
     pub(super) fn stack_trace_function_name(
@@ -3123,25 +3177,9 @@ impl InterpreterCore {
     }
 
     /// Format captured frames into a complete stack trace string.
-    pub(super) fn format_captured_frames(
-        &self,
-        frames: &[StackFrameInfo],
-        omitted: usize,
-    ) -> String {
-        let mut result = String::new();
-        for frame_info in frames {
-            if !result.is_empty() {
-                result.push('\n');
-            }
-            result.push_str(&frame_info.format());
-        }
-        if omitted > 0 {
-            if !result.is_empty() {
-                result.push('\n');
-            }
-            result.push_str(&format!("    ... {omitted} more frames"));
-        }
-        result
+    pub(super) fn format_captured_frames(frames: &[StackFrameInfo]) -> String {
+        let lines: Vec<String> = frames.iter().map(StackFrameInfo::format).collect();
+        lines.join("\n")
     }
 }
 

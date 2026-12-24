@@ -85,6 +85,7 @@ mod bigint_ops;
 mod binary16;
 mod blob;
 mod builtin_function_lengths;
+mod call_sites;
 mod collation;
 mod collector;
 mod commonjs_exports;
@@ -4574,6 +4575,12 @@ pub enum BuiltinFunctionKind {
     /// A getter or method of Node's `KeyObject` classes; `module_specifier`
     /// is `<class>.<member>`.
     KeyObjectMethod,
+    /// `stack` of an error that `Error.prepareStackTrace` is to describe; the
+    /// bound object keeps what it needs.
+    ErrorStackGetter,
+    ErrorStackSetter,
+    /// A method of V8's `CallSite`, named by `module_specifier`.
+    CallSiteMethod,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6320,6 +6327,13 @@ impl BuiltinFunction {
             BuiltinFunctionKind::KeyObjectMethod => {
                 crypto_keys::metadata(&self.module_specifier).map_or("", |(name, _)| name)
             }
+            // V8's accessors have no name either.
+            BuiltinFunctionKind::ErrorStackGetter | BuiltinFunctionKind::ErrorStackSetter => "",
+            BuiltinFunctionKind::CallSiteMethod => call_sites::METHODS
+                .iter()
+                .copied()
+                .find(|name| self.module_specifier.0.as_deref() == Some(*name))
+                .unwrap_or("CallSite"),
             BuiltinFunctionKind::IteratorHelperMethod => iterator_helpers::ITERATOR_HELPER_METHODS
                 .iter()
                 .find(|(specifier, _, _)| self.module_specifier.0.as_deref() == Some(*specifier))
@@ -7176,6 +7190,7 @@ impl BuiltinFunction {
             | K::ImportMetaResolve
             | K::RequireResolvePaths
             | K::NativeWebConstructorSetter
+            | K::ErrorStackSetter
             | K::Test262Done
             | K::ObjectProtoSetter => Some(1),
             K::PromiseCapabilityExecutor | K::RequireResolve => Some(2),
@@ -7200,6 +7215,8 @@ impl BuiltinFunction {
             | K::WasmExport
             | K::NativeTimerPromisesGetter
             | K::NativeWebConstructorGetter
+            | K::ErrorStackGetter
+            | K::CallSiteMethod
             | K::ThrowTypeError => Some(0),
             _ => None,
         };
@@ -11972,6 +11989,8 @@ enum HostObjectSlots {
     FetchHeadersIterator(fetch::FetchHeadersIteratorSlots),
     FetchRequest(fetch::FetchRequestSlots),
     DisposableStack(disposal::Stack),
+    /// One in a `CallSite` object, all of an error in the holder of its stack.
+    CallSites(Vec<call_sites::CallSite>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13181,7 +13200,8 @@ fn validate_heap_symbol_references(
                 | HostObjectSlots::FetchResponse(_)
                 | HostObjectSlots::FetchRequest(_)
                 | HostObjectSlots::FetchHeaders(_)
-                | HostObjectSlots::FetchHeadersIterator(_) => {}
+                | HostObjectSlots::FetchHeadersIterator(_)
+                | HostObjectSlots::CallSites(_) => {}
             }
         }
     }
@@ -19473,6 +19493,8 @@ struct SuspendedCallFrame {
     function_index: Option<u32>,
     return_ip: usize,
     is_async: bool,
+    constructs: bool,
+    receiver: Option<call_sites::StackReceiver>,
 }
 
 #[derive(Debug, Clone)]
@@ -20865,6 +20887,9 @@ pub struct InterpreterCore {
     /// built-in skips the identity digest (a JSON encoding and two SHA-256
     /// hashes) that locates one (bd-9vouw.17).
     builtin_function_backings: bool,
+    /// `Error.prepareStackTrace` is running. Errors that it makes or reads
+    /// have the ordinary text.
+    stack_hook_running: bool,
     /// Set once `delete` removed a virtual own property of a canonical
     /// prototype ([`HeapObject::deleted_virtual_keys`]); never cleared.
     /// Until then the virtual lookups skip the tombstone check

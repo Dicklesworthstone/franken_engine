@@ -3830,6 +3830,71 @@ fn a_callback_labels_only_what_it_passes_on() {
     );
 }
 
+/// `Error.prepareStackTrace` runs when `stack` is first read. What it returns
+/// keeps its label. What chose the hook, the number of frames, the place to
+/// start at or the error that is read counts for the run.
+#[test]
+fn a_stack_hook_does_not_tell_what_protected_data_chose() {
+    const TWO: &str = "let n = 0; Error.prepareStackTrace = () => { n++; }; const l = [new Error('x'), new Error('x')];";
+    const SET: &str =
+        "Error.prepareStackTrace = () => 1; const l = [new Error('x'), new Error('x')];";
+    const COUNT: &str = "l[0].stack; if (n === 2) emit(i);";
+    assert_still_sends(&[
+        "Error.prepareStackTrace = (e, s) => s; const n = new Error(S).stack.length; if (n)",
+        "Error.prepareStackTrace = (e) => e.message; new Error(S); if (new Error('x').stack === 'x')",
+        "Error.prepareStackTrace = (e, s) => s; const o = { q: S }; Error.captureStackTrace(o); if (o.stack[0].getLineNumber())",
+        "Error.prepareStackTrace = (e) => ({ q: S, n: 1 }); if (new Error('x').stack.n === 1)",
+        "Error.q = S; Error.stackTraceLimit = 3; if (new Error('x').stack)",
+    ]);
+    let copied = [
+        ("message", "Error.prepareStackTrace = (e) => e.message; send(new Error(S).stack);"),
+        ("read again", "Error.prepareStackTrace = () => S; const e = new Error('x'); e.stack; send(e.stack);"),
+        ("thrown", "Error.prepareStackTrace = (e) => { throw e.message; }; const e = new Error(S); let t; try { e.stack; } catch (x) { t = x; } send(t);"),
+        ("through an heir", "Error.prepareStackTrace = (e) => e.message; send(Object.create(new Error(S)).stack);"),
+        ("getter", "Error.prepareStackTrace = (e) => e.message; const e = new Error(S); send(Object.getOwnPropertyDescriptor(e, 'stack').get.call(e));"),
+        ("text, hook removed", "Error.prepareStackTrace = () => 1; const e = new Error(S); Error.prepareStackTrace = undefined; send(e.stack.split('\\n')[0].slice(7));"),
+        ("assigned", "Error.prepareStackTrace = () => 1; const e = new Error('x'); e.stack = S; send(e.stack);"),
+        ("inspected", "Error.prepareStackTrace = (e) => e.message + '\\n    at x'; send(require('util').inspect(new Error(S)).split('\\n')[0]);"),
+        ("captured", "Error.prepareStackTrace = undefined; const o = { name: S }; Error.captureStackTrace(o); send(o.stack.split('\\n')[0]);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("limit", "Error.stackTraceLimit = [2, 'x'][b]; if (new Error('x').stack === undefined) emit(i);".to_string()),
+        ("limit under a chosen name", "Error.stackTraceLimit = 10; Error[['q', 'stackTraceLimit'][b]] = 'x'; if (new Error('x').stack === undefined) emit(i);".to_string()),
+        ("hook", "Error.prepareStackTrace = [() => 1, () => 2][b]; if (new Error('x').stack === 2) emit(i);".to_string()),
+        ("hook there or not", "Error.prepareStackTrace = [undefined, () => 2][b]; if (new Error('x').stack === 2) emit(i);".to_string()),
+        ("hook throws or not", "Error.prepareStackTrace = (e) => { if (e.message === '1') throw 1; }; let n = 0; try { new Error(b).stack; } catch { n = 1; } if (n) emit(i);".to_string()),
+        ("place to start at", "function f() { return g(); } function g() { const o = {}; Error.captureStackTrace(o, [g, f][b]); return o.stack; } Error.prepareStackTrace = undefined; if (!f().split('\\n')[1].includes('at f')) emit(i);".to_string()),
+        ("object that gets a stack", "const l = [{}, {}]; Error.captureStackTrace(l[b]); if (Object.hasOwn(l[1], 'stack')) emit(i);".to_string()),
+        ("caller", "Error.prepareStackTrace = (e, s) => s[1].getFunctionName(); function f() { return new Error('x').stack; } function g() { return f(); } function h() { return f(); } if ([g, h][b]() === 'h') emit(i);".to_string()),
+        ("class of the receiver", "Error.prepareStackTrace = (e, s) => s[0].getTypeName(); class A { m() { return new Error('x').stack; } } class B extends A {} if ([new A(), new B()][b].m() === 'B') emit(i);".to_string()),
+        ("error that is read", format!("{TWO} l[b].stack; {COUNT}")),
+        ("error or not", "let n = 0; Error.prepareStackTrace = () => { n++; }; [{}, new Error('x')][b].stack; if (n) emit(i);".to_string()),
+        ("error the hook asks", "Error.prepareStackTrace = (e) => { if (e.n) emit(i); }; const l = [new Error('x'), new Error('x')]; l[1].n = 1; l[b].stack;".to_string()),
+        ("name that is read", "let n = 0; Error.prepareStackTrace = () => { n++; }; new Error('x')[['message', 'stack'][b]]; if (n) emit(i);".to_string()),
+        ("destructured", format!("{TWO} const {{ stack }} = l[b]; {COUNT}")),
+        ("Reflect.get", format!("{TWO} Reflect.get(l[b], 'stack'); {COUNT}")),
+        ("getter", format!("{TWO} const g = l.map((e) => Object.getOwnPropertyDescriptor(e, 'stack').get); g[b](); {COUNT}")),
+        ("through an heir", format!("{TWO} Object.create(l[b]).stack; {COUNT}")),
+        ("inspected", format!("{TWO} require('util').inspect({{ a: [l[b]] }}); {COUNT}")),
+        ("read before there is a hook", format!("{SET} Error.prepareStackTrace = undefined; l[b].stack; Error.prepareStackTrace = () => 2; if (l[0].stack === 2) emit(i);")),
+        ("assigned", format!("{SET} l[b].stack = 2; if (l[1].stack === 2) emit(i);")),
+        ("Reflect.set", format!("{SET} Reflect.set(l[b], 'stack', 2); if (l[1].stack === 2) emit(i);")),
+        ("setter", format!("{SET} const s = l.map((e) => Object.getOwnPropertyDescriptor(e, 'stack').set); s[b](2); if (l[1].stack === 2) emit(i);")),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// Every use of a global looks it up on the global object. A protected value
 /// kept there labels itself, and only a name that protected data chose counts
 /// for what else is found there.

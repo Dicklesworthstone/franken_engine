@@ -1,0 +1,92 @@
+call sites, newest first | sites:stacks.js:23:9 inner:stacks.js:29:27 outer:stacks.js:28:27 :stacks.js:32:40
+call sites below a function | above:stacks.js:31:27 :stacks.js:33:43
+a list | true
+class of a call site | CallSite[object Object]0
+isEval | boolean false
+isNative | boolean false
+isConstructor | boolean false
+isToplevel | boolean true
+isAsync | boolean false
+isPromiseAll | boolean false
+getPromiseIndex | object null
+getEvalOrigin | undefined undefined
+getTypeName | object null
+getMethodName | object null
+getScriptNameOrSourceURL | true
+call site as text | sites (stacks.js:23:9)
+call site printed | CallSite {}
+member of a call site | {"writable":false,"enumerable":false,"configurable":false}
+member on another object | THROWS TypeError CallSite method getFileName expects CallSite as receiver
+constructor | new A (stacks.js:46:28) false true A  
+method | A.m (stacks.js:47:16) false false m A m
+inherited method | B.m (stacks.js:47:16) false false m B m
+static method | A.st (stacks.js:48:24) false false st A st
+inherited static method | B.st (stacks.js:48:24) false false st B st
+method of a literal | Object.go (stacks.js:57:56) false false go Object go
+method without a prototype | Object.go (stacks.js:58:98) false false go Object go
+outside of a named function | stacks.js:59:48 true false   
+hook on new Error | P:Error:m:true:true:2
+hook on TypeError | P:TypeError:m:true:true:2
+hook on an engine error | P:TypeError:Cannot read properties of null (reading 'x'):true:true:2
+hook on a subclass | P:E2:q:true:true:2
+hook on an inherited one | P:Error:q:true:true:2
+hook on a plain object | P:N:M:true:true:2
+stack is an accessor | get,set,enumerable,configurable false true ["",0,"",1]
+never read | x 
+read twice | true x
+read through an heir | object,object,false x
+assigned before a read | mine0 
+assigned after a read | mine x
+assigned to an heir | o,o,false 
+redefined | 5 
+deleted | undefined 
+frozen | true x
+own names | stack,message 
+not enumerable | {} 
+captured twice | object x,x
+changed before the read | second 
+removed before the read | Error: x 
+throwing hook | THROWS RangeError hook
+throwing hook, never read | x
+errors inside of a hook | string Error: in
+printed | HOOK p
+    at nowhere
+printed inside of an object | {
+  e: HOOK p
+      at nowhere
+}
+call sites in the text | at f (stacks.js:122:25);at g (stacks.js:123:25)
+hook that is no function | Error: x
+no hook | false
+limit | {"value":10,"writable":true,"enumerable":true,"configurable":true}
+frames by default | 10
+frames at a limit of 0 | 0
+call sites at a limit of 0 | 0
+frames at a limit of 1 | 1
+call sites at a limit of 1 | 1
+frames at a limit of 2.9 | 2
+call sites at a limit of 2.9 | 2
+frames at a limit of 15 | 15
+call sites at a limit of 15 | 15
+frames at a limit of -1 | 0
+call sites at a limit of -1 | 0
+frames at a limit of NaN | 0
+call sites at a limit of NaN | 0
+frames without a limit | true
+stack at a limit of undefined | stack,message undefined
+stack at a limit of string | stack,message undefined
+stack at a limit of object | stack,message undefined
+stack without the property | undefined
+error class Base | Base: x at make (stacks.js:159:27)
+error class Own | Own: x at make (stacks.js:159:27)
+error class Default | Default: x at make (stacks.js:159:27)
+error class Further | Further: x at make (stacks.js:159:27)
+error function | Old: x at make (stacks.js:159:27)
+below a method | at call (stacks.js:169:30)
+below the newest call | at f (stacks.js:173:33)
+below a function that is not running | "Error"
+below a value | at f (stacks.js:177:66)
+below a bound function | at f (stacks.js:179:38)
+frozen target | THROWS TypeError Cannot define property stack, object is not extensible
+sealed target with a stack | THROWS TypeError Cannot define property stack, object is not extensible
+list as target | 0string

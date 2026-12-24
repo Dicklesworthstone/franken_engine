@@ -562,6 +562,11 @@ impl InterpreterCore {
             BuiltinFunctionKind::NativeWebConstructorSetter => {
                 self.native_web_constructor_setter(builtin, args)
             }
+            BuiltinFunctionKind::ErrorStackGetter => self.error_stack_getter(module, builtin),
+            BuiltinFunctionKind::ErrorStackSetter => self.error_stack_setter(builtin, args),
+            BuiltinFunctionKind::CallSiteMethod => {
+                self.call_site_method(builtin, receiver.as_ref())
+            }
             BuiltinFunctionKind::NativeTimerPromisesGetter => {
                 let holder = builtin
                     .bound_object
@@ -3475,7 +3480,8 @@ impl InterpreterCore {
                 // `target` a non-enumerable `stack` whose first line is
                 // Error.prototype.toString of the target ("Error" for a
                 // plain object, "Name: message" otherwise) above the current
-                // frames. A non-object target is a TypeError, as in V8.
+                // frames, or those below the newest call of constructorOpt.
+                // A non-object target is a TypeError, as in V8.
                 let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let Value::Object(object_id) = target else {
                     return Err(InterpreterError::TypeError {
@@ -3491,19 +3497,21 @@ impl InterpreterCore {
                     .pending_hostcall_result_label
                     .clone()
                     .unwrap_or(Label::Public);
-                let frames = self.format_stack_trace();
-                let stack = if frames.is_empty() {
-                    header
-                } else {
-                    format!("{header}\n{frames}")
+                let below = match self.builtin_arg(args, 1)? {
+                    Some(function) => self.stack_start(module, &function)?,
+                    None => None,
                 };
-                let key = RuntimePropertyKey::String(JsString::from("stack"));
-                self.set_object_property(object_id, "stack".to_string(), Value::str(stack))?;
-                self.set_own_runtime_property_label(object_id, &key, &header_label)?;
-                if header_label != Label::Public {
-                    self.join_object_mutation_label(object_id, &header_label)?;
+                if self
+                    .heap
+                    .get(object_id.0 as usize)
+                    .is_some_and(|object| object.is_frozen || !object.extensible())
+                {
+                    return Err(InterpreterError::type_error(
+                        "Cannot define property stack, object is not extensible".to_string(),
+                    ));
                 }
-                self.set_own_property_attributes(object_id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+                self.set_error_stack(object_id, header.into(), below)?;
+                self.label_error_stack(object_id, &header_label)?;
                 Ok(Value::Undefined)
             }
             BuiltinFunctionKind::DateNow => {

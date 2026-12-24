@@ -3963,12 +3963,7 @@ impl InterpreterCore {
         }
         let stack_label = message_label.join(&name_label);
         if stack_label != Label::Public {
-            self.set_own_runtime_property_label(
-                object_id,
-                &RuntimePropertyKey::String(JsString::from("stack")),
-                &stack_label,
-            )?;
-            self.join_object_mutation_label(object_id, &stack_label)?;
+            self.label_error_stack(object_id, &stack_label)?;
         }
         Ok(())
     }
@@ -4027,18 +4022,7 @@ impl InterpreterCore {
             Some(text) if !text.is_empty() => name.concat(&JsString::from(": ")).concat(text),
             _ => name,
         };
-        let frames = self.format_stack_trace();
-        let stack_trace = if frames.is_empty() {
-            header
-        } else {
-            header.concat(&JsString::from(format!("\n{frames}")))
-        };
-        self.set_object_property(object_id, "stack".to_string(), Value::Str(stack_trace))?;
-        self.set_own_property_attributes(
-            object_id,
-            &RuntimePropertyKey::String(JsString::from("stack")),
-            NON_ENUMERABLE_DATA_ATTRIBUTES,
-        )?;
+        self.set_error_stack(object_id, header, None)?;
         if let Some(message) = message {
             self.set_object_property(object_id, "message".to_string(), Value::Str(message))?;
             self.set_own_property_attributes(

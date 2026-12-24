@@ -1,0 +1,625 @@
+//! What a program can change about the `stack` of an error, as in V8:
+//! `Error.stackTraceLimit`, the function below which
+//! `Error.captureStackTrace(target, function)` starts, and
+//! `Error.prepareStackTrace(error, callSites)`, which makes the value itself.
+//!
+//! Packages use the hook to find out which file called them. V8 runs it when
+//! `stack` is first read, and so does this engine: an error made while a hook
+//! is set gets an accessor over an engine-owned holder. The holder has the
+//! ordinary text, the call sites and, from the first read on, the value.
+//!
+//! Three differences from V8 remain. A hook that is set only after the error
+//! was made is not run. `getThis` and `getFunction` answer undefined, which V8
+//! does for strict code only. The receiver's type is told for a method that
+//! the receiver holds under the method's own name, and is null otherwise.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use super::lane_router::{StackFunction, StackTraceConfig};
+use super::*;
+
+type ResultOf<T> = Result<T, InterpreterError>;
+
+/// Key of the call sites' prototype in `builtin_prototypes`; no program can
+/// name it.
+const PROTOTYPE: &str = "\0franken-engine/call-site";
+
+/// Frames in a `stack` until a program sets `Error.stackTraceLimit`.
+const DEFAULT_STACK_TRACE_LIMIT: usize = 10;
+
+/// Frames in a `stack` at most. V8 has no such bound; here writing frames is
+/// work that the instruction budget does not count.
+const MAX_STACK_TRACE_LIMIT: usize = 200;
+
+/// `CallSite.prototype`, in V8's order. `getPosition`, `getScriptHash` and the
+/// two `getEnclosing…` members are absent: the engine does not know them.
+pub(super) const METHODS: [&str; 18] = [
+    "getColumnNumber",
+    "getEvalOrigin",
+    "getFileName",
+    "getFunction",
+    "getFunctionName",
+    "getLineNumber",
+    "getMethodName",
+    "getPromiseIndex",
+    "getScriptNameOrSourceURL",
+    "getThis",
+    "getTypeName",
+    "isAsync",
+    "isConstructor",
+    "isEval",
+    "isNative",
+    "isPromiseAll",
+    "isToplevel",
+    "toString",
+];
+
+/// One frame of a stack, as a `CallSite` object reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CallSite {
+    pub(super) function_name: Option<String>,
+    pub(super) file_name: String,
+    /// 1-based, 0 if unknown.
+    pub(super) line: u32,
+    /// 1-based, 0 if unknown.
+    pub(super) column: u32,
+    /// The receiver's class, if the function is a method of the receiver.
+    pub(super) type_name: Option<String>,
+    pub(super) is_constructor: bool,
+}
+
+impl CallSite {
+    pub(super) fn estimated_bytes(&self) -> u64 {
+        let texts = self.file_name.len()
+            + self.function_name.as_ref().map_or(0, String::len)
+            + self.type_name.as_ref().map_or(0, String::len);
+        (std::mem::size_of::<Self>() as u64).saturating_add(texts as u64)
+    }
+
+    fn member(&self, method: &str) -> Option<Value> {
+        let text = |text: &Option<String>| text.as_deref().map_or(Value::Null, Value::str);
+        let position = |position: u32| match position {
+            0 => Value::Null,
+            known => Value::Int(i64::from(known)),
+        };
+        Some(match method {
+            "getFileName" | "getScriptNameOrSourceURL" => Value::str(self.file_name.as_str()),
+            "getLineNumber" => position(self.line),
+            "getColumnNumber" => position(self.column),
+            "getFunctionName" => text(&self.function_name),
+            "getTypeName" => text(&self.type_name),
+            "getMethodName" => match &self.type_name {
+                Some(_) => text(&self.function_name),
+                None => Value::Null,
+            },
+            "getEvalOrigin" | "getFunction" | "getThis" => Value::Undefined,
+            "getPromiseIndex" => Value::Null,
+            "isConstructor" => Value::Bool(self.is_constructor),
+            "isToplevel" => Value::Bool(self.type_name.is_none() && !self.is_constructor),
+            // Generated code is a program of its own here, and neither native
+            // frames nor the awaiting callers of a function are on the stack.
+            "isAsync" | "isEval" | "isNative" | "isPromiseAll" => Value::Bool(false),
+            "toString" => Value::str(self.to_string()),
+            _ => return None,
+        })
+    }
+}
+
+/// V8's text of a call site: `f (file:1:2)`, `new A (…)`, `A.m (…)`, or only
+/// the place outside of a named function.
+impl fmt::Display for CallSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let named = match (&self.function_name, &self.type_name) {
+            (name, _) if self.is_constructor => {
+                write!(f, "new {} (", name.as_deref().unwrap_or("<anonymous>"))?;
+                true
+            }
+            (Some(name), Some(owner)) => {
+                write!(f, "{owner}.{name} (")?;
+                true
+            }
+            (Some(name), None) => {
+                write!(f, "{name} (")?;
+                true
+            }
+            (None, _) => false,
+        };
+        f.write_str(&self.file_name)?;
+        if self.line > 0 {
+            write!(f, ":{}", self.line)?;
+            if self.column > 0 {
+                write!(f, ":{}", self.column)?;
+            }
+        }
+        if named { f.write_str(")") } else { Ok(()) }
+    }
+}
+
+/// What the program set on `Error`.
+struct StackSettings {
+    /// `None` if `Error.stackTraceLimit` is not a number: then `stack` is
+    /// undefined.
+    limit: Option<usize>,
+    hook: Option<Value>,
+}
+
+impl InterpreterCore {
+    /// An error's `stack` shows both settings, so a protected one counts for
+    /// the whole run.
+    fn stack_settings(&mut self) -> ResultOf<StackSettings> {
+        let untouched = StackSettings {
+            limit: Some(DEFAULT_STACK_TRACE_LIMIT),
+            hook: None,
+        };
+        let error = Value::BuiltinFunction(BuiltinFunction::standard_constructor("Error"));
+        let Some(statics) = self.function_own_property_object_optional_module(None, &error)? else {
+            return Ok(untouched);
+        };
+        let read = |name: &str| {
+            let key = RuntimePropertyKey::from(name);
+            let value = self
+                .heap
+                .get(statics.0 as usize)
+                .and_then(|object| object.own_runtime_property_value(&key));
+            (value, self.own_stored_runtime_property_label(statics, &key))
+        };
+        let (limit, limit_label) = read("stackTraceLimit");
+        let (hook, hook_label) = read("prepareStackTrace");
+        self.raise_run_label(&limit_label.join(&hook_label))?;
+        let most = MAX_STACK_TRACE_LIMIT;
+        Ok(StackSettings {
+            limit: match limit {
+                Some(Value::Int(limit)) => Some(usize::try_from(limit).unwrap_or(0).min(most)),
+                Some(Value::Float(limit)) => Some(limit.inner().clamp(0.0, most as f64) as usize),
+                _ => None,
+            },
+            hook: hook.filter(Value::is_callable),
+        })
+    }
+
+    /// The frames that `console.trace` prints.
+    pub(super) fn format_stack_trace(&mut self) -> ResultOf<String> {
+        let max_frames = self.stack_settings()?.limit.unwrap_or(0);
+        let frames = self.capture_stack_frames(&StackTraceConfig::first(max_frames));
+        Ok(Self::format_captured_frames(&frames))
+    }
+
+    /// Give `target` its own `stack`: `header` above the frames of the present
+    /// call stack, or above those that follow the newest call of `below`.
+    pub(super) fn set_error_stack(
+        &mut self,
+        target: ObjectId,
+        header: JsString,
+        below: Option<StackFunction>,
+    ) -> ResultOf<()> {
+        let settings = self.stack_settings()?;
+        let key = RuntimePropertyKey::from("stack");
+        let mut text = Value::Undefined;
+        if let Some(max_frames) = settings.limit {
+            let frames = self.capture_stack_frames(&StackTraceConfig {
+                with_receivers: settings.hook.is_some(),
+                below,
+                ..StackTraceConfig::first(max_frames)
+            });
+            let lines = Self::format_captured_frames(&frames);
+            text = Value::Str(if lines.is_empty() {
+                header
+            } else {
+                header.concat(&JsString::from(format!("\n{lines}")))
+            });
+            if settings.hook.is_some() {
+                let sites = frames
+                    .iter()
+                    .filter_map(|frame| frame.call_site())
+                    .collect();
+                let holder = self.alloc_object_with_prototype(None)?;
+                self.set_host_slots(holder, HostObjectSlots::CallSites(sites))?;
+                self.set_object_property(holder, "error".to_string(), Value::Object(target))?;
+                self.set_object_property(holder, "text".to_string(), text)?;
+                for (kind, accessor) in [
+                    (BuiltinFunctionKind::ErrorStackGetter, AccessorKind::Get),
+                    (BuiltinFunctionKind::ErrorStackSetter, AccessorKind::Set),
+                ] {
+                    let function = Value::BuiltinFunction(BuiltinFunction::bound_to(kind, holder));
+                    self.define_accessor_property(target, key.clone(), function, accessor)?;
+                }
+                // The labels are in the holder, which a getter taken off the
+                // error reads as well.
+                self.set_own_runtime_property_label(target, &key, &Label::Public)?;
+                let attributes = PropertyAttributes {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                };
+                return self.set_own_property_attributes(target, &key, attributes);
+            }
+        }
+        self.set_object_property(target, "stack".to_string(), text)?;
+        self.set_own_property_attributes(target, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)
+    }
+
+    /// Label the text that `set_error_stack` has just given `target`.
+    pub(super) fn label_error_stack(&mut self, target: ObjectId, label: &Label) -> ResultOf<()> {
+        let own = self
+            .heap
+            .get(target.0 as usize)
+            .and_then(|object| object.own_runtime_property_value(&"stack".into()));
+        match own.as_ref().and_then(Self::error_stack_holder) {
+            Some(holder) => self.set_own_runtime_property_label(holder, &"text".into(), label)?,
+            None => self.set_own_runtime_property_label(target, &"stack".into(), label)?,
+        }
+        if *label != Label::Public {
+            self.join_object_mutation_label(target, label)?;
+        }
+        Ok(())
+    }
+
+    /// The holder behind a `stack` that a hook makes.
+    fn error_stack_holder(stack: &Value) -> Option<ObjectId> {
+        match stack {
+            Value::Accessor { get: Some(get), .. } => match get.as_ref() {
+                Value::BuiltinFunction(getter)
+                    if getter.kind == BuiltinFunctionKind::ErrorStackGetter =>
+                {
+                    getter.bound_object.map(ObjectId)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn held_by_stack(&self, holder: ObjectId, name: &str) -> Option<(Value, Label)> {
+        let key = RuntimePropertyKey::from(name);
+        let object = self.heap.get(holder.0 as usize)?;
+        Some((
+            object.own_runtime_property_value(&key)?,
+            self.own_stored_runtime_property_label(holder, &key),
+        ))
+    }
+
+    /// Whether the `stack` behind this getter was read or assigned before.
+    pub(super) fn error_stack_is_settled(&self, getter: &BuiltinFunction) -> bool {
+        getter
+            .bound_object
+            .is_some_and(|holder| self.held_by_stack(ObjectId(holder), "value").is_some())
+    }
+
+    /// The own or inherited `stack` of `error` for engine code that prints it:
+    /// text, or whatever a program put there. Runs nothing. The label is the
+    /// one of a text that a holder keeps; any other `stack` has its label
+    /// where every property has it.
+    pub(super) fn shown_stack(&self, error: ObjectId) -> Option<(Value, Label)> {
+        let stack = self.chain_data_property(error, "stack")?;
+        let Some(holder) = Self::error_stack_holder(stack) else {
+            return Some((stack.clone(), Label::Public));
+        };
+        self.held_by_stack(holder, "value")
+            .filter(|(value, _)| matches!(value, Value::Str(_)))
+            .or_else(|| self.held_by_stack(holder, "text"))
+    }
+
+    /// Run the hook for a `stack` that is about to be printed, if nothing read
+    /// it before. Gives back the label of what the hook threw; the ordinary
+    /// text is printed then.
+    pub(super) fn run_shown_stack_hook(
+        &mut self,
+        module: Option<&Ir3Module>,
+        error: ObjectId,
+    ) -> ResultOf<Label> {
+        let holder = self
+            .chain_data_property(error, "stack")
+            .and_then(Self::error_stack_holder);
+        let Some(holder) = holder else {
+            return Ok(Label::Public);
+        };
+        match self.error_stack_value(module, holder) {
+            Ok(_) => Ok(Label::Public),
+            Err(InterpreterError::UncaughtException { value }) => {
+                Ok(self.take_thrown_value(value).1)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The value of a `stack` and its label, made by the program's hook when
+    /// this is the first read. The hook in force then is the one that runs.
+    /// Errors that a hook makes, or reads, have the ordinary text.
+    fn error_stack_value(
+        &mut self,
+        module: Option<&Ir3Module>,
+        holder: ObjectId,
+    ) -> ResultOf<(Value, Label)> {
+        if let Some(found) = self.held_by_stack(holder, "value") {
+            return Ok(found);
+        }
+        // This read settles the value: the hook runs now or never. Either way
+        // the program can find out later which error it was, as with an
+        // iterator that was used up, so what chose the error counts for the run.
+        let observed = self.json_parse_context_label()?;
+        self.raise_run_label(&observed)?;
+        self.raise_for_drained_iterator(module)?;
+        let hook = match module {
+            Some(_) if !self.stack_hook_running => self.stack_settings()?.hook,
+            _ => None,
+        };
+        let (value, label) = match hook {
+            None => self
+                .held_by_stack(holder, "text")
+                .unwrap_or((Value::Undefined, Label::Public)),
+            Some(hook) => {
+                let error = self
+                    .held_by_stack(holder, "error")
+                    .map_or(Value::Undefined, |(error, _)| error);
+                let sites = self.alloc_call_sites(holder)?;
+                let receiver =
+                    Value::BuiltinFunction(BuiltinFunction::standard_constructor("Error"));
+                // The caller may hold values that nothing else keeps alive.
+                self.gc_nested_request = None;
+                self.stack_hook_running = true;
+                let outcome = self.invoke_callback_with_labels(
+                    module,
+                    hook,
+                    receiver,
+                    vec![error, sites],
+                    IsolatedCallLabels {
+                        receiver: Label::Public,
+                        arguments: IsolatedArgumentLabels::Public,
+                    },
+                    CallbackResult::Copied,
+                );
+                self.stack_hook_running = false;
+                outcome?
+            }
+        };
+        self.set_object_property(holder, "value".to_string(), value.clone())?;
+        self.set_own_runtime_property_label(holder, &"value".into(), &label)?;
+        Ok((value, label))
+    }
+
+    pub(super) fn error_stack_getter(
+        &mut self,
+        module: &Ir3Module,
+        getter: &BuiltinFunction,
+    ) -> ResultOf<Value> {
+        let holder = Self::holder_of(getter)?;
+        let (value, label) = self.error_stack_value(Some(module), holder)?;
+        self.join_into_pending_hostcall_result_label(Some(label))?;
+        Ok(value)
+    }
+
+    /// Assignment replaces the value and keeps the accessor, also when the
+    /// error is frozen or only inherited from.
+    pub(super) fn error_stack_setter(
+        &mut self,
+        setter: &BuiltinFunction,
+        args: RegRange,
+    ) -> ResultOf<Value> {
+        let holder = Self::holder_of(setter)?;
+        let observation =
+            self.begin_property_observation((args.count != 0).then_some(args.start))?;
+        let outcome = self
+            .arg_or_undefined(args, 0)
+            .and_then(|value| self.json_store_parsed_property(holder, "value".into(), value))
+            .map(|_| Value::Undefined);
+        self.finish_property_read_observation(observation, outcome)
+    }
+
+    fn holder_of(accessor: &BuiltinFunction) -> ResultOf<ObjectId> {
+        accessor
+            .bound_object
+            .map(ObjectId)
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "the accessor of an error's stack has no holder".to_string(),
+            })
+    }
+
+    fn alloc_call_sites(&mut self, holder: ObjectId) -> ResultOf<Value> {
+        let sites = match self
+            .heap
+            .get(holder.0 as usize)
+            .and_then(HeapObject::host_slots)
+        {
+            Some(HostObjectSlots::CallSites(sites)) => sites.clone(),
+            _ => Vec::new(),
+        };
+        let prototype = self.call_site_prototype()?;
+        let mut objects = Vec::with_capacity(sites.len());
+        for site in sites {
+            let object = self.alloc_object_with_prototype(Some(prototype))?;
+            self.set_host_slots(object, HostObjectSlots::CallSites(vec![site]))?;
+            objects.push(Value::Object(object));
+        }
+        self.alloc_array_from_values(&objects).map(Value::Object)
+    }
+
+    fn call_site_prototype(&mut self) -> ResultOf<ObjectId> {
+        if let Some(existing) = self.builtin_prototypes.get(PROTOTYPE) {
+            return Ok(*existing);
+        }
+        let member = |name: &str| {
+            Value::BuiltinFunction(BuiltinFunction {
+                module_specifier: name.to_string().into(),
+                ..BuiltinFunction::new_kind(BuiltinFunctionKind::CallSiteMethod)
+            })
+        };
+        let parent = self.ensure_builtin_prototype("Object")?;
+        let prototype = self.alloc_object_with_prototype(Some(parent))?;
+        self.install_prototype_constructor(prototype, member("CallSite"))?;
+        for name in METHODS {
+            let key = RuntimePropertyKey::from(name);
+            self.set_object_runtime_property(prototype, key.clone(), member(name))?;
+            self.set_own_property_attributes(prototype, &key, READ_ONLY_VALUE_ATTRIBUTES)?;
+        }
+        self.mutate_builtin_prototypes(|prototypes| {
+            prototypes.insert(PROTOTYPE.to_string(), prototype);
+        });
+        Ok(prototype)
+    }
+
+    /// A member of `CallSite.prototype`, or its constructor, which no program
+    /// may use.
+    pub(super) fn call_site_method(
+        &self,
+        function: &BuiltinFunction,
+        receiver: Option<&Value>,
+    ) -> ResultOf<Value> {
+        let method = function.display_name();
+        let slots = match receiver {
+            Some(Value::Object(id)) => self
+                .heap
+                .get(id.0 as usize)
+                .and_then(HeapObject::host_slots),
+            _ => None,
+        };
+        let site = match slots {
+            Some(HostObjectSlots::CallSites(sites)) => sites.first(),
+            _ => None,
+        };
+        let Some(site) = site else {
+            return Err(InterpreterError::type_error(format!(
+                "CallSite method {method} expects CallSite as receiver"
+            )));
+        };
+        site.member(method)
+            .ok_or_else(|| InterpreterError::type_error("Not supported".to_string()))
+    }
+
+    /// The class of the object, or the class itself, that holds the running
+    /// function under the name `method`. `None` for any other function, and
+    /// when a protected value had a part in it.
+    pub(super) fn receiver_type_name(
+        &self,
+        module: &Ir3Module,
+        receiver: StackReceiver,
+        function_index: u32,
+        method: &str,
+    ) -> Option<String> {
+        let (holder, class) = match receiver {
+            StackReceiver::Object(id) if self.realm_global_object == Some(id) => return None,
+            StackReceiver::Object(id) => (id, None),
+            StackReceiver::Function(closure) => {
+                let class = Value::Closure(closure);
+                let statics = self
+                    .function_own_property_object_optional_module(Some(module), &class)
+                    .ok()??;
+                (statics, Some(class))
+            }
+        };
+        let function = self.public_chain_property(holder, method)?;
+        let running = StackFunction::new(module, function_index);
+        if self.stack_function(module, &function)? != running {
+            return None;
+        }
+        let name = class
+            .or_else(|| self.public_chain_property(holder, "constructor"))
+            .filter(Value::is_callable)
+            .map(|class| self.inspect_function_name(Some(module), &class))
+            .filter(|name| !name.is_empty());
+        Some(name.unwrap_or_else(|| "Object".to_string()))
+    }
+
+    /// The nearest data property `name` of `object`, unless it is protected.
+    fn public_chain_property(&self, object: ObjectId, name: &str) -> Option<Value> {
+        let key = RuntimePropertyKey::from(name);
+        let mut current = Some(object);
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            let owner = current?;
+            let value = self
+                .heap
+                .get(owner.0 as usize)?
+                .own_runtime_property_value(&key);
+            match value {
+                Some(Value::Accessor { .. }) => return None,
+                Some(value) => {
+                    let label = self.own_stored_runtime_property_label(owner, &key);
+                    return (label == Label::Public).then_some(value);
+                }
+                None => current = self.observable_prototype_of(owner),
+            }
+        }
+        None
+    }
+
+    /// Where `Error.captureStackTrace(target, function)` starts. A class
+    /// without a constructor of its own makes no frame: its parent's runs.
+    /// `None` leaves nothing out, which a native function does here because
+    /// the engine cannot tell whether it is running.
+    pub(super) fn stack_start(
+        &self,
+        module: &Ir3Module,
+        function: &Value,
+    ) -> ResultOf<Option<StackFunction>> {
+        let mut function = function.clone();
+        let mut foreign = self.foreign_closure_module(&function, module)?;
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            let owner = foreign.as_deref().unwrap_or(module);
+            let owners = self.prototype_owner_ids(owner);
+            let prototype = match &function {
+                Value::Closure(id) => self.function_prototypes.get(&(owners.closure, *id)),
+                Value::Function(index) => self.function_prototypes.get(&(owners.function, *index)),
+                _ => None,
+            };
+            let inherits_constructor = prototype
+                .and_then(|prototype| self.heap.get(prototype.0 as usize))
+                .is_some_and(|prototype| prototype.is_default_derived_constructor);
+            if !inherits_constructor {
+                return Ok(self.stack_function(owner, &function));
+            }
+            let Some(parent) = self.derived_constructor_parent(owner, &function) else {
+                return Ok(None);
+            };
+            let above = self.foreign_closure_module(&parent, owner)?;
+            foreign = above.or(foreign);
+            function = parent;
+        }
+        Ok(None)
+    }
+
+    /// Which function of which program `function` is, if calling it makes a
+    /// frame. Native, bound and proxied functions do not.
+    pub(super) fn stack_function(
+        &self,
+        module: &Ir3Module,
+        function: &Value,
+    ) -> Option<StackFunction> {
+        let index = match function {
+            Value::Function(index) => return Some(StackFunction::new(module, *index)),
+            other => self
+                .closure_function_index(Self::callable_closure_id(other)?)
+                .ok()?,
+        };
+        let owner = self.foreign_closure_module(function, module).ok()?;
+        Some(StackFunction::new(
+            owner.as_deref().unwrap_or(module),
+            index,
+        ))
+    }
+}
+
+/// What a frame's `this` was, as far as a call site can tell something of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StackReceiver {
+    Object(ObjectId),
+    /// A class, the receiver of its static methods.
+    Function(u32),
+}
+
+impl SuspendedCallFrame {
+    pub(super) fn of(frame: &CallFrame) -> Self {
+        Self {
+            function_index: frame.function_index,
+            return_ip: frame.return_ip,
+            is_async: frame.async_function_id.is_some(),
+            constructs: frame.construct_this.is_some() || frame.derived_constructor,
+            receiver: match &frame.this_value {
+                _ if frame.this_label != Label::Public => None,
+                Value::Object(id) => Some(StackReceiver::Object(*id)),
+                Value::Closure(id) => Some(StackReceiver::Function(*id)),
+                _ => None,
+            },
+        }
+    }
+}

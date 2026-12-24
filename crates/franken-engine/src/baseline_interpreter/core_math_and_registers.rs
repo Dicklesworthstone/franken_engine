@@ -5543,6 +5543,10 @@ impl InterpreterCore {
                     .saturating_add(Self::estimate_execution_seed_value_bytes(&interval.value))
             }
             HostObjectSlots::DisposableStack(stack) => stack.estimated_bytes(),
+            HostObjectSlots::CallSites(sites) => sites
+                .iter()
+                .map(call_sites::CallSite::estimated_bytes)
+                .fold(0, u64::saturating_add),
             HostObjectSlots::IteratorHelper(helper) => (std::mem::size_of::<IteratorHelperSlots>()
                 as u64)
                 .saturating_add(Self::estimate_execution_seed_value_bytes(&helper.iterated))

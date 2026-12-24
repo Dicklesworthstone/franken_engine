@@ -2124,7 +2124,8 @@ impl InterpreterCore {
                         HostObjectSlots::TextDecoder(_)
                         | HostObjectSlots::FetchHeaders(_)
                         | HostObjectSlots::FsEntryKind(_)
-                        | HostObjectSlots::TimerHandle(_) => {}
+                        | HostObjectSlots::TimerHandle(_)
+                        | HostObjectSlots::CallSites(_) => {}
                     }
                 }
             }
@@ -2335,6 +2336,7 @@ impl InterpreterCore {
             // Digests of module headers: no references (bd-9vouw.124).
             prototype_owner_ids: _,
             builtin_function_backings: _,
+            stack_hook_running: _,
             virtual_property_deletions: _,
             builtin_prototypes,
             // Membership bits derived from the registry above hold no references.

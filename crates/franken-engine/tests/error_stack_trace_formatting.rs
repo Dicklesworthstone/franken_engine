@@ -4,7 +4,7 @@
 //! - Simple call chain formatting
 //! - Nested function calls with proper frame order
 //! - Async/await frame chain preservation
-//! - Stack truncation with "... N more frames" message
+//! - As many frames as `Error.stackTraceLimit` says, 10 by default as in V8
 //! - Missing information fallback handling
 //! - Source-authored names, exact module identities, V8-style `:line:column`
 //!   source positions, and cross-module caller frame stitching (bd-9vouw.502)
@@ -307,7 +307,7 @@ fn real_source_names_and_callers_are_in_execution_order_bd_9vouw_502() {
 }
 
 #[test]
-fn recursive_frames_are_preserved_and_truncation_counts_them_bd_9vouw_502() {
+fn recursive_frames_are_preserved_up_to_the_stack_trace_limit_bd_9vouw_502() {
     let source = |depth| {
         format!(
             "function recur(n) {{ if (n === 0) return new Error('end').stack; \
@@ -343,15 +343,25 @@ fn recursive_frames_are_preserved_and_truncation_counts_them_bd_9vouw_502() {
     );
     assert_eq!(
         long.matches("    at recur (recursive.js:1:72)").count(),
-        49,
+        9,
         "{long}"
     );
-    assert_eq!(
-        long.lines().count(),
-        52,
-        "header, frame limit, omitted count"
+    assert_eq!(long.lines().count(), 11, "header and ten frames");
+
+    let whole = source_stack(
+        &format!("Error.stackTraceLimit = 100;\n{}", source(55)),
+        "recursive.js",
     );
-    assert!(long.ends_with("    ... 7 more frames"), "{long}");
+    assert_eq!(
+        whole.matches("    at recur (recursive.js:2:72)").count(),
+        55,
+        "{whole}"
+    );
+    assert!(
+        whole.ends_with("    at <anonymous> (recursive.js:2:88)"),
+        "{whole}"
+    );
+    assert_eq!(whole.lines().count(), 58, "header, 56 calls, and top level");
 }
 
 #[test]

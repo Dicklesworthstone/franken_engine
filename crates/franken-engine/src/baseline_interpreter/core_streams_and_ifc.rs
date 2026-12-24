@@ -9513,18 +9513,19 @@ impl InterpreterCore {
         self.push_console_output(level, indented)
     }
 
-    /// `console.count` / `time` label: `${label}`, 'default' when absent or
-    /// undefined.
+    /// The label of `console.count`, `time` and their relatives: `${label}`,
+    /// 'default' when absent or undefined.
     pub(super) fn console_label(
         &mut self,
+        method: &str,
         module: Option<&Ir3Module>,
         value: Option<Value>,
     ) -> Result<String, InterpreterError> {
         match value {
             None | Some(Value::Undefined) => Ok("default".to_string()),
-            Some(value) => Ok(self
-                .scoped_conversion(|this| this.conversion_to_string(module, value))?
-                .to_string()),
+            Some(value) => self.console_text(method, |this| {
+                Ok(this.conversion_to_string(module, value)?.to_string())
+            }),
         }
     }
 
@@ -9614,7 +9615,7 @@ impl InterpreterCore {
                 self.push_indented_console_output(ConsoleLevel::Warn, text)?;
             }
             "count" => {
-                let label = self.console_label(module, arg(self, 0)?)?;
+                let label = self.console_label(method, module, arg(self, 0)?)?;
                 if !self.console_counts.contains_key(&label) {
                     self.charge_console_label(&label)?;
                 }
@@ -9624,7 +9625,7 @@ impl InterpreterCore {
                 self.push_indented_console_output(ConsoleLevel::Log, text)?;
             }
             "countReset" => {
-                let label = self.console_label(module, arg(self, 0)?)?;
+                let label = self.console_label(method, module, arg(self, 0)?)?;
                 if self.console_counts.remove(&label).is_none() {
                     let text = format!("Warning: Count for '{label}' does not exist");
                     self.push_indented_console_output(ConsoleLevel::Warn, text)?;
@@ -9641,7 +9642,7 @@ impl InterpreterCore {
                 self.console_group_depth = self.console_group_depth.saturating_sub(1);
             }
             "time" => {
-                let label = self.console_label(module, arg(self, 0)?)?;
+                let label = self.console_label(method, module, arg(self, 0)?)?;
                 if self.console_timers.contains_key(&label) {
                     let text =
                         format!("Warning: Label '{label}' already exists for console.time()");
@@ -9654,7 +9655,7 @@ impl InterpreterCore {
                 self.console_timers.insert(label, now);
             }
             "timeEnd" | "timeLog" => {
-                let label = self.console_label(module, arg(self, 0)?)?;
+                let label = self.console_label(method, module, arg(self, 0)?)?;
                 let Some(&start) = self.console_timers.get(&label) else {
                     let text = format!("Warning: No such label '{label}' for console.{method}()");
                     self.push_indented_console_output(ConsoleLevel::Warn, text)?;
@@ -9677,7 +9678,10 @@ impl InterpreterCore {
             }
             // Node clears only a TTY; output here is never one.
             "clear" => {}
-            "table" => self.console_table(module, args)?,
+            "table" => {
+                let text = self.console_text(method, |core| core.console_table(module, args))?;
+                self.push_indented_console_output(ConsoleLevel::Log, text)?;
+            }
             _ => {}
         }
         Ok(())
@@ -9692,17 +9696,15 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
-    ) -> Result<(), InterpreterError> {
+    ) -> Result<String, InterpreterError> {
         let data = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let properties = match self.builtin_arg(args, 1)? {
             None | Some(Value::Undefined) => None,
             Some(Value::Object(id)) if self.heap.get(id.0 as usize).is_some_and(|o| o.is_array) => {
                 let mut names = Vec::new();
                 for value in self.array_like_values(id)? {
-                    names.push(
-                        self.scoped_conversion(|this| this.conversion_to_string(module, value))?
-                            .to_string(),
-                    );
+                    names.push(self.conversion_to_string(module, value)?.to_string());
+                    self.observe_scoped_callback_result()?;
                 }
                 Some(names)
             }
@@ -9715,8 +9717,7 @@ impl InterpreterCore {
             }
         };
         let (Value::Object(data_id), Some(module)) = (&data, module) else {
-            let text = self.format_values(module, std::slice::from_ref(&data))?;
-            return self.push_indented_console_output(ConsoleLevel::Log, text);
+            return self.format_values(module, std::slice::from_ref(&data));
         };
         let brand = self
             .heap
@@ -9725,6 +9726,7 @@ impl InterpreterCore {
         let (head, columns) = match brand.as_deref() {
             Some(kind @ ("Map" | "Set")) => {
                 let items = self.promise_combinator_iterable_values(Some(module), data.clone())?;
+                self.observe_scoped_callback_result()?;
                 let mut index = Vec::with_capacity(items.len());
                 let mut keys = Vec::with_capacity(items.len());
                 let mut values = Vec::with_capacity(items.len());
@@ -9733,10 +9735,8 @@ impl InterpreterCore {
                         self.console_table_cell(module, &Value::Int(position as i64))?,
                     ));
                     if kind == "Map" {
-                        let key =
-                            self.get_v(module, &item, &RuntimePropertyKey::String("0".into()))?;
-                        let value =
-                            self.get_v(module, &item, &RuntimePropertyKey::String("1".into()))?;
+                        let key = self.console_table_get(module, &item, "0")?;
+                        let value = self.console_table_get(module, &item, "1")?;
                         keys.push(Some(self.console_table_cell(module, &key)?));
                         values.push(Some(self.console_table_cell(module, &value)?));
                     } else {
@@ -9761,8 +9761,20 @@ impl InterpreterCore {
             }
             _ => self.console_table_columns(module, &data, properties.as_deref())?,
         };
-        let text = inspect::console_table_text(&head, &columns);
-        self.push_indented_console_output(ConsoleLevel::Log, text)
+        Ok(inspect::console_table_text(&head, &columns))
+    }
+
+    /// A property for the table. The label of the table keeps what this read
+    /// observes, whatever runs next.
+    fn console_table_get(
+        &mut self,
+        module: &Ir3Module,
+        item: &Value,
+        key: &str,
+    ) -> Result<Value, InterpreterError> {
+        let value = self.get_v(module, item, &RuntimePropertyKey::String(key.into()))?;
+        self.observe_scoped_callback_result()?;
+        Ok(value)
     }
 
     /// The `(index)` column, one column per property in Object.keys order
@@ -9779,11 +9791,7 @@ impl InterpreterCore {
         let mut values_column: Vec<Option<String>> = vec![None; rows];
         let mut has_primitives = false;
         for (row, index_key) in index_keys.iter().enumerate() {
-            let item = self.get_v(
-                module,
-                data,
-                &RuntimePropertyKey::String(index_key.as_str().into()),
-            )?;
+            let item = self.console_table_get(module, data, index_key)?;
             let primitive = matches!(
                 item,
                 Value::Undefined
@@ -9808,11 +9816,7 @@ impl InterpreterCore {
                 let cell = if primitive || !self.console_has_own_property(module, &item, &key)? {
                     String::new()
                 } else {
-                    let value = self.get_v(
-                        module,
-                        &item,
-                        &RuntimePropertyKey::String(key.as_str().into()),
-                    )?;
+                    let value = self.console_table_get(module, &item, &key)?;
                     self.console_table_cell(module, &value)?
                 };
                 let position = match columns.iter().position(|(name, _)| *name == key) {
@@ -9873,13 +9877,15 @@ impl InterpreterCore {
         module: &Ir3Module,
         value: &Value,
     ) -> Result<Vec<String>, InterpreterError> {
-        let (keys, _) = self.invoke_inline_method_call_with_argument_label(
+        let (keys, label) = self.invoke_inline_method_call_with_argument_label(
             Some(module),
             Value::BuiltinFunction(BuiltinFunction::static_hostcall("builtin:ObjectKeys")),
             Value::Undefined,
             vec![value.clone()],
             None,
         )?;
+        self.json_observe_label(label)?;
+        self.observe_scoped_callback_result()?;
         let Value::Object(array) = keys else {
             return Ok(Vec::new());
         };
@@ -9897,13 +9903,15 @@ impl InterpreterCore {
         value: &Value,
         key: &str,
     ) -> Result<bool, InterpreterError> {
-        let (owned, _) = self.invoke_inline_method_call_with_argument_label(
+        let (owned, label) = self.invoke_inline_method_call_with_argument_label(
             Some(module),
             Value::BuiltinFunction(BuiltinFunction::object_has_own_property()),
             value.clone(),
             vec![Value::str(key)],
             None,
         )?;
+        self.json_observe_label(label)?;
+        self.observe_scoped_callback_result()?;
         Ok(owned.is_truthy())
     }
 

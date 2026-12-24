@@ -2566,6 +2566,71 @@ fn a_getter_that_a_built_in_runs_labels_the_copy() {
     );
 }
 
+/// Some console methods run guest code themselves: the getters of a table, the
+/// `toString` of a label. They print what it returns, so that is checked too.
+#[test]
+fn what_a_console_method_reads_itself_is_checked() {
+    let rows = [
+        (
+            "getter of a cell",
+            "console.table([{ get a() { return S; } }]);",
+        ),
+        (
+            "getter of a row",
+            "console.table({ get r() { return S; } });",
+        ),
+        (
+            "column names",
+            "console.table([{ a: 1 }], [{ toString() { return S; } }]);",
+        ),
+        (
+            "names from a trap",
+            "console.table([new Proxy({}, { ownKeys() { return [S]; }, getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true }; } })]);",
+        ),
+        (
+            "getter read before a public one",
+            "console.table([{ get a() { return S; }, get b() { return 1; } }]);",
+        ),
+        ("count", "console.count({ toString() { return S; } });"),
+        (
+            "countReset",
+            "console.countReset({ toString() { return S; } });",
+        ),
+        (
+            "time",
+            "const l = { toString() { return S; } }; console.time(l); console.time(l);",
+        ),
+        ("timeEnd", "console.timeEnd({ toString() { return S; } });"),
+        ("timeLog", "console.timeLog({ toString() { return S; } });"),
+    ];
+    let mut wrong = Vec::new();
+    for (name, body) in rows {
+        for body in [body.to_string(), format!("{COMMONJS} {body}")] {
+            let secret = random_secret();
+            let shows = |run: &Run| run.output.iter().any(|line| line.contains(&secret));
+            let public = run(&body, Sink::Console, true, &secret, false);
+            if !shows(&public) {
+                wrong.push(format!("{name}: not live: {public:?}"));
+            }
+            let protected = run(&body, Sink::Console, true, &secret, true);
+            if shows(&protected) || !protected.output.is_empty() || protected.error.is_none() {
+                wrong.push(format!("{name}: {protected:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Public data and data that the console may show are printed as before.
+    for body in [
+        "console.table([{ get a() { return 1; } }]); console.count({ toString() { return 'n'; } });",
+        "const kept = S; console.table([{ get a() { return 1; } }]); console.count('n');",
+    ] {
+        let run = run(body, Sink::Console, true, &random_secret(), true);
+        assert_eq!(run.output.len(), 2, "{body}: {run:?}");
+    }
+    let run = run(rows[0].1, Sink::Console, false, "internal", true);
+    assert!(run.output[0].contains("internal"), "{run:?}");
+}
+
 /// In a script the compiler knows the built-in that a program calls and puts a
 /// check of the label before it. An operation of the engine is no way out of
 /// the program, so it runs, and its result keeps the label.

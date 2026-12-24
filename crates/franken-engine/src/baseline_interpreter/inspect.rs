@@ -1132,6 +1132,17 @@ impl InterpreterCore {
         self.inspect_value(&mut state, value, 0)
     }
 
+    /// The object that a Proxy without traps stands for, or the object itself.
+    fn past_proxies(&self, mut id: ObjectId) -> ObjectId {
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            match self.proxy_record(id) {
+                Ok(Some((target, _, false))) => id = target,
+                _ => break,
+            }
+        }
+        id
+    }
+
     /// Node's `determineSpecificType` (lib/internal/errors.js), the
     /// "Received ..." of an ERR_INVALID_ARG_TYPE message: `null` or
     /// `undefined`, `function <name>`, `an instance of <constructor>`, else
@@ -1145,7 +1156,7 @@ impl InterpreterCore {
                 format!("function {}", self.inspect_function_name(None, value))
             }
             Value::Object(id) if !value.is_callable() => {
-                match self.inspect_constructor_name(None, *id) {
+                match self.inspect_constructor_name(None, self.past_proxies(*id)) {
                     Some(name) => format!("an instance of {name}"),
                     None => self
                         .inspect_with_depth(None, value, -1)
@@ -1420,6 +1431,38 @@ impl InterpreterCore {
         format: impl FnOnce(&mut Self) -> Result<JsString, InterpreterError>,
     ) -> Result<Value, InterpreterError> {
         let context = self.join_arg_range_label(args)?;
+        self.observed_operation(context, |core| {
+            let mut outcome = (|| {
+                for value in values {
+                    core.console_observe_reachable_value_in_module(module, value)?;
+                }
+                let text = format(core)?;
+                core.check_string_limit(text.len())?;
+                Ok(text)
+            })();
+            if let Err(error) = core.observe_scoped_callback_result() {
+                outcome = Err(error);
+            }
+            match outcome {
+                Err(error) if Self::js_catchable_error_name(&error).is_some() => {
+                    Err(match core.scoped_native_error(&error) {
+                        Ok(error) | Err(error) => error,
+                    })
+                }
+                outcome => outcome.map(Value::Str),
+            }
+        })
+    }
+
+    /// Runs `produce` under a label that starts at `context` and only rises:
+    /// it joins whatever the operation observes, also what guest code that it
+    /// calls returns. The pending label holds it afterwards; after a throw the
+    /// exception carries it as well.
+    fn observed_operation<T>(
+        &mut self,
+        context: Label,
+        produce: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
+    ) -> Result<T, InterpreterError> {
         let context_bytes = Self::estimate_label_bytes(&context);
         let previous_bytes = self
             .active_inline_callback_context_label
@@ -1432,43 +1475,29 @@ impl InterpreterCore {
             return Err(error);
         }
         let previous = self.active_inline_callback_context_label.replace(context);
-        let mut outcome = (|| {
-            for value in values {
-                self.console_observe_reachable_value_in_module(module, value)?;
-            }
-            let text = format(self)?;
-            self.check_string_limit(text.len())?;
-            Ok(text)
-        })();
+        let mut outcome = produce(self);
         if let Err(error) = self.observe_scoped_callback_result() {
             outcome = Err(error);
-        }
-        if let Err(error) = &outcome
-            && Self::js_catchable_error_name(error).is_some()
-        {
-            outcome = match self.scoped_native_error(error) {
-                Ok(error) | Err(error) => Err(error),
-            };
         }
         let context = self
             .active_inline_callback_context_label
             .take()
-            .expect("the formatter restores the operation context");
-        if outcome.is_ok() {
-            let joined = self.clone_dominant_label_with_temporary_budget(
-                &context,
-                self.pending_hostcall_result_label
-                    .as_ref()
-                    .unwrap_or(&Label::Public),
-                0,
-            );
-            if let Err(error) =
-                joined.and_then(|label| self.replace_pending_hostcall_result_label(Some(label)))
-            {
-                outcome = Err(error);
-            }
-        } else if matches!(outcome, Err(InterpreterError::UncaughtException { .. }))
+            .expect("the operation restores its context");
+        if matches!(outcome, Err(InterpreterError::UncaughtException { .. }))
             && let Err(error) = self.join_pending_exception_label(&context)
+        {
+            outcome = Err(error);
+        }
+        let joined = self.clone_dominant_label_with_temporary_budget(
+            &context,
+            self.pending_hostcall_result_label
+                .as_ref()
+                .unwrap_or(&Label::Public),
+            0,
+        );
+        if let Err(error) =
+            joined.and_then(|label| self.replace_pending_hostcall_result_label(Some(label)))
+            && outcome.is_ok()
         {
             outcome = Err(error);
         }
@@ -1478,7 +1507,32 @@ impl InterpreterCore {
             .saturating_sub(Self::estimate_label_bytes(&context))
             .saturating_add(previous_bytes);
         self.json_release_temporary(previous_bytes);
-        outcome.map(Value::Str)
+        outcome
+    }
+
+    /// Makes text for the console method `method` and checks it as the
+    /// arguments were checked. A getter, a `toString` or a Proxy trap that the
+    /// method runs can return protected data that the arguments did not show.
+    pub(super) fn console_text<T>(
+        &mut self,
+        method: &str,
+        produce: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
+    ) -> Result<T, InterpreterError> {
+        let context = self.json_parse_context_label()?;
+        let earlier = self.take_pending_hostcall_result_label();
+        let text = self.observed_operation(context, produce)?;
+        let label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        self.join_into_pending_hostcall_result_label(earlier)?;
+        if !label.can_flow_to(&Label::Internal) || !self.run_label.can_flow_to(&Label::Internal) {
+            self.evaluate_sink_flow_decision(
+                &format!("console:{method}"),
+                &label,
+                &Label::Internal,
+            )?;
+        }
+        Ok(text)
     }
 
     /// The internal type `util.types` tests: the engine's tag of a native

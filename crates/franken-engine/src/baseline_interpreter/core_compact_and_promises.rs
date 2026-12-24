@@ -2302,6 +2302,7 @@ impl InterpreterCore {
                     self.alloc_iterator(RuntimeIteratorState::ForIn(RuntimeForInState {
                         object_id: empty,
                         keys: Vec::new(),
+                        inherited: 0..0,
                         next_index: 0,
                         deleted_keys: BTreeSet::new(),
                         done: false,
@@ -2378,8 +2379,8 @@ impl InterpreterCore {
                 continue_at = Some(prototype);
             }
         }
-        let keys = if let Some(keys) = self.linked_namespace_names(object_id, true)? {
-            keys
+        let (keys, inherited) = if let Some(keys) = self.linked_namespace_names(object_id, true)? {
+            (keys, 0..0)
         } else {
             self.collect_for_in_keys_continuing(module, object_id, &leading, continue_at)?
         };
@@ -2399,6 +2400,7 @@ impl InterpreterCore {
         let handle = self.alloc_iterator(RuntimeIteratorState::ForIn(RuntimeForInState {
             object_id,
             keys,
+            inherited,
             next_index: 0,
             deleted_keys: BTreeSet::new(),
             done: false,
@@ -2409,17 +2411,40 @@ impl InterpreterCore {
     }
 
     /// Whether an object or one it inherits from stores the property `key`.
-    fn finds_property(heap: &Heap, object_id: ObjectId, key: &JsString) -> bool {
+    fn finds_property(
+        heap: &Heap,
+        builtin_prototypes: &BTreeMap<String, ObjectId>,
+        object_id: ObjectId,
+        key: &JsString,
+    ) -> bool {
         let key = RuntimePropertyKey::String(key.clone());
-        let mut next = Some(object_id);
+        let mut id = object_id;
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-            let Some(object) = next.and_then(|id| heap.get(id.0 as usize)) else {
+            let Some(object) = heap.get(id.0 as usize) else {
                 return false;
             };
             if object.contains_own_runtime_property(&key) {
                 return true;
             }
-            next = object.prototype;
+            // indexed_own_entries also enumerates indices outside the
+            // ordinary property store on String wrappers and typed arrays.
+            if let Some(name) = key.as_str() {
+                if let Some(Value::Str(text)) = object.primitive_value()
+                    && Self::string_has_own_property(text, name)
+                {
+                    return true;
+                }
+                if let Some(view) = &object.typed_array
+                    && let Some(index) = Self::typed_array_integer_index_key(name)
+                    && index < view.length
+                {
+                    return true;
+                }
+            }
+            let Some(next) = Self::prototype_link_from(builtin_prototypes, object, id) else {
+                return false;
+            };
+            id = next;
         }
         false
     }
@@ -2442,14 +2467,22 @@ impl InterpreterCore {
                 } else {
                     let mut next_value = None;
                     while state.next_index < state.keys.len() {
-                        let key = state.keys[state.next_index].clone();
+                        let index = state.next_index;
+                        let key = &state.keys[index];
                         state.next_index += 1;
-                        // Node visits a deleted key that is back, or still
-                        // inherited, when its turn comes.
-                        if !state.deleted_keys.contains(&key)
-                            || Self::finds_property(heap, state.object_id, &key)
+                        // Only own deletions notify this iterator. Recheck
+                        // inherited names lazily so removing a prototype key
+                        // never scans unrelated loops. A restored key or one
+                        // still present farther up the chain is visited.
+                        if (!state.inherited.contains(&index) && !state.deleted_keys.contains(key))
+                            || Self::finds_property(
+                                heap,
+                                &self.builtin_prototypes,
+                                state.object_id,
+                                key,
+                            )
                         {
-                            next_value = Some(Value::Str(key));
+                            next_value = Some(Value::Str(key.clone()));
                             break;
                         }
                     }
@@ -6898,15 +6931,23 @@ impl InterpreterCore {
         object: &HeapObject,
         id: ObjectId,
     ) -> Option<ObjectId> {
+        Self::prototype_link_from(&self.builtin_prototypes, object, id)
+    }
+
+    fn prototype_link_from(
+        builtin_prototypes: &BTreeMap<String, ObjectId>,
+        object: &HeapObject,
+        id: ObjectId,
+    ) -> Option<ObjectId> {
         if object.prototype.is_some() || object.is_null_prototype {
             return object.prototype;
         }
-        let object_prototype = self.builtin_prototypes.get("Object").copied();
+        let object_prototype = builtin_prototypes.get("Object").copied();
         if object_prototype == Some(id) {
             return None;
         }
         if object.is_array
-            && let Some(array_prototype) = self.builtin_prototypes.get("Array").copied()
+            && let Some(array_prototype) = builtin_prototypes.get("Array").copied()
             && array_prototype != id
         {
             return Some(array_prototype);

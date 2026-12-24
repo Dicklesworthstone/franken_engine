@@ -8606,6 +8606,7 @@ impl InterpreterCore {
         object_id: ObjectId,
     ) -> Result<Vec<JsString>, InterpreterError> {
         self.collect_for_in_keys_continuing(module, object_id, &[], None)
+            .map(|(keys, _)| keys)
     }
 
     /// The for-in keys of `object_id` and its prototype chain. After
@@ -8620,8 +8621,13 @@ impl InterpreterCore {
         object_id: ObjectId,
         leading: &[ObjectId],
         continue_at: Option<ObjectId>,
-    ) -> Result<Vec<JsString>, InterpreterError> {
+    ) -> Result<(Vec<JsString>, std::ops::Range<usize>), InterpreterError> {
         let mut keys = Vec::new();
+        let mut inherited = 0..0;
+        // A callable's value-level chain can differ from its backing
+        // object's heap links. A Proxy can also replace the rest of the
+        // chain via getPrototypeOf, even when ownKeys returns no names.
+        let mut ordinary_chain = leading.is_empty() && continue_at.is_none();
         let mut seen = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut current = Some(object_id);
@@ -8634,6 +8640,7 @@ impl InterpreterCore {
                 break;
             }
             if self.active_proxy_record(id, "ownKeys")?.is_some() {
+                ordinary_chain = false;
                 // bd-9trje: enumerate a Proxy level's enumerable String keys via
                 // the ownKeys + getOwnPropertyDescriptor traps.
                 for key in self.proxy_own_enumerable_string_keys(module, id)? {
@@ -8665,6 +8672,12 @@ impl InterpreterCore {
                     }
                 }
             }
+            if ordinary_chain {
+                if depth == 0 {
+                    inherited.start = keys.len();
+                }
+                inherited.end = keys.len();
+            }
             // An exotic value's backing object continues at the value's own
             // [[Prototype]] (a generator's recorded `prototype`, a Promise
             // subclass's, or the intrinsic), not at the backing object's link
@@ -8679,7 +8692,7 @@ impl InterpreterCore {
             depth += 1;
         }
 
-        Ok(keys)
+        Ok((keys, inherited))
     }
 
     pub(super) fn collect_for_of_values(

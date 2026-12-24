@@ -1347,6 +1347,7 @@ fn alloc_iterator_updates_memory_incrementally() {
     let iterator = RuntimeIteratorState::ForIn(RuntimeForInState {
         object_id: ObjectId(0),
         keys: vec![JsString::from("alpha"), JsString::from("beta")],
+        inherited: 0..0,
         next_index: 0,
         deleted_keys: BTreeSet::new(),
         done: false,

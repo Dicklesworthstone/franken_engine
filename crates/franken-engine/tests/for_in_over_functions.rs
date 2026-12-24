@@ -16,7 +16,7 @@ use frankenengine_engine::ir_contract::Ir0Module;
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
 
-/// (name, program, Node v22.2.0 output)
+/// (name, program, Node v22.2.0 output unless marked otherwise)
 const CASES: &[(&str, &str, &str)] = &[
     (
         "for_in_over_functions",
@@ -53,6 +53,51 @@ const CASES: &[(&str, &str, &str)] = &[
         "for_in_while_the_body_removes_keys",
         r#"const run = (o, op) => { const s = []; for (const k in o) { s.push(k); if (s.length < 6) op(o, s.length); } return s.join(''); }; const like = { 0: 'x', 1: 'y', 2: 'z', length: 3 }; console.log(run([1, 2, 3], (a) => a.pop()), run([1, 2, 3], (a) => a.shift()), run([1, , 3], (a) => a.pop()), run([1, , 3], (a) => a.shift()), run([1, 2, 3, 4], (a) => a.splice(1, 2)), run([3, , 1], (a) => a.sort()), run(like, (a) => Array.prototype.pop.call(a)), run([1, 2, 3], (a) => { for (const j in a) if (j === '1') a.pop(); }), run({ a: 1, b: 2 }, (o) => Reflect.deleteProperty(o, 'b')), '|', run({ a: 1, b: 2, c: 3 }, (o, n) => { if (n === 1) { delete o.b; o.b = 9; } }), run({ a: 1, b: 2, c: 3 }, (o, n) => { if (n === 1) delete o.c; else if (n === 2) o.c = 9; }), run([1, 2, 3], (a) => { a.pop(); a.push(7); }), run([1, 2, 3], (a) => { a.length = 1; a[2] = 5; }), run(Object.assign(Object.create({ b: 0 }), { a: 1, b: 2 }), (o) => { delete o.b; }));"#,
         "01 01 0 0 01 0 01length 01 a | abc abc 012 02 ab",
+    ),
+    // bd-ddm7n, Node v26.15.1. Deleting a prototype property does not
+    // notify the loop over its descendant. Check it at its turn.
+    (
+        "inherited_deletion",
+        r#"var p = { a: 1, b: 2, c: 3 }; var o = Object.create(p); o.x = 1; var s = '';
+           for (var k in o) { s += k; if (k === 'a') delete p.b; }
+           console.log(s);"#,
+        "xac",
+    ),
+    // An ordinary prototype before a Proxy loses b. The Proxy's virtual
+    // key v has no heap slot and must still be visited.
+    (
+        "proxy_on_prototype_chain",
+        r#"var proxy = new Proxy({}, {
+               ownKeys() { return ['v']; },
+               getOwnPropertyDescriptor(t, k) {
+                   if (k !== 'v') return undefined;
+                   return { enumerable: true, configurable: true };
+               }
+           });
+           var p = Object.create(proxy); p.a = 1; p.b = 2;
+           var o = Object.create(p); o.x = 1; var s = '';
+           for (var k in o) { s += k; if (k === 'a') delete p.b; }
+           console.log(s);"#,
+        "xav",
+    ),
+    (
+        "inherited_restoration_and_shadowing",
+        r#"var parent = { b: 4, d: 5 }; var p = Object.create(parent);
+           p.a = 1; p.b = 2; p.c = 3; var o = Object.create(p); var s = '';
+           for (var k in o) {
+               s += k;
+               if (k === 'a') { delete p.b; delete p.c; p.c = 9; delete parent.d; }
+           }
+           console.log(s);"#,
+        "abc",
+    ),
+    (
+        "implicit_prototypes_and_indexed_keys",
+        r#"function keys(o) { var s = ''; for (var k in o) s += k; return s; }
+           Array.prototype.a = 1; Object.prototype.b = 2;
+           console.log(keys([]), keys({}), keys(Object.create(new String('xy'))),
+                       keys(Object.create(new Uint8Array(2))));"#,
+        "ab b 01b 01b",
     ),
 ];
 fn console_output(source: &str) -> Result<String, String> {

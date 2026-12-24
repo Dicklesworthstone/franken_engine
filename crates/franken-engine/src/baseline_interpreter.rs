@@ -13829,6 +13829,8 @@ pub type Object = HeapObject;
 struct RuntimeForInState {
     object_id: ObjectId,
     keys: Vec<JsString>,
+    /// Keys inherited through ordinary heap links, before any Proxy traps.
+    inherited: std::ops::Range<usize>,
     next_index: usize,
     deleted_keys: BTreeSet<JsString>,
     done: bool,

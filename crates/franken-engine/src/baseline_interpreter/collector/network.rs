@@ -239,6 +239,7 @@ impl InterpreterCore {
                 exit_code,
                 signal,
                 error,
+                hears_error: _,
                 scheduled_events: _,
             } = state;
             for value in [stdout, stderr, exit_code, signal].into_iter().chain(error) {
@@ -540,6 +541,7 @@ mod tests {
                 exit_code: Value::Int(1),
                 signal: Value::Null,
                 error: Some(Value::Object(error)),
+                hears_error: false,
                 scheduled_events: BTreeSet::new(),
             },
         )
@@ -638,7 +640,7 @@ mod tests {
             for _ in 0..32 {
                 let (child, _) = child_and_streams(&mut core);
                 let stdout = core.alloc_object_with_prototype(None).expect("output");
-                let mut state = InterpreterCore::pending_child_process_state();
+                let mut state = InterpreterCore::pending_child_process_state(false);
                 state.settled = true;
                 state.stdout = Value::Object(stdout);
                 state.stdout_has_data = true;
@@ -683,7 +685,7 @@ mod tests {
     fn completed_child_listener_cycles_are_weak_but_escaped_once_wrappers_keep_their_target() {
         let mut core = process_core();
         let (child, streams) = child_and_streams(&mut core);
-        let mut state = InterpreterCore::pending_child_process_state();
+        let mut state = InterpreterCore::pending_child_process_state(false);
         state.settled = true;
         core.replace_child_process_state(child, state)
             .expect("state");

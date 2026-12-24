@@ -2590,7 +2590,7 @@ impl InterpreterCore {
         Ok(child)
     }
 
-    pub(super) fn pending_child_process_state() -> CompletedChildProcessState {
+    pub(super) fn pending_child_process_state(hears_error: bool) -> CompletedChildProcessState {
         CompletedChildProcessState {
             settled: false,
             stdout: Value::Null,
@@ -2600,6 +2600,7 @@ impl InterpreterCore {
             exit_code: Value::Null,
             signal: Value::Null,
             error: None,
+            hears_error,
             scheduled_events: BTreeSet::new(),
         }
     }
@@ -2698,10 +2699,10 @@ impl InterpreterCore {
                     Some(self.native_error_to_thrown_value(&error)?),
                 ),
             };
-        let scheduled_events = self
+        let (hears_error, scheduled_events) = self
             .completed_child_processes
             .get(&child)
-            .map(|state| state.scheduled_events.clone())
+            .map(|state| (state.hears_error, state.scheduled_events.clone()))
             .unwrap_or_default();
         self.replace_child_process_state(
             child,
@@ -2714,6 +2715,7 @@ impl InterpreterCore {
                 exit_code,
                 signal,
                 error,
+                hears_error,
                 scheduled_events,
             },
         )
@@ -3278,6 +3280,7 @@ impl InterpreterCore {
                 });
             }
             let child = self.allocate_child_process_facade(&options)?;
+            let hears_error = discriminator != "\0processop:spawn";
             match self
                 .perform_process_request(ProcessSpawnRequest::Spawn { launch }, &request_label)
             {
@@ -3289,9 +3292,10 @@ impl InterpreterCore {
                         .saturating_add(Self::estimate_string_bytes(&handle));
                     self.apply_memory_component_delta(0, handle_bytes)?;
                     self.child_process_handles.insert(child, handle.clone());
-                    if let Err(error) =
-                        self.replace_child_process_state(child, Self::pending_child_process_state())
-                    {
+                    if let Err(error) = self.replace_child_process_state(
+                        child,
+                        Self::pending_child_process_state(hears_error),
+                    ) {
                         return Err(self.cleanup_process_handle_after_error(&handle, error));
                     }
                     let spawn_sequence =
@@ -3346,6 +3350,9 @@ impl InterpreterCore {
                 }
                 Err(error) => {
                     self.settle_child_process(child, Err(error.clone()))?;
+                    if let Some(state) = self.completed_child_processes.get_mut(&child) {
+                        state.hears_error = hears_error;
+                    }
                     self.raise_run_label(&callback_label)?;
                     if let Some(callback) = callback_id {
                         let thrown = self.native_error_to_thrown_value(&error)?;
@@ -12090,7 +12097,13 @@ impl InterpreterCore {
         let readable_consumer = event.as_str() == Some("error")
             && self.readable_to_array_error_event(target_id, arguments.first(), &emission_label)?;
         if records.is_empty() {
-            if event.as_str() == Some("error") && !settled_waiter && !readable_consumer {
+            let heard = settled_waiter
+                || readable_consumer
+                || self
+                    .completed_child_processes
+                    .get(&target_id)
+                    .is_some_and(|child| child.hears_error);
+            if event.as_str() == Some("error") && !heard {
                 let thrown = if let Some(value) = arguments.first() {
                     value.clone()
                 } else {

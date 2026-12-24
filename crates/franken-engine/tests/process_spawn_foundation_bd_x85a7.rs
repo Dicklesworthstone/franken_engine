@@ -2082,6 +2082,58 @@ fn async_exec_callback_receives_output_in_the_requested_encoding() {
     );
 }
 
+/// `exec` and `execFile` hear of a failed child themselves and tell the callback,
+/// if there is one. The program needs no `error` listener. The lines are what
+/// Node v26.15.1 prints for a program it may not start.
+#[test]
+fn a_failed_exec_reports_to_its_callback_and_the_program_goes_on() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for (source, printed) in [
+            (
+                "cp.execFile('tool', ['a'], (error, out, err) => { \
+                     console.log('callback', error.code, JSON.stringify([out, err])); \
+                 }).on('close', () => console.log('closed'));",
+                &["callback EACCES [\"\",\"\"]", "closed"][..],
+            ),
+            (
+                "cp.exec('tool a', (error) => console.log('callback', error.code));",
+                &["callback EACCES"],
+            ),
+            (
+                "cp.execFile('tool', []); setImmediate(() => { \
+                     setImmediate(() => console.log('goes on')); \
+                 });",
+                &["goes on"],
+            ),
+            (
+                "cp.execFile('tool', [], () => console.log('callback')) \
+                     .on('error', (error) => console.log('listener', error.code));",
+                &["callback", "listener EACCES"],
+            ),
+        ] {
+            let mut engine = first_class_process_engine(lane);
+            engine.set_process_spawn(
+                Arc::new(RecordingProcessSpawn::denying()),
+                Arc::new(InMemoryHostEffectJournal::recording()),
+                test_process_authority(),
+            );
+            let mut package = first_class_process_package(&format!(
+                "const cp = require('child_process'); {source}"
+            ));
+            package.capabilities.push("timer".into());
+            let result = engine
+                .execute(&package)
+                .unwrap_or_else(|error| panic!("{lane:?}: {source}: {error}"));
+            let lines: Vec<_> = result
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect();
+            assert_eq!(lines, printed, "{lane:?}: {source}");
+        }
+    }
+}
+
 #[test]
 fn unhandled_async_spawn_error_escapes_the_event_loop_boundary() {
     let provider = Arc::new(RecordingProcessSpawn::denying());

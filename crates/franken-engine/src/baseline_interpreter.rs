@@ -20124,6 +20124,9 @@ struct CompletedChildProcessState {
     exit_code: Value,
     signal: Value,
     error: Option<Value>,
+    /// `exec` and `execFile` listen for `error` themselves, also without a
+    /// callback. A `spawn` leaves that to the program.
+    hears_error: bool,
     scheduled_events: BTreeSet<String>,
 }
 

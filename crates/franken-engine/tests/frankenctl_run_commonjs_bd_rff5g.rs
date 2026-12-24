@@ -335,6 +335,54 @@ fn a_sandboxed_program_finds_the_environment_of_its_manifest_bd_8txao() {
     assert!(error.contains("`environment` needs"), "{error}");
 }
 
+/// Random bytes come from the operating system, not from the sandbox's folder,
+/// so a grant for them works in a sandbox that has none.
+#[test]
+fn a_random_read_grant_needs_no_folder() {
+    let root = temp_dir("fe_sandbox_entropy");
+    let manifest = root.join("manifest.json");
+    let program = root.join("random.js");
+    fs::write(
+        &program,
+        "const crypto = require('crypto');\n\
+         crypto.randomBytes(8, (err, bytes) => { if (err) throw err; console.log('drew', bytes.length); });\n",
+    )
+    .expect("random.js");
+    let run = |requests: Option<u64>| {
+        let grants = ["builtin", "console", "module_load", "random_read"]
+            .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}));
+        let mut policy = serde_json::json!({
+            "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+            "agent_id": "random",
+            "tool_grants": grants,
+        });
+        if let Some(requests) = requests {
+            policy["host_io_budget"] = serde_json::json!({"requests": requests, "request_bytes": 4096, "max_in_flight": 1});
+        }
+        fs::write(&manifest, policy.to_string()).expect("manifest");
+        frankenctl(&[
+            "agent-sandbox",
+            "--manifest",
+            utf8(&manifest),
+            "--input",
+            utf8(&program),
+        ])
+    };
+    let output = run(None);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let saved = root.join("report.json");
+    fs::write(&saved, &output.stdout).expect("report.json");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("drew 8"), "{text}");
+    let output = frankenctl(&["replay", "run", "--mode", "strict", "--trace", utf8(&saved)]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(run(Some(1)).status.success());
+    assert!(
+        !run(Some(0)).status.success(),
+        "an exhausted budget ends the run"
+    );
+}
+
 /// Under `--goal script`, `require` is an ambient identifier and a relative
 /// require is refused at lowering.
 #[test]

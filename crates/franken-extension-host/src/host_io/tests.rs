@@ -223,6 +223,45 @@ fn sandboxed_random_read_is_capability_checked_and_bounded() {
 }
 
 #[test]
+fn entropy_without_a_sandbox_directory_answers_only_random_reads() {
+    let provider = EntropyHostIo::with_provider(std::sync::Arc::new(DenyAllHostIo));
+    let read = |provider: &EntropyHostIo, byte_len, granted: &[HostIoCapability]| {
+        provider.perform(&HostIoRequest::RandomRead { byte_len }, granted)
+    };
+    let granted = [HostIoCapability::RandomRead, HostIoCapability::FsRead];
+    assert!(matches!(
+        read(&provider, 32, &granted),
+        Ok(HostIoResponse::RandomRead { ref bytes }) if bytes.len() == 32
+    ));
+    assert!(matches!(
+        read(&provider, 32, &[HostIoCapability::FsRead]),
+        Err(HostIoError::CapabilityMissing {
+            capability: HostIoCapability::RandomRead
+        })
+    ));
+    let too_many = SANDBOXED_HOST_IO_MAX_RANDOM_BYTES_PER_REQUEST + 1;
+    assert!(matches!(
+        read(&provider, too_many, &granted),
+        Err(HostIoError::Io { .. })
+    ));
+    let clone = provider.clone();
+    let largest = SANDBOXED_HOST_IO_MAX_RANDOM_BYTES_PER_REQUEST;
+    let whole = SANDBOXED_HOST_IO_RANDOM_BUDGET_BYTES / largest;
+    let answered = (0..whole)
+        .filter(|_| read(&clone, largest, &granted).is_ok())
+        .count();
+    assert_eq!(answered as u64, whole - 1, "clones share one budget");
+
+    let request = HostIoRequest::FsRead {
+        path: "/etc/hostname".to_string(),
+    };
+    assert_eq!(
+        format!("{:?}", provider.perform(&request, &granted)),
+        format!("{:?}", DenyAllHostIo.perform(&request, &granted))
+    );
+}
+
+#[test]
 fn sandboxed_random_budget_is_shared_across_provider_clones() {
     use std::sync::atomic::Ordering;
 

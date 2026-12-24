@@ -727,6 +727,116 @@ impl EnvironmentSnapshotHostIo {
     }
 }
 
+/// Operating-system entropy composed with an existing provider, for an
+/// execution that may read it and has no sandbox directory. The limits are
+/// those of [`SandboxedHostIo`], and clones share one entropy budget.
+#[derive(Debug, Clone)]
+pub struct EntropyHostIo {
+    random_bytes_remaining: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    inner: std::sync::Arc<dyn HostIoProvider>,
+}
+
+impl EntropyHostIo {
+    pub fn with_provider(inner: std::sync::Arc<dyn HostIoProvider>) -> Self {
+        Self {
+            random_bytes_remaining: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                SANDBOXED_HOST_IO_RANDOM_BUDGET_BYTES,
+            )),
+            inner,
+        }
+    }
+}
+
+impl HostIoProvider for EntropyHostIo {
+    fn name(&self) -> &str {
+        "entropy-host-io"
+    }
+
+    fn filesystem_exception_provenance(&self) -> HostIoExceptionProvenance {
+        self.inner.filesystem_exception_provenance()
+    }
+
+    fn network_revocation(&self) -> Option<NetworkRevocation> {
+        self.inner.network_revocation()
+    }
+
+    fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
+        self.perform_controlled(
+            request,
+            granted,
+            std::sync::Arc::new(UnrestrictedHostIoControl),
+        )
+    }
+
+    fn perform_controlled(
+        &self,
+        request: &HostIoRequest,
+        granted: &[HostIoCapability],
+        control: std::sync::Arc<dyn HostIoControl>,
+    ) -> HostIoOutcome {
+        let HostIoRequest::RandomRead { byte_len } = request else {
+            return self.inner.perform_controlled(request, granted, control);
+        };
+        if !capability_granted(granted, HostIoCapability::RandomRead) {
+            return Err(HostIoError::CapabilityMissing {
+                capability: HostIoCapability::RandomRead,
+            });
+        }
+        let control = OperationControl::new(control);
+        control.check_host()?;
+        let outcome = read_entropy(
+            &self.random_bytes_remaining,
+            SANDBOXED_HOST_IO_MAX_RANDOM_BYTES_PER_REQUEST,
+            *byte_len,
+        );
+        control.check_host()?;
+        outcome
+    }
+}
+
+/// Read `byte_len` bytes, at most `per_request_cap`, from the operating
+/// system's generator and take them off `remaining`.
+fn read_entropy(
+    remaining: &std::sync::atomic::AtomicU64,
+    per_request_cap: u64,
+    byte_len: u64,
+) -> HostIoOutcome {
+    use rand::RngCore;
+    use std::sync::atomic::Ordering;
+
+    if byte_len > per_request_cap {
+        return Err(HostIoError::Io {
+            detail: format!(
+                "random read of {byte_len} bytes exceeds the {per_request_cap}-byte per-request cap"
+            ),
+        });
+    }
+    let byte_len_usize = usize::try_from(byte_len).map_err(|_| HostIoError::Io {
+        detail: format!("random read of {byte_len} bytes exceeds host addressable memory"),
+    })?;
+    if remaining
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            remaining.checked_sub(byte_len)
+        })
+        .is_err()
+    {
+        return Err(HostIoError::Io {
+            detail: format!(
+                "random read of {byte_len} bytes exceeds the remaining per-run entropy budget"
+            ),
+        });
+    }
+
+    let mut bytes = vec![0u8; byte_len_usize];
+    if let Err(error) = rand::rngs::OsRng.try_fill_bytes(&mut bytes) {
+        remaining.fetch_add(byte_len, Ordering::AcqRel);
+        return Err(HostIoError::Io {
+            detail: format!("operating-system CSPRNG unavailable: {error}"),
+        });
+    }
+    Ok(HostIoResponse::RandomRead { bytes })
+}
+
 /// Validate request shape before it is cloned, journaled or dispatched.
 pub fn validate_environment_name(name: &str) -> Result<(), HostIoError> {
     if name.len() > ENVIRONMENT_NAME_MAX_BYTES || name.contains(['\0', '=']) {
@@ -3317,45 +3427,12 @@ impl SandboxedHostIo {
     }
 
     fn random_read(&self, byte_len: u64) -> HostIoOutcome {
-        use rand::RngCore;
-        use std::sync::atomic::Ordering;
-
-        let per_request_cap = self
-            .max_bytes
-            .min(SANDBOXED_HOST_IO_MAX_RANDOM_BYTES_PER_REQUEST);
-        if byte_len > per_request_cap {
-            return Err(HostIoError::Io {
-                detail: format!(
-                    "random read of {byte_len} bytes exceeds the {per_request_cap}-byte per-request cap"
-                ),
-            });
-        }
-        let byte_len_usize = usize::try_from(byte_len).map_err(|_| HostIoError::Io {
-            detail: format!("random read of {byte_len} bytes exceeds host addressable memory"),
-        })?;
-        if self
-            .random_bytes_remaining
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(byte_len)
-            })
-            .is_err()
-        {
-            return Err(HostIoError::Io {
-                detail: format!(
-                    "random read of {byte_len} bytes exceeds the remaining per-run entropy budget"
-                ),
-            });
-        }
-
-        let mut bytes = vec![0u8; byte_len_usize];
-        if let Err(error) = rand::rngs::OsRng.try_fill_bytes(&mut bytes) {
-            self.random_bytes_remaining
-                .fetch_add(byte_len, Ordering::AcqRel);
-            return Err(HostIoError::Io {
-                detail: format!("operating-system CSPRNG unavailable: {error}"),
-            });
-        }
-        Ok(HostIoResponse::RandomRead { bytes })
+        read_entropy(
+            &self.random_bytes_remaining,
+            self.max_bytes
+                .min(SANDBOXED_HOST_IO_MAX_RANDOM_BYTES_PER_REQUEST),
+            byte_len,
+        )
     }
 
     fn network_recv(

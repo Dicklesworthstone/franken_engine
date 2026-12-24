@@ -115,6 +115,7 @@ builtin:CryptoObjectVerify
 builtin:CryptoPbkdf2
 builtin:CryptoPbkdf2Sync
 builtin:CryptoRandomBytes
+builtin:CryptoRandomFill
 builtin:CryptoRandomFillSync
 builtin:CryptoRandomInt
 builtin:CryptoRandomUUID

@@ -10848,9 +10848,9 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     if let Some(ingress) = data_contract_ingress.as_ref() {
         orchestrator.set_data_contract_ingress(ingress.clone());
     }
-    let with_environment = |provider| {
+    let with_granted_sources = |provider| {
         manifest
-            .with_environment(provider)
+            .with_granted_sources(provider)
             .map_err(|error| format!("agent-sandbox manifest rejected: {error}"))
     };
     // Host I/O stays deny-all unless the manifest declares a sandbox root
@@ -10860,7 +10860,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         .build_host_io_provider()
         .map_err(|error| format!("failed to configure agent-sandbox host I/O: {error}"))?
     {
-        let provider = with_environment(provider)?;
+        let provider = with_granted_sources(provider)?;
         orchestrator
             .set_host_io_with_journal(provider, Arc::new(InMemoryHostEffectJournal::recording()));
     } else {
@@ -10887,7 +10887,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         }
         // Capture the engine-owned constant denial without changing the
         // no-provider filesystem exception label used by source lowering.
-        let denied = with_environment(Arc::new(ReportHostIo::recording_denials()))?;
+        let denied = with_granted_sources(Arc::new(ReportHostIo::recording_denials()))?;
         orchestrator
             .set_host_io_with_journal(denied, Arc::new(InMemoryHostEffectJournal::recording()));
     }

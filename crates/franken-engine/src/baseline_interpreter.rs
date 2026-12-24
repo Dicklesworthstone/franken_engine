@@ -1149,6 +1149,8 @@ const CRYPTO_WORK_UNIT_BYTES: u64 = 1024;
 /// restoring the former 128x undercharge.
 const CRYPTO_SCRYPT_MIXES_PER_BUDGET_TICK: u64 = 2;
 const CRYPTO_MAX_SCRYPT_WORK_UNITS: u64 = 1_000_000;
+/// The most bytes that Node's random functions accept as a size.
+const CRYPTO_MAX_RANDOM_SIZE: usize = i32::MAX as usize;
 const CRYPTO_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 /// Conservative metadata and encoded-string headroom for publishing a crypto
 /// output. `encode_buffer_bytes` peaks at four bytes per source byte for its
@@ -1841,6 +1843,7 @@ pub(crate) fn capability_gate_key(tag: &str) -> &str {
         | "builtin:CryptoRandomUUID"
         | "builtin:CryptoRandomInt"
         | "builtin:CryptoRandomFillSync"
+        | "builtin:CryptoRandomFill"
         | "builtin:SubtleCryptoGenerateKey" => "random_read",
         "env:read"
         | "env:has"
@@ -9117,18 +9120,14 @@ impl BufferNumberFormat {
 /// A number as Node's ERR_OUT_OF_RANGE messages print it: an integer beyond
 /// 2 ** 32 with `_` between digit groups (`4_294_967_296`).
 fn node_out_of_range_received(number: f64) -> String {
-    if number.is_infinite() {
-        return if number > 0.0 {
-            "Infinity"
-        } else {
-            "-Infinity"
-        }
-        .to_string();
+    if number == 0.0 && number.is_sign_negative() {
+        return "-0".to_string();
     }
-    if number.is_nan() || number.fract() != 0.0 || number.abs() <= 4_294_967_296.0 {
-        return format!("{number}");
+    let text = Float64::new(number).to_string();
+    if !number.is_finite() || number.fract() != 0.0 || number.abs() <= 4_294_967_296.0 {
+        return text;
     }
-    group_decimal_digits(&format!("{number}"))
+    group_decimal_digits(&text)
 }
 
 /// `digits` (an optional `-` and decimal digits) with `_` between groups of

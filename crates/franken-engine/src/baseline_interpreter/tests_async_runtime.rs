@@ -3114,7 +3114,8 @@ fn zero_argument_entropy_hostcall_result_is_secret_bd_z1peg() {
         .turn()
         .macrotask
         .expect("randomBytes callback task");
-    assert_eq!(bytes_task.label, Label::Secret);
+    // The callback gets a public reference to a buffer of secret bytes.
+    assert_eq!(bytes_task.label, Label::Public);
     let bytes_args = bytes_core
         .pending_io_callbacks
         .get(&bytes_task.registration_seq)
@@ -3204,7 +3205,7 @@ fn zero_argument_entropy_hostcall_result_is_secret_bd_z1peg() {
         .expect("randomFillSync target");
     assert_eq!(
         fill_core
-            .crypto_random_fill_sync(RegRange { start: 8, count: 1 })
+            .crypto_random_fill(RegRange { start: 8, count: 1 }, false)
             .expect("randomFillSync"),
         Value::Object(fill_buffer)
     );

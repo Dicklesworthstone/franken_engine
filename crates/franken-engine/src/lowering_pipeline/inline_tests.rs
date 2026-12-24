@@ -5785,7 +5785,8 @@ fn crypto_authenticated_entropy_lowers_with_dedicated_capabilities_bd_opsnv() {
          crypto.randomInt(10);\n\
          crypto.randomInt(5, 8);\n\
          crypto.randomInt(10, (_error, _value) => {});\n\
-         crypto.randomFillSync(Buffer.alloc(8));\n",
+         crypto.randomFillSync(Buffer.alloc(8));\n\
+         crypto.randomFill(Buffer.alloc(8), (_error, _bytes) => {});\n",
         "crypto_entropy_bd_opsnv.js",
     );
     for (capability, expected_count) in [
@@ -5793,6 +5794,7 @@ fn crypto_authenticated_entropy_lowers_with_dedicated_capabilities_bd_opsnv() {
         ("builtin:CryptoRandomUUID", 1),
         ("builtin:CryptoRandomInt", 3),
         ("builtin:CryptoRandomFillSync", 1),
+        ("builtin:CryptoRandomFill", 1),
     ] {
         assert_eq!(
             count_hostcall_deep(&ops, capability),
@@ -5837,6 +5839,7 @@ fn crypto_inline_entropy_and_forged_provenance_never_emit_crypto_hostcalls_bd_2z
         "builtin:CryptoRandomUUID",
         "builtin:CryptoRandomInt",
         "builtin:CryptoRandomFillSync",
+        "builtin:CryptoRandomFill",
     ] {
         assert_eq!(count_hostcall_deep(&forged, capability), 0);
     }

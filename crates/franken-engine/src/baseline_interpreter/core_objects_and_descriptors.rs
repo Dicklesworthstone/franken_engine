@@ -6007,24 +6007,85 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn crypto_random_size(
+    /// The bytes that `value`, the argument `name`, asks for as a count of
+    /// elements. A part of a byte is left for the caller to drop.
+    fn crypto_random_count(
         &mut self,
-        value: &Value,
+        label: &Label,
         name: &str,
-        invocation_label: &Label,
-    ) -> Result<usize, InterpreterError> {
-        let size = self.crypto_integer_arg(value, name, true)?;
-        let cap = usize::try_from(SANDBOXED_HOST_IO_MAX_RANDOM_BYTES_PER_REQUEST)
-            .expect("random-read request cap fits usize");
-        if size > cap {
-            return Err(self.crypto_throw_node_error(
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                format!("crypto {name} exceeds the engine limit of {cap} bytes"),
-                invocation_label,
-            ));
+        value: &Value,
+        element_size: usize,
+        maximum: usize,
+    ) -> Result<f64, InterpreterError> {
+        let count = match value {
+            Value::Int(count) => *count as f64,
+            Value::Float(count) => count.inner(),
+            _ => {
+                let subject = format!("\"{name}\" argument");
+                return Err(self.key_type_error(label, &subject, "of type number", value));
+            }
+        };
+        let bytes = count * element_size as f64;
+        if (0.0..=maximum as f64).contains(&bytes) {
+            return Ok(bytes);
         }
-        Ok(size)
+        Err(self.crypto_random_out_of_range(label, name, &format!(">= 0 && <= {maximum}"), bytes))
+    }
+
+    fn crypto_random_out_of_range(
+        &mut self,
+        label: &Label,
+        name: &str,
+        wanted: &str,
+        received: f64,
+    ) -> InterpreterError {
+        let received = node_out_of_range_received(received);
+        self.key_error(
+            label,
+            "RangeError",
+            "ERR_OUT_OF_RANGE",
+            format!(
+                "The value of \"{name}\" is out of range. It must be {wanted}. Received {received}"
+            ),
+        )
+    }
+
+    /// Refuse more bytes than one read of the random source gives.
+    fn check_random_request(&mut self, label: &Label, size: usize) -> Result<(), InterpreterError> {
+        const LIMIT: u64 = SANDBOXED_HOST_IO_MAX_RANDOM_BYTES_PER_REQUEST;
+        if size as u64 <= LIMIT {
+            return Ok(());
+        }
+        Err(self.key_error(
+            label,
+            "RangeError",
+            "ERR_OUT_OF_RANGE",
+            format!("{size} random bytes are more than the engine's limit of {LIMIT} for one call"),
+        ))
+    }
+
+    /// The buffer that `target` is or shows, where in it, how many bytes, and
+    /// the size of an element. `None` for any other value.
+    fn random_fill_range(
+        &self,
+        target: &Value,
+    ) -> Result<Option<(ObjectId, usize, usize, usize)>, InterpreterError> {
+        let Value::Object(object_id) = target else {
+            return Ok(None);
+        };
+        let object = self
+            .heap
+            .get(object_id.0 as usize)
+            .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
+        let element_size = if let Some(view) = &object.typed_array {
+            view.kind.element_size()
+        } else if object.data_view.is_some() || object.array_buffer.is_some() {
+            1
+        } else {
+            return Ok(None);
+        };
+        let (buffer, offset, length) = self.crypto_binary_view_range(target, true)?;
+        Ok(Some((buffer, offset, length, element_size)))
     }
 
     pub(super) fn crypto_random_bytes(
@@ -6032,25 +6093,16 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        let size_value = self.crypto_required_arg(args, 0, "random byte count")?;
+        self.require_random_read_capability()?;
+        let size = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let size =
+            self.crypto_random_count(&invocation_label, "size", &size, 1, CRYPTO_MAX_RANDOM_SIZE)?
+                as usize;
         let callback = match self.builtin_arg(args, 1)? {
             None | Some(Value::Undefined) => None,
-            Some(Value::Closure(callback)) => Some(callback),
-            Some(other) => {
-                return Err(InterpreterError::TypeError {
-                    expected: "randomBytes callback function".to_string(),
-                    got: other.type_name().to_string(),
-                });
-            }
+            Some(callback) => Some(self.crypto_callback(&callback, &invocation_label)?),
         };
-        if args.count > 2 {
-            return Err(InterpreterError::TypeError {
-                expected: "randomBytes(size[, callback])".to_string(),
-                got: format!("{} argument(s)", args.count),
-            });
-        }
-        self.require_random_read_capability()?;
-        let size = self.crypto_random_size(&size_value, "random byte count", &invocation_label)?;
+        self.check_random_request(&invocation_label, size)?;
         self.check_temporary_memory_budget(
             u64::try_from(size)
                 .unwrap_or(u64::MAX)
@@ -6066,18 +6118,28 @@ impl InterpreterCore {
             };
             bytes
         };
-        let output_label = invocation_label.join(&Label::Secret);
+        // The bytes are secret. That there is a new buffer for them, and that it
+        // is as long as the program asked for, is not.
         let value = self.crypto_output_value_with_temporary_budget(
             &bytes,
             None,
-            &output_label,
-            callback.is_none(),
+            &invocation_label,
+            false,
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         )?;
+        let output_label = invocation_label.join(&Label::Secret);
+        if let Value::Object(buffer) = value {
+            self.join_written_bytes_label(buffer, &output_label)?;
+        }
         if let Some(callback) = callback {
-            self.schedule_io_callback_with_label(callback, vec![Value::Null, value], output_label)?;
+            self.schedule_io_callback_with_label(
+                callback,
+                vec![Value::Null, value],
+                invocation_label,
+            )?;
             Ok(Value::Undefined)
         } else {
+            self.replace_pending_hostcall_result_label(Some(output_label))?;
             Ok(value)
         }
     }
@@ -6239,66 +6301,81 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn crypto_random_fill_sync(
+    /// `randomFillSync(buffer[, offset][, size])`, and `randomFill` with a
+    /// callback after them, which gets the same buffer.
+    pub(super) fn crypto_random_fill(
         &mut self,
         args: RegRange,
+        asynchronous: bool,
     ) -> Result<Value, InterpreterError> {
-        if !(1..=3).contains(&args.count) {
-            return Err(InterpreterError::TypeError {
-                expected: "randomFillSync(buffer[, offset][, size])".to_string(),
-                got: format!("{} argument(s)", args.count),
-            });
-        }
         self.require_random_read_capability()?;
-        let invocation_label = self.crypto_invocation_label(args)?;
-        let target = self.crypto_required_arg(args, 0, "randomFillSync Buffer")?;
-        let (buffer, view_offset, view_len) = self.crypto_binary_view_range(&target, false)?;
-        let offset = match self.builtin_arg(args, 1)? {
-            None | Some(Value::Undefined) => 0,
-            Some(value) => self.crypto_integer_arg(&value, "random fill offset", true)?,
-        };
-        if offset > view_len {
-            return Err(self.crypto_throw_node_error(
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                "randomFillSync offset exceeds the target view".to_string(),
-                &invocation_label,
-            ));
+        let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        // The bytes that are there now decide nothing.
+        let mut label = self.join_arg_range_label(args)?;
+        if let Value::Object(buffer) = &target
+            && let Some(size_label) = self.binary_size_label_ref(*buffer)
+        {
+            label = label.join(size_label);
         }
-        let size = match self.builtin_arg(args, 2)? {
-            None | Some(Value::Undefined) => view_len - offset,
-            Some(value) => {
-                self.crypto_random_size(&value, "random fill size", &invocation_label)?
+        let Some((buffer, view_offset, view_len, element_size)) =
+            self.random_fill_range(&target)?
+        else {
+            let wanted = "an instance of ArrayBuffer or ArrayBufferView";
+            return Err(self.key_type_error(&label, "\"buf\" argument", wanted, &target));
+        };
+        let mut offset = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let mut size = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
+        let callback = if asynchronous {
+            let callback = if offset.is_callable() {
+                size = Value::Undefined;
+                std::mem::replace(&mut offset, Value::Int(0))
+            } else if size.is_callable() {
+                std::mem::replace(&mut size, Value::Undefined)
+            } else {
+                self.builtin_arg(args, 3)?.unwrap_or(Value::Undefined)
+            };
+            Some(self.crypto_callback(&callback, &label)?)
+        } else {
+            if matches!(offset, Value::Undefined) {
+                offset = Value::Int(0);
             }
+            None
         };
-        let end = offset
-            .checked_add(size)
-            .ok_or_else(|| InterpreterError::RangeError {
-                message: "randomFillSync range overflows host address space".to_string(),
-            })?;
-        if end > view_len {
-            return Err(self.crypto_throw_node_error(
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                "randomFillSync range exceeds the target view".to_string(),
-                &invocation_label,
-            ));
-        }
+        let offset =
+            self.crypto_random_count(&label, "offset", &offset, element_size, view_len)? as usize;
+        let size = if matches!(size, Value::Undefined) {
+            view_len - offset
+        } else {
+            let size = self.crypto_random_count(
+                &label,
+                "size",
+                &size,
+                element_size,
+                CRYPTO_MAX_RANDOM_SIZE,
+            )?;
+            let end = size + offset as f64;
+            if end > view_len as f64 {
+                let wanted = format!("<= {view_len}");
+                return Err(self.crypto_random_out_of_range(&label, "size + offset", &wanted, end));
+            }
+            size as usize
+        };
+        self.check_random_request(&label, size)?;
         self.check_temporary_memory_budget(
             u64::try_from(size)
                 .unwrap_or(u64::MAX)
-                .saturating_add(Self::estimate_label_bytes(&invocation_label)),
+                .saturating_add(Self::estimate_label_bytes(&label)),
         )?;
         self.charge_crypto_work(Self::crypto_byte_work(size))?;
         let bytes = if size == 0 {
             Vec::new()
         } else {
             let Ok(bytes) = self.perform_random_read_effect(size) else {
-                return self.crypto_random_failure(invocation_label, None);
+                return self.crypto_random_failure(label, callback);
             };
             bytes
         };
-        let output_label = invocation_label.join(&Label::Secret);
+        let output_label = label.join(&Label::Secret);
         let absolute_start =
             view_offset
                 .checked_add(offset)
@@ -6323,6 +6400,10 @@ impl InterpreterCore {
             Ok::<(), InterpreterError>(())
         })??;
         self.join_written_bytes_label(buffer, &output_label)?;
+        if let Some(callback) = callback {
+            self.schedule_io_callback_with_label(callback, vec![Value::Null, target], label)?;
+            return Ok(Value::Undefined);
+        }
         self.replace_pending_hostcall_result_label(Some(output_label))?;
         Ok(target)
     }
@@ -11282,7 +11363,8 @@ impl InterpreterCore {
             "builtin:CryptoRandomBytes" => self.crypto_random_bytes(args),
             "builtin:CryptoRandomUUID" => self.crypto_random_uuid(args),
             "builtin:CryptoRandomInt" => self.crypto_random_int(args),
-            "builtin:CryptoRandomFillSync" => self.crypto_random_fill_sync(args),
+            "builtin:CryptoRandomFillSync" => self.crypto_random_fill(args, false),
+            "builtin:CryptoRandomFill" => self.crypto_random_fill(args, true),
             "builtin:CryptoGenerateKeyPairSync" => self.crypto_generate_key_pair_sync(args, module),
             "builtin:CryptoSign" => self.crypto_sign_sync(module, args),
             "builtin:CryptoVerify" => self.crypto_verify_sync(module, args),

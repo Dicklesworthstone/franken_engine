@@ -42,10 +42,12 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use frankenengine_extension_host::host_io::budget::{HostIoBudgetLimits, HostIoWorkBudget};
+use frankenengine_extension_host::host_io::budget::{
+    BudgetedHostIo, HostIoBudgetLimits, HostIoWorkBudget,
+};
 use frankenengine_extension_host::host_io::{
-    EnvironmentSnapshotHostIo, HostIoProvider, NetworkDestinationAllowlist, NetworkEgressPolicy,
-    SandboxedHostIo,
+    EntropyHostIo, EnvironmentSnapshotHostIo, HostIoProvider, NetworkDestinationAllowlist,
+    NetworkEgressPolicy, SandboxedHostIo,
 };
 use serde::{Deserialize, Serialize};
 
@@ -432,16 +434,22 @@ impl AgentSandboxManifest {
         Ok(Some(provider))
     }
 
-    /// `provider`, which also answers the reads that an `env_read` grant
-    /// allows: from `environment`, or as an empty environment without one.
-    pub fn with_environment(
+    /// `provider`, which also answers what a grant allows without a sandbox
+    /// directory. An `env_read` reads from `environment`, or an empty one, and
+    /// a `random_read` from the operating system.
+    pub fn with_granted_sources(
         &self,
-        provider: Arc<dyn HostIoProvider>,
+        mut provider: Arc<dyn HostIoProvider>,
     ) -> Result<Arc<dyn HostIoProvider>, AgentSandboxError> {
-        if !self
-            .granted_capabilities()?
-            .contains(&RuntimeCapability::EnvRead)
-        {
+        let granted = self.granted_capabilities()?;
+        if self.host_io_root.is_none() && granted.contains(&RuntimeCapability::RandomRead) {
+            provider = Arc::new(EntropyHostIo::with_provider(provider));
+            if let Some(budget) = self.host_io_budget {
+                let budget = HostIoWorkBudget::new(budget.limits()?);
+                provider = Arc::new(BudgetedHostIo::new(provider, budget));
+            }
+        }
+        if !granted.contains(&RuntimeCapability::EnvRead) {
             return Ok(provider);
         }
         let values = self.environment.clone().unwrap_or_default();

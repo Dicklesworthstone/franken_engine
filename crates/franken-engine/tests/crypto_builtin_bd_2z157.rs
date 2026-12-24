@@ -2131,6 +2131,146 @@ fn run_commonjs(source: &str, random: Vec<Vec<u8>>) -> Result<String, (Orchestra
     }
 }
 
+/// The bytes are secret. That there are as many as the program asked for, and
+/// that the call succeeded, is not.
+#[test]
+fn a_program_can_use_random_bytes_without_showing_them() {
+    let bytes = |count: usize| (0..count).map(|_| vec![0x5a; 4]).collect::<Vec<_>>();
+    for (source, draws, expected) in [
+        (
+            "const b = crypto.randomBytes(4); console.log(b.length, Buffer.isBuffer(b));",
+            1,
+            "4 true",
+        ),
+        (
+            "crypto.randomBytes(4, (e, b) => { if (e) throw e; console.log(b.length); });",
+            1,
+            "4",
+        ),
+        (
+            "const { promisify } = require('util'); \
+             promisify(crypto.randomBytes)(4).then((b) => console.log(b.length));",
+            1,
+            "4",
+        ),
+        (
+            "new Promise((ok, no) => crypto.randomBytes(4, (e, b) => (e ? no(e) : ok(b)))) \
+             .then((b) => console.log('made', b.length));",
+            1,
+            "made 4",
+        ),
+        (
+            "const own = Buffer.alloc(4); crypto.randomFillSync(own); crypto.randomFillSync(own); \
+             console.log(own.length);",
+            2,
+            "4",
+        ),
+        (
+            "const own = Buffer.alloc(4); crypto.randomFill(own, (e, b) => { \
+             console.log(e, b === own); crypto.randomFill(own, (e, b) => { \
+             if (e) throw e; Promise.resolve(b).then(() => console.log('twice')); }); }); \
+             console.log('first');",
+            2,
+            "first\nnull true\ntwice",
+        ),
+        (
+            "const own = Buffer.alloc(8, 7); crypto.randomFill(own, 4, (e, b) => { \
+             console.log(crypto.timingSafeEqual === undefined, b.length); }); \
+             crypto.randomFill(new Uint32Array(4), 3, 1, (e, words) => \
+             console.log(words.length, words.constructor.name));",
+            2,
+            "false 8\n4 Uint32Array",
+        ),
+        (
+            "for (const rest of [[], [1], [0, 4], [0, 4, 'no']]) try { \
+             crypto.randomFill(Buffer.alloc(4), ...rest); } catch (e) { console.log(e.name, e.code); }",
+            0,
+            "TypeError ERR_INVALID_ARG_TYPE\nTypeError ERR_INVALID_ARG_TYPE\n\
+             TypeError ERR_INVALID_ARG_TYPE\nTypeError ERR_INVALID_ARG_TYPE",
+        ),
+        (
+            "Promise.resolve().then(() => crypto.randomBytes(4, () => {})) \
+             .then((made) => console.log(made));",
+            1,
+            "undefined",
+        ),
+        // A place and a size count elements.
+        (
+            "const words = new Uint32Array(4); crypto.randomFillSync(words, 3); \
+             const raw = new ArrayBuffer(8); crypto.randomFillSync(raw, 1, 4); \
+             console.log('filled'); const bytes = new Uint8Array(raw); \
+             if (words[2] !== 0 || words[3] !== 0x5a5a5a5a || bytes[0] || !bytes[1] || !bytes[4] \
+             || bytes[5]) throw new Error('wrong place');",
+            2,
+            "filled",
+        ),
+        (
+            "const four = Buffer.alloc(4); const words = new Uint32Array(4); const done = () => {}; \
+             for (const wrong of [() => crypto.randomBytes(-1), () => crypto.randomBytes('4'), \
+             () => crypto.randomBytes(1e10), () => crypto.randomBytes(4, 5), \
+             () => crypto.randomFillSync(words, 100), () => crypto.randomFillSync(words, 2, 3), \
+             () => crypto.randomFillSync(four, 1, 3.5), () => crypto.randomFill([1], done), \
+             () => crypto.randomFill(four, undefined, 1, done), \
+             () => crypto.randomFill(four, 0, NaN, done), \
+             () => crypto.randomFill(four, 0, 1, 'x')]) \
+             try { wrong(); console.log('nothing thrown'); } catch (e) { console.log(e.code, e.message); }",
+            0,
+            concat!(
+                "ERR_OUT_OF_RANGE The value of \"size\" is out of range. It must be >= 0 && <= 2147483647. Received -1\n",
+                "ERR_INVALID_ARG_TYPE The \"size\" argument must be of type number. Received type string ('4')\n",
+                "ERR_OUT_OF_RANGE The value of \"size\" is out of range. It must be >= 0 && <= 2147483647. Received 10_000_000_000\n",
+                "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received type number (5)\n",
+                "ERR_OUT_OF_RANGE The value of \"offset\" is out of range. It must be >= 0 && <= 16. Received 400\n",
+                "ERR_OUT_OF_RANGE The value of \"size + offset\" is out of range. It must be <= 16. Received 20\n",
+                "ERR_OUT_OF_RANGE The value of \"size + offset\" is out of range. It must be <= 4. Received 4.5\n",
+                "ERR_INVALID_ARG_TYPE The \"buf\" argument must be an instance of ArrayBuffer or ArrayBufferView. Received an instance of Array\n",
+                "ERR_INVALID_ARG_TYPE The \"offset\" argument must be of type number. Received undefined\n",
+                "ERR_OUT_OF_RANGE The value of \"size\" is out of range. It must be >= 0 && <= 2147483647. Received NaN\n",
+                "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received type string ('x')",
+            ),
+        ),
+        (
+            "console.log(Object.keys(crypto).filter((k) => typeof crypto[k] === 'function') \
+             .map((k) => k + crypto[k].length).sort().join());",
+            0,
+            "KeyObject2,createCipheriv4,createDecipheriv4,createHash2,createHmac3,createPrivateKey1,createPublicKey1,createSecretKey2,createSign2,createVerify2,generateKeyPairSync2,getCiphers0,getHashes0,getRandomValues1,hkdf6,hkdfSync5,pbkdf26,pbkdf2Sync5,randomBytes2,randomFill4,randomFillSync1,randomInt3,randomUUID1,scrypt4,scryptSync3,sign4,timingSafeEqual0,verify5",
+        ),
+    ] {
+        let source = format!("const crypto = require('crypto'); {source}");
+        let printed = run_commonjs(&source, bytes(draws))
+            .unwrap_or_else(|(error, _)| panic!("{source}: {error}"));
+        assert_eq!(printed, expected, "{source}");
+    }
+    for shown in [
+        "console.log(crypto.randomBytes(4)[0]);",
+        "crypto.randomBytes(4, (e, b) => console.log(b.toString('hex')));",
+        "crypto.randomBytes(4, (e, b) => { if (b[0] & 1) console.log('odd'); else console.log('even'); });",
+        "const own = Buffer.alloc(4); crypto.randomFill(own, () => console.log(own));",
+        "const own = Buffer.alloc(4); crypto.randomFill(own, () => {}); console.log(own[3]);",
+        "crypto.randomFill(new Uint8Array(4), (e, b) => console.log(b.join()));",
+        "crypto.randomInt(9, (e, n) => console.log(n));",
+        "const own = Buffer.alloc(4); crypto.randomFillSync(own); \
+         console.log([1, 2, 3].slice(own[0] & 1).length);",
+    ] {
+        let source = format!("const crypto = require('crypto'); {shown}");
+        let draw = if shown.contains("randomInt") {
+            vec![vec![0; 6]]
+        } else {
+            bytes(1)
+        };
+        let (error, printed) = run_commonjs(&source, draw).expect_err(shown);
+        assert!(
+            matches!(
+                error.primary_error(),
+                OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                    if capability.ends_with(":confidentiality")
+            ),
+            "{shown}: {error:?}"
+        );
+        assert_eq!(printed, 0, "{shown}");
+    }
+}
+
 /// Keys of RFC 6979 (P-256) and RFC 8032 (Ed25519) and small helpers.
 const KEYS: &str = r#"
 const crypto = require('crypto');

@@ -561,7 +561,8 @@ fn hostcall_derives_result(tag: &str) -> bool {
 /// The arguments of a new object that are data: a key and the initialization
 /// vector of a crypto object, the message of an error. The object keeps their
 /// label with them, and so does a copied hash. The others decide which or what
-/// kind of object it is. `None` for any other host call.
+/// kind of object it is. A buffer of random bytes keeps the label of those, and
+/// no argument is one of them. `None` for any other host call.
 fn data_arguments(tag: &str) -> Option<std::ops::Range<u32>> {
     match tag {
         "builtin:CryptoCreateHmac" => Some(1..2),
@@ -569,7 +570,9 @@ fn data_arguments(tag: &str) -> Option<std::ops::Range<u32>> {
         "builtin:CryptoCreateSecretKey"
         | "builtin:CryptoCreatePrivateKey"
         | "builtin:CryptoCreatePublicKey" => Some(0..1),
-        "builtin:CryptoObjectCopy" => Some(0..0),
+        "builtin:CryptoObjectCopy"
+        | "builtin:CryptoRandomBytes"
+        | "builtin:CryptoRandomFillSync" => Some(0..0),
         "builtin:ArrayOf" => Some(0..u32::MAX),
         _ => error_data_arguments(tag.strip_prefix("builtin:")?),
     }
@@ -2175,6 +2178,10 @@ impl InterpreterCore {
                 label = higher(label, held);
             }
             return Ok(Some(label.cloned().unwrap_or(Label::Public)));
+        }
+        // The callback gets the random data. The call returns nothing.
+        if matches!(result, Value::Undefined) && tag.starts_with("builtin:CryptoRandom") {
+            return Ok(Some(Label::Public));
         }
         if !self.may_label_object(result, observed) {
             return Ok(None);

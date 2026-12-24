@@ -1436,7 +1436,7 @@ pub(super) fn is_require_crypto_module_initializer(
 /// Supported native crypto exports, shared by lowering and runtime providers.
 /// Randomness still requires RandomRead at the invocation boundary; loading
 /// the crypto module supplies no entropy or additional authority.
-pub(crate) const CRYPTO_METHOD_NAMES: [&str; 25] = [
+pub(crate) const CRYPTO_METHOD_NAMES: [&str; 26] = [
     "createHash",
     "createHmac",
     "createSign",
@@ -1462,6 +1462,7 @@ pub(crate) const CRYPTO_METHOD_NAMES: [&str; 25] = [
     "randomUUID",
     "randomInt",
     "randomFillSync",
+    "randomFill",
 ];
 
 pub(crate) fn crypto_method_capability(method: &str) -> Option<&'static str> {
@@ -1498,6 +1499,7 @@ pub(crate) fn crypto_method_capability(method: &str) -> Option<&'static str> {
         "randomUUID" => Some("builtin:CryptoRandomUUID"),
         "randomInt" => Some("builtin:CryptoRandomInt"),
         "randomFillSync" => Some("builtin:CryptoRandomFillSync"),
+        "randomFill" => Some("builtin:CryptoRandomFill"),
         _ => None,
     }
 }
@@ -1575,6 +1577,7 @@ pub(super) fn crypto_builtin_call_capability(
             | "builtin:CryptoRandomUUID"
             | "builtin:CryptoRandomInt"
             | "builtin:CryptoRandomFillSync"
+            | "builtin:CryptoRandomFill"
     ) && matches!(object.as_ref(), Expression::Call { .. })
     {
         return None;
@@ -11947,6 +11950,7 @@ pub(super) fn hostcall_exception_is_operand_derived(
         "builtin:CryptoRandomBytes"
             | "builtin:CryptoRandomInt"
             | "builtin:CryptoRandomFillSync"
+            | "builtin:CryptoRandomFill"
             | "builtin:CryptoRandomUUID"
     ) {
         return inputs
@@ -12386,7 +12390,10 @@ fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
         crate::capability::authenticated_apply_hostcall_target(capability).unwrap_or(capability);
     if matches!(
         target,
-        "fs:read" | "builtin:CryptoRandomFillSync" | "builtin:StreamReadPrefix"
+        "fs:read"
+            | "builtin:CryptoRandomFillSync"
+            | "builtin:CryptoRandomFill"
+            | "builtin:StreamReadPrefix"
     ) {
         return HostcallMutationKind::MutatesWithResult;
     }
@@ -14636,6 +14643,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     "builtin:CryptoRandomBytes"
                         | "builtin:CryptoRandomInt"
                         | "builtin:CryptoRandomFillSync"
+                        | "builtin:CryptoRandomFill"
                         | "builtin:CryptoRandomUUID"
                 ) {
                     join_flow_values(
@@ -17312,6 +17320,7 @@ pub(crate) fn sink_clearance_from_capability(capability: &str) -> Label {
             // sinks still see the Secret-floor handle/signature label.
             | "builtin:cryptogeneratekeypairsync"
             | "builtin:cryptorandomfillsync"
+            | "builtin:cryptorandomfill"
             | "builtin:cryptosign"
             | "builtin:cryptoverify"
     ) {

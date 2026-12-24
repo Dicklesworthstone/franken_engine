@@ -602,7 +602,7 @@ impl InterpreterCore {
     }
 
     /// An error whose cause may have been read out of a labelled value.
-    fn key_error(
+    pub(super) fn key_error(
         &mut self,
         label: &Label,
         name: &str,
@@ -619,7 +619,7 @@ impl InterpreterCore {
         self.crypto_throw_node_error(name, code, message.into(), &label)
     }
 
-    fn key_type_error(
+    pub(super) fn key_type_error(
         &mut self,
         label: &Label,
         subject: &str,

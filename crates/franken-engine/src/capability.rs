@@ -602,6 +602,7 @@ pub fn hostcall_registry_row(tag: &str) -> Option<HostcallRegistryRow<'_>> {
         | "builtin:CryptoRandomUUID"
         | "builtin:CryptoRandomInt"
         | "builtin:CryptoRandomFillSync"
+        | "builtin:CryptoRandomFill"
         // bd-53l89 slice 1: generation IS an entropy read (contract §2/§9) —
         // RandomRead authority, SourceFloor(Secret) result floor per §6.
         | "builtin:CryptoGenerateKeyPairSync"
@@ -2548,6 +2549,7 @@ mod tests {
             "builtin:CryptoRandomUUID",
             "builtin:CryptoRandomInt",
             "builtin:CryptoRandomFillSync",
+            "builtin:CryptoRandomFill",
         ] {
             assert_eq!(
                 RuntimeCapability::from_tag_str(tag),
@@ -2605,6 +2607,7 @@ mod tests {
             "builtin:CryptoRandomUUID",
             "builtin:CryptoRandomInt",
             "builtin:CryptoRandomFillSync",
+            "builtin:CryptoRandomFill",
             "env_read",
         ] {
             assert_eq!(

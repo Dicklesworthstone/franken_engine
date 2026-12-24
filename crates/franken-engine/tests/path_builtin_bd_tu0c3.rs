@@ -229,12 +229,37 @@ fn basename_keeps_non_matching_or_oversized_ext() {
 }
 
 #[test]
-fn basename_ext_equal_to_whole_basename_is_kept() {
+fn basename_ext_equal_to_the_whole_path_leaves_nothing() {
     let src = r#"
         const path = require('path');
-        console.log(path.basename('.html', '.html'));
+        console.log(JSON.stringify([
+            path.basename('b.html', 'b.html'), path.basename('/b.html', '/b.html'), path.basename('/a/b.html', 'b.html'),
+            path.basename('b.html/', 'b.html'), path.basename('.html', '.html'), path.basename('/a/.html', '.html'),
+            path.win32.basename('C:b.html', 'C:b.html'), path.win32.basename('C:b.html', 'b.html'), path.win32.basename('b.html', 'b.html'),
+        ]));
     "#;
-    assert_eq!(eval_console(src), ".html");
+    assert_eq!(
+        eval_console(src),
+        r#"["","","b.html","b.html","",".html","","b.html",""]"#
+    );
+}
+
+/// Node 25 and 26 print the same.
+#[test]
+fn format_refuses_an_array() {
+    let src = r#"
+        const path = require('path');
+        for (const value of [[], [1], new Proxy([], {}), new Date(0)]) {
+            try { console.log(JSON.stringify([path.format(value), path.win32.format(value)])); }
+            catch (error) { console.log(error.code, error.message); }
+        }
+    "#;
+    let refused = "ERR_INVALID_ARG_TYPE The \"pathObject\" argument must be of type object. \
+                   Received an instance of Array";
+    assert_eq!(
+        eval_console(src),
+        format!("{refused}\n{refused}\n{refused}\n[\"\",\"\"]")
+    );
 }
 
 #[test]

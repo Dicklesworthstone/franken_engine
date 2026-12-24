@@ -8,7 +8,11 @@
 //! offsets and Node's error codes and messages included.
 //!
 //! `buf.fill` with a string or bytes went to %TypedArray%.prototype.fill and
-//! wrote zeros without a word; its rows are the last ones.
+//! wrote zeros without a word; its rows follow the numbers.
+//!
+//! The last rows are about searches from the end, which compared numbers only,
+//! and about what `map` and `filter` of a Buffer make (bd-m3nzf). Their
+//! expected lines are Node v26.15.1's.
 
 use std::process::Command;
 
@@ -86,6 +90,31 @@ t('alloc fill', () => [Buffer.alloc(5, 'ab'), Buffer.alloc(5, '6162', 'hex'), Bu
 t('err alloc hex', () => Buffer.alloc(3, 'zz', 'hex'));
 t('err alloc empty', () => Buffer.alloc(3, Buffer.alloc(0)));
 t('err alloc encoding', () => Buffer.alloc(3, 'ab', 'nope'));
+const twice = Buffer.from('abcabc');
+const last = (...rows) => rows.map((row) => twice.lastIndexOf(...row)).join();
+t('last text', () => last(['c'], ['c', 4], ['c', -2], ['c', -7], ['abc', 3], ['abc', 2], ['x'], ['abcabcabc']));
+t('last empty', () => last([''], ['', 2], ['', -10]) + ';' + Buffer.from('').lastIndexOf('') + ',' + Buffer.from('').lastIndexOf('a'));
+t('last number', () => last([99], [355], [99.7, 4.9], [120]));
+t('last bytes', () => last([Buffer.from('bc')], [new Uint8Array([97, 98]), 2]));
+t('last encoding', () => last(['6263', 'hex'], ['YmM=', undefined, 'base64']));
+t('last position', () => last(['b', null], ['b', undefined], ['b', NaN], ['b', {}], ['b', []], ['b', true], ['b', { valueOf() { return 3; } }], ['b', Infinity], ['b', -Infinity]));
+t('first position', () => [twice.indexOf('b', { valueOf() { return 3; } }), twice.indexOf('b', [2]), twice.indexOf('b', Infinity), twice.indexOf('b', -2), twice.includes('b', 5)].join());
+t('last wide', () => { const w = Buffer.from('aba', 'utf16le'); return [w.lastIndexOf('a', undefined, 'utf16le'), w.lastIndexOf('a', 3, 'ucs2'), w.lastIndexOf('a', -3, 'ucs2')].join(); });
+t('last accent', () => [Buffer.from('caf\u00e9caf\u00e9').lastIndexOf('\u00e9'), Buffer.from('caf\u00e9', 'latin1').lastIndexOf('\u00e9', undefined, 'latin1')].join());
+t('last of an array view', () => Buffer.prototype.lastIndexOf.call(new Uint8Array([1, 2, 1]), 1));
+t('err last value', () => twice.lastIndexOf(undefined));
+t('err index value', () => twice.indexOf(null));
+t('err last encoding', () => twice.lastIndexOf('a', 'nope'));
+t('err index encoding', () => twice.indexOf('a', 0, 'nope'));
+t('map', () => { const m = Buffer.from('abc').map((x) => x + 1); return [m, Buffer.isBuffer(m), m.constructor === Buffer].join(); });
+t('filter', () => Buffer.from('abc').filter((x) => x > 97).toString('latin1'));
+t('species', () => {
+  const plain = Buffer.from('abc'), bytes = Buffer.from('abc');
+  plain.constructor = undefined; bytes.constructor = Uint8Array;
+  class Bytes extends Uint8Array {}
+  return [plain, bytes].map((b) => Buffer.isBuffer(b.map((x) => x))).join() + ',' + (new Bytes(2).map((x) => x) instanceof Bytes) + ',' + Buffer.isBuffer(Uint8Array.prototype.map.call(Buffer.from('abc'), (x) => x));
+});
+t('toLocaleString', () => Buffer.from('ab').toLocaleString() + ',' + Buffer.from('ab').toLocaleString('hex'));
 console.log(out.join('\n'));
 "#;
 
@@ -155,6 +184,24 @@ const EXPECTED: &[&str] = &[
     "err alloc hex ! TypeError ERR_INVALID_ARG_VALUE The argument 'value' is invalid. Received 'zz'",
     "err alloc empty ! TypeError ERR_INVALID_ARG_VALUE The argument 'value' is invalid. Received <Buffer >",
     "err alloc encoding ! TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope",
+    "last text = 5,2,2,-1,3,0,-1,-1",
+    "last empty = 6,2,0;0,-1",
+    "last number = 5,5,2,-1",
+    "last bytes = 4,0",
+    "last encoding = 4,4",
+    "last position = -1,4,4,4,-1,1,1,4,-1",
+    "first position = 4,4,-1,4,false",
+    "last wide = 4,0,0",
+    "last accent = 8,3",
+    "last of an array view = 2",
+    "err last value ! TypeError ERR_INVALID_ARG_TYPE The \"value\" argument must be one of type number or string or an instance of Buffer or Uint8Array. Received undefined",
+    "err index value ! TypeError ERR_INVALID_ARG_TYPE The \"value\" argument must be one of type number or string or an instance of Buffer or Uint8Array. Received null",
+    "err last encoding ! TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope",
+    "err index encoding ! TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope",
+    "map = bcd,true,true",
+    "filter = bc",
+    "species = false,false,true,true",
+    "toLocaleString = ab,6162",
 ];
 
 #[test]

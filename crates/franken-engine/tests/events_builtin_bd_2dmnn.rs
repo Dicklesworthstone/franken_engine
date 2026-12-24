@@ -523,3 +523,35 @@ fn dynamic_and_unknown_events_require_remains_ambient_refused() {
         );
     }
 }
+
+/// A listener that is not a function was taken and never called. Expected
+/// lines are Node v26.15.1's (bd-m3nzf).
+#[test]
+fn a_listener_that_is_not_a_function_is_refused() {
+    let src = r#"
+        const out = [];
+        const { EventEmitter } = require('events');
+        const e = new EventEmitter();
+        let added = 0;
+        e.on('newListener', () => { added += 1; });
+        for (const [name, value] of [['on', 5], ['addListener', 'x'], ['prependListener', {}], ['once', []], ['prependOnceListener', true], ['off', 1], ['removeListener', null], ['on', undefined]]) {
+          try { e[name]('a', value); out.push(name + ' took it'); } catch (error) { out.push(name + ' ' + error.name + ' ' + error.code + ' ' + error.message); }
+        }
+        out.push(added + ' ' + e.listenerCount('a'));
+        console.log(out.join('\n'));
+    "#;
+    assert_eq!(
+        eval_console(src).split('\n').collect::<Vec<_>>(),
+        [
+            "on TypeError ERR_INVALID_ARG_TYPE The \"listener\" argument must be of type function. Received type number (5)",
+            "addListener TypeError ERR_INVALID_ARG_TYPE The \"listener\" argument must be of type function. Received type string ('x')",
+            "prependListener TypeError ERR_INVALID_ARG_TYPE The \"listener\" argument must be of type function. Received an instance of Object",
+            "once TypeError ERR_INVALID_ARG_TYPE The \"listener\" argument must be of type function. Received an instance of Array",
+            "prependOnceListener TypeError ERR_INVALID_ARG_TYPE The \"listener\" argument must be of type function. Received type boolean (true)",
+            "off TypeError ERR_INVALID_ARG_TYPE The \"listener\" argument must be of type function. Received type number (1)",
+            "removeListener TypeError ERR_INVALID_ARG_TYPE The \"listener\" argument must be of type function. Received null",
+            "on TypeError ERR_INVALID_ARG_TYPE The \"listener\" argument must be of type function. Received undefined",
+            "0 0",
+        ]
+    );
+}

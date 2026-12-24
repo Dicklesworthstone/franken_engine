@@ -8797,7 +8797,8 @@ impl InterpreterCore {
 
     pub(super) fn buffer_prototype_method(key: &str) -> Option<BuiltinFunction> {
         let kind = match key {
-            "toString" => BuiltinFunctionKind::BufferToString,
+            // One function under both names in Node.
+            "toString" | "toLocaleString" => BuiltinFunctionKind::BufferToString,
             "slice" => BuiltinFunctionKind::BufferSharedSlice,
             "subarray" => BuiltinFunctionKind::BufferSubarray,
             "indexOf" => BuiltinFunctionKind::BufferIndexOf,

@@ -2274,7 +2274,8 @@ impl InterpreterCore {
             | UrlSearchParamsMutation::Set(name, value) => Self::estimate_string_bytes(name)
                 .saturating_add(Self::estimate_string_bytes(value))
                 .saturating_add(std::mem::size_of::<(String, String)>() as u64),
-            UrlSearchParamsMutation::Delete(name) => Self::estimate_string_bytes(name),
+            UrlSearchParamsMutation::Delete(name, value) => Self::estimate_string_bytes(name)
+                .saturating_add(value.as_deref().map_or(0, Self::estimate_string_bytes)),
             UrlSearchParamsMutation::Sort => 0,
         }
     }
@@ -2618,6 +2619,48 @@ impl InterpreterCore {
         Ok(text)
     }
 
+    /// Node counts the arguments before it converts any of them.
+    pub(super) fn require_url_search_params_args(
+        &mut self,
+        args: RegRange,
+        with_value: bool,
+    ) -> Result<(), InterpreterError> {
+        let (count, missing) = if with_value {
+            (2, "The \"name\" and \"value\" arguments must be specified")
+        } else {
+            (1, "The \"name\" argument must be specified")
+        };
+        if args.count >= count {
+            return Ok(());
+        }
+        Err(self.throw_buffer_node_error("TypeError", "ERR_MISSING_ARGS", missing.to_string()))
+    }
+
+    /// The arguments of `has` and `delete`: a value only when it is given
+    /// and not undefined.
+    pub(super) fn url_search_params_name_and_value(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+    ) -> Result<(String, Option<String>), InterpreterError> {
+        let name = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let value = self
+            .builtin_arg(args, 1)?
+            .filter(|value| !matches!(value, Value::Undefined));
+        self.check_temporary_memory_budget(
+            self.url_value_to_string_upper_bound(&name).saturating_add(
+                value
+                    .as_ref()
+                    .map_or(0, |value| self.url_value_to_string_upper_bound(value)),
+            ),
+        )?;
+        let name = self.url_search_params_usv_string(Some(module), name)?;
+        let value = value
+            .map(|value| self.url_search_params_usv_string(Some(module), value))
+            .transpose()?;
+        Ok((name, value))
+    }
+
     pub(super) fn url_search_params_receiver_id(
         &self,
         receiver: Option<Value>,
@@ -2924,8 +2967,10 @@ impl InterpreterCore {
             UrlSearchParamsMutation::Sort => projected
                 .pairs
                 .sort_by(|left, right| left.0.encode_utf16().cmp(right.0.encode_utf16())),
-            UrlSearchParamsMutation::Delete(name) => {
-                projected.pairs.retain(|(candidate, _)| candidate != &name);
+            UrlSearchParamsMutation::Delete(name, wanted) => {
+                projected.pairs.retain(|(candidate, value)| {
+                    candidate != &name || wanted.as_ref().is_some_and(|wanted| value != wanted)
+                });
             }
             UrlSearchParamsMutation::Set(name, value) => {
                 let mut found = false;
@@ -12880,8 +12925,11 @@ impl InterpreterCore {
                 } else {
                     Value::Undefined
                 };
-                let Value::Object(object_id) = value else {
-                    return Err(self.throw_path_arg_type_error("pathObject", "object", &value));
+                let object_id = match value {
+                    Value::Object(id) if !self.generic_is_array(id)? => id,
+                    _ => {
+                        return Err(self.throw_path_arg_type_error("pathObject", "object", &value));
+                    }
                 };
                 let root = self.path_format_object_property(object_id, "root");
                 let dir = self.path_format_object_property(object_id, "dir");

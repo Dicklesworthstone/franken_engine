@@ -1939,6 +1939,10 @@ fn node_path_basename_impl(
     separators: &[char],
     skip_win32_drive: bool,
 ) -> String {
+    // An extension that is the whole path leaves nothing.
+    if ext == Some(path) {
+        return String::new();
+    }
     let mut p = path;
     if skip_win32_drive && p.len() >= 2 {
         let bytes = p.as_bytes();
@@ -8884,6 +8888,7 @@ const DATA_VIEW_METHODS: [&str; 14] = [
 const BUFFER_NUMERIC_METHODS: &[&str] = &[
     "write",
     "fill",
+    "lastIndexOf",
     "readInt8",
     "writeInt8",
     "readUint8",
@@ -20255,7 +20260,8 @@ struct ClusterRuntimeState {
 enum UrlSearchParamsMutation {
     Append(String, String),
     Sort,
-    Delete(String),
+    /// Every pair of that name, or only those that also have the value.
+    Delete(String, Option<String>),
     Set(String, String),
 }
 

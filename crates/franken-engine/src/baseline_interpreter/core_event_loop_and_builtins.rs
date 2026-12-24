@@ -5057,6 +5057,16 @@ impl InterpreterCore {
             });
         }
         let species = self.species_of_constructor(module, &constructor)?;
+        // Node's `Buffer[Symbol.species]` is its internal FastBuffer, so what
+        // map, filter and %TypedArray%'s slice and subarray make from a Buffer
+        // is a Buffer.
+        if matches!(species, Value::Undefined)
+            && matches!(&constructor, Value::BuiltinFunction(builtin)
+                if builtin.kind == BuiltinFunctionKind::StandardConstructor
+                    && &*builtin.module_specifier == "Buffer")
+        {
+            return self.buffer_species_result(&args).map(Some);
+        }
         if matches!(species, Value::Undefined | Value::Null) || is_own_intrinsic(&species) {
             return Ok(None);
         }
@@ -5113,6 +5123,27 @@ impl InterpreterCore {
             });
         }
         Ok(Some(created))
+    }
+
+    /// `new FastBuffer(length)` or `new FastBuffer(buffer, offset[, length])`.
+    fn buffer_species_result(&mut self, args: &[Value]) -> Result<ObjectId, InterpreterError> {
+        let size = |value: &Value| match value {
+            Value::Int(number) => usize::try_from(*number).ok(),
+            _ => None,
+        };
+        let (Some(Value::Object(buffer)), Some(offset)) = (args.first(), args.get(1)) else {
+            let length = args.first().and_then(size).unwrap_or(0);
+            return self.alloc_fresh_buffer_object(length, None, 0);
+        };
+        let (byte_offset, byte_length, _, bounds) = self.typed_array_view_shape_over(
+            TypedArrayKind::Uint8,
+            *buffer,
+            size(offset).unwrap_or(usize::MAX),
+            args.get(2).and_then(size),
+        )?;
+        let view = self.alloc_buffer_view_object(*buffer, byte_offset, byte_length)?;
+        self.register_buffer_view(view, bounds)?;
+        Ok(view)
     }
 
     /// Set(A, index, value) for each value, in order: the elements of a
@@ -6534,21 +6565,6 @@ impl InterpreterCore {
         self.copy_crypto_binary_view_range(buffer, byte_offset, byte_length)
     }
 
-    pub(super) fn buffer_encoding(
-        &self,
-        value: Option<Value>,
-        default: &str,
-    ) -> Result<String, InterpreterError> {
-        match value {
-            None | Some(Value::Undefined) => Ok(default.to_string()),
-            Some(Value::Str(encoding)) => Ok(encoding.to_ascii_lowercase()),
-            Some(other) => Err(InterpreterError::TypeError {
-                expected: "a recognized Node BufferEncoding".to_string(),
-                got: other.type_name().to_string(),
-            }),
-        }
-    }
-
     /// Build and arm a catchable Node-style Buffer error carrying an own
     /// `code` property. Buffer's public API distinguishes several validation
     /// failures by code even when they share the same JavaScript error class.
@@ -6567,6 +6583,21 @@ impl InterpreterCore {
         InterpreterError::UncaughtException {
             value: self.uncaught_exception_description(&thrown),
         }
+    }
+
+    /// The listener of `on`, `once`, `off` and the like: Node refuses
+    /// anything but a function, before it looks at the event name.
+    pub(super) fn event_listener_arg(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+        let listener = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        if listener.is_callable() {
+            return Ok(listener);
+        }
+        let received = self.node_received_description(&listener);
+        Err(self.throw_buffer_node_error(
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            format!("The \"listener\" argument must be of type function. Received {received}"),
+        ))
     }
 
     pub(super) fn construct_buffer_node_error(
@@ -7723,110 +7754,180 @@ impl InterpreterCore {
         Ok(Value::Object(result))
     }
 
-    pub(super) fn buffer_search_needle(
-        &self,
+    /// The bytes a Buffer search looks for, and whether they are the UTF-16
+    /// units of a string. Node takes a string, a byte (`value >>> 0`) or a
+    /// Uint8Array.
+    fn buffer_search_needle(
+        &mut self,
         value: Value,
         encoding: Option<Value>,
     ) -> Result<(Vec<u8>, bool), InterpreterError> {
-        match value {
+        match &value {
             Value::Str(text) => {
-                let encoding = self.buffer_encoding(encoding, "utf8")?;
-                let is_utf16le =
-                    matches!(encoding.as_str(), "ucs2" | "ucs-2" | "utf16le" | "utf-16le");
-                self.decode_buffer_string(&text, &encoding)
-                    .map(|needle| (needle, is_utf16le))
+                let encoding = match encoding {
+                    None | Some(Value::Undefined) => "utf8".to_string(),
+                    Some(encoding) => {
+                        let name = self.value_to_string(&encoding);
+                        self.known_buffer_encoding(name)?
+                    }
+                };
+                let units = matches!(encoding.as_str(), "ucs2" | "ucs-2" | "utf16le" | "utf-16le");
+                Ok((self.decode_buffer_string(text, &encoding)?, units))
             }
             Value::Int(_) | Value::Float(_) => {
                 self.check_buffer_temporary_bytes(1)?;
                 Ok((vec![Self::typed_array_u8_value(&value)], false))
             }
-            Value::Object(_) => self
-                .bytes_for_buffer_like(&value)
-                .map(|needle| (needle, false)),
-            other => Err(InterpreterError::TypeError {
-                expected: "string, number, Buffer, or Uint8Array search value".to_string(),
-                got: other.type_name().to_string(),
-            }),
+            Value::Object(id) if self.buffer_like_view(&value).is_ok() => {
+                if let Some(storage) = self.binary_storage_label_ref(*id).cloned()
+                    && storage != Label::Public
+                {
+                    self.join_into_pending_hostcall_result_label(Some(storage))?;
+                }
+                Ok((self.bytes_for_buffer_like(&value)?, false))
+            }
+            other => {
+                let received = self.node_received_description(other);
+                Err(self.throw_buffer_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    format!(
+                        "The \"value\" argument must be one of type number or string or an \
+                         instance of Buffer or Uint8Array. Received {received}"
+                    ),
+                ))
+            }
         }
     }
 
+    /// Where a search for `needle` bytes in `length` starts: a negative
+    /// offset counts from the end. `None` when nothing can match.
+    fn buffer_search_start(
+        length: usize,
+        needle: usize,
+        offset: i64,
+        forward: bool,
+    ) -> Option<usize> {
+        let length = i64::try_from(length).ok()?;
+        let needle = i64::try_from(needle).ok()?;
+        let start = if offset < 0 {
+            if offset.saturating_add(length) >= 0 {
+                length + offset
+            } else if forward || needle == 0 {
+                0
+            } else {
+                return None;
+            }
+        } else if offset.saturating_add(needle) <= length {
+            offset
+        } else if needle == 0 {
+            length
+        } else if forward {
+            return None;
+        } else {
+            length - 1
+        };
+        usize::try_from(start).ok()
+    }
+
+    /// The first place of `needle` at or after `start`, or the last one at
+    /// or before it.
+    fn buffer_find<T: PartialEq>(
+        haystack: &[T],
+        needle: &[T],
+        start: usize,
+        forward: bool,
+    ) -> Option<usize> {
+        let last = haystack.len().checked_sub(needle.len())?;
+        if forward {
+            haystack
+                .get(start..)?
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .map(|found| start + found)
+        } else {
+            haystack[..start.min(last) + needle.len()]
+                .windows(needle.len())
+                .rposition(|window| window == needle)
+        }
+    }
+
+    /// Buffer.prototype.indexOf, and lastIndexOf when not `forward`.
     pub(super) fn buffer_index_of(
         &mut self,
+        module: &Ir3Module,
         receiver: Value,
         args: RegRange,
+        forward: bool,
     ) -> Result<Value, InterpreterError> {
-        let (_, view) = self.buffer_receiver_view(receiver, "indexOf")?;
-        let needle_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        if let Value::Object(needle_id) = needle_value
-            && let Some(storage) = self.binary_storage_label_ref(needle_id).cloned()
-            && storage != Label::Public
-        {
-            self.join_into_pending_hostcall_result_label(Some(storage))?;
+        let method = if forward { "indexOf" } else { "lastIndexOf" };
+        let (target_id, view) = self.typed_array_receiver_view(receiver, method)?;
+        if view.kind != TypedArrayKind::Uint8 {
+            return Err(InterpreterError::TypeError {
+                expected: format!("Buffer or Uint8Array receiver for Buffer.prototype.{method}"),
+                got: view.kind.type_name().to_string(),
+            });
         }
+        // `indexOf(value, encoding)`: a string in second place is not an
+        // offset. NaN (from undefined, "x" or {}) means the whole buffer.
         let second = self.builtin_arg(args, 1)?;
-        let (offset, encoding) = match second {
-            Some(encoding @ Value::Str(_)) => (None, Some(encoding)),
-            offset => (offset, self.builtin_arg(args, 2)?),
-        };
-        let (needle, is_utf16le_string) = self.buffer_search_needle(needle_value, encoding)?;
-        // Node's string-search binding rounds an odd UCS-2 haystack length
-        // down before normalizing byteOffset and then searches u16 units from
-        // floor(byteOffset / 2). Buffer needles use a separate binding and do
-        // not take this path.
-        let search_length = if is_utf16le_string {
-            view.length & !1
+        let (offset, encoding) = if matches!(second, Some(Value::Str(_))) {
+            (None, second)
         } else {
-            view.length
+            let offset = self
+                .builtin_number_arg_in(Some(module), args, 1)?
+                .as_ref()
+                .and_then(Self::coerce_to_float)
+                .filter(|offset| !offset.is_nan())
+                .map(Self::f64_as_integer);
+            (offset, self.builtin_arg(args, 2)?)
         };
-        let start = match offset {
-            None | Some(Value::Undefined) => 0,
-            Some(value) => {
-                Self::clamp_relative_index(Self::value_as_integer(&value), search_length)
-            }
-        };
-        let bytes = self.typed_array_view_bytes(&view)?;
-        if needle.is_empty() {
-            return Ok(Value::Int(i64::try_from(start).unwrap_or(i64::MAX)));
-        }
-        let found = if is_utf16le_string {
-            start
-                .checked_add(needle.len())
-                .filter(|end| *end <= search_length)
-                .and_then(|_| {
-                    let haystack_units = bytes[..search_length].as_chunks::<2>().0;
-                    let needle_units = needle.as_chunks::<2>().0;
-                    let unit_start = start / 2;
-                    haystack_units
-                        .get(unit_start..)
-                        .and_then(|remaining| {
-                            remaining
-                                .windows(needle_units.len())
-                                .position(|window| window == needle_units)
-                        })
-                        .and_then(|relative| unit_start.checked_add(relative))
-                        .and_then(|unit_index| unit_index.checked_mul(2))
-                })
+        let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let (needle, units) = self.buffer_search_needle(value, encoding)?;
+        // Converting the offset may have resized or detached the buffer.
+        let (_, view) = self.typed_array_receiver_view(Value::Object(target_id), method)?;
+        // Node drops the odd last byte before it looks for UTF-16 units, and
+        // an odd offset starts in the unit that holds it.
+        let length = if units { view.length & !1 } else { view.length };
+        let whole = if forward {
+            0
         } else {
-            bytes
-                .get(start..)
-                .and_then(|remaining| {
-                    remaining
-                        .windows(needle.len())
-                        .position(|window| window == needle)
-                })
-                .and_then(|relative| start.checked_add(relative))
-        }
-        .and_then(|index| i64::try_from(index).ok())
-        .unwrap_or(-1);
-        Ok(Value::Int(found))
+            i64::try_from(view.length).unwrap_or(i64::MAX)
+        };
+        let found =
+            match Self::buffer_search_start(length, needle.len(), offset.unwrap_or(whole), forward)
+            {
+                Some(start) if needle.is_empty() => Some(start),
+                Some(start) if units => {
+                    let bytes = self.typed_array_view_bytes(&view)?;
+                    Self::buffer_find(
+                        bytes[..length].as_chunks::<2>().0,
+                        needle.as_chunks::<2>().0,
+                        start / 2,
+                        forward,
+                    )
+                    .map(|unit| unit * 2)
+                }
+                Some(start) => {
+                    let bytes = self.typed_array_view_bytes(&view)?;
+                    Self::buffer_find(bytes, &needle, start, forward)
+                }
+                None => None,
+            };
+        Ok(Value::Int(
+            found
+                .and_then(|index| i64::try_from(index).ok())
+                .unwrap_or(-1),
+        ))
     }
 
     pub(super) fn buffer_includes(
         &mut self,
+        module: &Ir3Module,
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let result = self.buffer_index_of(receiver, args)?;
+        let result = self.buffer_index_of(module, receiver, args, true)?;
         Ok(Value::Bool(
             matches!(result, Value::Int(index) if index >= 0),
         ))
@@ -8168,6 +8269,9 @@ impl InterpreterCore {
         }
         if name == "fill" {
             return self.buffer_fill(module, receiver, args);
+        }
+        if name == "lastIndexOf" {
+            return self.buffer_index_of(module, receiver, args, false);
         }
         let Some((write, format, little_endian)) = BufferNumberFormat::parse(name) else {
             return Err(InterpreterError::TypeError {
@@ -8563,6 +8667,11 @@ impl InterpreterCore {
         if name.is_empty() {
             return Ok("utf8".to_string());
         }
+        self.known_buffer_encoding(name)
+    }
+
+    /// `name` in lowercase, or Node's ERR_UNKNOWN_ENCODING.
+    fn known_buffer_encoding(&mut self, name: String) -> Result<String, InterpreterError> {
         let encoding = name.to_ascii_lowercase();
         match self.decode_buffer_string(&JsString::from(""), &encoding) {
             Ok(_) => Ok(encoding),

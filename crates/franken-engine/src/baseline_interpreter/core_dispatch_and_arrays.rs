@@ -3632,6 +3632,7 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::UrlSearchParamsGet => {
                 let object_id = self.url_search_params_receiver_id(receiver, "get")?;
+                self.require_url_search_params_args(args, false)?;
                 let name_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let name_bound = self.url_value_to_string_upper_bound(&name_value);
                 self.check_temporary_memory_budget(
@@ -3639,7 +3640,7 @@ impl InterpreterCore {
                         &self.url_search_params[&object_id],
                     )),
                 )?;
-                let name = self.value_to_string(&name_value);
+                let name = self.url_search_params_usv_string(Some(module), name_value)?;
                 let value = self.url_search_params[&object_id]
                     .pairs
                     .iter()
@@ -3650,20 +3651,21 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::UrlSearchParamsHas => {
                 let object_id = self.url_search_params_receiver_id(receiver, "has")?;
-                let name_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-                self.check_temporary_memory_budget(
-                    self.url_value_to_string_upper_bound(&name_value),
-                )?;
-                let name = self.value_to_string(&name_value);
+                self.require_url_search_params_args(args, false)?;
+                let (name, wanted) = self.url_search_params_name_and_value(module, args)?;
                 Ok(Value::Bool(
                     self.url_search_params[&object_id]
                         .pairs
                         .iter()
-                        .any(|(candidate, _)| candidate == &name),
+                        .any(|(candidate, value)| {
+                            candidate == &name
+                                && wanted.as_ref().is_none_or(|wanted| value == wanted)
+                        }),
                 ))
             }
             BuiltinFunctionKind::UrlSearchParamsGetAll => {
                 let object_id = self.url_search_params_receiver_id(receiver, "getAll")?;
+                self.require_url_search_params_args(args, false)?;
                 let name_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let name_bound = self.url_value_to_string_upper_bound(&name_value);
                 self.check_temporary_memory_budget(
@@ -3674,7 +3676,7 @@ impl InterpreterCore {
                         .saturating_mul(2),
                     ),
                 )?;
-                let name = self.value_to_string(&name_value);
+                let name = self.url_search_params_usv_string(Some(module), name_value)?;
                 let values: Vec<Value> = self.url_search_params[&object_id]
                     .pairs
                     .iter()
@@ -3691,6 +3693,7 @@ impl InterpreterCore {
                     self.url_search_params_receiver_id(receiver, builtin.display_name())?;
                 let mutation = match builtin.kind {
                     BuiltinFunctionKind::UrlSearchParamsAppend => {
+                        self.require_url_search_params_args(args, true)?;
                         let name_value =
                             self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                         let value_value =
@@ -3702,20 +3705,19 @@ impl InterpreterCore {
                                 ),
                         )?;
                         UrlSearchParamsMutation::Append(
-                            self.value_to_string(&name_value),
-                            self.value_to_string(&value_value),
+                            self.url_search_params_usv_string(Some(module), name_value)?,
+                            self.url_search_params_usv_string(Some(module), value_value)?,
                         )
                     }
                     BuiltinFunctionKind::UrlSearchParamsSort => UrlSearchParamsMutation::Sort,
                     BuiltinFunctionKind::UrlSearchParamsDelete => {
-                        let name_value =
-                            self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-                        self.check_temporary_memory_budget(
-                            self.url_value_to_string_upper_bound(&name_value),
-                        )?;
-                        UrlSearchParamsMutation::Delete(self.value_to_string(&name_value))
+                        self.require_url_search_params_args(args, false)?;
+                        let (name, value) =
+                            self.url_search_params_name_and_value(module, args)?;
+                        UrlSearchParamsMutation::Delete(name, value)
                     }
                     BuiltinFunctionKind::UrlSearchParamsSet => {
+                        self.require_url_search_params_args(args, true)?;
                         let name_value =
                             self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                         let value_value =
@@ -3727,13 +3729,17 @@ impl InterpreterCore {
                                 ),
                         )?;
                         UrlSearchParamsMutation::Set(
-                            self.value_to_string(&name_value),
-                            self.value_to_string(&value_value),
+                            self.url_search_params_usv_string(Some(module), name_value)?,
+                            self.url_search_params_usv_string(Some(module), value_value)?,
                         )
                     }
                     _ => unreachable!("URLSearchParams mutation arm was filtered"),
                 };
-                let args_label = self.join_arg_range_label(args)?;
+                let mut args_label = self.join_arg_range_label(args)?;
+                // What an argument's own toString returned.
+                if let Some(converted) = self.pending_hostcall_result_label.as_ref() {
+                    args_label = args_label.join(converted);
+                }
                 let state_label = self
                     .url_state_label_ref(object_id)
                     .unwrap_or(&Label::Public);
@@ -4081,8 +4087,8 @@ impl InterpreterCore {
                         got: receiver.type_name().to_string(),
                     });
                 };
+                let listener = self.event_listener_arg(args)?;
                 let event = self.event_name_arg(args, 0)?;
-                let listener = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                 if Self::is_internal_readable_pipe_listener(&listener) {
                     return Err(InterpreterError::TypeError {
                         expected: "guest EventEmitter listener".to_string(),
@@ -4155,8 +4161,8 @@ impl InterpreterCore {
                         got: receiver.type_name().to_string(),
                     });
                 };
+                let listener = self.event_listener_arg(args)?;
                 let event = self.event_name_arg(args, 0)?;
-                let listener = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                 if Self::is_internal_readable_pipe_listener(&listener) {
                     return Err(InterpreterError::TypeError {
                         expected: "guest EventEmitter listener".to_string(),
@@ -4272,8 +4278,8 @@ impl InterpreterCore {
                         got: receiver.type_name().to_string(),
                     });
                 };
+                let listener = self.event_listener_arg(args)?;
                 let event = self.event_name_arg(args, 0)?;
-                let listener = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                 let listener_label = self.join_arg_range_label(args)?;
                 if let Some(event) = event && listener.is_callable() {
                     let removal_meta_listener =
@@ -4714,10 +4720,10 @@ impl InterpreterCore {
                 )
             }
             BuiltinFunctionKind::BufferIndexOf => {
-                self.buffer_index_of(receiver.unwrap_or(Value::Undefined), args)
+                self.buffer_index_of(module, receiver.unwrap_or(Value::Undefined), args, true)
             }
             BuiltinFunctionKind::BufferIncludes => {
-                self.buffer_includes(receiver.unwrap_or(Value::Undefined), args)
+                self.buffer_includes(module, receiver.unwrap_or(Value::Undefined), args)
             }
             BuiltinFunctionKind::BufferEquals => {
                 self.buffer_equals(receiver.unwrap_or(Value::Undefined), args)

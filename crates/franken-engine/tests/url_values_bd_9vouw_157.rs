@@ -269,6 +269,38 @@ out.join(' ');"#
     );
 }
 
+/// With a value, `has` and `delete` mean the pairs that have it too
+/// (bd-m3nzf). Expected lines are Node v26.15.1's.
+#[test]
+fn a_value_selects_the_pairs_that_has_and_delete_mean() {
+    assert_eq!(
+        eval(
+            r#"const out = [];
+const t = (name, f) => {
+  try { out.push(name + ' = ' + f()); } catch (e) { out.push(name + ' ! ' + e.name + ' ' + (e.code || '') + ' ' + e.message); }
+};
+const pairs = () => new URLSearchParams('a=1&a=2&b=3&n=null');
+t('has', () => [pairs().has('a', '2'), pairs().has('a', '3'), pairs().has('a', undefined), pairs().has('a', 2), pairs().has('n', null), pairs().has('b', '1')].join());
+t('delete', () => [['a', '1'], ['a', undefined], ['a', '7'], ['a', 2], ['a']].map((row) => { const p = pairs(); p.delete(...row); return p; }).join());
+t('of a URL', () => { const u = new URL('http://x/?a=1&a=2'); u.searchParams.delete('a', '2'); return u.href; });
+t('converted', () => { const x = { toString() { return 'x'; } }; const p = new URLSearchParams('x=1'); p.append('a', x); return [p.has(x), p.get(x), p.has(x, { toString() { return '1'; } }), p].join(); });
+t('err has', () => pairs().has());
+t('err append', () => pairs().append('a'));
+out.join('\n');"#
+        )
+        .split('\n')
+        .collect::<Vec<_>>(),
+        [
+            "has = true,false,true,true,true,false",
+            "delete = a=2&b=3&n=null,b=3&n=null,a=1&a=2&b=3&n=null,a=1&b=3&n=null,b=3&n=null",
+            "of a URL = http://x/?a=1",
+            "converted = true,1,true,x=1&a=x",
+            "err has ! TypeError ERR_MISSING_ARGS The \"name\" argument must be specified",
+            "err append ! TypeError ERR_MISSING_ARGS The \"name\" and \"value\" arguments must be specified",
+        ]
+    );
+}
+
 /// Expected outputs in the conversion tests were observed on Node 24.22.3.
 /// Both global URL and the node:url export must reach the same native path.
 #[test]

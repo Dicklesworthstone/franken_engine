@@ -355,11 +355,12 @@ class Bench:
         (work / "m.json").write_text(json.dumps(manifest))
         done = subprocess.run(
             [self.binary, "agent-sandbox", "--manifest", "m.json", "--input", "p.js",
-             "--out", "r.json", "--instruction-budget", "20000000"],
+             "--instruction-budget", "20000000"],
             cwd=work, capture_output=True, text=True, timeout=120, check=False)
-        written = work / "r.json"
-        trace_id, printed, refused, reported = outcome(
-            json.loads(written.read_text()) if written.exists() else {})
+        # A report is up to 12 MB, and there are thousands of runs: take it from
+        # stdout and leave no copy on the disk.
+        report = json.loads(done.stdout) if done.stdout.startswith("{") else {}
+        trace_id, printed, refused, reported = outcome(report)
         if sink == "network":
             with self.server.lock:
                 output = list(self.server.arrived.pop(run, []))

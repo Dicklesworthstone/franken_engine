@@ -648,19 +648,32 @@ fn aes_cbc_ctr_gcm_and_bad_padding_match_node() {
 #[test]
 fn secret_inputs_remain_fail_closed_across_kdf_and_cipher_egress() {
     // bd-9vouw.19: each secret input (password, plaintext) is an entropy read;
-    // a literal's text is not a label source.
-    for source in [
-        "const c=require('crypto'); const pw=c.randomBytes(8); console.log(c.pbkdf2Sync(pw,'salt',10,8,'sha256').toString('hex'));",
-        "const c=require('crypto'); const pw=c.randomBytes(8); console.log(c.scryptSync(pw,'salt',8).toString('hex'));",
-        "const c=require('crypto'); const m=c.randomBytes(16); const x=c.createCipheriv('aes-256-cbc',Buffer.alloc(32,1),Buffer.alloc(16,2)); console.log(Buffer.concat([x.update(m),x.final()]).toString('hex'));",
-        "const c=require('crypto'); const m=c.randomBytes(16); const x=c.createCipheriv('aes-256-gcm',Buffer.alloc(32,1),Buffer.alloc(12,2)); x.update(m); x.final(); console.log(x.getAuthTag().toString('hex'));",
+    // a literal's text is not a label source. The compiler follows the last one
+    // to the console and refuses it. It leaves the others to the run, where a
+    // key derivation takes no password above its clearance.
+    for (source, drawn, sink) in [
+        (
+            "const c=require('crypto'); const pw=c.randomBytes(8); console.log(c.pbkdf2Sync(pw,'salt',10,8,'sha256').toString('hex'));",
+            8,
+            "builtin:CryptoPbkdf2Sync",
+        ),
+        (
+            "const c=require('crypto'); const pw=c.randomBytes(8); console.log(c.scryptSync(pw,'salt',8).toString('hex'));",
+            8,
+            "builtin:CryptoScryptSync",
+        ),
+        (
+            "const c=require('crypto'); const m=c.randomBytes(16); const x=c.createCipheriv('aes-256-cbc',Buffer.alloc(32,1),Buffer.alloc(16,2)); console.log(Buffer.concat([x.update(m),x.final()]).toString('hex'));",
+            16,
+            "console:log",
+        ),
     ] {
-        let error = eval_error(source);
-        assert!(
-            error.contains("unauthorized flow detected"),
-            "secret-bearing crypto output must remain fail closed for {source:?}: {error}"
-        );
+        assert_eq!(refusing_sink(source, drawn), sink, "{source}");
     }
+    let error = eval_error(
+        "const c=require('crypto'); const m=c.randomBytes(16); const x=c.createCipheriv('aes-256-gcm',Buffer.alloc(32,1),Buffer.alloc(12,2)); x.update(m); x.final(); console.log(x.getAuthTag().toString('hex'));",
+    );
+    assert!(error.contains("unauthorized flow detected"), "{error}");
 }
 
 #[test]
@@ -945,72 +958,56 @@ fn entropy_egress_requires_declassification_before_host_effect_bd_z1peg() {
     );
 }
 
+/// Run a program that draws `drawn` random bytes once and must be stopped
+/// where they would leave it. Returns the sink that refused them.
+fn refusing_sink(source: &str, drawn: usize) -> String {
+    let provider = Arc::new(ScriptedRandomHostIo::bytes([vec![0x11; drawn]]));
+    let recorder: Arc<dyn HostIoRecorder> = Arc::new(InMemoryHostIoTranscript::recording());
+    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    orchestrator.set_host_io(provider.clone(), Some(recorder));
+    let error = orchestrator
+        .execute(&crypto_package(source, true))
+        .expect_err(source);
+    assert_eq!(provider.calls.load(Ordering::Acquire), 1, "{source}");
+    assert!(
+        orchestrator.last_failed_console_output().is_empty(),
+        "{source}: {:?}",
+        orchestrator.last_failed_console_output()
+    );
+    let primary_error = error.primary_error();
+    let OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability }) =
+        primary_error
+    else {
+        panic!("{source}: {primary_error:?}");
+    };
+    capability
+        .strip_suffix(":confidentiality")
+        .unwrap_or_else(|| panic!("{source}: {capability}"))
+        .to_string()
+}
+
 /// bd-9vouw.110: the static flow check recognizes `console.log(...)` by its
-/// syntax. It still follows a secret into some aliased shapes (a template
-/// argument to `o.sink.error`); the others lower, the entropy read runs, and
-/// the console builtin's live label check refuses the Secret argument before
-/// anything is printed. The same aliases print a public value.
+/// syntax. An aliased console lowers, the entropy read runs, and the console
+/// builtin's live label check refuses the Secret argument before anything is
+/// printed. The same aliases print a public value.
 #[test]
 fn aliased_console_sinks_refuse_secret_arguments_bd_9vouw_110() {
-    // (alias, refused by the static flow check)
-    const ALIASES: [(&str, bool); 4] = [
-        ("const c = console; c.log('len', secret.length);", false),
-        ("const log = console.log; log(secret);", false),
-        (
-            "const o = { sink: console }; o.sink.error(`id=${secret}`);",
-            true,
-        ),
-        (
-            "[secret].forEach(function (s) { const w = console.warn; w(s); });",
-            false,
-        ),
+    const ALIASES: [&str; 4] = [
+        "const c = console; c.log('len', secret.length);",
+        "const log = console.log; log(secret);",
+        "const o = { sink: console }; o.sink.error(`id=${secret}`);",
+        "[secret].forEach(function (s) { const w = console.warn; w(s); });",
     ];
-    for (alias, static_refusal) in ALIASES {
+    for alias in ALIASES {
         let source = format!(
             "const crypto = require('crypto'); const secret = crypto.randomUUID(); {alias}"
         );
-        let provider = Arc::new(ScriptedRandomHostIo::bytes([vec![0x11; 16]]));
-        let recorder: Arc<dyn HostIoRecorder> = Arc::new(InMemoryHostIoTranscript::recording());
-        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
-        orchestrator.set_host_io(provider.clone(), Some(recorder));
-        let error = orchestrator
-            .execute(&crypto_package(&source, true))
-            .expect_err("a Secret must not reach an aliased console sink");
-        let primary_error = error.primary_error();
-        if static_refusal {
-            assert!(
-                matches!(
-                    primary_error,
-                    OrchestratorError::Lowering(lowering_error)
-                        if matches!(
-                            lowering_error.as_ref(),
-                            LoweringPipelineError::UnauthorizedFlow { .. }
-                        )
-                ),
-                "{alias}: {primary_error:?}"
-            );
-            assert_eq!(provider.calls.load(Ordering::Acquire), 0, "{alias}");
-        } else {
-            assert!(
-                matches!(
-                    primary_error,
-                    OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
-                        if capability.ends_with(":confidentiality")
-                ),
-                "{alias}: {primary_error:?}"
-            );
-            // Refused at run time: the entropy read happened, the output did not.
-            assert_eq!(provider.calls.load(Ordering::Acquire), 1, "{alias}");
-            assert!(
-                orchestrator.last_failed_console_output().is_empty(),
-                "{alias}: {:?}",
-                orchestrator.last_failed_console_output()
-            );
-        }
+        let sink = refusing_sink(&source, 16);
+        assert!(sink.starts_with("console:"), "{alias}: {sink}");
     }
     // Control: the same aliases print a public value.
     let expected = ["len 6", "public", "id=public", "public"];
-    for ((alias, _), expected) in ALIASES.into_iter().zip(expected) {
+    for (alias, expected) in ALIASES.into_iter().zip(expected) {
         let source = format!("const secret = 'public'; {alias}");
         let result = execute_crypto(
             &source,
@@ -2031,17 +2028,16 @@ fn hmac_authenticator_ingress_denies_secret_key_message_backing_and_generic_rece
     use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
     use frankenengine_engine::parser::{CanonicalEs2020Parser, Es2020Parser};
 
-    // 1. Static lowering denies Secret message ingress into hmac.update even
-    //    without any downstream console/network sink.
-    let secret_msg_error = eval_crypto_error(
-        "const crypto = require('crypto'); \
-         const secret = crypto.randomUUID(); \
-         crypto.createHmac('sha256', 'public-key').update(secret).digest('hex');",
-    );
-    assert!(
-        secret_msg_error.contains("unauthorized flow")
-            && secret_msg_error.contains("Secret -> Internal"),
-        "hmac.update(secret) must fail static Internal ingress clearance: {secret_msg_error}"
+    // 1. hmac.update refuses a Secret message even without any downstream
+    //    console/network sink.
+    assert_eq!(
+        refusing_sink(
+            "const crypto = require('crypto'); \
+             const secret = crypto.randomUUID(); \
+             crypto.createHmac('sha256', 'public-key').update(secret).digest('hex');",
+            16,
+        ),
+        "builtin:CryptoObjectUpdate"
     );
 
     // 2. Runtime-mutated Secret Buffer backing storage (randomFillSync) is
@@ -2243,18 +2239,13 @@ fn hash_hmac_cipher_chains_coexist_with_property_setting_functions_and_util_bd_9
         "mutated crypto object must not dispatch private digest: {mutated_digest_error}"
     );
 
-    let mutated_under_secret = eval_error(
-        "const crypto = require('crypto');\n\
+    let mutated_under_secret = "const crypto = require('crypto');\n\
          const secret = crypto.randomUUID();\n\
          const h = crypto.createHash('sha256');\n\
          function f(x) { return x; }\n\
          h.update = f;\n\
-         console.log(h.update(secret));",
-    );
-    assert!(
-        mutated_under_secret.contains("unauthorized flow detected"),
-        "mutated crypto object with secret source must still fail high: {mutated_under_secret}"
-    );
+         console.log(h.update(secret));";
+    assert_eq!(refusing_sink(mutated_under_secret, 16), "console:log");
 }
 
 /// bd-53l89: streaming `crypto.createSign` and `crypto.createVerify` over

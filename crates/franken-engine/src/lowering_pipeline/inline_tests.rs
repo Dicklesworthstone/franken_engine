@@ -6658,6 +6658,70 @@ fn fresh_aggregate_static_read_in_try_stays_fail_high_bd_kx70h() {
     );
 }
 
+/// A call that the analysis cannot follow returns data with an unknown label.
+/// That is no reason to refuse the program: the sink checks the label the data
+/// has (bd-pfen7). A secret that the analysis follows to a sink still is.
+#[test]
+fn only_a_flow_that_is_certain_is_refused_before_the_run_bd_pfen7() {
+    fn lower_beside_a_secret(body: &str) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
+        let source =
+            format!("const crypto = require('crypto'); const secret = crypto.randomUUID(); {body}");
+        let tree = crate::parser_api_stability::parse_script(&source)
+            .unwrap_or_else(|error| panic!("parse {body}: {error}"));
+        lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "undetermined_bd_pfen7.js"),
+            &LoweringContext::new("trace-pfen7", "decision-pfen7", "policy-pfen7"),
+        )
+    }
+    const UNKNOWN: &str = "const names = ['a', 'b'].map((n) => n.toUpperCase());";
+
+    let output = lower_beside_a_secret(&format!("{UNKNOWN} console.log(names.join());"))
+        .expect("an undetermined flow does not refuse the program");
+    let proof = &output.ir2_flow_proof_artifact;
+    assert!(proof.denied_flows.is_empty());
+    let [deferred] = proof.deferred_flows.as_slice() else {
+        panic!("one undetermined flow: {proof:?}");
+    };
+    assert_eq!(deferred.source_label, Label::TopSecret);
+    assert_eq!(deferred.sink_clearance, Label::Internal);
+    assert_eq!(deferred.reason, "label_not_determined");
+    assert_eq!(
+        deferred.capability.as_deref(),
+        Some("console:log"),
+        "{deferred:?}"
+    );
+    // The list is part of what the artifact id covers.
+    assert!(proof.has_valid_id());
+    let mut hidden = proof.clone();
+    hidden.deferred_flows.clear();
+    assert!(!hidden.has_valid_id());
+    // What is proved is not in it.
+    let proved = lower_beside_a_secret("console.log('public');").expect("a public literal");
+    assert!(proved.ir2_flow_proof_artifact.deferred_flows.is_empty());
+
+    for body in [
+        "console.log(secret);".to_string(),
+        "const copy = secret + '!'; console.log(copy);".to_string(),
+        "(() => { console.log(secret); })();".to_string(),
+        // Beside a flow that is left to the run.
+        format!("{UNKNOWN} console.log(names.join()); console.log(secret);"),
+        // The unknown part does not hide what is known about the rest.
+        format!("{UNKNOWN} console.log(names.join() + secret);"),
+    ] {
+        let refusal = lower_beside_a_secret(&body).expect_err(&body);
+        assert!(
+            matches!(
+                refusal,
+                LoweringPipelineError::UnauthorizedFlow {
+                    sink_clearance: Label::Internal,
+                    ..
+                }
+            ),
+            "{body}: {refusal:?}"
+        );
+    }
+}
+
 #[test]
 fn bounded_imports_contract_only_when_a_local_import_needs_it_bd_j8f7q() {
     fn lower_module(source: &str) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
@@ -6700,12 +6764,15 @@ fn bounded_imports_contract_only_when_a_local_import_needs_it_bd_j8f7q() {
     let package = lower_module("import { f } from 'some-package';\nconsole.log(f());")
         .expect("a package import may be bounded");
     assert!(has_contract(&package));
-    let error = lower_module("import { f } from 'node:worker_threads';\nconsole.log(f());")
-        .expect_err("a core module import is not bounded");
-    assert!(matches!(
-        error,
-        LoweringPipelineError::UnauthorizedFlow { .. }
-    ));
+    // The sink checks what it returns (bd-pfen7).
+    let core = lower_module("import { f } from 'node:worker_threads';\nconsole.log(f());")
+        .expect("the run decides about an opaque result");
+    assert!(!has_contract(&core), "a core module import is not bounded");
+    assert_eq!(core.ir2_flow_proof_artifact.deferred_flows.len(), 1);
+    assert_eq!(
+        lowered_unit_flow_label_ceiling(&core.ir2, HostIoExceptionProvenance::Unknown),
+        Label::TopSecret
+    );
     assert!(is_bounded_import_specifier("./a.mjs"));
     assert!(is_bounded_import_specifier("../a.mjs"));
     assert!(is_bounded_import_specifier("/abs/a.mjs"));
@@ -7389,7 +7456,7 @@ fn native_binary_constructors_retain_closed_catch_provenance_bd_1by6p() {
 }
 
 #[test]
-fn constructing_binary_data_is_finite_while_nothing_can_run_guest_code() {
+fn a_binary_constructor_is_finite_only_while_nothing_can_run_guest_code() {
     let label_of_caught = |setup: &str, construct: &str| {
         let source = format!(
             "const crypto = require('crypto'); const id = crypto.randomUUID(); \
@@ -7417,6 +7484,29 @@ fn constructing_binary_data_is_finite_while_nothing_can_run_guest_code() {
         ("", "new ArrayBuffer(4)", Label::Internal),
         // An object literal is no constructor: the engine says so itself.
         ("const made = {}; ", "new made()", Label::Internal),
+        // What the program's own constructor throws is not known.
+        (
+            "class Own { constructor() { throw id; } } ",
+            "new Own()",
+            Label::TopSecret,
+        ),
+        (
+            "ArrayBuffer = function () { throw id; };",
+            "new ArrayBuffer(4)",
+            Label::TopSecret,
+        ),
+        // Reading the length runs the getter.
+        (
+            "const list = { get length() { throw 'secret-token'; } };",
+            "new Uint8Array(list)",
+            Label::TopSecret,
+        ),
+        // Converting the size runs the hook.
+        (
+            "const size = { valueOf() { throw 'secret-token'; } };",
+            "new ArrayBuffer(size)",
+            Label::TopSecret,
+        ),
     ] {
         assert_eq!(
             label_of_caught(setup, construct),
@@ -11637,6 +11727,7 @@ fn ir2_flow_proof_artifact_serde_roundtrip() {
         denied_flows: vec![],
         required_declassifications: vec![],
         runtime_checkpoints: vec![],
+        deferred_flows: vec![],
     };
     let json = serde_json::to_string(&artifact).expect("serialize derived Serialize");
     let back: Ir2FlowProofArtifact =
@@ -17843,7 +17934,8 @@ fn buffer_static_summary_fails_high_on_indirect_global_mutations_and_accessors()
     // when the mutation itself only uses public/internal expressions (so
     // `SetProperty` alone cannot trigger an unrelated rejection): the
     // subsequent `Buffer.from(...)` must fail high to the module ceiling
-    // (`TopSecret`) and be denied at `console.log` (`Internal`).
+    // (`TopSecret`), so that `console.log` (`Internal`) is not proved safe and
+    // its check at run time decides (bd-pfen7).
     for (name, body) in [
         (
             "top_level_this_replaces_buffer",
@@ -17896,26 +17988,22 @@ fn buffer_static_summary_fails_high_on_indirect_global_mutations_and_accessors()
             .unwrap_or_else(|err| panic!("parse {name}: {err:?}"));
         let ir0 = Ir0Module::from_syntax_tree(tree, format!("{name}.js"));
         let ctx = LoweringContext::new("trace-audit", "decision-audit", "policy-audit");
-        let err = match lower_ir0_to_ir3(&ir0, &ctx) {
-            Ok(_) => panic!("{name}: mutated/accessor Buffer.from must not pass static IFC"),
-            Err(err) => err,
-        };
+        let proof = lower_ir0_to_ir3(&ir0, &ctx)
+            .unwrap_or_else(|err| panic!("{name}: the run decides: {err:?}"))
+            .ir2_flow_proof_artifact;
         assert!(
-            matches!(
-                err,
-                LoweringPipelineError::UnauthorizedFlow {
-                    source_label: Label::TopSecret,
-                    sink_clearance: Label::Internal,
-                    ..
-                }
-            ),
-            "{name}: expected UnauthorizedFlow TopSecret -> Internal, got {err:?}"
+            proof
+                .deferred_flows
+                .iter()
+                .any(|flow| flow.source_label == Label::TopSecret
+                    && flow.sink_clearance == Label::Internal),
+            "{name}: mutated/accessor Buffer.from must not count as proved: {proof:?}"
         );
     }
 
     // Positive control: pristine Buffer.from('a') and Buffer.from([1, 2])
-    // alongside an unused Secret source still lower cleanly (proving the
-    // rejections above are not blind over-taint of all Buffer.from calls in
+    // alongside an unused Secret source are proved safe (so the open
+    // flows above are not blind over-taint of all Buffer.from calls in
     // modules containing secrets).
     let pristine = format!(
         "{secret_prelude} const b = Buffer.alloc(1); console.log(Buffer.from('a').length, Buffer.from([1, 2]).length, b.length);"
@@ -17925,8 +18013,10 @@ fn buffer_static_summary_fails_high_on_indirect_global_mutations_and_accessors()
         .expect("parse pristine Buffer.from control");
     let ir0 = Ir0Module::from_syntax_tree(tree, "pristine_buffer_control.js");
     let ctx = LoweringContext::new("trace-audit-ok", "decision-audit-ok", "policy-audit");
-    lower_ir0_to_ir3(&ir0, &ctx)
-        .expect("pristine Buffer.from alongside an unrelated secret must lower cleanly");
+    let proof = lower_ir0_to_ir3(&ir0, &ctx)
+        .expect("pristine Buffer.from alongside an unrelated secret must lower cleanly")
+        .ir2_flow_proof_artifact;
+    assert!(proof.deferred_flows.is_empty(), "{proof:?}");
 
     // Standalone `annotate_nested_body_ops` cannot assume an outer caller left
     // `Buffer` unmutated, so `Buffer.from('a')` inside a nested body annotated

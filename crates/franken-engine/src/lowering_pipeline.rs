@@ -878,6 +878,7 @@ impl<'a> StaticEntryEvidence<'a> {
         if !proof.denied_flows.is_empty()
             || !proof.required_declassifications.is_empty()
             || !proof.runtime_checkpoints.is_empty()
+            || !proof.deferred_flows.is_empty()
             || proof.module_id != entry.ir3.header.source_label
             || proof.trace_id != context.trace_id
             || proof.decision_id != context.decision_id
@@ -973,6 +974,13 @@ pub struct Ir2FlowProofArtifact {
     pub denied_flows: Vec<DeniedFlowArtifactEntry>,
     pub required_declassifications: Vec<RequiredDeclassificationArtifactEntry>,
     pub runtime_checkpoints: Vec<RuntimeCheckpointArtifactEntry>,
+    /// Flows this analysis neither proves nor refuses, because the label of
+    /// the data depends on code it cannot follow (bd-pfen7). The sink checks
+    /// the actual label when the program runs. Not proofs. `proved_flows`
+    /// presume that each of these flows keeps to its clearance: data stored
+    /// where the analysis lost it is not followed further.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_flows: Vec<RuntimeCheckpointArtifactEntry>,
 }
 
 impl Ir2FlowProofArtifact {
@@ -988,7 +996,26 @@ impl Ir2FlowProofArtifact {
             denied_flows: Vec::new(),
             required_declassifications: Vec::new(),
             runtime_checkpoints: Vec::new(),
+            deferred_flows: Vec::new(),
         }
+    }
+
+    /// Keep only the denied flows named in `certain`; the others wait for the
+    /// label the data has at run time.
+    fn defer_denied_flows_except(&mut self, certain: &BTreeSet<u64>) {
+        let (denied, deferred): (Vec<_>, Vec<_>) = std::mem::take(&mut self.denied_flows)
+            .into_iter()
+            .partition(|flow| certain.contains(&flow.op_index));
+        self.denied_flows = denied;
+        self.deferred_flows.extend(deferred.into_iter().map(|flow| {
+            RuntimeCheckpointArtifactEntry {
+                op_index: flow.op_index,
+                source_label: flow.source_label,
+                sink_clearance: flow.sink_clearance,
+                capability: flow.capability,
+                reason: "label_not_determined".to_string(),
+            }
+        }));
     }
 
     /// Check the serialized proof's own identity. This does not authenticate
@@ -1003,6 +1030,7 @@ impl Ir2FlowProofArtifact {
         self.denied_flows.sort();
         self.required_declassifications.sort();
         self.runtime_checkpoints.sort();
+        self.deferred_flows.sort();
         self.artifact_id = compute_ir2_flow_artifact_id(&self);
         self
     }
@@ -1222,23 +1250,37 @@ pub(crate) fn lower_ir0_to_ir3_with_hash(
     context: &LoweringContext,
     bounded_importer: bool,
 ) -> Result<(LoweringPipelineOutput, ContentHash), LoweringPipelineError> {
-    if bounded_importer && ir0_has_bounded_import(ir0) {
-        return lower_ir0_to_ir3_unit(ir0, context, true, false);
+    use UndeterminedFlows::{LeaveToRun, Refuse};
+
+    let has_bounded_import = ir0_has_bounded_import(ir0);
+    if bounded_importer || !has_bounded_import {
+        return lower_ir0_to_ir3_unit(ir0, context, has_bounded_import, false, LeaveToRun);
     }
-    match lower_ir0_to_ir3_unit(ir0, context, false, false) {
+    match lower_ir0_to_ir3_unit(ir0, context, false, false, Refuse) {
         // bd-j8f7q: an opaque local import raises the unit's ceiling to
         // TopSecret, so every value computed by imported code is refused at a
         // console sink. Retry assuming each local import yields at most
         // IFC_BOUNDED_IMPORT_LABEL; the interpreter checks that assumption
-        // against the imported module's own ceiling before running it. A unit
-        // without a local import is refused exactly as before.
-        Err(refusal @ LoweringPipelineError::UnauthorizedFlow { .. })
-            if ir0_has_bounded_import(ir0) =>
-        {
-            lower_ir0_to_ir3_unit(ir0, context, true, false).map_err(|_| refusal)
+        // against the imported module's own ceiling before running it. Only
+        // when neither attempt proves every flow are the undetermined ones
+        // left to the run (bd-pfen7), without that assumption.
+        Err(LoweringPipelineError::UnauthorizedFlow { .. }) => {
+            lower_ir0_to_ir3_unit(ir0, context, true, false, Refuse)
+                .or_else(|_| lower_ir0_to_ir3_unit(ir0, context, false, false, LeaveToRun))
         }
         result => result,
     }
+}
+
+/// What to do with a flow whose data the analysis cannot follow, so that its
+/// label is a guess (bd-pfen7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndeterminedFlows {
+    /// Refuse it, as if the data were `TopSecret`.
+    Refuse,
+    /// Record it in [`Ir2FlowProofArtifact::deferred_flows`]. The sink checks
+    /// the label the data really has.
+    LeaveToRun,
 }
 
 /// Crate-private Test262 conformance lowering entrypoint enabling isolated
@@ -1251,7 +1293,8 @@ pub(crate) fn lower_ir0_to_ir3_with_conformance_eval(
     context: &LoweringContext,
     _token: crate::baseline_interpreter::ConformanceEvalToken,
 ) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
-    lower_ir0_to_ir3_unit(ir0, context, false, true).map(|(output, _)| output)
+    lower_ir0_to_ir3_unit(ir0, context, false, true, UndeterminedFlows::LeaveToRun)
+        .map(|(output, _)| output)
 }
 
 /// Lower a module that an importer under the bounded-imports contract loads
@@ -1322,6 +1365,7 @@ fn lower_ir0_to_ir3_unit(
     context: &LoweringContext,
     bounded_imports: bool,
     conformance_eval: bool,
+    undetermined_flows: UndeterminedFlows,
 ) -> Result<(LoweringPipelineOutput, ContentHash), LoweringPipelineError> {
     let mut events = Vec::<LoweringEvent>::new();
 
@@ -1418,6 +1462,7 @@ fn lower_ir0_to_ir3_unit(
         &ir2_result.module,
         context,
         whole_program_flow.as_ref(),
+        undetermined_flows,
     ) {
         Ok(artifact) => {
             events.push(success_event(context, "ir2_flow_check_completed"));
@@ -16012,10 +16057,71 @@ fn build_ir2_flow_proof_artifact(
     ir2: &Ir2Module,
     context: &LoweringContext,
 ) -> Result<Ir2FlowProofArtifact, LoweringPipelineError> {
-    build_ir2_flow_proof_artifact_with_fixpoint(ir2, context, None)
+    build_ir2_flow_proof_artifact_with_fixpoint(ir2, context, None, UndeterminedFlows::Refuse)
 }
 
 fn build_ir2_flow_proof_artifact_with_fixpoint(
+    ir2: &Ir2Module,
+    context: &LoweringContext,
+    precomputed_fixpoint: Option<&WholeProgramFlowFixpoint>,
+    undetermined_flows: UndeterminedFlows,
+) -> Result<Ir2FlowProofArtifact, LoweringPipelineError> {
+    let mut artifact = check_ir2_flows(ir2, context, precomputed_fixpoint)?;
+    if undetermined_flows == UndeterminedFlows::LeaveToRun && !artifact.denied_flows.is_empty() {
+        artifact.defer_denied_flows_except(&certainly_denied_flows(ir2, context)?);
+    }
+    let artifact = artifact.finalize();
+    if let Some(first_denied) = artifact.denied_flows.first() {
+        return Err(LoweringPipelineError::UnauthorizedFlow {
+            op_index: first_denied.op_index as usize,
+            source_label: first_denied.source_label.clone(),
+            sink_clearance: first_denied.sink_clearance.clone(),
+            detail: format!(
+                "artifact_id={} denied_flow_count={} reason={}",
+                artifact.artifact_id,
+                artifact.denied_flows.len(),
+                first_denied.reason
+            ),
+        });
+    }
+    Ok(artifact)
+}
+
+/// The operations that hand data from a source this unit names to a sink below
+/// its label, by a path the analysis can follow from one to the other.
+fn certainly_denied_flows(
+    ir2: &Ir2Module,
+    context: &LoweringContext,
+) -> Result<BTreeSet<u64>, LoweringPipelineError> {
+    let _assumption = CertainFlowScope::enter();
+    let mut ir2 = ir2.clone();
+    let (_, fixpoint) = infer_ir2_flow_annotations_returning_fixpoint(
+        &mut ir2,
+        context.host_io_exception_provenance,
+        context.typed_hostcall_annotations.is_none(),
+    )?;
+    let checked = check_ir2_flows(&ir2, context, fixpoint.as_ref())?;
+    // An operation of the engine itself is no way out of the program. Its
+    // result keeps the label for the sinks that follow. A host call with spread
+    // arguments is named inside the operation that applies it.
+    let leaves_the_program = |capability: &Option<String>| {
+        capability.as_deref().is_some_and(|name| {
+            let target =
+                crate::capability::authenticated_apply_hostcall_target(name).unwrap_or(name);
+            !target.starts_with("builtin:")
+        })
+    };
+    Ok(checked
+        .denied_flows
+        .iter()
+        .filter(|flow| leaves_the_program(&flow.capability))
+        .map(|flow| flow.op_index)
+        .collect())
+}
+
+/// Sort every annotated flow of the unit into the lists of an artifact that is
+/// not yet finalized.
+fn check_ir2_flows(
     ir2: &Ir2Module,
     context: &LoweringContext,
     precomputed_fixpoint: Option<&WholeProgramFlowFixpoint>,
@@ -16140,21 +16246,6 @@ fn build_ir2_flow_proof_artifact_with_fixpoint(
                 });
             }
         }
-    }
-
-    let artifact = artifact.finalize();
-    if let Some(first_denied) = artifact.denied_flows.first() {
-        return Err(LoweringPipelineError::UnauthorizedFlow {
-            op_index: first_denied.op_index as usize,
-            source_label: first_denied.source_label.clone(),
-            sink_clearance: first_denied.sink_clearance.clone(),
-            detail: format!(
-                "artifact_id={} denied_flow_count={} reason={}",
-                artifact.artifact_id,
-                artifact.denied_flows.len(),
-                first_denied.reason
-            ),
-        });
     }
 
     Ok(artifact)

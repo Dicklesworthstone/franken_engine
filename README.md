@@ -247,14 +247,14 @@ The orchestrated extension path composes capability, security-epoch, evidence, a
 
 | Surface | Count / size (tracked HEAD, verified 2026-12-18) |
 |---|---|
-| Source modules in `crates/franken-engine/src/` | 651 top-level `.rs` files / 637 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 21,533 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
+| Source modules in `crates/franken-engine/src/` | 651 top-level `.rs` files / 637 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 21,445 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
 | Internal operator binaries in `crates/franken-engine/src/bin/` | 74 `.rs` files in total (the 6 binary targets listed above and 68 other operator tools) |
-| Integration tests in `crates/franken-engine/tests/` | 2,314 top-level `.rs` files (41 are RGC gate tests) |
+| Integration tests in `crates/franken-engine/tests/` | 2,313 top-level `.rs` files (41 are RGC gate tests) |
 | Operator gate scripts in `scripts/run_*.sh` | 300 (RGC, parser, and FRX families plus claim/evidence/build plumbing) |
 | Replay wrappers in `scripts/e2e/*_replay.sh` | 187 (some are exact `<gate>_replay.sh` partners to a `run_<gate>.sh`; the rest cover composite or sub-gate replay shapes) |
 | Architecture / contract docs in `docs/` | 739 top-level files (`*.md` + `*.json` contracts) plus `docs/architecture/`, `docs/adr/`, `docs/plans/`, `docs/planning/` (janitor-relocated root reports: `HASHER_AUDIT_FIXED_LAYOUT_MIGRATION.md`, `REVIEW_SUMMARY.md`), `docs/templates/`, `docs/operator-gates/` |
 | Impossible-by-default demos under `examples/` | 13 impossible-by-default *capabilities* across 24 numbered directories (`01_…` through `26_…`, with gaps at `08_…` and `10_…`). The 13 capabilities are the originally-scoped set; the remaining dirs cover live-runtime variants and integration smokes that sit alongside but are not themselves separate capability claims. |
-| Tracked beads in `.beads/issues.jsonl` | ≈5,419 records (open + closed). The history of closed beads records the reasons for closure. |
+| Tracked beads in `.beads/issues.jsonl` | ≈5,378 records (open + closed). The history of closed beads records the reasons for closure. |
 | Cargo fuzz harnesses | 33 across two trees: 17 in top-level `fuzz/fuzz_targets/` + 16 in `crates/franken-engine/fuzz/fuzz_targets/` |
 | Benchmark suites in `benchmarks/` | `macro/`, `micro/`, `runtime_comparison/` |
 
@@ -3775,7 +3775,7 @@ stopped. It does not show that the code can run without that permission.
 | Diagnostic | Question to resolve |
 |---|---|
 | `FE-CAP-0001` | Can the caller supply the value explicitly in place of ambient access? |
-| `FE-CAP-0002` | Which information flow did the analyzer reject, and can the sink avoid consuming that data? |
+| `FE-CAP-0002`, `FE-CAP-0005` | Which information flow did the analyzer reject (0002) or leave to the check at run time because it cannot follow the data (0005), and can the sink avoid consuming that data? |
 | `FE-CAP-0003` | Which release of information requires a signed declassification receipt? |
 | `FE-CAP-0004` | Which required operation lacks a grant under this policy, or lacks a known capability contract? |
 

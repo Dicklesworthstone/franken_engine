@@ -2344,11 +2344,14 @@ fn non_public_request_data_is_blocked_before_the_provider() {
     );
 }
 
+/// The compiler does not follow the store through the alias, so the check at
+/// the launch stops the program before the provider hears of it.
 #[test]
-fn non_public_mutation_of_a_public_options_alias_is_blocked_by_static_flow_proof() {
+fn non_public_mutation_of_a_public_options_alias_is_blocked_before_the_provider() {
     let provider = Arc::new(RecordingProcessSpawn::successful(b"must-not-run"));
     let journal = Arc::new(InMemoryHostEffectJournal::recording());
     let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    orchestrator.set_host_io(Arc::new(RandomOnlyHostIo), None);
     orchestrator.set_process_spawn(provider.clone(), journal, test_process_authority());
 
     let error = orchestrator
@@ -2359,33 +2362,31 @@ fn non_public_mutation_of_a_public_options_alias_is_blocked_by_static_flow_proof
         ))
         .expect_err("mutating an aliased public options object must not launder its label");
 
-    let primary_error = error.primary_error();
-    assert!(
-        matches!(
-            primary_error,
-            OrchestratorError::Lowering(lowering_error)
-                if matches!(
-                    lowering_error.as_ref(),
-                    LoweringPipelineError::UnauthorizedFlow {
-                        source_label: Label::Secret,
-                        sink_clearance: Label::Internal,
-                        ..
-                    }
-                )
-        ),
-        "static IFC denial must retain its typed lowering error, got {primary_error:?}"
-    );
+    assert!(error.to_string().contains("FLOW_POLICY_BLOCKED"), "{error}");
     assert!(
         provider
             .seen
             .lock()
             .expect("recording provider mutex")
             .is_empty(),
-        "static IFC denial must occur before the native provider"
+        "the denial must occur before the native provider"
     );
     assert!(
-        orchestrator.last_failed_host_effect_journal().is_empty(),
-        "static IFC denial must happen before a host-effect request exists"
+        matches!(
+            orchestrator.last_failed_host_effect_journal(),
+            [
+                HostEffectJournalEntry::HostIo {
+                    request: HostIoRequest::RandomRead { byte_len: 16 },
+                    outcome: Ok(_)
+                },
+                HostEffectJournalEntry::ProcessSpawn {
+                    outcome: Err(ProcessSpawnError::FlowPolicyBlocked),
+                    ..
+                },
+            ]
+        ),
+        "{:?}",
+        orchestrator.last_failed_host_effect_journal()
     );
 }
 
@@ -2737,21 +2738,25 @@ fn process_spawn_exception_provenance_is_explicit_and_fail_closed_bd_9vouw_115()
         package
     };
 
-    let assert_top_secret_to_internal =
-        |result: Result<_, OrchestratorError>, context: &str| match result {
-            Err(OrchestratorError::Lowering(err)) => match err.as_ref() {
-                LoweringPipelineError::UnauthorizedFlow {
-                    source_label,
-                    sink_clearance,
-                    ..
-                } => {
-                    assert_eq!(*source_label, Label::TopSecret, "{context}");
-                    assert_eq!(*sink_clearance, Label::Internal, "{context}");
-                }
-                other => panic!("{context}: expected UnauthorizedFlow, got {other:?}"),
-            },
-            other => panic!("{context}: expected Lowering(UnauthorizedFlow), got {other:?}"),
-        };
+    // The label of the callback's arguments is only known when the provider
+    // answers, so the console refuses them during the run (bd-pfen7).
+    let assert_refused_at_the_console = |mut orchestrator: ExecutionOrchestrator, context: &str| {
+        let error = orchestrator
+            .execute(&callback_package())
+            .expect_err(context);
+        assert!(
+            matches!(
+                error.primary_error(),
+                OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                    if capability == "console:log:confidentiality"
+            ),
+            "{context}: {error:?}"
+        );
+        assert!(
+            orchestrator.last_failed_console_output().is_empty(),
+            "{context}"
+        );
+    };
 
     // 1. Custom provider inheriting default Unknown provenance stays fail-high.
     let mut unknown_orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
@@ -2760,8 +2765,8 @@ fn process_spawn_exception_provenance_is_explicit_and_fail_closed_bd_9vouw_115()
         Arc::new(InMemoryHostEffectJournal::recording()),
         test_process_authority(),
     );
-    assert_top_secret_to_internal(
-        unknown_orchestrator.execute(&callback_package()),
+    assert_refused_at_the_console(
+        unknown_orchestrator,
         "custom ProcessSpawnProvider with default Unknown provenance must fail high",
     );
 
@@ -2774,20 +2779,35 @@ fn process_spawn_exception_provenance_is_explicit_and_fail_closed_bd_9vouw_115()
         Arc::new(InMemoryHostEffectJournal::recording()),
         test_process_authority(),
     );
-    assert_top_secret_to_internal(
-        mixed_orchestrator.execute(&callback_package()),
+    assert_refused_at_the_console(
+        mixed_orchestrator,
         "bounded HostIoProvider must not mask an Unknown ProcessSpawnProvider",
     );
 
-    // 3. Unauthenticated replay journal keeps Unknown provenance even with a bounded provider.
-    let mut replay_orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
-    replay_orchestrator.set_process_spawn(
-        Arc::new(RecordingProcessSpawn::successful(b"replayed")),
-        Arc::new(InMemoryHostEffectJournal::replaying(Vec::new())),
+    // 3. Unauthenticated replay journal keeps Unknown provenance even with a
+    // bounded provider. A failure that this provider reports itself is
+    // printed; the same failure read from a journal is not.
+    let mut recording_orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    recording_orchestrator.set_process_spawn(
+        Arc::new(RecordingProcessSpawn::denying()),
+        Arc::new(InMemoryHostEffectJournal::recording()),
         test_process_authority(),
     );
-    assert_top_secret_to_internal(
-        replay_orchestrator.execute(&callback_package()),
+    let recorded = recording_orchestrator
+        .execute(&callback_package())
+        .expect("the failure of a bounded provider may be printed");
+    assert_eq!(recorded.console_output.len(), 1);
+    assert_eq!(recorded.host_effect_journal.len(), 1);
+    let mut replay_orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    replay_orchestrator.set_process_spawn(
+        Arc::new(RecordingProcessSpawn::denying()),
+        Arc::new(InMemoryHostEffectJournal::replaying(
+            recorded.host_effect_journal,
+        )),
+        test_process_authority(),
+    );
+    assert_refused_at_the_console(
+        replay_orchestrator,
         "unauthenticated replay journal must stay fail-high",
     );
 }
@@ -2869,7 +2889,10 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
 
     // Negative controls: non-callable return paths, reassigned factory
     // bindings, async factories (returning a Promise, not a function), and
-    // secret leaks inside the returned callback MUST remain rejected.
+    // secret leaks inside the returned callback MUST remain rejected. Where the
+    // secret itself takes that path, before the run. The rows with `None` never
+    // use it: they call something the analysis cannot follow, which is not a
+    // function when it runs (bd-pfen7).
     for (name, source, expected_clearance) in [
         (
             "conditional_secret_options_return",
@@ -2882,7 +2905,7 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
                 return { env: { SECRET: secret } };
             })());
             "#,
-            Label::Public,
+            Some(Label::Public),
         ),
         (
             "closure_reassigned_factory_binding",
@@ -2895,7 +2918,7 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
             mutate();
             cp.execFile('tool', ['payload'], make());
             "#,
-            Label::Public,
+            Some(Label::Public),
         ),
         (
             "direct_reassigned_factory_binding",
@@ -2907,7 +2930,7 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
             make = () => ({ env: { SECRET: secret } });
             cp.execFile('tool', ['payload'], make());
             "#,
-            Label::Public,
+            Some(Label::Public),
         ),
         (
             "direct_reassigned_factory_blocks_opaque_callable_downgrade",
@@ -2920,7 +2943,7 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
             const fnVal = make();
             console.log(fnVal());
             "#,
-            Label::Internal,
+            None,
         ),
         (
             "global_setter_reassigned_factory_binding",
@@ -2937,7 +2960,7 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
             const fnVal = make();
             console.log(fnVal());
             "#,
-            Label::Internal,
+            None,
         ),
         (
             "global_getter_reassigned_factory_binding",
@@ -2954,7 +2977,7 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
             const fnVal = make();
             console.log(fnVal());
             "#,
-            Label::Internal,
+            None,
         ),
         (
             "async_factory_returns_promise_not_callable",
@@ -2967,7 +2990,7 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
                 return () => {};
             })());
             "#,
-            Label::Public,
+            Some(Label::Public),
         ),
         (
             "returned_callback_leaking_secret_to_console",
@@ -2979,10 +3002,22 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
                 return () => { console.log(secret); };
             })());
             "#,
-            Label::Internal,
+            Some(Label::Internal),
         ),
     ] {
-        match run_with_crypto(source) {
+        let result = run_with_crypto(source);
+        let Some(expected_clearance) = expected_clearance else {
+            let error = result.expect_err(name);
+            assert!(
+                matches!(
+                    error.primary_error(),
+                    OrchestratorError::Interpreter(InterpreterError::TypeError { .. })
+                ),
+                "{name}: {error:?}"
+            );
+            continue;
+        };
+        match result {
             Err(OrchestratorError::Lowering(err)) => match err.as_ref() {
                 LoweringPipelineError::UnauthorizedFlow {
                     source_label,

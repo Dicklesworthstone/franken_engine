@@ -1328,11 +1328,11 @@ fn mutable_buffer_members_keep_builtin_authority_explicit() {
 fn replaced_buffer_members_cannot_hide_sensitive_results_or_guest_observations() {
     use frankenengine_engine::ifc_artifacts::Label;
     use frankenengine_engine::ir_contract::Ir0Module;
-    use frankenengine_engine::lowering_pipeline::{
-        LoweringContext, LoweringPipelineError, lower_ir0_to_ir3,
-    };
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
     use frankenengine_engine::parser_api_stability::parse_script;
 
+    // The compiler cannot follow a replaced member, so it names the flow and
+    // leaves it to the run. ifc_flow_label_ceiling_bd_9vouw_1 runs these programs.
     for source in [
         "const secret = hostcall('random_read'); \
          Buffer.from = function () { return secret; }; console.log(Buffer.from('input'));",
@@ -1347,15 +1347,16 @@ fn replaced_buffer_members_cannot_hide_sensitive_results_or_guest_observations()
         let tree = parse_script(source).expect("sensitive Buffer replacement source parses");
         let ir0 = Ir0Module::from_syntax_tree(tree, "mutable_buffer_sensitive_result.js");
         let context = LoweringContext::new("buffer-flow", "patched-buffer", "secret-policy");
-        let error = lower_ir0_to_ir3(&ir0, &context)
-            .expect_err("mutable Buffer members must preserve captured sensitive provenance");
+        let flows = lower_ir0_to_ir3(&ir0, &context)
+            .unwrap_or_else(|error| panic!("{source}: {error}"))
+            .ir2_flow_proof_artifact;
         assert!(
-            matches!(error, LoweringPipelineError::UnauthorizedFlow {
-                ref source_label,
-                sink_clearance: Label::Internal,
-                ..
-            } if *source_label >= Label::Secret),
-            "{source}: expected a sensitive result to be denied, got {error:?}"
+            flows.deferred_flows.iter().any(|flow| {
+                flow.capability.as_deref() == Some("console:log")
+                    && flow.source_label >= Label::Secret
+                    && flow.sink_clearance == Label::Internal
+            }),
+            "{source}: the run must check what reaches the console: {flows:?}"
         );
     }
 }

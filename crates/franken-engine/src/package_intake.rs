@@ -257,7 +257,8 @@ pub struct IfcFlowInventory {
     /// Flows permitted only under a signed declassification receipt
     /// (`error[FE-CAP-0003]`) — runtime checkpoints the operator must satisfy.
     pub required_declassifications: Vec<IfcFinding>,
-    /// Flows denied by the lattice (`error[FE-CAP-0002]`) — unsupported as-is.
+    /// Flows denied by the lattice (`error[FE-CAP-0002]`), and flows that only
+    /// the run-time check can decide (`error[FE-CAP-0005]`): unsupported as-is.
     pub unsupported_flows: Vec<IfcFinding>,
     /// Modules that fail-closed (no footprint asserted), with reasons.
     pub unanalyzable_modules: Vec<UnanalyzableModule>,
@@ -1132,7 +1133,7 @@ pub fn onboard_package(
                         message: finding.message.clone(),
                     });
                 }
-                CheckFindingKind::UnauthorizedFlow => {
+                CheckFindingKind::UnauthorizedFlow | CheckFindingKind::FlowCheckedAtRunTime => {
                     unsupported_flows.push(IfcFinding {
                         module: module.path.clone(),
                         location: finding.location.clone(),

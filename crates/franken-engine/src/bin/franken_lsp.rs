@@ -5,8 +5,9 @@ use std::io::{self, BufRead, Write};
 
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::authority_footprint::{
-    AnalysisCompleteness, AuthorityFootprintReport, CheckFinding, SourceLocation,
-    analyze_authority_footprint_with_react_language, react_language_for_source_label,
+    AnalysisCompleteness, AuthorityFootprintReport, CheckFinding, FindingConfidence,
+    SourceLocation, analyze_authority_footprint_with_react_language,
+    react_language_for_source_label,
 };
 use frankenengine_engine::react_compilation_pipeline::ReactInputLanguage;
 use serde_json::{Value, json};
@@ -415,7 +416,10 @@ fn diagnostic_for_finding(
             .as_ref()
             .map(source_location_to_range)
             .unwrap_or_else(zero_width_top_range),
-        "severity": 1,
+        "severity": match finding.confidence {
+            FindingConfidence::Definite => 1,
+            FindingConfidence::Undetermined => 2,
+        },
         "code": finding.error_code.as_str(),
         "source": "franken-lsp",
         "message": finding.message.as_str(),

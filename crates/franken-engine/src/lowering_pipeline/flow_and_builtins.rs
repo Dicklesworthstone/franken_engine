@@ -11385,13 +11385,13 @@ pub(super) fn summarize_function_body_with_params_tracked(
     summary_depth: usize,
 ) -> (Label, usize, bool) {
     if summary_depth > MAX_FUNCTION_SUMMARY_DEPTH {
-        return (Label::TopSecret, 0, true);
+        return (unknown_flow_label(), 0, true);
     }
     if input.body_ops.is_empty()
         || input.free_vars.len() != input.free_var_ids.len()
         || input.free_vars.len() != origin_labels.len()
     {
-        return (Label::TopSecret, 0, false);
+        return (unknown_flow_label(), 0, false);
     }
     // bd-9vouw.153 / bd-qzf31: a summary is a function of the body, its
     // captures' enclosing labels, provenance, and (only when the subtree hits
@@ -11437,7 +11437,7 @@ pub(super) fn summarize_function_body_with_params_tracked(
     let Some(capture_origins) =
         canonical_function_capture_origins(input.free_vars, input.free_var_ids)
     else {
-        return (Label::TopSecret, 0, false);
+        return (unknown_flow_label(), 0, false);
     };
     let (label, max_rel_depth, hit_limit) = summarize_function_body_uncached(
         input,
@@ -11488,6 +11488,56 @@ pub(super) struct FunctionSummaryMemo {
 thread_local! {
     static FUNCTION_SUMMARY_MEMO: std::cell::RefCell<Option<FunctionSummaryMemo>> =
         const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    static ONLY_CERTAIN_FLOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While this scope is open, the simulation raises a label above `Internal`
+/// only for data that itself reaches an operation, through variables,
+/// operators and calls it can follow (bd-pfen7). It says nothing about the
+/// result of a call it cannot follow, about a call that was handed the data,
+/// or about an object that the data was stored in: what is read there later
+/// may be something else.
+///
+/// An analysis enters a fresh [`FunctionSummaryMemoScope`], so its summaries
+/// never mix with those made outside of this scope.
+pub(super) struct CertainFlowScope {
+    saved: bool,
+}
+
+impl CertainFlowScope {
+    pub(super) fn enter() -> Self {
+        Self {
+            saved: ONLY_CERTAIN_FLOWS.replace(true),
+        }
+    }
+}
+
+impl Drop for CertainFlowScope {
+    fn drop(&mut self) {
+        ONLY_CERTAIN_FLOWS.set(self.saved);
+    }
+}
+
+/// The label of a value the simulation cannot follow.
+fn unknown_flow_label() -> Label {
+    if ONLY_CERTAIN_FLOWS.get() {
+        Label::Internal
+    } else {
+        Label::TopSecret
+    }
+}
+
+/// The label that data of label `data` gives to an object it is stored in, or
+/// to the result of a call it is handed to.
+fn indirect_flow_label(data: Label) -> Label {
+    if ONLY_CERTAIN_FLOWS.get() {
+        data.meet(&Label::Internal)
+    } else {
+        data
+    }
 }
 
 /// Function summaries are memoized while this scope is open: one flow
@@ -11542,10 +11592,10 @@ pub(super) fn summarize_function_body_uncached(
     const MAX_FUNCTION_SUMMARY_PASSES: usize = 16;
 
     if summary_depth > MAX_FUNCTION_SUMMARY_DEPTH {
-        return (Label::TopSecret, 0, true);
+        return (unknown_flow_label(), 0, true);
     }
     if body_ops.is_empty() {
-        return (Label::TopSecret, 0, false);
+        return (unknown_flow_label(), 0, false);
     }
 
     let mut cell_labels = CellLabels::default();
@@ -11556,7 +11606,7 @@ pub(super) fn summarize_function_body_uncached(
     }
 
     let Ok(catch_region_events) = ir2_catch_region_events(body_ops) else {
-        return (Label::TopSecret, 0, false);
+        return (unknown_flow_label(), 0, false);
     };
 
     // Every external input to this body — both parameters and captured outer
@@ -11615,7 +11665,7 @@ pub(super) fn summarize_function_body_uncached(
             host_io_exception_provenance,
             summary_depth,
         ) else {
-            return (Label::TopSecret, depth_tracker.0, depth_tracker.1);
+            return (unknown_flow_label(), depth_tracker.0, depth_tracker.1);
         };
         summary_param_mutation_label = summary_param_mutation_label.join(&param_mutation);
         if !changed {
@@ -11624,7 +11674,7 @@ pub(super) fn summarize_function_body_uncached(
         }
     }
     let Some(labels) = fixed_point else {
-        return (Label::TopSecret, depth_tracker.0, depth_tracker.1);
+        return (unknown_flow_label(), depth_tracker.0, depth_tracker.1);
     };
     #[cfg(debug_assertions)]
     {
@@ -12212,7 +12262,7 @@ pub(super) fn ir1_exception_flow_label(
         // explicitly audited above. Some finite hostcalls synchronously run
         // guest callbacks, whose thrown values are not summarized by their
         // direct IR2 operands (for example Array.from and Array#some).
-        Ir1Op::HostCall { .. } => Some(Label::TopSecret),
+        Ir1Op::HostCall { .. } => Some(unknown_flow_label()),
         // User code, accessors, coercions, iterators, and resumed computations
         // can throw values that direct IR2 operands do not summarize yet.
         Ir1Op::Construct { .. } if operation_exception_is_operand_derived => {
@@ -12228,6 +12278,7 @@ pub(super) fn ir1_exception_flow_label(
         }
         Ir1Op::Call { .. }
         | Ir1Op::CallMethod { .. }
+        | Ir1Op::Construct { .. }
         | Ir1Op::ConstructSuper { .. }
         | Ir1Op::RegisterDerivedConstructor { .. }
         | Ir1Op::Await
@@ -12246,7 +12297,7 @@ pub(super) fn ir1_exception_flow_label(
         | Ir1Op::IteratorClose { .. }
         | Ir1Op::SpreadIntoArray
         | Ir1Op::SpreadIntoObject
-        | Ir1Op::ImportModule { .. } => Some(Label::TopSecret),
+        | Ir1Op::ImportModule { .. } => Some(unknown_flow_label()),
         // Allocation and deterministic primitive operations can still fail for
         // engine-internal reasons, while any disclosed operand data retains its
         // inferred label.
@@ -12259,11 +12310,6 @@ pub(super) fn ir1_exception_flow_label(
         | Ir1Op::ResolveNameStatus { .. }
         | Ir1Op::PutName { .. }
         | Ir1Op::PutNameWithStatus { .. } => Some(Label::Internal.join(inferred_label)),
-        // What a program's own constructor throws is not counted. If it were,
-        // `throw new Error("text")` with a later `out.m = error.message` would
-        // be refused in any program that also holds a secret. The labels at
-        // run time cover it.
-        Ir1Op::Construct { .. } => None,
         // These throw nothing a catch could learn from. No wildcard here: an
         // operation missing above would silently leave the catch public.
         Ir1Op::DeclareFunction { .. }
@@ -12515,6 +12561,11 @@ struct FlowSimEnv<'a, 'ir> {
 }
 
 impl FlowSimEnv<'_, '_> {
+    /// [`unknown_flow_label`], bounded by what the program can introduce.
+    fn unknown_label(&self) -> Label {
+        unknown_flow_label().meet(self.program_label_ceiling)
+    }
+
     fn resolve(&self, binding_id: BindingId) -> CanonicalCell {
         self.capture_map
             .and_then(|map| map.get(&binding_id).copied())
@@ -12534,7 +12585,7 @@ impl FlowSimEnv<'_, '_> {
     }
 
     fn record_global_mutation(&mut self, write_label: &Label) -> bool {
-        if !self.propagate_heap_mutations {
+        if !self.propagate_heap_mutations || ONLY_CERTAIN_FLOWS.get() {
             return false;
         }
         if &*self.global_mutation_label >= write_label {
@@ -12564,6 +12615,9 @@ impl FlowSimEnv<'_, '_> {
         target_contained: &BTreeSet<CanonicalCell>,
         write_label: &Label,
     ) -> bool {
+        if ONLY_CERTAIN_FLOWS.get() {
+            return false;
+        }
         let needs_param_check = self
             .param_mutation_label
             .as_deref()
@@ -12974,7 +13028,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             }
             Ir1Op::CreatePerIterationBinding { binding_id, .. } => env.get_label(*binding_id),
             Ir1Op::Call { arg_count } => {
-                let mut inputs = pop_flow_values(&mut value_stack, *arg_count as usize)?;
+                let inputs = pop_flow_values(&mut value_stack, *arg_count as usize)?;
                 let callee = pop_flow_value(&mut value_stack)?;
                 let callee_shape = callee.shape;
                 let callee_returns_callable =
@@ -12992,7 +13046,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 );
                 let args_label = join_flow_values(&inputs);
                 let mut call_mutation_label = if callee.opaque_external {
-                    env.program_label_ceiling.clone()
+                    env.unknown_label()
                 } else {
                     callee.label.join(&args_label)
                 };
@@ -13049,11 +13103,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     }
                 }
                 let result_opaque = callee.opaque_external;
-                inputs.push(callee);
-                let mut label = if callee_is_summarized {
-                    join_flow_values(&inputs)
+                let mut label = if callee_shape == FlowValueShape::Callable {
+                    callee.label.join(&indirect_flow_label(args_label))
+                } else if callee_is_summarized {
+                    callee.label.join(&args_label)
                 } else {
-                    Label::TopSecret
+                    unknown_flow_label()
                 };
                 // A standalone function summary starts with a clean local
                 // `global_mutation_label`, so an anonymous IIFE or freshly
@@ -13179,7 +13234,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     let args_label = join_flow_values(&inputs);
                     let mut call_mutation_label =
                         if callee.opaque_external || receiver.opaque_external {
-                            env.program_label_ceiling.clone()
+                            env.unknown_label()
                         } else {
                             callee.label.join(&receiver.label).join(&args_label)
                         };
@@ -13302,7 +13357,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let label = if finite_engine_method {
                     join_flow_values(&inputs)
                 } else {
-                    Label::TopSecret
+                    unknown_flow_label()
                 };
                 // Array.prototype.join on an authenticated Object.keys array
                 // and pristine read-only `Buffer.*` static calls cannot mutate
@@ -14034,7 +14089,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 bindings_changed |= env.link_contains(&obj_cells, &function_cells);
                 let mut next_contained = object.contained_cells;
                 next_contained.extend(function_cells);
-                let label = write_label.max(object.label);
+                let label = indirect_flow_label(write_label).max(object.label);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 value_stack.push(FlowValue {
@@ -14080,7 +14135,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             }
             Ir1Op::NewArray { count } => {
                 let inputs = pop_flow_values(&mut value_stack, *count as usize)?;
-                let label = join_flow_values(&inputs);
+                let label = indirect_flow_label(join_flow_values(&inputs));
                 let shape = if inputs.iter().all(|value| value.shape.is_closed()) {
                     FlowValueShape::FreshArray
                 } else {
@@ -14100,7 +14155,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     .checked_mul(2)
                     .ok_or(LoweringPipelineError::ValueStackUnderflow)?;
                 let inputs = pop_flow_values(&mut value_stack, needed)?;
-                let label = join_flow_values(&inputs);
+                let label = indirect_flow_label(join_flow_values(&inputs));
                 let shape = if inputs
                     .iter()
                     .any(|value| value.shape == FlowValueShape::Callable)
@@ -14147,7 +14202,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             | Ir1Op::SpreadIntoObject => {
                 let rhs = pop_flow_value(&mut value_stack)?;
                 let lhs = pop_flow_value(&mut value_stack)?;
-                let label = lhs.label.join(&rhs.label);
+                let label = lhs.label.join(&indirect_flow_label(rhs.label.clone()));
                 let preserve_identity = matches!(
                     op.inner(),
                     Ir1Op::ArrayPush | Ir1Op::SpreadIntoArray | Ir1Op::SpreadIntoObject
@@ -14363,9 +14418,10 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 {
                     label = label.join(poison);
                 }
+                let label = indirect_flow_label(label);
                 let arguments = &inputs[..inputs.len().saturating_sub(1)];
                 let mut construct_mutation_label = if callee_opaque {
-                    env.program_label_ceiling.clone()
+                    env.unknown_label()
                 } else {
                     label.clone()
                 };
@@ -14628,7 +14684,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     }
                     HostcallMutationKind::MutatesWithOperands => {
                         let write_label = if is_opaque_loader || any_input_opaque {
-                            env.program_label_ceiling.clone()
+                            env.unknown_label()
                         } else {
                             operation_data_label.clone()
                         };
@@ -14863,8 +14919,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         // authenticated origin is malformed or crossed an
                         // unsupported escape. Fail high instead of treating its
                         // direct arguments as the complete exception source.
-                        result_label = Label::TopSecret;
-                        operation_exception_label_override = Some(Label::TopSecret);
+                        result_label = unknown_flow_label();
+                        operation_exception_label_override = Some(unknown_flow_label());
                     }
                 }
                 // bd-dign3: KDF results are engine-owned Buffers at runtime.
@@ -14983,9 +15039,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     } else {
                         // Hand-authored or malformed IR must not be able to
                         // manufacture the source-level Buffer proof.
-                        result_label = Label::TopSecret;
+                        result_label = unknown_flow_label();
                         result_shape = FlowValueShape::Unknown;
-                        operation_exception_label_override = Some(Label::TopSecret);
+                        operation_exception_label_override = Some(unknown_flow_label());
                     }
                 }
                 // bd-dign3 follow-up: `buf.equals(other)` yields a boolean
@@ -15001,9 +15057,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     if authenticated && hostcall_is_operand_derived {
                         result_shape = FlowValueShape::Primitive;
                     } else {
-                        result_label = Label::TopSecret;
+                        result_label = unknown_flow_label();
                         result_shape = FlowValueShape::Unknown;
-                        operation_exception_label_override = Some(Label::TopSecret);
+                        operation_exception_label_override = Some(unknown_flow_label());
                     }
                 }
                 if hostcall_is_operand_derived
@@ -16307,7 +16363,7 @@ type ScopeSimulationResult = (Vec<Label>, BTreeSet<usize>, BTreeSet<usize>);
 /// cells across scopes so stores and heap mutations performed inside any
 /// closure flow back to the enclosing scope and every sibling closure, while
 /// uncaptured parameters and unmapped externals remain seeded at
-/// `program_label_ceiling`.
+/// `program_label_ceiling` (or at `Internal` in a [`CertainFlowScope`]).
 pub(super) struct WholeProgramFlowFixpoint {
     root_result: ScopeSimulationResult,
     // Both consumers use the same converged annotation. Proofs visit children
@@ -16536,7 +16592,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
             if !scope.capture_map.contains_key(&binding_id) {
                 cell_labels.insert(
                     (scope.scope_index, binding_id),
-                    program_label_ceiling.clone(),
+                    unknown_flow_label().meet(program_label_ceiling),
                 );
             }
         }

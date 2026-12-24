@@ -161,15 +161,28 @@ fn a_declassification_substring_cannot_authenticate_a_release_route() {
     ] {
         let source = format!(r#"const secret = hostcall<"env:read">("TOKEN"); {call}"#);
         let normalized = normalize(&source);
-        let error = lower_ir0_to_ir3(
+        // The engine's own operations are no way out of the program, so the
+        // run decides. The name alone opens no release route.
+        let flows = lower_ir0_to_ir3(
             &parsed(&normalized),
             &LoweringContext::new("t", "d", "p")
                 .with_typed_hostcall_annotations(normalized.typed_hostcall_annotations),
         )
-        .expect_err("only a registry-authenticated release route may request declassification");
+        .unwrap_or_else(|error| panic!("{call}: {error}"))
+        .ir2_flow_proof_artifact;
         assert!(
-            matches!(&error, LoweringPipelineError::UnauthorizedFlow { .. }),
-            "{error}"
+            flows.required_declassifications.is_empty(),
+            "{call}: {flows:?}"
+        );
+        assert!(
+            flows.deferred_flows.iter().any(|flow| {
+                flow.capability
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with("builtin:SomethingDeclassify"))
+                    && flow.source_label >= Label::Secret
+                    && flow.sink_clearance == Label::Public
+            }),
+            "{call}: {flows:?}"
         );
     }
 }
@@ -226,19 +239,21 @@ leak();
 "#
         );
         let normalized = normalize(&source);
-        let error = lower_ir0_to_ir3(
+        // How the buffer got its label is a guess, so the run checks it.
+        let flows = lower_ir0_to_ir3(
             &parsed(&normalized),
             &LoweringContext::new("t", "d", "p")
                 .with_typed_hostcall_annotations(normalized.typed_hostcall_annotations),
         )
-        .expect_err("discarding an entropy operation's result must not unlabel its mutated buffer");
+        .unwrap_or_else(|error| panic!("{call}: {error}"))
+        .ir2_flow_proof_artifact;
         assert!(
-            matches!(&error, LoweringPipelineError::UnauthorizedFlow {
-            source_label,
-            sink_clearance: Label::Internal,
-            ..
-        } if *source_label >= Label::Secret),
-            "secret buffer contents cannot reach the console: {error}"
+            flows.deferred_flows.iter().any(|flow| {
+                flow.capability.as_deref() == Some("console:log")
+                    && flow.source_label >= Label::Secret
+                    && flow.sink_clearance == Label::Internal
+            }),
+            "{call}: discarding the result must not unlabel the mutated buffer: {flows:?}"
         );
     }
 }

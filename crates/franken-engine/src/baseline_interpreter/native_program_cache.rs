@@ -2405,12 +2405,13 @@ mod tests {
             input.script_strict = Some(false);
             // The file factory can run under the sandboxed provider's
             // exception contract. The unknown-provider lowering must
-            // still fail closed and cannot reuse that cache entry.
+            // not claim that proof and cannot reuse that cache entry.
             if native == NativeBuiltinModule::Fs {
-                assert!(matches!(
-                    lower_ir0_to_ir3(&input, &unknown),
-                    Err(crate::lowering_pipeline::LoweringPipelineError::UnauthorizedFlow { .. })
-                ));
+                let unproven = lower_ir0_to_ir3(&input, &unknown).unwrap();
+                assert!(
+                    !unproven.ir2_flow_proof_artifact.deferred_flows.is_empty(),
+                    "an unknown provider's errors have no static label"
+                );
             }
             let (lowered, ir3_hash) =
                 crate::lowering_pipeline::lower_ir0_to_ir3_with_hash(&input, &context, false)

@@ -12,7 +12,8 @@
 server. It reads JSON-RPC messages over **stdin/stdout** (standard `Content-Length`
 framing) and publishes authority-footprint diagnostics as you edit: ambient-authority
 rejections (`FE-CAP-0001`), denied flows (`FE-CAP-0002`), and required-declassification
-obligations (`FE-CAP-0003`), each at its source span. It is read-only and
+obligations (`FE-CAP-0003`), and as warnings flows it cannot decide
+(`FE-CAP-0005`), each at its source span. It is read-only and
 side-effect-free; it never executes the analyzed source.
 
 ## Build

@@ -542,6 +542,18 @@ impl DataContractRunBinding {
                     )),
                     content_hash_hex: None,
                 });
+                if flow_proof.deferred_flow_count > 0 {
+                    refusal_codes.push(E8RefusalCode {
+                        code: "flow_checked_at_run_time".to_string(),
+                        class: "uncertified".to_string(),
+                        source_ref_id: "flow-proof-obligation".to_string(),
+                        remediation: format!(
+                            "{} flow(s) carry data the analyzer cannot follow; the run checks them, \
+                             but nothing is proved about them",
+                            flow_proof.deferred_flow_count
+                        ),
+                    });
+                }
             }
             None => {
                 evidence_refs.push(E8RefusalEvidenceRef {
@@ -1471,6 +1483,33 @@ mod tests {
                 code.remediation
             );
         }
+    }
+
+    /// A program may run with a flow that only the sink can judge, but no
+    /// certificate may rest on it (bd-pfen7).
+    #[test]
+    fn a_flow_that_only_the_run_can_decide_blocks_the_certificate() {
+        let (binding, scan) = scan_bound(
+            "const crypto = require('crypto'); const id = crypto.randomUUID();\n\
+             const names = ['a', 'b'].map((n) => n.toUpperCase());\n\
+             console.log(names.join());\n",
+        );
+        let receipt = binding.preflight_receipt(
+            "run-undetermined",
+            Some("agent.explain.json"),
+            Some(&scan),
+            &[],
+        );
+        assert!(receipt.must_block_certificate);
+        assert!(!receipt.certifier_input_allowed);
+        assert_eq!(receipt.result_class, "uncertified");
+        assert!(
+            receipt
+                .refusal_codes
+                .iter()
+                .any(|code| code.code == "flow_checked_at_run_time"),
+            "{receipt:?}"
+        );
     }
 
     #[test]

@@ -64,6 +64,12 @@ For a file that lowers cleanly (`complete`):
 - **IFC findings** — denied flows (`error[FE-CAP-0002]`) and
   required-declassification obligations (`error[FE-CAP-0003]`) from the IR2
   flow-proof artifact, projected back onto the emitting op's span.
+- **Undecided flows** (`error[FE-CAP-0005]`, confidence `undetermined`): the
+  analyzer cannot follow the data to a sink, for example through a parameter or
+  a method of an unknown object, in a program that also reads something
+  protected. This is neither a leak found nor a proof that there is none. The
+  program runs, and the sink refuses the data if its label is too high then.
+  Such a program is not eligible for a non-use certificate.
 
 For a file that hits the ambient boundary (`bounded_at_first_violation`):
 

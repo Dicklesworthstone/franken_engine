@@ -782,22 +782,42 @@ try { Number(n++); } catch (e) { console.log(n, e); }
     );
 }
 
+/// The label of what a replaced constructor throws is a guess, so the run
+/// checks it.
 #[test]
 fn live_globals_replaced_error_constructor_cannot_claim_a_finite_native_exception() {
-    let error = run(
-        r#"const unrelated = "hostcall<\"credential.read\"> secret";
-        globalThis.Error = function (message) { this.message = message; };
-        const out = {m: false};
-        try { throw new Error("test"); } catch (e) { out.m = e.message; }
-        out.m;"#,
-        ParseGoal::Script,
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser_api_stability::parse_script;
+
+    let program = |replacement: &str| {
+        format!(
+            r#"function unrelated() {{ return "hostcall<\"credential.read\"> secret"; }}
+        {replacement}
+        const out = {{m: false}};
+        try {{ throw new Error("test"); }} catch (e) {{ out.m = e.message; }}
+        console.log(out.m);"#
+        )
+    };
+    assert_script_output(&program(""), &["test"]);
+    let replaced = program("globalThis.Error = function (message) { this.message = message; };");
+    let flows = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(parse_script(&replaced).expect("parse"), "replaced.js"),
+        &LoweringContext::new("trace", "decision", "policy"),
     )
-    .expect_err("a replacement constructor is guest code");
+    .unwrap_or_else(|error| panic!("{error}"))
+    .ir2_flow_proof_artifact
+    .deferred_flows;
     assert!(
-        matches!(error.primary_error(), OrchestratorError::Lowering(_)),
-        "{error}"
+        flows.iter().any(|flow| {
+            flow.capability.as_deref() == Some("console:log")
+                && flow.source_label >= Label::Secret
+                && flow.sink_clearance == Label::Internal
+        }),
+        "{flows:?}"
     );
-    assert!(error.to_string().contains("unauthorized flow"), "{error}");
+    assert_script_output(&replaced, &["test"]);
 }
 
 #[test]

@@ -401,6 +401,35 @@ fn caught_sensitive_throw_still_cannot_flow_to_real_sinks() {
     assert!(diagnostic.contains("unauthorized flow"), "{diagnostic}");
 }
 
+/// The compiler names the flow of an uncaught secret out of the program and
+/// leaves it to the run, which keeps the label of the text. The program runs in
+/// ifc_flow_label_ceiling_bd_9vouw_1.
+fn assert_uncaught_secret_is_left_to_the_run(source: &str) {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, Es2020Parser};
+
+    let tree = CanonicalEs2020Parser
+        .parse(source, ParseGoal::Script)
+        .expect("parse");
+    let flows = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "uncaught.js"),
+        &LoweringContext::new("trace", "decision", "policy"),
+    )
+    .unwrap_or_else(|error| panic!("{source}: {error}"))
+    .ir2_flow_proof_artifact;
+    assert!(
+        flows.deferred_flows.iter().any(|flow| {
+            flow.capability.is_none()
+                && flow.source_label >= Label::Secret
+                && flow.sink_clearance == Label::Internal
+        }),
+        "{source}: {flows:?}"
+    );
+}
+
 #[test]
 fn rethrow_leaving_local_handlers_retains_external_clearance() {
     use frankenengine_engine::ifc_artifacts::Label;
@@ -412,10 +441,9 @@ fn rethrow_leaving_local_handlers_retains_external_clearance() {
     assert_eq!(flow.data_label, Label::Secret);
     assert_eq!(flow.sink_clearance, Label::Internal);
     assert!(flow.declassification_required);
-    let diagnostic = uncaught(
+    assert_uncaught_secret_is_left_to_the_run(
         "const crypto = require('crypto'); const secret = crypto.randomUUID(); try { throw secret; } catch (e) { throw e; }",
     );
-    assert!(diagnostic.contains("unauthorized flow"), "{diagnostic}");
 }
 
 #[test]
@@ -457,8 +485,7 @@ fn finally_only_region_does_not_authorize_sensitive_throw_egress() {
     assert_eq!(flow.data_label, Label::Secret);
     assert_eq!(flow.sink_clearance, Label::Internal);
     assert!(flow.declassification_required);
-    let diagnostic = uncaught(
+    assert_uncaught_secret_is_left_to_the_run(
         "const crypto = require('crypto'); const secret = crypto.randomUUID(); try { throw secret; } finally { 0; }",
     );
-    assert!(diagnostic.contains("unauthorized flow"), "{diagnostic}");
 }

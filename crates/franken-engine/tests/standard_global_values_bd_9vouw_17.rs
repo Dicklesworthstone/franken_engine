@@ -383,8 +383,9 @@ fn free_names_resolve_through_the_global_object() {
 /// stays refused at lowering, the native `fetch` binding and any saved alias
 /// stay refused at their capability check even if `globalThis.fetch` is
 /// replaced (while replacing `globalThis.fetch` calls the guest function
-/// without granting network authority, per eb8183757), and a secret stored on
-/// globalThis cannot reach the console through the bare name.
+/// without granting network authority, per eb8183757). A secret stored on
+/// globalThis and read through the bare name is stopped at the console, see
+/// ifc_flow_label_ceiling_bd_9vouw_1.
 #[test]
 fn global_object_names_keep_the_ambient_and_flow_gates() {
     for (source, refusal) in [
@@ -397,11 +398,6 @@ fn global_object_names_keep_the_ambient_and_flow_gates() {
             "const saved = fetch; globalThis.fetch = function () { return 1; }; \
               saved('https://example.com');",
             "capability denied",
-        ),
-        (
-            "const crypto = require('crypto'); const secret = crypto.randomUUID(); \
-              globalThis.leak = secret; console.log(leak);",
-            "unauthorized flow",
         ),
     ] {
         let result = eval_to_string(source);

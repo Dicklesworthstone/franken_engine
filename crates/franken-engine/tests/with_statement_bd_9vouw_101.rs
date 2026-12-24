@@ -20,8 +20,11 @@
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
 use frankenengine_engine::capability::RuntimeCapability;
+use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::Ir0Module;
-use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+use frankenengine_engine::lowering_pipeline::{
+    LoweringContext, LoweringPipelineError, LoweringPipelineOutput, lower_ir0_to_ir3,
+};
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
 
 /// (name, program, Node v22.2.0 output)
@@ -399,7 +402,7 @@ fn declarations_are_not_with_bodies() {
     );
 }
 
-fn lowering_error(source: &str) -> Option<String> {
+fn lower(source: &str) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
     let tree = CanonicalEs2020Parser
         .parse_with_options(
             ParserSource {
@@ -414,15 +417,20 @@ fn lowering_error(source: &str) -> Option<String> {
         &Ir0Module::from_syntax_tree(tree, "with.js"),
         &LoweringContext::new("with-trace", "with-decision", "with-policy"),
     )
-    .err()
-    .map(|error| format!("{error:?}"))
+}
+
+fn lowering_error(source: &str) -> Option<String> {
+    lower(source).err().map(|error| format!("{error:?}"))
 }
 
 /// A secret read in a `with` body keeps its label to a console sink: through
 /// the object, when the object's property shadows a local, and when the value
 /// leaves the body by assignment. `console.log` inside the body keeps its
-/// source form as one branch, so the lowering still recognizes the sink. The
-/// secret is an entropy read, as in ifc_flow_label_ceiling_bd_9vouw_1.
+/// source form as one branch, so the lowering still recognizes the sink. It
+/// cannot follow the value into or out of the object, says so at the point
+/// where it loses the value, and leaves the check to the run:
+/// ifc_flow_label_ceiling_bd_9vouw_1 runs these programs. The secret is an
+/// entropy read, as there.
 #[test]
 fn secrets_read_in_a_with_body_cannot_reach_the_console() {
     const SECRET: &str = "const crypto = require('crypto'); const secret = crypto.randomUUID(); ";
@@ -448,14 +456,14 @@ fn secrets_read_in_a_with_body_cannot_reach_the_console() {
             "var out; with ({}) { for (var [out] of [[secret]]) {} } console.log(out);",
         ),
     ] {
-        let error = lowering_error(&format!("{SECRET}{program}"))
-            .unwrap_or_else(|| panic!("{name}: a secret reached the console sink"));
+        let flows = lower(&format!("{SECRET}{program}"))
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .ir2_flow_proof_artifact;
         assert!(
-            error.contains("UnauthorizedFlow")
-                && (error.contains("source_label: Secret")
-                    || error.contains("source_label: TopSecret"))
-                && error.contains("sink_clearance: Internal"),
-            "{name}: {error}"
+            flows.deferred_flows.iter().any(|flow| {
+                flow.source_label >= Label::Secret && flow.sink_clearance == Label::Internal
+            }),
+            "{name}: the run must check what reaches the console: {flows:?}"
         );
     }
     // Control: without a secret in the program the same shape lowers and runs.

@@ -252,6 +252,13 @@ pub struct FlowProofSummary {
     pub denied_flow_count: u64,
     pub required_declassification_count: u64,
     pub runtime_checkpoint_count: u64,
+    /// Flows without a static verdict; the scan proves nothing about them.
+    #[serde(default, skip_serializing_if = "no_flows")]
+    pub deferred_flow_count: u64,
+}
+
+fn no_flows(count: &u64) -> bool {
+    *count == 0
 }
 
 /// The deterministic scan artifact: a pure function of
@@ -553,6 +560,7 @@ fn flow_proof_summary(artifact: &Ir2FlowProofArtifact) -> FlowProofSummary {
         denied_flow_count: artifact.denied_flows.len() as u64,
         required_declassification_count: artifact.required_declassifications.len() as u64,
         runtime_checkpoint_count: artifact.runtime_checkpoints.len() as u64,
+        deferred_flow_count: artifact.deferred_flows.len() as u64,
     }
 }
 

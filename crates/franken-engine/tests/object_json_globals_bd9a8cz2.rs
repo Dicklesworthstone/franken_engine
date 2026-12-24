@@ -556,11 +556,11 @@ fn mutable_constructor_native_calls_still_require_builtin_authority() {
 fn replaced_constructor_members_do_not_hide_sensitive_callback_results() {
     use frankenengine_engine::ifc_artifacts::Label;
     use frankenengine_engine::ir_contract::Ir0Module;
-    use frankenengine_engine::lowering_pipeline::{
-        LoweringContext, LoweringPipelineError, lower_ir0_to_ir3,
-    };
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
     use frankenengine_engine::parser_api_stability::parse_script;
 
+    // The compiler cannot follow a replaced member, so it names the flow and
+    // leaves it to the run. ifc_flow_label_ceiling_bd_9vouw_1 runs these programs.
     for member in [
         "Symbol.for",
         "Symbol.keyFor",
@@ -575,15 +575,16 @@ fn replaced_constructor_members_do_not_hide_sensitive_callback_results() {
         let tree = parse_script(&source).expect("sensitive replacement source parses");
         let ir0 = Ir0Module::from_syntax_tree(tree, "mutable_static_sensitive_result.js");
         let context = LoweringContext::new("static-flow", "patched-call", "secret-policy");
-        let error = lower_ir0_to_ir3(&ir0, &context)
-            .expect_err("a replaced member can return its captured sensitive value");
+        let flows = lower_ir0_to_ir3(&ir0, &context)
+            .unwrap_or_else(|error| panic!("{member}: {error}"))
+            .ir2_flow_proof_artifact;
         assert!(
-            matches!(error, LoweringPipelineError::UnauthorizedFlow {
-                ref source_label,
-                sink_clearance: Label::Internal,
-                ..
-            } if *source_label >= Label::Secret),
-            "{member}: expected a sensitive callback result to be denied, got {error:?}"
+            flows.deferred_flows.iter().any(|flow| {
+                flow.capability.as_deref() == Some("console:log")
+                    && flow.source_label >= Label::Secret
+                    && flow.sink_clearance == Label::Internal
+            }),
+            "{member}: the run must check what reaches the console: {flows:?}"
         );
     }
 }

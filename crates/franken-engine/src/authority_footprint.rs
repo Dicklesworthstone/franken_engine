@@ -23,7 +23,8 @@
 //! 2. **IFC findings.** When a file lowers cleanly, the IR2 flow-proof artifact
 //!    carries denied flows (`error[FE-CAP-0002]`) and required-declassification
 //!    obligations (`error[FE-CAP-0003]`), each projected back to the emitting
-//!    op's span.
+//!    op's span. A flow the analysis cannot follow is `error[FE-CAP-0005]`: the
+//!    program runs, and the sink checks the label the data has then.
 //! 3. **Minimal capability footprint.** The capabilities required by the
 //!    supported hostcall edges, with their exact call sites, plus a
 //!    least-authority suggestion.
@@ -119,6 +120,8 @@ pub enum CheckFindingKind {
     DeclassificationRequired,
     /// A capability required by a supported operation is absent from the selected policy.
     PolicyDeniedCapability,
+    /// An IFC flow whose data the analyzer cannot follow: the sink decides at run time.
+    FlowCheckedAtRunTime,
 }
 
 impl CheckFindingKind {
@@ -129,6 +132,7 @@ impl CheckFindingKind {
             Self::UnauthorizedFlow => "FE-CAP-0002",
             Self::DeclassificationRequired => "FE-CAP-0003",
             Self::PolicyDeniedCapability => "FE-CAP-0004",
+            Self::FlowCheckedAtRunTime => "FE-CAP-0005",
         }
     }
 }
@@ -136,19 +140,23 @@ impl CheckFindingKind {
 /// Soundness confidence of a finding (E5.T4 wording discipline).
 ///
 /// Findings follow either the lowering enforcer or an exact capability check
-/// against the selected grants. Anything the analyzer cannot decide is
-/// fail-closed at the report level (`analysis_completeness`), not down-graded to
-/// a low-confidence finding. Every emitted finding is [`Definite`]; the variant
-/// is recorded explicitly on each finding so output can never be misread as a
-/// heuristic guess.
+/// against the selected grants, and are [`Definite`]. A construct the analyzer
+/// cannot read is fail-closed at the report level (`analysis_completeness`). A
+/// flow it can read but not decide is [`Undetermined`]: not a leak it found, and
+/// not a proof that there is none. The variant is recorded explicitly on each
+/// finding so output can never be misread as a heuristic guess.
 ///
 /// [`Definite`]: FindingConfidence::Definite
+/// [`Undetermined`]: FindingConfidence::Undetermined
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingConfidence {
     /// The lowering enforcer or selected capability policy makes this exact
     /// determination; this is not a heuristic inference.
     Definite,
+    /// The label of the data depends on code the analyzer cannot follow, so
+    /// only the run-time check can decide ([`CheckFindingKind::FlowCheckedAtRunTime`]).
+    Undetermined,
 }
 
 /// A single `check` finding, span-accurate where the source carries a span.
@@ -158,8 +166,8 @@ pub struct CheckFinding {
     pub error_code: String,
     /// Finding class.
     pub kind: CheckFindingKind,
-    /// Soundness confidence — always [`FindingConfidence::Definite`]; recorded
-    /// per-finding so the output cannot be read as a heuristic guess (E5.T4).
+    /// Soundness confidence, recorded per finding so the output cannot be read
+    /// as a heuristic guess (E5.T4).
     pub confidence: FindingConfidence,
     /// Human-readable diagnostic message.
     pub message: String,
@@ -1337,6 +1345,23 @@ fn report_from_clean_lowering(
         });
     }
 
+    for deferred in &flow_proof.deferred_flows {
+        report.findings.push(CheckFinding {
+            error_code: CheckFindingKind::FlowCheckedAtRunTime
+                .error_code()
+                .to_string(),
+            kind: CheckFindingKind::FlowCheckedAtRunTime,
+            confidence: FindingConfidence::Undetermined,
+            message: format!(
+                "the analyzer cannot tell the label of the data that reaches a sink with clearance {}: the program runs, and this sink refuses the data if its label is higher then",
+                deferred.sink_clearance
+            ),
+            accessor: None,
+            implied_capability: None,
+            location: span_for(deferred.op_index),
+        });
+    }
+
     // Indirect `eval` value reads (`const e = eval`, `(0, eval)(...)`) lower to
     // the inert `EVAL_VALUE_CAPABILITY` sentinel so intrinsic-table modules can
     // still load (bd-9vouw.191), while throwing `EvalError` if called at runtime.
@@ -1874,6 +1899,38 @@ mod tests {
                 "the entropy source must retain its Secret label at either filesystem operand: {report:?}"
             );
         }
+    }
+
+    /// `check` says that the run decides, instead of calling it a leak or
+    /// leaving it out (bd-pfen7).
+    #[test]
+    fn a_flow_that_only_the_run_can_decide_has_its_own_finding() {
+        let report = analyze_authority_footprint(
+            "const crypto = require('crypto');\n\
+             const id = crypto.randomUUID();\n\
+             const names = ['a', 'b'].map((n) => n.toUpperCase());\n\
+             console.log(names.join());\n",
+            "undetermined.js",
+            ParseGoal::Script,
+        );
+        assert!(report.analyzable, "{report:?}");
+        assert_eq!(report.outcome(), CheckOutcome::FindingsPresent);
+        assert_eq!(
+            report.analysis_completeness,
+            AnalysisCompleteness::Complete,
+            "the analyzer reads the whole program: {report:?}"
+        );
+        let [finding] = report.findings.as_slice() else {
+            panic!("one finding: {report:?}");
+        };
+        assert_eq!(finding.kind, CheckFindingKind::FlowCheckedAtRunTime);
+        assert_eq!(finding.error_code, "FE-CAP-0005");
+        assert_eq!(finding.confidence, FindingConfidence::Undetermined);
+        assert_eq!(
+            finding.location.as_ref().map(|place| place.start_line),
+            Some(4),
+            "{finding:?}"
+        );
     }
 
     #[test]

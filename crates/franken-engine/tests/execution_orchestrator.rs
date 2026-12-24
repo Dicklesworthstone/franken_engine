@@ -4460,27 +4460,38 @@ fn error_message_read_in_catch_reaches_completion_bd_8y64t() {
 }
 
 /// An object argument can invoke guest coercion (user toString) whose thrown
-/// values are not summarized, so the fail-high contract must survive when a
-/// sensitive value is present in the lowering unit.
+/// values are not summarized, so the fail-high label must survive when a
+/// sensitive value is present in the lowering unit. It is a guess, so the run
+/// checks the real label, and this program holds nothing protected. Node
+/// answers "sneaky" too.
 #[test]
 fn error_constructor_object_argument_stays_fail_high_bd_8y64t() {
-    let mut orch = ExecutionOrchestrator::with_defaults();
-    let mut package = simple_package(
-        "ext-8y64t-object-arg",
-        r#"const _seed = "hostcall<\"credential.read\"> secret"; const out = { m: "x" }; try { throw new Error({ toString() { return "sneaky"; } }); } catch (e) { out.m = typeof e.message; } out.m;"#,
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser_api_stability::parse_script;
+
+    let source = r#"function _unused_seed() { return "hostcall<\"credential.read\"> secret"; } const out = { m: "x" }; try { throw new Error({ toString() { return "sneaky"; } }); } catch (e) { out.m = e.message; } out.m;"#;
+    let flows = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(parse_script(source).expect("parse"), "error-argument.js"),
+        &LoweringContext::new("trace", "decision", "policy"),
+    )
+    .unwrap_or_else(|error| panic!("{error}"))
+    .ir2_flow_proof_artifact
+    .deferred_flows;
+    assert!(
+        flows.iter().any(|flow| {
+            flow.source_label >= Label::Secret && flow.sink_clearance == Label::Internal
+        }),
+        "{flows:?}"
     );
+
+    let mut package = simple_package("ext-8y64t-object-arg", source);
     package.capabilities = vec!["builtin:Error".to_string()];
-    let error = orch
+    let result = ExecutionOrchestrator::with_defaults()
         .execute(&package)
-        .expect_err("object-argument Error construction must stay fail-high");
-    assert!(
-        matches!(error.primary_error(), OrchestratorError::Lowering(_)),
-        "expected a lowering flow denial, got {error}"
-    );
-    assert!(
-        error.to_string().contains("unauthorized flow"),
-        "expected an unauthorized-flow denial, got {error}"
-    );
+        .expect("nothing protected reaches a sink");
+    assert_eq!(result.execution_value, "sneaky");
 }
 
 /// A lexically shadowed `Error` is user code, not the engine builtin: the

@@ -13117,6 +13117,7 @@ mod tests {
             denied_flows: Vec::new(),
             required_declassifications: Vec::new(),
             runtime_checkpoints: Vec::new(),
+            deferred_flows: Vec::new(),
         }
     }
 

@@ -9701,21 +9701,25 @@ fn filesystem_dependencies_use_effective_provider_and_recorder_exception_provena
                     assert_eq!(result.host_effect_transcript.len(), recorded);
                     assert_eq!(transcript.len(), recorded);
                 } else {
+                    // Whether the exception holds host state is known once the
+                    // provider has answered, so the console refuses its text
+                    // during the run (bd-pfen7).
                     let error = result.expect_err(
                         "an unknown provider or effect source keeps dependency exceptions high",
                     );
                     assert!(
                         matches!(
                             error.primary_error(),
-                            OrchestratorError::Interpreter(
-                                InterpreterError::ModuleLoweringFailed { .. }
-                            )
+                            OrchestratorError::Interpreter(InterpreterError::CapabilityDenied {
+                                capability
+                            }) if capability == "console:log:confidentiality"
                         ),
-                        "must reject dependency lowering, not fail later in the host: {error}",
+                        "the console must refuse the exception's text: {error}",
                     );
-                    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
                     assert!(engine.last_failed_console_output().is_empty());
-                    assert!(transcript.is_empty());
+                    let recorded = if recorder_trusted.is_some() { 1 } else { 0 };
+                    assert_eq!(transcript.len(), recorded);
                 }
             }
         }

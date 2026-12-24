@@ -181,8 +181,8 @@ fn importing_a_module_above_the_contract_is_refused() {
 }
 
 /// Planted negative: a Node core module has no module code to check and
-/// stays opaque, so a program that prints after importing one is still
-/// refused at lowering.
+/// stays opaque. The compiler leaves such an import to the run, which has no
+/// `worker_threads` to give, so nothing is printed.
 #[test]
 fn a_core_module_import_stays_opaque() {
     assert_refused(
@@ -193,7 +193,7 @@ fn a_core_module_import_stays_opaque() {
                 "import { f } from './lib.mjs';\nimport * as threads from 'node:worker_threads';\nconsole.log(f());\n",
             ),
         ],
-        "unauthorized flow",
+        "module resolution failed for 'node:worker_threads'",
     );
 }
 

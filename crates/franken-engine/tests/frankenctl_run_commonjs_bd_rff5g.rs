@@ -133,6 +133,89 @@ fn commonjs_entry_requires_sibling_files_and_replays_strictly_bd_rff5g() {
     );
 }
 
+/// `frankenctl run ... -- <argument>...` and the same for agent-sandbox. The
+/// second program prints what Node v26.15.1 prints for these arguments.
+#[test]
+fn a_program_finds_its_arguments_in_process_argv_bd_8txao() {
+    let root = temp_dir("fe_run_arguments");
+    let entry = root.join("greet.js");
+    fs::write(
+        &entry,
+        "const options = { name: { type: 'string' }, help: { type: 'boolean' } };\n\
+         const { values, positionals } = require('util').parseArgs({ options, allowPositionals: true });\n\
+         console.log(JSON.stringify(process.argv.slice(2)), process.argv[1] === __filename);\n\
+         console.log(values.name, values.help, positionals.join(), require('process').argv === process.argv);\n",
+    )
+    .expect("greet.js");
+    let manifest = root.join("manifest.json");
+    let grants = ["builtin", "console", "module_load"]
+        .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}));
+    let policy = serde_json::json!({
+        "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+        "agent_id": "greet",
+        "tool_grants": grants,
+    });
+    fs::write(&manifest, policy.to_string()).expect("manifest");
+    let report = root.join("report.json");
+    let run = ["run", "--extension-id", "greet"];
+    let sandbox = ["agent-sandbox", "--manifest", utf8(&manifest)];
+    let files = ["--input", utf8(&entry), "--out", utf8(&report)];
+    let arguments = ["--", "--name", "Ada", "--help", "--", "--out"];
+    for command in [&run[..], &sandbox[..]] {
+        let output = frankenctl(&[command, &files, &arguments].concat());
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let printed = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &fs::read_to_string(&report).expect("report");
+        for line in [
+            r#"[\"--name\",\"Ada\",\"--help\",\"--\",\"--out\"] true"#,
+            "Ada true --out true",
+        ] {
+            assert!(printed.contains(line), "{line} not in {printed}");
+        }
+
+        // The arguments are part of what replay repeats.
+        let replay = ["replay", "run", "--mode", "strict", "--trace"];
+        let output = frankenctl(&[&replay[..], &[utf8(&report)]].concat());
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let changed = root.join("changed.json");
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).expect("report")).expect("report json");
+        let recorded = recorded.to_string();
+        assert!(recorded.contains(r#""--name","Ada""#), "{recorded}");
+        fs::write(
+            &changed,
+            recorded.replace(r#""--name","Ada""#, r#""--name","Eve""#),
+        )
+        .expect("changed report");
+        let output = frankenctl(&[&replay[..], &[utf8(&changed)]].concat());
+        assert!(!output.status.success(), "a changed argument was accepted");
+
+        // Without `--` the program is refused before it runs.
+        let output = frankenctl(&[command, &files].concat());
+        assert_eq!(output.status.code(), Some(2));
+        let error = stderr_of(&output);
+        assert!(
+            error.contains("process.shape_read") && error.contains("put them after `--`"),
+            "{error}"
+        );
+    }
+
+    // An ES module reaches them through an import.
+    let module = root.join("greet.mjs");
+    let imports = ["import process from 'process'; console.log(process.argv.slice(2).join());"];
+    for source in imports {
+        fs::write(&module, source).expect("greet.mjs");
+        let files = ["--input", utf8(&module), "--out", utf8(&report)];
+        let output = frankenctl(&[&run[..], &files, &["--", "a", "b"]].concat());
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        assert_eq!(console_messages(&report), ["a,b"], "{source}");
+        let output = frankenctl(&[&run[..], &files].concat());
+        assert!(!output.status.success(), "{source}");
+        let error = stderr_of(&output);
+        assert!(error.contains("put them after `--`"), "{source}: {error}");
+    }
+}
+
 /// Under `--goal script`, `require` is an ambient identifier and a relative
 /// require is refused at lowering.
 #[test]

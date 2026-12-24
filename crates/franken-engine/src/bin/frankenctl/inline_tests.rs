@@ -466,7 +466,7 @@ fn parse_run_command_accepts_execution_limit_flags() {
                     max_heap_bytes: Some(1_073_741_824),
                     max_console_entries: Some(50_000),
                     max_source_bytes: Some(4_194_304),
-                    node_builtins: None,
+                    ..ExecutionOverrides::default()
                 }
             );
             assert_eq!(spec.parser_max_token_count, Some(300_000));
@@ -583,7 +583,7 @@ fn node_builtins_share_one_target_across_execution_and_replay() {
                 CommandSpec::AgentSandbox(sandbox) => sandbox.overrides,
                 other => unreachable!("unexpected command {other:?}"),
             };
-            let encoded = serde_json::to_value(parsed).unwrap();
+            let encoded = serde_json::to_value(&parsed).unwrap();
             assert_eq!(
                 encoded,
                 serde_json::json!({"node_builtins": name, "max_heap_objects": 1234})

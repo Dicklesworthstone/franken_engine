@@ -607,8 +607,12 @@ const MAX_RUN_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 /// Resource limits and built-in selection shared by both execution commands
 /// and both signed replay inputs. Unset overrides preserve the historical
 /// encoding. An explicit target is signed even when it matches the default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ExecutionOverrides {
+    /// What followed `--`: the program's own arguments (bd-8txao). Giving them
+    /// is the operator's grant to read `process.argv`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program_arguments: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_heap_objects: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -622,6 +626,33 @@ struct ExecutionOverrides {
 }
 
 impl ExecutionOverrides {
+    /// Take the program's arguments off the command line. Everything after the
+    /// first `--` is the program's, also a flag that `frankenctl` knows.
+    fn split_program_arguments(args: &[String]) -> (&[String], Self) {
+        let mut overrides = Self::default();
+        let Some(end) = args.iter().position(|arg| arg == "--") else {
+            return (args, overrides);
+        };
+        overrides.program_arguments = Some(args[end + 1..].to_vec());
+        (&args[..end], overrides)
+    }
+
+    fn ambient_authority(&self) -> AmbientAuthorityGrant {
+        match self.program_arguments {
+            Some(_) => AmbientAuthorityGrant::TrustedProcessShape,
+            None => AmbientAuthorityGrant::DenyAll,
+        }
+    }
+
+    /// As in Node, the arguments come after a name for the runtime and the
+    /// path of the entry. The first says nothing about this host.
+    fn give_program_arguments(&self, orchestrator: &mut ExecutionOrchestrator, entry: &str) {
+        if let Some(arguments) = &self.program_arguments {
+            let started_as = ["node".to_string(), entry.to_string()];
+            orchestrator.set_process_argv(started_as.iter().chain(arguments).cloned().collect());
+        }
+    }
+
     /// Consume one shared execution flag and its value at `args[*index]`.
     fn parse_flag(&mut self, args: &[String], index: &mut usize) -> Result<bool, String> {
         let flag = args[*index].as_str();
@@ -3599,6 +3630,7 @@ impl EvidenceSigningFlags {
 }
 
 fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
+    let (args, mut overrides) = ExecutionOverrides::split_program_arguments(args);
     if has_help_flag(args) {
         return Ok(CommandSpec::HelpTopic(HelpTopic::Run));
     }
@@ -3632,7 +3664,6 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut cell_close_budget_ms: Option<u64> = None;
     let mut instruction_budget: Option<u64> = None;
     let mut parser_max_token_count: Option<u64> = None;
-    let mut overrides = ExecutionOverrides::default();
     let mut safe_mode = false;
     let mut witness_mode = frankenengine_engine::deterministic_replay::WitnessMode::default();
 
@@ -3904,6 +3935,7 @@ fn run_runtime_config(
 }
 
 fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
+    let (args, mut overrides) = ExecutionOverrides::split_program_arguments(args);
     if has_help_flag(args) {
         return Ok(CommandSpec::HelpTopic(HelpTopic::AgentSandbox));
     }
@@ -3920,7 +3952,6 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut certificate_out: Option<PathBuf> = None;
     let mut cell_close_budget_ms: Option<u64> = None;
     let mut instruction_budget: Option<u64> = None;
-    let mut overrides = ExecutionOverrides::default();
     let mut egress = EgressArgs::default();
     let mut package = PackageArgs::default();
 
@@ -9387,6 +9418,7 @@ fn new_cli_orchestrator(
     configured: Option<&LoadedRunEvidenceAuthority>,
     producer_prefix: &str,
     source_hash: &ContentHash,
+    ambient_authority: AmbientAuthorityGrant,
 ) -> Result<(ExecutionOrchestrator, RuntimeEvidenceAuthority), String> {
     let authority = if let Some(configured) = configured {
         configured.authority.clone()
@@ -9402,7 +9434,7 @@ fn new_cli_orchestrator(
     let orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_authority_and_identities(
         config,
         runtime,
-        AmbientAuthorityGrant::DenyAll,
+        ambient_authority,
         authority.clone(),
         configured.map_or(&[], |configured| configured.snapshot.identities.as_slice()),
     )
@@ -9531,7 +9563,10 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         configured_evidence.as_ref(),
         "frankenctl.run",
         &source_hash,
+        args.overrides.ambient_authority(),
     )?;
+    args.overrides
+        .give_program_arguments(&mut orchestrator, &source_label);
     if args.emit_profile.is_some() {
         orchestrator.enable_profiling(ProfilingConfig::default());
     }
@@ -9576,7 +9611,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
                 parse_goal: args.parse_goal,
                 instruction_budget: args.instruction_budget,
                 parser_max_token_count: args.parser_max_token_count,
-                overrides: args.overrides,
+                overrides: args.overrides.clone(),
                 commonjs_entry: args.commonjs_entry,
                 profile_execution: args.emit_profile.is_some(),
                 json_parse_probe,
@@ -9745,7 +9780,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         instruction_budget: args.instruction_budget,
         clock_epoch_ms: resolved_clock_epoch_ms,
         parser_max_token_count: args.parser_max_token_count,
-        overrides: args.overrides,
+        overrides: args.overrides.clone(),
         commonjs_entry: args.commonjs_entry,
         profile_execution: args.emit_profile.is_some(),
         json_parse_probe,
@@ -10798,7 +10833,10 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         configured_evidence.as_ref(),
         "frankenctl.agent-sandbox",
         &source_hash,
+        args.overrides.ambient_authority(),
     )?;
+    args.overrides
+        .give_program_arguments(&mut orchestrator, &args.input.display().to_string());
     orchestrator.set_capture_ifc_audit(args.ifc_audit);
     package::install_admission(&mut orchestrator, None, decision.as_ref(), false)?;
     orchestrator.set_egress_gate(Arc::clone(&egress_gate));
@@ -10859,7 +10897,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 parse_goal: args.parse_goal,
                 instruction_budget: args.instruction_budget,
                 parser_max_token_count: None,
-                overrides: args.overrides,
+                overrides: args.overrides.clone(),
                 commonjs_entry,
                 profile_execution: false,
                 json_parse_probe: None,
@@ -13652,7 +13690,7 @@ fn emit_orchestration_failure(
                     instruction_budget: ctx.instruction_budget,
                     clock_epoch_ms: ctx.clock_epoch_ms,
                     parser_max_token_count: ctx.parser_max_token_count,
-                    overrides: ctx.overrides,
+                    overrides: ctx.overrides.clone(),
                     commonjs_entry: ctx.commonjs_entry,
                     profile_execution: ctx.profile_execution,
                     json_parse_probe: ctx.json_parse_probe,
@@ -13782,6 +13820,9 @@ fn format_orchestration_error(command: &str, input: &Path, error: &OrchestratorE
     if let Some(classification) = classify_run_error(error) {
         detail.push_str(format!("\nclassification: {classification}").as_str());
     }
+    if asks_for_arguments(error) {
+        detail.push_str("\nhint: to let the program read its arguments, put them after `--`");
+    }
     if command == "run"
         && let OrchestratorError::Parse(parse_error) = error.primary_error()
         && let Some(witness) = parse_error.witness.as_deref()
@@ -13797,6 +13838,25 @@ fn format_orchestration_error(command: &str, input: &Path, error: &OrchestratorE
         );
     }
     detail
+}
+
+/// Whether the program was stopped at `process.argv` or another name that
+/// describes its process, before the run or in it.
+fn asks_for_arguments(error: &OrchestratorError) -> bool {
+    use frankenengine_engine::{capability, effect_set::EffectKind};
+    match (lowering_rejection(error), error.primary_error()) {
+        (
+            Some(LoweringRejection::AmbientAuthority {
+                required_effect, ..
+            }),
+            _,
+        ) => required_effect == EffectKind::ProcessShapeRead.to_string(),
+        (
+            None,
+            OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability }),
+        ) => capability == capability::UTIL_PROCESS_ARGV_CAPABILITY,
+        _ => false,
+    }
 }
 
 fn classify_run_error(error: &OrchestratorError) -> Option<&'static str> {
@@ -16861,10 +16921,13 @@ fn prepare_run_replay(
     let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
         orchestrator_config,
         run_runtime_config(input.instruction_budget, &input.overrides),
-        AmbientAuthorityGrant::DenyAll,
+        input.overrides.ambient_authority(),
         evidence_authority,
     )
     .map_err(|error| format!("failed to initialize replay execution orchestrator: {error}"))?;
+    input
+        .overrides
+        .give_program_arguments(&mut orchestrator, &input.source_label);
     if input.profile_execution {
         orchestrator.enable_profiling(ProfilingConfig::default());
     }
@@ -17367,10 +17430,13 @@ fn prepare_failed_run_replay(
     let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
         orchestrator_config,
         run_runtime_config(input.instruction_budget, &input.overrides),
-        AmbientAuthorityGrant::DenyAll,
+        input.overrides.ambient_authority(),
         evidence_authority,
     )
     .map_err(|error| format!("failed to initialize replay execution orchestrator: {error}"))?;
+    input
+        .overrides
+        .give_program_arguments(&mut orchestrator, &input.source_label);
     if let Some(witness) = input.capability_witness.as_ref() {
         orchestrator.set_capability_witness(witness.clone());
     }
@@ -23254,7 +23320,7 @@ fn run_usage() -> String {
         "      [--node-builtins node22|node24|node26]",
         "      [--package <signed-extension.json> --package-trust <trust.json>",
         "       --expected-package-trust-digest <hex> --package-revocations <list.json>]",
-        "      [--calls <calls.jsonl|->]",
+        "      [--calls <calls.jsonl|->] [-- <argument>...]",
         "",
         "  --package runs a program only if a trusted publisher signed it, every",
         "  listed file is unchanged, and nothing about it is revoked. The run gets",
@@ -23270,6 +23336,12 @@ fn run_usage() -> String {
         "  top-level var is a property of the global object.",
         "  In CommonJS require, module, exports, __filename and __dirname are defined.",
         "  Module loads stay inside --module-root (default: the entry's directory).",
+        "",
+        "  Everything after -- belongs to the program, which finds it in process.argv",
+        "  as in Node: `node`, the path of the entry, then the arguments. The report",
+        "  records them, and replay repeats them. Without -- a program that reads",
+        "  process.argv is refused.",
+        "",
         "  With --witness, a run without --goal uses the goal the witness was made for.",
         "",
         "  --instruction-budget overrides the interpreter instruction budget (default",
@@ -23385,6 +23457,9 @@ fn agent_sandbox_usage() -> String {
         "       --egress-key <egress.key>]",
         "      [--package <signed-extension.json> --package-trust <trust.json>",
         "       --expected-package-trust-digest <hex> --package-revocations <list.json>]",
+        "      [-- <argument>...]",
+        "",
+        "  Everything after -- belongs to the program: see `frankenctl run --help`.",
         "",
         "  Without --goal, a file that frankenctl run reads as an ES module is one",
         "  here too, and any other is a script: the report gives the value of its",

@@ -759,6 +759,7 @@ pub(super) fn execute_quarantine(args: QuarantineArgs) -> Result<i32, String> {
         None,
         "frankenctl.quarantine",
         &content_hash,
+        AmbientAuthorityGrant::DenyAll,
     )?;
     install_admission(&mut orchestrator, args.state_db.as_deref(), None, false)?;
     let package = ExtensionPackage {

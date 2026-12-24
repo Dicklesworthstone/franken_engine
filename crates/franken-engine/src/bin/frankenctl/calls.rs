@@ -304,6 +304,7 @@ impl AdmissionWatch {
                 None,
                 "admission-recheck",
                 &ContentHash::compute(package.source.as_bytes()),
+                AmbientAuthorityGrant::DenyAll,
             )
             .map(|(mut orchestrator, _)| {
                 if let Some(state) = state {

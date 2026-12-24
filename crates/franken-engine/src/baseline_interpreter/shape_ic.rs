@@ -254,13 +254,34 @@ fn long_property_words(
 
 /// Compact property reads hold the raw JS string. In a full witness a
 /// literal "~pk~..." must be escaped so it cannot impersonate a symbol or
-/// lone surrogate. Use the same writer as the generic lookup.
+/// lone surrogate. The diagnostic has a six-byte tag and two hexadecimal
+/// digits per input byte. Keep the scalar writer for oversized diagnostics.
 #[cold]
-fn reserved_property_payload(key: &str, object_id: ObjectId, depth: u32) -> Vec<u8> {
+fn with_reserved_property_payload<T>(
+    key: &str,
+    object_id: ObjectId,
+    depth: u32,
+    consume: impl FnOnce(&[u8]) -> T,
+) -> T {
+    if key.len() <= (STACK_KEY_LIMIT - b"~pk~u:".len()) / 2 {
+        let mut buf = [0; 128];
+        let prefix = b"property_found:key=~pk~u:";
+        buf[..prefix.len()].copy_from_slice(prefix);
+        let end = prefix.len() + 2 * key.len();
+        let (pairs, _) = buf[prefix.len()..end].as_chunks_mut::<2>();
+        for (pair, &byte) in pairs.iter_mut().zip(key.as_bytes()) {
+            *pair = [
+                super::UPPER_HEX[usize::from(byte >> 4)],
+                super::UPPER_HEX[usize::from(byte & 0x0F)],
+            ];
+        }
+        let len = write_property_suffix(&mut buf, end, object_id, depth);
+        return consume(&buf[..len]);
+    }
     let key = RuntimePropertyKey::String(JsString::from(key));
     let mut payload = Vec::new();
     super::write_property_resolution_found_payload(&mut payload, &key, object_id, depth);
-    payload
+    consume(&payload)
 }
 
 /// Fold a found string property without allocating a payload for plain keys.
@@ -272,8 +293,9 @@ pub(super) fn fold_string_property_found_at_depth(
     depth: u32,
 ) {
     if key.starts_with("~pk~") {
-        let payload = reserved_property_payload(key, object_id, depth);
-        fold_property_resolution_bytes_into(witness, &payload);
+        with_reserved_property_payload(key, object_id, depth, |payload| {
+            fold_property_resolution_bytes_into(witness, payload);
+        });
     } else if key.len() <= STACK_KEY_LIMIT {
         let mut buf = [0; 128];
         let payload = stack_property_payload(&mut buf, key, object_id, depth);
@@ -600,7 +622,7 @@ impl PropertyWitnessWords {
 
     pub(super) fn for_string_at_depth(key: &str, object_id: ObjectId, depth: u32) -> Self {
         if key.starts_with("~pk~") {
-            Self::from_payload_bytes(&reserved_property_payload(key, object_id, depth))
+            with_reserved_property_payload(key, object_id, depth, Self::from_payload_bytes)
         } else if key.len() <= STACK_KEY_LIMIT {
             let mut buf = [0; 128];
             Self::from_payload_bytes(stack_property_payload(&mut buf, key, object_id, depth))
@@ -2535,8 +2557,16 @@ mod tests {
             let mut reference = crate::deterministic_replay::NondeterminismTrace::new("reference");
             let mut direct = DeterministicEventWitness::default();
             let mut cached = direct;
-            let owner = ObjectId(42);
-            for name in ["~pk~", "~pk~s:9", "~pk~x:D800", "~pk~☃", &"~pk~".repeat(80)] {
+            let owner = ObjectId(u32::MAX);
+            for name in [
+                "~pk~",
+                "~pk~s:9",
+                "~pk~x:D800",
+                "~pk~☃",
+                &"~pk~".repeat(8),
+                &format!("{}x", "~pk~".repeat(8)),
+                &"~pk~".repeat(80),
+            ] {
                 let key = RuntimePropertyKey::String(JsString::from(name));
                 for depth in [0, 1, u32::MAX] {
                     match mode {
@@ -2551,8 +2581,9 @@ mod tests {
                         }
                         WitnessMode::CanonicalPropertyResolution | WitnessMode::ComposableV1 => {
                             let payload = format!(
-                                "property_found:key={},object_id=42,depth={depth}",
-                                key.diagnostic()
+                                "property_found:key={},object_id={},depth={depth}",
+                                key.diagnostic(),
+                                owner.0
                             );
                             reference.witness_full_payload(
                                 mode,

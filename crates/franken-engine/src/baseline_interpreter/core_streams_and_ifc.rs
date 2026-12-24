@@ -17233,7 +17233,7 @@ impl InterpreterCore {
             NativeBuiltinModule::ReadlinePromises => {
                 vec!["Interface", "createInterface", "Readline"]
             }
-            NativeBuiltinModule::AsyncHooks => vec!["AsyncLocalStorage"],
+            NativeBuiltinModule::AsyncHooks => vec!["AsyncLocalStorage", "AsyncResource"],
             NativeBuiltinModule::Tty => vec!["isatty", "ReadStream", "WriteStream"],
             NativeBuiltinModule::Punycode => vec![
                 "version",

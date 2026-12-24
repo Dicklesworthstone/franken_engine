@@ -569,10 +569,13 @@ const READLINE_GLOBALS: [&str; 11] = [
     "WeakMap",
 ];
 
-const ASYNC_HOOKS_GLOBALS: [&str; 6] = [
+const ASYNC_HOOKS_GLOBALS: [&str; 9] = [
     "Array",
+    "Number",
     "Object",
+    "RangeError",
     "Reflect",
+    "String",
     "Symbol",
     "TypeError",
     "WeakMap",

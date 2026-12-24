@@ -10,19 +10,40 @@
   const create = Object.create;
   const isArray = Array.isArray;
   const Type = TypeError;
+  const Range = RangeError;
+  const text = String;
+  const cut = String.prototype.slice;
+  const isSafeInteger = Number.isSafeInteger;
   const disposeKey = Symbol.dispose;
   const states = new WeakMap();
   const weakGet = WeakMap.prototype.get;
   const weakSet = WeakMap.prototype.set;
 
-  function invalid(name) {
-    const error = new Type('Invalid ' + name);
+  function failure(Base, code, message) {
+    const error = new Base(message);
     const descriptor = create(null);
-    descriptor.value = 'ERR_INVALID_ARG_TYPE';
+    descriptor.value = code;
     descriptor.configurable = true;
     descriptor.writable = true;
     define(error, 'code', descriptor);
     return error;
+  }
+  function received(value) {
+    if (value === null || value === undefined) return `${value}`;
+    if (typeof value === 'function') return `function ${value.name}`;
+    if (typeof value === 'object') {
+      const name = value.constructor && value.constructor.name;
+      return name ? `an instance of ${name}` : '[Object: null prototype] {}';
+    }
+    let shown = text(value);
+    if (shown.length > 28) shown = `${apply(cut, shown, [0, 25])}...`;
+    if (typeof value === 'string') shown = `'${shown}'`;
+    if (typeof value === 'bigint') shown = `${shown}n`;
+    return `type ${typeof value} (${shown})`;
+  }
+  function wrongType(name, expected, value) {
+    return failure(Type, 'ERR_INVALID_ARG_TYPE',
+      `The "${name}" argument must be of type ${expected}. Received ${received(value)}`);
   }
   function state(storage) {
     const key = apply(weakGet, states, [storage]);
@@ -66,28 +87,33 @@
     try { return apply(callback, undefined, args); }
     finally { restore(key, before, previous, installed); }
   }
-  function bind(callback) {
-    if (typeof callback !== 'function') throw invalid('callback');
-    const captured = __franken_async_frame();
-    function bound(...args) {
-      const previous = __franken_async_frame();
-      __franken_async_frame(captured);
-      try { return apply(callback, this, args); }
-      finally { __franken_async_frame(previous); }
-    }
+  function runIn(captured, callback, receiver, args) {
+    const previous = __franken_async_frame();
+    __franken_async_frame(captured);
+    try { return apply(callback, receiver, args); }
+    finally { __franken_async_frame(previous); }
+  }
+  function bindTo(captured, callback, receiver) {
+    if (typeof callback !== 'function') throw wrongType('fn', 'function', callback);
+    const bound = receiver === undefined
+      ? function bound(...args) { return runIn(captured, callback, this, args); }
+      : (...args) => runIn(captured, callback, receiver, args);
     const descriptor = create(null);
     descriptor.value = callback.length;
     descriptor.configurable = true;
     define(bound, 'length', descriptor);
     return bound;
   }
+  function bind(callback) { return bindTo(__franken_async_frame(), callback, undefined); }
 
   class AsyncLocalStorage {
     constructor(options) {
       let name = '';
       let fallback;
       if (options !== undefined) {
-        if (options === null || typeof options !== 'object' || isArray(options)) throw invalid('options');
+        if (options === null || typeof options !== 'object' || isArray(options)) {
+          throw wrongType('options', 'object', options);
+        }
         fallback = options.defaultValue;
         const supplied = options.name;
         if (supplied !== undefined) name = `${supplied}`;
@@ -135,5 +161,43 @@
       return bind(function (callback, ...args) { return apply(callback, undefined, args); });
     }
   }
-  return { AsyncLocalStorage: AsyncLocalStorage };
+
+  // A resource keeps the stored values of the place that made it. No hook sees
+  // its ids, and each counts as made by the main program.
+  const resources = new WeakMap();
+  let lastId = 1;
+  function resource(receiver) { return apply(weakGet, resources, [receiver]); }
+  class AsyncResource {
+    constructor(type, options = {}) {
+      if (typeof type !== 'string') throw wrongType('type', 'string', type);
+      let trigger = options;
+      if (typeof options !== 'number') {
+        trigger = options.triggerAsyncId;
+        if (trigger === undefined) trigger = 1;
+      }
+      if (!isSafeInteger(trigger) || trigger < -1) {
+        throw failure(Range, 'ERR_INVALID_ASYNC_ID', `Invalid triggerAsyncId value: ${text(trigger)}`);
+      }
+      lastId += 1;
+      apply(weakSet, resources, [this, { frame: __franken_async_frame(), id: lastId, trigger: trigger }]);
+    }
+    runInAsyncScope(fn, thisArg, ...args) {
+      return runIn(resource(this).frame, fn, thisArg, args);
+    }
+    emitDestroy() { return this; }
+    asyncId() {
+      const known = resource(this);
+      return known === undefined ? undefined : known.id;
+    }
+    triggerAsyncId() {
+      const known = resource(this);
+      return known === undefined ? undefined : known.trigger;
+    }
+    bind(fn, thisArg) { return bindTo(resource(this).frame, fn, thisArg); }
+    static bind(fn, type, thisArg) {
+      const name = type || fn.name || 'bound-anonymous-fn';
+      return new AsyncResource(name).bind(fn, thisArg);
+    }
+  }
+  return { AsyncLocalStorage: AsyncLocalStorage, AsyncResource: AsyncResource };
 })()

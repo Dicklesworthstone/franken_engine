@@ -306,14 +306,81 @@ fn next_ticks_microtasks_and_repeating_timers_inherit_independent_scopes() {
     }
 }
 
+/// Each printed line is Node 26's.
+const RESOURCES: &str = r#"
+const { AsyncResource, AsyncLocalStorage } = require('async_hooks');
+const show = (name, make) => {
+  try { console.log(name, make()); } catch (e) { console.log(name, e.name, e.code, e.message); }
+};
+show('shape', () => [AsyncResource.length, AsyncResource.bind.length,
+  ...['runInAsyncScope', 'emitDestroy', 'asyncId', 'triggerAsyncId', 'bind']
+    .map((key) => AsyncResource.prototype[key].length)].join());
+show('no type', () => new AsyncResource());
+show('wrong trigger', () => new AsyncResource('x', { triggerAsyncId: 'a' }));
+show('low trigger', () => new AsyncResource('x', -2));
+show('trigger', () => new AsyncResource('x', { triggerAsyncId: 3 }).triggerAsyncId());
+const made = new AsyncResource('x');
+show('ids', () => new AsyncResource('y').asyncId() > made.asyncId() && made.triggerAsyncId());
+show('run', () => made.runInAsyncScope(function (a, b) { return [this.k, a, b].join(); }, { k: 1 }, 2, 3));
+show('throws', () => made.runInAsyncScope(() => { throw new RangeError('own'); }));
+show('destroy', () => made.emitDestroy() === made);
+show('bound', () => { const f = made.bind(function (a, b) { return this.v + a; });
+  return [f.length, f.call({ v: 5 }, 3)].join(); });
+show('bound to', () => made.bind(function (a) { return this.v + a; }, { v: 7 }).call({ v: 5 }, 3));
+show('static', () => AsyncResource.bind(function (a) { return this.v + a; }, 'T', { v: 7 })(3));
+show('not bound', () => made.bind(5));
+show('not bound', () => AsyncLocalStorage.bind('x'));
+const store = new AsyncLocalStorage();
+let kept;
+store.run('one', () => { kept = new AsyncResource('kept'); });
+store.run('two', () => show('store', () =>
+  [kept.runInAsyncScope(() => store.getStore()), store.getStore()].join()));
+class Item extends AsyncResource { constructor() { super('ITEM'); this.jobs = 1; } }
+show('subclass', () => { const item = new Item();
+  return [item instanceof AsyncResource, item.jobs, item.runInAsyncScope(() => 'in')].join(); });
+store.run('three', () => {
+  const later = AsyncResource.bind(() => store.getStore());
+  store.run('four', () => Promise.resolve().then(() => show('later', () => [later(), store.getStore()].join())));
+});
+"#;
+
+#[test]
+fn an_async_resource_runs_callbacks_where_it_was_made() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run(RESOURCES, lane),
+            [
+                "shape 1,3,2,0,0,0,2",
+                "no type TypeError ERR_INVALID_ARG_TYPE The \"type\" argument must be of type string. Received undefined",
+                "wrong trigger RangeError ERR_INVALID_ASYNC_ID Invalid triggerAsyncId value: a",
+                "low trigger RangeError ERR_INVALID_ASYNC_ID Invalid triggerAsyncId value: -2",
+                "trigger 3",
+                "ids 1",
+                "run 1,2,3",
+                "throws RangeError undefined own",
+                "destroy true",
+                "bound 2,8",
+                "bound to 10",
+                "static 10",
+                "not bound TypeError ERR_INVALID_ARG_TYPE The \"fn\" argument must be of type function. Received type number (5)",
+                "not bound TypeError ERR_INVALID_ARG_TYPE The \"fn\" argument must be of type function. Received type string ('x')",
+                "store one,two",
+                "subclass true,1,in",
+                "later three,four",
+            ]
+        );
+    }
+}
+
 const ESM_TRACES: &str = r#"
 import dc, {tracingChannel as tracing} from 'node:diagnostics_channel';
-import hooks, {AsyncLocalStorage} from 'node:async_hooks';
+import hooks, {AsyncLocalStorage, AsyncResource} from 'node:async_hooks';
 import {AsyncLocalStorage as Bare} from 'async_hooks';
 const trace=tracing('esm'), same=dc.channel('tracing:esm:end')===trace.end, rows=[];
 const scope=new AsyncLocalStorage();
 scope.run('esm',()=>Promise.resolve().then(()=>console.log('ESM_SCOPE',
- hooks.AsyncLocalStorage===AsyncLocalStorage,AsyncLocalStorage===Bare,scope.getStore())));
+ hooks.AsyncLocalStorage===AsyncLocalStorage&&hooks.AsyncResource===AsyncResource,
+ AsyncLocalStorage===Bare,scope.getStore())));
 trace.end.subscribe(context=>rows.push('end:'+context.id));
 trace.asyncEnd.subscribe(context=>rows.push('done:'+context.result));
 trace.tracePromise(async function(){await Promise.resolve();return 42;},{id:'job'})

@@ -5840,11 +5840,7 @@ impl InterpreterCore {
                 got: format!("{} argument(s)", args.count),
             });
         }
-        Ok(Value::Object(self.alloc_readonly_constants_object(&[
-            ("RSA_PKCS1_PADDING", Value::Int(1)),
-            ("RSA_NO_PADDING", Value::Int(3)),
-            ("RSA_PKCS1_OAEP_PADDING", Value::Int(4)),
-        ])?))
+        self.alloc_os_constant_group(CRYPTO_CONSTANTS)
     }
 
     pub(super) fn perform_random_read_effect(&mut self, byte_len: usize) -> Result<Vec<u8>, ()> {
@@ -13293,7 +13289,7 @@ impl InterpreterCore {
                 self.os_validate_int32(&priority, "priority", -20, 19)?;
                 Ok(Value::Undefined)
             }
-            // `os.constants` — the nested { signals, errno, priority } object.
+            // `os.constants` and its groups.
             "builtin:OsConstants" => self.os_constants_object(),
 
             // Math methods
@@ -18181,6 +18177,34 @@ impl InterpreterCore {
             "builtin:ProcessEnvironment" => self.process_environment(args),
             "builtin:ProcessEnvironmentNames" => self.process_environment_names(),
             "builtin:ProcessBuiltinModule" => self.process_builtin_module(module, args),
+
+            // What the sources of `core_modules.rs` read from: modules that
+            // a program can load itself, and whose operations keep their own
+            // grants. An installed resolver decides about a program's loads,
+            // not about these.
+            "builtin:NativeCoreDependency" => {
+                let id = self.arg_or_undefined(args, 0)?;
+                let native = match &id {
+                    Value::Str(id) => id.as_str().and_then(NativeBuiltinModule::from_specifier),
+                    _ => None,
+                };
+                match (module, native) {
+                    (
+                        Some(module),
+                        Some(
+                            native @ (NativeBuiltinModule::Crypto
+                            | NativeBuiltinModule::Fs
+                            | NativeBuiltinModule::Os
+                            | NativeBuiltinModule::Process
+                            | NativeBuiltinModule::Timers
+                            | NativeBuiltinModule::Util),
+                        ),
+                    ) => self.native_builtin_module(module, native, None),
+                    _ => Err(InterpreterError::InternalError {
+                        details: "an engine module asked for an unknown dependency".to_string(),
+                    }),
+                }
+            }
 
             "builtin:ProcessSetExitCode" => {
                 // process.exitCode = value (bd-my9hk): the status a normal

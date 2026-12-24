@@ -169,7 +169,7 @@ fn importing_a_module_above_the_contract_is_refused() {
         &[
             (
                 "lib.mjs",
-                "import * as threads from 'node:worker_threads';\nexport function f() { return 1; }\nconsole.log('lib ran');\n",
+                "import * as threads from 'node:inspector';\nexport function f() { return 1; }\nconsole.log('lib ran');\n",
             ),
             (
                 "app.mjs",
@@ -182,7 +182,7 @@ fn importing_a_module_above_the_contract_is_refused() {
 
 /// Planted negative: a Node core module has no module code to check and
 /// stays opaque. The compiler leaves such an import to the run, which has no
-/// `worker_threads` to give, so nothing is printed.
+/// `inspector` to give, so nothing is printed.
 #[test]
 fn a_core_module_import_stays_opaque() {
     assert_refused(
@@ -190,10 +190,10 @@ fn a_core_module_import_stays_opaque() {
             ("lib.mjs", "export function f() { return 1; }\n"),
             (
                 "app.mjs",
-                "import { f } from './lib.mjs';\nimport * as threads from 'node:worker_threads';\nconsole.log(f());\n",
+                "import { f } from './lib.mjs';\nimport * as threads from 'node:inspector';\nconsole.log(f());\n",
             ),
         ],
-        "module resolution failed for 'node:worker_threads'",
+        "module resolution failed for 'node:inspector'",
     );
 }
 
@@ -232,7 +232,7 @@ fn importing_a_package_above_the_contract_is_refused() {
             ),
             (
                 "node_modules/leaky/index.mjs",
-                "import * as threads from 'node:worker_threads';\nexport function f() { return 1; }\n",
+                "import * as threads from 'node:inspector';\nexport function f() { return 1; }\n",
             ),
             ("app.mjs", "import { f } from 'leaky';\nconsole.log(f());\n"),
         ],
@@ -251,7 +251,7 @@ fn a_barrel_over_a_module_above_the_contract_is_refused() {
         &[
             (
                 "a.mjs",
-                "import * as threads from 'node:worker_threads';\nexport function f() { return 1; }\n",
+                "import * as threads from 'node:inspector';\nexport function f() { return 1; }\n",
             ),
             ("index.mjs", "export * from './a.mjs';\n"),
             (

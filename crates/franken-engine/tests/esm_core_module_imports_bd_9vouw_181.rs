@@ -746,7 +746,7 @@ fn a_reexport_of_an_unmodeled_core_module_stays_refused_bd_9vouw_221() {
         &[
             (
                 "lib.mjs",
-                "export { Worker } from 'node:worker_threads';\nexport function f() { return 1; }\n",
+                "export { Session } from 'node:inspector';\nexport function f() { return 1; }\n",
             ),
             (
                 "app.mjs",

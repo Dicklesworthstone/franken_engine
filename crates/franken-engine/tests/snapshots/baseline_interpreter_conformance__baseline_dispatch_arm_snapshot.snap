@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=508
-unique=491
+total=509
+unique=492
 shared=17
 
 builtin:AggregateError
@@ -219,6 +219,7 @@ builtin:NativeBinaryPrimordials
 builtin:NativeBlobConstructor
 builtin:NativeBufferConstructor
 builtin:NativeBufferModule
+builtin:NativeCoreDependency
 builtin:NativeEventsModule
 builtin:NativeStreamModule
 builtin:NativeStringDecoderModule

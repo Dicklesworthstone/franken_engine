@@ -97,7 +97,8 @@ mod resource_management;
 mod util_module;
 pub(crate) use util_module::{ModuleLoad, has_ambient_fs_require, module_loads};
 pub(crate) use util_module::{
-    native_facade_sources_digest, native_runtime_module_source_bytes, native_runtime_module_tree,
+    core_module_export_names, native_facade_sources_digest, native_runtime_module_source_bytes,
+    native_runtime_module_tree,
 };
 mod with_statement;
 

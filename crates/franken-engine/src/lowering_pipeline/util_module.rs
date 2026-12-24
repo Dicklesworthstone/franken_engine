@@ -51,6 +51,7 @@
 //! authority is introduced. `querystring` (bd-305gi) uses the native module
 //! factory also used by dynamic CommonJS `require`, so literal, deferred and
 //! dynamic requests share one realm-owned object and the same native methods.
+//! `core_modules` holds the modules that only a runtime load reaches.
 //! The filesystem facade shares these hooks through
 //! `fs_module`; its methods retain their native fs:read/fs:write checks.
 //! Other specifiers and `require` as a value keep their existing authority checks.
@@ -58,6 +59,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 // Filesystem methods retain the caller's FsRead/FsWrite checks at invocation.
+#[path = "core_modules.rs"]
+mod core_modules;
 #[cfg(test)]
 #[path = "diagnostics_channel_module_tests.rs"]
 mod diagnostics_channel_module_tests;
@@ -75,6 +78,8 @@ mod readline_module_tests;
 mod stream_operators;
 #[path = "zlib_module.rs"]
 mod zlib_module;
+
+pub(crate) use core_modules::core_module_export_names;
 
 use super::LoweringPipelineError;
 use super::native_module_source::NativeModuleSource;
@@ -144,6 +149,7 @@ enum PureModule {
     AsyncHooks,
     StreamConsumers,
     WebStreams,
+    Core(core_modules::CoreModule),
     // After Events and StringDecoder: its declaration reads theirs.
     Stream,
 }
@@ -169,6 +175,7 @@ impl PureModule {
             Self::Stream => STREAM_MODULE_BINDING,
             Self::StreamConsumers => STREAM_CONSUMERS_BINDING,
             Self::WebStreams => WEB_STREAMS_BINDING,
+            Self::Core(module) => module.binding(),
         }
     }
 }
@@ -228,7 +235,8 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%NativeWebStreamsModule" => Some("builtin:NativeWebStreamsModule"),
         _ => fs_module::intrinsic_capability(name)
             .or_else(|| zlib_module::intrinsic_capability(name))
-            .or_else(|| process_module::intrinsic_capability(name)),
+            .or_else(|| process_module::intrinsic_capability(name))
+            .or_else(|| core_modules::intrinsic_capability(name)),
     }
 }
 
@@ -462,7 +470,9 @@ fn builtin_require_member(expression: &Expression) -> Option<(PureModule, Option
     } else if *specifier == "stream/promises" || *specifier == "node:stream/promises" {
         Some((PureModule::Stream, Some("promises")))
     } else {
-        None
+        let native = NativeBuiltinModule::from_specifier(specifier.as_str()?)?;
+        let (module, member) = core_modules::CoreModule::of(native)?;
+        Some((PureModule::Core(module), member))
     }
 }
 
@@ -686,7 +696,7 @@ pub(super) fn is_module_binding(name: &str) -> bool {
             | fs_module::MODULE_BINDING
             | process_module::BINDING
             | zlib_module::BINDING
-    )
+    ) || core_modules::is_binding(name)
 }
 
 /// `const %util_module = <module>;`, which the rewrite puts first in the
@@ -994,7 +1004,8 @@ fn native_runtime_wrapper(native: NativeBuiltinModule) -> Option<(&'static str, 
             "module.exports = require('process');",
             process_module::SOURCE.len() + loader_bytes,
         )),
-        _ => None,
+        native => core_modules::CoreModule::of(native)
+            .map(|(module, _)| (module.wrapper(), module.source().len() + loader_bytes)),
     }
 }
 
@@ -1029,10 +1040,12 @@ fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
                 include_str!("buffer_file_module.js"),
             ),
             ("buffer_module.js", include_str!("buffer_module.js")),
+            ("constants_module.js", include_str!("constants_module.js")),
             (
                 "diagnostics_channel_module.js",
                 include_str!("diagnostics_channel_module.js"),
             ),
+            ("dns_module.js", include_str!("dns_module.js")),
             ("events_module.js", include_str!("events_module.js")),
             ("form_data_module.js", include_str!("form_data_module.js")),
             ("fs_callbacks.js", include_str!("fs_callbacks.js")),
@@ -1043,6 +1056,7 @@ fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
                 "fs_recursive_readdir.js",
                 include_str!("fs_recursive_readdir.js"),
             ),
+            ("http2_module.js", include_str!("http2_module.js")),
             (
                 "native_module_loader.js",
                 include_str!("native_module_loader.js"),
@@ -1064,10 +1078,15 @@ fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
             ("timers_module.js", include_str!("timers_module.js")),
             ("util_mime.js", include_str!("util_mime.js")),
             ("util_module.js", include_str!("util_module.js")),
+            ("v8_module.js", include_str!("v8_module.js")),
             ("web_stream_module.js", include_str!("web_stream_module.js")),
             (
                 "web_text_stream_module.js",
                 include_str!("web_text_stream_module.js"),
+            ),
+            (
+                "worker_threads_module.js",
+                include_str!("worker_threads_module.js"),
             ),
             ("zlib_module.js", include_str!("zlib_module.js")),
         ];
@@ -1989,6 +2008,7 @@ fn module_syntax_source(module: PureModule) -> &'static NativeModuleSource {
         PureModule::Stream => &STREAM,
         PureModule::StreamConsumers => &CONSUMERS,
         PureModule::WebStreams => &WEB_STREAMS,
+        PureModule::Core(module) => module.syntax(),
     }
 }
 
@@ -2067,6 +2087,7 @@ fn module_source_with_runtime_sources(
         PureModule::Stream => &STREAM_GLOBALS,
         PureModule::StreamConsumers => &STREAM_CONSUMERS_GLOBALS,
         PureModule::WebStreams => &WEB_STREAMS_GLOBALS,
+        PureModule::Core(module) => module.globals(),
     };
     let mut renamer = ModuleRenamer {
         through_global_object: globals
@@ -2189,6 +2210,7 @@ impl Walk for ModuleRenamer {
                 .chain(BUFFER_PLACEHOLDERS.iter())
                 .chain(QUERYSTRING_PLACEHOLDERS.iter())
                 .chain(zlib_module::PLACEHOLDERS.iter())
+                .chain(core_modules::PLACEHOLDERS.iter())
                 .find(|(placeholder, _)| placeholder == name)
             {
                 *name = (*intrinsic).to_string();
@@ -2239,9 +2261,9 @@ impl BuiltinRewriter {
             return None;
         }
         let request = builtin_require_member(expression)?;
-        // A program loads `process` at run time in every goal, so its files
-        // and imports share one object.
-        if request.0 == PureModule::Process && !self.engine_module {
+        // A program loads `process` and the modules of `core_modules` at run
+        // time in every goal, so its files and imports share one object.
+        if matches!(request.0, PureModule::Process | PureModule::Core(_)) && !self.engine_module {
             return None;
         }
         if self.preserve_runtime_requires

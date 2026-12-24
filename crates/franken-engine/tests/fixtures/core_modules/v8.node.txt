@@ -1,0 +1,10 @@
+building -> 0
+serialize callback !! Error ERR_NOT_BUILDING_SNAPSHOT Operation cannot be invoked when not building startup snapshot
+deserialize callback !! Error ERR_NOT_BUILDING_SNAPSHOT Operation cannot be invoked when not building startup snapshot
+main function !! Error ERR_NOT_BUILDING_SNAPSHOT Operation cannot be invoked when not building startup snapshot
+"" -> true
+"abc" -> true
+"café" -> true
+"Ā" -> false
+"a😀" -> false
+coverage -> 2

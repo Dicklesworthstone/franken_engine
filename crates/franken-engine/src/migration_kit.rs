@@ -612,7 +612,7 @@ const KNOWN_APIS: &[KnownApi] = &[
         module_name: "child_process",
         api_name: "fork",
         support_level: ApiSupportLevel::Unsupported,
-        notes: "use worker_threads instead",
+        notes: "no channel to a second engine process",
     },
     KnownApi {
         module_name: "cluster",
@@ -623,8 +623,8 @@ const KNOWN_APIS: &[KnownApi] = &[
     KnownApi {
         module_name: "worker_threads",
         api_name: "Worker",
-        support_level: ApiSupportLevel::PartiallySupported,
-        notes: "deterministic scheduling",
+        support_level: ApiSupportLevel::Unsupported,
+        notes: "a program is one thread; the constructor throws",
     },
     KnownApi {
         module_name: "worker_threads",

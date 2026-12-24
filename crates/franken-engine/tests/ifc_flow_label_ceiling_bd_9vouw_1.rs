@@ -527,7 +527,7 @@ fn benign_nested_captures_in_high_ceiling_programs_lower_and_run_bd_cx8gb() {
     // Even when an unbounded core-module import forces the module ceiling to
     // TopSecret (outside bd-j8f7q's bounded-imports contract), callbacks that
     // only touch benign captured arrays still lower cleanly.
-    let esm_with_unbounded_import = "import m from 'node:worker_threads'; \
+    let esm_with_unbounded_import = "import m from 'node:inspector'; \
         const events = []; \
         const onClose = () => { events.push('close'); }; \
         const report = () => { console.log(events.length); }; \
@@ -792,7 +792,7 @@ fn sibling_closure_and_alias_mutations_cannot_launder_secrets_bd_cx8gb() {
     // compiler does not vouch for what is printed.
     match lower_with_goal(
         "unbounded_external_module_mutating_captured_array",
-        "import m from 'node:worker_threads'; \
+        "import m from 'node:inspector'; \
          const events = []; \
          m.contaminate(events); \
          const b = () => { console.log(events.length); }; \
@@ -913,7 +913,7 @@ fn opaque_module_code_keeps_fail_high_top_secret_bd_9vouw_1() {
     let name = "unknown_module_callee";
     match lower_with_goal(
         name,
-        "import m from 'node:worker_threads'; console.log(m.compute());",
+        "import m from 'node:inspector'; console.log(m.compute());",
         ParseGoal::Module,
     ) {
         Ok(flows) => assert_undetermined(name, &flows),

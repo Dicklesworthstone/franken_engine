@@ -201,6 +201,13 @@ impl OpaqueResolver {
             NativeBuiltinModule::Readline,
             NativeBuiltinModule::ReadlinePromises,
             NativeBuiltinModule::DiagnosticsChannel,
+            NativeBuiltinModule::Constants,
+            NativeBuiltinModule::Dns,
+            NativeBuiltinModule::DnsPromises,
+            NativeBuiltinModule::Http2,
+            NativeBuiltinModule::V8,
+            NativeBuiltinModule::WorkerThreads,
+            NativeBuiltinModule::Cluster,
         ] {
             let canonical = native.canonical_specifier();
             let names = [

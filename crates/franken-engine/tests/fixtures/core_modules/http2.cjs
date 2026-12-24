@@ -1,0 +1,18 @@
+const http2 = require('http2');
+const t = (label, f) => { try { const r = f(); console.log(label, '->', Buffer.isBuffer(r) ? r.toString('hex') : r); } catch (e) { console.log(label, '!!', e.name, e.code, e.message, JSON.stringify(e)); } };
+t('pack all', () => http2.getPackedSettings({ enableConnectProtocol: true, maxHeaderListSize: 7, maxFrameSize: 16384, initialWindowSize: 5, maxConcurrentStreams: 4, enablePush: false, headerTableSize: 1 }));
+t('pack header', () => http2.getPackedSettings({ maxHeaderSize: 9 }));
+t('pack both', () => http2.getPackedSettings({ maxHeaderSize: 9, maxHeaderListSize: 10 }));
+t('pack custom', () => http2.getPackedSettings({ customSettings: { 5555: 1, 99: 3 }, headerTableSize: 1 }));
+t('pack empty', () => http2.getPackedSettings({}));
+t('pack none', () => http2.getPackedSettings());
+t('pack null', () => http2.getPackedSettings(null));
+t('pack number', () => http2.getPackedSettings(5));
+for (const [k, v] of [['headerTableSize', -1], ['headerTableSize', 2 ** 32], ['initialWindowSize', 2 ** 32], ['initialWindowSize', 2 ** 31], ['maxFrameSize', 1], ['maxFrameSize', 2 ** 24], ['maxConcurrentStreams', 2 ** 32], ['maxConcurrentStreams', 2 ** 31], ['maxHeaderSize', -1], ['maxHeaderListSize', -1], ['enablePush', 1], ['enableConnectProtocol', 'x'], ['headerTableSize', '4'], ['unknown', 3]]) t(`pack ${k} ${v}`, () => http2.getPackedSettings({ [k]: v }));
+t('unpack', () => http2.getUnpackedSettings(Buffer.from('00010000000100020000000000030000000415b300000001', 'hex')));
+t('unpack 5', () => http2.getUnpackedSettings(Buffer.alloc(5)));
+t('unpack text', () => http2.getUnpackedSettings('abc'));
+t('unpack validate', () => http2.getUnpackedSettings(Buffer.from('000500000001', 'hex'), { validate: true }));
+t('defaults', () => JSON.stringify(http2.getDefaultSettings()));
+t('symbol', () => String(http2.sensitiveHeaders));
+for (const name of Object.keys(http2.constants)) console.log(`${name}=${http2.constants[name]}`);

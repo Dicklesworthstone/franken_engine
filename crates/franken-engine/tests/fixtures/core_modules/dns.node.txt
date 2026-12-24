@@ -1,0 +1,101 @@
+classes -> [false,true,false]
+ip -> {}
+ip all -> {}
+ip all: null | [{"address":"10.1.2.3","family":4}]
+ip6 -> {}
+ip6 family 4 -> {}
+ip6 family 4: null | "::1" | 6
+ip6: null | "fe80::1%eth0" | 6
+ip: null | "10.1.2.3" | 4
+lookup "" !! TypeError ERR_INVALID_ARG_VALUE The argument 'hostname' must be a non-empty string. Received '' {"code":"ERR_INVALID_ARG_VALUE"}
+lookup "a\u0000b" !! TypeError ERR_INVALID_ARG_VALUE The argument 'hostname' must be a string without null bytes. Received 'a\x00b' {"code":"ERR_INVALID_ARG_VALUE"}
+lookup 0 !! TypeError ERR_INVALID_ARG_VALUE The argument 'hostname' must be a non-empty string. Received 0 {"code":"ERR_INVALID_ARG_VALUE"}
+lookup 5 !! TypeError ERR_INVALID_ARG_TYPE The "hostname" argument must be of type string. Received type number (5) {"code":"ERR_INVALID_ARG_TYPE"}
+lookup false !! TypeError ERR_INVALID_ARG_VALUE The argument 'hostname' must be a non-empty string. Received false {"code":"ERR_INVALID_ARG_VALUE"}
+lookup null !! TypeError ERR_INVALID_ARG_VALUE The argument 'hostname' must be a non-empty string. Received null {"code":"ERR_INVALID_ARG_VALUE"}
+lookup undefined !! TypeError ERR_INVALID_ARG_VALUE The argument 'hostname' must be a non-empty string. Received undefined {"code":"ERR_INVALID_ARG_VALUE"}
+lookup {} !! TypeError ERR_INVALID_ARG_TYPE The "hostname" argument must be of type string. Received an instance of Object {"code":"ERR_INVALID_ARG_TYPE"}
+no callback !! TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined {"code":"ERR_INVALID_ARG_TYPE"}
+no callback, options !! TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined {"code":"ERR_INVALID_ARG_TYPE"}
+null options -> {}
+null options: null | "10.0.0.1" | 4
+options 5 !! TypeError ERR_INVALID_ARG_VALUE The argument 'family' must be one of: 0, 4, 6. Received 5 {"code":"ERR_INVALID_ARG_VALUE"}
+options {"all":1} !! TypeError ERR_INVALID_ARG_TYPE The "options.all" property must be of type boolean. Received type number (1) {"code":"ERR_INVALID_ARG_TYPE"}
+options {"family":"4"} !! TypeError ERR_INVALID_ARG_VALUE The property 'options.family' must be one of: 0, 4, 6. Received '4' {"code":"ERR_INVALID_ARG_VALUE"}
+options {"family":"IPv6"} -> {}
+options {"family":"IPv6"}: null | "10.0.0.1" | 4
+options {"family":5} !! TypeError ERR_INVALID_ARG_VALUE The property 'options.family' must be one of: 0, 4, 6. Received 5 {"code":"ERR_INVALID_ARG_VALUE"}
+options {"family":null} -> {}
+options {"family":null}: null | "10.0.0.1" | 4
+options {"hints":"x"} !! TypeError ERR_INVALID_ARG_TYPE The "options.hints" property must be of type number. Received type string ('x') {"code":"ERR_INVALID_ARG_TYPE"}
+options {"hints":1} !! TypeError ERR_INVALID_ARG_VALUE The argument 'hints' is invalid. Received 1 {"code":"ERR_INVALID_ARG_VALUE"}
+options {"hints":32} -> {}
+options {"hints":32}: null | "10.0.0.1" | 4
+options {"order":"ipv4first"} -> {}
+options {"order":"ipv4first"}: null | "10.0.0.1" | 4
+options {"order":"x"} !! TypeError ERR_INVALID_ARG_VALUE The property 'options.order' must be one of: 'verbatim', 'ipv4first', 'ipv6first'. Received 'x' {"code":"ERR_INVALID_ARG_VALUE"}
+options {"verbatim":1} !! TypeError ERR_INVALID_ARG_TYPE The "options.verbatim" property must be of type boolean. Received type number (1) {"code":"ERR_INVALID_ARG_TYPE"}
+order -> ["verbatim","ipv4first","ipv4first"]
+order bad !! TypeError ERR_INVALID_ARG_VALUE The argument 'dnsOrder' must be one of: 'verbatim', 'ipv4first', 'ipv6first'. Received 'x' {"code":"ERR_INVALID_ARG_VALUE"}
+promise lookup all -> promise
+promise lookup all => [{"address":"1.1.1.1","family":4}]
+promise lookup empty -> promise
+promise lookup empty rejects TypeError ERR_INVALID_ARG_VALUE The argument 'hostname' must be a non-empty string. Received '' {"code":"ERR_INVALID_ARG_VALUE"}
+promise lookup ip -> promise
+promise lookup ip => {"address":"::1","family":6}
+promise options 5 !! TypeError ERR_INVALID_ARG_VALUE The argument 'family' must be one of: 0, 4, 6. Received 5 {"code":"ERR_INVALID_ARG_VALUE"}
+promise options {"all":1} !! TypeError ERR_INVALID_ARG_TYPE The "options.all" property must be of type boolean. Received type number (1) {"code":"ERR_INVALID_ARG_TYPE"}
+promise options {"family":"4"} !! TypeError ERR_INVALID_ARG_VALUE The property 'options.family' must be one of: 0, 4, 6. Received '4' {"code":"ERR_INVALID_ARG_VALUE"}
+promise options {"family":"IPv6"} !! TypeError ERR_INVALID_ARG_VALUE The property 'options.family' must be one of: 0, 4, 6. Received 'IPv6' {"code":"ERR_INVALID_ARG_VALUE"}
+promise options {"family":5} !! TypeError ERR_INVALID_ARG_VALUE The property 'options.family' must be one of: 0, 4, 6. Received 5 {"code":"ERR_INVALID_ARG_VALUE"}
+promise options {"family":null} -> promise
+promise options {"family":null} => {"address":"10.0.0.1","family":4}
+promise options {"hints":"x"} !! TypeError ERR_INVALID_ARG_TYPE The "options.hints" property must be of type number. Received type string ('x') {"code":"ERR_INVALID_ARG_TYPE"}
+promise options {"hints":1} !! TypeError ERR_INVALID_ARG_VALUE The argument 'hints' is invalid. Received 1 {"code":"ERR_INVALID_ARG_VALUE"}
+promise options {"hints":32} -> promise
+promise options {"hints":32} => {"address":"10.0.0.1","family":4}
+promise options {"order":"ipv4first"} -> promise
+promise options {"order":"ipv4first"} => {"address":"10.0.0.1","family":4}
+promise options {"order":"x"} !! TypeError ERR_INVALID_ARG_VALUE The property 'options.order' must be one of: 'verbatim', 'ipv4first', 'ipv6first'. Received 'x' {"code":"ERR_INVALID_ARG_VALUE"}
+promise options {"verbatim":1} !! TypeError ERR_INVALID_ARG_TYPE The "options.verbatim" property must be of type boolean. Received type number (1) {"code":"ERR_INVALID_ARG_TYPE"}
+promise resolve type !! TypeError ERR_INVALID_ARG_VALUE The argument 'rrtype' is invalid. Received 'NOPE' {"code":"ERR_INVALID_ARG_VALUE"}
+promise service args !! TypeError ERR_MISSING_ARGS The "address" and "port" arguments must be specified {"code":"ERR_MISSING_ARGS"}
+promise service type !! TypeError ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received 'x' {"code":"ERR_INVALID_ARG_VALUE"}
+resolve name !! TypeError ERR_INVALID_ARG_TYPE The "name" argument must be of type string. Received type number (5) {"code":"ERR_INVALID_ARG_TYPE"}
+resolve no callback !! TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined {"code":"ERR_INVALID_ARG_TYPE"}
+resolve type !! TypeError ERR_INVALID_ARG_VALUE The argument 'rrtype' is invalid. Received 'NOPE' {"code":"ERR_INVALID_ARG_VALUE"}
+resolve type 5 !! TypeError ERR_INVALID_ARG_TYPE The "rrtype" argument must be of type string. Received type number (5) {"code":"ERR_INVALID_ARG_TYPE"}
+resolver -> [["9.9.9.9"],null]
+servers -> ["1.1.1.1","8.8.8.8:5353","::1","::2","[::3]:99","::4"]
+servers bad !! TypeError ERR_INVALID_IP_ADDRESS Invalid IP address: x {"code":"ERR_INVALID_IP_ADDRESS"}
+servers bad port !! TypeError ERR_INVALID_IP_ADDRESS Invalid IP address: 1.1.1.1:x {"code":"ERR_INVALID_IP_ADDRESS"}
+servers item !! TypeError ERR_INVALID_ARG_TYPE The "servers[0]" argument must be of type string. Received type number (5) {"code":"ERR_INVALID_ARG_TYPE"}
+servers type !! TypeError ERR_INVALID_ARG_TYPE The "servers" argument must be an instance of Array. Received type string ('1.1.1.1') {"code":"ERR_INVALID_ARG_TYPE"}
+service 0.0.0.0 -> "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received t"
+service 01.2.3.4 -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '01.2.3.4'"
+service 1.2.3 -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '1.2.3'"
+service 12345:: -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '12345::'"
+service 1: -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '1:'"
+service 1:2:3:4:5:6:1.2.3.4 -> "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received t"
+service 1:2:3:4:5:6:7:1.2.3.4 -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '1:2:3:4:5:6:7:1"
+service 1:2:3:4:5:6:7:8 -> "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received t"
+service 1:2:3:4:5:6:7:8:9 -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '1:2:3:4:5:6:7:8"
+service 1:2:3:4:5:6:7:: -> "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received t"
+service 1:: -> "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received t"
+service 1::2::3 -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '1::2::3'"
+service 256.1.1.1 -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '256.1.1.1'"
+service :1 -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received ':1'"
+service :: -> "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received t"
+service ::1 -> "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received t"
+service ::1.2.3 -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '::1.2.3'"
+service ::1.2.3.4:5 -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '::1.2.3.4:5'"
+service ::: -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received ':::'"
+service ::ffff:1.2.3.4 -> "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received t"
+service ::g -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received '::g'"
+service args !! TypeError ERR_MISSING_ARGS The "address", "port", and "callback" arguments must be specified {"code":"ERR_MISSING_ARGS"}
+service fe80::1% -> "ERR_INVALID_ARG_VALUE The argument 'address' is invalid. Received 'fe80::1%'"
+service port !! RangeError ERR_SOCKET_BAD_PORT Port should be >= 0 and < 65536. Received type number (70000). {"code":"ERR_SOCKET_BAD_PORT"}
+service port text !! RangeError ERR_SOCKET_BAD_PORT Port should be >= 0 and < 65536. Received type string ('x'). {"code":"ERR_SOCKET_BAD_PORT"}
+service type !! TypeError ERR_INVALID_ARG_TYPE The "address" argument must be of type string. Received type number (5) {"code":"ERR_INVALID_ARG_TYPE"}
+text options !! TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object or integer. Received type string ('x') {"code":"ERR_INVALID_ARG_TYPE"}
+text options, no callback !! TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type string ('x') {"code":"ERR_INVALID_ARG_TYPE"}

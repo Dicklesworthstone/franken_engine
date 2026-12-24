@@ -1,0 +1,28 @@
+true 0 null null {}
+5 undefined Symbol(nodejs.worker_threads.SHARE_ENV)
+true false
+new port !! TypeError ERR_CONSTRUCT_CALL_INVALID Constructor cannot be called {"code":"ERR_CONSTRUCT_CALL_INVALID"}
+{ message: { a: 1 } } { message: 'two' } undefined
+receive on object !! TypeError ERR_INVALID_ARG_TYPE The "port" argument must be a MessagePort instance {"code":"ERR_INVALID_ARG_TYPE"}
+post nothing !! TypeError ERR_MISSING_ARGS Not enough arguments to MessagePort.postMessage {"code":"ERR_MISSING_ARGS"}
+DataCloneError () => 1 could not be cloned.
+hasRef -> false
+[] [ 'port1', 'port2' ] object null
+1
+broadcast nothing !! TypeError ERR_MISSING_ARGS The "message" argument must be specified {"code":"ERR_MISSING_ARGS"}
+broadcast no name !! TypeError ERR_MISSING_ARGS The "name" argument must be specified {"code":"ERR_MISSING_ARGS"}
+post closed !! InvalidStateError 11 BroadcastChannel is closed. {}
+0: Error ERR_WORKER_MESSAGING_SAME_THREAD Cannot sent a message to the same thread
+5: Error ERR_WORKER_MESSAGING_FAILED Cannot find the destination thread or listener
+sync end
+tick
+microtask
+listener without start A
+on "first"
+on {"b":[1]}
+on "last"
+on "after"
+onmessage MessageEvent 5 true 0 "" null
+b got hello message
+close2 object
+close1

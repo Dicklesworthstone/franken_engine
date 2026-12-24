@@ -6783,7 +6783,7 @@ fn bounded_imports_contract_only_when_a_local_import_needs_it_bd_j8f7q() {
         .expect("a package import may be bounded");
     assert!(has_contract(&package));
     // The sink checks what it returns (bd-pfen7).
-    let core = lower_module("import { f } from 'node:worker_threads';\nconsole.log(f());")
+    let core = lower_module("import { f } from 'node:inspector';\nconsole.log(f());")
         .expect("the run decides about an opaque result");
     assert!(!has_contract(&core), "a core module import is not bounded");
     assert_eq!(core.ir2_flow_proof_artifact.deferred_flows.len(), 1);

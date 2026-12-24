@@ -703,6 +703,13 @@ pub enum NativeBuiltinModule {
     Console,
     Net,
     Tls,
+    Constants,
+    Dns,
+    DnsPromises,
+    Http2,
+    V8,
+    WorkerThreads,
+    Cluster,
 }
 
 /// Where what a module load returns came from. It decides the label.
@@ -769,6 +776,13 @@ impl NativeBuiltinModule {
             "async_hooks" | "node:async_hooks" => Some(Self::AsyncHooks),
             "tty" | "node:tty" => Some(Self::Tty),
             "punycode" | "node:punycode" => Some(Self::Punycode),
+            "constants" | "node:constants" => Some(Self::Constants),
+            "dns" | "node:dns" => Some(Self::Dns),
+            "dns/promises" | "node:dns/promises" => Some(Self::DnsPromises),
+            "http2" | "node:http2" => Some(Self::Http2),
+            "v8" | "node:v8" => Some(Self::V8),
+            "worker_threads" | "node:worker_threads" => Some(Self::WorkerThreads),
+            "cluster" | "node:cluster" => Some(Self::Cluster),
             _ => None,
         }
     }
@@ -813,6 +827,13 @@ impl NativeBuiltinModule {
             Self::AsyncHooks => "node:async_hooks",
             Self::Tty => "node:tty",
             Self::Punycode => "node:punycode",
+            Self::Constants => "node:constants",
+            Self::Dns => "node:dns",
+            Self::DnsPromises => "node:dns/promises",
+            Self::Http2 => "node:http2",
+            Self::V8 => "node:v8",
+            Self::WorkerThreads => "node:worker_threads",
+            Self::Cluster => "node:cluster",
         }
     }
 
@@ -6702,6 +6723,13 @@ mod tests {
             "async_hooks",
             "tty",
             "punycode",
+            "constants",
+            "dns",
+            "dns/promises",
+            "http2",
+            "v8",
+            "worker_threads",
+            "cluster",
         ] {
             let builtin = NativeBuiltinModule::from_specifier(name).unwrap();
             assert_eq!(builtin.canonical_specifier(), format!("node:{name}"));
@@ -6772,6 +6800,7 @@ mod tests {
             "async_hooks/unknown",
             "process/unknown",
             "console/unknown",
+            "dns/unknown",
             "node:unknown",
             "node:node:buffer",
             "./buffer",
@@ -6805,6 +6834,13 @@ mod tests {
             NativeBuiltinModule::ReadlinePromises,
             NativeBuiltinModule::DiagnosticsChannel,
             NativeBuiltinModule::AsyncHooks,
+            NativeBuiltinModule::Constants,
+            NativeBuiltinModule::Dns,
+            NativeBuiltinModule::DnsPromises,
+            NativeBuiltinModule::Http2,
+            NativeBuiltinModule::V8,
+            NativeBuiltinModule::WorkerThreads,
+            NativeBuiltinModule::Cluster,
         ] {
             let original = builtin.record("captured:graph:native");
             if original

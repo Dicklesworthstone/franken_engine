@@ -16594,15 +16594,31 @@ impl InterpreterCore {
         Ok(Value::Object(object))
     }
 
-    /// `os.constants`: `{ signals, errno, priority }` (real POSIX numbers; see
-    /// the NODE_OS_* tables).
+    /// `cluster` of a primary process without workers. Its label is that of
+    /// what the program did with it.
+    fn cluster_core_module(&mut self) -> Result<Value, InterpreterError> {
+        let facade = self.construct_cluster_facade()?;
+        if let Value::Object(object) = &facade {
+            let label = self.cluster_state_label(*object);
+            if label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(label))?;
+            }
+        }
+        Ok(facade)
+    }
+
+    /// `os.constants`: Linux's numbers, in Node's order (see the NODE_OS_*
+    /// tables).
     pub(super) fn os_constants_object(&mut self) -> Result<Value, InterpreterError> {
-        let signals = self.alloc_os_constant_group(NODE_OS_SIGNALS)?;
+        let dlopen = self.alloc_os_constant_group(NODE_OS_DLOPEN)?;
         let errno = self.alloc_os_constant_group(NODE_OS_ERRNO)?;
+        let signals = self.alloc_os_constant_group(NODE_OS_SIGNALS)?;
         let priority = self.alloc_os_constant_group(NODE_OS_PRIORITY)?;
         let object_id = self.alloc_object_with_properties(&[
-            ("signals", signals),
+            ("UV_UDP_REUSEADDR", Value::Int(4)),
+            ("dlopen", dlopen),
             ("errno", errno),
+            ("signals", signals),
             ("priority", priority),
         ])?;
         Ok(Value::Object(object_id))
@@ -16878,6 +16894,7 @@ impl InterpreterCore {
             NativeBuiltinModule::Net => self.net_core_module(module, false),
             NativeBuiltinModule::Tls => self.net_core_module(module, true),
             NativeBuiltinModule::ChildProcess => self.child_process_core_module(module),
+            NativeBuiltinModule::Cluster => self.cluster_core_module(),
             NativeBuiltinModule::Module => self.module_core_module(),
             NativeBuiltinModule::Os => self.os_core_module(),
             NativeBuiltinModule::Querystring => self.querystring_core_module(),
@@ -16907,6 +16924,12 @@ impl InterpreterCore {
             | NativeBuiltinModule::Process
             | NativeBuiltinModule::Tty
             | NativeBuiltinModule::Punycode
+            | NativeBuiltinModule::Constants
+            | NativeBuiltinModule::Dns
+            | NativeBuiltinModule::DnsPromises
+            | NativeBuiltinModule::Http2
+            | NativeBuiltinModule::V8
+            | NativeBuiltinModule::WorkerThreads
             | NativeBuiltinModule::DiagnosticsChannel => {
                 self.source_builtin_module(module, native, import_bound)
             }
@@ -17287,6 +17310,29 @@ impl InterpreterCore {
                 "encode",
                 "toASCII",
                 "toUnicode",
+            ],
+            NativeBuiltinModule::Constants
+            | NativeBuiltinModule::Dns
+            | NativeBuiltinModule::DnsPromises
+            | NativeBuiltinModule::Http2
+            | NativeBuiltinModule::V8
+            | NativeBuiltinModule::WorkerThreads => {
+                crate::lowering_pipeline::core_module_export_names(native)
+            }
+            NativeBuiltinModule::Cluster => vec![
+                "isWorker",
+                "isMaster",
+                "isPrimary",
+                "Worker",
+                "workers",
+                "settings",
+                "SCHED_NONE",
+                "SCHED_RR",
+                "schedulingPolicy",
+                "setupPrimary",
+                "setupMaster",
+                "fork",
+                "disconnect",
             ],
             NativeBuiltinModule::DiagnosticsChannel => vec![
                 "channel",
@@ -17718,7 +17764,7 @@ impl InterpreterCore {
             return None;
         }
         let origin = self.closure_module_origins.get(closure_id)?;
-        const FACTORIES: [(NativeBuiltinModule, &str); 9] = [
+        const FACTORIES: [(NativeBuiltinModule, &str); 10] = [
             (
                 NativeBuiltinModule::AsyncHooks,
                 "\0franken-engine/native-async_hooks",
@@ -17749,6 +17795,10 @@ impl InterpreterCore {
                 "\0franken-engine/native-diagnostics_channel",
             ),
             (NativeBuiltinModule::Fs, "\0franken-engine/native-fs"),
+            (
+                NativeBuiltinModule::WorkerThreads,
+                "\0franken-engine/native-worker_threads",
+            ),
         ];
         let provider = FACTORIES
             .iter()
@@ -17890,6 +17940,17 @@ impl InterpreterCore {
                     "get hasSubscribers() {\n      const s = state(this);\n      return s.subscribers.length !== 0 || s.storeCount !== 0;\n    }"
                         | "get hasSubscribers() {\n      for (let i = 0; i < eventNames.length; i++) if (this[eventNames[i]].hasSubscribers) return true;\n      return false;\n    }"
                 );
+        }
+        if provider == NativeBuiltinModule::WorkerThreads {
+            // The accessors of the two port classes read and write their
+            // receiver only. The module has no others, and no accessor in it
+            // captures a program's value.
+            let Some(source) = source else {
+                return false;
+            };
+            return code.arity == u32::from(setter)
+                && source.starts_with(if setter { "set " } else { "get " })
+                && include_str!("../lowering_pipeline/worker_threads_module.js").contains(source);
         }
         if provider == NativeBuiltinModule::StreamWeb {
             // Web Stream accessors are deferred receiver operations over the
@@ -18154,6 +18215,13 @@ impl InterpreterCore {
             NativeBuiltinModule::AsyncHooks => "\0franken-engine/native-async_hooks/esm",
             NativeBuiltinModule::Tty => "\0franken-engine/native-tty/esm",
             NativeBuiltinModule::Punycode => "\0franken-engine/native-punycode/esm",
+            NativeBuiltinModule::Constants => "\0franken-engine/native-constants/esm",
+            NativeBuiltinModule::Dns => "\0franken-engine/native-dns/esm",
+            NativeBuiltinModule::DnsPromises => "\0franken-engine/native-dns/promises/esm",
+            NativeBuiltinModule::Http2 => "\0franken-engine/native-http2/esm",
+            NativeBuiltinModule::V8 => "\0franken-engine/native-v8/esm",
+            NativeBuiltinModule::WorkerThreads => "\0franken-engine/native-worker_threads/esm",
+            NativeBuiltinModule::Cluster => "\0franken-engine/native-cluster/esm",
         }
     }
 
@@ -18783,6 +18851,34 @@ impl InterpreterCore {
                 "\0franken-engine/native-punycode",
                 None,
             ),
+            NativeBuiltinModule::Constants => (
+                NativeBuiltinModule::Constants,
+                "\0franken-engine/native-constants",
+                None,
+            ),
+            NativeBuiltinModule::Dns => (
+                NativeBuiltinModule::Dns,
+                "\0franken-engine/native-dns",
+                None,
+            ),
+            NativeBuiltinModule::DnsPromises => (
+                NativeBuiltinModule::Dns,
+                "\0franken-engine/native-dns",
+                Some("promises"),
+            ),
+            NativeBuiltinModule::Http2 => (
+                NativeBuiltinModule::Http2,
+                "\0franken-engine/native-http2",
+                None,
+            ),
+            NativeBuiltinModule::V8 => {
+                (NativeBuiltinModule::V8, "\0franken-engine/native-v8", None)
+            }
+            NativeBuiltinModule::WorkerThreads => (
+                NativeBuiltinModule::WorkerThreads,
+                "\0franken-engine/native-worker_threads",
+                None,
+            ),
             _ => {
                 return Err(InterpreterError::InternalError {
                     details: "native provider has no engine-owned source factory".to_string(),
@@ -18873,6 +18969,7 @@ impl InterpreterCore {
                     NativeBuiltinModule::Util => &["types", "inspect"],
                     NativeBuiltinModule::Stream
                     | NativeBuiltinModule::Fs
+                    | NativeBuiltinModule::Dns
                     | NativeBuiltinModule::Readline => &["promises"],
                     _ => &[],
                 };

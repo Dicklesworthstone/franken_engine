@@ -8396,7 +8396,7 @@ fn expression_continuations_keep_boundaries_and_reset_on_new_clauses_bd_bpdv5() 
         ("f\n(); var y\n[0]", vec!["f (); var y", "[0]"]),
         ("f\n()\n/ 4\n/ 2\n[0]", vec!["f () / 4 / 2 [0]"]),
         ("tag\n`/*`\n`//`\n(3)", vec!["tag `/*` `//` (3)"]),
-        ("if (x)\n(f)\n()\nelse g()", vec!["if (x) (f) () else g()"]),
+        ("if (x)\n(f)\n()\nelse g()", vec!["if (x) (f) ()\nelse g()"]),
         ("f\n()\n[1]++\n(2)", vec!["f () [1]++", "(2)"]),
     ] {
         let lines = merge_logical_lines(source);
@@ -8536,6 +8536,8 @@ fn merge_logical_lines_restricted_keyword_ends_before_an_operand_start() {
 fn merge_logical_lines_semicolon_before_else_continues_the_if() {
     // bd-9vouw.465: the `;` that ends an unbraced consequent may start
     // the next line, before the `else` (Test262 continue/12.7-1.js).
+    // The joined line keeps that line break: on one line `k = 1 else` is a
+    // SyntaxError (bd-635mg).
     let texts = |source: &str| -> Vec<String> {
         merge_logical_lines(source)
             .into_iter()
@@ -8544,11 +8546,11 @@ fn merge_logical_lines_semicolon_before_else_continues_the_if() {
     };
     assert_eq!(
         texts("if (a) continue\n; else {}"),
-        ["if (a) continue ; else {}"]
+        ["if (a) continue\n; else {}"]
     );
     assert_eq!(
         texts("if (a) k = 1\n; else k = 2"),
-        ["if (a) k = 1 ; else k = 2"]
+        ["if (a) k = 1\n; else k = 2"]
     );
     // Not after a statement that takes no else.
     assert_eq!(texts("k = 1\n; else k = 2"), ["k = 1", "; else k = 2"]);

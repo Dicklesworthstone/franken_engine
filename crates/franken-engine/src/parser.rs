@@ -38,6 +38,10 @@ use crate::import_attributes::{
 };
 use crate::js_string::JsString;
 
+mod statement_outline;
+
+use statement_outline::StatementOutline;
+
 pub type ParseResult<T> = Result<T, ParseError>;
 
 /// Versioned Parse Event IR contract identifier.
@@ -2759,7 +2763,7 @@ fn restricted_keyword_ends_before(text: &str, unary_operator: bool, star: bool) 
 /// Can a call, member access, template or division extend this logical line?
 /// The caller supplies comment-blanked source, including for nested bodies.
 /// A comment marker inside a string, template or regexp is data.
-fn previous_line_ends_expression(code: &str, tail: StatementTail<'_>) -> bool {
+fn previous_line_ends_expression(code: &str, tail: &StatementTail<'_>) -> bool {
     let Some(last) = code.chars().next_back() else {
         return false;
     };
@@ -2785,7 +2789,7 @@ fn previous_line_ends_expression(code: &str, tail: StatementTail<'_>) -> bool {
     // `AwaitExpression` has no `[no LineTerminator here]` restriction, and in
     // sloppy non-async code `await` is an identifier that still continues
     // before `(`, `[`, template literals, and `/`.
-    let property_name = code[..word_start].trim_end().ends_with('.');
+    let property_name = code[..word_start].trim_end().ends_with(['.', '#']);
     if !property_name
         && matches!(
             &code[word_start..],
@@ -2812,11 +2816,24 @@ fn previous_line_ends_expression(code: &str, tail: StatementTail<'_>) -> bool {
     {
         return false;
     }
-    let Some(clause) = tail.last else {
+    // After a header (`if (a)`) or a do statement's condition a statement
+    // starts, so a `(` calls nothing and a `/` divides nothing.
+    if tail
+        .outline
+        .as_ref()
+        .is_some_and(|outline| !outline.ends_open_expression())
+    {
         return false;
-    };
-    let clause = strip_leading_labels(clause).trim_start();
-    if starts_import_declaration(clause) {
+    }
+    let clause = tail.innermost;
+    if clause.is_empty() || starts_import_declaration(clause) {
+        return false;
+    }
+    // `break outer` and `debugger` take no operand.
+    if ["break", "continue", "debugger"]
+        .iter()
+        .any(|keyword| starts_with_keyword(clause, keyword))
+    {
         return false;
     }
     let export = starts_export_declaration(clause);
@@ -2882,9 +2899,11 @@ fn ends_with_statement_position_let(text: &str) -> bool {
         return false;
     }
     let before = before.trim_end();
-    let tail = text_after_last_top_level_terminator(before).trim();
-    (!tail.is_empty() && strip_leading_labels(tail).is_empty())
-        || statement_header_takes_unbraced_body(before)
+    let tail = statement_tail(before);
+    match &tail.outline {
+        Some(outline) => outline.awaits_body(),
+        None => tail.last.is_some() && tail.innermost.is_empty(),
+    }
 }
 
 fn logical_line_from_buffer(
@@ -3069,30 +3088,35 @@ fn merge_logical_lines_requires_continuation(
     // `return` and `yield` are restricted productions (ES2020 11.9.1): a line
     // break after them ends the statement (`return\n  x` returns undefined),
     // so they do not continue onto the next line.
-    if matches!(trailing_identifier, "typeof" | "void" | "delete" | "case") {
-        return true;
-    }
     // `throw [no LineTerminator here] Expression` (ES2020 13.14): a line
     // ending in the keyword `throw` does not take the next line as its
-    // argument; alone it is a SyntaxError (bd-9vouw.402). After a `.` the
-    // word is a property name (`it.throw` newline `(err)`), which continues.
-    if trailing_identifier == "throw" {
-        return trailing_identifier_follows_dot;
-    }
+    // argument either; alone it is a SyntaxError (bd-9vouw.402).
     // Operator keywords that cannot end an expression: babel's istanbul
     // output writes `var d = new\n/*istanbul ignore start*/\n_base[...]()`
     // (jsdiff), which ended at `new` and read `new` as a variable. After a
     // `.` the word is a property name (`opts.new`), which can. `function`
     // and `class` still need a name or body: istanbul splits
     // `function\n/*istanbul ignore start*/\n_default\n...(start, ...) {`
-    // (bd-9vouw.212). `async` is absent: a line break after it is an ASI
+    // (bd-9vouw.212). A name after a dot ends its line like any other
+    // (`const fn = iter.throw` newline `return fn`), unless the next line
+    // calls or indexes it. `async` is absent: a line break after it is an ASI
     // boundary (`async\nfunction f() {}` is two statements). `with` starts a
     // with statement or an import attributes clause (`from './a.json' with`
     // newline `{ type: 'json' }`), never ends one (bd-9vouw.429).
     if !trailing_identifier_follows_dot
         && matches!(
             trailing_identifier,
-            "new" | "in" | "instanceof" | "extends" | "function" | "class" | "with"
+            "typeof"
+                | "void"
+                | "delete"
+                | "case"
+                | "new"
+                | "in"
+                | "instanceof"
+                | "extends"
+                | "function"
+                | "class"
+                | "with"
         )
     {
         return true;
@@ -3872,186 +3896,19 @@ fn has_top_level_open_brace(text: &str) -> bool {
     false
 }
 
-/// Whether `statement` is a `do` statement whose `while (...)` has not
-/// appeared yet (its body is complete or still to come), also as the
-/// unbraced body of other headers: `if (c) do x++; while (x < 3);` is one
-/// if statement, as js-yaml's bundle writes it across three lines.
-fn do_statement_awaits_while(statement: &str) -> bool {
-    let awaits = |text: &str| {
-        let body = unbraced_body_of_header_chain(text);
-        starts_with_keyword(body, "do") && do_condition_while_index(&body["do".len()..]).is_none()
-    };
-    // `if (a) x(); else if (b)\n  do\n    y();\n  while (c);` (pako's
-    // deflate): the do statement is the last else clause's body.
-    awaits(statement) || text_after_last_top_level_else(statement).is_some_and(awaits)
-}
-
-/// The clause after the last top-level `else` of `statement` (`if (a) x();
-/// else if (b) do y();` gives `if (b) do y();`), or `None`. The keyword is a
-/// whole token, also without surrounding spaces: minified code writes
-/// `if(k)a();else do{..}while(c)` (preact), whose do statement's `while`
-/// was split off as a statement of its own.
-fn text_after_last_top_level_else(statement: &str) -> Option<&str> {
-    let mut rest = statement;
-    let mut last = None;
-    while let Some(at) = find_top_level_keyword(rest, "else") {
-        let after = at + "else".len();
-        let token = !rest[..at].ends_with(|ch: char| is_identifier_continue(ch) || ch == '.')
-            && !rest[after..].starts_with(is_identifier_continue);
-        rest = &rest[after..];
-        if token {
-            last = Some(rest);
-        }
-    }
-    last.map(str::trim_start)
-}
-
-/// `statement` without its leading chain of statement headers (`if (...)`,
-/// `for (...)`, `while (...)`, `with (...)`, `else`, labels): the statement
-/// that is their innermost unbraced body, or `statement` itself.
-fn unbraced_body_of_header_chain(statement: &str) -> &str {
-    let mut rest = strip_leading_labels(statement.trim_start()).trim_start();
-    loop {
-        if let Some(after) = rest
-            .strip_prefix("else")
-            .filter(|after| after.starts_with(char::is_whitespace))
-        {
-            rest = strip_leading_labels(after.trim_start()).trim_start();
-            continue;
-        }
-        if !["if", "for", "while", "with"]
-            .iter()
-            .any(|keyword| starts_with_keyword(rest, keyword))
-        {
-            return rest;
-        }
-        let Some((_, after)) = rest
-            .find('(')
-            .and_then(|open| extract_balanced(&rest[open..], '(', ')'))
-        else {
-            return rest;
-        };
-        rest = strip_leading_labels(after.trim_start()).trim_start();
-    }
-}
-
-/// Whether `statement` ends in a header whose body may be a single unbraced
-/// statement on the next line: `if (...)`, `for (...)`, `while (...)`,
-/// `with (...)`, `else` or `do`, including a chain of them whose innermost
-/// header is still waiting (`for (...)\n  if (x)\n    return;`, the layout
-/// bundlers emit). A do statement's trailing `while (...)` is its condition,
-/// not a header.
-fn statement_header_takes_unbraced_body(statement: &str) -> bool {
-    let tail = text_after_last_top_level_terminator(statement).trim();
-    // Only a `while` tail can be a do statement's condition, also when the
-    // do statement is the last else clause's body: `if (a) x(); else do {
-    // y() } while (c)` then a new line was read as `while (c)` heading that
-    // line, which then never ran.
-    let is_do = |text: &str| starts_with_keyword(unbraced_body_of_header_chain(text), "do");
-    let in_do_statement = tail.contains("while")
-        && (is_do(statement) || text_after_last_top_level_else(statement).is_some_and(is_do));
-    header_chain_takes_unbraced_body(tail, in_do_statement)
-}
-
-/// Whether an `else` on the next line continues `clause`: an `if` statement,
-/// also as the unbraced body of loop headers (`while (c)\n  if (x) a();\n
-/// else b();` pairs the `else` with that `if`).
-fn clause_takes_else(clause: &str) -> bool {
-    let mut rest = clause.trim();
-    // `do\n  if (c) x();\n  else y();\nwhile (d);`: the if is the body.
-    if let Some(body) = rest
-        .strip_prefix("do")
-        .filter(|body| body.starts_with(char::is_whitespace))
-    {
-        rest = body.trim_start();
-    }
-    loop {
-        if starts_with_keyword(rest, "if") {
-            return true;
-        }
-        if !["for", "while", "with"]
-            .iter()
-            .any(|keyword| starts_with_keyword(rest, keyword))
-        {
-            return false;
-        }
-        let Some((_, after)) = rest
-            .find('(')
-            .and_then(|open| extract_balanced(&rest[open..], '(', ')'))
-        else {
-            return false;
-        };
-        rest = after.trim();
-    }
-}
-
-/// [`statement_header_takes_unbraced_body`] for the text of one header and
-/// whatever follows it: a header whose parentheses end the text waits for
-/// its body, and so does one followed by another such header (its unbraced
-/// body is that nested statement).
-fn header_chain_takes_unbraced_body(tail: &str, in_do_statement: bool) -> bool {
-    if tail == "else" || tail == "do" {
-        return true;
-    }
-    // A do statement's unbraced body can itself be a header chain (pako's
-    // inflate: `do\n  if (c)\n    x();\nwhile (d);`); a `while` right after
-    // `do` heads that body, it is not the do statement's condition.
-    let (header, in_do_statement) = match tail
-        .strip_prefix("do")
-        .filter(|rest| rest.starts_with(char::is_whitespace))
-    {
-        Some(body) => (body.trim_start(), false),
-        None => (
-            tail.strip_prefix("else")
-                .filter(|rest| rest.starts_with(char::is_whitespace))
-                .map_or(tail, str::trim_start),
-            in_do_statement,
-        ),
-    };
-    // A braced body shows after the header's parentheses (the recursion
-    // below rejects it); a `{` inside them is an object literal or a
-    // destructuring pattern: `if (visit(item, {\n  depth\n}))\n  return;`.
-    if header.is_empty() {
-        return false;
-    }
-    if starts_with_keyword(header, "while") && in_do_statement {
-        return false;
-    }
-    if !["if", "for", "while", "with"]
-        .iter()
-        .any(|keyword| starts_with_keyword(header, keyword))
-    {
-        return false;
-    }
-    let Some((_, rest)) = header
-        .find('(')
-        .and_then(|open| extract_balanced(&header[open..], '(', ')'))
-    else {
-        return false;
-    };
-    let rest = rest.trim();
-    rest.is_empty() || header_chain_takes_unbraced_body(rest, false)
-}
-
-/// Whether `statement` ends in a statement header still waiting for its
-/// braced body: `function f(...)`, `if (...)`, `class C extends B`, and a
-/// trailing `else` / `else if (...)` / `catch (e)` / `finally` / `try` / `do`
-/// after an earlier clause's `}`. A header already followed by a body (so
-/// `if (x) f()` before a block) does not qualify.
+/// Whether `statement`, which is not a compound one, ends in a header still
+/// waiting for its braced body: `function f(...)`, `class C extends B`,
+/// `var f = function (a)`. A header already followed by a body does not
+/// qualify. [`StatementOutline`] answers for `if`, `for`, `try` and the like.
 fn statement_header_awaits_body(statement: &str) -> bool {
-    // The last clause: `if (a) x(); else if (b)` awaits the `else if` body.
     let tail = text_after_last_top_level_terminator(statement).trim();
-    let tail = tail
-        .strip_prefix("else")
-        .filter(|rest| rest.starts_with(char::is_whitespace))
-        .map_or(tail, str::trim_start);
-    if tail.is_empty() || has_top_level_open_brace(tail) || tail.ends_with(';') {
+    if tail.is_empty() || has_top_level_open_brace(tail) {
         return false;
     }
     // An exported declaration's header awaits its body as the bare one does
     // (`export class K` newline `{`, bd-9vouw.434).
     let tail = strip_export_keywords(tail).unwrap_or(tail);
-    if ["else", "do", "try", "finally"].contains(&tail) || starts_with_keyword(tail, "class") {
+    if starts_with_keyword(tail, "class") {
         return true;
     }
     let params_close_at_end = |header: &str| {
@@ -4060,12 +3917,7 @@ fn statement_header_awaits_body(statement: &str) -> bool {
                 .is_some_and(|(_, rest)| rest.trim().is_empty())
         })
     };
-    let parenthesized_header = [
-        "function", "async", "if", "for", "while", "switch", "with", "catch",
-    ]
-    .iter()
-    .any(|keyword| starts_with_keyword(tail, keyword));
-    if parenthesized_header {
+    if starts_with_keyword(tail, "function") || starts_with_keyword(tail, "async") {
         return params_close_at_end(tail);
     }
     // A function expression header ending the statement:
@@ -4262,59 +4114,32 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                             )
                     })
                 });
-            // A physical newline cannot terminate a try/catch/finally or
-            // if/else statement between its clauses. Rejoin only a matching
-            // compound statement, preserving the existing source-offset map.
-            // The previous logical line's last statement segment, split once
-            // per physical line: each check below rescanned the whole
-            // previous line (a bundle's statement grows line by line).
+            // The previous logical line's last statement, read once per
+            // physical line: each check below rescanned the whole previous
+            // line (a bundle's statement grows line by line).
             let previous_last = previous_tail.last;
             let module_continues_previous =
                 result.last().is_some_and(|line| !line.text.ends_with(';'))
                     && previous_last
                         .is_some_and(|previous| module_clause_continues(previous, trimmed_line));
-            let block_clause_continues_previous = previous_last.is_some_and(|previous| {
-                let previous = strip_leading_labels(previous).trim_end();
-                previous.ends_with('}')
-                    && (((starts_with_keyword(trimmed_line, "catch")
-                        || starts_with_keyword(trimmed_line, "finally"))
-                        && starts_with_keyword(unbraced_body_of_header_chain(previous), "try"))
-                        || (starts_with_keyword(trimmed_line, "else")
-                            && (starts_with_keyword(previous, "if")
-                                || starts_with_keyword(
-                                    unbraced_body_of_header_chain(previous),
-                                    "if",
-                                ))))
-            });
-            // A brace on its own line after a statement header (Allman
-            // style: `function f(a)\n{`, `if (x)\n{`, `else\n{`) opens that
-            // header's body; it is not a new block statement.
+            // A line break ends no compound statement that still lacks a
+            // part or can take one: a header's body, on this line or in a
+            // brace of its own, an `else`, the `while` of a do statement,
+            // `catch` and `finally`.
+            let clause_continues_statement = previous_tail
+                .outline
+                .as_ref()
+                .is_some_and(|outline| outline.continues_with(trimmed_line));
+            let clause_ends_statement = clause_continues_statement
+                && previous_tail
+                    .outline
+                    .as_ref()
+                    .is_some_and(StatementOutline::ends_open_expression);
+            // A brace on its own line after the header of a function or
+            // class (Allman style: `function f(a)\n{`) opens its body; it is
+            // not a new block statement.
             let brace_continues_header = trimmed_line.starts_with('{')
-                && previous_last.is_some_and(|previous| {
-                    statement_header_awaits_body(strip_leading_labels(previous).trim())
-                });
-            // The previous statement's last clause as the splitter sees it.
-            let previous_clause =
-                previous_last.map(|previous| strip_leading_labels(previous).trim());
-            // An unbraced body on the line after its header (`if (x)\n  f();`,
-            // `for (...)\n  s += i;`, `else\n  g();`, `do\n  i++;`).
-            let body_continues_header = !trimmed_line.starts_with('{')
-                && previous_clause.is_some_and(statement_header_takes_unbraced_body);
-            // `else` on its own line after an unbraced consequent
-            // (`if (a) x();\nelse y();`), also after the `;` that ends it
-            // (`if (a) continue\n; else {}`; after a block consequent that
-            // `;` is an empty statement ending the if), and a do statement's
-            // `while` on its own line (`do\n  i++;\nwhile (c);`).
-            let semicolon_else = trimmed_line
-                .strip_prefix(';')
-                .is_some_and(|after| starts_with_keyword(after.trim_start(), "else"));
-            let clause_continues_statement = previous_clause.is_some_and(|clause| {
-                ((starts_with_keyword(trimmed_line, "else")
-                    || (semicolon_else && !clause.ends_with('}')))
-                    && clause_takes_else(clause))
-                    || (starts_with_keyword(trimmed_line, "while")
-                        && do_statement_awaits_while(clause))
-            });
+                && statement_header_awaits_body(previous_tail.innermost);
             // A line STARTING with `(` or `[` continues the expression the
             // previous line ended: no semicolon is inserted before them
             // (ES2020 11.9.1), so `x = f\n(arg)` is a call and webpack's
@@ -4333,12 +4158,11 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                     return false;
                 }
                 let prev = &result[result.len() - 1 - comment_lines];
-                let tail = if comment_lines == 0 {
-                    previous_tail
+                if comment_lines == 0 {
+                    previous_line_ends_expression(&prev.text, &previous_tail)
                 } else {
-                    statement_tail(&prev.text)
-                };
-                previous_line_ends_expression(&prev.text, tail)
+                    previous_line_ends_expression(&prev.text, &statement_tail(&prev.text))
+                }
             };
             let paren_continues_previous =
                 starts_call && (extends_chain || previous_ends_expression());
@@ -4362,9 +4186,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
             }
             if dot_continues_previous
                 || operator_continues_previous
-                || block_clause_continues_previous
                 || brace_continues_header
-                || body_continues_header
                 || clause_continues_statement
                 || module_continues_previous
                 || continues_operand
@@ -4374,7 +4196,12 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 current_source_boundaries = prev.source_boundaries;
                 let leading = line.len().saturating_sub(trimmed_line.len());
                 let trimmed_source_offset = byte_offset.saturating_add(leading);
-                let separator = expression_line_separator(&current_text, trimmed_line);
+                // Only a line break inserts the `;` before `else` and `while`.
+                let separator = if clause_ends_statement {
+                    '\n'
+                } else {
+                    expression_line_separator(&current_text, trimmed_line)
+                };
                 append_normalized_separator(
                     &mut current_text,
                     &mut current_source_boundaries,
@@ -4576,7 +4403,8 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                         trailing_identifier_closed = false;
                     }
                     if trailing_identifier.is_empty() {
-                        trailing_identifier_follows_dot = last_significant == Some('.');
+                        trailing_identifier_follows_dot =
+                            matches!(last_significant, Some('.' | '#'));
                     }
                     trailing_identifier.push(ch);
                     last_significant = Some(ch);
@@ -5036,17 +4864,12 @@ fn parse_source_with_kind(
             boundaries: std::mem::take(&mut logical_line.source_boundaries),
         });
         for (statement_text, span) in segments {
-            let mut remaining = Some(statement_text);
-            while let Some(text) = remaining {
-                let (statement_text, tail) = split_after_do_while(text);
-                statements.extend(parse_module_statement_segment(
-                    statement_text,
-                    goal,
-                    span,
-                    &mut context,
-                )?);
-                remaining = tail;
-            }
+            statements.extend(parse_module_statement_segment(
+                statement_text,
+                goal,
+                span,
+                &mut context,
+            )?);
         }
         context.function_sources.frames.pop();
     }
@@ -5472,21 +5295,23 @@ fn is_braced_expression_position(before: &str) -> bool {
         || ends_with_expression_keyword(before)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// The last statement of a logical line.
+#[derive(Clone, Debug, Default)]
 struct StatementTail<'a> {
     last: Option<&'a str>,
+    /// The innermost statement it ends with, without labels: `b()` in
+    /// `if (a) b()`, empty when a header still waits for it.
+    innermost: &'a str,
+    /// Whether its closing brace ends an expression, not a block.
     braced_expression: bool,
+    /// Its parts when it is a compound statement.
+    outline: Option<StatementOutline>,
 }
 
 // Logical-line merging only needs the final segment. Keep the same scanner
 // as statement parsing so labels, compound statements and braces agree.
 fn statement_tail(line: &str) -> StatementTail<'_> {
-    let mut last = None;
-    let braced_expression = visit_statement_segments(line, |(_, _, clause)| last = Some(clause));
-    StatementTail {
-        last,
-        braced_expression,
-    }
+    visit_statement_segments(line, |_| {})
 }
 
 fn split_statement_segments(line: &str) -> Vec<(usize, usize, &str)> {
@@ -5498,9 +5323,65 @@ fn split_statement_segments(line: &str) -> Vec<(usize, usize, &str)> {
 fn visit_statement_segments<'a>(
     line: &'a str,
     mut visit: impl FnMut((usize, usize, &'a str)),
-) -> bool {
+) -> StatementTail<'a> {
+    let mut tail = StatementTail::default();
+    let mut start = 0usize;
+    while start < line.len() {
+        let rest = &line[start..];
+        let outline = StatementOutline::of_compound(rest);
+        let end = match &outline {
+            Some(outline) => StatementEnd {
+                text_len: outline.text_len,
+                len: outline.len,
+                braced_expression: false,
+            },
+            None => simple_statement_end(rest),
+        };
+        let text = &rest[..end.text_len];
+        let segment = text.trim();
+        if segment.is_empty() {
+            // `if (a) {};`: the `;` is a statement, so no clause follows.
+            tail.outline = None;
+        } else {
+            let from = start + text.len() - text.trim_start().len();
+            visit((from, from + segment.len(), segment));
+            let innermost = match &outline {
+                Some(outline) => text[outline.innermost.min(text.len())..].trim(),
+                None => strip_leading_labels(segment),
+            };
+            let braced_expression = match &outline {
+                Some(outline) => {
+                    outline.ends_open_expression()
+                        && innermost.ends_with('}')
+                        && simple_statement_end(innermost).braced_expression
+                }
+                None => end.braced_expression,
+            };
+            tail = StatementTail {
+                last: Some(segment),
+                innermost,
+                braced_expression,
+                outline,
+            };
+        }
+        start += end.len;
+    }
+    tail
+}
+
+struct StatementEnd {
+    /// The statement's length without the `;` that ends it.
+    text_len: usize,
+    /// Its length with it.
+    len: usize,
+    /// Whether the text ends with a brace that ends an expression.
+    braced_expression: bool,
+}
+
+/// The end of the statement that starts `line`, for any but a compound one
+/// ([`StatementOutline::of_compound`]).
+fn simple_statement_end(line: &str) -> StatementEnd {
     let mut braced_expression = false;
-    let mut segment_start = 0usize;
     let mut quotes = QuoteState::default();
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -5546,13 +5427,10 @@ fn visit_statement_segments<'a>(
                 // (`if (a) o.x = {}; else ...`, `if (a) f = () => {}`)
                 // ends no statement: the `;` after it decides, as it does
                 // for any other expression.
-                let prefix = line[segment_start..outer_brace_open].trim_end();
+                let prefix = line[..outer_brace_open].trim_end();
                 let closes_expression_brace = is_braced_expression_position(prefix)
                     || ends_with_function_expression_header(prefix)
-                    || closes_class_expression(
-                        &line[segment_start..=index],
-                        outer_brace_open - segment_start,
-                    );
+                    || closes_class_expression(&line[..=index], outer_brace_open);
                 // A block-bodied arrow is an assignment expression. Unlike
                 // a function expression, it needs parentheses to take a
                 // following argument list or subscript.
@@ -5560,13 +5438,13 @@ fn visit_statement_segments<'a>(
                     braced_expression = closes_expression_brace && !prefix.ends_with("=>");
                 }
                 // A closing brace that returns to brace_depth==0 may
-                // terminate a block-level statement (function decl,
-                // if/else, for, while, etc.).  Only split here when the
-                // CURRENT segment starts with a block keyword so we
+                // terminate a block-level statement (function or class
+                // declaration, block).  Only split here when the
+                // statement starts with a block keyword so we
                 // don't break function expressions or object literals
                 // embedded in larger expressions.
                 if !closes_expression_brace {
-                    let seg = line[segment_start..].trim_start();
+                    let seg = line.trim_start();
                     // A labelled statement (`label: for (..) {..}`) is still a
                     // block-terminated statement, so look past any leading
                     // `label:` prefixes before testing for the block keyword.
@@ -5598,82 +5476,43 @@ fn visit_statement_segments<'a>(
                         // too; without this the closing brace doesn't split it and
                         // the following statement is swallowed/dropped (bd-ws5wz).
                         || seg_body.starts_with("async function")
-                        || starts_with_keyword(seg_body, "if")
-                        || starts_with_keyword(seg_body, "for")
-                        || starts_with_keyword(seg_body, "while")
-                        // `with (o) { .. } next();` on one line: the body's
-                        // brace ends the statement, as for `while`
-                        // (bd-9vouw.248). The next statement was glued onto
-                        // the with body and failed as an expression.
-                        || starts_with_keyword(seg_body, "with")
-                        || starts_with_keyword(seg_body, "do")
-                        || starts_with_keyword(seg_body, "try")
-                        || starts_with_keyword(seg_body, "switch")
                         // A class declaration ends with its body, not with a
                         // braced heritage (`class C extends class {} {}`,
                         // `extends function () {} {}`, bd-9vouw.176).
                         || starts_with_keyword(seg_body, "class")
                         || starts_with_export_block_statement(seg_body);
                     if starts_with_block && closes_class_body {
-                        let after = index.saturating_add(1);
-                        let rest = line[after..].trim_start();
-                        // A `while` continues only a do statement still
-                        // waiting for its condition (bd-9vouw.90): after
-                        // `if (a) {..}` or any other block it starts a new
-                        // loop, which was glued onto the if and never ran.
-                        let block_statement =
-                            strip_leading_labels(line[segment_start..after].trim_start());
-                        // `if (a) x = function () {}; else ...`: the `;`
-                        // ends the unbraced consequent, not the statement.
-                        let semicolon_else = rest
-                            .strip_prefix(';')
-                            .is_some_and(|after| starts_with_keyword(after.trim_start(), "else"));
-                        let continues = starts_with_keyword(rest, "else")
-                            || semicolon_else
-                            || starts_with_keyword(rest, "catch")
-                            || starts_with_keyword(rest, "finally")
-                            || (starts_with_keyword(rest, "while")
-                                && do_statement_awaits_while(block_statement));
-                        if !rest.is_empty() && !continues {
-                            push_segment(&mut visit, line, segment_start, after);
-                            segment_start = after;
-                            class_body = None;
+                        let after = index + 1;
+                        if !line[after..].trim_start().is_empty() {
+                            return StatementEnd {
+                                text_len: after,
+                                len: after,
+                                braced_expression: false,
+                            };
                         }
                     }
                 }
             }
             ';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
-                // `if (a) x(); else y();`: an `else` never starts a statement,
-                // so this `;` ends the consequent, not the if statement. Same
-                // for `do x(); while (c)` before the do statement has its
-                // `while`.
-                let rest = line[index + ch.len_utf8()..].trim_start();
-                let clause = strip_leading_labels(line[segment_start..index].trim_start());
-                if starts_with_keyword(rest, "else")
-                    || (starts_with_keyword(rest, "while") && do_statement_awaits_while(clause))
-                {
-                    continue;
-                }
-                // `while (x);` / `for (...);`: after a header this `;` is the
-                // empty statement body, so it stays in the segment. So it does
-                // after a bare label (`L: ;`).
+                // After a bare label this `;` is the empty statement it
+                // labels (`L: ;`), so it stays in the segment.
+                let before = &line[..index];
                 let only_labels =
-                    clause.trim().is_empty() && !line[segment_start..index].trim().is_empty();
-                let end = if only_labels || statement_header_takes_unbraced_body(clause.trim_end())
-                {
-                    index.saturating_add(ch.len_utf8())
-                } else {
-                    index
+                    !before.trim().is_empty() && strip_leading_labels(before).trim().is_empty();
+                return StatementEnd {
+                    text_len: if only_labels { index + 1 } else { index },
+                    len: index + 1,
+                    braced_expression: false,
                 };
-                push_segment(&mut visit, line, segment_start, end);
-                segment_start = index.saturating_add(ch.len_utf8());
-                class_body = None;
             }
             _ => {}
         }
     }
-    push_segment(&mut visit, line, segment_start, line.len());
-    braced_expression
+    StatementEnd {
+        text_len: line.len(),
+        len: line.len(),
+        braced_expression,
+    }
 }
 
 /// Returns true when `text` starts with the keyword `kw` followed by a
@@ -5739,27 +5578,6 @@ fn starts_with_export_block_statement(text: &str) -> bool {
         || rest.starts_with("function*")
         || rest.starts_with("async function")
         || starts_with_keyword(rest, "class")
-}
-
-fn push_segment<'a>(
-    visit: &mut impl FnMut((usize, usize, &'a str)),
-    line: &'a str,
-    start: usize,
-    end: usize,
-) {
-    if end < start {
-        return;
-    }
-    let raw = &line[start..end];
-    let leading = raw.len().saturating_sub(raw.trim_start().len());
-    let trailing = raw.len().saturating_sub(raw.trim_end().len());
-    let trimmed_start = start.saturating_add(leading);
-    let trimmed_end = end.saturating_sub(trailing);
-    if trimmed_end <= trimmed_start {
-        return;
-    }
-    let trimmed = &line[trimmed_start..trimmed_end];
-    visit((trimmed_start, trimmed_end, trimmed));
 }
 
 fn parse_statement(
@@ -12609,7 +12427,10 @@ fn parse_i64_numeric_literal(input: &str) -> Option<i64> {
 
 /// Whether `input` is spelled as a numeric literal ending in the BigInt
 /// suffix `n`: digits (or `.digit`), letters, `.`, `_`, and a sign only
-/// after an exponent `e`. Callers try [`parse_bigint_numeric_literal`] first.
+/// after an exponent `e`. A property of a number that ends in `n`
+/// (`1.1.toPrecision`, `1e3.n`) is none: a `.` after the fraction, the
+/// exponent or a radix literal accesses a member (bd-635mg). Callers try
+/// [`parse_bigint_numeric_literal`] first.
 fn is_malformed_bigint_literal(input: &str) -> bool {
     let body = input.strip_prefix('-').unwrap_or(input);
     let Some(digits) = body.strip_suffix('n') else {
@@ -12617,7 +12438,7 @@ fn is_malformed_bigint_literal(input: &str) -> bool {
     };
     let starts_numeric = digits.starts_with(|c: char| c.is_ascii_digit())
         || (digits.starts_with('.') && digits[1..].starts_with(|c: char| c.is_ascii_digit()));
-    if !starts_numeric {
+    if !starts_numeric || decimal_or_radix_literal_rest(digits).starts_with('.') {
         return false;
     }
     let mut previous = ' ';
@@ -12631,6 +12452,32 @@ fn is_malformed_bigint_literal(input: &str) -> bool {
         previous = ch;
     }
     true
+}
+
+/// What follows the numeric literal at the start of `text`, which begins
+/// with a digit or with `.` and a digit.
+fn decimal_or_radix_literal_rest(text: &str) -> &str {
+    let after_digits = |text: &'_ str| {
+        text.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_')
+            .len()
+    };
+    if ["0x", "0X", "0o", "0O", "0b", "0B"]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+    {
+        return text[2..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    }
+    let mut rest = &text[text.len() - after_digits(text)..];
+    if let Some(fraction) = rest.strip_prefix('.') {
+        rest = &fraction[fraction.len() - after_digits(fraction)..];
+    }
+    if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+        let power = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        if power.starts_with(|c: char| c.is_ascii_digit()) {
+            rest = &power[power.len() - after_digits(power)..];
+        }
+    }
+    rest
 }
 
 fn parse_bigint_numeric_literal(input: &str) -> Option<String> {
@@ -14490,17 +14337,7 @@ fn parse_body_statements(
             boundaries: std::mem::take(&mut ll.source_boundaries),
         });
         for (_start, _end, text) in segments {
-            let mut remaining = Some(text);
-            while let Some(text) = remaining {
-                let (statement_text, tail) = split_after_do_while(text);
-                stmts.push(parse_statement(
-                    statement_text,
-                    goal,
-                    span.clone(),
-                    context,
-                )?);
-                remaining = tail;
-            }
+            stmts.push(parse_statement(text, goal, span.clone(), context)?);
         }
         context.function_sources.frames.pop();
     }
@@ -15433,61 +15270,23 @@ fn parse_if_statement(
     })?;
     let condition = parse_expression_allowing_sequence(condition_src.trim(), &span, context, 1)?;
 
-    let rest = rest.trim();
     // Split consequent from optional else, preserving zero-copy `&str` slices
     // into `rest` so `FunctionSourceMap` retains exact function source offsets.
-    let (consequent_src, alternate_src): (&str, Option<&str>) = if rest.starts_with('{') {
-        if let Some((_block_inner, after_block)) = extract_balanced(rest, '{', '}') {
-            let block_src = &rest[..rest.len() - after_block.len()];
-            let after = after_block.trim();
-            // `if (a) {} ; else b`: the `;` is an empty statement after the
-            // if, so this `else` has no if.
-            if after
-                .strip_prefix(';')
-                .is_some_and(|tail| starts_with_keyword(tail.trim_start(), "else"))
-            {
-                return Err(ParseError::new(
-                    ParseErrorCode::UnsupportedSyntax,
-                    "unexpected `else` after an empty statement",
-                    context.source_label.to_string(),
-                    Some(span.clone()),
-                ));
-            }
-            (
-                block_src,
-                if after.starts_with("else") {
-                    Some(after.strip_prefix("else").unwrap_or(after).trim())
-                } else {
-                    None
-                },
-            )
-        } else {
-            (rest, None)
-        }
+    let rest = rest.trim();
+    let consequent = StatementOutline::of(rest);
+    let consequent_src = &rest[..consequent.text_len];
+    let after = rest[consequent.len..].trim_start();
+    let alternate_src = if after.is_empty() {
+        None
+    } else if starts_with_keyword(after, "else") {
+        Some(after["else".len()..].trim())
     } else {
-        // Single-statement consequent: find "else" boundary.
-        if let Some(else_idx) = find_top_level_else(rest) {
-            // The statement splitter keeps `if (a) x(); else y();` together,
-            // so the consequent arrives with the `;` that ends it; parsed as
-            // part of an expression it became a Raw node that threw a
-            // SyntaxError only when the branch ran. A lone `;` is the empty
-            // statement and stays.
-            let cons = rest[..else_idx].trim();
-            // `if (a) for (; f(), --n;); else b()` (jszip): that `;` is the
-            // loop's empty body, not the end of an expression statement.
-            let cons = match cons.strip_suffix(';') {
-                Some(body)
-                    if !body.trim().is_empty() && !statement_header_takes_unbraced_body(body) =>
-                {
-                    body.trim_end()
-                }
-                _ => cons,
-            };
-            let alt = rest[else_idx + 4..].trim();
-            (cons, Some(alt))
-        } else {
-            (rest, None)
-        }
+        return Err(ParseError::new(
+            ParseErrorCode::InvalidSyntax,
+            "unexpected text after the body of an if statement",
+            context.source_label.to_string(),
+            Some(span.clone()),
+        ));
     };
 
     reject_declaration_in_statement_position(
@@ -15504,22 +15303,21 @@ fn parse_if_statement(
     )?);
 
     let alternate = if let Some(alt_src) = alternate_src {
-        if !alt_src.is_empty() {
-            reject_declaration_in_statement_position(
-                alt_src,
-                StatementPosition::If,
-                &span,
-                context,
-            )?;
-            Some(Box::new(if_clause_function_in_block(parse_statement(
-                alt_src.trim(),
-                goal,
-                span.clone(),
-                context,
-            )?)))
-        } else {
-            None
+        if alt_src.is_empty() {
+            return Err(ParseError::new(
+                ParseErrorCode::InvalidSyntax,
+                "`else` requires a statement after it",
+                context.source_label.to_string(),
+                Some(span.clone()),
+            ));
         }
+        reject_declaration_in_statement_position(alt_src, StatementPosition::If, &span, context)?;
+        Some(Box::new(if_clause_function_in_block(parse_statement(
+            alt_src,
+            goal,
+            span.clone(),
+            context,
+        )?)))
     } else {
         None
     };
@@ -15534,93 +15332,18 @@ fn parse_if_statement(
 
 /// `return` / `throw` written directly against a token that can only start
 /// an expression, as minifiers emit them: `return'x'`, `return"y"`,
-/// `return[1]`, `return{a:1}`, `return!0`, `return-1`, `throw"e"`,
-/// `return/re/.test(s)`. These fell through to expression parsing and threw
+/// `return[1]`, `return{a:1}`, `return!0`, `return-1`, `return.5`,
+/// `throw"e"`, `return/re/.test(s)`. These fell through to expression parsing and threw
 /// "unsupported expression syntax" when the function ran. A line break after
 /// the keyword is not included: `return` + newline is a restricted
 /// production (ASI returns undefined).
 fn keyword_followed_by_expression_start(statement: &str, keyword: &str) -> bool {
     statement.strip_prefix(keyword).is_some_and(|after| {
-        after.starts_with(['\'', '"', '`', '[', '{', '!', '-', '+', '~', '/', '\t'])
+        after.starts_with(['\'', '"', '`', '[', '{', '!', '-', '+', '~', '/', '#', '\t'])
+            || after
+                .strip_prefix('.')
+                .is_some_and(|digits| digits.starts_with(|c: char| c.is_ascii_digit()))
     })
-}
-
-/// Find the index of a top-level "else" keyword (not inside braces/parens/quotes).
-/// An `else` belongs to the nearest unmatched `if` (ES2020 13.6), so one that
-/// closes an unbraced nested `if` in the consequent (`if (a) if (b) x; else
-/// y;`) is skipped: the outer `if` then has no `else`.
-fn find_top_level_else(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth_brace: i64 = 0;
-    let mut depth_paren: i64 = 0;
-    let mut unmatched_ifs = 0usize;
-    let mut quotes = QuoteState::default();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quotes.active() {
-            quotes.advance(s, i);
-            i += 1;
-            continue;
-        }
-        if b == b'/' && quotes.open_regex_at(s, i) {
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quotes.open(b);
-                i += 1;
-                continue;
-            }
-            b'{' => {
-                depth_brace += 1;
-                i += 1;
-                continue;
-            }
-            b'}' => {
-                depth_brace -= 1;
-                i += 1;
-                continue;
-            }
-            b'(' => {
-                depth_paren += 1;
-                i += 1;
-                continue;
-            }
-            b')' => {
-                depth_paren -= 1;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        let keyword_at = |keyword: &[u8]| {
-            depth_brace == 0
-                && depth_paren == 0
-                && bytes[i..].starts_with(keyword)
-                && (i == 0
-                    || !(is_identifier_continue(bytes[i - 1] as char) || bytes[i - 1] == b'.'))
-                && bytes
-                    .get(i + keyword.len())
-                    .is_none_or(|next| !is_identifier_continue(*next as char))
-        };
-        if keyword_at(b"if") {
-            unmatched_ifs += 1;
-            i += 2;
-            continue;
-        }
-        if keyword_at(b"else") {
-            if unmatched_ifs == 0 {
-                return Some(i);
-            }
-            unmatched_ifs -= 1;
-            i += 4;
-            continue;
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Build the comma/sequence-operator desugar (bd-wo6za, ES2020 §13.16) for a
@@ -16433,46 +16156,6 @@ fn find_for_in_of_keyword(header: &str) -> Option<(&'static str, usize)> {
     None
 }
 
-fn find_top_level_keyword(src: &str, keyword: &str) -> Option<usize> {
-    let bytes = src.as_bytes();
-    let kw_bytes = keyword.as_bytes();
-    let kw_len = kw_bytes.len();
-    if bytes.len() < kw_len {
-        return None;
-    }
-    let mut depth_paren = 0i32;
-    let mut depth_bracket = 0i32;
-    let mut depth_brace = 0i32;
-    let mut quotes = QuoteState::default();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quotes.active() {
-            quotes.advance(src, i);
-        } else if !(b == b'/' && quotes.open_regex_at(src, i)) && !quotes.open(b) {
-            match b {
-                b'(' => depth_paren += 1,
-                b')' => depth_paren -= 1,
-                b'[' => depth_bracket += 1,
-                b']' => depth_bracket -= 1,
-                b'{' => depth_brace += 1,
-                b'}' => depth_brace -= 1,
-                _ => {}
-            }
-            if depth_paren == 0
-                && depth_bracket == 0
-                && depth_brace == 0
-                && i + kw_len <= bytes.len()
-                && &bytes[i..i + kw_len] == kw_bytes
-            {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 fn parse_while_statement(
     statement: &str,
     goal: ParseGoal,
@@ -16540,103 +16223,6 @@ fn parse_with_statement(
     }))
 }
 
-/// Where the condition of a do statement with an unbraced body starts in
-/// the text after `do`: the last top-level `while (...)` that ends it (only
-/// a `;` may follow). The first `while` anywhere was taken, so a while loop
-/// as the body (`do while (a) a--; while (b);`) lost its body, and a
-/// `while` inside a string or an identifier (`awhile`) split the statement.
-fn do_condition_while_index(after_do: &str) -> Option<usize> {
-    let mut found = None;
-    let mut offset = 0;
-    while let Some(at) = find_top_level_keyword(&after_do[offset..], "while") {
-        let index = offset + at;
-        offset = index + "while".len();
-        let rest = &after_do[offset..];
-        if after_do[..index]
-            .chars()
-            .next_back()
-            .is_some_and(is_identifier_continue)
-            || rest.starts_with(is_identifier_continue)
-        {
-            continue;
-        }
-        let rest = rest.trim_start();
-        if rest.starts_with('(')
-            && let Some((_, tail)) = extract_balanced(rest, '(', ')')
-            && matches!(tail.trim(), "" | ";")
-        {
-            found = Some(index);
-        }
-    }
-    found
-}
-
-/// A do-while statement ends at the `)` of its condition, with a `;` right
-/// after it: ES2020 11.9.1 inserts that semicolon even on the same line, so
-/// `do x++; while (x < 3) f();` is two statements. The segment splitter
-/// keeps a do statement's `while` with it and so can hand over the next
-/// statement too; this splits it off. The do-while parse read only the
-/// condition and silently dropped the rest (`do { } while (0) x = 42;`
-/// never assigned), or refused an unbraced body (bd-9vouw.410).
-fn split_after_do_while(text: &str) -> (&str, Option<&str>) {
-    let trimmed = text.trim_start();
-    if !starts_with_keyword(trimmed, "do") {
-        return (text, None);
-    }
-    let Some(len) = do_while_statement_len(trimmed) else {
-        return (text, None);
-    };
-    let end = text.len() - trimmed.len() + len;
-    let tail = text[end..].trim();
-    if tail.is_empty() {
-        (text, None)
-    } else {
-        (&text[..end], Some(tail))
-    }
-}
-
-/// The byte length of the do-while statement `text` starts with (through
-/// its condition's `)` and a `;` right after it), when its body is a block,
-/// another do-while or a simple statement ending at its first top-level
-/// `;`; `None` for any other body, which is left to the existing parse.
-fn do_while_statement_len(text: &str) -> Option<usize> {
-    let after_do = text.strip_prefix("do")?;
-    if after_do.starts_with(is_identifier_continue) {
-        return None;
-    }
-    let body = after_do.trim_start();
-    let body_offset = text.len() - body.len();
-    let body_len = if body.starts_with('{') {
-        let (_, rest) = extract_balanced(body, '{', '}')?;
-        body.len() - rest.len()
-    } else if starts_with_keyword(body, "do") {
-        do_while_statement_len(body)?
-    } else if [
-        "if", "for", "while", "with", "switch", "try", "function", "class", "let", "const", "async",
-    ]
-    .iter()
-    .any(|keyword| starts_with_keyword(body, keyword))
-        || find_top_level_colon(body).is_some_and(|colon| is_identifier(body[..colon].trim()))
-    {
-        return None;
-    } else {
-        first_top_level_byte(body, b';')? + 1
-    };
-    let after_body = &text[body_offset + body_len..];
-    let rest = after_body.trim_start().strip_prefix("while")?;
-    if rest.starts_with(is_identifier_continue) {
-        return None;
-    }
-    let condition = rest.trim_start();
-    let (_, tail) = extract_balanced(condition, '(', ')')?;
-    let after_condition = tail.trim_start();
-    Some(if after_condition.starts_with(';') {
-        text.len() - after_condition.len() + 1
-    } else {
-        text.len() - tail.len()
-    })
-}
-
 /// The index of the first `target` byte of `text` outside brackets, quotes,
 /// template literals and regular expression literals.
 fn first_top_level_byte(text: &str, target: u8) -> Option<usize> {
@@ -16685,44 +16271,22 @@ fn parse_do_while_statement(
         ));
     }
     // Body is a block or single statement, followed by "while(condition)"
-    let (body_src, rest) = if after_do.starts_with('{') {
-        let (inner, r) = extract_balanced(after_do, '{', '}').ok_or_else(|| {
-            ParseError::new(
-                ParseErrorCode::UnsupportedSyntax,
-                "do-while body has unbalanced braces",
-                context.source_label.to_string(),
-                Some(span.clone()),
-            )
-        })?;
-        (format!("{{{inner}}}"), r.to_string())
-    } else {
-        let while_idx = do_condition_while_index(after_do).ok_or_else(|| {
-            ParseError::new(
-                ParseErrorCode::InvalidSyntax,
-                "do-while statement requires 'while' after body",
-                context.source_label.to_string(),
-                Some(span.clone()),
-            )
-        })?;
-        (
-            after_do[..while_idx].trim().to_string(),
-            after_do[while_idx..].to_string(),
-        )
-    };
+    let body = StatementOutline::of(after_do);
+    let body_src = after_do[..body.text_len].trim();
+    let rest = after_do[body.len..].trim_start();
+    if !starts_with_keyword(rest, "while") {
+        return Err(ParseError::new(
+            ParseErrorCode::InvalidSyntax,
+            "do-while statement requires 'while' after body",
+            context.source_label.to_string(),
+            Some(span.clone()),
+        ));
+    }
 
-    reject_declaration_in_statement_position(&body_src, StatementPosition::Loop, &span, context)?;
-    // An unbraced body's `;` terminates the body statement, it is not part
-    // of its expression (`do e++; while (c)`); a lone `;` stays the empty
-    // statement.
-    let body_src = body_src.trim();
-    let body_src = match body_src.strip_suffix(';') {
-        Some(expression) if !expression.trim().is_empty() => expression.trim_end(),
-        _ => body_src,
-    };
+    reject_declaration_in_statement_position(body_src, StatementPosition::Loop, &span, context)?;
     let body = parse_statement(body_src, goal, span.clone(), context)?;
 
-    let rest = rest.trim();
-    let rest = rest.strip_prefix("while").unwrap_or(rest).trim_start();
+    let rest = rest["while".len()..].trim_start();
     let (condition_src, after_condition) = extract_balanced(rest, '(', ')').ok_or_else(|| {
         ParseError::new(
             ParseErrorCode::InvalidSyntax,
@@ -16731,8 +16295,8 @@ fn parse_do_while_statement(
             Some(span.clone()),
         )
     })?;
-    // split_after_do_while separates a statement that follows the condition
-    // on the same line; one it could not separate is refused, never dropped
+    // The outline separates a statement that follows the condition on the
+    // same line; one it did not separate is refused, never dropped
     // (bd-9vouw.410).
     let after_condition = after_condition.trim_start();
     let after_condition = after_condition.strip_prefix(';').unwrap_or(after_condition);
@@ -17996,8 +17560,11 @@ fn parse_class_body_members(
         if class_member_is_field(&rest[field_key_end..]) {
             // `x = {a: 1}.a` was cut after the object literal's `}`: glue
             // continuation segments back on. A segment that ended at `;` is
-            // complete, so `[x]; [y] = 42;` stays two fields.
+            // complete, so `[x]; [y] = 42;` stays two fields, and so is a
+            // field that ended at a line break inside its segment:
+            // `x = 1` newline `m() {}` newline `[k]() {}` lost its last method.
             while !rest.ends_with(';')
+                && split_class_field_asi(rest).1.is_none()
                 && let Some(next) = pending.front()
                 && class_field_continues_with(next)
             {
@@ -18188,6 +17755,17 @@ fn parse_class_body_members(
                 Some(span.clone()),
             )
         })?;
+        if !after_body.trim().is_empty() {
+            return Err(ParseError::new(
+                ParseErrorCode::InvalidSyntax,
+                format!(
+                    "unexpected text after a class method: `{}`",
+                    after_body.trim()
+                ),
+                context.source_label.to_string(),
+                Some(span.clone()),
+            ));
+        }
         let source_text = context
             .function_sources
             .text_of(&member_head[..member_head.len() - after_body.len()]);

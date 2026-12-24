@@ -350,3 +350,451 @@ fn unbraced_consequent_ending_in_a_brace() {
         "an else after `{{}};` has no if"
     );
 }
+
+/// Without semicolons a line break ends most statements, so the text before a
+/// clause holds more than the header it belongs to. An `else` on a line of its
+/// own lost its body, which then ran as a statement of its own: both branches
+/// ran, silently. `else if (c)` and a `do` inside a `do` were refused
+/// (bd-635mg). Every program takes each of its branches. Expected values are
+/// Node v26.15.1's.
+#[test]
+fn clauses_without_semicolons_bd_635mg() {
+    for (source, node) in [
+        (
+            r"const log = []
+for (const c of [0, 1, 2]) {
+  if (c === 0)
+    log.push('zero')
+  else if (c === 1)
+    log.push('one')
+  else
+    log.push('many')
+}
+log.join()",
+            "zero,one,many",
+        ),
+        (
+            r"function pick(c) {
+  if (c)
+    return 'yes'
+  else
+    return 'no'
+}
+[pick(1), pick(0)].join()",
+            "yes,no",
+        ),
+        (
+            r"let n = 0
+if (true) { n += 1 }
+else
+  n += 100
+if (false) n += 10
+else
+  n += 1000
+n",
+            "1001",
+        ),
+        (
+            r"const log = []
+for (const a of [0, 1])
+  for (const b of [0, 1])
+    if (a)
+      if (b)
+        log.push('ab')
+      else
+        log.push('a')
+    else
+      log.push('none')
+log.join()",
+            "none,none,a,ab",
+        ),
+        (
+            r"const log = []
+for (const c of [0, 1])
+  if (c)
+    log.push('c')
+  else for (let i = 0; i < 2; i++)
+    log.push(i)
+log.join()",
+            "0,1,c",
+        ),
+        (
+            r"const log = []
+for (const c of [0, 1])
+  if (c)
+    log.push('c')
+  else do
+    log.push(log.length)
+  while (log.length < 2)
+log.join()",
+            "0,1,c",
+        ),
+        (
+            r"const log = []
+let i = 0
+do
+  do
+    log.push(i++)
+  while (i % 3)
+while (i < 5)
+log.join()",
+            "0,1,2,3,4,5",
+        ),
+        (
+            r"const log = []
+for (const c of [0, 1])
+  if (c)
+    log.push('c')
+  else try {
+    throw c
+  }
+  catch (error) {
+    log.push('caught', error)
+  }
+  finally {
+    log.push('finally')
+  }
+log.join()",
+            "caught,0,finally,c",
+        ),
+        (
+            r"const log = []
+for (const c of [0, 1, 2])
+  if (c === 0)
+  {
+    log.push('zero')
+  }
+  else if (c === 1)
+  {
+    log.push('one')
+  }
+  else
+  {
+    log.push('many')
+  }
+log.join()",
+            "zero,one,many",
+        ),
+        (
+            r"const log = []
+for (const c of [0, 1])
+  if (c)
+    switch (c)
+    {
+      case 1:
+        log.push('one')
+      default:
+        log.push('more')
+    }
+  else
+    log.push('else')
+log.join()",
+            "else,one,more",
+        ),
+        (
+            r"const log = []
+let i = 4
+while (i--)
+  if (i === 1)
+    continue
+  else
+    log.push(i)
+log.join()",
+            "3,2,0",
+        ),
+        (
+            r"const log = []
+outer: for (const a of [1, 2, 3])
+  for (const b of [1, 2, 3])
+    if (a === b)
+      continue outer
+    else if (a + b === 5)
+      break outer
+    else
+      log.push(a * b)
+log.join()",
+            "2,3",
+        ),
+        (
+            r"const log = []
+const a = 1
+const b = 2
+;[a, b].forEach((x) => log.push(x))
+;(() => log.push('called'))()
+;`${a}`.split('').forEach((x) => log.push(x))
+log.join()",
+            "1,2,called,1",
+        ),
+        (
+            r"const log = []
+for (const c of [0, 1])
+  if (c) // first
+    log.push('c')
+  /* between */
+  else // second
+
+    // third
+    log.push('else')
+log.join()",
+            "else,c",
+        ),
+        (
+            r"const log = []
+for (const text of ['x', 'y'])
+  if (/^x$/.test(text))
+    log.push(text.replace(/x/, 'else'))
+  else if (/[/;]|y/.test(text))
+    log.push(function () { return 'while' }())
+log.join()",
+            "else,while",
+        ),
+        (
+            r"const log = []
+for (const c of [0, 1])
+  if (c)
+    log.push({ else: 1 }.else)
+  else
+    log.push({ while: 2 }
+      .while)
+log.join()",
+            "2,1",
+        ),
+        (
+            r"const log = []
+for (const c of [0, 1])
+  if (c)
+    log.push('c'),
+    log.push('d')
+  else
+    log.push('e',
+      'f')
+log.join()",
+            "e,f,c,d",
+        ),
+        (
+            r"function count(n) {
+  let steps = 0
+  do {
+    if (n % 2)
+      n = 3 * n + 1
+    else
+      n /= 2
+    steps++
+  } while (n > 1)
+  return steps
+}
+count(6)",
+            "8",
+        ),
+        (
+            r"var a = 0
+if (a)
+  a = 1
+else
+if (true)
+  a = 2
+else
+  a = 3
+a",
+            "2",
+        ),
+        (
+            r"var a = 0
+if (a == 0
+  && true)
+  a = 1
+else if (a
+  || true)
+  a = 2
+a",
+            "1",
+        ),
+        (
+            r"const f = (c) => {
+  if (c)
+    throw new Error('x')
+  else if (c === 0)
+    return 1
+  return 2
+}
+[f(0), f(false)].join()",
+            "1,2",
+        ),
+    ] {
+        assert_eq!(eval_to_string(source), node, "`{source}`");
+    }
+    // A clause still needs its own statement right before it.
+    for source in [
+        "var a = 0\nif (a)\n  a = 1\na = 2\nelse\n  a = 3",
+        "var a = 0\nif (a) a = 1; a = 2; else a = 3",
+        "var a = 0\nelse\n  a = 3",
+        "var a = 0\ntry { a = 1 }\na = 2",
+        "var a = 0\ndo\n  a++\na = 2\nwhile (a < 1)",
+    ] {
+        assert!(eval_to_string(source).starts_with("ERROR"), "`{source}`");
+    }
+}
+
+/// `1.1.toPrecision` and `1.5.n` were read as malformed BigInt literals
+/// (bd-635mg): the letters after the second point are a property name.
+#[test]
+fn a_number_may_be_followed_by_a_member_bd_635mg() {
+    for (source, node) in [
+        ("1.25.toPrecision(2)", "1.3"),
+        ("[1.5.n, .5.in, 1e3.in, 0x1f.in].join('|')", "|||"),
+        (
+            "[5..toString(), 1.5.constructor.name, 7n].join()",
+            "5,Number,7",
+        ),
+    ] {
+        assert_eq!(eval_to_string(source), node, "`{source}`");
+    }
+    for source in ["1.5n", "1.n1n", "1e3n"] {
+        assert!(eval_to_string(source).starts_with("ERROR"), "`{source}`");
+    }
+}
+
+/// The methods after a field that a line break ended were dropped without an
+/// error when their name was computed (undici and redis are written so).
+#[test]
+fn a_field_without_semicolon_ends_before_the_methods_bd_635mg() {
+    for (source, node) in [
+        (
+            r"const k = 'key'
+class A {
+  logs = []
+
+  clear () {
+    this.logs = []
+  }
+
+  [k] (entry) {
+    return this.logs.push(entry)
+  }
+
+  * [Symbol.iterator] () {
+    yield* this.logs
+  }
+}
+const a = new A()
+a[k](4)
+;[a[k](5), [...a], Object.getOwnPropertyNames(A.prototype)].join('|')",
+            "2|4,5|constructor,clear,key",
+        ),
+        (
+            r"class A {
+  #n
+  constructor (n) { this.#n = n }
+
+  ['get' + 1] () { return this.#n }
+
+  static ['make'] () { return new A(8) }
+}
+A.make().get1()",
+            "8",
+        ),
+        (
+            r"class A {
+  a = { n: 1 }
+    .n
+  b = [1, 2]
+    [1]
+  c = this.a ? {} : 0
+  d = function () { return this.a }
+    .bind({ a: 6 })
+  e () { return this.d() }
+}
+const o = new A()
+;[o.a, o.b, typeof o.c, o.e()].join()",
+            "1,2,object,6",
+        ),
+    ] {
+        assert_eq!(eval_to_string(source), node, "`{source}`");
+    }
+}
+
+#[test]
+fn a_keyword_after_a_dot_ends_its_line_bd_635mg() {
+    for (source, node) in [
+        (
+            r"function f(it) {
+  const a = it.throw
+  const b = it?.case
+  const c = it.typeof
+  return [a, b, c].join()
+}
+f({ throw: 1, case: 2, typeof: 3 })",
+            "1,2,3",
+        ),
+        (
+            r"class A {
+  #delete = 4
+  read () {
+    const v = this.#delete
+    return typeof v
+  }
+}
+new A().read()",
+            "number",
+        ),
+        (
+            r"const it = { throw: (v) => v + 1, void: [7] }
+const a = it.throw
+  (1)
+const b = it.void
+  [0]
+;[a, b].join()",
+            "2,7",
+        ),
+        ("function f() { return.5 } f()", "0.5"),
+        ("function f(a) { return.5*a+.25 } f(2)", "1.25"),
+        ("try { throw.5 } catch (e) { e }", "0.5"),
+        (
+            "class A { #x; static has(o) { return#x in o } } [A.has(new A()), A.has({})].join()",
+            "true,false",
+        ),
+    ] {
+        assert_eq!(eval_to_string(source), node, "`{source}`");
+    }
+}
+
+/// A `;` is inserted before `else` and `while` only at a line break, and a
+/// clause without its statement is an error (as Node reads all of these).
+#[test]
+fn a_clause_needs_a_line_break_or_a_semicolon_before_it_bd_635mg() {
+    for source in [
+        "let a = 1; if (a) a = 2 else a = 3; a",
+        "let a = 1; if (a) a = {} else a = 3; a",
+        "let a = 1; if (a) a++ /* x */ else a = 3; a",
+        "let a = 1; if (a) a = (\n1) else a = 3; a",
+        "let a = 1; if (a) if (a) a = 2\nelse a = 3 else a = 4; a",
+        "let a = 1; do a++ while (a < 3); a",
+        "let a = 1; if (a) a = 0 while (a) a = 0; a",
+        "let a = 1; if (a) a = 2; else",
+        "let a = 1; if (a) { a = 2 } else\n",
+        "function f(a) { if (a) return 1 else return 2 } f(1)",
+    ] {
+        assert!(eval_to_string(source).starts_with("ERROR"), "`{source}`");
+    }
+    for (source, node) in [
+        ("let a = 1; if (a) a = 2 /* \n */ else a = 3; a", "2"),
+        ("let a = 0; if (a) a = 2; else a = 3; a", "3"),
+        ("let a = 0; do a++; while (a < 3) a", "3"),
+        ("let a = 0; do a++\nwhile (a < 3) a", "3"),
+        (
+            "let a = 0; if (a) do a++; while (a < 3)\n; else a = 5; a",
+            "5",
+        ),
+        (
+            "let a = 1; if (a) do a++; while (a < 3)\n;\nelse a = 5; a",
+            "3",
+        ),
+        ("let a = 1; do a++; while (a < 3)\n; a", "3"),
+        (
+            "const o = { else: 4 }; let a = 1; if (a) a = o\n.else\nelse a = 5; a",
+            "4",
+        ),
+    ] {
+        assert_eq!(eval_to_string(source), node, "`{source}`");
+    }
+}

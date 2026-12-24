@@ -247,10 +247,7 @@ impl InterpreterCore {
                 }
                 PrimitiveConversion::ParseFloat => {
                     let text = self.conversion_to_string(module, input)?;
-                    let trimmed = text.trim_start_matches(is_js_whitespace);
-                    let end = decimal_prefix_len(trimmed);
-                    let number = trimmed[..end].parse::<f64>().unwrap_or(f64::NAN);
-                    Ok(number_value(number))
+                    Ok(number_value(float_prefix(&text)))
                 }
                 PrimitiveConversion::ParseInt => {
                     // ToString(input) precedes ToInt32(radix), even when radix
@@ -802,7 +799,15 @@ fn to_int32(number: f64) -> i32 {
     unsigned as i32
 }
 
-fn parse_integer(text: &JsString, radix: i32) -> f64 {
+/// `parseFloat`: the longest decimal literal the text starts with.
+pub(super) fn float_prefix(text: &JsString) -> f64 {
+    let text = text.trim_start_matches(is_js_whitespace);
+    text[..decimal_prefix_len(text)]
+        .parse::<f64>()
+        .unwrap_or(f64::NAN)
+}
+
+pub(super) fn parse_integer(text: &JsString, radix: i32) -> f64 {
     let mut text = text.trim_start_matches(is_js_whitespace);
     let negative = text.starts_with('-');
     if text.starts_with(['+', '-']) {

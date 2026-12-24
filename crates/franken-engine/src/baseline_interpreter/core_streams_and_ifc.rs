@@ -9571,17 +9571,19 @@ impl InterpreterCore {
         match method {
             // Normally routed as console:log; the same output either way.
             "debug" | "dirxml" => {
-                let message = self.console_format_arguments(module, args)?;
+                let message = self.console_format_arguments(method, module, args)?;
                 self.push_indented_console_output(ConsoleLevel::Log, message)?;
             }
             // util.inspect of the first argument, also for a string.
             "dir" => {
                 let value = arg(self, 0)?.unwrap_or(Value::Undefined);
-                let text = self.console_inspect(module, &value)?;
+                let options = arg(self, 1)?.unwrap_or(Value::Undefined);
+                let text =
+                    self.console_text(method, |core| core.console_dir(module, &value, options))?;
                 self.push_indented_console_output(ConsoleLevel::Log, text)?;
             }
             "trace" => {
-                let message = self.console_format_arguments(module, args)?;
+                let message = self.console_format_arguments(method, module, args)?;
                 let mut text = if message.is_empty() {
                     "Trace".to_string()
                 } else {
@@ -9611,7 +9613,7 @@ impl InterpreterCore {
                     }
                     _ => values.insert(0, Value::str("Assertion failed")),
                 }
-                let text = self.format_values(module, &values)?;
+                let text = self.console_format_values(method, module, &values)?;
                 self.push_indented_console_output(ConsoleLevel::Warn, text)?;
             }
             "count" => {
@@ -9633,7 +9635,7 @@ impl InterpreterCore {
             }
             "group" | "groupCollapsed" => {
                 if args.count > 0 {
-                    let message = self.console_format_arguments(module, args)?;
+                    let message = self.console_format_arguments(method, module, args)?;
                     self.push_indented_console_output(ConsoleLevel::Log, message)?;
                 }
                 self.console_group_depth = self.console_group_depth.saturating_add(1);
@@ -9672,7 +9674,7 @@ impl InterpreterCore {
                         values.push(arg(self, offset)?.unwrap_or(Value::Undefined));
                     }
                     text.push(' ');
-                    text.push_str(&self.format_values(module, &values)?);
+                    text.push_str(&self.console_format_values(method, module, &values)?);
                 }
                 self.push_indented_console_output(ConsoleLevel::Log, text)?;
             }
@@ -18608,14 +18610,12 @@ impl InterpreterCore {
                 "\0franken-engine/native-buffer",
                 None,
             ),
-            NativeBuiltinModule::Util => (
-                NativeBuiltinModule::Util,
-                "\0franken-engine/native-util",
-                None,
-            ),
+            NativeBuiltinModule::Util => {
+                (NativeBuiltinModule::Util, inspect::NATIVE_UTIL_KEY, None)
+            }
             NativeBuiltinModule::UtilTypes => (
                 NativeBuiltinModule::Util,
-                "\0franken-engine/native-util",
+                inspect::NATIVE_UTIL_KEY,
                 Some("types"),
             ),
             NativeBuiltinModule::Assert => (
@@ -18774,14 +18774,15 @@ impl InterpreterCore {
                 // a package replaces the parent's property before the first
                 // submodule load. Capture only during factory initialization;
                 // a later require must neither select nor invoke guest code.
-                let stable_member = match factory {
-                    NativeBuiltinModule::Util => Some("types"),
+                // The console calls `inspect`, also after a program replaced it.
+                let stable_members: &[&str] = match factory {
+                    NativeBuiltinModule::Util => &["types", "inspect"],
                     NativeBuiltinModule::Stream
                     | NativeBuiltinModule::Fs
-                    | NativeBuiltinModule::Readline => Some("promises"),
-                    _ => None,
+                    | NativeBuiltinModule::Readline => &["promises"],
+                    _ => &[],
                 };
-                if let Some(name) = stable_member {
+                for name in stable_members.iter().copied() {
                     let selected = self.get_v(
                         module,
                         &value,

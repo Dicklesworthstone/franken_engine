@@ -16,6 +16,7 @@
   const weakSet = primordials.weakSet;
   const iterator = primordials.iterator;
   const tag = primordials.tag;
+  const printed = primordials.inspectCustom;
   const StringClass = primordials.String;
   const TypeError = primordials.TypeError;
   const wellFormed = primordials.wellFormed;
@@ -165,6 +166,15 @@
       }
       get name() { return state(this).name; }
       get lastModified() { return state(this).lastModified; }
+      // What util.inspect and the console print, as in Node.
+      [printed](depth, options, inspect) {
+        if (depth < 0) return this;
+        const own = state(this);
+        const shown = { size: apply(blobSize, this, []), type: apply(blobType, this, []),
+          name: own.name, lastModified: own.lastModified };
+        const nested = options.depth == null ? null : options.depth - 1;
+        return 'File ' + inspect(shown, { ...options, depth: nested });
+      }
     };
     function enumerable(name) {
       const attributes = descriptor(RuntimeFile.prototype, name);

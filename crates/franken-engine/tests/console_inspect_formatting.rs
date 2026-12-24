@@ -7,12 +7,20 @@
 //! any structured value differed from Node.
 //!
 //! Expected output is what Node v22.2.0 prints for the same program (console
-//! lines joined with `\n`). Not covered here, and still different from Node:
-//! error stacks carry the engine's own frames and messages.
+//! lines joined with `\n`). From `a_value_prints_through_its_own_method` on it
+//! was taken from Node v26.15.1, with the two changes since Node 22 undone: a
+//! symbol key in brackets, and `byteLength` without them. Not covered here, and
+//! still different from Node: error stacks carry the engine's own frames and
+//! messages.
 //!
 //! No mocks: real source through the public `HybridRouter::eval` path.
 
 use frankenengine_engine::HybridRouter;
+use frankenengine_engine::ast::ParseGoal;
+use frankenengine_engine::execution_orchestrator::{
+    ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt as _,
+    OrchestratorConfig,
+};
 
 fn console_of(source: &str) -> String {
     let outcome = HybridRouter::default()
@@ -31,6 +39,21 @@ fn check(source: &str, node: &str) {
         console_of(source),
         node,
         "`{source}` must print what Node v22.2.0 prints"
+    );
+}
+
+/// What an argument error says it received.
+#[test]
+fn an_argument_error_describes_what_it_got() {
+    check(
+        "const path = require('path');
+         for (const value of [() => {}, class {}, Array, [1], new Date(0), 5, null, { a: 1 }]) {
+             try { path.join(value); }
+             catch (error) { console.log(JSON.stringify(error.message.split('string. ')[1])); }
+         }",
+        "\"Received function \"\n\"Received function \"\n\"Received function Array\"\n\
+         \"Received an instance of Array\"\n\"Received an instance of Date\"\n\
+         \"Received type number (5)\"\n\"Received null\"\n\"Received an instance of Object\"",
     );
 }
 
@@ -324,5 +347,555 @@ a %s b"#,
         r#"{ level: 'error' }
 [ 1, 2 ]
 info { x: 1 }"#,
+    );
+}
+
+/// A value's own `util.inspect.custom` method decides what the console and the
+/// `%` directives print, as in Node. The console printed its fields.
+#[test]
+fn a_value_prints_through_its_own_method() {
+    check(
+        r##"
+var custom = Symbol.for('nodejs.util.inspect.custom');
+class Money { constructor(n) { this.n = n; } [custom](depth, options, inspect) { return `Money<${options.stylize(this.n, 'number')}> ${depth} ${typeof inspect} ${options.depth}`; } }
+class Pair { constructor(a) { this.a = a; } [custom]() { return { pair: this.a }; } }
+class Lines { [custom]() { return 'one\ntwo'; } }
+class Deep { [custom](depth, options, inspect) { return 'Deep ' + inspect({ a: { b: { c: 1 } } }, { ...options, depth: 0 }); } }
+console.log(new Money(3), { a: new Money(4), b: [new Money(5)] });
+console.info(new Pair(1), { in: new Pair(2) });
+console.log({ l: new Lines() }, new Deep());
+console.log('%s %o', new Money(1), new Money(2));
+console.log(new Proxy(new Money(3), {}), Object.assign(() => 1, { [custom]() { return 'callable'; } }));
+console.log({ get [custom]() { return () => 'from getter'; } }, { [custom]: 5 });
+console.log({ [custom](depth, options, inspect) { return options.customInspect + ' ' + inspect(new Money(7), options); } });
+console.dir(new Money(3)); console.dir(new Money(3), { customInspect: true });
+console.group(new Money(1)); console.log(new Lines()); console.groupEnd();
+console.assert(false, new Money(2)); console.table(new Money(4));
+try { console.log({ [custom]() { throw new Error('inside'); } }); } catch (e) { console.log(e.message); }
+"##,
+        r##"Money<3> 2 function 2 { a: Money<4> 1 function 2, b: [ Money<5> 0 function 2 ] }
+{ pair: 1 } { in: { pair: 2 } }
+{
+  l: one
+  two
+} Deep { a: [Object] }
+Money<1> 0 function 0 Money<2> 4 function 4
+Money<3> 2 function 2 callable
+from getter { [Symbol(nodejs.util.inspect.custom)]: 5 }
+true Money<7> 2 function 2
+Money { n: 3 }
+Money<3> 2 function 2
+Money<1> 2 function 2
+  one
+  two
+Assertion failed Money<2> 2 function 2
+┌─────────┬────────┐
+│ (index) │ Values │
+├─────────┼────────┤
+│ n       │ 4      │
+└─────────┴────────┘
+inside"##,
+    );
+}
+
+/// `%s`, `%d`, `%i`, `%f` and `%j` convert an object with the program's own
+/// `toString`, `valueOf` and `toJSON`; built-in ones count as none for `%s`.
+#[test]
+fn directives_convert_objects() {
+    check(
+        r##"
+class Text { toString() { return 'as text'; } }
+class Child extends Text {}
+class Prim { [Symbol.toPrimitive](hint) { return 'prim ' + hint; } }
+class Plain { constructor() { this.a = { b: 1 }; } }
+console.log('%s|%s|%s|%s', new Text(), new Child(), new Prim(), { toString() { return 'own'; } });
+console.log('%s|%s|%s|%s', new Plain(), Object.create(null), { a: { b: 1 } }, [1, [2, [3]]]);
+console.log('%s|%s|%s|%s', new Date(0), new Map([[1, 2]]), Promise.resolve(1), new Proxy(new Text(), {}));
+console.log('%s|%s|%s', function f(a) { return a; }, (a) => a + 1, class Q { x() {} });
+console.log('%s %s %s %s %s', 1, -0, 5n, Symbol('q'), 'text');
+console.log('%s', null, undefined);
+console.log('%d %i %f %d %i %f', '12.5', '12.5', '12.5', '', '', '');
+console.log('%d %i %f %d %i %f', true, true, true, null, null, null);
+console.log('%d %i %f %d %i %f', ' 0x1f ', ' 0x1f ', ' 0x1f ', '1e3x', '1e3x', '1e3x');
+console.log('%d %i %f %d %i', 5n, 5n, 5n, Symbol('a'), Symbol('a'));
+console.log('%d %d %i %f', { valueOf() { return 4; } }, new Text(), { toString() { return '7.5'; } }, { toString() { return '7.5z'; } });
+console.log('%d %i %f', [3], [3.5], [3.5]);
+console.log('%j %j %j', { toJSON() { return 'json'; } }, undefined, () => 1);
+console.log('%j %j', { d: new Date(0), n: -0, u: undefined, f() {} }, [undefined, NaN, 'a"b']);
+var loop = {}; loop.loop = loop; console.log('%j', loop);
+"##,
+        r##"as text|as text|prim string|own
+Plain { a: [Object] }|[Object: null prototype] {}|{ a: [Object] }|[ 1, [Array] ]
+1970-01-01T00:00:00.000Z|Map(1) { 1 => 2 }|Promise { 1 }|as text
+function f(a) { return a; }|(a) => a + 1|class Q { x() {} }
+1 -0 5n Symbol(q) text
+null undefined
+12.5 12 12.5 0 NaN NaN
+1 NaN NaN 0 NaN NaN
+31 31 0 NaN 1 1000
+5n 5n 5 NaN NaN
+4 NaN 7 7.5
+3 3 3.5
+"json" undefined undefined
+{"d":"1970-01-01T00:00:00.000Z","n":0} [null,null,"a\"b"]
+[Circular]"##,
+    );
+}
+
+/// `console.dir(value, options)` reads the options of `util.inspect`.
+#[test]
+fn console_dir_takes_options() {
+    check(
+        r##"
+var nested = { a: { b: { c: { d: 1 } } } };
+console.dir(nested); console.dir(nested, { depth: null }); console.dir(nested, { depth: 0 });
+console.dir([1, 2, 3], { maxArrayLength: 1 }); console.dir('text'); console.dir({ b: 1, a: 2 }, { sorted: true });
+console.dir(nested, null); console.dir(nested, 7); console.dir();
+console.dir({ get x() { return 1; } }, { getters: true });
+"##,
+        r##"{ a: { b: { c: [Object] } } }
+{
+  a: { b: { c: { d: 1 } } }
+}
+{ a: [Object] }
+[ 1, ... 2 more items ]
+'text'
+{ a: 2, b: 1 }
+{ a: { b: { c: [Object] } } }
+{ a: { b: { c: [Object] } } }
+undefined
+{ x: [Getter: 1] }"##,
+    );
+}
+
+/// URLs, headers, blobs, signals and the like print what they hold. They
+/// printed as an empty object, or as `[object URL]`.
+#[test]
+fn web_objects_print_their_contents() {
+    check(
+        r##"
+var shown = { url: new URL('http://u:p@a.com:81/x?q=1#h'), params: new URLSearchParams('a=1&b=2&a=3'), none: new URLSearchParams() };
+for (var name of Object.keys(shown)) { console.log(shown[name]); console.log({ v: shown[name] }); console.log([[[shown[name]]]]); }
+class MyUrl extends URL { constructor(x) { super(x); this.extra = 1; } }
+console.log({ a: { b: new MyUrl('http://a.com') } }, String(new MyUrl('http://a.com')));
+console.log(new URLSearchParams({ long: 'x'.repeat(40), longer: 'y'.repeat(40) }));
+var controller = new AbortController(); console.log(controller); controller.abort(); console.log(controller.signal, [[controller]], [[[controller]]]);
+console.log(new Blob(['ab'], { type: 'text/x' }), new TextEncoder(), new TextDecoder('utf-16le', { fatal: true }), new EventTarget());
+console.log(new Headers([['b', '1'], ['a', '2'], ['b', '3']]), { h: new Headers() });
+console.log([[new Event('x').type, [new EventTarget()]]]);
+console.log(new DataView(new ArrayBuffer(4), 1, 2)); console.log([[[new DataView(new ArrayBuffer(1))]]]);
+"##,
+        r##"URL {
+  href: 'http://u:p@a.com:81/x?q=1#h',
+  origin: 'http://a.com:81',
+  protocol: 'http:',
+  username: 'u',
+  password: 'p',
+  host: 'a.com:81',
+  hostname: 'a.com',
+  port: '81',
+  pathname: '/x',
+  search: '?q=1',
+  searchParams: URLSearchParams { 'q' => '1' },
+  hash: '#h'
+}
+{
+  v: URL {
+    href: 'http://u:p@a.com:81/x?q=1#h',
+    origin: 'http://a.com:81',
+    protocol: 'http:',
+    username: 'u',
+    password: 'p',
+    host: 'a.com:81',
+    hostname: 'a.com',
+    port: '81',
+    pathname: '/x',
+    search: '?q=1',
+    searchParams: URLSearchParams { 'q' => '1' },
+    hash: '#h'
+  }
+}
+[ [ [ URL {} ] ] ]
+URLSearchParams { 'a' => '1', 'b' => '2', 'a' => '3' }
+{ v: URLSearchParams { 'a' => '1', 'b' => '2', 'a' => '3' } }
+[ [ [ [Object] ] ] ]
+URLSearchParams {}
+{ v: URLSearchParams {} }
+[ [ [ [Object] ] ] ]
+{
+  a: {
+    b: MyUrl {
+      href: 'http://a.com/',
+      origin: 'http://a.com',
+      protocol: 'http:',
+      username: '',
+      password: '',
+      host: 'a.com',
+      hostname: 'a.com',
+      port: '',
+      pathname: '/',
+      search: '',
+      searchParams: URLSearchParams {},
+      hash: ''
+    }
+  }
+} http://a.com/
+URLSearchParams {
+  'long' => 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  'longer' => 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy' }
+AbortController { signal: AbortSignal { aborted: false } }
+AbortSignal { aborted: true } [ [ AbortController { signal: AbortSignal { aborted: true } } ] ] [ [ [ AbortController {} ] ] ]
+Blob { size: 2, type: 'text/x' } { encoding: 'utf-8' } TextDecoder { encoding: 'utf-16le', fatal: true, ignoreBOM: false } EventTarget {}
+Headers { b: '1, 3', a: '2' } { h: Headers {} }
+[ [ 'x', [ EventTarget ] ] ]
+DataView {
+  byteLength: 2,
+  byteOffset: 1,
+  buffer: ArrayBuffer { [Uint8Contents]: <00 00 00 00>, byteLength: 4 }
+}
+[ [ [ [DataView] ] ] ]"##,
+    );
+}
+
+/// The same for Fetch objects, streams, forms and files.
+#[test]
+fn fetch_and_stream_objects_print_their_state() {
+    check(
+        r##"
+console.log(new Response('x', { status: 201, statusText: 'Made', headers: { b: '2' } }));
+console.log(new Response(null, { status: 204 }).body, Response.error());
+console.log(new Request('http://a.com/', { method: 'POST', headers: { q: '1' } }));
+var response = new Response('abc'); response.body.getReader(); console.log(response.body); console.log([response]);
+console.log(new ReadableStream(), new WritableStream()); console.log(new TransformStream()); console.log([[new ReadableStream()]]);
+var form = new FormData(); console.log(form); form.append('a', '1'); console.log(form);
+form.append('a', ''); form.append('a', '3'); form.append('constructor', 'c'); console.log(form, [[form]]);
+var file = new File(['abc'], 'n.txt', { type: 'a/b', lastModified: 7 }); console.log(file); console.log([[file]], [[[file]]]);
+class Mine extends File {} console.log(new Mine(['q'], 'm', { lastModified: 1 }));
+"##,
+        r##"Response {
+  status: 201,
+  statusText: 'Made',
+  headers: Headers { b: '2', 'content-type': 'text/plain;charset=UTF-8' },
+  body: ReadableStream { locked: false, state: 'readable', supportsBYOB: true },
+  bodyUsed: false,
+  ok: true,
+  redirected: false,
+  type: 'default',
+  url: ''
+}
+null Response {
+  status: 0,
+  statusText: '',
+  headers: Headers {},
+  body: null,
+  bodyUsed: false,
+  ok: false,
+  redirected: false,
+  type: 'error',
+  url: ''
+}
+Request {
+  method: 'POST',
+  url: 'http://a.com/',
+  headers: Headers { q: '1' },
+  destination: '',
+  referrer: 'about:client',
+  referrerPolicy: '',
+  mode: 'cors',
+  credentials: 'same-origin',
+  cache: 'default',
+  redirect: 'follow',
+  integrity: '',
+  keepalive: false,
+  isReloadNavigation: false,
+  isHistoryNavigation: false,
+  signal: AbortSignal { aborted: false }
+}
+ReadableStream { locked: true, state: 'readable', supportsBYOB: true }
+[
+  Response {
+    status: 200,
+    statusText: '',
+    headers: Headers { 'content-type': 'text/plain;charset=UTF-8' },
+    body: ReadableStream { locked: true, state: 'readable', supportsBYOB: true },
+    bodyUsed: false,
+    ok: true,
+    redirected: false,
+    type: 'default',
+    url: ''
+  }
+]
+ReadableStream { locked: false, state: 'readable', supportsBYOB: false } WritableStream { locked: false, state: 'writable' }
+TransformStream {
+  readable: ReadableStream { locked: false, state: 'readable', supportsBYOB: false },
+  writable: WritableStream { locked: false, state: 'writable' },
+  backpressure: true
+}
+[
+  [
+    ReadableStream { locked: false, state: 'readable', supportsBYOB: false }
+  ]
+]
+FormData {}
+FormData { a: '1' }
+FormData { a: [ '1', '', '3' ], constructor: 'c' } [ [ FormData { a: [ '1', '', '3' ], constructor: 'c' } ] ]
+File { size: 3, type: 'a/b', name: 'n.txt', lastModified: 7 }
+[ [ File { size: 3, type: 'a/b', name: 'n.txt', lastModified: 7 } ] ] [ [ [ [File] ] ] ]
+File { size: 1, type: '', name: 'm', lastModified: 1 }"##,
+    );
+}
+
+/// A Map or Set iterator prints what is left in it, an error prints its cause,
+/// and frames that the cause repeats are left out.
+#[test]
+fn iterators_and_wrapped_errors_show_what_they_hold() {
+    check(
+        r##"
+var map = new Map([['a', 1], ['b', { c: 2 }]]), set = new Set([1, 'two']);
+console.log(map.entries(), map.keys(), map.values()); console.log(set.values(), set.entries(), new Map().keys());
+var some = map.keys(); some.next(); console.log(some, [[[some]]], [[some]]); some.next(); some.next(); console.log(some);
+console.log([1].values(), 'a'[Symbol.iterator](), 'a'.matchAll(/a/g));
+console.log(new Set(Array.from({ length: 103 }, (_, i) => i)).values());
+var stack = (name, ...frames) => [name, ...frames.map((frame) => '    at ' + frame)].join('\n');
+var inner = new TypeError('inner'); inner.stack = stack('TypeError: inner', 'one', 'a', 'b', 'c', 'd');
+var outer = new Error('outer', { cause: inner }); outer.stack = stack('Error: outer', 'two', 'a', 'b', 'c', 'd'); console.log(outer);
+var plain = new Error('plain', { cause: 'why' }); plain.stack = stack('Error: plain', 'one'); console.log(plain); console.log({ e: plain });
+var many = new AggregateError([inner, 5], 'many'); many.stack = stack('AggregateError: many', 'one'); console.log(many);
+var own = new Error('own'); own.stack = stack('Error: own', 'one'); own.code = 'E'; own.cause = 1; console.log(own);
+"##,
+        r##"[Map Entries] { [ 'a', 1 ], [ 'b', { c: 2 } ] } [Map Iterator] { 'a', 'b' } [Map Iterator] { 1, { c: 2 } }
+[Set Iterator] { 1, 'two' } [Set Entries] { [ 1, 1 ], [ 'two', 'two' ] } [Map Iterator] {  }
+[Map Iterator] { 'b' } [ [ [ [Object [Map Iterator]] ] ] ] [ [ [Map Iterator] { 'b' } ] ]
+[Map Iterator] {  }
+Object [Array Iterator] {} Object [String Iterator] {} Object [RegExp String Iterator] {}
+[Set Iterator] {
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+  16,
+  17,
+  18,
+  19,
+  20,
+  21,
+  22,
+  23,
+  24,
+  25,
+  26,
+  27,
+  28,
+  29,
+  30,
+  31,
+  32,
+  33,
+  34,
+  35,
+  36,
+  37,
+  38,
+  39,
+  40,
+  41,
+  42,
+  43,
+  44,
+  45,
+  46,
+  47,
+  48,
+  49,
+  50,
+  51,
+  52,
+  53,
+  54,
+  55,
+  56,
+  57,
+  58,
+  59,
+  60,
+  61,
+  62,
+  63,
+  64,
+  65,
+  66,
+  67,
+  68,
+  69,
+  70,
+  71,
+  72,
+  73,
+  74,
+  75,
+  76,
+  77,
+  78,
+  79,
+  80,
+  81,
+  82,
+  83,
+  84,
+  85,
+  86,
+  87,
+  88,
+  89,
+  90,
+  91,
+  92,
+  93,
+  94,
+  95,
+  96,
+  97,
+  98,
+  99,
+  ... 3 more items
+}
+Error: outer
+    at two
+    at a
+    ... 2 lines matching cause stack trace ...
+    at d {
+  [cause]: TypeError: inner
+      at one
+      at a
+      at b
+      at c
+      at d
+}
+Error: plain
+    at one {
+  [cause]: 'why'
+}
+{
+  e: Error: plain
+      at one {
+    [cause]: 'why'
+  }
+}
+AggregateError: many
+    at one {
+  [errors]: [
+    TypeError: inner
+        at one
+        at a
+        at b
+        at c
+        at d,
+    5
+  ]
+}
+Error: own
+    at one {
+  code: 'E',
+  cause: 1
+}"##,
+    );
+}
+
+/// Subclasses, `Symbol.toStringTag`, renamed functions and objects without a
+/// prototype print under the names Node gives them.
+#[test]
+fn class_names_and_tags_are_shown() {
+    check(
+        r##"
+class Tagged { get [Symbol.toStringTag]() { return 'Tag'; } }
+class Same { get [Symbol.toStringTag]() { return 'Same'; } }
+class Throws { get [Symbol.toStringTag]() { throw 1; } }
+class List extends Array {} class Dict extends Map {} class When extends Date {} class Rx extends RegExp {} class Num extends Number {}
+console.log(new Tagged(), new Same(), new Throws(), { [Symbol.toStringTag]: 'own' });
+console.log([[[new Tagged()]]], Object.create(null, { [Symbol.toStringTag]: { value: 'T' } }));
+console.log(new List(), new Dict([[1, 2]]), new When(0), new Rx('a', 'g'), new Num(3));
+console.log(Object.keys(Math), (function* () {})());
+console.log(new Number(1), new String('ab'), Object.assign(new String('ab'), { x: 1 }), Object(1n), Object(Symbol('s')), new Boolean(false));
+console.log((function () { return arguments; })(1, 'a'));
+var renamed = function a() {}; Object.defineProperty(renamed, 'name', { value: 'other' }); console.log(renamed);
+function Old() {} Object.defineProperty(Old, 'name', { value: 'New' }); console.log(new Old(), [[[new Old()]]]);
+console.log([[[Object.create(null)]]], [[[new Map()]]], [[[new Date(0)]]], [[[new (class {})()]]]);
+console.log(Object.create({}), Object.create(Object.create(null)), Object.create(Tagged.prototype));
+"##,
+        r##"Tagged [Tag] {} Same {} Throws {} { [Symbol(Symbol.toStringTag)]: 'own' }
+[ [ [ Tagged [Tag] {} ] ] ] [Object: null prototype] [T] {}
+List(0) [] Dict(1) [Map] { 1 => 2 } When 1970-01-01T00:00:00.000Z Rx /a/g [Number (Num): 3]
+[] Object [Generator] {}
+[Number: 1] [String: 'ab'] [String: 'ab'] { x: 1 } [BigInt: 1n] [Symbol: Symbol(s)] [Boolean: false]
+[Arguments] { '0': 1, '1': 'a' }
+[Function: other]
+New {} [ [ [ New {} ] ] ]
+[ [ [ [Object: null prototype] {} ] ] ] [ [ [ Map(0) {} ] ] ] [ [ [ 1970-01-01T00:00:00.000Z ] ] ] [ [ [ {} ] ] ]
+{} Object <[Object: null prototype] {}> {} Tagged [Tag] {}"##,
+    );
+}
+
+/// In a CommonJS program the console formats with the program's `util` module:
+/// its `inspect.defaultOptions` apply, and a print method is handed its
+/// `inspect`. Replacing the module's functions changes nothing, as in Node.
+#[test]
+fn the_console_uses_the_util_module_of_the_program() {
+    let source = r##"
+const util = require('util');
+const inspect = util.inspect;
+const money = { n: 1, [inspect.custom](depth, options, given) { return depth + ' ' + (given === inspect); } };
+console.log(money, util.format(money));
+inspect.defaultOptions.depth = 0;
+console.log(money, { a: { b: 1 } }, util.format({ a: { b: 1 } }), inspect({ a: { b: 1 } }));
+console.dir({ a: { b: 1 } }); console.dir({ a: { b: 1 } }, { depth: 1 });
+inspect.defaultOptions.depth = 2; inspect.defaultOptions.customInspect = false;
+console.log(money); inspect.defaultOptions.customInspect = true;
+util.inspect = util.format = () => 'replaced';
+console.log(money, { a: 1 }, util.format(1));
+"##;
+    let package = ExtensionPackage {
+        extension_id: "console-util".into(),
+        source: source.into(),
+        source_file: None,
+        module_root: None,
+        capabilities: vec!["module_load".into(), "builtin".into(), "console".into()],
+        version: "1.0.0".into(),
+        metadata: Default::default(),
+    };
+    let result = ExecutionOrchestrator::new(OrchestratorConfig {
+        parse_goal: ParseGoal::Script,
+        commonjs_entry: true,
+        ..OrchestratorConfig::default()
+    })
+    .execute(&package)
+    .unwrap_or_else(|error| panic!("{error}"));
+    let printed: Vec<_> = result
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(
+        printed,
+        [
+            "2 true 2 true",
+            "0 true { a: [Object] } { a: [Object] } { a: [Object] }",
+            "{ a: [Object] }",
+            "{ a: { b: 1 } }",
+            "{\n  n: 1,\n  [Symbol(nodejs.util.inspect.custom)]: \
+             [Function: [nodejs.util.inspect.custom]]\n}",
+            "2 true { a: 1 } replaced",
+        ]
     );
 }

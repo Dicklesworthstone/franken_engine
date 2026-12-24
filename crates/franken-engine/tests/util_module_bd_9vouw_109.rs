@@ -27,8 +27,9 @@
 //! depth, sorted (boolean or comparator), maxArrayLength, maxStringLength,
 //! breakLength, compact, showHidden, showProxy, numericSeparator, colors
 //! (including live `util.inspect.styles` / `util.inspect.colors` overrides),
-//! and getters (`true` / `'get'` / `'set'`, with IFC propagation). Console and
-//! plain util.format do not invoke custom hooks or getters. `deprecate` prints
+//! and getters (`true` / `'get'` / `'set'`, with IFC propagation). Plain
+//! util.format and the console honor custom hooks too
+//! (console_inspect_formatting.rs). `deprecate` prints
 //! no DeprecationWarning (Node writes it to stderr); `import ... from 'util'`
 //! is not covered here.
 
@@ -1135,12 +1136,14 @@ fn native_error_ifc_labels_survive_nested_callbacks_iterators_events_buffers_and
             );
         }
     }
-    // The first of the two reads the element to throw. That marks the run, not
-    // the error, so the console refuses it.
+    // An error that leaves `forEach` marks the run when the array holds
+    // protected data, whether or not the callback read the element. The error
+    // itself stays unlabelled, but the console refuses its name.
     for (callback, label, prints) in [
         ("(s) => { null[s]; }", Label::Public, true),
         ("(s) => { null[s]; }", Label::Secret, false),
-        ("() => { null.boom; }", Label::Secret, true),
+        ("() => { null.boom; }", Label::Public, true),
+        ("() => { null.boom; }", Label::Secret, false),
     ] {
         let source = format!(
             "globalThis.__inspectPayload = '__inspect_callback_payload__'; \
@@ -1149,8 +1152,8 @@ fn native_error_ifc_labels_survive_nested_callbacks_iterators_events_buffers_and
         );
         let (core, outcome) = run("printed_callback_error", &source, &label);
         if prints {
-            outcome.unwrap_or_else(|err| panic!("{callback} ({label:?}): {err}"));
-            assert_eq!(core.console_output()[0].message, "TypeError", "{callback}");
+            let outcome = outcome.unwrap_or_else(|err| panic!("{callback} ({label:?}): {err}"));
+            assert_eq!(outcome.console_output[0].message, "TypeError", "{callback}");
         } else {
             assert!(
                 matches!(&outcome, Err(InterpreterError::CapabilityDenied { capability })

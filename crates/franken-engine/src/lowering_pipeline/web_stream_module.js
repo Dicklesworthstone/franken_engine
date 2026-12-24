@@ -23,6 +23,7 @@
   const asyncIteratorKey = Symbol.asyncIterator;
   const tagKey = Symbol.toStringTag;
   const closedPromiseKey = Symbol.for('nodejs.webstream.isClosedPromise');
+  const printed = Symbol.for('nodejs.util.inspect.custom');
   const Abort = AbortController;
   const abortController = AbortController.prototype.abort;
   const controllerSignal = getDescriptor(AbortController.prototype, 'signal').get;
@@ -894,6 +895,13 @@
     then(r.closed.promise, undefined, failBranches);
     return [branch1, branch2];
   }
+  // What util.inspect and the console print, as in Node: the state of a
+  // stream, never its queued chunks, and `undefined` past the depth limit.
+  function print(name, shown, depth, options, inspect) {
+    if (depth < 0) return undefined;
+    const nested = options.depth == null ? null : options.depth - 1;
+    return name + ' ' + inspect(shown, { ...options, depth: nested });
+  }
   class ReadableStream {
     constructor(underlyingSource, queuingStrategy) {
       const source = dictionary(underlyingSource, 'underlyingSource');
@@ -930,6 +938,11 @@
         function (error) { errorReadable(s, error); });
     }
     get locked() { return get(streams, this, 'ReadableStream').reader !== undefined; }
+    [printed](depth, options, inspect) {
+      const s = get(streams, this, 'ReadableStream');
+      return print('ReadableStream', { locked: s.reader !== undefined, state: s.state,
+        supportsBYOB: s.byte }, depth, options, inspect);
+    }
     getReader(options) {
       get(streams, this, 'ReadableStream');
       const mode = dictionary(options, 'options').mode;
@@ -1534,6 +1547,11 @@
         function (error) { s.started = true; errorSink(s, error); });
     }
     get locked() { return get(sinks, this, 'WritableStream').writer !== undefined; }
+    [printed](depth, options, inspect) {
+      const s = get(sinks, this, 'WritableStream');
+      return print('WritableStream', { locked: s.writer !== undefined, state: s.state },
+        depth, options, inspect);
+    }
     getWriter() { return new WritableStreamDefaultWriter(this); }
     abort(reason) {
       try {
@@ -1678,6 +1696,11 @@
     }
     get readable() { return get(transforms, this, 'TransformStream').readable; }
     get writable() { return get(transforms, this, 'TransformStream').writable; }
+    [printed](depth, options, inspect) {
+      const t = get(transforms, this, 'TransformStream');
+      return print('TransformStream', { readable: t.readable, writable: t.writable,
+        backpressure: t.backpressure }, depth, options, inspect);
+    }
   }
   function pipe(source, destination, config) {
     const s = get(streams, source, 'ReadableStream');

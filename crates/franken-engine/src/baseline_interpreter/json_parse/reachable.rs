@@ -342,6 +342,14 @@ impl InterpreterCore {
         match value {
             Value::Object(object) => Some(ReachableNode::Object(*object)),
             Value::Promise(promise) => Some(ReachableNode::Promise(*promise)),
+            // Printing a Map or Set iterator shows the entries it has left.
+            Value::Iterator(handle) => match self.iterators.get(*handle as usize)? {
+                RuntimeIteratorState::ForOf(iterator) => iterator
+                    .collection
+                    .as_ref()
+                    .map(|cursor| ReachableNode::Object(cursor.collection)),
+                RuntimeIteratorState::ForIn(_) => None,
+            },
             Value::BuiltinFunction(builtin)
                 if builtin.kind == BuiltinFunctionKind::CallableProxy =>
             {

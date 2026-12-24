@@ -22,6 +22,7 @@
   const wellFormed = primordials.wellFormed;
   const iterator = primordials.iterator;
   const tag = primordials.tag;
+  const printed = primordials.inspectCustom;
   const blobSize = primordials.blobSize;
   const fileName = descriptor(FileClass.prototype, 'name').get;
   const fileTime = descriptor(FileClass.prototype, 'lastModified').get;
@@ -196,6 +197,25 @@
         const current = values[index];
         apply(callback, receiver, [current.value, current.name, this]);
       }
+    }
+    // What util.inspect and the console print, as in Node: one property for
+    // each name, with a list for a name that has several entries.
+    [printed](depth, options, inspect) {
+      const values = state(this);
+      const shown = {};
+      const repeated = create(null);
+      for (let index = 0; index < values.length; index++) {
+        const name = values[index].name;
+        const value = values[index].value;
+        if (!apply(own, shown, [name])) data(shown, name, value);
+        else if (apply(own, repeated, [name])) {
+          data(repeated[name], repeated[name].length, value);
+        } else {
+          data(repeated, name, [shown[name], value]);
+          data(shown, name, repeated[name]);
+        }
+      }
+      return 'FormData ' + inspect(shown, options);
     }
   };
   const names = ['append', 'delete', 'get', 'getAll', 'has', 'set', 'keys', 'values', 'entries', 'forEach'];

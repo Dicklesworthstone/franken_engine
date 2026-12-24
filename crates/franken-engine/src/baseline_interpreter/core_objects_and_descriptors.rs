@@ -469,7 +469,8 @@ impl InterpreterCore {
 
         // Node's `util.format`: strings as-is, everything else through
         // `util.inspect`, `%` directives in a leading string.
-        let message = self.console_format_arguments(module, args)?;
+        let method = cap.strip_prefix("console:").unwrap_or(cap);
+        let message = self.console_format_arguments(method, module, args)?;
 
         self.push_indented_console_output(level, message)?;
 

@@ -2566,8 +2566,9 @@ fn a_getter_that_a_built_in_runs_labels_the_copy() {
     );
 }
 
-/// Some console methods run guest code themselves: the getters of a table, the
-/// `toString` of a label. They print what it returns, so that is checked too.
+/// The console runs guest code itself: the print method of a value, its
+/// `toString` for `%s`, the getters of a table. It prints what that returns, so
+/// that is checked too.
 #[test]
 fn what_a_console_method_reads_itself_is_checked() {
     let rows = [
@@ -2602,6 +2603,79 @@ fn what_a_console_method_reads_itself_is_checked() {
         ),
         ("timeEnd", "console.timeEnd({ toString() { return S; } });"),
         ("timeLog", "console.timeLog({ toString() { return S; } });"),
+        (
+            "own print method",
+            "console.log({ [Symbol.for('nodejs.util.inspect.custom')]() { return S; } });",
+        ),
+        (
+            "own print method of a part",
+            "console.error([{ a: { [Symbol.for('nodejs.util.inspect.custom')]() { return { s: S }; } } }]);",
+        ),
+        (
+            "print method from a getter",
+            "console.log({ get [Symbol.for('nodejs.util.inspect.custom')]() { const s = S; return () => s; } });",
+        ),
+        (
+            "print method in a group",
+            "console.group({ [Symbol.for('nodejs.util.inspect.custom')]() { return S; } });",
+        ),
+        (
+            "print method in an assertion",
+            "console.assert(false, { [Symbol.for('nodejs.util.inspect.custom')]() { return S; } });",
+        ),
+        (
+            "print method in dir",
+            "console.dir({ [Symbol.for('nodejs.util.inspect.custom')]() { return S; } }, { customInspect: true });",
+        ),
+        (
+            "print method in timeLog",
+            "console.time('l'); console.timeLog('l', { [Symbol.for('nodejs.util.inspect.custom')]() { return S; } });",
+        ),
+        (
+            "getter shown by dir",
+            "console.dir({ get a() { return S; } }, { getters: true });",
+        ),
+        ("%s", "console.log('%s', { toString() { return S; } });"),
+        (
+            "%s of a primitive hint",
+            "console.log('%s', { [Symbol.toPrimitive]() { return S; } });",
+        ),
+        ("%j", "console.log('%j', { toJSON() { return S; } });"),
+        (
+            "tag from a getter",
+            "console.log(Object.create({ get [Symbol.toStringTag]() { return S; } }));",
+        ),
+        (
+            "name of a class",
+            "class A { } Object.defineProperty(A, 'name', { value: S }); console.log(new A());",
+        ),
+        (
+            "name of a function",
+            "const f = () => 1; Object.defineProperty(f, 'name', { value: S }); console.log(f);",
+        ),
+        (
+            "cause of an error",
+            "console.log(new Error('x', { cause: S }));",
+        ),
+        (
+            "iterator over a Map",
+            "console.log(new Map([['a', S]]).values());",
+        ),
+        (
+            "iterator over a Set",
+            "console.log({ i: new Set([S]).entries() });",
+        ),
+        ("URL", "console.log(new URL('http://a/' + S));"),
+        ("headers", "console.log([new Headers({ a: S })]);"),
+        (
+            "response",
+            "console.log(new Response('', { headers: { a: S } }));",
+        ),
+        (
+            "form",
+            "const f = new FormData(); f.append('a', S); console.log(f);",
+        ),
+        ("file name", "console.log(new File([], S));"),
     ];
     let mut wrong = Vec::new();
     for (name, body) in rows {
@@ -2623,6 +2697,9 @@ fn what_a_console_method_reads_itself_is_checked() {
     for body in [
         "console.table([{ get a() { return 1; } }]); console.count({ toString() { return 'n'; } });",
         "const kept = S; console.table([{ get a() { return 1; } }]); console.count('n');",
+        "const kept = S; console.log({ [Symbol.for('nodejs.util.inspect.custom')]() { return 'm'; } }); \
+         console.log('%s %j', { toString() { return 't'; } }, { toJSON() { return 1; } });",
+        "const kept = S; console.dir({ a: { b: 1 } }, { depth: 0 }); console.log(new URL('http://a/'));",
     ] {
         let run = run(body, Sink::Console, true, &random_secret(), true);
         assert_eq!(run.output.len(), 2, "{body}: {run:?}");

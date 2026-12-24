@@ -144,41 +144,73 @@ impl InterpreterCore {
             details: "Fetch stream operation requires its executing module".to_string(),
         })?;
         self.with_gc_nested_request(arguments.clone(), |core| {
-            core.source_builtin_module(module, NativeBuiltinModule::StreamWeb, None)?;
-            let carrier = core
-                .builtin_prototypes
-                .get(STREAM_FACTORY)
-                .copied()
-                .ok_or_else(|| InterpreterError::InternalError {
-                    details: "native stream factory lost its private carrier".to_string(),
-                })?;
-            let key = RuntimePropertyKey::String(JsString::from(BODY_PROTOCOL));
-            let protocol = core.heap[carrier.0 as usize]
-                .own_runtime_property_value(&key)
-                .filter(Value::is_callable)
-                .ok_or_else(|| InterpreterError::InternalError {
-                    details: "native stream factory lost its Fetch protocol".to_string(),
-                })?;
-            let retained = core.own_stored_runtime_property_label(carrier, &key);
-            core.json_observe_label(retained)?;
-            let label = core.json_parse_context_label()?;
-            core.preflight_inline_method_call_with_argument_label(
-                Some(module),
-                &protocol,
-                arguments.len(),
-                Some(&label),
-            )?;
-            let (result, label) = core.invoke_inline_method_call_with_argument_label_preflighted(
-                Some(module),
-                protocol,
-                Value::Undefined,
-                arguments,
-                Some(label),
-            )?;
-            core.json_observe_label(label)?;
-            core.observe_scoped_callback_result()?;
-            Ok(result)
+            core.call_fetch_stream_protocol(module, arguments)
         })
+    }
+
+    fn call_fetch_stream_protocol(
+        &mut self,
+        module: &Ir3Module,
+        arguments: Vec<Value>,
+    ) -> Result<Value, InterpreterError> {
+        self.source_builtin_module(module, NativeBuiltinModule::StreamWeb, None)?;
+        let carrier = self
+            .builtin_prototypes
+            .get(STREAM_FACTORY)
+            .copied()
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "native stream factory lost its private carrier".to_string(),
+            })?;
+        let key = RuntimePropertyKey::String(JsString::from(BODY_PROTOCOL));
+        let protocol = self.heap[carrier.0 as usize]
+            .own_runtime_property_value(&key)
+            .filter(Value::is_callable)
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "native stream factory lost its Fetch protocol".to_string(),
+            })?;
+        let retained = self.own_stored_runtime_property_label(carrier, &key);
+        self.json_observe_label(retained)?;
+        let label = self.json_parse_context_label()?;
+        self.preflight_inline_method_call_with_argument_label(
+            Some(module),
+            &protocol,
+            arguments.len(),
+            Some(&label),
+        )?;
+        let (result, label) = self.invoke_inline_method_call_with_argument_label_preflighted(
+            Some(module),
+            protocol,
+            Value::Undefined,
+            arguments,
+            Some(label),
+        )?;
+        self.json_observe_label(label)?;
+        self.observe_scoped_callback_result()?;
+        Ok(result)
+    }
+
+    /// Whether a Fetch object has a body and whether it was used, and the
+    /// body's stream once a program asked for it, for printing them. Without
+    /// `module` the stream is not asked. The call allows no collection: the
+    /// formatter holds values that nothing else keeps.
+    pub(in crate::baseline_interpreter) fn fetch_body_summary(
+        &mut self,
+        module: Option<&Ir3Module>,
+        id: ObjectId,
+    ) -> Result<(bool, bool, Option<ObjectId>), InterpreterError> {
+        let (body, used, stream) = self.fetch_body_parts(id)?;
+        let has_body = body.is_some();
+        let disturbed = match (stream, module) {
+            (Some(stream), Some(module)) if !used => {
+                let state = self.call_fetch_stream_protocol(
+                    module,
+                    vec![Value::str("state"), Value::Object(stream)],
+                )?;
+                matches!(state, Value::Int(state) if state & 2 != 0)
+            }
+            _ => false,
+        };
+        Ok((has_body, used || disturbed, stream))
     }
 
     fn fetch_stream_state(

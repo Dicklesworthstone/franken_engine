@@ -76,6 +76,8 @@ impl InterpreterCore {
     /// let a prior WeakMap/Reflect replacement forge the private brands.
     pub(super) fn native_binary_primordials(&mut self) -> Result<Value, InterpreterError> {
         let iterator_prototype = self.ensure_builtin_prototype(ITERATOR_PROTOTYPE)?;
+        let inspect_custom =
+            self.intern_global_symbol(JsString::from("nodejs.util.inspect.custom"))?;
         let members = [
             (
                 "apply",
@@ -195,6 +197,7 @@ impl InterpreterCore {
             ("iteratorPrototype", Value::Object(iterator_prototype)),
             ("iterator", Value::Symbol(WellKnownSymbol::Iterator.id())),
             ("tag", Value::Symbol(WellKnownSymbol::ToStringTag.id())),
+            ("inspectCustom", Value::Symbol(inspect_custom)),
         ] {
             self.json_store_parsed_property(bundle, JsString::from(name), value)?;
         }

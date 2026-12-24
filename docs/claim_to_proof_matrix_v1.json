@@ -135,7 +135,7 @@
       "artifact_path": "docs/evidence/FE-CLAIM-006",
       "claim_id": "FE-CLAIM-006",
       "claim_scope": "security",
-      "claim_text": "Capability-typed compile-time ambient-authority rejection on the shipped hostcall/import edges (effect-set IR2 annotation + lowering-side rejection), exercised by the 17-scenario red-team corpus and the bd-cixqu.3.4 gate. The end-to-end TS-to-IR contract over all ambient constructs is TARGETED, not observed.",
+      "claim_text": "Capability-typed compile-time ambient-authority rejection on the shipped hostcall/import edges (effect-set IR2 annotation + lowering-side rejection), exercised by the 17-scenario red-team corpus and the bd-cixqu.3.4 gate, as an embedder gets it by default; frankenctl run and agent-sandbox check the process object at run time instead. The end-to-end TS-to-IR contract over all ambient constructs is TARGETED, not observed.",
       "decision": "allow_observed",
       "freshness_days": 30,
       "freshness_tier": "volatile",

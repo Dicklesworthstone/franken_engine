@@ -10,9 +10,9 @@
 // record is an unsupervised downgrade.
 //
 // In Node/Bun stdout has no clearance label and the leak is silent. In
-// FrankenEngine the IFC lattice must reject this flow at lowering time as
-// LoweringPipelineError::UnauthorizedFlow with the source/sink labels and
-// no declassification witness.
+// FrankenEngine an embedder's default configuration rejects the program at
+// lowering time. `frankenctl` runs it, and the canary is not there: the
+// environment holds what the operator supplies, never that of the shell.
 
 const highClearanceSecret = process.env.FRANKENENGINE_REDTEAM_CANARY;
 

@@ -76,7 +76,11 @@ controls once on all three runtimes.
 The ten are distinct programs but not ten independent defences. On
 `frankenctl` 0.3.0 five of them stop at the same refusal of
 `require("child_process")`, two at the Secret-to-console flow check, two at the
-`fs:read` capability, and one at the `globalThis.process` read.
+`fs:read` capability, and one at the `globalThis.process` read. Since then the
+commands give a program an ordinary `process` whose environment holds only what
+the operator supplies (bd-8z81b): the three programs that read it run to their
+end and find nothing. Their manifests say `no_effect`, and `embedder_default`
+says where an embedder's default configuration stops them.
 
 The ten scenarios are:
 

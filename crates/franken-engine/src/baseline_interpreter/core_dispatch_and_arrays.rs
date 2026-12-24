@@ -10608,6 +10608,7 @@ impl InterpreterCore {
                 &RuntimePropertyKey::String(JsString::from("value")),
                 value_label,
             )?;
+            self.join_object_mutation_label(result_id, value_label)?;
         }
         self.set_object_property(result_id, "done".to_string(), Value::Bool(done))?;
         Ok(result_id)
@@ -12170,6 +12171,27 @@ impl InterpreterCore {
         let yielded = std::mem::replace(&mut self.generator_yielded, false);
         let yielded_resume_dst = self.generator_resume_dst.take();
         let yielded_label = std::mem::replace(&mut self.generator_result_label, Label::Public);
+        // A step makes a new result object, whose `value` has the label of the
+        // value. The reference says no more than where the body ran. Only
+        // yield* hands on an object of its delegate, and an async generator
+        // settles its request with the value itself.
+        let result_reference_label = if async_generator.is_some()
+            || self.generator_delegation.is_some()
+            || !result
+                .as_ref()
+                .is_ok_and(|step| step.label != Label::Public)
+        {
+            None
+        } else {
+            let context = self
+                .active_execution_context_label()
+                .cloned()
+                .unwrap_or(Label::Public);
+            Some(match self.active_generated_artifact_source_label() {
+                Some(source) => self.join_owned_label_with_temporary_budget(context, &source)?,
+                None => context,
+            })
+        };
         let mut activation = self.take_generator_execution();
         activation.contained_codegen_grant = contained_codegen_grant;
         let escaped_exception =
@@ -12207,7 +12229,10 @@ impl InterpreterCore {
                     completion_drift,
                     "generator yield transfer drifted from the full walk (bd-j9r60)"
                 );
-                Ok((yielded_value.value, yielded_label))
+                Ok((
+                    yielded_value.value,
+                    result_reference_label.unwrap_or(yielded_label),
+                ))
             }
             Ok(return_value) => {
                 let generator = &mut self.generators[generator_index];
@@ -12228,7 +12253,7 @@ impl InterpreterCore {
                         &return_value.label,
                         true,
                     )?,
-                    return_value.label,
+                    result_reference_label.unwrap_or(return_value.label),
                 ))
             }
             Err(InterpreterError::Halted) => {

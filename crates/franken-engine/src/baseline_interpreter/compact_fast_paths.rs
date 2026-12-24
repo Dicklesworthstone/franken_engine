@@ -11301,6 +11301,7 @@ impl InterpreterCore {
                 } else {
                     Value::Undefined
                 };
+                let observed = self.pending_hostcall_result_label.clone();
                 let (outcome, label) =
                     self.with_gc_nested_request(vec![Value::Object(result)], |core| {
                         core.invoke_labeled_array_callback(
@@ -11312,6 +11313,14 @@ impl InterpreterCore {
                             id,
                         )
                     })?;
+                if !filtering && label != Label::Public {
+                    // The slot below gets this label. The new array itself
+                    // says no more than before the call.
+                    let before = observed.as_ref().unwrap_or(&Label::Public);
+                    if self.pending_hostcall_result_label.as_ref() == Some(before.max(&label)) {
+                        self.replace_pending_hostcall_result_label(observed)?;
+                    }
+                }
                 (saved, outcome, label)
             };
             let packed = if filtering {

@@ -8612,9 +8612,9 @@ impl InterpreterCore {
                     .unwrap_or(Value::Undefined))
             }
             "builtin:DestructureIteratorDone" => {
-                // The second operand is the just-observed step value. It is
-                // not inspected, but carries the step's callback/done-getter
-                // provenance into the branch through the JoinInputs contract.
+                // The second operand is the value of the step. It says
+                // nothing about whether the iteration goes on: what decided
+                // that has counted for the run in the step itself.
                 if args.count != 2 {
                     return Err(InterpreterError::TypeError {
                         expected: "iterator and observed step".to_string(),

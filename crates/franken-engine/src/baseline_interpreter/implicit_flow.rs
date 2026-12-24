@@ -501,6 +501,7 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:ReflectIsExtensible"
             | "builtin:ReflectOwnKeys"
             | "builtin:RequireObjectCoercible"
+            | "builtin:StrictDeleteResult"
             | "builtin:ToPropertyKey"
             | "builtin:DestructureIteratorInit"
             | "builtin:DestructureIteratorNext"
@@ -590,6 +591,17 @@ fn constructed_error_data(constructor: &Value) -> Option<std::ops::Range<u32>> {
         }
         _ => None,
     }
+}
+
+/// Whether the operation `tag` is work of the engine itself, whose result and
+/// whose changes keep the labels of its operands. No data leaves the program
+/// there: the sinks that follow decide.
+pub(super) fn stays_in_the_program(tag: &str) -> bool {
+    tag.starts_with("builtin:")
+        && !matches!(
+            hostcall_use(tag),
+            BuiltinUse::Checked | BuiltinUse::Launches | BuiltinUse::EndsRequest | BuiltinUse::Acts
+        )
 }
 
 fn hostcall_use(tag: &str) -> BuiltinUse {
@@ -2011,6 +2023,20 @@ impl InterpreterCore {
         result: &Value,
         observed: &Label,
     ) -> Result<Option<Label>, InterpreterError> {
+        // Whether a pattern's iterator has ended, not the value next to it. How
+        // much a collection holds has the same label as what it holds.
+        if matches!(result, Value::Bool(_)) && tag == "builtin:DestructureIteratorDone" {
+            let mut label = self.higher_registers(None, [Some(args.start)])?;
+            if let Value::Iterator(handle) = self.read_reg_ref(args.start)?
+                && let Some(RuntimeIteratorState::ForOf(state)) =
+                    self.iterators.get(*handle as usize)
+                && let Some(walked) = &state.collection
+                && let Some(held) = self.object_mutation_labels.get(&walked.collection)
+            {
+                label = higher(label, held);
+            }
+            return Ok(Some(label.cloned().unwrap_or(Label::Public)));
+        }
         if !self.may_label_object(result, observed) {
             return Ok(None);
         }

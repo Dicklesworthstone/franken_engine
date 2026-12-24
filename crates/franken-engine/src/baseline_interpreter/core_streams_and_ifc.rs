@@ -8242,9 +8242,10 @@ impl InterpreterCore {
         };
         let heap_index = array_id.0 as usize;
         let actual_array_register = self.register_base + array as usize;
-        // What a plain array holds labels the elements read from it, as in
-        // `map`. How many there are is not labelled. In any other iterable it
-        // can decide that too, so it labels the spread array itself.
+        // Each element of a plain array keeps its own label, as in `map`.
+        // What another iterable or an array with its own iterator holds can
+        // decide which values come and how many, so it labels the spread
+        // array itself.
         let source_contents = match &iterable_value {
             Value::Object(id)
                 if *id != array_id
@@ -8448,10 +8449,10 @@ impl InterpreterCore {
                             self.append_spread_array_element(array_id, &mut next_index, value)?;
                             if elements_labelled {
                                 let own = self.array_element_label(iterable_id, index as usize);
-                                let label = [source_contents.as_ref(), read.as_ref()]
-                                    .into_iter()
-                                    .flatten()
-                                    .fold(own, |label, part| label.join(part));
+                                let label = match &read {
+                                    Some(read) => own.join(read),
+                                    None => own,
+                                };
                                 if label != Label::Public {
                                     let key = RuntimePropertyKey::String(JsString::from(
                                         target_index.to_string(),

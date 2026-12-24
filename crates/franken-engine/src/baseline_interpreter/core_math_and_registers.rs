@@ -12808,15 +12808,21 @@ impl InterpreterCore {
                     self.join_object_mutation_label(object_id, &input_label)?;
                 }
                 let iterable = self.arg_or_undefined(args, 0)?;
-                if !matches!(iterable, Value::Undefined | Value::Null) {
-                    match self.collection_seed_adder(module, object_id, "Map")? {
-                        None => self.seed_map_entries_from_iterable(
-                            module, object_id, entries_id, iterable,
-                        )?,
-                        Some(adder) => self
-                            .seed_collection_with_adder(module, object_id, adder, true, iterable)?,
-                    }
-                }
+                let seeded = if matches!(iterable, Value::Undefined | Value::Null) {
+                    Ok(())
+                } else {
+                    self.collection_seed_adder(module, object_id, "Map")
+                        .and_then(|adder| match adder {
+                            None => self.seed_map_entries_from_iterable(
+                                module, object_id, entries_id, iterable,
+                            ),
+                            Some(adder) => self.seed_collection_with_adder(
+                                module, object_id, adder, true, iterable,
+                            ),
+                        })
+                };
+                self.raise_for_subclass_seed()?;
+                seeded?;
                 if let Some(label) = self.pending_hostcall_result_label.clone()
                     && label != Label::Public
                 {
@@ -12838,16 +12844,21 @@ impl InterpreterCore {
                     self.join_object_mutation_label(object_id, &input_label)?;
                 }
                 let iterable = self.arg_or_undefined(args, 0)?;
-                if !matches!(iterable, Value::Undefined | Value::Null) {
-                    match self.collection_seed_adder(module, object_id, "Set")? {
-                        None => self.seed_set_values_from_iterable(
-                            module, object_id, values_id, iterable,
-                        )?,
-                        Some(adder) => self.seed_collection_with_adder(
-                            module, object_id, adder, false, iterable,
-                        )?,
-                    }
-                }
+                let seeded = if matches!(iterable, Value::Undefined | Value::Null) {
+                    Ok(())
+                } else {
+                    self.collection_seed_adder(module, object_id, "Set")
+                        .and_then(|adder| match adder {
+                            None => self.seed_set_values_from_iterable(
+                                module, object_id, values_id, iterable,
+                            ),
+                            Some(adder) => self.seed_collection_with_adder(
+                                module, object_id, adder, false, iterable,
+                            ),
+                        })
+                };
+                self.raise_for_subclass_seed()?;
+                seeded?;
                 if let Some(label) = self.pending_hostcall_result_label.clone()
                     && label != Label::Public
                 {
@@ -12860,6 +12871,16 @@ impl InterpreterCore {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The subclass holds its collection as `this`, and a getter for the adder
+    /// has it even earlier. No label of a reference says what decided how many
+    /// members it got, so that counts for the run.
+    fn raise_for_subclass_seed(&mut self) -> Result<(), InterpreterError> {
+        match self.pending_hostcall_result_label.clone() {
+            Some(label) => self.raise_run_label(&label),
+            None => Ok(()),
+        }
     }
 
     /// The `message` argument of an Error constructor: `None` when absent or

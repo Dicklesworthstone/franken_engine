@@ -2095,6 +2095,175 @@ fn a_list_of_arguments_labels_each_entry() {
     );
 }
 
+/// Taking a list apart gives every element its own label. That a pattern, a
+/// loop or a spread reads an element says nothing about it; only what decides
+/// where the list ends counts for the run.
+#[test]
+fn a_list_taken_apart_keeps_the_label_of_each_element() {
+    assert_still_sends(&[
+        "function* g() { yield S; yield 7; } let n = 0; for (const v of g()) n++; if (n === 2)",
+        "function* g() { yield S; yield 7; } let w; for (const v of g()) w = v; if (w === 7)",
+        "function* g() { yield S; yield 7; } const it = g(); it.next(); if (it.next().done === false)",
+        "function* g() { yield S; yield 7; } [...g()];",
+        "function* g() { yield S; yield 7; } const it = g(); it.next(); if (it.next().value === 7)",
+        "function* g() { yield S; yield 7; } const [a, b] = g(); if (b === 7)",
+        "function* g() { yield 1; return S; } for (const v of g()) {}",
+        "const o = { [Symbol.iterator]() { let n = 0; return { next() { n++; return n < 3 ? { done: false, value: n === 1 ? S : 7 } : { done: true } } }; } }; for (const v of o) {}",
+        "const o = { [Symbol.iterator]() { let n = 0; return { next() { n++; return n < 3 ? { done: false, value: n === 1 ? S : 7 } : { done: true } } }; } }; [...o];",
+        "if ([S, 7].map((v) => v).length === 2)",
+        "if ([S, 7].map((v) => v)[1] === 7)",
+        "if ([S, 7].map((v, k) => k)[1] === 1)",
+        "const l = [S, 7].map((v, k) => ({ v, k })); if (l[1].v === 7)",
+        "const l = [{ a: 1, s: S }, { a: 2, s: 7 }].map((r) => r.s); if (l[1] === 7)",
+        "if ([S, 7].map((v) => v).slice(1).join() === '7')",
+        "const l = [S, 7].map((v, k) => (k ? v : 0)); if (l[1] === 7)",
+        "for (const [k, v] of [S, 7].entries()) { if (k === 1 && v === 7) break; }",
+        "const [[k, v], [l, w]] = [S, 7].entries(); if (l === 1 && w === 7)",
+        "const l = [...[S, 7].entries()]; if (l[1][1] === 7)",
+        "const p = [['a', S], ['b', 7]]; for (const [k, v] of p) { if (k === 'b' && v === 7) break; }",
+        "const p = [['a', S], ['b', 7]]; for (const [k, v] of p) { if (k === 'b') break; }",
+        "const { a: [x, y], b } = { a: [S, 7], b: 8 }; if (y + b === 15)",
+        "const f = ([a, b], { c }) => { if (b + c === 15) return 1; }; f([S, 7], { c: 8, d: S });",
+        "let a = S, b = 7; [a, b] = [b, a]; if (a === 7)",
+        "const [a = 1, b = 2] = [S, undefined]; if (b === 2)",
+        "const [a, b] = [S, 7]; if (b === 7)",
+        "const [a, ...r] = [S, 7]; if (r[0] === 7)",
+        "const l = [...[S, 7]]; if (l[1] === 7)",
+        "const l = [...[S], ...[7]]; if (l[1] === 7)",
+        "const f = (a, b) => b; if (f(...[S, 7]) === 7)",
+        "class C { constructor(a, b) { this.b = b; } } if (new C(...[S, 7]).b === 7)",
+    ]);
+    let copied = [
+        ("swap", "send((() => { let a = S, b = 7; [a, b] = [b, a]; return b; })());"),
+        ("destructured", "send((() => { const [a, b] = [7, S]; return b; })());"),
+        ("destructured rest", "send((() => { const [a, ...r] = [7, 8, S]; return r[1]; })());"),
+        ("default", "send((() => { const [a = S] = []; return a; })());"),
+        ("pairs loop", "send((() => { for (const [k, v] of [['a', S]]) return v; })());"),
+        ("entries loop", "send((() => { for (const [k, v] of [S].entries()) return v; })());"),
+        ("entries, spread", "send([...[S].entries()][0][1]);"),
+        ("entries, next", "send([S].entries().next().value[1]);"),
+        ("entries of a getter", "send((() => { const l = [1]; Object.defineProperty(l, 0, { get() { return S; } }); for (const [k, v] of l.entries()) return v; })());"),
+        ("Map loop", "send((() => { const m = new Map(); m.set('a', S); for (const [k, v] of m) return v; })());"),
+        ("Map loop, key", "send((() => { const m = new Map([[S, 1]]); for (const [k] of m) return k; })());"),
+        ("Set loop", "send((() => { for (const v of new Set([S])) return v; })());"),
+        ("generator loop", "send((() => { function* g() { yield S; } for (const v of g()) return v; })());"),
+        ("generator, destructured", "send((() => { function* g() { yield S; } const [a] = g(); return a; })());"),
+        ("generator, spread", "send((() => { function* g() { yield S; } return [...g()][0]; })());"),
+        ("generator, next", "send((() => { function* g() { yield S; } return g().next().value; })());"),
+        ("generator, values of the result", "send((() => { function* g() { yield S; } return Object.values(g().next())[0]; })());"),
+        ("generator, JSON of the result", "send((() => { function* g() { yield S; } return JSON.stringify(g().next()); })());"),
+        ("generator, returned", "send((() => { function* g() { return S; } return g().next().value; })());"),
+        ("generator, return()", "send((() => { function* g() { yield 1; } const it = g(); it.next(); return it.return(S).value; })());"),
+        ("generator, sent in", "send((() => { function* g() { const v = yield 1; yield v; } const it = g(); it.next(); return it.next(S).value; })());"),
+        ("generator, yield*", "send((() => { function* g() { yield* [S]; } for (const v of g()) return v; })());"),
+        ("generator, value of yield*", "send((() => { function* h() { return S; } function* g() { yield yield* h(); } return g().next().value; })());"),
+        ("generator, thrown", "send((() => { function* g() { throw S; } try { g().next(); } catch (e) { return e; } })());"),
+        ("generator, helper", "send((() => { function* g() { yield S; } return g().map((v) => v).next().value; })());"),
+        ("map", "send([7, S].map((v) => v)[1]);"),
+        ("map, first", "send([S, 7].map((v) => v)[0]);"),
+        ("map, made", "send([1].map(() => S)[0]);"),
+        ("map, JSON", "send(JSON.stringify([S, 7].map((v) => v)));"),
+        ("map, then join", "send([7, S].map((v) => v).join());"),
+        ("map, twice", "send([S, 7].map((v) => v).map((v) => v)[0]);"),
+        ("map, closure", "send((() => { let k; [S].map((v) => { k = v; return 1; }); return k; })());"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("array-like loop", "for (const v of [].values.call({ get length() { return b; }, 0: 5 })) emit(i);"),
+        ("array-like loop, stored length", "for (const v of [].values.call({ length: b, 0: 5 })) emit(i);"),
+        ("array-like loop, keys", "for (const v of [].keys.call({ length: b, 0: 5 })) emit(i);"),
+        ("array-like, destructured", "const [a] = [].values.call({ get length() { return b; }, 0: 5 }); if (a === 5) emit(i);"),
+        ("array-like, destructured default", "const [a = (emit(i), 1)] = [].values.call({ length: 1 - b, 0: 5 });"),
+        ("array-like, stored, default", "let n = 0; const [a = (n = 1)] = [].values.call({ length: 1 - b, 0: 5 }); if (n) emit(i);"),
+        ("array-like, elided, closed", "let n = 0; const it = [].values.call({ length: 1 + b, 0: 5, 1: 5 }); const [, ] = it; if (!it.next().done) emit(i);"),
+        ("array-like, rest", "const [...r] = [].values.call({ length: b, 0: 5 }); if (r.length) emit(i);"),
+        ("array-like, spread", "if ([...[].values.call({ length: b, 0: 5 })].length) emit(i);"),
+        ("array-like, Array.from", "if (Array.from([].values.call({ length: b, 0: 5 })).length) emit(i);"),
+        ("destructured count", "const l = [1]; if (b) l.push(2); const [x, y = (emit(i), 3)] = l;"),
+        ("destructured default", "const [x = (emit(i), 3)] = [[1], [undefined]][b];"),
+        ("destructured default, value", "let n = 0; const [x = (n = 1)] = [b ? undefined : 1]; if (n) emit(i);"),
+        ("own done", "let n = 0; const o = { [Symbol.iterator]() { return { next() { return { done: b === 1, value: 1 }; } }; } }; const [x = (n = 1)] = o; if (n) emit(i);"),
+        ("own done, getter", "let n = 0; const o = { [Symbol.iterator]() { return { next() { return { get done() { return b === 1; }, value: 1 }; } }; } }; const [x = (n = 1)] = o; if (n) emit(i);"),
+        ("own done, close", "let n = 0; const o = { [Symbol.iterator]() { return { next() { return { done: b === 1, value: 1 }; }, return() { n = 1; return {}; } }; } }; const [x] = o; if (!n) emit(i);"),
+        ("own result", "let n = 0; const o = { [Symbol.iterator]() { return { next() { return [{ done: false, value: 1 }, { done: true }][b]; } }; } }; const [x = (n = 1)] = o; if (n) emit(i);"),
+        ("own result, loop", "let n = 0; const o = { [Symbol.iterator]() { return { next() { n++; return [{ done: n > 1, value: 1 }, { done: n > 2, value: 1 }][b]; } }; } }; let m = 0; for (const v of o) m++; if (m === 2) emit(i);"),
+        ("own result, spread", "let n = 0; const o = { [Symbol.iterator]() { return { next() { n++; return [{ done: n > 1, value: 1 }, { done: n > 2, value: 1 }][b]; } }; } }; if ([...o].length === 2) emit(i);"),
+        ("own value", "const o = { [Symbol.iterator]() { return { next() { return { done: false, value: b }; } }; } }; const [x] = o; if (x) emit(i);"),
+        ("own next chosen", "let n = 0; const o = { [Symbol.iterator]() { return { next: [() => ({ done: false, value: 1 }), () => ({ done: true })][b] }; } }; const [x = (n = 1)] = o; if (n) emit(i);"),
+        ("entries of a list", "const l = [1]; if (b) l.push(2); let n = 0; for (const [k] of l.entries()) n++; if (n === 2) emit(i);"),
+        ("entries, value", "for (const [k, v] of [b].entries()) { if (v) emit(i); }"),
+        ("entries, destructured", "const [[k, v]] = [b].entries(); if (v) emit(i);"),
+        ("entries of an array-like", "let n = 0; for (const [k] of [].entries.call({ length: b, 0: 5 })) n++; if (n) emit(i);"),
+        ("size of a buffer", "const a = new ArrayBuffer(1, { maxByteLength: 4 }); a.resize(1 + b); let n = 0; const [x, y = (n = 1)] = new Uint8Array(a); if (!n) emit(i);"),
+        ("size of a buffer, loop", "const a = new ArrayBuffer(1, { maxByteLength: 4 }); a.resize(1 + b); let n = 0; for (const v of new Uint8Array(a)) n++; if (n === 2) emit(i);"),
+        ("typed array made with a size", "let n = 0; const [x, y = (n = 1)] = new Uint8Array(1 + b); if (!n) emit(i);"),
+        ("exposed Set", "let k; class T extends Set { get add() { k = this; return super.add; } } new T([b, 0]); let n = 0; const [x, y = (n = 1)] = k; if (n) emit(i);"),
+        ("exposed Set, loop", "let k; class T extends Set { get add() { k = this; return super.add; } } new T([b, 0]); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("exposed Map", "let k; class T extends Map { get set() { k = this; return super.set; } } new T([[b, 1], [0, 1]]); let n = 0; const [x, y = (n = 1)] = k; if (n) emit(i);"),
+        ("exposed Map, key", "let k; class T extends Map { get set() { k = this; return super.set; } } new T([[b, 1]]); for (const [c] of k) if (c) emit(i);"),
+        ("map, values", "const l = [b].map((v) => v); if (l[0]) emit(i);"),
+        ("map, chosen source", "const l = [[1], [2]][b].map((v) => v); if (l[0] === 2) emit(i);"),
+        ("map, chosen function", "const l = [1].map([(v) => v, (v) => v + 1][b]); if (l[0] === 2) emit(i);"),
+        ("map, callback changes the list", "const s = [1, 2]; const l = s.map((v, k) => { if (k === 0 && b) s[1] = 9; return v; }); if (l[1] === 9) emit(i);"),
+        ("map, callback deletes", "const s = [1, 2]; const l = s.map((v, k) => { if (k === 0) s.length = 1 + b; return v; }); if (1 in l) emit(i);"),
+        ("map, species", "const s = [1]; s.constructor = { [Symbol.species]: [Array, function () { return { x: 1 }; }][b] }; if (s.map((v) => v).x === 1) emit(i);"),
+        ("yield* of a list", "function* g() { yield* [[1], [1, 2]][b]; } let n = 0; for (const v of g()) n++; if (n === 2) emit(i);"),
+        ("yield* own done", "function* g() { yield* { [Symbol.iterator]() { let c = 0; return { next() { c++; return { done: c > 1 + b, value: 1 }; } }; } }; } let n = 0; for (const v of g()) n++; if (n === 2) emit(i);"),
+        ("yield* own result", "function* g() { yield* { [Symbol.iterator]() { let c = 0; return { next() { c++; return [{ done: c > 1, value: 1 }, { done: c > 2, value: 1 }][b]; } }; } }; } let n = 0; for (const v of g()) n++; if (n === 2) emit(i);"),
+        ("generator in protected context", "function* g(v) { yield v; } const it = Reflect.apply(g, null, [b]); const r = it.next(); if (r.value) emit(i);"),
+        ("Set", "let n = 0; const [x, y = (n = 1)] = new Set([b, 0]); if (n) emit(i);"),
+        ("Map", "let n = 0; const [x, y = (n = 1)] = new Map([[b, 1], [0, 1]]); if (n) emit(i);"),
+        ("generator", "let n = 0; function* g() { if (b) yield 1; } const [x = (n = 1)] = g(); if (!n) emit(i);"),
+        ("Proxy of a list", "let n = 0; const [x, y = (n = 1)] = new Proxy([1], { get(t, k) { return k === 'length' ? 1 + b : k === '1' ? 5 : Reflect.get(t, k); } }); if (!n) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// A subclass of Set or Map holds the collection by a reference of its own
+/// while the constructor of its parent fills it.
+#[test]
+fn a_collection_seen_while_it_is_built_does_not_tell_its_size() {
+    let steered = [
+        ("seen", "let k; class T extends Set { get add() { k = this; return super.add; } } new T([b, 0]); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("seen, size", "let k; class T extends Set { get add() { k = this; return super.add; } } new T([b, 0]); if (k.size === 2) emit(i);"),
+        ("seen, spread", "let k; class T extends Set { get add() { k = this; return super.add; } } new T([b, 0]); if ([...k].length === 2) emit(i);"),
+        ("seen, Array.from", "let k; class T extends Set { get add() { k = this; return super.add; } } new T([b, 0]); if (Array.from(k).length === 2) emit(i);"),
+        ("seen, empty", "let k; class T extends Set { get add() { k = this; return super.add; } } new T(b ? [] : [1]); let n = 0; for (const v of k) n++; if (!n) emit(i);"),
+        ("seen, length", "let k; class T extends Set { get add() { k = this; return super.add; } } const l = [1]; if (b) l.push(2); new T(l); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("seen, ends", "let k; class T extends Set { get add() { k = this; return super.add; } } new T((function* () { yield 1; if (b) yield 2; })()); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("seen, fails", "let k; class T extends Set { get add() { k = this; return super.add; } } try { new T({ [Symbol.iterator]() { let c = 0; return { next() { c++; if (c > 1 + b) throw 1; return { done: false, value: c }; } }; } }); } catch {} let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("seen, later loop", "let k; class T extends Set { get add() { k = this; return super.add; } } new T([b, 0]); const it = k.values(); it.next(); if (!it.next().done) emit(i);"),
+        ("own", "let k; class T extends Set { constructor(v) { super(v); k = this; } } new T([b, 0]); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("own, empty", "let k; class T extends Set { constructor(v) { super(v); k = this; } } new T(b ? [] : [1]); let n = 0; for (const v of k) n++; if (!n) emit(i);"),
+        ("overridden", "let k; class T extends Set { add(v) { k = this; return super.add(1); } } new T(b ? [] : [1]); if (!k) emit(i);"),
+        ("overridden, count", "let n = 0; class T extends Set { add(v) { n++; return this; } } new T(b ? [1, 2] : [1]); if (n === 2) emit(i);"),
+        ("patched prototype", "let k; const add = Set.prototype.add; Object.defineProperty(Set.prototype, 'add', { configurable: true, get() { k = this; return add; } }); new Set([b, 0]); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("Map seen", "let k; class T extends Map { get set() { k = this; return super.set; } } new T([[b, 1], [0, 1]]); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("cloned", "const o = structuredClone({ k: new Set([b, 0]) }); const k = o.k; let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("in an object", "const o = { k: new Set([b, 0]) }; const k = o.k; let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("union", "const k = new Set([0]).union(new Set([b])); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("delete", "const k = new Set([0, 1, 2]); if (k.delete(b * 5)) {} let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("add", "const k = new Set([0]); k.add(b); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// The text of a new error labels its `message` and `stack`. The error itself
 /// is one whatever the text is. Whether it has a message or a cause at all
 /// is another matter.

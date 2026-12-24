@@ -2977,17 +2977,43 @@ impl InterpreterCore {
         module: &Ir3Module,
         result: &Value,
     ) -> Result<bool, InterpreterError> {
-        // `done` decides whether the loop goes on, and no result records
-        // that. Take its own label apart from what was observed before.
+        let done = self.observe_end_of_iteration(|core| {
+            core.iterator_result_property(module, result, "done")
+        })?;
+        Ok(done.is_truthy())
+    }
+
+    /// Read what decides whether an iteration goes on. No result records
+    /// that, so its own label, apart from what was observed before, counts
+    /// for the run.
+    fn observe_end_of_iteration<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
+    ) -> Result<T, InterpreterError> {
         let before = self.take_pending_hostcall_result_label();
-        let done = self.iterator_result_property(module, result, "done");
+        let outcome = read(self);
         let observed = self.take_pending_hostcall_result_label();
         if let Some(label) = &observed {
             self.raise_run_label(label)?;
         }
         self.join_into_pending_hostcall_result_label(before)?;
         self.join_into_pending_hostcall_result_label(observed)?;
-        Ok(done?.is_truthy())
+        outcome
+    }
+
+    /// The pair an array's `entries()` iterator makes for one step. `label`
+    /// belongs to the element. Its index says only how many steps there were.
+    fn alloc_entry_pair(
+        &mut self,
+        key: Value,
+        value: Value,
+        label: Option<Label>,
+    ) -> Result<Value, InterpreterError> {
+        let pair = self.alloc_array_from_values(&[key, value])?;
+        if let Some(label) = label {
+            self.label_argument_list(pair, &[Label::Public, label])?;
+        }
+        Ok(Value::Object(pair))
     }
 
     pub(super) fn iterator_result_value(
@@ -3180,11 +3206,15 @@ impl InterpreterCore {
 
         let (receiver, next_method) = match step {
             ForOfStep::Done => {
-                if let Some(buffer_id) = done_typed_array_buffer
-                    && let Some(label) = self.binary_storage_label_ref(buffer_id).cloned()
-                    && label != Label::Public
-                {
-                    self.join_into_pending_hostcall_result_label(Some(label))?;
+                if let Some(buffer_id) = done_typed_array_buffer {
+                    if let Some(size) = self.binary_size_label_ref(buffer_id).cloned() {
+                        self.raise_run_label(&size)?;
+                    }
+                    if let Some(label) = self.binary_storage_label_ref(buffer_id).cloned()
+                        && label != Label::Public
+                    {
+                        self.join_into_pending_hostcall_result_label(Some(label))?;
+                    }
                 }
                 self.record_iteration_next_result_impl(trace_index, None, false, read_value);
                 return Ok(None);
@@ -3222,15 +3252,17 @@ impl InterpreterCore {
                     Self::reject_out_of_bounds_typed_array(&view, "next")?;
                     view.length
                 } else {
-                    let length = self.iterator_protocol_value_property(
-                        module,
-                        receiver.clone(),
-                        &RuntimePropertyKey::String(JsString::from("length")),
-                    )?;
                     // LengthOfArrayLike performs ToPrimitive(number) before
                     // ToLength. A throwing or reentrant conversion does not
                     // advance this invocation's captured index.
-                    let length = self.coerce_runtime_primitive(module, length, false)?;
+                    let length = self.observe_end_of_iteration(|core| {
+                        let length = core.iterator_protocol_value_property(
+                            module,
+                            receiver.clone(),
+                            &RuntimePropertyKey::String(JsString::from("length")),
+                        )?;
+                        core.coerce_runtime_primitive(module, length, false)
+                    })?;
                     if matches!(length, Value::BigInt(_) | Value::Symbol(_)) {
                         return Err(InterpreterError::TypeError {
                             expected: "number-compatible array-like length".to_string(),
@@ -3268,19 +3300,23 @@ impl InterpreterCore {
                             message: "array iterator index exceeds the integer range".to_string(),
                         })?,
                     );
+                let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
                 let value = match iterator.kind {
                     RuntimeTypedArrayIteratorKind::Keys => index_value,
-                    RuntimeTypedArrayIteratorKind::Values
-                    | RuntimeTypedArrayIteratorKind::Entries => {
-                        let element = self.iterator_protocol_value_property(
-                            module,
-                            receiver,
-                            &RuntimePropertyKey::String(JsString::from(index.to_string())),
-                        )?;
-                        if iterator.kind == RuntimeTypedArrayIteratorKind::Entries {
-                            Value::Object(self.alloc_array_from_values(&[index_value, element])?)
-                        } else {
-                            element
+                    RuntimeTypedArrayIteratorKind::Values => {
+                        self.iterator_protocol_value_property(module, receiver, &key)?
+                    }
+                    RuntimeTypedArrayIteratorKind::Entries => {
+                        let before = self.take_pending_hostcall_result_label();
+                        let element = self.iterator_protocol_value_property(module, receiver, &key);
+                        let observed = self.take_pending_hostcall_result_label();
+                        self.join_into_pending_hostcall_result_label(before)?;
+                        match element {
+                            Ok(element) => self.alloc_entry_pair(index_value, element, observed)?,
+                            Err(error) => {
+                                self.join_into_pending_hostcall_result_label(observed)?;
+                                return Err(error);
+                            }
                         }
                     }
                 };

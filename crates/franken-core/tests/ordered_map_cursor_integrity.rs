@@ -43,6 +43,20 @@ fn compact_ranks_survive_deletion_reinsertion_and_replacement() {
 }
 
 #[test]
+fn cursor_follows_front_deletions_across_both_compaction_thresholds() {
+    let mut map: OrderedStringMap<usize> = (0..96)
+        .map(|index| (format!("key-{index}"), index))
+        .collect();
+    for index in 0..49 {
+        assert_eq!(map.remove(&format!("key-{index}")), Some(index));
+        if index >= 46 {
+            assert_ranks(&map);
+            assert_eq!(map.insertion_key_at(0), Some(&format!("key-{}", index + 1)));
+        }
+    }
+}
+
+#[test]
 fn cursor_ranks_exclude_numeric_and_exact_only_properties() {
     let lone = JsString::from_code_units(&[0xd800]);
     let mut map = OrderedStringMap::new();

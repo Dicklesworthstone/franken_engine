@@ -1981,15 +1981,28 @@ impl<V> OrderedStringMap<V> {
         match &self.by_key {
             KeyedValues::Small(entries) => entries.get(position).map(|(key, _)| key.as_string()),
             KeyedValues::Large(large) => {
-                let tombstones = self
-                    .sidecars()
-                    .map(|sidecars| &sidecars.named_string_tombstones);
-                let Some(tombstones) = tombstones.filter(|deleted| !deleted.is_empty()) else {
-                    return large.string_insertion_order.get(position);
+                if large.slots_in_creation_order && large.keys.len() == large.live_len {
+                    return large.keys.get(position)?.as_ref();
+                }
+                let order = &large.string_insertion_order;
+                let physical = match self.sidecars() {
+                    Some(sidecars) => sidecars
+                        .named_string_tombstones
+                        .live_slot(position, order.len())?,
+                    None => position,
                 };
-                let physical =
-                    tombstones.live_slot(position, large.string_insertion_order.len())?;
-                large.string_insertion_order.get(physical)
+                // Borrow from the same vector as live_named_entries. Appends
+                // and deletions keep offsets aligned until one vector compacts
+                // independently. Only then do we need a lookup by name.
+                if !large.slots_in_creation_order {
+                    return order.get(physical);
+                }
+                let slot = if large.keys.len() == order.len() {
+                    physical
+                } else {
+                    large.slot_of(order.get(physical)?)?
+                };
+                large.keys.get(slot)?.as_ref()
             }
         }
     }
@@ -11092,6 +11105,9 @@ mod tests {
                 map.iter()
                     .eq(expected.iter().map(|(key, value)| (key, value)))
             );
+            for (rank, key) in map.live_named_string_keys().enumerate() {
+                assert!(std::ptr::eq(map.insertion_key_at(rank).unwrap(), key));
+            }
             assert!(map.values().copied().eq(expected.iter().map(|(_, v)| *v)));
             assert!(map.clone().into_iter().eq(expected.iter().cloned()));
             let pairs = expected

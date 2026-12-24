@@ -1347,7 +1347,8 @@ fn alloc_iterator_updates_memory_incrementally() {
     let iterator = RuntimeIteratorState::ForIn(RuntimeForInState {
         object_id: ObjectId(0),
         keys: vec![JsString::from("alpha"), JsString::from("beta")],
-        inherited: 0..0,
+        recheck_from: 2,
+        leading: None,
         next_index: 0,
         deleted_keys: BTreeSet::new(),
         done: false,
@@ -11795,7 +11796,8 @@ fn exact_string_key_consumers_preserve_identity_bd_b12xs_6() {
         .init_for_in_iterator(None, Value::Object(iteration_object))
         .unwrap();
     assert_eq!(
-        core.advance_for_in_iterator(iterator.clone()).unwrap(),
+        core.advance_for_in_iterator(None, iterator.clone())
+            .unwrap(),
         Some(Value::Str(d800.clone()))
     );
     assert!(core.iteration_traces.last().is_some_and(|trace| {
@@ -11822,10 +11824,11 @@ fn exact_string_key_consumers_preserve_identity_bd_b12xs_6() {
         Value::Bool(true)
     );
     assert_eq!(
-        core.advance_for_in_iterator(iterator.clone()).unwrap(),
+        core.advance_for_in_iterator(None, iterator.clone())
+            .unwrap(),
         Some(Value::Str(replacement.clone()))
     );
-    assert_eq!(core.advance_for_in_iterator(iterator).unwrap(), None);
+    assert_eq!(core.advance_for_in_iterator(None, iterator).unwrap(), None);
 
     core.set_reg(0, Value::Object(object));
     for builtin in [

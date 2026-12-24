@@ -12951,9 +12951,13 @@ impl InterpreterCore {
             Ir3Instruction::ForInInit { src, dst } => {
                 let result_label = self.unary_operation_label(src)?;
                 let value = self.read_reg(src)?;
+                self.clear_pending_hostcall_result_label();
                 let iterator = self.init_for_in_iterator(Some(module), value)?;
-                // Carry the iterable's IFC label onto the iterator register
-                // so the keys it yields stay tainted.
+                // Proxy ownKeys and getPrototypeOf can select the candidates.
+                let result_label = match self.take_pending_hostcall_result_label() {
+                    Some(label) => result_label.join(&label),
+                    None => result_label,
+                };
                 self.write_reg_with_label(dst, iterator, result_label)?;
                 self.ip += 1;
             }
@@ -12965,13 +12969,17 @@ impl InterpreterCore {
                 let iterator_reg = iterator;
                 let result_label = self.unary_operation_label(iterator_reg)?;
                 let iterator = self.read_reg(iterator_reg)?;
-                if let Some(value) = self.advance_for_in_iterator(iterator)? {
-                    // Each bound key derives from the iterable; carry its
-                    // IFC label onto the loop variable (sibling of the
-                    // reduce/array-from callback-lane fix, bd-ooaka.1).
+                self.clear_pending_hostcall_result_label();
+                if let Some(value) = self.advance_for_in_iterator(Some(module), iterator)? {
+                    // A descriptor trap can select the key at this step.
+                    let result_label = match self.take_pending_hostcall_result_label() {
+                        Some(label) => result_label.join(&label),
+                        None => result_label,
+                    };
                     self.write_reg_with_label(value_dst, value, result_label)?;
                     self.ip += 1;
                 } else {
+                    self.clear_pending_hostcall_result_label();
                     self.ip = done_target as usize;
                 }
             }

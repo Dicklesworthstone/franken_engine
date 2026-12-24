@@ -5212,7 +5212,8 @@ mod memory_accounting_tests {
                             .iter()
                             .map(|key| JsString::from(key.as_str()))
                             .collect(),
-                        inherited: 0..0,
+                        recheck_from: keys.len(),
+                        leading: None,
                         next_index: 0,
                         deleted_keys: BTreeSet::new(),
                         done: false,

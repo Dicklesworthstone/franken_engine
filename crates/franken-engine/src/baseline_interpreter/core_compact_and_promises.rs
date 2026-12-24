@@ -2287,7 +2287,6 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         // ES2020 13.7.5.12 ForIn/OfHeadEvaluation: ToObject(exprValue), so a
         // primitive enumerates its wrapper (a string its indices).
-        let mut continue_at = None;
         let callable = value.is_callable().then(|| value.clone());
         let object_id = match value {
             Value::Object(object_id) => object_id,
@@ -2302,7 +2301,8 @@ impl InterpreterCore {
                     self.alloc_iterator(RuntimeIteratorState::ForIn(RuntimeForInState {
                         object_id: empty,
                         keys: Vec::new(),
-                        inherited: 0..0,
+                        recheck_from: 0,
+                        leading: None,
                         next_index: 0,
                         deleted_keys: BTreeSet::new(),
                         done: false,
@@ -2376,14 +2376,16 @@ impl InterpreterCore {
                 prototype = self.function_value_prototype(Some(module), &prototype)?;
             }
             if let Value::Object(prototype) = prototype {
-                continue_at = Some(prototype);
+                leading.push(prototype);
             }
         }
-        let (keys, inherited) = if let Some(keys) = self.linked_namespace_names(object_id, true)? {
-            (keys, 0..0)
-        } else {
-            self.collect_for_in_keys_continuing(module, object_id, &leading, continue_at)?
-        };
+        let (keys, recheck_from) =
+            if let Some(keys) = self.linked_namespace_names(object_id, true)? {
+                let count = keys.len();
+                (keys, count)
+            } else {
+                self.collect_for_in_keys_continuing(module, object_id, &leading)?
+            };
         let trace_index =
             self.start_iteration_trace(IterationKind::ForIn, || format!("object:{}", object_id.0));
         if self.iteration_traced(trace_index) {
@@ -2400,7 +2402,8 @@ impl InterpreterCore {
         let handle = self.alloc_iterator(RuntimeIteratorState::ForIn(RuntimeForInState {
             object_id,
             keys,
-            inherited,
+            recheck_from,
+            leading: (!leading.is_empty()).then(|| Arc::from(leading)),
             next_index: 0,
             deleted_keys: BTreeSet::new(),
             done: false,
@@ -2410,21 +2413,34 @@ impl InterpreterCore {
         Ok(Value::Iterator(handle))
     }
 
-    /// Whether an object or one it inherits from stores the property `key`.
+    /// Recheck a candidate against the same chain used for collection.
+    /// Proxy [[GetOwnProperty]] is observable, even for an empty handler
+    /// whose target may have lost the key since ownKeys.
     fn finds_property(
-        heap: &Heap,
-        builtin_prototypes: &BTreeMap<String, ObjectId>,
+        &mut self,
+        module: Option<&Ir3Module>,
         object_id: ObjectId,
+        leading: &[ObjectId],
         key: &JsString,
-    ) -> bool {
+    ) -> Result<bool, InterpreterError> {
         let key = RuntimePropertyKey::String(key.clone());
         let mut id = object_id;
-        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-            let Some(object) = heap.get(id.0 as usize) else {
-                return false;
+        for depth in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            let Some(object) = self.heap.get(id.0 as usize) else {
+                return Ok(false);
             };
+            if object.brand() == Some(PROXY_TYPE_TAG) {
+                if let Some(fields) = self.proxy_target_descriptor_fields(module, id, &key, 0)? {
+                    return Ok(fields.enumerable == Some(true));
+                }
+                let Some(next) = self.proxy_aware_prototype_link(module, id)? else {
+                    return Ok(false);
+                };
+                id = next;
+                continue;
+            }
             if object.contains_own_runtime_property(&key) {
-                return true;
+                return Ok(true);
             }
             // indexed_own_entries also enumerates indices outside the
             // ordinary property store on String wrappers and typed arrays.
@@ -2432,71 +2448,62 @@ impl InterpreterCore {
                 if let Some(Value::Str(text)) = object.primitive_value()
                     && Self::string_has_own_property(text, name)
                 {
-                    return true;
+                    return Ok(true);
                 }
                 if let Some(view) = &object.typed_array
                     && let Some(index) = Self::typed_array_integer_index_key(name)
                     && index < view.length
                 {
-                    return true;
+                    return Ok(true);
                 }
             }
-            let Some(next) = Self::prototype_link_from(builtin_prototypes, object, id) else {
-                return false;
+            let Some(next) = leading
+                .get(depth as usize)
+                .copied()
+                .or_else(|| self.observable_prototype_link(object, id))
+            else {
+                return Ok(false);
             };
             id = next;
         }
-        false
+        Ok(false)
     }
 
     pub(super) fn advance_for_in_iterator(
         &mut self,
+        module: Option<&Ir3Module>,
         iterator: Value,
     ) -> Result<Option<Value>, InterpreterError> {
         let handle = self.expect_iterator_handle(iterator)?;
-        let heap: &Heap = &self.heap;
-        let iterator = self
-            .iterators
-            .get_mut(handle as usize)
-            .ok_or(InterpreterError::IteratorNotFound { handle })?;
-        let (trace_index, next_value) = match iterator {
-            RuntimeIteratorState::ForIn(state) => {
-                if state.closed || state.done {
-                    state.done = true;
-                    (state.trace_index, None)
-                } else {
-                    let mut next_value = None;
-                    while state.next_index < state.keys.len() {
-                        let index = state.next_index;
-                        let key = &state.keys[index];
-                        state.next_index += 1;
-                        // Only own deletions notify this iterator. Recheck
-                        // inherited names lazily so removing a prototype key
-                        // never scans unrelated loops. A restored key or one
-                        // still present farther up the chain is visited.
-                        if (!state.inherited.contains(&index) && !state.deleted_keys.contains(key))
-                            || Self::finds_property(
-                                heap,
-                                &self.builtin_prototypes,
-                                state.object_id,
-                                key,
-                            )
-                        {
-                            next_value = Some(Value::Str(key.clone()));
-                            break;
-                        }
-                    }
-                    if next_value.is_none() {
-                        state.done = true;
-                    }
-                    (state.trace_index, next_value)
-                }
-            }
-            RuntimeIteratorState::ForOf(_) => {
+        let (trace_index, next_value) = loop {
+            let RuntimeIteratorState::ForIn(state) = self.iterator_state_mut(handle)? else {
                 return Err(InterpreterError::TypeError {
                     expected: "for..in iterator".to_string(),
                     got: "for..of iterator".to_string(),
                 });
+            };
+            let trace_index = state.trace_index;
+            let index = state.next_index;
+            if state.closed || state.done || index >= state.keys.len() {
+                state.done = true;
+                break (trace_index, None);
+            }
+            state.next_index += 1;
+            let key = state.keys[index].clone();
+            if index < state.recheck_from && !state.deleted_keys.contains(&key) {
+                break (trace_index, Some(Value::Str(key)));
+            }
+            // End the table borrow before entering a trap. The guest can
+            // start more loops and grow the iterator table.
+            let object_id = state.object_id;
+            let leading = state.leading.clone();
+            if self.finds_property(
+                module,
+                object_id,
+                leading.as_deref().unwrap_or_default(),
+                &key,
+            )? {
+                break (trace_index, Some(Value::Str(key)));
             }
         };
         self.record_for_in_iteration_next_result(trace_index, next_value.clone());
@@ -6931,23 +6938,15 @@ impl InterpreterCore {
         object: &HeapObject,
         id: ObjectId,
     ) -> Option<ObjectId> {
-        Self::prototype_link_from(&self.builtin_prototypes, object, id)
-    }
-
-    fn prototype_link_from(
-        builtin_prototypes: &BTreeMap<String, ObjectId>,
-        object: &HeapObject,
-        id: ObjectId,
-    ) -> Option<ObjectId> {
         if object.prototype.is_some() || object.is_null_prototype {
             return object.prototype;
         }
-        let object_prototype = builtin_prototypes.get("Object").copied();
+        let object_prototype = self.builtin_prototypes.get("Object").copied();
         if object_prototype == Some(id) {
             return None;
         }
         if object.is_array
-            && let Some(array_prototype) = builtin_prototypes.get("Array").copied()
+            && let Some(array_prototype) = self.builtin_prototypes.get("Array").copied()
             && array_prototype != id
         {
             return Some(array_prototype);

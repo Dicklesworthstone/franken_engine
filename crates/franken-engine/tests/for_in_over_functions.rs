@@ -99,6 +99,71 @@ const CASES: &[(&str, &str, &str)] = &[
                        keys(Object.create(new Uint8Array(2))));"#,
         "ab b 01b 01b",
     ),
+    // bd-7jare, Node v26.15.1. A function inherits through its value-level
+    // prototype chain. Its own-property backing can have a different link.
+    (
+        "function_prototype_deletion",
+        r#"const chain = Object.create({ p: 1, q: 1 }); const f = function () {}; f.own = 1;
+           Object.setPrototypeOf(f, chain); let s = '';
+           for (const k in f) { s += k + ' '; if (k === 'own') delete Object.getPrototypeOf(chain).p; }
+           console.log(s.trim());"#,
+        "own q",
+    ),
+    (
+        "class_prototype_deletion",
+        r#"class A {} A.a = 1; A.b = 2;
+           class B extends A {} B.x = 3;
+           let s = ''; for (const k in B) { s += k; if (k === 'x') delete A.a; }
+           console.log(s);"#,
+        "xb",
+    ),
+    (
+        "proxy_target_deletion",
+        r#"const t = { a: 1, b: 2 }; const o = Object.create(new Proxy(t, {})); o.x = 1; let r = '';
+           for (const k in o) { r += k; if (k === 'x') delete t.b; }
+           console.log(r);"#,
+        "xa",
+    ),
+    (
+        "proxy_descriptor_order",
+        r#"const log = [];
+           const t = { a: 1, b: 2 };
+           const p = new Proxy(t, {
+             ownKeys(o) { log.push("keys"); return ["a", "b"]; },
+             getOwnPropertyDescriptor(o, k) { log.push("desc-" + k); return Object.getOwnPropertyDescriptor(o, k); },
+             getPrototypeOf(o) { log.push("proto"); return Object.getPrototypeOf(o); },
+             has(o, k) { log.push("has-" + k); return k in o; }
+           });
+           const o = Object.create(p); o.x = 1; log.length = 0;
+           for (const k in o) { log.push("body-" + k); if (k === "x") delete t.b; }
+           console.log(log.join(","));"#,
+        "keys,proto,body-x,desc-a,body-a,desc-b,proto",
+    ),
+    (
+        "proxy_break_and_throw",
+        r#"const log = [];
+           const p = new Proxy({ a: 1, b: 2 }, {
+             getOwnPropertyDescriptor(t, k) {
+               log.push(k);
+               if (k === 'b') throw 7;
+               for (const x in { n: 1 }) log.push(x);
+               return Object.getOwnPropertyDescriptor(t, k);
+             }
+           });
+           for (const k in p) { log.push('break'); break; }
+           try { for (const k in p) log.push('loop'); } catch (e) { log.push(e); }
+           console.log(log.join(','));"#,
+        "a,n,break,a,n,loop,b,7",
+    ),
+    (
+        "proxy_prototype_lookup",
+        r#"const t = Object.create({b: 3, c: 4}); t.a = 1; t.b = 2;
+           const p = new Proxy(t, {}); const o = Object.create(p); o.x = 0;
+           let r = ''; for (const k in o) { r += k; if (k === 'x') delete t.b; }
+           let s = ''; for (const k in p) s += k;
+           console.log(r, s);"#,
+        "xab abc",
+    ),
 ];
 fn console_output(source: &str) -> Result<String, String> {
     let tree = CanonicalEs2020Parser

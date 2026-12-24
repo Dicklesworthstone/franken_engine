@@ -5748,7 +5748,13 @@ impl InterpreterCore {
             RuntimeIteratorState::ForIn(state) => {
                 let keys =
                     Self::saturating_sum(state.keys.iter().map(Self::estimate_js_string_bytes));
-                MEMORY_ESTIMATE_ITERATOR_BASE_BYTES.saturating_add(keys)
+                let leading = state
+                    .leading
+                    .as_deref()
+                    .map_or(0, |ids| std::mem::size_of_val(ids) as u64);
+                MEMORY_ESTIMATE_ITERATOR_BASE_BYTES
+                    .saturating_add(keys)
+                    .saturating_add(leading)
             }
             RuntimeIteratorState::ForOf(state) => {
                 let value_slots = u64::try_from(state.values.len())
@@ -8605,46 +8611,38 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         object_id: ObjectId,
     ) -> Result<Vec<JsString>, InterpreterError> {
-        self.collect_for_in_keys_continuing(module, object_id, &[], None)
+        self.collect_for_in_keys_continuing(module, object_id, &[])
             .map(|(keys, _)| keys)
     }
 
-    /// The for-in keys of `object_id` and its prototype chain. After
-    /// `object_id` the walk visits `leading` in order (the backing objects
-    /// of a function's parent constructors, bd-9vouw.488), then `continue_at`
-    /// when given (a promise's, generator's or iterator's backing object
-    /// inherits from its intrinsic prototype, bd-9vouw.149; a function from
-    /// its value-level [[Prototype]]), then ordinary prototype links.
+    /// Return the candidate names and the first one needing a live lookup.
+    /// After the receiver, follow any function backing objects and the first
+    /// ordinary prototype in `leading`, then ordinary prototype links.
     pub(super) fn collect_for_in_keys_continuing(
         &mut self,
         module: Option<&Ir3Module>,
         object_id: ObjectId,
         leading: &[ObjectId],
-        continue_at: Option<ObjectId>,
-    ) -> Result<(Vec<JsString>, std::ops::Range<usize>), InterpreterError> {
+    ) -> Result<(Vec<JsString>, usize), InterpreterError> {
         let mut keys = Vec::new();
-        let mut inherited = 0..0;
-        // A callable's value-level chain can differ from its backing
-        // object's heap links. A Proxy can also replace the rest of the
-        // chain via getPrototypeOf, even when ownKeys returns no names.
-        let mut ordinary_chain = leading.is_empty() && continue_at.is_none();
+        let mut recheck_from = 0;
         let mut seen = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut current = Some(object_id);
         let mut depth = 0u32;
-        let mut leading_levels = leading.iter().copied();
-        let mut continue_at = continue_at;
 
         while let Some(id) = current {
             if depth >= MAX_PROTOTYPE_CHAIN_DEPTH || !visited.insert(id) {
                 break;
             }
-            if self.active_proxy_record(id, "ownKeys")?.is_some() {
-                ordinary_chain = false;
-                // bd-9trje: enumerate a Proxy level's enumerable String keys via
-                // the ownKeys + getOwnPropertyDescriptor traps.
-                for key in self.proxy_own_enumerable_string_keys(module, id)? {
-                    if seen.insert(key.clone()) {
+            let proxy = self.active_proxy_record(id, "ownKeys")?.is_some();
+            if proxy {
+                // A descriptor trap can observe the preceding loop body,
+                // and a break can avoid the trap altogether (bd-7jare).
+                for candidate in self.proxy_aware_own_property_keys(module, id, 0)? {
+                    if let Value::Str(key) = candidate
+                        && seen.insert(key.clone())
+                    {
                         keys.push(key);
                     }
                 }
@@ -8672,27 +8670,23 @@ impl InterpreterCore {
                     }
                 }
             }
-            if ordinary_chain {
-                if depth == 0 {
-                    inherited.start = keys.len();
-                }
-                inherited.end = keys.len();
+            if depth == 0 && !proxy {
+                recheck_from = keys.len();
             }
-            // An exotic value's backing object continues at the value's own
-            // [[Prototype]] (a generator's recorded `prototype`, a Promise
-            // subclass's, or the intrinsic), not at the backing object's link
-            // (bd-9vouw.120).
-            current = match leading_levels.next() {
+            current = match leading.get(depth as usize).copied() {
                 Some(level) => Some(level),
-                None => match continue_at.take() {
-                    Some(prototype) => Some(prototype),
-                    None => self.proxy_aware_prototype_link(module, id)?,
-                },
+                None => self.proxy_aware_prototype_link(module, id)?,
             };
+            // Node observes getPrototypeOf on an inherited Proxy but
+            // collects no additional candidates past it. Its prototype
+            // can still supply a key missing at descriptor time.
+            if proxy && depth != 0 {
+                break;
+            }
             depth += 1;
         }
 
-        Ok((keys, inherited))
+        Ok((keys, recheck_from))
     }
 
     pub(super) fn collect_for_of_values(

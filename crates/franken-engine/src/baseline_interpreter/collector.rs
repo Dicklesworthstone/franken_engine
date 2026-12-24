@@ -779,7 +779,17 @@ impl GcMarker {
 
     fn iterator(&mut self, iterator: &RuntimeIteratorState) {
         match iterator {
-            RuntimeIteratorState::ForIn(state) => self.object(state.object_id),
+            RuntimeIteratorState::ForIn(state) => {
+                self.object(state.object_id);
+                if let Some(leading) = &state.leading
+                    && !state.done
+                    && !state.closed
+                {
+                    for &id in leading.iter() {
+                        self.object(id);
+                    }
+                }
+            }
             RuntimeIteratorState::ForOf(state) => {
                 let RuntimeForOfState {
                     values,
@@ -3222,6 +3232,52 @@ mod tests {
             Err(InterpreterError::BudgetExhausted { .. })
         ));
         assert_eq!(core.instructions_executed, before + 1);
+    }
+
+    #[test]
+    fn for_in_keeps_function_ancestors_alive_until_exhaustion() {
+        let mut core = carrier_core();
+        let backing = core.alloc_object_with_prototype(None).unwrap();
+        let parent = core.alloc_object_with_prototype(None).unwrap();
+        core.set_object_property(parent, "x".into(), Value::Int(1))
+            .unwrap();
+        // The iterator is the only root for this value-level prototype.
+        let (keys, recheck_from) = core
+            .collect_for_in_keys_continuing(None, backing, &[parent])
+            .unwrap();
+        let trace_index = core.start_iteration_trace(IterationKind::ForIn, || "function".into());
+        let handle = core
+            .alloc_iterator(RuntimeIteratorState::ForIn(RuntimeForInState {
+                object_id: backing,
+                keys,
+                recheck_from,
+                leading: Some(Arc::from([parent])),
+                next_index: 0,
+                deleted_keys: BTreeSet::new(),
+                done: false,
+                closed: false,
+                trace_index,
+            }))
+            .unwrap();
+        let iterator = Value::Iterator(handle);
+        core.set_reg(0, iterator.clone());
+        core.collect_garbage();
+        assert!(core.heap.get(parent.0 as usize).is_some());
+        assert_eq!(
+            core.advance_for_in_iterator(None, iterator.clone()),
+            Ok(Some(Value::str("x")))
+        );
+        assert_eq!(
+            core.advance_for_in_iterator(None, iterator.clone()),
+            Ok(None)
+        );
+        core.collect_garbage();
+        assert!(core.heap.is_reclaimed(parent.0 as usize));
+        assert_eq!(core.advance_for_in_iterator(None, iterator), Ok(None));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
     }
 
     #[test]

@@ -392,26 +392,28 @@ impl ProtectedFileClass {
 
 const ORDINARY_ENVIRONMENT_KEY: &str = "ifc.ordinary_environment";
 
-/// Record in `metadata` whether the operator wrote the environment into the
-/// manifest, whatever `metadata` says (bd-8txao).
-pub(crate) fn publish_ordinary_environment(
-    ordinary: bool,
+/// Record in `metadata` the `names` of the environment variables that the
+/// operator supplies, whatever `metadata` says (bd-8txao). By naming them the
+/// caller vouches that their values are ordinary data and that the program has
+/// no others. `None` says that the environment is somebody else's.
+pub fn publish_ordinary_environment(
+    names: Option<Vec<String>>,
     metadata: &mut std::collections::BTreeMap<String, String>,
 ) {
     metadata.remove(ORDINARY_ENVIRONMENT_KEY);
-    if ordinary {
-        metadata.insert(ORDINARY_ENVIRONMENT_KEY.to_string(), "true".to_string());
+    if let Some(names) = names {
+        let names = serde_json::Value::from(names).to_string();
+        metadata.insert(ORDINARY_ENVIRONMENT_KEY.to_string(), names);
     }
 }
 
-/// Whether environment variables are ordinary data (`Internal`). Without the
-/// operator's word they are `Secret`: an embedder may pass on its own.
-pub(crate) fn has_ordinary_environment(
+/// The names of the environment variables, if they are ordinary data
+/// (`Internal`). Without the operator's word they are `Secret`: an embedder
+/// may pass on its own.
+pub(crate) fn ordinary_environment(
     metadata: &std::collections::BTreeMap<String, String>,
-) -> bool {
-    metadata
-        .get(ORDINARY_ENVIRONMENT_KEY)
-        .is_some_and(|value| value == "true")
+) -> Option<Vec<String>> {
+    serde_json::from_str(metadata.get(ORDINARY_ENVIRONMENT_KEY)?).ok()
 }
 
 /// Origins whose answers the operator declared public, so that a program may let

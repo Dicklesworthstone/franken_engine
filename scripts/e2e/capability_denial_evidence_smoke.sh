@@ -4,7 +4,7 @@
 #
 # Runs three canonical cases under `frankenctl run`:
 #   1. `denied_fetch`          — runtime capability denial (`fetch(...)` without network grant)
-#   2. `rejected_lowering_env` — lowering-time ambient-authority refusal (`process.env`)
+#   2. `rejected_lowering_eval` — lowering-time ambient-authority refusal (direct `eval`)
 #   3. `allowed_baseline`      — benign allowed script control case
 #
 # Logs into `artifacts/capability_denial_evidence_smoke/<ts>/`:
@@ -238,18 +238,18 @@ else:
         }
     )
 
-# 2. Lowering-time rejection (`process.env`)
-rejected_js = inputs_dir / "rejected_env.js"
-rejected_js.write_text("console.log(Object.keys(process.env).length);\n", encoding="utf-8")
-rejected_report = cases_dir / "rejected_env.report.json"
-rejected_trust = cases_dir / "rejected_env.trust.json"
+# 2. Lowering-time rejection (direct `eval`)
+rejected_js = inputs_dir / "rejected_eval.js"
+rejected_js.write_text("console.log(eval('1 + 1'));\n", encoding="utf-8")
+rejected_report = cases_dir / "rejected_eval.report.json"
+rejected_trust = cases_dir / "rejected_eval.trust.json"
 rejected_cmd = [
     str(frankenctl),
     "run",
     "--input",
     str(rejected_js),
     "--extension-id",
-    "smoke-rejected-env",
+    "smoke-rejected-eval",
     "--emit-evidence-trust",
     str(rejected_trust),
     "--out",
@@ -258,32 +258,32 @@ rejected_cmd = [
 commands_log.append(" ".join(rejected_cmd))
 rejected_proc = subprocess.run(rejected_cmd, capture_output=True, text=True)
 if rejected_proc.returncode != 2:
-    failures.append(f"rejected_lowering_env: expected exit 2, got {rejected_proc.returncode}")
+    failures.append(f"rejected_lowering_eval: expected exit 2, got {rejected_proc.returncode}")
 if not rejected_report.is_file() or not rejected_trust.is_file():
-    failures.append("rejected_lowering_env: report or trust snapshot was not written")
+    failures.append("rejected_lowering_eval: report or trust snapshot was not written")
 else:
     rej_json = json.loads(rejected_report.read_text(encoding="utf-8"))
     rej_outcome = rej_json.get("outcome")
     if rej_outcome != "rejected_at_lowering":
         failures.append(
-            f"rejected_lowering_env: expected outcome=rejected_at_lowering, got {rej_outcome!r}"
+            f"rejected_lowering_eval: expected outcome=rejected_at_lowering, got {rej_outcome!r}"
         )
     rej_artifact = rej_json.get("evidence_chain_artifact") or {}
     entry_id, key_id, chain_head = verify_trust_binding(
-        rej_artifact, rejected_trust, "rejected_lowering_env"
+        rej_artifact, rejected_trust, "rejected_lowering_eval"
     )
     rej_entries = rej_artifact.get("entries") or []
     rej_entry = rej_entries[0] if rej_entries else {}
     gp_decision = (rej_entry.get("chosen_action") or {}).get("action_name", "missing")
     rejection_detail = rej_json.get("rejection") or {}
-    if rejection_detail.get("accessor") != "process.env":
-        failures.append(f"rejected_lowering_env: unexpected rejection payload {rejection_detail}")
+    if rejection_detail.get("accessor") != "eval":
+        failures.append(f"rejected_lowering_eval: unexpected rejection payload {rejection_detail}")
     if ((rejection_detail.get("span") or {}).get("start_line")) != 1:
-        failures.append(f"rejected_lowering_env: missing source span in {rejection_detail}")
+        failures.append(f"rejected_lowering_eval: missing source span in {rejection_detail}")
 
     events.append(
         {
-            "case_id": "rejected_lowering_env",
+            "case_id": "rejected_lowering_eval",
             "exit_code": rejected_proc.returncode,
             "outcome": rej_outcome,
             "evidence_entry_id": entry_id,

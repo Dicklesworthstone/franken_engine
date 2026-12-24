@@ -5867,9 +5867,6 @@ impl InterpreterCore {
             .ok_or(())
     }
 
-    /// Read a bounded, explicit snapshot value through the same provider and
-    /// effect journal as every other host read. Missing provider authority is
-    /// an error, never a fabricated absent variable.
     /// The tag that an environment read runs as, where it is not its own. A
     /// mode switch is an ordinary read under the `env_read` grant and stays
     /// what it is without. Any read is one of a setting if, and only if, the
@@ -5882,28 +5879,33 @@ impl InterpreterCore {
         if !capability.starts_with("env:") {
             return None;
         }
+        let is_granted = self
+            .config
+            .granted_capabilities
+            .contains(&RuntimeCapability::EnvRead);
+        let names = self.config.ordinary_environment.as_deref();
         let read = match capability {
-            ENV_MODE_READ_CAPABILITY | ENV_MODE_HAS_CAPABILITY
-                if !self
-                    .config
-                    .granted_capabilities
-                    .contains(&RuntimeCapability::EnvRead) =>
-            {
-                return None;
-            }
+            ENV_MODE_READ_CAPABILITY | ENV_MODE_HAS_CAPABILITY if !is_granted => return None,
             ENV_MODE_READ_CAPABILITY | ENV_SETTING_READ_CAPABILITY | "env:read" => true,
             ENV_MODE_HAS_CAPABILITY | ENV_SETTING_HAS_CAPABILITY | "env:has" => false,
             _ => return None,
         };
-        let tag = match (self.config.ordinary_environment, read) {
-            (true, true) => ENV_SETTING_READ_CAPABILITY,
-            (true, false) => ENV_SETTING_HAS_CAPABILITY,
-            (false, true) => "env:read",
-            (false, false) => "env:has",
+        let tag = match (names, read) {
+            // The operator says that there are no variables. A name is then
+            // not set, as a mode switch is without the grant.
+            (Some([]), true) if !is_granted => ENV_MODE_READ_CAPABILITY,
+            (Some([]), false) if !is_granted => ENV_MODE_HAS_CAPABILITY,
+            (Some(_), true) => ENV_SETTING_READ_CAPABILITY,
+            (Some(_), false) => ENV_SETTING_HAS_CAPABILITY,
+            (None, true) => "env:read",
+            (None, false) => "env:has",
         };
         (tag != capability).then(|| CapabilityTag(tag.to_string()))
     }
 
+    /// Read a bounded, explicit snapshot value through the same provider and
+    /// effect journal as every other host read. Missing provider authority is
+    /// an error, never a fabricated absent variable.
     pub(super) fn dispatch_environment_hostcall(
         &mut self,
         capability: &str,
@@ -18177,6 +18179,8 @@ impl InterpreterCore {
             // The two parts that `process_module.js` starts from.
             "builtin:ProcessObject" => self.process_core_module(),
             "builtin:ProcessEnvironment" => self.process_environment(args),
+            "builtin:ProcessEnvironmentNames" => self.process_environment_names(),
+            "builtin:ProcessBuiltinModule" => self.process_builtin_module(module, args),
 
             "builtin:ProcessSetExitCode" => {
                 // process.exitCode = value (bd-my9hk): the status a normal

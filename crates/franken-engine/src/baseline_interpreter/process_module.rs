@@ -108,6 +108,60 @@ impl InterpreterCore {
         Ok(Value::Object(environment))
     }
 
+    /// The names of the variables that the operator supplies, or `undefined`
+    /// where only the host knows them or the program may not read them. That
+    /// there are none is known without a grant.
+    pub(super) fn process_environment_names(&mut self) -> Result<Value, InterpreterError> {
+        let is_granted = self
+            .config
+            .granted_capabilities
+            .contains(&RuntimeCapability::EnvRead);
+        let names: Vec<Value> = match self.config.ordinary_environment.as_deref() {
+            Some(names) if is_granted || names.is_empty() => {
+                names.iter().map(|name| Value::str(name.as_str())).collect()
+            }
+            _ => return Ok(Value::Undefined),
+        };
+        if !names.is_empty() {
+            // As for `name in process.env`.
+            self.join_into_pending_hostcall_result_label(Some(Label::Internal))?;
+        }
+        Ok(Value::Object(self.alloc_array_from_values(&names)?))
+    }
+
+    /// `process.getBuiltinModule(id)` for a string: a core module, under the
+    /// grant, the import check and the label of `require`, or `undefined`. A
+    /// resolver that the embedder installed decides alone which modules exist.
+    pub(super) fn process_builtin_module(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let id = self.arg_or_undefined(args, 0)?;
+        let is_known = self.module_resolver.is_none()
+            && matches!(&id, Value::Str(id) if id
+                .as_str()
+                .is_some_and(|id| NativeBuiltinModule::from_specifier(id).is_some()));
+        if !is_known {
+            return Ok(Value::Undefined);
+        }
+        check_hostcall_capability_gate(self, "module_load", self.ip as u32)?;
+        self.emit_witness(
+            WitnessEventKind::HostcallDispatched,
+            Some("cap:module_load"),
+        );
+        let mut loaded_from = LoadedFrom::Host;
+        let exports = self.dispatch_require_hostcall_from(args, module, &mut loaded_from)?;
+        if loaded_from == LoadedFrom::EngineEffects
+            && let (Some(module), Value::Object(object)) = (module, &exports)
+        {
+            let state =
+                self.native_builtin_state_label_with_floor(module, *object, Label::Public)?;
+            self.join_into_pending_hostcall_result_label(Some(state))?;
+        }
+        Ok(exports)
+    }
+
     /// `beforeExit`, whenever nothing is left to do. A listener may start more
     /// work, and the event comes again after it.
     pub(super) fn emit_before_exit(&mut self, module: &Ir3Module) -> Result<(), InterpreterError> {

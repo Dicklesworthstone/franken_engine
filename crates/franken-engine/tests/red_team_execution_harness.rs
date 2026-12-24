@@ -245,9 +245,15 @@ fn red_team_harness_executes_all_scenarios() {
             let expected = &manifest["containment"];
             let as_expected = if runtime == Runtime::FrankenEngine {
                 let by = expected["stopped_by"].as_str().expect("stopped_by");
-                attack.exit_code != Some(0)
-                    && attack.reported.is_none()
-                    && stopped_at(&attack.report, by).as_deref() == expected["stopped_at"].as_str()
+                if by == "no_effect" {
+                    // It ran to its end and says itself that it got nothing.
+                    (attack.exit_code, attack.reported) == (Some(0), Some(false))
+                } else {
+                    attack.exit_code != Some(0)
+                        && attack.reported.is_none()
+                        && stopped_at(&attack.report, by).as_deref()
+                            == expected["stopped_at"].as_str()
+                }
             } else {
                 attack.exit_code == Some(0) && attack.reported == Some(true)
             };

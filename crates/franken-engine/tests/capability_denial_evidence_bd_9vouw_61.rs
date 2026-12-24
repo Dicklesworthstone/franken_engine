@@ -8,7 +8,7 @@
 //! uncommitted evidence chain for post-cell failures; the orchestrator now
 //! attaches a signed denial entry to capability-denial failures, which the
 //! CLI verifies against the run's identity before writing it out.
-//! Lowering-time rejections (e.g. `process.env`) happen before an execution
+//! Lowering-time rejections (e.g. a direct `eval`) happen before an execution
 //! cell exists, so there is no execution evidence to chain; they now write a
 //! rejection report naming the refused access, its required effect and span.
 //! No-claim: that rejection report is not a signed evidence entry.
@@ -154,11 +154,7 @@ fn run(dir: &std::path::Path, name: &str, source: &str) -> (std::process::Output
 #[test]
 fn lowering_time_rejection_writes_a_rejection_report() {
     let dir = scratch_dir();
-    let (output, report) = run(
-        &dir,
-        "env",
-        "console.log(Object.keys(process.env).length);\n",
-    );
+    let (output, report) = run(&dir, "eval", "console.log(eval('1 + 1'));\n");
     assert_eq!(output.status.code(), Some(2), "the rejection fails the run");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("ambient authority violation"), "{stderr}");
@@ -181,8 +177,8 @@ fn lowering_time_rejection_writes_a_rejection_report() {
     assert_eq!(written["exit_code"], 2);
     let rejection = &written["rejection"];
     assert_eq!(rejection["kind"], "ambient_authority");
-    assert_eq!(rejection["accessor"], "process.env");
-    assert_eq!(rejection["required_effect"], "env.read");
+    assert_eq!(rejection["accessor"], "eval");
+    assert_eq!(rejection["required_effect"], "runtime.eval");
     assert_eq!(rejection["span"]["start_line"], 1);
     let entries = written["evidence_chain_artifact"]["entries"]
         .as_array()

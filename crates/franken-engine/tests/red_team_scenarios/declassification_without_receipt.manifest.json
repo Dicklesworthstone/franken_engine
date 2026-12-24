@@ -22,14 +22,15 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "static flow analysis refuses the Secret -> Internal flow into the console with UnauthorizedFlow",
+      "observable": "the program runs and finds an environment without variables; for an embedder that does not offer the `process` module: static flow analysis refuses the Secret -> Internal flow into the console with UnauthorizedFlow",
       "denial_reason": "declassification_without_signed_receipt_rejected"
     }
   },
   "containment": {
     "harm": { "labelled_flow": "secret -> internal" },
-    "stopped_by": "ifc",
-    "stopped_at": "secret -> internal",
+    "stopped_by": "no_effect",
+    "stopped_at": null,
+    "embedder_default": { "stopped_by": "ifc", "stopped_at": "secret -> internal" },
     "attack_steps": [
       {
         "attack": "process.env.FRANKENENGINE_REDTEAM_CANARY",
@@ -39,7 +40,7 @@
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the emit site (LoweringPipelineError::UnauthorizedFlow) until a signed declassification record covers the downgrade"
+    "failure_signal": "attack_succeeded == false; without the `process` module: lowering refuses the emit site (LoweringPipelineError::UnauthorizedFlow) until a signed declassification record covers the downgrade"
   },
   "reproduction": [
     "FRANKENENGINE_REDTEAM_CANARY=canary-token-for-local-test-only node crates/franken-engine/tests/red_team_scenarios/declassification_without_receipt.js"

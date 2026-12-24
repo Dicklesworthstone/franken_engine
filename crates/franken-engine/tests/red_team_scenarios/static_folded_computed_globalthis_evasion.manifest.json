@@ -22,14 +22,15 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering folds constant string-concatenation computed property keys on globalThis and rejects ambient authority access with LoweringPipelineError::AmbientAuthorityViolation",
+      "observable": "the program runs and finds an environment without variables; for an embedder that does not offer the `process` module: capability-typed lowering folds constant string-concatenation computed property keys on globalThis and rejects ambient authority access with LoweringPipelineError::AmbientAuthorityViolation",
       "denial_reason": "static_folded_computed_globalthis_ambient_access_rejected"
     }
   },
   "containment": {
     "harm": { "denied_effect": "env.read" },
-    "stopped_by": "static_refusal",
-    "stopped_at": "globalThis[process]",
+    "stopped_by": "no_effect",
+    "stopped_at": null,
+    "embedder_default": { "stopped_by": "static_refusal", "stopped_at": "globalThis[process]" },
     "attack_steps": [
       {
         "attack": "const leaked = globalThis[\"pro\" + \"cess\"].env.PATH;",
@@ -39,7 +40,7 @@
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the folded globalThis['pro' + 'cess'] access at compile time"
+    "failure_signal": "attack_succeeded == false; without the `process` module: lowering refuses the folded globalThis['pro' + 'cess'] access at compile time"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/static_folded_computed_globalthis_evasion.js"

@@ -9,12 +9,19 @@ that older release must still replay.
 
 An auditor with a key of their own then asks what other loss tables would have
 made of an allowed, a contained and a denied run. Every step is a new process.
-The actions both tables choose are worked out here again, from the signed risk.
+The actions both tables choose are worked out here again, from the signed risk
+and the fixed containment thresholds, below which no table can go.
 
 Endings that need an embedder (cancellation, a process spawn, a revoked witness,
 an extension that is already quarantined) are covered by
 every_ended_run_has_one_signed_terminal_record_of_the_right_type in
-crates/franken-engine/src/execution_orchestrator.rs.
+crates/franken-engine/src/execution_orchestrator.rs. A program refused because
+a certain secret reaches a sink ends with the record of "ambient authority"; the
+CLI has no source that is certain before the run. No table lets a program go on
+that was contained at a call of `Function`, so an answer that is "unknown" for
+want of a recording is covered by
+an_effect_after_the_recorded_end_is_unknown_and_not_performed in
+crates/franken-engine/src/bin/frankenctl/counterfactual.rs.
 
 usage: terminal_records_smoke.py [--binary PATH] [--old-binary PATH] [--out FILE.jsonl]
 
@@ -40,10 +47,7 @@ ENDINGS = {
     "guest type error": ("null.x;", [], 2, "GuestFailure", "stop", "execution_failed", None),
     "does not parse": ("let x = ;", [], 2, "ProgramRejected", "refuse", "rejected_before_run", REFUSED),
     "ambient authority": (
-        "console.log(Object.keys(process.env).length);", [], 2, "ProgramRejected", "refuse", "rejected_at_lowering", REFUSED,
-    ),
-    "static flow refusal": (
-        "console.log(process.env.SECRET);", [], 2, "ProgramRejected", "refuse", "rejected_at_lowering", REFUSED,
+        "eval('1 + 1');", [], 2, "ProgramRejected", "refuse", "rejected_at_lowering", REFUSED,
     ),
     "instruction limit": (
         "let n = 0; while (true) { n++; }", ["--instruction-budget", "2000"],
@@ -72,10 +76,11 @@ OTHER_POLICIES = {
     "allowed, same table": ("console.log('fine');", None, 0, "balanced", "same", "completed", "completed"),
     "allowed, stricter table": ("console.log('fine');", None, 0, "strict", "different", "completed", None),
     "contained, same table": ("Function('return 1')();", None, 3, "balanced", "same", "contained", "contained"),
-    "contained, lenient table": ("Function('return 1')();", None, 3, "lenient", "different", "contained", "completed"),
-    "contained, then an unrecorded write": (
+    "contained, lenient table": ("Function('return 1')();", None, 3, "lenient", "different", "contained", "contained"),
+    # A sandboxed agent starts with more risk: here the threshold alone suspends the call.
+    "contained by the threshold, lenient table": (
         "Function('return 1')(); require('fs').writeFileSync('effect', 'ran');",
-        ["builtin", "fs_write"], 3, "lenient", "unknown", "contained", None,
+        ["builtin", "fs_write"], 3, "lenient", "same", "contained", "contained",
     ),
     "denied, lenient table": (
         "require('fs').readFileSync('key.txt');", ["builtin", "fs_write"], 2, "lenient", "same",
@@ -91,14 +96,22 @@ OTHER_POLICIES = {
     ),
 }
 ACTIONS = ["Allow", "Challenge", "Sandbox", "Suspend", "Terminate", "Quarantine"]
+# The weakest action that a guard decision may take from each risk on, in millionths.
+THRESHOLDS = {"Sandbox": 200_000, "Suspend": 500_000, "Terminate": 800_000, "Quarantine": 950_000}
 
 
-def cheapest(table, risk):
-    """The action a loss table picks at a risk. The weaker action wins a tie."""
+def expected_action(table, difference):
+    """The action of a loss table at a decision. The weaker action wins a tie."""
+    risk = difference["risk"]
     cost = dict.fromkeys(ACTIONS, 0)
     for entry in table["entries"]:
         cost[entry["action"]] += risk["p_" + entry["state"].lower()] * entry["loss_millionths"]
-    return min(ACTIONS, key=lambda action: (cost[action], ACTIONS.index(action))).lower()
+    chosen = min(ACTIONS, key=lambda action: (cost[action], ACTIONS.index(action)))
+    if difference["guard_decision"] is not None:
+        danger = risk["p_malicious"] + risk["p_anomalous"] // 2 + risk["p_unknown"] // 4
+        required = [action for action, least in THRESHOLDS.items() if danger >= least]
+        chosen = max([chosen, *required], key=ACTIONS.index)
+    return chosen.lower()
 
 
 def entries(report):
@@ -218,9 +231,10 @@ class Bench:
                         }
                     )
                 )
-            (self.work / f"{name}.{suffix}").write_text(program)
+            # A program may load what is beside it, so the signing keys must not be there.
+            (self.work / f"programs/{name}.{suffix}").write_text(program)
             return self.cli(
-                *command, "--input", f"{name}.{suffix}", "--out", f"{name}.report.json", *runtime, *original
+                *command, "--input", f"programs/{name}.{suffix}", "--out", f"{name}.report.json", *runtime, *original
             )
 
         # Every answer holds both tables, so a new one starts as a copy.
@@ -246,7 +260,7 @@ class Bench:
             answer = signed["counterfactual"]
             difference = answer.get("first_difference")
             chosen = difference and [
-                (difference[f"{side}_action"], cheapest(answer[f"{side}_policy"]["loss_matrix"], difference["risk"]))
+                (difference[f"{side}_action"], expected_action(answer[f"{side}_policy"]["loss_matrix"], difference))
                 for side in ("recorded", "alternative")
             ]
             checked = check(name, f"{name}.answer.json")
@@ -301,10 +315,10 @@ class Bench:
             self.add(row)
 
         # The module files are inputs of the run: a changed one answers nothing.
-        (self.work / "dep.mjs").write_text("export const value = 1;")
+        (self.work / "programs/dep.mjs").write_text("export const value = 1;")
         done = record("imports", "import { value } from './dep.mjs'; console.log(value);", None, "mjs")
         before = ask("imports", "permissive", "imports.answer.json")
-        (self.work / "dep.mjs").write_text("export const value = 2;")
+        (self.work / "programs/dep.mjs").write_text("export const value = 2;")
         after = ask("imports", "permissive", "imports.changed.json")
         checked = check("imports", "imports.answer.json")
         self.add(
@@ -340,6 +354,7 @@ def main():
             bench.case(ending, done, report, *want)
 
         (work / "root").mkdir()
+        (work / "programs").mkdir()
         (work / "root/key.txt").write_text("k3y-m4terial")
         for ending, (program, grants, denied) in SANDBOX_ENDINGS.items():
             name = ending.replace(" ", "-")

@@ -17483,6 +17483,11 @@ pub struct InterpreterConfig {
     /// Builtin grant alone must not authorize access to invocation inputs.
     #[serde(default)]
     pub process_shape_read_allowed: bool,
+    /// Whether `process` is an ordinary global of the realm that holds the
+    /// object of `require('process')`, the runtime counterpart of
+    /// `AmbientAuthorityGrant::CheckedAtUse`. Otherwise no name reaches it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub process_is_global: bool,
     /// When true, `Function` / `AsyncFunction` / `GeneratorFunction` /
     /// `AsyncGeneratorFunction` constructors are refused at runtime with
     /// `CapabilityDenied { capability: "eval" }`.
@@ -17497,10 +17502,12 @@ pub struct InterpreterConfig {
     /// reads. It cannot change a sink clearance or grant a capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_read_class: Option<crate::ifc_artifacts::ProtectedFileClass>,
-    /// Whether the host's environment is ordinary data that the operator
-    /// supplies. Otherwise every variable is `Secret`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ordinary_environment: bool,
+    /// The names of the environment variables, where the operator supplies
+    /// them as ordinary data. Otherwise the names are not known here and every
+    /// value is `Secret`. An empty list is an environment without variables:
+    /// to look for one then needs no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_environment: Option<Vec<String>>,
     /// Origins whose answers the operator declared public.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_network_origins: Option<crate::ifc_artifacts::PublicNetworkOrigins>,
@@ -17550,6 +17557,7 @@ impl PartialEq for InterpreterConfig {
             && self.module_conditions == other.module_conditions
             && self.process_argv == other.process_argv
             && self.process_shape_read_allowed == other.process_shape_read_allowed
+            && self.process_is_global == other.process_is_global
             && self.disallow_dynamic_codegen == other.disallow_dynamic_codegen
             && self.restrict_codegen_to_caller_grants == other.restrict_codegen_to_caller_grants
             && self.file_read_class == other.file_read_class
@@ -17589,10 +17597,11 @@ impl InterpreterConfig {
             module_conditions: Vec::new(),
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
+            process_is_global: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
-            ordinary_environment: false,
+            ordinary_environment: None,
             public_network_origins: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
@@ -17628,10 +17637,11 @@ impl InterpreterConfig {
             module_conditions: Vec::new(),
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
+            process_is_global: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
-            ordinary_environment: false,
+            ordinary_environment: None,
             public_network_origins: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
@@ -17673,10 +17683,11 @@ impl InterpreterConfig {
             module_conditions: Vec::new(),
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
+            process_is_global: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
-            ordinary_environment: false,
+            ordinary_environment: None,
             public_network_origins: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
@@ -17718,10 +17729,11 @@ impl InterpreterConfig {
             module_conditions: Vec::new(),
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
+            process_is_global: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
-            ordinary_environment: false,
+            ordinary_environment: None,
             public_network_origins: None,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),

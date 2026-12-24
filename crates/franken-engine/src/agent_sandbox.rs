@@ -547,7 +547,11 @@ impl AgentSandboxManifest {
         let granted = self.granted_capabilities()?;
         let is_ordinary = granted.contains(&RuntimeCapability::EnvRead)
             && matches!(ProtectedFileClass::from_metadata(&metadata), Ok(None));
-        publish_ordinary_environment(is_ordinary, &mut metadata);
+        let names = is_ordinary.then(|| {
+            let environment = self.environment.iter().flatten();
+            environment.map(|(name, _)| name.clone()).collect()
+        });
+        publish_ordinary_environment(names, &mut metadata);
         if !granted.is_empty() {
             metadata.insert(
                 "capability_witness.required_capabilities".to_string(),
@@ -825,15 +829,15 @@ mod tests {
 
     #[test]
     fn only_the_manifest_makes_an_environment_ordinary_bd_8txao() {
-        use crate::ifc_artifacts::has_ordinary_environment;
-        let is_ordinary = |policy: &AgentSandboxManifest| {
-            has_ordinary_environment(&policy.guardplane_metadata().unwrap())
+        use crate::ifc_artifacts::ordinary_environment;
+        let names = |policy: &AgentSandboxManifest| {
+            ordinary_environment(&policy.guardplane_metadata().unwrap())
         };
         let mut policy = manifest();
         policy
             .metadata
-            .insert("ifc.ordinary_environment".into(), "true".into());
-        assert!(!is_ordinary(&policy), "metadata alone says nothing");
+            .insert("ifc.ordinary_environment".into(), "[]".into());
+        assert_eq!(names(&policy), None, "metadata alone says nothing");
         policy.environment = Some(BTreeMap::from([("PORT".into(), "8080".into())]));
         assert!(policy.validate().is_err(), "nothing may read it");
         policy.tool_grants.push(AgentToolGrant {
@@ -842,13 +846,13 @@ mod tests {
             description: None,
         });
         policy.validate().unwrap();
-        assert!(is_ordinary(&policy));
+        assert_eq!(names(&policy), Some(vec!["PORT".to_string()]));
         policy.environment = None;
-        assert!(is_ordinary(&policy), "an empty environment");
+        assert_eq!(names(&policy), Some(Vec::new()), "an empty environment");
         policy
             .metadata
             .insert("ifc.file_read_class".into(), "credential".into());
-        assert!(!is_ordinary(&policy));
+        assert_eq!(names(&policy), None);
         policy.environment = Some(BTreeMap::from([("A=B".into(), String::new())]));
         assert!(policy.validate().is_err());
     }

@@ -120,7 +120,7 @@ fn execute_with_settings(source: &str) -> Result<OrchestratorResult, Orchestrato
     let mut package = package(source, true);
     package
         .metadata
-        .insert("ifc.ordinary_environment".to_string(), "true".to_string());
+        .insert("ifc.ordinary_environment".to_string(), "[]".to_string());
     let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
     orchestrator.set_host_io(
         CountedProvider::snapshot(),
@@ -830,7 +830,7 @@ fn naming_the_setting_read_does_not_lower_a_label_bd_8txao() {
         ];
         let run = |granted: bool| {
             let mut config = InterpreterConfig::quickjs_defaults();
-            config.ordinary_environment = ordinary;
+            config.ordinary_environment = ordinary.then(|| vec!["PRIVATE_KEY".to_string()]);
             config.granted_capabilities.extend([
                 RuntimeCapability::VmDispatch,
                 RuntimeCapability::HeapAllocate,

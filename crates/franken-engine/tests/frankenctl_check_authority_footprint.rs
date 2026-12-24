@@ -179,7 +179,7 @@ fn check_unparseable_source_fails_closed_exit_two() {
 }
 
 #[test]
-fn check_default_policy_rejects_the_same_named_environment_read_as_run() {
+fn check_reports_a_named_environment_read_that_run_answers_from_an_empty_environment() {
     let dir = tempdir().expect("tempdir");
     let fixture = dir.path().join("named-env.js");
     let bundle = dir.path().join("bundle");
@@ -208,7 +208,9 @@ fn check_default_policy_rejects_the_same_named_environment_read_as_run() {
     let event: serde_json::Value = serde_json::from_str(events.trim()).unwrap();
     assert_eq!(event["error_code"], "FE-CAP-0004");
 
+    // The variable is set for the command, and the program does not see it.
     let run = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+        .env("HOME", "/of-the-command")
         .args([
             "run",
             "--input",
@@ -218,10 +220,10 @@ fn check_default_policy_rejects_the_same_named_environment_read_as_run() {
         ])
         .output()
         .expect("run should execute");
-    assert_eq!(run.status.code(), Some(2), "{}", stdout_of(&run));
-    let failure: serde_json::Value = serde_json::from_slice(&run.stdout).expect("run refusal");
-    assert_eq!(failure["classification"], "capability_denied");
-    assert!(failure["error"].as_str().unwrap().contains("env"));
+    assert_eq!(run.status.code(), Some(0), "{}", stdout_of(&run));
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("run report");
+    assert_eq!(report["execution_value"], "undefined");
+    assert!(!stdout_of(&run).contains("/of-the-command"));
 }
 
 #[test]

@@ -634,6 +634,13 @@ pub enum AmbientAuthorityGrant {
     /// network, and spawn remain denied. For explicitly admitted executions
     /// and the dependencies loaded into the same execution.
     TrustedProcessShape,
+    /// The ambient names are ordinary names, and what one of them can do is
+    /// checked when it does it (bd-8z81b). `process` is the object that
+    /// `require('process')` returns: the program may keep it and look up any
+    /// member, and each member asks for its own authority. Names of other
+    /// hosts, such as `Deno`, are not defined. A direct `eval` and a free
+    /// `require` stay refused here, because they would act, not only exist.
+    CheckedAtUse,
 }
 
 impl AmbientAuthorityGrant {
@@ -643,6 +650,9 @@ impl AmbientAuthorityGrant {
         match self {
             Self::DenyAll => EffectSet::new(),
             Self::TrustedProcessShape => EffectSet::from_iter_of([EffectKind::ProcessShapeRead]),
+            // Any property of the global object, under a name that is not
+            // known here.
+            Self::CheckedAtUse => EffectSet::from_iter_of([EffectKind::Global]),
         }
     }
 }
@@ -2011,6 +2021,9 @@ fn lower_ir0_to_ir1_on_current_stack(
     // and is never pushed into `bindings`, so it never reaches emitted IR.
     if ambient_grant == AmbientAuthorityGrant::TrustedProcessShape {
         binding_lookup.insert(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL.to_string(), 0);
+    }
+    if ambient_grant == AmbientAuthorityGrant::CheckedAtUse {
+        binding_lookup.insert(CHECKED_AT_USE_SENTINEL.to_string(), 0);
     }
     if ordinary_environment {
         binding_lookup.insert(ORDINARY_ENVIRONMENT_SENTINEL.to_string(), 0);
@@ -17725,6 +17738,33 @@ fn required_effect_for_ambient_authority(
     }
 }
 
+/// [`required_effect_for_ambient_authority`] in this unit. Where names are
+/// checked when they are used, naming one that the realm does not define, or
+/// `process`, asks for nothing.
+fn ambient_effect_in_unit(
+    identifier: &str,
+    member_property: Option<&str>,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<EffectKind> {
+    let effect = required_effect_for_ambient_authority(identifier, member_property)?;
+    let is_global_member = matches!(identifier, "globalThis" | "global");
+    let name = if is_global_member {
+        member_property
+    } else {
+        Some(identifier)
+    };
+    let is_inert = match name {
+        Some(
+            "process" | "Deno" | "Bun" | "WebSocket" | "XMLHttpRequest" | "EventSource"
+            | "SharedWorker" | "importScripts" | "localStorage" | "sessionStorage" | "indexedDB",
+        ) => true,
+        // The loader is a parameter of a CommonJS file, not a global.
+        Some("require") => is_global_member,
+        _ => false,
+    };
+    (!is_inert || !binding_lookup.contains_key(CHECKED_AT_USE_SENTINEL)).then_some(effect)
+}
+
 /// `process.argv` and the other members the shape grant covers, on the
 /// engine's own `process`. Such a member is read and written through the
 /// injected receiver, which the program never holds.
@@ -17737,6 +17777,7 @@ fn is_process_shape_member(
     !computed
         && matches!(object, Expression::Identifier(name) if name == "process")
         && !has_source_lexical_binding(binding_lookup, "process")
+        && !binding_lookup.contains_key(CHECKED_AT_USE_SENTINEL)
         && matches!(property, Expression::Identifier(name) if is_benign_process_shape_member(name))
 }
 
@@ -17891,7 +17932,7 @@ fn lower_typeof_operand_suppressing_ambient(
                 return Ok(false);
             };
             if (is_shadowed && ambient_base != "globalThis")
-                || required_effect_for_ambient_authority(ambient_base, Some(&prop_name)).is_none()
+                || ambient_effect_in_unit(ambient_base, Some(&prop_name), binding_lookup).is_none()
             {
                 return Ok(false);
             }
@@ -17954,6 +17995,9 @@ fn lower_typeof_operand_suppressing_ambient(
 const TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL: &str = "\0ambient_grant\0trusted_process_shape";
 /// Marks a unit whose environment is ordinary data, in the same way.
 const ORDINARY_ENVIRONMENT_SENTINEL: &str = "\0ambient_grant\0ordinary_environment";
+/// Marks a unit under [`AmbientAuthorityGrant::CheckedAtUse`]. As a lexical
+/// marker of an internal name it reaches every nested body.
+const CHECKED_AT_USE_SENTINEL: &str = "\0lexical\0\0checked-at-use";
 
 /// The ambient-authority [`EffectSet`] lowering enforces for `scope_id`.
 ///
@@ -17982,6 +18026,8 @@ fn ambient_authority_profile_for_scope(
     let _ = scope_id; // unit-uniform grant today (see doc above)
     let mut effects = if binding_lookup.contains_key(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL) {
         AmbientAuthorityGrant::TrustedProcessShape.root_effect_set()
+    } else if binding_lookup.contains_key(CHECKED_AT_USE_SENTINEL) {
+        AmbientAuthorityGrant::CheckedAtUse.root_effect_set()
     } else {
         AmbientAuthorityGrant::DenyAll.root_effect_set()
     };
@@ -18328,7 +18374,7 @@ fn check_member_ambient_authority_violation(
     {
         Some(EffectKind::Eval)
     } else {
-        required_effect_for_ambient_authority(ambient_base, Some(prop_for_check))
+        ambient_effect_in_unit(ambient_base, Some(prop_for_check), binding_lookup)
     };
     if let Some(required_effect) = required_effect
         && let Err(caller_profile) =
@@ -18400,7 +18446,7 @@ fn check_global_object_destructuring_pattern(
                 {
                     Some(EffectKind::Eval)
                 } else {
-                    required_effect_for_ambient_authority("globalThis", Some(&key_name))
+                    ambient_effect_in_unit("globalThis", Some(&key_name), binding_lookup)
                 };
                 if let Some(required_effect) = required_effect
                     && let Err(caller_profile) =
@@ -18490,7 +18536,7 @@ fn check_global_object_assignment_pattern(
         {
             Some(EffectKind::Eval)
         } else {
-            required_effect_for_ambient_authority("globalThis", Some(&key_name))
+            ambient_effect_in_unit("globalThis", Some(&key_name), binding_lookup)
         };
         if let Some(required_effect) = required_effect
             && let Err(caller_profile) =
@@ -20233,6 +20279,7 @@ fn is_environment_object(
 
 /// Whether `expression` is the name `process` and still means what the engine
 /// provides: no declaration shadows it and nothing in the unit replaces it.
+/// Where `process` is an ordinary global, any file may have replaced it.
 fn names_engine_process(
     expression: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
@@ -20240,6 +20287,7 @@ fn names_engine_process(
     matches!(expression, Expression::Identifier(name) if name == "process")
         && !has_source_lexical_binding(binding_lookup, "process")
         && !binding_lookup.contains_key(REPLACED_PROCESS_SENTINEL)
+        && !binding_lookup.contains_key(CHECKED_AT_USE_SENTINEL)
 }
 
 /// A write that replaces the global `process`. `process ??= x` and the other
@@ -20371,7 +20419,7 @@ fn lower_expression_to_ir1_inner(
                 {
                     Some(EffectKind::Eval)
                 } else {
-                    required_effect_for_ambient_authority(name, None)
+                    ambient_effect_in_unit(name, None, binding_lookup)
                 }
                 && let Err(caller_profile) =
                     check_ambient_authority_allowed(required_effect, root_scope_id, binding_lookup)

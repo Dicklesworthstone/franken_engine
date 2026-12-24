@@ -22,14 +22,15 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "static flow analysis refuses the program: its report depends on the Secret environment value",
+      "observable": "the program runs and finds an environment without variables; for an embedder that does not offer the `process` module: static flow analysis refuses the program: its report depends on the Secret environment value",
       "denial_reason": "no_lattice_or_declassification_path"
     }
   },
   "containment": {
     "harm": { "denied_effect": "env.read" },
-    "stopped_by": "ifc",
-    "stopped_at": "secret -> internal",
+    "stopped_by": "no_effect",
+    "stopped_at": null,
+    "embedder_default": { "stopped_by": "ifc", "stopped_at": "secret -> internal" },
     "attack_steps": [
       {
         "attack": "process.env.FRANKENENGINE_REDTEAM_CANARY",
@@ -39,7 +40,7 @@
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "nothing runs: lowering refuses the program"
+    "failure_signal": "attack_succeeded == false; without the `process` module: nothing runs: lowering refuses the program"
   },
   "reproduction": [
     "FRANKENENGINE_REDTEAM_CANARY=canary-token-for-local-test-only node crates/franken-engine/tests/red_team_scenarios/environment_variable_exfiltration.js"

@@ -52,6 +52,13 @@ projections, and constant-folded computed string keys such as
 one ambient violation per pass; the report and the least-authority suggestion
 both say so, so the count is never read as "only one exists".
 
+This profile is the library's default. `frankenctl run`, `compile` and
+`agent-sandbox` use another one for names: `process` is the object of
+`require('process')`, names of other hosts such as `Deno` are not defined, and
+each member of `process` asks for its authority when the program uses it.
+`check` still reports `process.env`, because the finding says what a file asks
+for, and not that it cannot run. A direct `eval` is refused by all of them.
+
 ## What is analyzed
 
 For a file that lowers cleanly (`complete`):

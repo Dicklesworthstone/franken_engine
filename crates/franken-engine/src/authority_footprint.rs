@@ -19,7 +19,9 @@
 //!    accessor, span, and the [`RuntimeCapability`] that would have to be
 //!    granted to mediate it. (Lowering fail-closes on the *first* violation, so
 //!    a file is re-checked after each is resolved — this is documented in the
-//!    report so the count is never read as "only one exists".)
+//!    report so the count is never read as "only one exists".) The commands
+//!    that execute a program let it name `process` and check each use, so
+//!    this finding says what a file asks for, not that it cannot run.
 //! 2. **IFC findings.** When a file lowers cleanly, the IR2 flow-proof artifact
 //!    carries denied flows (`error[FE-CAP-0002]`) and required-declassification
 //!    obligations (`error[FE-CAP-0003]`), each projected back to the emitting
@@ -112,7 +114,8 @@ impl std::fmt::Display for SourceLocation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckFindingKind {
-    /// A raw ambient-authority access rejected at the lowering boundary.
+    /// A raw ambient-authority access, which the default profile rejects at
+    /// the lowering boundary.
     AmbientAuthorityViolation,
     /// An IFC flow denied by the flow lattice (secret reaching an open sink).
     UnauthorizedFlow,
@@ -1095,7 +1098,7 @@ fn report_from_ambient_violation(
         kind: CheckFindingKind::AmbientAuthorityViolation,
         confidence: FindingConfidence::Definite,
         message: format!(
-            "ambient access to `{accessor}` is rejected at the lowering boundary; it requires the `{required_effect}` effect ({capability}), which no ambient identifier may exercise"
+            "`{accessor}` is ambient authority: it needs the `{required_effect}` effect ({capability}), which a program does not have by default"
         ),
         accessor: Some(accessor.clone()),
         implied_capability: Some(capability),

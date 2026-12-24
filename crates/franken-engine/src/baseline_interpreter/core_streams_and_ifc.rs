@@ -12925,7 +12925,9 @@ impl InterpreterCore {
         // Only the gated process object is a private binding. All ordinary
         // names resolve through the same object in every Script and module.
         // Re-entering a realm must not read accessors or restore deleted names.
-        self.inject_runtime_global_binding("process", process)?;
+        if !self.config.process_is_global {
+            self.inject_runtime_global_binding("process", process)?;
+        }
         if self.realm_global_object.is_some() {
             return Ok(());
         }
@@ -14482,7 +14484,9 @@ impl InterpreterCore {
         is_cjs: bool,
         annotations: Option<Vec<crate::lowering_pipeline::TypedHostcallAnnotation>>,
     ) -> LoweringContext {
-        let grant = if self.config.process_shape_read_allowed {
+        let grant = if self.config.process_is_global {
+            AmbientAuthorityGrant::CheckedAtUse
+        } else if self.config.process_shape_read_allowed {
             AmbientAuthorityGrant::TrustedProcessShape
         } else {
             AmbientAuthorityGrant::DenyAll
@@ -14491,7 +14495,7 @@ impl InterpreterCore {
             LoweringContext::new(&self.trace_id, "module-import", "baseline_interpreter")
                 .with_ambient_authority_grant(grant)
                 .with_host_io_exception_provenance(self.filesystem_exception_provenance())
-                .with_ordinary_environment(self.config.ordinary_environment)
+                .with_ordinary_environment(self.config.ordinary_environment.is_some())
                 .with_typed_hostcall_annotations(annotations);
         if is_cjs {
             context = context.with_authenticated_commonjs_runtime_bindings();
@@ -16921,6 +16925,7 @@ impl InterpreterCore {
                 "emitWarning",
                 "env",
                 "exit",
+                "getBuiltinModule",
                 "hrtime",
                 "platform",
                 "release",
@@ -17484,7 +17489,9 @@ impl InterpreterCore {
                 // Compare the borrowed entry itself. A getter copied to
                 // another key or another object cannot qualify.
                 if let Some((native, exports)) = snapshot_provider
-                    && exports == object_id
+                    && (exports == object_id
+                        || (native == NativeBuiltinModule::Process
+                            && self.process_global_object == Some(object_id)))
                     && let Value::Accessor {
                         get: Some(getter),
                         set: setter,

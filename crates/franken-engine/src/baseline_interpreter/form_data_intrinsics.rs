@@ -1,5 +1,6 @@
 //! Private FormData state and lazy realm constructors from the native Buffer
 //! factory. Public module exports and guest globals never select the helpers.
+//! The global `process` is made in the same way when a program first reads it.
 
 use super::*;
 
@@ -64,6 +65,8 @@ pub(super) fn native_web_constructor_accessor_name(
         (Some("TextEncoderStream"), true) => "set TextEncoderStream",
         (Some("TextDecoderStream"), false) => "get TextDecoderStream",
         (Some("TextDecoderStream"), true) => "set TextDecoderStream",
+        (Some("process"), false) => "get process",
+        (Some("process"), true) => "set process",
         (_, false) => "get FormData",
         (_, true) => "set FormData",
     }
@@ -437,9 +440,11 @@ impl InterpreterCore {
         &mut self,
         global: ObjectId,
     ) -> Result<(), InterpreterError> {
+        let process = self.config.process_is_global.then_some("process");
         for name in ["File", "FormData"]
             .into_iter()
             .chain(NATIVE_WEB_STREAM_CONSTRUCTORS)
+            .chain(process)
         {
             self.set_object_property(
                 global,
@@ -465,10 +470,11 @@ impl InterpreterCore {
     fn native_web_constructor_owner(
         &self,
         builtin: &BuiltinFunction,
-    ) -> Result<(&'static str, ObjectId, bool), InterpreterError> {
-        let (name, is_stream_web) = match builtin.module_specifier.0.as_deref() {
-            Some("File") => ("File", false),
-            Some("FormData") => ("FormData", false),
+    ) -> Result<(&'static str, ObjectId, NativeBuiltinModule), InterpreterError> {
+        let (name, provider) = match builtin.module_specifier.0.as_deref() {
+            Some("File") => ("File", NativeBuiltinModule::Buffer),
+            Some("FormData") => ("FormData", NativeBuiltinModule::Buffer),
+            Some("process") => ("process", NativeBuiltinModule::Process),
             Some(candidate) => {
                 let matched = NATIVE_WEB_STREAM_CONSTRUCTORS
                     .into_iter()
@@ -476,7 +482,7 @@ impl InterpreterCore {
                     .ok_or_else(|| InterpreterError::InternalError {
                         details: "unknown lazy native web constructor".to_string(),
                     })?;
-                (matched, true)
+                (matched, NativeBuiltinModule::StreamWeb)
             }
             None => {
                 return Err(InterpreterError::InternalError {
@@ -492,7 +498,7 @@ impl InterpreterCore {
                 details: "lazy native web constructor has no authenticated realm global"
                     .to_string(),
             })?;
-        Ok((name, global, is_stream_web))
+        Ok((name, global, provider))
     }
 
     fn native_web_constructor_attributes(
@@ -522,15 +528,22 @@ impl InterpreterCore {
         builtin: &BuiltinFunction,
     ) -> Result<Value, InterpreterError> {
         self.with_form_data_observation(|core| {
-            let (name, global, is_stream_web) = core.native_web_constructor_owner(builtin)?;
-            let intrinsics = if is_stream_web {
-                core.web_stream_intrinsics(Some(module))?
-            } else {
-                core.form_data_intrinsics(Some(module))?
-            };
-            let value = core.form_data_intrinsic_member(intrinsics, name)?;
+            let (name, global, provider) = core.native_web_constructor_owner(builtin)?;
             let key = RuntimePropertyKey::String(JsString::from(name));
-            core.json_observe_label(core.own_stored_runtime_property_label(intrinsics, &key))?;
+            let value = if provider == NativeBuiltinModule::Process {
+                let process = core.source_builtin_module(module, provider, None)?;
+                core.observe_scoped_callback_result()?;
+                process
+            } else {
+                let intrinsics = if provider == NativeBuiltinModule::StreamWeb {
+                    core.web_stream_intrinsics(Some(module))?
+                } else {
+                    core.form_data_intrinsics(Some(module))?
+                };
+                let value = core.form_data_intrinsic_member(intrinsics, name)?;
+                core.json_observe_label(core.own_stored_runtime_property_label(intrinsics, &key))?;
+                value
+            };
             // A captured getter remains usable after deletion or replacement,
             // but must never resurrect or overwrite the guest's global. A
             // non-configurable accessor remains readable without memoization.

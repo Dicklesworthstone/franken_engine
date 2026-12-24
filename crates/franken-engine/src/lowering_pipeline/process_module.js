@@ -13,7 +13,7 @@
   const EventEmitter = __franken_process_events();
   const ModuleBuffer = Buffer;
   const { create, defineProperty, setPrototypeOf } = Object;
-  const { getOwnPropertyDescriptor } = Reflect;
+  const { getOwnPropertyDescriptor, ownKeys: listKeys } = Reflect;
   const { isArray } = Array;
   const { isView } = ArrayBuffer;
   const { floor } = Math;
@@ -130,7 +130,8 @@
   // ---- environment ----
   // Assigned names live in `target`. Any other name is asked for when it is
   // read: the mode names (capability::ENVIRONMENT_MODE_NAMES) are not set
-  // without the env_read grant, and every other name needs it.
+  // without the env_read grant, and every other name needs it, unless the
+  // operator said that there are no variables.
   const MODES = create(null);
   for (const name of ['CI', 'COLORTERM', 'DEBUG', 'FORCE_COLOR', 'NODE_DEBUG',
     'NODE_DISABLE_COLORS', 'NODE_ENV', 'NO_COLOR', 'TERM']) MODES[name] = true;
@@ -176,9 +177,18 @@
       if (own !== undefined || typeof name === 'symbol' || !isSet(name)) return own;
       return { value: read(name), writable: true, enumerable: true, configurable: true };
     },
-    ownKeys() {
-      throw failure(Error, 'ERR_ACCESS_DENIED',
-        'The names of the environment variables cannot be listed. Read each variable by its name.');
+    ownKeys(target) {
+      const names = __franken_process_environment_names();
+      if (names === undefined) {
+        throw failure(Error, 'ERR_ACCESS_DENIED',
+          'The names of the environment variables cannot be listed. Read each variable by its name.');
+      }
+      const listed = listKeys(target);
+      for (let i = 0; i < names.length; i += 1) {
+        const name = names[i];
+        if (!(name in target) && removed[name] !== true) listed[listed.length] = name;
+      }
+      return listed;
     }
   });
 
@@ -210,6 +220,12 @@
   process.cwd = function cwd() { return __franken_process_cwd(); };
 
   process.exit = function exit(code) { __franken_process_exit(code); };
+
+  // `undefined` for a name that is not a core module's.
+  process.getBuiltinModule = function getBuiltinModule(id) {
+    if (typeof id !== 'string') throw wrongType('id', 'of type string', id);
+    return __franken_process_builtin_module(id);
+  };
 
   // ---- warnings ----
   function showWarning(warning) {

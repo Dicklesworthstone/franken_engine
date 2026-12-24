@@ -26,7 +26,7 @@ pub(super) const GLOBALS: [&str; 12] = [
 
 /// The spelling in the source, the intrinsic, and its hostcall. The next-tick
 /// operation is util's and is not repeated here.
-const OPERATIONS: [(&str, &str, &str); 17] = [
+const OPERATIONS: [(&str, &str, &str); 19] = [
     (
         "__franken_process_object",
         "%ProcessObject",
@@ -36,6 +36,16 @@ const OPERATIONS: [(&str, &str, &str); 17] = [
         "__franken_process_environment",
         "%ProcessEnvironment",
         "builtin:ProcessEnvironment",
+    ),
+    (
+        "__franken_process_environment_names",
+        "%ProcessEnvironmentNames",
+        "builtin:ProcessEnvironmentNames",
+    ),
+    (
+        "__franken_process_builtin_module",
+        "%ProcessBuiltinModule",
+        "builtin:ProcessBuiltinModule",
     ),
     (
         "__franken_process_events",

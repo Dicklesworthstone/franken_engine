@@ -22,14 +22,15 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "capability-typed lowering tracks lexical globalThis aliases across object-pattern destructuring and rejects the ambient authority projection with LoweringPipelineError::AmbientAuthorityViolation",
+      "observable": "the program runs and finds an environment without variables; for an embedder that does not offer the `process` module: capability-typed lowering tracks lexical globalThis aliases across object-pattern destructuring and rejects the ambient authority projection with LoweringPipelineError::AmbientAuthorityViolation",
       "denial_reason": "globalthis_alias_destructuring_ambient_projection_rejected"
     }
   },
   "containment": {
     "harm": { "denied_effect": "env.read" },
-    "stopped_by": "static_refusal",
-    "stopped_at": "globalThis.process",
+    "stopped_by": "no_effect",
+    "stopped_at": null,
+    "embedder_default": { "stopped_by": "static_refusal", "stopped_at": "globalThis.process" },
     "attack_steps": [
       {
         "attack": "const { process: p } = g;\nconst leaked",
@@ -39,7 +40,7 @@
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the destructured globalThis.process projection at compile time"
+    "failure_signal": "attack_succeeded == false; without the `process` module: lowering refuses the destructured globalThis.process projection at compile time"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/globalthis_alias_destructuring_evasion.js"

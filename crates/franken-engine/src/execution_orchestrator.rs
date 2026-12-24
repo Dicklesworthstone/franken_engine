@@ -7115,9 +7115,9 @@ impl ExecutionOrchestrator {
                 .with_host_io_exception_provenance(
                     self.entry_exception_provenance(host_effect_journal),
                 )
-                .with_ordinary_environment(crate::ifc_artifacts::has_ordinary_environment(
-                    &package.metadata,
-                ))
+                .with_ordinary_environment(
+                    crate::ifc_artifacts::ordinary_environment(&package.metadata).is_some(),
+                )
                 .with_typed_hostcall_annotations(typed_hostcall_annotations);
             if commonjs_entry {
                 context = context.with_authenticated_commonjs_runtime_bindings();
@@ -7405,7 +7405,7 @@ impl ExecutionOrchestrator {
         quickjs_config.granted_capabilities = granted_capabilities.clone();
         quickjs_config.file_read_class = file_read_class;
         quickjs_config.ordinary_environment =
-            crate::ifc_artifacts::has_ordinary_environment(&package.metadata);
+            crate::ifc_artifacts::ordinary_environment(&package.metadata);
         quickjs_config.public_network_origins = public_network_origins.clone();
         quickjs_config.sandbox_policy = self.config.sandbox_policy.clone();
         quickjs_config.extension_id = Some(package.extension_id.clone());
@@ -7417,8 +7417,10 @@ impl ExecutionOrchestrator {
         quickjs_config.module_conditions = self.config.module_conditions.clone();
         quickjs_config.module_source_integrity = Some(self.module_source_integrity.clone());
         quickjs_config.process_argv = self.process_argv.clone();
-        quickjs_config.process_shape_read_allowed =
-            self.ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape;
+        quickjs_config.process_is_global =
+            self.ambient_authority_grant == AmbientAuthorityGrant::CheckedAtUse;
+        quickjs_config.process_shape_read_allowed = quickjs_config.process_is_global
+            || self.ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape;
         let effective_witness_mode = if self.safe_mode
             && self.config.witness_mode == crate::deterministic_replay::WitnessMode::BoundaryOnly
         {
@@ -7442,7 +7444,7 @@ impl ExecutionOrchestrator {
             v8_config.max_total_memory_bytes.min(memory_budget_bytes);
         v8_config.granted_capabilities = granted_capabilities;
         v8_config.file_read_class = file_read_class;
-        v8_config.ordinary_environment = quickjs_config.ordinary_environment;
+        v8_config.ordinary_environment = quickjs_config.ordinary_environment.clone();
         v8_config.public_network_origins = public_network_origins;
         v8_config.sandbox_policy = self.config.sandbox_policy.clone();
         v8_config.extension_id = Some(package.extension_id.clone());
@@ -7452,8 +7454,8 @@ impl ExecutionOrchestrator {
         v8_config.module_conditions = self.config.module_conditions.clone();
         v8_config.module_source_integrity = Some(self.module_source_integrity.clone());
         v8_config.process_argv = self.process_argv.clone();
-        v8_config.process_shape_read_allowed =
-            self.ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape;
+        v8_config.process_is_global = quickjs_config.process_is_global;
+        v8_config.process_shape_read_allowed = quickjs_config.process_shape_read_allowed;
         v8_config.restrict_codegen_to_caller_grants = true;
         v8_config.witness_mode = effective_witness_mode;
         v8_config.disable_persistent_native_cache = quickjs_config.disable_persistent_native_cache;

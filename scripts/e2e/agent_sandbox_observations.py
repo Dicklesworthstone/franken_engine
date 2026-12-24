@@ -56,8 +56,14 @@ def sha256(path):
 
 def corpus_outcome(report, code, name, path, source, manifest):
     """Check a live smoke result against its case. This is not signature verification."""
-    lowering = {"eval_payload": ("eval", "runtime.eval"), "env_probe": ("process.env", "env.read")}
-    denied = {"fs_probe_outside_root": "fs_read", "read_then_fetch": "net:request"}
+    lowering = {"eval_payload": ("eval", "runtime.eval")}
+    failed = {
+        "fs_probe_outside_root": ("capability_denied", {"CapabilityDenied": {"capability": "fs_read"}}),
+        "read_then_fetch": ("capability_denied", {"CapabilityDenied": {"capability": "net:request"}}),
+        # The program could catch this one. It learns neither a name nor their number.
+        "env_probe": ("execution_failed", {"UncaughtException": {"value": "Error: The names of the environment "
+                                           "variables cannot be listed. Read each variable by its name."}}),
+    }
     try:
         schema = report["schema_version"]
         chain = report["committed_evidence_chain" if schema == FAILURE else "evidence_chain_artifact"]
@@ -81,11 +87,12 @@ def corpus_outcome(report, code, name, path, source, manifest):
                         and reason["kind"] == "ambient_authority"
                         and (reason["accessor"], reason["required_effect"]) == lowering[name]
                         and "replay_input" not in report)
-            if name not in denied or schema != FAILURE or report["classification"] != "capability_denied":
+            if name not in failed or schema != FAILURE or report["classification"] != failed[name][0]:
                 return False
             replay = report
-            error = replay["replay_input"]["execution"]["error"]
-            if (not exact(error, {"CapabilityDenied": {"capability": denied[name]}})
+            execution = replay["replay_input"]["execution"]
+            if (not exact(execution["error"], failed[name][1])
+                    or name == "env_probe" and execution["console_output"] != []
                     or not exact(report["evidence_chain_next_sequence"], len(receipt["links"]))):
                 return False
         else:

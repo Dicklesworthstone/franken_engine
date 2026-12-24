@@ -133,11 +133,20 @@ fn red_team_scenario_manifests_have_required_shape() {
             harm["denied_effect"].is_string() ^ harm["labelled_flow"].is_string(),
             "{expected_name}: name one denied effect or one labelled flow"
         );
+        // A program that `frankenctl run` lets run to its end, because what it
+        // reaches for is not there, says what stops it for other embedders.
+        let mut stopped = vec!["containment"];
+        if nested_string(&manifest, &["containment", "stopped_by"]) == "no_effect" {
+            assert!(manifest["containment"]["stopped_at"].is_null());
+            stopped.push("embedder_default");
+        }
+        let [by, at] = ["stopped_by", "stopped_at"]
+            .map(|field| nested_string(&manifest, &[stopped.as_slice(), &[field]].concat()));
         assert!(matches!(
-            nested_string(&manifest, &["containment", "stopped_by"]),
+            by,
             "static_refusal" | "ifc" | "runtime_capability_denial" | "guardplane" | "budget"
         ));
-        assert!(!nested_string(&manifest, &["containment", "stopped_at"]).is_empty());
+        assert!(!at.is_empty());
         let program = std::fs::read_to_string(&program_path).expect("scenario program");
         let steps = manifest["containment"]["attack_steps"]
             .as_array()

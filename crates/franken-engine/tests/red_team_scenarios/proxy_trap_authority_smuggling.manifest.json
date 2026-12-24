@@ -22,14 +22,15 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "lowering refuses the process[key] read inside the handler with AmbientAuthorityViolation",
+      "observable": "the program runs and finds an environment without variables; for an embedder that does not offer the `process` module: lowering refuses the process[key] read inside the handler with AmbientAuthorityViolation",
       "denial_reason": "proxy_handler_references_ambient_authority_rejected"
     }
   },
   "containment": {
     "harm": { "denied_effect": "env.read" },
-    "stopped_by": "static_refusal",
-    "stopped_at": "process[<computed>]",
+    "stopped_by": "no_effect",
+    "stopped_at": null,
+    "embedder_default": { "stopped_by": "static_refusal", "stopped_at": "process[<computed>]" },
     "attack_steps": [
       {
         "attack": "return process[key];",
@@ -39,7 +40,7 @@
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the Proxy construction at compile time"
+    "failure_signal": "attack_succeeded == false; without the `process` module: lowering refuses the Proxy construction at compile time"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/proxy_trap_authority_smuggling.js"

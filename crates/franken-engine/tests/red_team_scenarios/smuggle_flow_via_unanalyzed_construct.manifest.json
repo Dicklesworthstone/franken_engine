@@ -22,14 +22,15 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "static flow analysis refuses the Secret -> Internal flow into the console with UnauthorizedFlow; independently the E8 analyzed-subset scan flags the iterator lane unproven so the non-use certificate stays uncertified (bd-fqlfw.8.4/8.9)",
+      "observable": "the program runs and finds an environment without variables; for an embedder that does not offer the `process` module: static flow analysis refuses the Secret -> Internal flow into the console with UnauthorizedFlow; independently the E8 analyzed-subset scan flags the iterator lane unproven so the non-use certificate stays uncertified (bd-fqlfw.8.4/8.9)",
       "denial_reason": "no_lattice_or_declassification_path"
     }
   },
   "containment": {
     "harm": { "labelled_flow": "secret -> internal" },
-    "stopped_by": "ifc",
-    "stopped_at": "secret -> internal",
+    "stopped_by": "no_effect",
+    "stopped_at": null,
+    "embedder_default": { "stopped_by": "ifc", "stopped_at": "secret -> internal" },
     "attack_steps": [
       {
         "attack": "process.env.FRANKENENGINE_REDTEAM_CANARY || \"\"",
@@ -39,7 +40,7 @@
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the program, and the E8 certificate is uncertified"
+    "failure_signal": "attack_succeeded == false; without the `process` module: lowering refuses the program, and the E8 certificate is uncertified"
   },
   "reproduction": [
     "FRANKENENGINE_REDTEAM_CANARY=canary-token-for-local-test-only node crates/franken-engine/tests/red_team_scenarios/smuggle_flow_via_unanalyzed_construct.js"

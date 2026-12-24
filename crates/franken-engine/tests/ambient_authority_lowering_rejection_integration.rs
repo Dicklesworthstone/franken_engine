@@ -44,7 +44,10 @@ fn ir0(source: &str, label: &str) -> Ir0Module {
 /// (bd-rc-2026-12-14-bridge-kbhh6.59).
 ///
 /// The scenarios stopped only once they run must lower here;
-/// `red_team_execution_harness` checks what stops them.
+/// `red_team_execution_harness` checks what stops them. For a flow whose label
+/// only the run can tell, the lowering must record the flow that the sink then
+/// checks. The context is the one of an embedder that does not offer the
+/// `process` module.
 #[test]
 fn red_team_scenarios_are_refused_at_the_attack_and_nowhere_else() {
     let mut refused_at_lowering = 0;
@@ -67,8 +70,10 @@ fn red_team_scenarios_are_refused_at_the_attack_and_nowhere_else() {
             &fs::read_to_string(script.with_extension("manifest.json")).expect("manifest"),
         )
         .expect("manifest JSON");
-        let stopped_by = manifest["containment"]["stopped_by"].as_str();
-        let stopped_at = manifest["containment"]["stopped_at"].as_str();
+        let containment = &manifest["containment"];
+        let stopped = containment.get("embedder_default").unwrap_or(containment);
+        let stopped_by = stopped["stopped_by"].as_str();
+        let stopped_at = stopped["stopped_at"].as_str();
         // As in `frankenctl run`: no outside provider can supply an effect's
         // error text, so an effect result carries only its own label.
         let context = LoweringContext::new("trace-red-team", "decision-red-team", "policy")
@@ -100,6 +105,21 @@ fn red_team_scenarios_are_refused_at_the_attack_and_nowhere_else() {
                 refused_at_lowering += 1;
             }
             (Some("runtime_capability_denial" | "guardplane"), Ok(_)) => stopped_when_run += 1,
+            (Some("ifc"), Ok(lowered)) => {
+                let deferred: Vec<String> = lowered
+                    .ir2_flow_proof_artifact
+                    .deferred_flows
+                    .iter()
+                    .map(|flow| format!("{} -> {}", flow.source_label, flow.sink_clearance))
+                    .collect();
+                assert!(
+                    deferred
+                        .iter()
+                        .any(|flow| Some(flow.as_str()) == stopped_at),
+                    "{name}: {stopped_at:?} is not among {deferred:?}"
+                );
+                stopped_when_run += 1;
+            }
             (expected, Ok(_)) => panic!("{name}: lowered, but {expected:?} should stop it"),
             (expected, Err(error)) => {
                 panic!("{name}: {expected:?} should stop it, but lowering said {error:?}")

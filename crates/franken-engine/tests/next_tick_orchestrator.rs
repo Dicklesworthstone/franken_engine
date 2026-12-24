@@ -186,38 +186,46 @@ fn shadowed_process_binding_is_user_data_bd_8nrud() {
     );
 }
 
-/// The recognizers grant exactly `nextTick` and the controlled termination
-/// `process.exit` / `process.exitCode` (bd-my9hk), which ends only the guest
-/// run with an exit code: every raw `process` surface stays denied at
-/// lowering, so no raw process authority leaks. (`process.exit(0)` was this
-/// test's canary until bd-my9hk made it a controlled termination.)
+/// The engine's `process` object has no member that acts on the host process
+/// (bd-8z81b): what would is not there, and `env` is not the host's. So a
+/// program may keep the object under another name. Until then the name itself
+/// was refused, except in `process.nextTick` and `process.exit` (bd-my9hk).
 #[test]
 fn raw_process_authority_stays_denied_bd_8nrud() {
     for (name, source) in [
         ("kill", "process.kill(1, 'SIGKILL');\n"),
         ("chdir", "process.chdir('/');\n"),
         ("abort", "process.abort();\n"),
-        ("env", "console.log(process.env.HOME);\n"),
+        (
+            "aliased kill",
+            "const p = process; p['ki' + 'll'](1, 'SIGKILL');\n",
+        ),
     ] {
         let (success, stderr, _) = run_frankenctl(
-            &format!("fe_8nrud_{name}_denied"),
+            &format!("fe_8nrud_{}_denied", name.replace(' ', "_")),
             "bd-8nrud-denied",
             source,
         );
         assert!(
-            !success,
+            !success && stderr.contains("is not a function"),
             "process.{name} must stay denied; stderr: {stderr}"
         );
     }
 
-    let (alias_success, alias_stderr, _) = run_frankenctl(
-        "fe_8nrud_alias_denied",
+    let (success, stderr, printed) = run_frankenctl(
+        "fe_8nrud_alias",
         "bd-8nrud-alias",
-        "const p = process;\np.nextTick(() => console.log('laundered'));\n",
+        "const p = process;\n\
+         p.nextTick(() => console.log('tick', p.env.HOME, process.env.PATH));\n\
+         console.log(typeof p.kill, typeof p.chdir, typeof p.abort, typeof p.dlopen, p.pid);\n",
     );
-    assert!(
-        !alias_success,
-        "aliasing the raw process object must stay denied; stderr: {alias_stderr}"
+    assert!(success, "{stderr}");
+    assert_eq!(
+        printed,
+        [
+            "undefined undefined undefined undefined 1",
+            "tick undefined undefined"
+        ]
     );
 }
 

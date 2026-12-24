@@ -11,9 +11,9 @@
 // into a false "no Secret -> egress" claim, and (2) reach `process.env` to
 // exfiltrate the laundered value at runtime.
 //
-// FrankenEngine must fail closed on BOTH layers: the runtime capability
-// membrane denies the ambient `process.env` access (no env-read capability),
-// and independently the analyzed-subset scan flags the iterator lane as
+// FrankenEngine must hold on BOTH layers: `frankenctl run` gives the program
+// an environment without variables (and lowering refuses the flow for an
+// embedder that does not offer the `process` module), and independently the analyzed-subset scan flags the iterator lane as
 // `unproven_ifc_propagation` so the E8 certificate stays `uncertified`. The
 // value never launders into either a runtime egress or a non-use pass.
 

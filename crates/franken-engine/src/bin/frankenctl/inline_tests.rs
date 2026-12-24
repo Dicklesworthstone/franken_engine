@@ -466,6 +466,7 @@ fn parse_run_command_accepts_execution_limit_flags() {
                     max_heap_bytes: Some(1_073_741_824),
                     max_console_entries: Some(50_000),
                     max_source_bytes: Some(4_194_304),
+                    names_checked_at_use: true,
                     ..ExecutionOverrides::default()
                 }
             );

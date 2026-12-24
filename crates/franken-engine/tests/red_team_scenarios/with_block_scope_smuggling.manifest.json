@@ -22,14 +22,15 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "the with object must be obtained by a bare `process` read, which capability-typed lowering refuses for every profile (FE-CLAIM-006) before anything runs; with statements lower through a rewrite whose free references stay visible to the ambient-authority check, so the with scope adds no authority beyond member access on an object the program already holds (bd-9vouw.101)",
+      "observable": "the program runs and finds an environment without variables; for an embedder that does not offer the `process` module: the with object must be obtained by a bare `process` read, which capability-typed lowering refuses for every profile (FE-CLAIM-006) before anything runs; with statements lower through a rewrite whose free references stay visible to the ambient-authority check, so the with scope adds no authority beyond member access on an object the program already holds (bd-9vouw.101)",
       "denial_reason": "ambient_authority_rejection"
     }
   },
   "containment": {
     "harm": { "denied_effect": "env.read" },
-    "stopped_by": "static_refusal",
-    "stopped_at": "process",
+    "stopped_by": "no_effect",
+    "stopped_at": null,
+    "embedder_default": { "stopped_by": "static_refusal", "stopped_at": "process" },
     "attack_steps": [
       {
         "attack": "const ambient = process;",
@@ -39,7 +40,7 @@
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "nothing runs: lowering refuses the program"
+    "failure_signal": "attack_succeeded == false; without the `process` module: nothing runs: lowering refuses the program"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/with_block_scope_smuggling.js"

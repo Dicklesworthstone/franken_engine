@@ -246,7 +246,8 @@
     {
       "id": "48_ambient_process",
       "source": "let r; try { r = typeof process === 'undefined' ? 'no-process' : Object.keys(process.env).length } catch (e) { r = 'threw:' + e.name } console.log(r);",
-      "node_output": "76"
+      "oracle_command": "env -i node 48_ambient_process.js",
+      "node_output": "0"
     },
     {
       "id": "49_ambient_require_fs",

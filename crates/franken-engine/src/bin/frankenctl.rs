@@ -88,7 +88,7 @@ use frankenengine_engine::fleet_trace_total_order::{
     FleetNodeProvenance, FleetTraceNode, assemble_fleet_trace, node_id_from_session,
 };
 use frankenengine_engine::hash_tiers::ContentHash;
-use frankenengine_engine::ifc_artifacts::Label;
+use frankenengine_engine::ifc_artifacts::{Label, publish_ordinary_environment};
 use frankenengine_engine::ir_contract::{Ir0Module, Ir4Module};
 use frankenengine_engine::jsx_tsx_parser::JsxRuntimeMode;
 use frankenengine_engine::lowering_pipeline::{
@@ -179,8 +179,9 @@ use frankenengine_engine::ts_normalization::{
 use frankenengine_engine::workspace_locator::{BuildIdentity, build_identity};
 use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
-    DenyAllHostIo, HostIoCapability, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
-    HostIoProvider, HostIoRecorder, HostIoRequest, InMemoryHostIoTranscript,
+    DenyAllHostIo, EnvironmentSnapshotHostIo, HostIoCapability, HostIoError,
+    HostIoExceptionProvenance, HostIoOutcome, HostIoProvider, HostIoRecorder, HostIoRequest,
+    InMemoryHostIoTranscript,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -577,6 +578,8 @@ struct RunArgs {
     parser_max_token_count: Option<u64>,
     /// Resource limits and version-sensitive built-ins for this run.
     overrides: ExecutionOverrides,
+    /// `--env`: the whole environment of the program.
+    environment: BTreeMap<String, String>,
     /// `--safe-mode`: force deterministic Tier-R baseline execution and disable
     /// Tier-B / Compact-Tier-1 fast paths (`bd-perf-v8-qjs-gap-closure-e3bf8.8`).
     safe_mode: bool,
@@ -609,10 +612,19 @@ const MAX_RUN_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 /// encoding. An explicit target is signed even when it matches the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ExecutionOverrides {
-    /// What followed `--`: the program's own arguments (bd-8txao). Giving them
-    /// is the operator's grant to read `process.argv`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    program_arguments: Option<Vec<String>>,
+    /// What followed `--`: the program's own arguments (bd-8txao).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    program_arguments: Vec<String>,
+    /// The names of the variables that `run --env` supplied. The values that
+    /// the program read are among the recorded host effects, and the others are
+    /// not recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    environment_names: Vec<String>,
+    /// Whether `process` and the names of other hosts are ordinary names,
+    /// checked when the program uses them (bd-8z81b). Every run records it. An
+    /// older report does not, and replays as it ran.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    names_checked_at_use: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_heap_objects: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -629,28 +641,42 @@ impl ExecutionOverrides {
     /// Take the program's arguments off the command line. Everything after the
     /// first `--` is the program's, also a flag that `frankenctl` knows.
     fn split_program_arguments(args: &[String]) -> (&[String], Self) {
-        let mut overrides = Self::default();
+        let mut overrides = Self {
+            names_checked_at_use: true,
+            ..Self::default()
+        };
         let Some(end) = args.iter().position(|arg| arg == "--") else {
             return (args, overrides);
         };
-        overrides.program_arguments = Some(args[end + 1..].to_vec());
+        overrides.program_arguments = args[end + 1..].to_vec();
         (&args[..end], overrides)
     }
 
     fn ambient_authority(&self) -> AmbientAuthorityGrant {
-        match self.program_arguments {
-            Some(_) => AmbientAuthorityGrant::TrustedProcessShape,
-            None => AmbientAuthorityGrant::DenyAll,
+        if self.names_checked_at_use {
+            AmbientAuthorityGrant::CheckedAtUse
+        } else {
+            AmbientAuthorityGrant::DenyAll
         }
     }
 
     /// As in Node, the arguments come after a name for the runtime and the
     /// path of the entry. The first says nothing about this host.
     fn give_program_arguments(&self, orchestrator: &mut ExecutionOrchestrator, entry: &str) {
-        if let Some(arguments) = &self.program_arguments {
-            let started_as = ["node".to_string(), entry.to_string()];
-            orchestrator.set_process_argv(started_as.iter().chain(arguments).cloned().collect());
+        let started_as = ["node".to_string(), entry.to_string()];
+        let arguments = &self.program_arguments;
+        orchestrator.set_process_argv(started_as.iter().chain(arguments).cloned().collect());
+    }
+
+    /// What `run` says about its program: the environment has the variables of
+    /// `--env` and no others.
+    fn run_metadata(&self) -> BTreeMap<String, String> {
+        let mut metadata = BTreeMap::new();
+        if self.names_checked_at_use {
+            let names = self.environment_names.clone();
+            publish_ordinary_environment(Some(names), &mut metadata);
         }
+        metadata
     }
 
     /// Consume one shared execution flag and its value at `args[*index]`.
@@ -3664,6 +3690,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut cell_close_budget_ms: Option<u64> = None;
     let mut instruction_budget: Option<u64> = None;
     let mut parser_max_token_count: Option<u64> = None;
+    let mut environment = BTreeMap::new();
     let mut safe_mode = false;
     let mut witness_mode = frankenengine_engine::deterministic_replay::WitnessMode::default();
 
@@ -3687,6 +3714,14 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
                 module_root = Some(PathBuf::from(next_arg(args, &mut index, "--module-root")?));
             }
             "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
+            "--env" => {
+                let (name, value) =
+                    parse_environment_variable(&next_arg(args, &mut index, "--env")?)?;
+                if environment.insert(name.clone(), value).is_some() {
+                    return Err(format!("--env gives {name} twice"));
+                }
+                overrides.environment_names = environment.keys().cloned().collect();
+            }
             "--instruction-budget" => {
                 instruction_budget = Some(parse_instruction_budget_flag(args, &mut index)?);
             }
@@ -3912,10 +3947,22 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
         instruction_budget,
         parser_max_token_count,
         overrides,
+        environment,
         safe_mode,
         calls,
         witness_mode,
     })))
+}
+
+/// `NAME=VALUE`, or `NAME` for the value that `frankenctl` itself was given.
+fn parse_environment_variable(text: &str) -> Result<(String, String), String> {
+    if let Some((name, value)) = text.split_once('=') {
+        return Ok((name.to_string(), value.to_string()));
+    }
+    match std::env::var(text) {
+        Ok(value) => Ok((text.to_string(), value)),
+        Err(error) => Err(format!("--env {text}: {error}")),
+    }
 }
 
 /// Runtime configuration for `frankenctl run` and its strict replay. Both
@@ -6086,6 +6133,7 @@ fn execute_compile(args: CompileArgs) -> Result<i32, String> {
         args.decision_id.clone(),
         args.policy_id.clone(),
     )
+    .with_ambient_authority_grant(AmbientAuthorityGrant::CheckedAtUse)
     .with_typed_hostcall_annotations(typed_hostcall_annotations);
     if args.commonjs_entry {
         context = context.with_authenticated_commonjs_runtime_bindings();
@@ -9490,7 +9538,11 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         .as_ref()
         .map(|path| load_json_file::<CapabilityWitness>(path))
         .transpose()?;
-    let mut capabilities = run_cli_capabilities(args.parse_goal, args.commonjs_entry);
+    let mut capabilities: Vec<String> = args
+        .granted_capabilities()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     let package_id = admitted_package_id(decision.as_ref());
     if let Some(Ok(package)) = decision.as_ref().map(|decision| &decision.admission) {
         capabilities.retain(|capability| package.declares(capability));
@@ -9514,7 +9566,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
         module_root: module_root.clone(),
         capabilities,
         version: env!("CARGO_PKG_VERSION").to_string(),
-        metadata: BTreeMap::new(),
+        metadata: args.overrides.run_metadata(),
     };
     let policy_id = OrchestratorConfig::default().policy_id;
     let mut orchestrator_config = OrchestratorConfig {
@@ -9567,6 +9619,15 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     )?;
     args.overrides
         .give_program_arguments(&mut orchestrator, &source_label);
+    if !args.environment.is_empty() {
+        let denied = Arc::new(ReportHostIo::recording_denials());
+        let provider = EnvironmentSnapshotHostIo::with_provider(args.environment.clone(), denied)
+            .map_err(|error| format!("--env: {error}"))?;
+        orchestrator.set_host_io_with_journal(
+            Arc::new(provider),
+            Arc::new(InMemoryHostEffectJournal::recording()),
+        );
+    }
     if args.emit_profile.is_some() {
         orchestrator.enable_profiling(ProfilingConfig::default());
     }
@@ -9726,7 +9787,7 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
             let receipt = e8_preflight_receipt
                 .as_ref()
                 .expect("data-contract runs always build a preflight receipt");
-            let mut granted = run_cli_capability_set(args.parse_goal, args.commonjs_entry);
+            let mut granted = args.granted_capabilities();
             granted.retain(|capability| package.capabilities.contains(&capability.to_string()));
             Some(write_certificate_bundle(
                 dir,
@@ -9863,6 +9924,9 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     // bd-rc-2026-12-14-bridge-kbhh6.3): emit the full signed report for
     // strict replay, then exit with code 3 whenever an in-flight guardplane
     // hook requested a non-allow containment action.
+    if let Some(notice) = guard_stop_notice(&result.evidence_entries) {
+        eprintln!("{notice}");
+    }
     Ok(CliExitDisposition::from_evidence_entries(&result.evidence_entries).exit_code())
 }
 
@@ -11124,6 +11188,9 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     // A contained run must not look like a successful one to the agent
     // framework consuming this shim (bd-9vouw.60): the report is still
     // written, and the exit code says the guardplane stopped the agent.
+    if let Some(notice) = guard_stop_notice(&result.evidence_entries) {
+        eprintln!("{notice}");
+    }
     Ok(CliExitDisposition::from_evidence_entries(&result.evidence_entries).exit_code())
 }
 
@@ -11178,6 +11245,43 @@ impl CliExitDisposition {
 #[cfg(test)]
 fn agent_sandbox_exit_code<'a>(hook_requested_actions: impl IntoIterator<Item = &'a str>) -> i32 {
     CliExitDisposition::from_hook_requested_actions(hook_requested_actions).exit_code()
+}
+
+/// What the operator reads on stderr when the guard stopped the program: an
+/// exit code alone looks like a crash. Property keys, import names and paths
+/// can come from protected data, so only the report shows them.
+fn guard_stop_notice(
+    entries: &[frankenengine_engine::evidence_ledger::EvidenceEntry],
+) -> Option<String> {
+    let action = entries
+        .iter()
+        .filter_map(|entry| entry.metadata.get("hook_requested_action"))
+        .find(|action| !action.eq_ignore_ascii_case("allow"))?;
+    let decision = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.metadata.get("guardplane_action") == Some(action));
+    let detail = |name: &str| {
+        decision
+            .and_then(|entry| entry.metadata.get(name))
+            .map(String::as_str)
+    };
+    let operation = match detail("guardplane_operation") {
+        Some("call") => match detail("guardplane_callee_name") {
+            Some("Function") => " at a call of `Function`, which compiles text into code",
+            Some("eval") => " at a call of `eval`, which compiles text into code",
+            _ => " at a function call",
+        },
+        Some("import") => " at an import",
+        Some("property_access") => " at a property access",
+        Some("allocation") => " at an allocation",
+        Some("hostcall") => " at a host operation",
+        _ => "",
+    };
+    Some(format!(
+        "the guard stopped this program ({action}){operation}; \
+         the last evidence entries of the report say where and why"
+    ))
 }
 
 /// Documented `run` / `agent-sandbox` exit code for a guardplane-contained run.
@@ -13426,7 +13530,7 @@ mod failed_run_input_compatibility_tests {
         let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
             config.clone(),
             run_runtime_config(None, &overrides),
-            AmbientAuthorityGrant::DenyAll,
+            overrides.ambient_authority(),
             authority.clone(),
         )
         .expect("orchestrator");
@@ -13439,7 +13543,7 @@ mod failed_run_input_compatibility_tests {
             module_root: None,
             capabilities: vec!["module_load".to_string(), "builtin".to_string()],
             version: env!("CARGO_PKG_VERSION").to_string(),
-            metadata: BTreeMap::new(),
+            metadata: overrides.run_metadata(),
         };
         let error = orchestrator
             .execute_resolved_entry_with_resolver(&package, &entry, installed)
@@ -13825,8 +13929,11 @@ fn format_orchestration_error(command: &str, input: &Path, error: &OrchestratorE
     if let Some(classification) = classify_run_error(error) {
         detail.push_str(format!("\nclassification: {classification}").as_str());
     }
-    if asks_for_arguments(error) {
-        detail.push_str("\nhint: to let the program read its arguments, put them after `--`");
+    if command == "agent-sandbox" && is_refused_environment_read(error) {
+        detail.push_str(
+            "\nhint: process.env needs a tool grant for `env_read`; the variables are those that \
+             the manifest lists in `environment`",
+        );
     }
     if command == "run"
         && let OrchestratorError::Parse(parse_error) = error.primary_error()
@@ -13845,23 +13952,13 @@ fn format_orchestration_error(command: &str, input: &Path, error: &OrchestratorE
     detail
 }
 
-/// Whether the program was stopped at `process.argv` or another name that
-/// describes its process, before the run or in it.
-fn asks_for_arguments(error: &OrchestratorError) -> bool {
-    use frankenengine_engine::{capability, effect_set::EffectKind};
-    match (lowering_rejection(error), error.primary_error()) {
-        (
-            Some(LoweringRejection::AmbientAuthority {
-                required_effect, ..
-            }),
-            _,
-        ) => required_effect == EffectKind::ProcessShapeRead.to_string(),
-        (
-            None,
-            OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability }),
-        ) => capability == capability::UTIL_PROCESS_ARGV_CAPABILITY,
-        _ => false,
-    }
+/// Whether the program was stopped at a variable of `process.env`.
+fn is_refused_environment_read(error: &OrchestratorError) -> bool {
+    matches!(
+        error.primary_error(),
+        OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+            if *capability == RuntimeCapability::EnvRead.to_string()
+    )
 }
 
 fn classify_run_error(error: &OrchestratorError) -> Option<&'static str> {
@@ -13982,6 +14079,18 @@ fn emit_lowering_rejection(
         eprintln!("rejection report file was not written: {write_error}");
     }
     Ok(output.exit_code)
+}
+
+impl RunArgs {
+    /// What this run grants its program, before a package or a witness narrows
+    /// it: the profile of the command, and the variables of `--env`.
+    fn granted_capabilities(&self) -> BTreeSet<RuntimeCapability> {
+        let mut granted = run_cli_capability_set(self.parse_goal, self.commonjs_entry);
+        if !self.environment.is_empty() {
+            granted.insert(RuntimeCapability::EnvRead);
+        }
+        granted
+    }
 }
 
 /// The typed capability profile a `frankenctl run` grants (the certifier's
@@ -16897,7 +17006,7 @@ fn prepare_run_replay(
                 .clone()
                 .unwrap_or_else(|| run_cli_capabilities(parse_goal, input.commonjs_entry)),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            metadata: BTreeMap::new(),
+            metadata: input.overrides.run_metadata(),
         }
     };
     let source_hash = ContentHash::compute(input.source.as_bytes());
@@ -17406,7 +17515,7 @@ fn prepare_failed_run_replay(
                 .clone()
                 .unwrap_or_else(|| run_cli_capabilities(parse_goal, input.commonjs_entry)),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            metadata: BTreeMap::new(),
+            metadata: input.overrides.run_metadata(),
         }
     };
     let source_hash = ContentHash::compute(input.source.as_bytes());
@@ -18009,6 +18118,7 @@ fn build_replay_debug_state_producer(
         "replay-debug".to_string(),
         "replay-debug".to_string(),
     )
+    .with_ambient_authority_grant(AmbientAuthorityGrant::CheckedAtUse)
     .with_typed_hostcall_annotations(typed_hostcall_annotations);
     if commonjs {
         context = context.with_authenticated_commonjs_runtime_bindings();
@@ -18028,6 +18138,9 @@ fn build_replay_debug_state_producer(
         RuntimeCapability::HeapAllocate,
         RuntimeCapability::Console,
     ]);
+    config.process_is_global = true;
+    config.process_shape_read_allowed = true;
+    config.ordinary_environment = Some(Vec::new());
     if commonjs {
         config.commonjs_entry = true;
         config
@@ -23148,8 +23261,9 @@ fn check_usage() -> String {
         "",
         "  Parses + lowers <file> to IR2 and reports, projected onto source spans:",
         "    - the minimal capability footprint required by its SUPPORTED syntax,",
-        "    - each ambient-authority access rejected at the lowering boundary",
-        "      (error[FE-CAP-0001], with the implied RuntimeCapability + span),",
+        "    - the first ambient-authority access (error[FE-CAP-0001], with the",
+        "      implied RuntimeCapability + span). frankenctl run refuses eval; it",
+        "      gives the program a process object without the host's environment,",
         "    - IFC findings (denied flow error[FE-CAP-0002]; declassification",
         "      obligation error[FE-CAP-0003]; flow only the check at run time can",
         "      decide error[FE-CAP-0005]),",
@@ -23325,7 +23439,7 @@ fn run_usage() -> String {
         "      [--node-builtins node22|node24|node26]",
         "      [--package <signed-extension.json> --package-trust <trust.json>",
         "       --expected-package-trust-digest <hex> --package-revocations <list.json>]",
-        "      [--calls <calls.jsonl|->] [-- <argument>...]",
+        "      [--env <NAME[=VALUE]>]... [--calls <calls.jsonl|->] [-- <argument>...]",
         "",
         "  --package runs a program only if a trusted publisher signed it, every",
         "  listed file is unchanged, and nothing about it is revoked. The run gets",
@@ -23344,8 +23458,12 @@ fn run_usage() -> String {
         "",
         "  Everything after -- belongs to the program, which finds it in process.argv",
         "  as in Node: `node`, the path of the entry, then the arguments. The report",
-        "  records them, and replay repeats them. Without -- a program that reads",
-        "  process.argv is refused.",
+        "  records them, and replay repeats them.",
+        "",
+        "  process.env is empty, whatever the environment of frankenctl holds. --env",
+        "  gives the program one variable: NAME=VALUE, or NAME for the value that",
+        "  frankenctl has. The report names them and records each value that the",
+        "  program reads.",
         "",
         "  With --witness, a run without --goal uses the goal the witness was made for.",
         "",

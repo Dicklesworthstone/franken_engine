@@ -9,7 +9,8 @@
 //!    artifacts when supplied distinct real inputs.
 //! 3. `reports lowering-gap --input <file>` parses & lowers real JS files (exit 0 on
 //!    clean source, exit 2 on unparseable/unsupported source).
-//! 4. `frankenctl check` vs `frankenctl run` default-policy parity on `process.env.HOME`.
+//! 4. `frankenctl check` names the authority of `process.env.HOME`, and `run` does not give
+//!    the program the variable of the host (bd-8z81b).
 //! 5. `red_team_compromise_rate_metric_gate` rejects phantom `frankenctl red-team replay`
 //!    commands and sequential fake SHA-256 hex placeholders fail-closed.
 
@@ -321,7 +322,7 @@ fn reports_lowering_gap_scans_real_user_js_files_and_check_matches_run_default_p
     let lg_broken_json: serde_json::Value = serde_json::from_slice(&lg_broken.stdout).unwrap();
     assert_eq!(lg_broken_json["parse_failed_count"], 1);
 
-    // 3. check vs run default-policy parity on `process.env.HOME`.
+    // 3. `process.env.HOME`: check names the authority, and run has no variables.
     let env_js = dir.path().join("env_read.js");
     fs::write(&env_js, "const home = process.env.HOME; home;\n").unwrap();
     let check_out = Command::new(FRANKENCTL_BIN)
@@ -341,19 +342,25 @@ fn reports_lowering_gap_scans_real_user_js_files_and_check_matches_run_default_p
             .any(|finding| finding["error_code"] == "FE-CAP-0004"),
         "expected FE-CAP-0004 finding for process.env.HOME under default policy: {check_json}"
     );
+    let print_js = dir.path().join("env_print.js");
+    fs::write(&print_js, "console.log('home is', process.env.HOME);\n").unwrap();
     let run_out = Command::new(FRANKENCTL_BIN)
         .args([
             "run",
             "--input",
-            env_js.to_str().unwrap(),
+            print_js.to_str().unwrap(),
             "--extension-id",
             "ext-env-parity",
         ])
+        .env("HOME", "/home/of-the-host")
         .output()
         .expect("frankenctl run env_read.js");
+    let run_text = String::from_utf8_lossy(&run_out.stdout).into_owned();
     assert!(
-        !run_out.status.success(),
-        "frankenctl run must also refuse ungranted process.env.HOME"
+        run_out.status.success()
+            && run_text.contains("home is undefined")
+            && !run_text.contains("of-the-host"),
+        "frankenctl run must not show the host's HOME: {run_text}"
     );
 
     // 4. Red-team compromise-rate gate rejects phantom replay command & fake hashes.

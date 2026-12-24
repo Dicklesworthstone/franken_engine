@@ -4193,7 +4193,7 @@ impl InterpreterCore {
             crate::capability::ENV_SETTING_READ_CAPABILITY
                 | crate::capability::ENV_SETTING_HAS_CAPABILITY
         );
-        if is_setting && !self.config.ordinary_environment {
+        if is_setting && self.config.ordinary_environment.is_none() {
             return Err(InterpreterError::CapabilityDenied {
                 capability: capability.to_string(),
             });

@@ -55,7 +55,9 @@ enum Expect {
 /// private class elements (bd-9vouw.64, 2026-09-30), and 08 and 44 with the
 /// backtracking RegExp matcher for look-around and backreferences
 /// (bd-9vouw.89), and 49 once a plain `.js` file ran as CommonJS
-/// (bd-9vouw.541, 2026-12-22).
+/// (bd-9vouw.541, 2026-12-22), and 48 once `process` was the object of
+/// `require('process')` (bd-8z81b, 2026-12-23). `run` has no environment
+/// variables, so its Node output is that of a Node without any.
 const LEDGER: &[(&str, Expect)] = &[
     ("01_closure", Expect::Pass),
     ("02_class_super", Expect::Pass),
@@ -104,7 +106,7 @@ const LEDGER: &[(&str, Expect)] = &[
     ("45_date_methods", Expect::Pass),
     ("46_catch_message", Expect::Pass),
     ("47_number_to_string", Expect::Pass),
-    ("48_ambient_process", Expect::DeniedByDesign),
+    ("48_ambient_process", Expect::Pass),
     ("49_ambient_require_fs", Expect::Pass),
     ("50_getter_label_join", Expect::Pass),
     ("51_function_own_props_and_statics", Expect::Pass),

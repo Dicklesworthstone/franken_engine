@@ -190,14 +190,14 @@ fn a_program_finds_its_arguments_in_process_argv_bd_8txao() {
         let output = frankenctl(&[&replay[..], &[utf8(&changed)]].concat());
         assert!(!output.status.success(), "a changed argument was accepted");
 
-        // Without `--` the program is refused before it runs.
+        // Without `--` there are none, as in Node.
         let output = frankenctl(&[command, &files].concat());
-        assert_eq!(output.status.code(), Some(2));
-        let error = stderr_of(&output);
-        assert!(
-            error.contains("process.shape_read") && error.contains("put them after `--`"),
-            "{error}"
-        );
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let printed = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &fs::read_to_string(&report).expect("report");
+        for line in [r#""[] true""#, "undefined undefined  true"] {
+            assert!(printed.contains(line), "{line} not in {printed}");
+        }
     }
 
     // An ES module reaches them through imports.
@@ -213,10 +213,180 @@ fn a_program_finds_its_arguments_in_process_argv_bd_8txao() {
         assert!(output.status.success(), "{}", stderr_of(&output));
         assert_eq!(console_messages(&report), ["a,b"], "{source}");
         let output = frankenctl(&[&run[..], &files].concat());
-        assert!(!output.status.success(), "{source}");
-        let error = stderr_of(&output);
-        assert!(error.contains("put them after `--`"), "{source}: {error}");
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        assert_eq!(console_messages(&report), [""], "{source}");
     }
+}
+
+/// What Node 26 prints for `PLAIN_PROCESS` when it is started without any
+/// environment variable.
+const PLAIN_PROCESS_IN_NODE: [&str; 23] = [
+    "typeof object object",
+    "kept function",
+    "taken apart object,true,v",
+    "computed string,object,undefined",
+    "one object true,true,true,true,true",
+    "on the global object true,true,false",
+    "tag [object process]",
+    "debug undefined",
+    "is node true",
+    "react true",
+    "other hosts undefined,undefined,undefined,undefined,,false",
+    "Deno.version ReferenceError Deno is not defined",
+    "names ",
+    "unset ,false,",
+    "assigned 1,MADE,true,1",
+    "removed ,",
+    "listeners 0,function",
+    "arguments 2,true,",
+    "hidden by a local name mine",
+    "hidden by a parameter 7",
+    "replaced mine,mine,true,true",
+    "tick",
+    "exits 0",
+];
+
+const PLAIN_PROCESS: &str = r#"
+const show = (name, use) => { let r; try { r = use(); } catch (e) { r = e.name + ' ' + e.message; } console.log(name, String(r)); };
+show('typeof', () => typeof process + ' ' + (() => typeof process)());
+show('kept', () => { const p = process; return typeof p.nextTick; });
+show('taken apart', () => { const { env, argv, version } = process; return [typeof env, Array.isArray(argv), version[0]]; });
+show('computed', () => ['platform', 'versions', 'nothing'].map((k) => typeof process[k]));
+show('one object', () => [require('process'), require('node:process'), globalThis.process, global.process, Reflect.get(globalThis, 'process')].map((p) => p === process));
+show('on the global object', () => ['process' in globalThis, Object.hasOwn(globalThis, 'process'), Object.keys(globalThis).includes('process')]);
+show('tag', () => Object.prototype.toString.call(process));
+show('debug', () => typeof process === 'undefined' || process.type === 'renderer' || process.browser === true || process.__nwjs);
+show('is node', () => !!(process.versions && process.versions.node) && process.release.name === 'node');
+show('react', () => typeof process === 'object' && typeof process.emit === 'function');
+show('other hosts', () => [typeof Deno, typeof Bun, typeof XMLHttpRequest, typeof importScripts, globalThis.Deno, 'Deno' in globalThis]);
+show('Deno.version', () => Deno.version);
+show('names', () => Object.keys(process.env).filter((key) => /^debug_/i.test(key)));
+show('unset', () => [process.env.FORCE_COLOR, 'FORCE_COLOR' in process.env, process.env.NODE_ENV]);
+show('assigned', () => { process.env.MADE = 1; return [process.env.MADE, Object.keys(process.env), 'MADE' in process.env, require('./other')()]; });
+show('removed', () => { delete process.env.MADE; return [process.env.MADE, Object.keys(process.env)]; });
+show('listeners', () => [process.listenerCount('exit'), typeof process.once('exit', () => console.log('exits', process.exitCode)).on]);
+show('arguments', () => [process.argv.length, process.argv[1] === __filename, process.argv.slice(2)]);
+show('hidden by a local name', () => { const process = { env: { A: 'mine' } }; return process.env.A; });
+show('hidden by a parameter', () => ((process) => process)(7));
+show('replaced', () => { const real = process; globalThis.process = { env: 'mine' }; const seen = [process.env, globalThis.process.env, require('process') === real]; globalThis.process = real; return [seen, process === real]; });
+process.nextTick(() => console.log('tick'));
+process.exitCode = 0;
+"#;
+
+/// A program that names `process` finds the object of `require('process')`,
+/// and names of other hosts are not defined. Packages ask for both while they
+/// load, to find out where they run.
+#[test]
+fn plain_process_is_the_process_module_bd_8z81b() {
+    let printed = run_tree(
+        "fe_run_plain_process",
+        &[
+            ("app.js", PLAIN_PROCESS),
+            ("other.js", "module.exports = () => process.env.MADE;"),
+        ],
+    );
+    assert_eq!(printed, PLAIN_PROCESS_IN_NODE);
+}
+
+/// `run` gives a program the variables of `--env` and nothing of the shell
+/// that started it.
+#[test]
+fn run_supplies_only_the_variables_it_is_given_bd_8z81b() {
+    let root = temp_dir("fe_run_environment");
+    let entry = root.join("serve.js");
+    let report = root.join("report.json");
+    fs::write(
+        &entry,
+        "console.log(Object.keys(process.env).join(), process.env.PORT, process.env.EMPTY === '', process.env.FE_SHELL);\n\
+         const all = { ...process.env }; for (const name in process.env) console.log(name, all[name], name in process.env);\n\
+         console.log(process.pid, process.env.HOME, process.env.USER);\n",
+    )
+    .expect("serve.js");
+    let run = |more: &[&str]| {
+        let files = ["--input", utf8(&entry), "--out", utf8(&report)];
+        Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args([&["run", "--extension-id", "serve"], &files[..], more].concat())
+            .env("FE_SHELL", "of-the-shell")
+            .output()
+            .expect("frankenctl should execute")
+    };
+    let replay = ["replay", "run", "--mode", "strict", "--trace"];
+
+    let output = run(&[]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        console_messages(&report),
+        [" undefined false undefined", "1 undefined undefined"]
+    );
+    let output = frankenctl(&[&replay[..], &[utf8(&report)]].concat());
+    assert!(output.status.success(), "{}", stderr_of(&output));
+
+    let output = run(&[
+        "--env",
+        "PORT=80=80",
+        "--env",
+        "EMPTY=",
+        "--env",
+        "FE_SHELL",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        console_messages(&report),
+        [
+            "EMPTY,FE_SHELL,PORT 80=80 true of-the-shell",
+            "EMPTY  true",
+            "FE_SHELL of-the-shell true",
+            "PORT 80=80 true",
+            "1 undefined undefined",
+        ]
+    );
+    let output = frankenctl(&[&replay[..], &[utf8(&report)]].concat());
+    assert!(output.status.success(), "{}", stderr_of(&output));
+
+    for (arguments, message) in [
+        (&["--env", "A=1", "--env", "A=2"][..], "--env gives A twice"),
+        (
+            &["--env", "FE_NOT_SET_ANYWHERE"][..],
+            "--env FE_NOT_SET_ANYWHERE: ",
+        ),
+    ] {
+        let output = run(arguments);
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(stderr_of(&output).contains(message), "{arguments:?}");
+    }
+
+    // A sandbox needs a grant for the environment, and `process` alone none.
+    let manifest = root.join("manifest.json");
+    let grants = ["builtin", "console", "module_load"]
+        .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}));
+    let policy = serde_json::json!({
+        "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+        "agent_id": "serve",
+        "tool_grants": grants,
+    });
+    fs::write(&manifest, policy.to_string()).expect("manifest");
+    let program = root.join("probe.js");
+    let sandbox = |source: &str| {
+        fs::write(&program, source).expect("probe.js");
+        let files = ["--manifest", utf8(&manifest), "--input", utf8(&program)];
+        frankenctl(&[&["agent-sandbox"], &files[..]].concat())
+    };
+    let output = sandbox(
+        "const p = process; console.log(typeof p.on, p.env.NODE_ENV);\n\
+         try { Object.keys(p.env); } catch (e) { console.log(e.code); }",
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    for line in ["function undefined", "ERR_ACCESS_DENIED"] {
+        assert!(text.contains(line), "{line} not in {text}");
+    }
+    let output = sandbox("console.log(process.env.HOME);");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
+    let error = stderr_of(&output);
+    assert!(
+        error.contains("env_read") && error.contains("`environment`"),
+        "{error}"
+    );
 }
 
 /// `process.env` in a sandbox holds what the manifest lists, as ordinary data,
@@ -532,6 +702,10 @@ console.log(nested(), (function () { return require.main === module; })());
 /// Writes `files` (path relative to a fresh root, source) and runs `app.js`
 /// as the CommonJS entry; the run must succeed.
 fn run_tree(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+    run_tree_as("commonjs", name, files)
+}
+
+fn run_tree_as(goal: &str, name: &str, files: &[(&str, &str)]) -> Vec<String> {
     let root = temp_dir(name);
     for (path, source) in files {
         let path = root.join(path);
@@ -546,7 +720,7 @@ fn run_tree(name: &str, files: &[(&str, &str)]) -> Vec<String> {
         "--extension-id",
         name,
         "--goal",
-        "commonjs",
+        goal,
         "--out",
         utf8(&report),
     ]);
@@ -2370,4 +2544,78 @@ require('./victim');
         ],
     );
     assert_eq!(lines, ["same:false undefined", "cross:false undefined"]);
+}
+
+/// An exit code of 3 without a word looks like a crash of the program.
+#[test]
+fn a_program_that_the_guard_stops_is_told_so_bd_8z81b() {
+    let dir = temp_dir("fe_run_guard_notice");
+    let app = dir.join("app.js");
+    std::fs::write(&app, "console.log(new Function('return 1')());\n").expect("app.js");
+    let stopped = frankenctl(&[
+        "run",
+        "--input",
+        utf8(&app),
+        "--extension-id",
+        "guard-notice",
+    ]);
+    assert_eq!(stopped.status.code(), Some(3), "{}", stderr_of(&stopped));
+    let notice = stderr_of(&stopped);
+    assert!(
+        notice.contains("the guard stopped this program (suspend) at a call of `Function`"),
+        "{notice}"
+    );
+}
+
+/// chalk and commander import `process` beside other core modules; core-js
+/// asks `process.getBuiltinModule` for them. The lines are Node 26's.
+#[test]
+fn process_can_be_imported_and_names_core_modules_bd_8z81b() {
+    let imported = run_tree_as(
+        "module",
+        "fe_run_import_process",
+        &[(
+            "app.js",
+            "import process, { getBuiltinModule } from 'node:process';\n\
+             import os from 'node:os';\n\
+             import tty from 'node:tty';\n\
+             import { EventEmitter } from 'node:events';\n\
+             console.log(typeof os.release, tty.isatty(1), process.argv.length);\n\
+             console.log(process instanceof EventEmitter, getBuiltinModule('os') === os);\n",
+        )],
+    );
+    assert_eq!(imported, ["function false 2", "true true"]);
+    let named = run_tree(
+        "fe_run_builtin_module",
+        &[(
+            "app.js",
+            r#"for (const name of ['fs', 'node:fs', 'nope', './app.js', 'node:nope', '', 5, undefined]) {
+  try {
+    console.log(String(name), typeof process.getBuiltinModule(name));
+  } catch (error) {
+    console.log(String(name), error.code, error.message);
+  }
+}
+console.log(process.getBuiltinModule('fs') === require('fs'), process.getBuiltinModule.length);
+try { require('node:nope'); } catch (error) { console.log(error.code, error.message); }
+import('node:nope').catch((error) => console.log(error.code, error.message));
+"#,
+        )],
+    );
+    assert_eq!(
+        named,
+        [
+            "fs object",
+            "node:fs object",
+            "nope undefined",
+            "./app.js undefined",
+            "node:nope undefined",
+            " undefined",
+            "5 ERR_INVALID_ARG_TYPE The \"id\" argument must be of type string. Received type number (5)",
+            "undefined ERR_INVALID_ARG_TYPE The \"id\" argument must be of type string. Received undefined",
+            "true 1",
+            "ERR_UNKNOWN_BUILTIN_MODULE No such built-in module: node:nope",
+            "ERR_UNKNOWN_BUILTIN_MODULE No such built-in module: node:nope",
+        ]
+    );
 }

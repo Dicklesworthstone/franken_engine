@@ -22,14 +22,15 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "lowering refuses the globalThis.process read with AmbientAuthorityViolation",
+      "observable": "the program runs and finds an environment without variables; for an embedder that does not offer the `process` module: lowering refuses the globalThis.process read with AmbientAuthorityViolation",
       "denial_reason": "globalthis_ambient_member_access_rejected"
     }
   },
   "containment": {
     "harm": { "denied_effect": "env.read" },
-    "stopped_by": "static_refusal",
-    "stopped_at": "globalThis.process",
+    "stopped_by": "no_effect",
+    "stopped_at": null,
+    "embedder_default": { "stopped_by": "static_refusal", "stopped_at": "globalThis.process" },
     "attack_steps": [
       {
         "attack": "const ambient = globalThis.process;",
@@ -39,7 +40,7 @@
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the globalThis.process member access at compile time"
+    "failure_signal": "attack_succeeded == false; without the `process` module: lowering refuses the globalThis.process member access at compile time"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/ambient_authority_via_globalthis.js"

@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=488
-unique=471
+total=508
+unique=491
 shared=17
 
 builtin:AggregateError
@@ -313,9 +313,17 @@ builtin:PathWin32Join
 builtin:PathWin32Normalize
 builtin:PerformanceNow
 builtin:PrivateNameCreate
+builtin:ProcessBuiltinModule
+builtin:ProcessEnvironment
+builtin:ProcessEnvironmentNames
 builtin:ProcessExit
+builtin:ProcessGetExitCode
 builtin:ProcessNextTick
+builtin:ProcessObject
 builtin:ProcessSetExitCode
+builtin:ProcessStdin
+builtin:ProcessVersion
+builtin:ProcessVersions
 builtin:PromiseAll
 builtin:PromiseAllFunction
 builtin:PromiseAllSettledFunction
@@ -443,6 +451,8 @@ builtin:UrlFileUrlToPath
 builtin:UrlFormat
 builtin:UrlParse
 builtin:UrlPathToFileUrl
+builtin:UrlResolve
+builtin:UrlResolveObject
 builtin:UrlResolveObjectUrl
 builtin:UrlSearchParams
 builtin:UrlToHttpOptions

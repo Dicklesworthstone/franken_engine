@@ -702,7 +702,7 @@ const PROBE_LEDGER: &[(&str, ProbeExpect)] = &[
     ("45_date_methods", ProbeExpect::Pass),
     ("46_catch_message", ProbeExpect::Pass),
     ("47_number_to_string", ProbeExpect::Pass),
-    ("48_ambient_process", ProbeExpect::DeniedByDesign),
+    ("48_ambient_process", ProbeExpect::Pass),
     ("49_ambient_require_fs", ProbeExpect::Pass),
     ("50_getter_label_join", ProbeExpect::Pass),
     ("51_function_own_props_and_statics", ProbeExpect::Pass),
@@ -1005,10 +1005,10 @@ fn capstone_ac3_dist_archive_offline_installer_and_shipped_61_probe_truth_gate()
     let probes_passed = passed_count.load(Ordering::Relaxed);
     let probes_denied = denied_count.load(Ordering::Relaxed);
     assert_eq!(
-        probes_passed, 57,
-        "expected 57/61 exact Node-passing probes"
+        probes_passed, 58,
+        "expected 58/61 exact Node-passing probes"
     );
-    assert_eq!(probes_denied, 4, "expected 4/61 DeniedByDesign probes");
+    assert_eq!(probes_denied, 3, "expected 3/61 DeniedByDesign probes");
     assert_eq!(probes_passed + probes_denied, 61);
 
     // 5. Execute TypeScript, React compile + doctor, and offline replay round-trip

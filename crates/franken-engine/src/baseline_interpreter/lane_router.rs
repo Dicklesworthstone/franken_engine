@@ -2933,6 +2933,7 @@ impl InterpreterConfig {
                 .max()
                 .unwrap_or(0);
             crate::reserve_eval_register_capacity(&mut self, widest_frame)?;
+            self.size_registers_for_modules = true;
         }
         let ceiling =
             crate::lowering_pipeline::lowered_unit_flow_label_ceiling(&lowered.ir2, provenance);

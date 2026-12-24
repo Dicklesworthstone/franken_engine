@@ -5616,6 +5616,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         specifier: &str,
     ) -> Result<bool, InterpreterError> {
+        self.widen_register_window(module)?;
         let snapshot = self.snapshot_module_execution()?;
         let previous_cjs_context = self.active_cjs_context.take();
         if let Err(err) = self.prepare_module_execution(specifier) {
@@ -5675,6 +5676,7 @@ impl InterpreterCore {
         specifier: &str,
         materialize_guest_errors: bool,
     ) -> Result<(), InterpreterError> {
+        self.widen_register_window(module)?;
         let snapshot = self.snapshot_module_execution()?;
         let previous_cjs_context = self.active_cjs_context.take();
         let parent_module_object = previous_cjs_context

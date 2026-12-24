@@ -488,7 +488,7 @@ fn explicit_reference_execution_restores_an_outer_plan_after_success_or_error() 
 }
 
 #[test]
-fn retained_frame_prefix_preserves_stride_clearing_and_snapshot_charges() {
+fn a_verified_loaded_module_gets_windows_of_its_own_width_bd_agwxo() {
     let mut module = test_module_with_functions(
         vec![
             Ir3Instruction::LoadInt { dst: 1, value: 7 },
@@ -516,36 +516,30 @@ fn retained_frame_prefix_preserves_stride_clearing_and_snapshot_charges() {
         core.write_reg_with_label(1, Value::str("caller"), Label::Secret)
             .unwrap();
         core.sync_estimated_memory_bytes().unwrap();
-        let enter = |core: &mut InterpreterCore, module: &Ir3Module| {
+        // From the frame at base 0, which holds a full window.
+        let enter_first = |core: &mut InterpreterCore, module: &Ir3Module, expected: usize| {
+            (core.register_base, core.register_width) = (0, width);
             core.enter_stacked_register_frame_for_function(module, None, 0)
                 .unwrap();
-            assert_eq!(core.register_width, width);
+            assert_eq!((core.register_base, core.register_width), (width, expected));
+            assert_eq!(core.register_dirty_end, width + expected);
         };
-        enter(&mut core, &owner);
-        assert_eq!(core.register_base, width);
-        assert_eq!(core.register_dirty_end, width + 2);
+        enter_first(&mut core, &owner, 2);
         assert_eq!(core.registers.len(), width * 2);
         assert_eq!(core.register_labels.len(), width * 2);
         core.write_reg_with_label(1, Value::str("child"), Label::Secret)
             .unwrap();
-        // A runtime write beyond the verified bytecode operands widens
-        // the live range. A deeper call must not overlap it.
-        let last = u32::try_from(width - 1).unwrap();
-        core.write_reg_with_label(last, Value::Int(9), Label::Confidential)
+        core.enter_stacked_register_frame_for_function(&owner, None, 0)
             .unwrap();
-        assert_eq!(core.register_dirty_end, width * 2);
-        enter(&mut core, &owner);
-        assert_eq!(core.register_base, width * 2);
-        assert_eq!(core.registers[width * 2 - 1], Value::Int(9));
-        assert_eq!(core.register_labels[width * 2 - 1], Label::Confidential);
+        assert_eq!((core.register_base, core.register_width), (width + 2, 2));
+        assert_eq!(core.registers[width + 1], Value::str("child"));
+        assert_eq!(core.register_labels[width + 1], Label::Secret);
         core.write_reg_with_label(0, Value::str("grandchild"), Label::TopSecret)
             .unwrap();
         let seed = core.capture_execution_seed().unwrap();
-        core.register_base = 0;
-        enter(&mut core, &owner);
-        assert_eq!(core.registers.len(), width * 3);
-        assert_eq!(core.register_labels.len(), width * 3);
-        assert_eq!(core.register_dirty_end, width + 2);
+        enter_first(&mut core, &owner, 2);
+        assert_eq!(core.registers.len(), width * 2 + 2);
+        assert_eq!(core.register_labels.len(), width * 2 + 2);
         assert_eq!(core.registers[1], Value::str("caller"));
         assert_eq!(core.register_labels[1], Label::Secret);
         assert!(
@@ -553,10 +547,10 @@ fn retained_frame_prefix_preserves_stride_clearing_and_snapshot_charges() {
                 .iter()
                 .all(|v| matches!(v, Value::Undefined))
         );
-        assert!(core.register_labels.is_range_public(width..width * 3));
+        assert!(core.register_labels.is_range_public(width..width * 2 + 2));
         seed.inspect(|saved| match saved {
             ExecutionSeed::Materialized { registers, .. } => {
-                assert_eq!(registers[width * 2], Value::str("grandchild"));
+                assert_eq!(registers[width + 2], Value::str("grandchild"));
             }
             ExecutionSeed::Lazy { .. } => panic!("a clear must capture its preimage"),
         });
@@ -566,9 +560,7 @@ fn retained_frame_prefix_preserves_stride_clearing_and_snapshot_charges() {
         );
         assert_eq!(core.module_state.frame_checks.len(), 1);
         // Even a byte-identical copy at a different address has no proof.
-        core.register_base = 0;
-        enter(&mut core, &module);
-        assert_eq!(core.register_dirty_end, width * 2);
+        enter_first(&mut core, &module, width);
         // Replace the retained program while the original is still live.
         // The name and descriptor stay identical but a target escapes.
         let mut changed = module.clone();
@@ -579,13 +571,80 @@ fn retained_frame_prefix_preserves_stride_clearing_and_snapshot_charges() {
             .get_mut(&module.header.source_label)
             .unwrap()
             .compiled_module = Some(Arc::clone(&changed));
-        core.register_base = 0;
-        enter(&mut core, &changed);
-        assert_eq!(core.register_dirty_end, width * 2);
+        enter_first(&mut core, &changed, width);
         assert_eq!(core.module_state.frame_checks.len(), 2);
         core.reset_repeat_execution_state().unwrap();
         assert!(core.module_state.frame_checks.is_empty());
     }
+}
+
+/// bd-8zkkq: loading a module raises the window only where the host said so,
+/// charges the carriers as `reserve_eval_register_capacity` does for the
+/// entry, and leaves the limits alone when it cannot.
+#[test]
+fn a_wide_module_raises_the_register_window_within_the_memory_budget_bd_8zkkq() {
+    let module_of = |frame_size| {
+        test_module_with_functions(
+            vec![Ir3Instruction::Halt],
+            vec![Ir3FunctionDesc {
+                entry: 0,
+                arity: 0,
+                frame_size,
+                name: Some("wide".to_owned()),
+                is_generator: false,
+                rest_param_index: None,
+            }],
+        )
+    };
+    let limits = |core: &InterpreterCore| {
+        (
+            core.config.max_registers,
+            core.config.max_total_memory_bytes,
+        )
+    };
+    let core_with = |sized: bool| {
+        let mut config = test_quickjs_config();
+        config.size_registers_for_modules = sized;
+        InterpreterCore::new(config, "wide-module")
+    };
+
+    let mut fixed = core_with(false);
+    let configured = limits(&fixed);
+    fixed.widen_register_window(&module_of(300)).unwrap();
+    assert_eq!(limits(&fixed), configured);
+
+    let mut core = core_with(true);
+    core.widen_register_window(&module_of(256)).unwrap();
+    assert_eq!(limits(&core), configured);
+    let mut expected = core.config.clone();
+    crate::reserve_eval_register_capacity(&mut expected, 300).unwrap();
+    core.widen_register_window(&module_of(300)).unwrap();
+    assert_eq!(core.config, expected);
+    assert!(limits(&core).1 < configured.1);
+    core.widen_register_window(&module_of(280)).unwrap();
+    assert_eq!(core.config, expected, "a narrower module changes nothing");
+
+    // Arguments past the frame are found from the end of the window.
+    let depth = core.install_argument_overflow(vec![Value::Int(1)], vec![Label::Public], 0);
+    core.widen_register_window(&module_of(400)).unwrap();
+    assert_eq!(core.config, expected);
+    assert_eq!(core.read_reg(300).unwrap(), Value::Int(1));
+    core.restore_argument_overflow(depth);
+    core.widen_register_window(&module_of(400)).unwrap();
+    assert_eq!(core.config.max_registers, 400);
+
+    // The reservation fits the budget, but not beside what is in use.
+    let mut full = core_with(true);
+    let mut reserved = full.config.clone();
+    crate::reserve_eval_register_capacity(&mut reserved, 300).unwrap();
+    let reservation = configured.1 - reserved.max_total_memory_bytes;
+    full.config.max_total_memory_bytes = full.estimated_memory_bytes + reservation - 1;
+    let before = limits(&full);
+    assert!(matches!(
+        full.widen_register_window(&module_of(300)),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(limits(&full), before);
 }
 
 #[test]

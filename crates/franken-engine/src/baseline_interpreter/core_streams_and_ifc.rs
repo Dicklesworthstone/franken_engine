@@ -11890,6 +11890,45 @@ impl InterpreterCore {
         drop(snapshot);
     }
 
+    /// Give `module` the registers that its widest function needs, where the
+    /// host sizes the window for its program (bd-8zkkq). The window stays that
+    /// wide, because any other module can call those functions later.
+    pub(super) fn widen_register_window(
+        &mut self,
+        module: &Ir3Module,
+    ) -> Result<(), InterpreterError> {
+        let widest = module
+            .function_table
+            .iter()
+            .map(|function| function.frame_size)
+            .max()
+            .unwrap_or(0);
+        if !self.config.size_registers_for_modules || widest <= self.config.max_registers {
+            return Ok(());
+        }
+        // `overflow_argument` finds an argument past the frame by its distance
+        // from the end of the window. The end must not move under such a call:
+        // the module keeps the narrower window and may be refused.
+        if self
+            .argument_overflow
+            .iter()
+            .any(|staged| !staged.values.is_empty())
+        {
+            return Ok(());
+        }
+        let before = (
+            self.config.max_registers,
+            self.config.max_total_memory_bytes,
+        );
+        crate::reserve_eval_register_capacity(&mut self.config, widest)?;
+        self.check_temporary_memory_budget(0).inspect_err(|_| {
+            (
+                self.config.max_registers,
+                self.config.max_total_memory_bytes,
+            ) = before;
+        })
+    }
+
     pub(super) fn prepare_module_execution(
         &mut self,
         module_specifier: &str,

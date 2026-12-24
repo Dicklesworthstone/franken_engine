@@ -2961,7 +2961,9 @@ impl InterpreterCore {
 
     /// Advance to one exact verified callee frame: the width the compact plan
     /// verified or, without one, the width `execute` verified for its entry
-    /// module (bd-9vouw.72). The shared high-water mark keeps this safe when a
+    /// module (bd-9vouw.72) or the check of a loaded module verified. With a
+    /// full window there, recursion in a module ended at depth 624 and in the
+    /// entry at 9,999 (bd-agwxo). The shared high-water mark keeps this safe when a
     /// wider function previously occupied the same physical registers.
     pub(super) fn enter_stacked_register_frame_for_function(
         &mut self,
@@ -2973,29 +2975,19 @@ impl InterpreterCore {
         if let Some(width) = compact_tier1
             .and_then(|program| program.callee_frame_clear_width(function_index, max_registers))
             .or_else(|| self.entry_frame_width(module, function_index))
+            .or_else(|| self.retained_frame_width(module, function_index))
         {
             return self.enter_stacked_register_frame_width(width);
         }
-
-        // A large imported program can spend nearly all its time outside
-        // the compact dispatcher. Its stride must still be max_registers:
-        // changing nested bases would alter stack limits and the lengths
-        // charged for captured activations. Narrow only the dirty prefix
-        // after clearing all previous values and labels. Wider runtime
-        // writes still raise the bound through note_register_written.
-        self.enter_stacked_register_frame_width(max_registers as usize)?;
-        if let Some(width) = self.retained_frame_prefix(module, function_index) {
-            self.register_dirty_end = self.register_base + width;
-        }
-        Ok(())
+        self.enter_stacked_register_frame_width(max_registers as usize)
     }
 
-    fn retained_frame_prefix(&mut self, module: &Ir3Module, function_index: u32) -> Option<usize> {
+    fn retained_frame_width(&mut self, module: &Ir3Module, function_index: u32) -> Option<usize> {
         let width = module
             .function_table
             .get(function_index as usize)?
             .frame_size;
-        if width == 0 || width >= self.config.max_registers {
+        if width == 0 || width > self.config.max_registers {
             return None;
         }
         self.retained_frame_check(module)?
@@ -3004,29 +2996,31 @@ impl InterpreterCore {
     }
 
     fn retained_frame_check(&mut self, module: &Ir3Module) -> Option<&mut RetainedFrameCheck> {
-        const MAX_OWNERS: usize = 16;
+        const MAX_OWNERS: usize = 4096;
         // Check the whole program once, on actual use. A Weak pins allocation
         // identity even if the record is replaced or Arc::make_mut detaches.
         // Never key this by source label, function index or digest alone.
-        if let Some(pos) = self
-            .module_state
+        let address = std::ptr::from_ref(module).addr();
+        if !self.module_state.frame_checks.contains_key(&address) {
+            if self.module_state.frame_checks.len() >= MAX_OWNERS {
+                return None;
+            }
+            let owner = Arc::downgrade(self.retained_cfg_owner(module)?);
+            let verified =
+                CompactTier1Program::verified_function_frame_clear_width(module).is_some();
+            self.module_state.frame_checks.insert(
+                address,
+                RetainedFrameCheck {
+                    owner,
+                    verified,
+                    leaves: Default::default(),
+                },
+            );
+        }
+        self.module_state
             .frame_checks
-            .iter()
-            .position(|check| std::ptr::eq(check.owner.as_ptr(), module))
-        {
-            return self.module_state.frame_checks.get_mut(pos);
-        }
-        if self.module_state.frame_checks.len() >= MAX_OWNERS {
-            return None;
-        }
-        let owner = Arc::downgrade(self.retained_cfg_owner(module)?);
-        let verified = CompactTier1Program::verified_function_frame_clear_width(module).is_some();
-        self.module_state.frame_checks.push(RetainedFrameCheck {
-            owner,
-            verified,
-            leaves: Default::default(),
-        });
-        self.module_state.frame_checks.last_mut()
+            .get_mut(&address)
+            .filter(|check| std::ptr::eq(check.owner.as_ptr(), module))
     }
 
     #[inline]

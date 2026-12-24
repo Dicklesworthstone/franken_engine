@@ -14250,7 +14250,9 @@ struct ModuleState {
     imported_loops: Vec<RetainedCallbackPlan>,
     /// Full register-window verification for an exact retained program.
     /// Host metadata only. No dispatch plan or borrowed entry widths.
-    frame_checks: Vec<RetainedFrameCheck>,
+    /// Found by the address of the program, which the weak owner keeps from
+    /// being given to another one.
+    frame_checks: BTreeMap<usize, RetainedFrameCheck>,
     /// Owned Wasm state is shared across module/callback snapshots, never
     /// copied or rolled back after a trapped invocation.
     wasm_modules: BTreeMap<String, Rc<wasm_modules::JsWasmModule>>,
@@ -14277,7 +14279,7 @@ impl ModuleState {
             modules: BTreeMap::new(),
             native_callbacks: Vec::new(),
             imported_loops: Vec::new(),
-            frame_checks: Vec::new(),
+            frame_checks: BTreeMap::new(),
             wasm_modules: BTreeMap::new(),
             retained_wasm_bytes: 0,
             wasm_work_pool: None,
@@ -17508,6 +17510,11 @@ pub struct InterpreterConfig {
     /// `AmbientAuthorityGrant::CheckedAtUse`. Otherwise no name reaches it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub process_is_global: bool,
+    /// Whether a module that needs more registers than `max_registers` raises
+    /// it when it is loaded, the extra carriers charged to the memory budget
+    /// (bd-8zkkq). The orchestrator sets it with `auto_size_register_window`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub size_registers_for_modules: bool,
     /// When true, `Function` / `AsyncFunction` / `GeneratorFunction` /
     /// `AsyncGeneratorFunction` constructors are refused at runtime with
     /// `CapabilityDenied { capability: "eval" }`.
@@ -17578,6 +17585,7 @@ impl PartialEq for InterpreterConfig {
             && self.process_argv == other.process_argv
             && self.process_shape_read_allowed == other.process_shape_read_allowed
             && self.process_is_global == other.process_is_global
+            && self.size_registers_for_modules == other.size_registers_for_modules
             && self.disallow_dynamic_codegen == other.disallow_dynamic_codegen
             && self.restrict_codegen_to_caller_grants == other.restrict_codegen_to_caller_grants
             && self.file_read_class == other.file_read_class
@@ -17618,6 +17626,7 @@ impl InterpreterConfig {
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
             process_is_global: false,
+            size_registers_for_modules: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
@@ -17658,6 +17667,7 @@ impl InterpreterConfig {
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
             process_is_global: false,
+            size_registers_for_modules: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
@@ -17704,6 +17714,7 @@ impl InterpreterConfig {
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
             process_is_global: false,
+            size_registers_for_modules: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
@@ -17750,6 +17761,7 @@ impl InterpreterConfig {
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
             process_is_global: false,
+            size_registers_for_modules: false,
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,

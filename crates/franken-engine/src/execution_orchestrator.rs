@@ -1102,7 +1102,8 @@ pub struct OrchestratorConfig {
     /// The trusted host lets each lane's register window grow to the entry
     /// module's widest verified frame, the extra register carriers charged
     /// to the memory budget (bd-9vouw.262: `frankenctl run` sets it, as
-    /// @babel/standalone needs more than the deterministic lane's 256).
+    /// @babel/standalone needs more than the deterministic lane's 256), and
+    /// to that of each module it loads (bd-8zkkq).
     /// Off by default: the configured `*_max_registers` then stay the
     /// ceiling, as an operator who set them expects.
     pub auto_size_register_window: bool,
@@ -7466,6 +7467,8 @@ impl ExecutionOrchestrator {
         if self.config.auto_size_register_window {
             crate::reserve_eval_register_capacity(&mut quickjs_config, widest_frame)?;
             crate::reserve_eval_register_capacity(&mut v8_config, widest_frame)?;
+            quickjs_config.size_registers_for_modules = true;
+            v8_config.size_registers_for_modules = true;
         }
 
         Ok(LaneRouter::with_configs(quickjs_config, v8_config))

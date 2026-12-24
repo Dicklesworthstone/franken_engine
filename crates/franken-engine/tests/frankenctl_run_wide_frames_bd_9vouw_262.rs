@@ -13,8 +13,12 @@
 //! 256 registers (checked below, so the run is not vacuous). Node v22.2.0
 //! prints "4560 64 64 63".
 //!
-//! No-claim: modules loaded later (require, import, new Function) keep the
-//! configured window.
+//! Modules loaded later (require, import) raise the window in the same way
+//! (bd-8zkkq), and their functions take windows of their verified width, so
+//! they recurse as deep as those of the entry (bd-agwxo).
+//!
+//! No-claim: `new Function` keeps the configured window, and so does a module
+//! first loaded inside a call that has more arguments than fit the window.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -121,6 +125,134 @@ fn a_module_with_a_frame_wider_than_256_registers_runs_bd_9vouw_262() {
         .filter_map(|entry| entry["message"].as_str())
         .collect();
     assert_eq!(lines, ["4560 64 64 63"]);
+}
+
+/// Write `files` into a new folder and run `entry` with it as module root.
+fn run_files(name: &str, files: &[(&str, String)], entry: &str) -> Vec<String> {
+    let root = temp_dir(name);
+    for (file, text) in files {
+        fs::write(root.join(file), text).expect("write module");
+    }
+    let report = root.join("run.json");
+    let output = frankenctl(&[
+        "run",
+        "--input",
+        utf8(&root.join(entry)),
+        "--extension-id",
+        "modules",
+        "--module-root",
+        utf8(&root),
+        "--instruction-budget",
+        "20000000",
+        "--out",
+        utf8(&report),
+    ]);
+    assert!(
+        output.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("read report")).expect("report json");
+    report["console_output"]
+        .as_array()
+        .expect("console_output array")
+        .iter()
+        .filter_map(|entry| Some(entry["message"].as_str()?.to_string()))
+        .collect()
+}
+
+/// The program of this file as a module: it needs more than 256 registers.
+#[test]
+fn a_wide_module_runs_however_it_is_loaded_bd_8zkkq() {
+    let wide = program().replace("console.log(wide().join(' '));", "");
+    let files = [
+        ("wide.cjs", format!("{wide}module.exports = wide;\n")),
+        ("wide.mjs", format!("{wide}export default wide;\n")),
+        (
+            "narrow.cjs",
+            "module.exports = (f, n) => { const kept = [n, 'kept']; \
+             const got = f().join(' '); return got + ' ' + kept.join(); };\n"
+                .to_string(),
+        ),
+        (
+            "main.cjs",
+            "const narrow = require('./narrow.cjs');\n\
+             const wide = require('./wide.cjs');\n\
+             console.log(narrow(wide, 1));\n\
+             import('./wide.mjs').then((m) => console.log(narrow(m.default, 2)));\n"
+                .to_string(),
+        ),
+        (
+            "main.mjs",
+            "import wide from './wide.mjs';\nimport narrow from './narrow.cjs';\n\
+             console.log(narrow(wide, 3));\n"
+                .to_string(),
+        ),
+    ];
+    assert_eq!(
+        run_files("fe_run_wide_require", &files, "main.cjs"),
+        ["4560 64 64 63 1,kept", "4560 64 64 63 2,kept"]
+    );
+    assert_eq!(
+        run_files("fe_run_wide_import", &files, "main.mjs"),
+        ["4560 64 64 63 3,kept"]
+    );
+}
+
+/// Twenty modules, more than the sixteen that were checked before, each with
+/// a function that calls itself and one that goes on in the next module. A
+/// local of every caller is read again after the deeper call returns.
+#[test]
+fn functions_of_loaded_modules_recurse_as_deep_as_the_entry_bd_agwxo() {
+    let body = "function down(n) { const kept = 'k' + n; if (n === 0) return 0; \
+                const below = down(n - 1); return kept === 'k' + n ? 1 + below : NaN; }\n\
+                function limit() { let n = 0; const go = () => { n++; go(); }; \
+                try { go(); } catch (e) { return [e.name, n > 5000].join(); } }\n";
+    let mut files: Vec<(String, String)> = (0..20)
+        .map(|i| {
+            let next = if i < 19 {
+                format!("require('./m{}.cjs').through(n)", i + 1)
+            } else {
+                "0".to_string()
+            };
+            (
+                format!("m{i}.cjs"),
+                format!(
+                    "{body}exports.down = down; exports.limit = limit;\n\
+                     exports.through = (n) => {{ const kept = [n, {i}]; \
+                     const got = down(n) + {next}; return kept[1] === {i} ? got : NaN; }};\n"
+                ),
+            )
+        })
+        .collect();
+    files.push((
+        "lib.mjs".to_string(),
+        format!("{body}export {{ down, limit }};\n"),
+    ));
+    files.push((
+        "main.mjs".to_string(),
+        format!(
+            "import * as lib from './lib.mjs';\nimport first from './m0.cjs';\n\
+             import last from './m19.cjs';\n{body}\
+             console.log(down(5000), lib.down(5000), first.down(5000), last.down(5000));\n\
+             console.log(limit(), lib.limit(), first.limit(), last.limit());\n\
+             console.log(first.through(1000), lib.down(5000));\n"
+        ),
+    ));
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.clone()))
+        .collect();
+    // What Node 26 prints.
+    assert_eq!(
+        run_files("fe_run_module_depth", &files, "main.mjs"),
+        [
+            "5000 5000 5000 5000",
+            "RangeError,true RangeError,true RangeError,true RangeError,true",
+            "20000 5000",
+        ]
+    );
 }
 
 /// bd-9vouw.499: a frame entry clears its window and whatever an earlier

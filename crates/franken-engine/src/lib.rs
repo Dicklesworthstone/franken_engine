@@ -3582,7 +3582,8 @@ fn eval_lane_router_for_ir3(
 
 /// Source eval owns its lane configuration and knows the compiled frame widths;
 /// so does the execution orchestrator for the entry module it runs
-/// (bd-9vouw.262). Accommodate those widths without increasing the caller's
+/// (bd-9vouw.262), and the interpreter for a module it loads (bd-8zkkq).
+/// Accommodate those widths without increasing the caller's
 /// memory budget or changing raw-interpreter limits. The runtime already accounts register
 /// payloads, but not the shallow stacked value/label carriers, so reserve all
 /// *additional* carriers for the deepest full-width register file the core

@@ -67,6 +67,7 @@ fn manifest() -> AgentSandboxManifest {
         host_io_budget: None,
         network_allowlist: None,
         public_network_origins: None,
+        environment: None,
         acknowledge_unfiltered_network: false,
         purpose: Some(DEFAULT_DATA_CONTRACT_PURPOSE.to_string()),
         metadata: BTreeMap::new(),

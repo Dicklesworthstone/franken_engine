@@ -15984,6 +15984,8 @@ impl ScalarFlowGraph {
                         | "env:read"
                         | crate::capability::ENV_MODE_READ_CAPABILITY
                         | crate::capability::ENV_MODE_HAS_CAPABILITY
+                        | crate::capability::ENV_SETTING_READ_CAPABILITY
+                        | crate::capability::ENV_SETTING_HAS_CAPABILITY
                         | "console:log"
                         | "console:error"
                         | "console:warn"

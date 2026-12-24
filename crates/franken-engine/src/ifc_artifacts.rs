@@ -390,6 +390,30 @@ impl ProtectedFileClass {
     }
 }
 
+const ORDINARY_ENVIRONMENT_KEY: &str = "ifc.ordinary_environment";
+
+/// Record in `metadata` whether the operator wrote the environment into the
+/// manifest, whatever `metadata` says (bd-8txao).
+pub(crate) fn publish_ordinary_environment(
+    ordinary: bool,
+    metadata: &mut std::collections::BTreeMap<String, String>,
+) {
+    metadata.remove(ORDINARY_ENVIRONMENT_KEY);
+    if ordinary {
+        metadata.insert(ORDINARY_ENVIRONMENT_KEY.to_string(), "true".to_string());
+    }
+}
+
+/// Whether environment variables are ordinary data (`Internal`). Without the
+/// operator's word they are `Secret`: an embedder may pass on its own.
+pub(crate) fn has_ordinary_environment(
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    metadata
+        .get(ORDINARY_ENVIRONMENT_KEY)
+        .is_some_and(|value| value == "true")
+}
+
 /// Origins whose answers the operator declared public, so that a program may let
 /// one answer decide its next request (kbhh6.71). Anything else the network
 /// answers stays `Internal`.

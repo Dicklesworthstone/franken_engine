@@ -4185,13 +4185,27 @@ impl InterpreterCore {
         capability: &str,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        if matches!(capability, "env:read" | "env:has" | "env.read" | "env.has") {
-            let canonical = if matches!(capability, "env:has" | "env.has") {
-                "env:has"
-            } else {
-                "env:read"
-            };
-            return self.dispatch_environment_hostcall(canonical, args);
+        // An ordinary call reads a setting as `env:read` when the environment
+        // is not the operator's (`granted_environment_read`). A call by any
+        // other way would keep the setting's lower label.
+        let is_setting = matches!(
+            capability,
+            crate::capability::ENV_SETTING_READ_CAPABILITY
+                | crate::capability::ENV_SETTING_HAS_CAPABILITY
+        );
+        if is_setting && !self.config.ordinary_environment {
+            return Err(InterpreterError::CapabilityDenied {
+                capability: capability.to_string(),
+            });
+        }
+        match capability {
+            "env:read" | "env.read" | crate::capability::ENV_SETTING_READ_CAPABILITY => {
+                return self.dispatch_environment_hostcall("env:read", args);
+            }
+            "env:has" | "env.has" | crate::capability::ENV_SETTING_HAS_CAPABILITY => {
+                return self.dispatch_environment_hostcall("env:has", args);
+            }
+            _ => {}
         }
         // Reached only without the env_read grant (`granted_environment_read`):
         // the switch is not set, and no provider is asked about it.

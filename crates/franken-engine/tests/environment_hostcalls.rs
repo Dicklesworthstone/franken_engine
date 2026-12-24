@@ -114,6 +114,21 @@ fn execute(
     orchestrator.execute(&package(source, env_read))
 }
 
+/// `execute` for a sandbox whose operator wrote the environment into the
+/// manifest, which publishes this metadata.
+fn execute_with_settings(source: &str) -> Result<OrchestratorResult, OrchestratorError> {
+    let mut package = package(source, true);
+    package
+        .metadata
+        .insert("ifc.ordinary_environment".to_string(), "true".to_string());
+    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    orchestrator.set_host_io(
+        CountedProvider::snapshot(),
+        Some(Arc::new(InMemoryHostIoTranscript::recording())),
+    );
+    orchestrator.execute(&package)
+}
+
 fn lower(source: &str) -> Result<Ir3Module, LoweringPipelineError> {
     let tree = CanonicalEs2020Parser
         .parse_with_options(
@@ -748,6 +763,100 @@ fn environment_values_respect_the_interpreter_string_limit_bd_omckp() {
             assert_eq!(result.value, Value::Bool(true));
             assert_eq!(interpreter.get_register_label(1).unwrap(), &Label::Secret);
         }
+    }
+}
+
+/// An operator's settings are ordinary data: a program may print and branch on
+/// them. The label is `Internal`, so they still do not leave by the network.
+#[test]
+fn settings_of_the_operator_are_ordinary_data_bd_8txao() {
+    for (source, printed) in [
+        ("console.log(process.env.NODE_ENV);", "production"),
+        (
+            "console.log(process.env.PRIVATE_KEY);",
+            "sensitive-fixture-value",
+        ),
+        ("console.log(process.env.PORT || 3000);", "3000"),
+        (
+            "console.log('EMPTY' in process.env, 'PORT' in process.env);",
+            "true false",
+        ),
+        (
+            "function mode() { return process.env.NODE_ENV; } console.log(mode().length);",
+            "10",
+        ),
+        (
+            "if (process.env.NODE_ENV === 'production') { console.log('min'); }",
+            "min",
+        ),
+    ] {
+        let result =
+            execute_with_settings(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        let lines: Vec<&str> = result
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert_eq!(lines, [printed], "{source}");
+    }
+    for source in ["process.env.PRIVATE_KEY;", "'PRIVATE_KEY' in process.env;"] {
+        let result = execute_with_settings(source).expect("a setting can be read");
+        assert_eq!(result.completion_label, Label::Internal, "{source}");
+    }
+}
+
+/// The tag that reads a setting is not a way to a lower label: the interpreter
+/// decides by whose environment it is, not by the tag that a program names.
+#[test]
+fn naming_the_setting_read_does_not_lower_a_label_bd_8txao() {
+    for (tag, ordinary, expected) in [
+        ("env:setting_read", false, Label::Secret),
+        ("env:setting_has", false, Label::Secret),
+        ("env:read", false, Label::Secret),
+        ("env:has", false, Label::Secret),
+        ("env:setting_read", true, Label::Internal),
+        ("env:setting_has", true, Label::Internal),
+        ("env:read", true, Label::Internal),
+        ("env:has", true, Label::Internal),
+    ] {
+        let mut module = lower("0;").unwrap();
+        module.instructions = vec![
+            Ir3Instruction::HostCall {
+                capability: CapabilityTag(tag.to_string()),
+                args: RegRange { start: 0, count: 1 },
+                dst: 1,
+            },
+            Ir3Instruction::Return { value: 1 },
+        ];
+        let run = |granted: bool| {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.ordinary_environment = ordinary;
+            config.granted_capabilities.extend([
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+            ]);
+            if granted {
+                config
+                    .granted_capabilities
+                    .insert(RuntimeCapability::EnvRead);
+            }
+            let mut interpreter = InterpreterCore::new(config, "environment-setting-label");
+            interpreter.set_host_io(CountedProvider::snapshot(), None);
+            interpreter
+                .seed_register(0, Value::str("PRIVATE_KEY"))
+                .unwrap();
+            let result = interpreter.execute(&module);
+            (result, interpreter.get_register_label(1).ok().cloned())
+        };
+        let (result, label) = run(true);
+        result.unwrap_or_else(|error| panic!("{tag}: {error}"));
+        assert_eq!(label, Some(expected), "{tag}, {ordinary}");
+        let (result, _) = run(false);
+        assert!(
+            matches!(&result, Err(InterpreterError::CapabilityDenied { capability })
+                if capability == "env_read"),
+            "{tag}: {result:?}"
+        );
     }
 }
 

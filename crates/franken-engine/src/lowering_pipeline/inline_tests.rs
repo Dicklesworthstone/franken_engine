@@ -14823,6 +14823,7 @@ fn module_and_commonjs_bindings_shadow_immutable_global_names() {
         let result = lower_ir0_to_ir1_with_authenticated_runtime_bindings(
             &ir0,
             AmbientAuthorityGrant::DenyAll,
+            false,
             true,
             false,
             RuntimeModuleLoadPreservation::None,

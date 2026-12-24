@@ -147,7 +147,14 @@ impl HostcallType {
             Self::NetworkSend
         } else if tag == "process_spawn" {
             Self::ProcessSpawn
-        } else if matches!(tag, "env_read" | "env:read" | "env:has") {
+        } else if matches!(
+            tag,
+            "env_read"
+                | "env:read"
+                | "env:has"
+                | crate::capability::ENV_SETTING_READ_CAPABILITY
+                | crate::capability::ENV_SETTING_HAS_CAPABILITY
+        ) {
             Self::EnvRead
         } else if tag == "heap_allocate" {
             Self::MemAlloc

@@ -13174,7 +13174,7 @@ impl InterpreterCore {
             } => {
                 // A mode switch such as NODE_ENV is an ordinary environment
                 // read once env_read is granted: from here on it has that
-                // tag's gate, evidence, sink check and Secret result.
+                // tag's gate, evidence, sink check and result label.
                 let granted_environment_read = self.granted_environment_read(&capability.0);
                 let capability = granted_environment_read.as_ref().unwrap_or(capability);
                 // Apply shared capability gate logic

@@ -51,7 +51,8 @@ use crate::ast::{
 };
 use crate::capability::{
     APPLY_HOSTCALL_TARGET_PREFIX, ENV_MODE_HAS_CAPABILITY, ENV_MODE_READ_CAPABILITY,
-    ENVIRONMENT_MODE_NAMES, hostcall_result_contract,
+    ENV_SETTING_HAS_CAPABILITY, ENV_SETTING_READ_CAPABILITY, ENVIRONMENT_MODE_NAMES,
+    hostcall_result_contract,
 };
 use crate::effect_set::{EffectKind, EffectSet};
 use crate::flow_lattice::{
@@ -662,6 +663,10 @@ pub struct LoweringContext {
     /// not bind every possible live or replay outcome source.
     #[serde(default)]
     pub host_io_exception_provenance: HostIoExceptionProvenance,
+    /// The operator supplies the environment as ordinary data, so its
+    /// variables are `Internal` and not `Secret`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordinary_environment: bool,
     /// Whether the caller has authenticated a CommonJS loader environment
     /// that will inject the canonical wrapper bindings before execution.
     /// Source labels alone never enable this; the resolved CJS loader must opt
@@ -709,6 +714,7 @@ impl LoweringContext {
             policy_id: policy_id.into(),
             ambient_authority_grant: AmbientAuthorityGrant::DenyAll,
             host_io_exception_provenance: HostIoExceptionProvenance::Unknown,
+            ordinary_environment: false,
             authenticated_commonjs_runtime_bindings: false,
             script_realm_lexicals: false,
             preserve_runtime_module_loads: false,
@@ -739,6 +745,12 @@ impl LoweringContext {
         provenance: HostIoExceptionProvenance,
     ) -> Self {
         self.host_io_exception_provenance = provenance;
+        self
+    }
+
+    /// Say whether the environment is ordinary data of the operator's.
+    pub fn with_ordinary_environment(mut self, ordinary: bool) -> Self {
+        self.ordinary_environment = ordinary;
         self
     }
 
@@ -1396,6 +1408,7 @@ fn lower_ir0_to_ir3_unit(
     let ir1_result = match lower_ir0_to_ir1_with_authenticated_runtime_bindings(
         ir0,
         context.ambient_authority_grant,
+        context.ordinary_environment,
         context.authenticated_commonjs_runtime_bindings,
         bounded_imports,
         runtime_module_loads,
@@ -1752,6 +1765,7 @@ fn lower_ir0_to_ir1_with_ambient_grant(
         ambient_grant,
         false,
         false,
+        false,
         RuntimeModuleLoadPreservation::None,
         false,
         false,
@@ -1775,6 +1789,7 @@ const LOWERING_STACK_NESTING_LEVELS: usize = 256;
 fn lower_ir0_to_ir1_with_authenticated_runtime_bindings(
     ir0: &Ir0Module,
     ambient_grant: AmbientAuthorityGrant,
+    ordinary_environment: bool,
     authenticated_commonjs_runtime_bindings: bool,
     bounded_imports: bool,
     preserve_runtime_module_loads: RuntimeModuleLoadPreservation,
@@ -1792,6 +1807,7 @@ fn lower_ir0_to_ir1_with_authenticated_runtime_bindings(
             lower_ir0_to_ir1_on_current_stack(
                 ir0,
                 ambient_grant,
+                ordinary_environment,
                 authenticated_commonjs_runtime_bindings,
                 bounded_imports,
                 preserve_runtime_module_loads,
@@ -1808,6 +1824,7 @@ fn lower_ir0_to_ir1_with_authenticated_runtime_bindings(
 fn lower_ir0_to_ir1_on_current_stack(
     ir0: &Ir0Module,
     ambient_grant: AmbientAuthorityGrant,
+    ordinary_environment: bool,
     authenticated_commonjs_runtime_bindings: bool,
     bounded_imports: bool,
     preserve_runtime_module_loads: RuntimeModuleLoadPreservation,
@@ -1994,6 +2011,9 @@ fn lower_ir0_to_ir1_on_current_stack(
     // and is never pushed into `bindings`, so it never reaches emitted IR.
     if ambient_grant == AmbientAuthorityGrant::TrustedProcessShape {
         binding_lookup.insert(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL.to_string(), 0);
+    }
+    if ordinary_environment {
+        binding_lookup.insert(ORDINARY_ENVIRONMENT_SENTINEL.to_string(), 0);
     }
     let mut declared_root_bindings = BTreeSet::new();
     if authenticated_commonjs_runtime_bindings {
@@ -4181,10 +4201,15 @@ fn prepare_function_body_bindings(
     // The grant belongs to the source unit, including its nested bodies
     // and parameter defaults. Carry only the exact lowering marker, never
     // the receiver or a guest binding. MentionedNames includes descendants.
-    if mentioned.names.contains("process")
-        && outer_lookup.contains_key(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL)
-    {
-        body_lookup.insert(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL.to_string(), 0);
+    if mentioned.names.contains("process") {
+        for grant in [
+            TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL,
+            ORDINARY_ENVIRONMENT_SENTINEL,
+        ] {
+            if outer_lookup.contains_key(grant) {
+                body_lookup.insert(grant.to_string(), 0);
+            }
+        }
     }
     for prefix in [
         LEXICAL_BINDING_SENTINEL_PREFIX,
@@ -17927,6 +17952,8 @@ fn lower_typeof_operand_suppressing_ambient(
 /// [`lower_ir0_to_ir1_with_ambient_grant`] and is never bound to a real
 /// [`ResolvedBinding`], so it never reaches emitted IR.
 const TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL: &str = "\0ambient_grant\0trusted_process_shape";
+/// Marks a unit whose environment is ordinary data, in the same way.
+const ORDINARY_ENVIRONMENT_SENTINEL: &str = "\0ambient_grant\0ordinary_environment";
 
 /// The ambient-authority [`EffectSet`] lowering enforces for `scope_id`.
 ///
@@ -20294,10 +20321,14 @@ fn try_lower_environment_read_to_ir1(
     let Some(name) = name else {
         return false;
     };
+    let is_mode = ENVIRONMENT_MODE_NAMES.contains(&name);
+    let is_setting = binding_lookup.contains_key(ORDINARY_ENVIRONMENT_SENTINEL);
     let capability = match capability {
-        _ if !ENVIRONMENT_MODE_NAMES.contains(&name) => capability,
-        "env:has" => ENV_MODE_HAS_CAPABILITY,
-        _ => ENV_MODE_READ_CAPABILITY,
+        "env:has" if is_mode => ENV_MODE_HAS_CAPABILITY,
+        _ if is_mode => ENV_MODE_READ_CAPABILITY,
+        "env:has" if is_setting => ENV_SETTING_HAS_CAPABILITY,
+        _ if is_setting => ENV_SETTING_READ_CAPABILITY,
+        _ => capability,
     };
     ops.push(Ir1Op::LoadLiteral {
         value: Ir1Literal::String(name.into()),

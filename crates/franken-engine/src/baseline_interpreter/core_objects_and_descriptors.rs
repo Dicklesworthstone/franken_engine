@@ -5870,18 +5870,38 @@ impl InterpreterCore {
     /// Read a bounded, explicit snapshot value through the same provider and
     /// effect journal as every other host read. Missing provider authority is
     /// an error, never a fabricated absent variable.
-    /// The environment read that a mode switch runs as under the `env_read`
-    /// grant; `None` for any other tag and without the grant.
+    /// The tag that an environment read runs as, where it is not its own. A
+    /// mode switch is an ordinary read under the `env_read` grant and stays
+    /// what it is without. Any read is one of a setting if, and only if, the
+    /// operator supplies the environment.
     pub(super) fn granted_environment_read(&self, capability: &str) -> Option<CapabilityTag> {
-        let tag = match capability {
-            crate::capability::ENV_MODE_READ_CAPABILITY => "env:read",
-            crate::capability::ENV_MODE_HAS_CAPABILITY => "env:has",
+        use crate::capability::{
+            ENV_MODE_HAS_CAPABILITY, ENV_MODE_READ_CAPABILITY, ENV_SETTING_HAS_CAPABILITY,
+            ENV_SETTING_READ_CAPABILITY,
+        };
+        if !capability.starts_with("env:") {
+            return None;
+        }
+        let read = match capability {
+            ENV_MODE_READ_CAPABILITY | ENV_MODE_HAS_CAPABILITY
+                if !self
+                    .config
+                    .granted_capabilities
+                    .contains(&RuntimeCapability::EnvRead) =>
+            {
+                return None;
+            }
+            ENV_MODE_READ_CAPABILITY | ENV_SETTING_READ_CAPABILITY | "env:read" => true,
+            ENV_MODE_HAS_CAPABILITY | ENV_SETTING_HAS_CAPABILITY | "env:has" => false,
             _ => return None,
         };
-        self.config
-            .granted_capabilities
-            .contains(&RuntimeCapability::EnvRead)
-            .then(|| CapabilityTag(tag.to_string()))
+        let tag = match (self.config.ordinary_environment, read) {
+            (true, true) => ENV_SETTING_READ_CAPABILITY,
+            (true, false) => ENV_SETTING_HAS_CAPABILITY,
+            (false, true) => "env:read",
+            (false, false) => "env:has",
+        };
+        (tag != capability).then(|| CapabilityTag(tag.to_string()))
     }
 
     pub(super) fn dispatch_environment_hostcall(

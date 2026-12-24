@@ -142,6 +142,16 @@ judged by its own destination. The declaration grants no access, free manifest
 metadata cannot make one, and it is part of the signed replay input. The value
 returned directly by the old synchronous form `http.get(url)` stays `Internal`.
 
+## What the Environment Holds
+
+An environment variable is `Secret`, because an embedder may pass on its own.
+An `agent-sandbox` run never reads the host's environment. Its variables are the
+ones the operator wrote into the manifest's `environment`, and they are
+`Internal` like the files of the sandbox: a program may print one, and may not
+send one without approval. `ifc.file_read_class` raises both. Free manifest
+metadata cannot lower the label, and neither can a program that names the
+`env:setting_*` operation itself.
+
 ## Operator Approval of One Network Request
 
 `egress_approval.rs` lets an operator lift the network refusal for one request.

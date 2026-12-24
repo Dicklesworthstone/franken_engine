@@ -14491,6 +14491,7 @@ impl InterpreterCore {
             LoweringContext::new(&self.trace_id, "module-import", "baseline_interpreter")
                 .with_ambient_authority_grant(grant)
                 .with_host_io_exception_provenance(self.filesystem_exception_provenance())
+                .with_ordinary_environment(self.config.ordinary_environment)
                 .with_typed_hostcall_annotations(annotations);
         if is_cjs {
             context = context.with_authenticated_commonjs_runtime_bindings();

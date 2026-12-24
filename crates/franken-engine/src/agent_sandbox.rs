@@ -44,14 +44,17 @@ use std::sync::Arc;
 
 use frankenengine_extension_host::host_io::budget::{HostIoBudgetLimits, HostIoWorkBudget};
 use frankenengine_extension_host::host_io::{
-    HostIoProvider, NetworkDestinationAllowlist, NetworkEgressPolicy, SandboxedHostIo,
+    EnvironmentSnapshotHostIo, HostIoProvider, NetworkDestinationAllowlist, NetworkEgressPolicy,
+    SandboxedHostIo,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::capability::RuntimeCapability;
 use crate::evidence_ledger::{EvidenceEntry, EvidenceVerificationIdentity};
 use crate::execution_orchestrator::{ExtensionPackage, OrchestratorResult};
-use crate::ifc_artifacts::{Label, ProtectedFileClass, PublicNetworkOrigins};
+use crate::ifc_artifacts::{
+    Label, ProtectedFileClass, PublicNetworkOrigins, publish_ordinary_environment,
+};
 
 pub const AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-manifest.v1";
 pub const AGENT_SANDBOX_REPORT_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-report.v3";
@@ -249,6 +252,12 @@ pub struct AgentSandboxManifest {
     /// `network_allowlist` if there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_network_origins: Option<Vec<String>>,
+    /// The variables that the program finds in `process.env`. A name that is
+    /// not listed is not set: the host's own environment is never read. The
+    /// values are ordinary data like the sandbox's files, and
+    /// `ifc.file_read_class` protects both. Needs an `env_read` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<BTreeMap<String, String>>,
     /// Existing explicit network opt-in when no allowlist is supplied. The
     /// historical field name is retained in the manifest schema, but the CLI
     /// applies PublicInternetOnly, never unrestricted egress. An allowlist
@@ -291,6 +300,21 @@ impl AgentSandboxManifest {
         }
         self.network_egress_policy()?;
         self.public_origins()?;
+        if let Some(environment) = &self.environment {
+            EnvironmentSnapshotHostIo::new(environment.clone()).map_err(|error| {
+                AgentSandboxError::InvalidHostIoConfiguration {
+                    detail: format!("environment: {error}"),
+                }
+            })?;
+            if !self
+                .granted_capabilities()?
+                .contains(&RuntimeCapability::EnvRead)
+            {
+                return Err(AgentSandboxError::InvalidHostIoConfiguration {
+                    detail: "`environment` needs a tool grant for `env_read`".to_string(),
+                });
+            }
+        }
         ProtectedFileClass::from_metadata(&self.metadata)
             .map_err(|detail| AgentSandboxError::InvalidHostIoConfiguration { detail })?;
         if let Some(budget) = self.host_io_budget {
@@ -408,6 +432,26 @@ impl AgentSandboxManifest {
         Ok(Some(provider))
     }
 
+    /// `provider`, which also answers the reads that an `env_read` grant
+    /// allows: from `environment`, or as an empty environment without one.
+    pub fn with_environment(
+        &self,
+        provider: Arc<dyn HostIoProvider>,
+    ) -> Result<Arc<dyn HostIoProvider>, AgentSandboxError> {
+        if !self
+            .granted_capabilities()?
+            .contains(&RuntimeCapability::EnvRead)
+        {
+            return Ok(provider);
+        }
+        let values = self.environment.clone().unwrap_or_default();
+        EnvironmentSnapshotHostIo::with_provider(values, provider)
+            .map(|provider| Arc::new(provider) as Arc<dyn HostIoProvider>)
+            .map_err(|error| AgentSandboxError::InvalidHostIoConfiguration {
+                detail: error.to_string(),
+            })
+    }
+
     /// The typed capability set the tool grants denote (before the forced VM
     /// capabilities). Errors on unknown tags rather than dropping them.
     pub fn granted_capabilities(&self) -> Result<BTreeSet<RuntimeCapability>, AgentSandboxError> {
@@ -493,6 +537,9 @@ impl AgentSandboxManifest {
         );
         PublicNetworkOrigins::publish(self.public_origins()?.as_ref(), &mut metadata);
         let granted = self.granted_capabilities()?;
+        let is_ordinary = granted.contains(&RuntimeCapability::EnvRead)
+            && matches!(ProtectedFileClass::from_metadata(&metadata), Ok(None));
+        publish_ordinary_environment(is_ordinary, &mut metadata);
         if !granted.is_empty() {
             metadata.insert(
                 "capability_witness.required_capabilities".to_string(),
@@ -723,6 +770,7 @@ mod tests {
             host_io_budget: None,
             network_allowlist: None,
             public_network_origins: None,
+            environment: None,
             acknowledge_unfiltered_network: false,
             purpose: Some("agent_sandbox".to_string()),
             metadata: BTreeMap::new(),
@@ -765,6 +813,36 @@ mod tests {
                 Err(AgentSandboxError::InvalidHostIoConfiguration { .. })
             ));
         }
+    }
+
+    #[test]
+    fn only_the_manifest_makes_an_environment_ordinary_bd_8txao() {
+        use crate::ifc_artifacts::has_ordinary_environment;
+        let is_ordinary = |policy: &AgentSandboxManifest| {
+            has_ordinary_environment(&policy.guardplane_metadata().unwrap())
+        };
+        let mut policy = manifest();
+        policy
+            .metadata
+            .insert("ifc.ordinary_environment".into(), "true".into());
+        assert!(!is_ordinary(&policy), "metadata alone says nothing");
+        policy.environment = Some(BTreeMap::from([("PORT".into(), "8080".into())]));
+        assert!(policy.validate().is_err(), "nothing may read it");
+        policy.tool_grants.push(AgentToolGrant {
+            tool_name: "env".into(),
+            capability_tag: "env_read".into(),
+            description: None,
+        });
+        policy.validate().unwrap();
+        assert!(is_ordinary(&policy));
+        policy.environment = None;
+        assert!(is_ordinary(&policy), "an empty environment");
+        policy
+            .metadata
+            .insert("ifc.file_read_class".into(), "credential".into());
+        assert!(!is_ordinary(&policy));
+        policy.environment = Some(BTreeMap::from([("A=B".into(), String::new())]));
+        assert!(policy.validate().is_err());
     }
 
     #[test]

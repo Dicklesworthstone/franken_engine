@@ -424,11 +424,18 @@ pub const PROCESS_STDERR_CAPABILITY: &str = "console:write_stderr";
 
 /// Reads of the environment names in [`ENVIRONMENT_MODE_NAMES`]. With the
 /// `env_read` grant the interpreter runs them as `env:read` and `env:has`:
-/// same gate, same evidence, same Secret result. Without it the name reads as
+/// same gate, same evidence, same result label. Without it the name reads as
 /// not set, as in a process started with an empty environment, and nothing is
 /// asked of the host.
 pub const ENV_MODE_READ_CAPABILITY: &str = "env:mode_read";
 pub const ENV_MODE_HAS_CAPABILITY: &str = "env:mode_has";
+
+/// `env:read` and `env:has` of an environment that the operator wrote into the
+/// sandbox manifest: ordinary data, like the files of the sandbox. Under any
+/// other environment these tags run as `env:read` and `env:has` or are
+/// refused, so naming one does not lower a label.
+pub const ENV_SETTING_READ_CAPABILITY: &str = "env:setting_read";
+pub const ENV_SETTING_HAS_CAPABILITY: &str = "env:setting_has";
 
 /// Conventional switches that select how a program behaves or prints. Unset
 /// is a documented state of each, so a library that tests one while it loads
@@ -507,6 +514,11 @@ pub fn hostcall_registry_row(tag: &str) -> Option<HostcallRegistryRow<'_>> {
         "env:read" | "env:has" | "env.read" | "env.has" => (
             Some(RuntimeCapability::EnvRead),
             result_contract_for_authority(RuntimeCapability::EnvRead),
+            HostcallDispatchBinding::HostIo,
+        ),
+        ENV_SETTING_READ_CAPABILITY | ENV_SETTING_HAS_CAPABILITY => (
+            Some(RuntimeCapability::EnvRead),
+            HostcallResultContract::SourceFloor(Label::Internal),
             HostcallDispatchBinding::HostIo,
         ),
         ENV_MODE_READ_CAPABILITY | ENV_MODE_HAS_CAPABILITY => (
@@ -2693,6 +2705,12 @@ mod tests {
             (
                 FS_READ_PROMISE_CAPABILITY,
                 Some(RuntimeCapability::FsRead),
+                HostcallResultContract::SourceFloor(Label::Internal),
+                HostcallDispatchBinding::HostIo,
+            ),
+            (
+                ENV_SETTING_READ_CAPABILITY,
+                Some(RuntimeCapability::EnvRead),
                 HostcallResultContract::SourceFloor(Label::Internal),
                 HostcallDispatchBinding::HostIo,
             ),

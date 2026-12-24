@@ -10848,6 +10848,11 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     if let Some(ingress) = data_contract_ingress.as_ref() {
         orchestrator.set_data_contract_ingress(ingress.clone());
     }
+    let with_environment = |provider| {
+        manifest
+            .with_environment(provider)
+            .map_err(|error| format!("agent-sandbox manifest rejected: {error}"))
+    };
     // Host I/O stays deny-all unless the manifest declares a sandbox root
     // (fail-closed default). The bounded journal reserves evidence capacity
     // before each live crossing and projects the certificate's capability trace.
@@ -10855,6 +10860,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         .build_host_io_provider()
         .map_err(|error| format!("failed to configure agent-sandbox host I/O: {error}"))?
     {
+        let provider = with_environment(provider)?;
         orchestrator
             .set_host_io_with_journal(provider, Arc::new(InMemoryHostEffectJournal::recording()));
     } else {
@@ -10869,7 +10875,6 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                         RuntimeCapability::FsRead
                             | RuntimeCapability::FsWrite
                             | RuntimeCapability::NetworkEgress
-                            | RuntimeCapability::EnvRead
                     )
                 )
             })
@@ -10882,7 +10887,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         }
         // Capture the engine-owned constant denial without changing the
         // no-provider filesystem exception label used by source lowering.
-        let denied = Arc::new(ReportHostIo::recording_denials());
+        let denied = with_environment(Arc::new(ReportHostIo::recording_denials()))?;
         orchestrator
             .set_host_io_with_journal(denied, Arc::new(InMemoryHostEffectJournal::recording()));
     }
@@ -23501,6 +23506,11 @@ fn agent_sandbox_usage() -> String {
         "  numeric IP:port destinations), or acknowledge_unfiltered_network:",
         "  true for public-Internet-only egress. An allowlist takes precedence;",
         "  [] denies all connections. Every DNS candidate must be approved.",
+        "",
+        "  With an env_read grant the program finds in process.env the names and",
+        "  values of the manifest's environment, such as {\"PORT\": \"8080\"}. Any",
+        "  other name is not set: the environment of frankenctl is never read.",
+        "  The report records the values, which are labelled like file contents.",
         "",
         "  What the network answers is labelled internal, and a program that lets",
         "  such an answer decide anything sends no further request. If an origin",

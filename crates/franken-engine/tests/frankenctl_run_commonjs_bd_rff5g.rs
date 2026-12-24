@@ -219,6 +219,122 @@ fn a_program_finds_its_arguments_in_process_argv_bd_8txao() {
     }
 }
 
+/// `process.env` in a sandbox holds what the manifest lists, as ordinary data,
+/// and nothing of the environment that `frankenctl` runs in.
+#[test]
+fn a_sandboxed_program_finds_the_environment_of_its_manifest_bd_8txao() {
+    let root = temp_dir("fe_sandbox_environment");
+    let manifest = root.join("manifest.json");
+    let program = root.join("serve.js");
+    let run = |source: &str, change: fn(&mut serde_json::Value)| {
+        fs::write(&program, source).expect("serve.js");
+        let grants = ["builtin", "console", "module_load", "env_read", "network"]
+            .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}));
+        let mut policy = serde_json::json!({
+            "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+            "agent_id": "serve",
+            "tool_grants": grants,
+            "network_allowlist": ["127.0.0.1:9"],
+            "environment": {"PORT": "8080", "NODE_ENV": "production", "EMPTY": ""},
+        });
+        change(&mut policy);
+        fs::write(&manifest, policy.to_string()).expect("manifest");
+        frankenctl(&[
+            "agent-sandbox",
+            "--manifest",
+            utf8(&manifest),
+            "--input",
+            utf8(&program),
+        ])
+    };
+
+    let source = "const port = process.env.PORT || 3000;\n\
+         console.log('port', port, process.env.NODE_ENV, process.env.HOME, process.env.EMPTY === '');\n\
+         if (process.env.NODE_ENV === 'production') console.log('quiet');\n\
+         const { env } = require('process');\n\
+         const names = ['PORT', 'PATH'];\n\
+         console.log('PORT' in process.env, names.map((name) => env[name]).join());\n\
+         function inner() { return process.env.PORT; }\n\
+         console.log(inner());\n";
+    let output = run(source, |_| {});
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+    let printed: Vec<&str> = report["replay"]["replay_input"]["execution"]["console_output"]
+        .as_array()
+        .or_else(|| report["replay"]["console_output"].as_array())
+        .expect("console output")
+        .iter()
+        .filter_map(|entry| entry["message"].as_str())
+        .collect();
+    assert_eq!(
+        printed,
+        [
+            "port 8080 production undefined true",
+            "quiet",
+            "true 8080,",
+            "8080",
+        ]
+    );
+    let saved = root.join("report.json");
+    fs::write(&saved, &output.stdout).expect("report.json");
+    let replay = ["replay", "run", "--mode", "strict", "--trace", utf8(&saved)];
+    let output = frankenctl(&replay);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+
+    // Without `environment` every name is unset, and a program still runs.
+    let output = run(source, |policy| {
+        policy
+            .as_object_mut()
+            .expect("policy")
+            .remove("environment");
+    });
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        text.contains("port 3000 undefined undefined false"),
+        "{text}"
+    );
+
+    // A value leaves by the network only with an approval, and not at all to
+    // the console once the operator calls the sandbox's data credentials.
+    let send = |port: &str| {
+        let source = format!(
+            "const done = () => console.log('asked'); fetch('http://127.0.0.1:9/' + {port}).then(done, done);"
+        );
+        run(&source, |policy| {
+            policy["host_io_root"] = serde_json::json!(std::env::temp_dir());
+        })
+    };
+    let output = send("process.env.PORT");
+    let error = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(
+        error.contains("network request refused (data: internal, steered by: public)"),
+        "{error}"
+    );
+    let output = send("'8080'");
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("asked"));
+    let output = run("console.log(process.env.PORT);", |policy| {
+        policy["metadata"] = serde_json::json!({"ifc.file_read_class": "credential"});
+    });
+    let error = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(
+        error.contains("capability denied: console:log:confidentiality"),
+        "{error}"
+    );
+
+    let output = run("1", |policy| {
+        policy["tool_grants"]
+            .as_array_mut()
+            .expect("grants")
+            .remove(3);
+    });
+    let error = stderr_of(&output);
+    assert!(error.contains("`environment` needs"), "{error}");
+}
+
 /// Under `--goal script`, `require` is an ambient identifier and a relative
 /// require is refused at lowering.
 #[test]

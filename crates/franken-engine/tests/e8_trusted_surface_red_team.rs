@@ -428,6 +428,7 @@ fn manifest(grants: Vec<AgentToolGrant>) -> AgentSandboxManifest {
         host_io_budget: None,
         network_allowlist: None,
         public_network_origins: None,
+        environment: None,
         acknowledge_unfiltered_network: false,
         purpose: None,
         metadata: BTreeMap::new(),

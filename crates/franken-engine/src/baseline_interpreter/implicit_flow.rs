@@ -501,7 +501,6 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:ReflectIsExtensible"
             | "builtin:ReflectOwnKeys"
             | "builtin:RequireObjectCoercible"
-            | "builtin:StrictDeleteResult"
             | "builtin:ToPropertyKey"
             | "builtin:DestructureIteratorInit"
             | "builtin:DestructureIteratorNext"
@@ -547,10 +546,14 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:CryptoTimingSafeEqual"
             | "builtin:CryptoPbkdf2Sync"
             | "builtin:CryptoScryptSync"
+            | "builtin:CryptoHkdfSync"
+            | "builtin:CryptoCreateSecretKey"
+            | "builtin:CryptoCreatePrivateKey"
+            | "builtin:CryptoCreatePublicKey"
     )
 }
 
-/// The arguments of a new object that are data: the key and initialization
+/// The arguments of a new object that are data: a key and the initialization
 /// vector of a crypto object, the message of an error. The object keeps their
 /// label with them, and so does a copied hash. The others decide which or what
 /// kind of object it is. `None` for any other host call.
@@ -558,6 +561,9 @@ fn data_arguments(tag: &str) -> Option<std::ops::Range<u32>> {
     match tag {
         "builtin:CryptoCreateHmac" => Some(1..2),
         "builtin:CryptoCreateCipheriv" | "builtin:CryptoCreateDecipheriv" => Some(1..3),
+        "builtin:CryptoCreateSecretKey"
+        | "builtin:CryptoCreatePrivateKey"
+        | "builtin:CryptoCreatePublicKey" => Some(0..1),
         "builtin:CryptoObjectCopy" => Some(0..0),
         _ => error_data_arguments(tag.strip_prefix("builtin:")?),
     }
@@ -584,17 +590,6 @@ fn constructed_error_data(constructor: &Value) -> Option<std::ops::Range<u32>> {
         }
         _ => None,
     }
-}
-
-/// Whether the operation `tag` is work of the engine itself, whose result and
-/// whose changes keep the labels of its operands. No data leaves the program
-/// there: the sinks that follow decide.
-pub(super) fn stays_in_the_program(tag: &str) -> bool {
-    tag.starts_with("builtin:")
-        && !matches!(
-            hostcall_use(tag),
-            BuiltinUse::Checked | BuiltinUse::Launches | BuiltinUse::EndsRequest | BuiltinUse::Acts
-        )
 }
 
 fn hostcall_use(tag: &str) -> BuiltinUse {
@@ -975,6 +970,7 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::BufferReadUInt32Be
         | K::BufferToJson
         | K::CryptoCopy
+        | K::KeyObjectMethod
         | K::MathAbs
         | K::MathCeil
         | K::MathFloor

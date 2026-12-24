@@ -540,6 +540,10 @@ impl InterpreterCore {
             state.memory.insert(id, clone);
             return Ok(Some(Value::Object(clone)));
         }
+        if let Some(clone) = self.clone_key_object(id, &item_label)? {
+            state.memory.insert(id, clone);
+            return Ok(Some(Value::Object(clone)));
+        }
         if blob {
             let clone = self.structured_clone_blob(module, id, &item_label, state)?;
             state.memory.insert(id, clone);

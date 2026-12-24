@@ -1349,10 +1349,16 @@ enum CryptoObjectState {
         auth_tag: Option<Zeroizing<Vec<u8>>>,
         lifecycle_label: Label,
     },
+    SecretKey {
+        material: Zeroizing<Vec<u8>>,
+        lifecycle_label: Label,
+    },
     PrivateKey {
         algorithm: CryptoKeyPairAlgorithm,
         private_key: Zeroizing<Vec<u8>>,
         public_key: Vec<u8>,
+        /// False for a generated key (contract §4).
+        exportable: bool,
         lifecycle_label: Label,
     },
     PublicKey {
@@ -1430,6 +1436,9 @@ impl CryptoObjectState {
             | Self::CipherFinalized {
                 lifecycle_label, ..
             }
+            | Self::SecretKey {
+                lifecycle_label, ..
+            }
             | Self::PrivateKey {
                 lifecycle_label, ..
             }
@@ -1503,7 +1512,10 @@ impl CryptoObjectState {
             },
             // Asymmetric keys are consumed by module-level sign/verify. They
             // never acquire the hash/HMAC/cipher lifecycle through properties.
-            Self::PrivateKey { .. } | Self::PublicKey { .. } | Self::WebCryptoKey { .. } => false,
+            Self::SecretKey { .. }
+            | Self::PrivateKey { .. }
+            | Self::PublicKey { .. }
+            | Self::WebCryptoKey { .. } => false,
         }
     }
 
@@ -1716,7 +1728,9 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         GENERATOR_PROTOTYPE => Some(GENERATOR_PROTOTYPE),
         ASYNC_GENERATOR_PROTOTYPE => Some(ASYNC_GENERATOR_PROTOTYPE),
         ASYNC_ITERATOR_PROTOTYPE => Some(ASYNC_ITERATOR_PROTOTYPE),
-        _ => temporal::class(name).map(|class| class.name),
+        _ => temporal::class(name)
+            .map(|class| class.name)
+            .or_else(|| crypto_keys::class(name).map(|class| class.name)),
     }
 }
 
@@ -4546,6 +4560,9 @@ pub enum BuiltinFunctionKind {
     BufferSubarray,
     /// `Readable.prototype[Symbol.asyncIterator]` of a native stream.
     StreamReadableAsyncIterator,
+    /// A getter or method of Node's `KeyObject` classes; `module_specifier`
+    /// is `<class>.<member>`.
+    KeyObjectMethod,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6289,6 +6306,9 @@ impl BuiltinFunction {
             BuiltinFunctionKind::TemporalMethod => {
                 temporal::metadata(&self.module_specifier).map_or("", |(name, _)| name)
             }
+            BuiltinFunctionKind::KeyObjectMethod => {
+                crypto_keys::metadata(&self.module_specifier).map_or("", |(name, _)| name)
+            }
             BuiltinFunctionKind::IteratorHelperMethod => iterator_helpers::ITERATOR_HELPER_METHODS
                 .iter()
                 .find(|(specifier, _, _)| self.module_specifier.0.as_deref() == Some(*specifier))
@@ -7076,8 +7096,16 @@ impl BuiltinFunction {
         if self.kind == K::TemporalMethod {
             return temporal::metadata(&self.module_specifier).map(|(_, length)| length);
         }
+        if self.kind == K::KeyObjectMethod {
+            return crypto_keys::metadata(&self.module_specifier).map(|(_, length)| length);
+        }
         if self.kind == K::StandardConstructor
             && let Some(class) = temporal::class(&self.module_specifier)
+        {
+            return Some(class.length);
+        }
+        if self.kind == K::StandardConstructor
+            && let Some(class) = crypto_keys::class(&self.module_specifier)
         {
             return Some(class.length);
         }
@@ -21531,6 +21559,7 @@ mod core_init_and_state;
 mod core_math_and_registers;
 mod core_objects_and_descriptors;
 mod core_streams_and_ifc;
+mod crypto_keys;
 mod crypto_signatures;
 mod dense_elems;
 mod integer_loop;

@@ -89,11 +89,16 @@ builtin:CryptoCreateCipheriv
 builtin:CryptoCreateDecipheriv
 builtin:CryptoCreateHash
 builtin:CryptoCreateHmac
+builtin:CryptoCreatePrivateKey
+builtin:CryptoCreatePublicKey
+builtin:CryptoCreateSecretKey
 builtin:CryptoCreateSign
 builtin:CryptoCreateVerify
 builtin:CryptoGenerateKeyPairSync
 builtin:CryptoGetCiphers
 builtin:CryptoGetHashes
+builtin:CryptoHkdf
+builtin:CryptoHkdfSync
 builtin:CryptoInvalidRandomInt
 builtin:CryptoObjectCopy
 builtin:CryptoObjectDigest
@@ -110,6 +115,7 @@ builtin:CryptoRandomBytes
 builtin:CryptoRandomFillSync
 builtin:CryptoRandomInt
 builtin:CryptoRandomUUID
+builtin:CryptoScrypt
 builtin:CryptoScryptSync
 builtin:CryptoSign
 builtin:CryptoTimingSafeEqual

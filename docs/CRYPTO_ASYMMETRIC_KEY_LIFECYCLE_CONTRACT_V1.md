@@ -76,6 +76,14 @@ layer; replay determinism follows from RFC 6979 plus scripted entropy.
 Exporting later requires a new audited capability grant and its own bead — out
 of scope here, deliberately.
 
+This rule is about keys the engine generated. A key the program supplied itself
+(`createSecretKey`, `createPrivateKey`, `createPublicKey`, bd-8m6rw) tells it
+nothing new when it is exported, so `KeyObject.export` returns it, with the
+label of the material it was made of. `PrivateKey.exportable` records the
+difference; a copy made by `structuredClone` keeps it. Tests:
+`the_private_part_of_a_generated_key_is_not_exported`,
+`a_key_keeps_the_label_of_its_material`.
+
 ## 5. Algorithm/key compatibility errors
 
 Typed errors (Node-compatible codes where they exist): unknown curve →

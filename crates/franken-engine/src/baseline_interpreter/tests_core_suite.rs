@@ -6267,6 +6267,12 @@ fn crypto_test_ed25519_material_bd_53l89() -> (Zeroizing<Vec<u8>>, Vec<u8>) {
 
 fn crypto_test_key_allocation_core_bd_53l89() -> InterpreterCore {
     let mut core = quickjs_test_core();
+    // The classes are made with the first key and stay; what a refused pair
+    // must take back is only its own.
+    for class in ["PublicKeyObject", "PrivateKeyObject"] {
+        core.ensure_builtin_prototype(class)
+            .expect("the classes of keys");
+    }
     core.crypto_alloc_object(CryptoObjectState::HashFinalized {
         lifecycle_label: Label::Public,
     })
@@ -6584,7 +6590,7 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
         core.write_reg(2, private.clone())
             .expect("seed signing key");
         let signature = core
-            .crypto_sign_sync(RegRange { start: 0, count: 3 })
+            .crypto_sign_sync(None, RegRange { start: 0, count: 3 })
             .expect("real signing with the private key");
         assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
         core.clear_pending_hostcall_result_label();
@@ -6594,7 +6600,7 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
         for verifier in [public.clone(), private.clone()] {
             core.write_reg(2, verifier).expect("seed verifier key");
             assert_eq!(
-                core.crypto_verify_sync(RegRange { start: 0, count: 4 }),
+                core.crypto_verify_sync(None, RegRange { start: 0, count: 4 }),
                 Ok(Value::Bool(true)),
                 "{algorithm:?} accepts its public key and private key for verification"
             );
@@ -6607,7 +6613,7 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
         core.write_reg(1, Value::str("authenticated key object messagE"))
             .expect("tamper with the message");
         assert_eq!(
-            core.crypto_verify_sync(RegRange { start: 0, count: 4 }),
+            core.crypto_verify_sync(None, RegRange { start: 0, count: 4 }),
             Ok(Value::Bool(false)),
             "{algorithm:?} must reject the tampered message"
         );
@@ -6618,7 +6624,7 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
         core.write_reg(2, foreign_public)
             .expect("substitute unrelated public key");
         assert_eq!(
-            core.crypto_verify_sync(RegRange { start: 0, count: 4 }),
+            core.crypto_verify_sync(None, RegRange { start: 0, count: 4 }),
             Ok(Value::Bool(false)),
             "{algorithm:?} must reject a signature under a different public key"
         );
@@ -6644,7 +6650,7 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
         core.check_temporary_memory_budget(4096)
             .expect("each individual input fits");
         assert!(matches!(
-            core.crypto_verify_sync(RegRange { start: 0, count: 4 }),
+            core.crypto_verify_sync(None, RegRange { start: 0, count: 4 }),
             Err(InterpreterError::MemoryBudgetExceeded { .. })
         ));
         assert_eq!(core.instructions_executed, work_before);
@@ -6658,7 +6664,7 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
         core.write_reg(3, signature.clone())
             .expect("restore signature after budget refusal");
         assert_eq!(
-            core.crypto_verify_sync(RegRange { start: 0, count: 4 }),
+            core.crypto_verify_sync(None, RegRange { start: 0, count: 4 }),
             Ok(Value::Bool(true)),
             "{algorithm:?} key remains usable after aggregate budget refusal"
         );
@@ -6670,11 +6676,15 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
                 ("privateKey", private.clone()),
             ])
             .expect("allocate a guest-controlled signing lookalike");
-        for unauthorized in [public.clone(), pair, Value::Object(forged)] {
+        for (unauthorized, code) in [
+            (public.clone(), "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE"),
+            (pair, "ERR_INVALID_ARG_TYPE"),
+            (Value::Object(forged), "ERR_INVALID_ARG_TYPE"),
+        ] {
             core.write_reg(2, unauthorized)
                 .expect("seed unauthorized signing receiver");
             assert!(matches!(
-                core.crypto_sign_sync(RegRange { start: 0, count: 3 }),
+                core.crypto_sign_sync(None, RegRange { start: 0, count: 3 }),
                 Err(InterpreterError::UncaughtException { .. })
             ));
             let Some(Value::Object(error_id)) = core.pending_exception.clone() else {
@@ -6692,17 +6702,14 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
                 error_proto.properties.get("name"),
                 Some(&Value::str("TypeError"))
             );
-            assert_eq!(
-                error_obj.properties.get("code"),
-                Some(&Value::str("ERR_INVALID_ARG_TYPE"))
-            );
+            assert_eq!(error_obj.properties.get("code"), Some(&Value::str(code)));
             core.clear_pending_exception_slot();
             core.clear_pending_hostcall_result_label();
 
             core.write_reg(2, private.clone())
                 .expect("restore authentic private key after refusal");
             let recovered_signature = core
-                .crypto_sign_sync(RegRange { start: 0, count: 3 })
+                .crypto_sign_sync(None, RegRange { start: 0, count: 3 })
                 .expect("receiver refusal must not consume the private key");
             core.clear_pending_hostcall_result_label();
             assert_eq!(
@@ -6717,7 +6724,7 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
             core.write_reg(3, recovered_signature)
                 .expect("seed recovered signature");
             assert_eq!(
-                core.crypto_verify_sync(RegRange { start: 0, count: 4 }),
+                core.crypto_verify_sync(None, RegRange { start: 0, count: 4 }),
                 Ok(Value::Bool(true))
             );
             core.clear_pending_hostcall_result_label();
@@ -6947,7 +6954,7 @@ fn crypto_scrypt_raw_output_length_and_full_workspace_preflight_bd_2z157() {
         core.write_reg(3, Value::Object(options))
             .expect("seed scrypt options");
         let value = core
-            .crypto_scrypt_sync(RegRange { start: 0, count: 4 })
+            .crypto_scrypt(RegRange { start: 0, count: 4 }, false)
             .expect("raw scrypt output length must not be constrained by Params metadata");
         assert_eq!(
             core.bytes_for_buffer_like(&value)
@@ -6972,7 +6979,7 @@ fn crypto_scrypt_raw_output_length_and_full_workspace_preflight_bd_2z157() {
         .expect("seed refused scrypt options");
     let instructions_before = core.instructions_executed;
     assert!(matches!(
-        core.crypto_scrypt_sync(RegRange { start: 0, count: 4 }),
+        core.crypto_scrypt(RegRange { start: 0, count: 4 }, false),
         Err(InterpreterError::RangeError { message }) if message.contains("maxmem")
     ));
     assert_eq!(core.instructions_executed, instructions_before);
@@ -6991,7 +6998,7 @@ fn crypto_scrypt_raw_output_length_and_full_workspace_preflight_bd_2z157() {
         .expect("seed amplified scrypt options");
     let instructions_before = core.instructions_executed;
     assert!(matches!(
-        core.crypto_scrypt_sync(RegRange { start: 0, count: 4 }),
+        core.crypto_scrypt(RegRange { start: 0, count: 4 }, false),
         Err(InterpreterError::BudgetExhausted { .. })
     ));
     assert_eq!(core.instructions_executed, instructions_before);

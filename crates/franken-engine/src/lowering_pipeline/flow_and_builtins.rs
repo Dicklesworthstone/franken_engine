@@ -1436,7 +1436,7 @@ pub(super) fn is_require_crypto_module_initializer(
 /// Supported native crypto exports, shared by lowering and runtime providers.
 /// Randomness still requires RandomRead at the invocation boundary; loading
 /// the crypto module supplies no entropy or additional authority.
-pub(crate) const CRYPTO_METHOD_NAMES: [&str; 19] = [
+pub(crate) const CRYPTO_METHOD_NAMES: [&str; 25] = [
     "createHash",
     "createHmac",
     "createSign",
@@ -1445,6 +1445,12 @@ pub(crate) const CRYPTO_METHOD_NAMES: [&str; 19] = [
     "pbkdf2Sync",
     "pbkdf2",
     "scryptSync",
+    "scrypt",
+    "hkdfSync",
+    "hkdf",
+    "createSecretKey",
+    "createPrivateKey",
+    "createPublicKey",
     "createCipheriv",
     "createDecipheriv",
     "getHashes",
@@ -1470,6 +1476,13 @@ pub(crate) fn crypto_method_capability(method: &str) -> Option<&'static str> {
         "pbkdf2Sync" => Some("builtin:CryptoPbkdf2Sync"),
         "pbkdf2" => Some("builtin:CryptoPbkdf2"),
         "scryptSync" => Some("builtin:CryptoScryptSync"),
+        "scrypt" => Some("builtin:CryptoScrypt"),
+        "hkdfSync" => Some("builtin:CryptoHkdfSync"),
+        "hkdf" => Some("builtin:CryptoHkdf"),
+        // Keys the program supplies; reading one needs no entropy.
+        "createSecretKey" => Some("builtin:CryptoCreateSecretKey"),
+        "createPrivateKey" => Some("builtin:CryptoCreatePrivateKey"),
+        "createPublicKey" => Some("builtin:CryptoCreatePublicKey"),
         "createCipheriv" => Some("builtin:CryptoCreateCipheriv"),
         "createDecipheriv" => Some("builtin:CryptoCreateDecipheriv"),
         "getHashes" => Some("builtin:CryptoGetHashes"),
@@ -11950,6 +11963,12 @@ pub(super) fn hostcall_exception_is_operand_derived(
             | "builtin:CryptoPbkdf2Sync"
             | "builtin:CryptoPbkdf2"
             | "builtin:CryptoScryptSync"
+            | "builtin:CryptoScrypt"
+            | "builtin:CryptoHkdfSync"
+            | "builtin:CryptoHkdf"
+            | "builtin:CryptoCreateSecretKey"
+            | "builtin:CryptoCreatePrivateKey"
+            | "builtin:CryptoCreatePublicKey"
             | "builtin:CryptoCreateCipheriv"
             | "builtin:CryptoCreateDecipheriv"
             | "builtin:CryptoGetHashes"
@@ -12443,6 +12462,12 @@ fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
                 | "builtin:CryptoPbkdf2Sync"
                 | "builtin:CryptoPbkdf2"
                 | "builtin:CryptoScryptSync"
+                | "builtin:CryptoScrypt"
+                | "builtin:CryptoHkdfSync"
+                | "builtin:CryptoHkdf"
+                | "builtin:CryptoCreateSecretKey"
+                | "builtin:CryptoCreatePrivateKey"
+                | "builtin:CryptoCreatePublicKey"
                 | "builtin:CryptoGetHashes"
                 | "builtin:CryptoGetCiphers"
                 | "builtin:CryptoConstants"

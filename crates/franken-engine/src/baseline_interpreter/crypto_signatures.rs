@@ -127,6 +127,7 @@ impl InterpreterCore {
 
     pub(super) fn crypto_signature_final(
         &mut self,
+        module: Option<&Ir3Module>,
         receiver: Option<Value>,
         builtin: &BuiltinFunction,
         args: RegRange,
@@ -138,8 +139,8 @@ impl InterpreterCore {
         };
         let object_id = self.crypto_receiver_id(receiver, builtin, method)?;
         let result = match direction {
-            CryptoSignatureDirection::Sign => self.crypto_sign_final(object_id, args),
-            CryptoSignatureDirection::Verify => self.crypto_verify_final(object_id, args),
+            CryptoSignatureDirection::Sign => self.crypto_sign_final(module, object_id, args),
+            CryptoSignatureDirection::Verify => self.crypto_verify_final(module, object_id, args),
         };
         match result {
             Err(error)
@@ -156,42 +157,30 @@ impl InterpreterCore {
 
     fn crypto_sign_final(
         &mut self,
+        module: Option<&Ir3Module>,
         object_id: ObjectId,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        let key = self.builtin_arg(args, 0)?;
-        if matches!(key, None | Some(Value::Undefined) | Some(Value::Null)) {
-            let state = self
-                .crypto_objects
-                .get(&object_id)
-                .expect("authenticated crypto receiver has state");
-            let label = self.clone_dominant_label_with_temporary_budget(
-                state.lifecycle_label(),
-                &invocation_label,
-                Self::estimate_label_bytes(&invocation_label),
-            )?;
-            return Err(self.crypto_throw_node_error_with_temporary_budget(
-                "Error",
-                "ERR_CRYPTO_SIGN_KEY_REQUIRED",
-                "No key provided to sign".to_string(),
-                &label,
-                Self::estimate_label_bytes(&invocation_label),
-            ));
-        }
-        let key = key.expect("missing signing key was rejected");
+        let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         self.crypto_signature_key_clone_preflight(&key, &invocation_label, true)?;
-        let (algorithm, private_key, key_label) = self.crypto_key_pair_private(&key)?;
-        let key_scratch = u64::try_from(private_key.capacity())
+        let key = self.crypto_context_key_argument(
+            module,
+            object_id,
+            &key,
+            crypto_keys::KeyUse::Sign,
+            &invocation_label,
+        )?;
+        let key_scratch = u64::try_from(key.private_key.capacity())
             .unwrap_or(u64::MAX)
-            .saturating_add(Self::estimate_label_bytes(&key_label))
+            .saturating_add(Self::estimate_label_bytes(&key.label))
             .saturating_add(Self::estimate_label_bytes(&invocation_label));
         let (previous, label) = self.crypto_signature_snapshot(
             object_id,
             CryptoSignatureDirection::Sign,
-            algorithm,
+            key.algorithm,
             &invocation_label,
-            &key_label,
+            &key.label,
             key_scratch,
         )?;
         let CryptoObjectState::SignatureActive { input, .. } = &previous else {
@@ -210,12 +199,12 @@ impl InterpreterCore {
                 .saturating_add(Self::crypto_output_publication_peak_bytes(72, &label, true)),
         )?;
         self.charge_crypto_work(Self::crypto_byte_work(input.len().saturating_add(144)))?;
-        let scalar = <&[u8; 32]>::try_from(private_key.as_slice()).map_err(|_| {
+        let scalar = <&[u8; 32]>::try_from(key.private_key.as_slice()).map_err(|_| {
             InterpreterError::InternalError {
                 details: "P-256 signing scalar must be exactly 32 bytes".to_string(),
             }
         })?;
-        let signature = Zeroizing::new(Self::p256_sign_detached_der(scalar, input));
+        let signature = Zeroizing::new(key.written(Self::p256_sign_detached_der(scalar, input)));
         let next = CryptoObjectState::SignatureFinalized {
             direction: CryptoSignatureDirection::Sign,
             lifecycle_label: label.clone(),
@@ -253,12 +242,13 @@ impl InterpreterCore {
 
     fn crypto_verify_final(
         &mut self,
+        module: Option<&Ir3Module>,
         object_id: ObjectId,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        // Signature validation precedes key preparation in Node. Binary views
-        // ignore the string encoding, whereas strings reject unknown encodings.
+        // Binary views ignore the string encoding, whereas strings reject
+        // unknown encodings.
         let signature_value = self.crypto_required_arg(args, 1, "signature")?;
         let encoding = self
             .builtin_arg(args, 2)?
@@ -286,6 +276,16 @@ impl InterpreterCore {
                 Self::estimate_label_bytes(&invocation_label),
             ));
         }
+        let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        self.crypto_signature_key_clone_preflight(&key, &invocation_label, false)?;
+        let key = self.crypto_context_key_argument(
+            module,
+            object_id,
+            &key,
+            crypto_keys::KeyUse::Verify,
+            &invocation_label,
+        )?;
+        // Measured after a getter among the key's options may have run.
         let signature_bound =
             self.crypto_input_allocation_bound(&signature_value, encoding.as_ref())?;
         if signature_bound > CRYPTO_MAX_INPUT_BYTES as u64 {
@@ -293,19 +293,16 @@ impl InterpreterCore {
                 message: "crypto signature exceeds engine input limit".to_string(),
             });
         }
-        let key = self.crypto_required_arg(args, 0, "key handle")?;
-        self.crypto_signature_key_clone_preflight(&key, &invocation_label, false)?;
-        let (algorithm, public_key, key_label) = self.crypto_key_pair_public(&key)?;
-        let key_scratch = u64::try_from(public_key.capacity())
+        let key_scratch = u64::try_from(key.public_key.capacity())
             .unwrap_or(u64::MAX)
-            .saturating_add(Self::estimate_label_bytes(&key_label))
+            .saturating_add(Self::estimate_label_bytes(&key.label))
             .saturating_add(Self::estimate_label_bytes(&invocation_label));
         let (previous, label) = self.crypto_signature_snapshot(
             object_id,
             CryptoSignatureDirection::Verify,
-            algorithm,
+            key.algorithm,
             &invocation_label,
-            &key_label,
+            &key.label,
             key_scratch,
         )?;
         let CryptoObjectState::SignatureActive { input, .. } = &previous else {
@@ -329,17 +326,8 @@ impl InterpreterCore {
                 .saturating_add(signature.len())
                 .saturating_add(144),
         ))?;
-        let verified = match Self::p256_verify_detached_der(&public_key, input, &signature) {
-            Ok(verified) => verified,
-            // Node Verify returns false for invalid DER and consumes its
-            // context, just as it does for a well-formed but wrong signature.
-            Err("ERR_CRYPTO_INVALID_SIGNATURE") => false,
-            Err(error) => {
-                return Err(InterpreterError::InternalError {
-                    details: error.to_string(),
-                });
-            }
-        };
+        // A malformed signature consumes the context like a wrong one.
+        let verified = key.verifies(input, &signature)?;
         let next = CryptoObjectState::SignatureFinalized {
             direction: CryptoSignatureDirection::Verify,
             lifecycle_label: label.clone(),

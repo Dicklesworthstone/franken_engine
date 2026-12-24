@@ -5523,6 +5523,12 @@ fn crypto_deterministic_static_surface_lowers_with_exact_capabilities_bd_2z157()
            crypto.pbkdf2Sync('pw', 'salt', 10, 8, 'sha256');\n\
          });\n\
          crypto.scryptSync('pw', 'salt', 8);\n\
+         crypto.scrypt('pw', 'salt', 8, (_err, _key) => {});\n\
+         crypto.hkdfSync('sha256', 'key', 'salt', 'info', 8);\n\
+         crypto.hkdf('sha256', 'key', 'salt', 'info', 8, (_err, _key) => {});\n\
+         crypto.createSecretKey('key');\n\
+         crypto.createPrivateKey({});\n\
+         crypto.createPublicKey({});\n\
          crypto.createCipheriv('aes-128-ctr', Buffer.alloc(16), Buffer.alloc(16));\n\
          crypto.createDecipheriv('aes-128-ctr', Buffer.alloc(16), Buffer.alloc(16));\n\
          crypto.getHashes();\n\
@@ -5540,6 +5546,12 @@ fn crypto_deterministic_static_surface_lowers_with_exact_capabilities_bd_2z157()
         ("builtin:CryptoPbkdf2Sync", 2),
         ("builtin:CryptoPbkdf2", 1),
         ("builtin:CryptoScryptSync", 1),
+        ("builtin:CryptoScrypt", 1),
+        ("builtin:CryptoHkdfSync", 1),
+        ("builtin:CryptoHkdf", 1),
+        ("builtin:CryptoCreateSecretKey", 1),
+        ("builtin:CryptoCreatePrivateKey", 1),
+        ("builtin:CryptoCreatePublicKey", 1),
         ("builtin:CryptoCreateCipheriv", 1),
         ("builtin:CryptoCreateDecipheriv", 1),
         ("builtin:CryptoGetHashes", 1),
@@ -5703,15 +5715,12 @@ fn crypto_asymmetric_and_untrusted_alias_uses_fail_closed_bd_2z157() {
             "let crypto = require('crypto'); crypto.getHashes();",
         ),
         (
-            // bd-53l89 shipped `generateKeyPairSync`, `sign`/`verify`, and
-            // streaming `createSign`/`createVerify`; unsupported asymmetric
-            // key-import surfaces continue to fail closed at lowering.
-            "asymmetric createPublicKey",
-            "const crypto = require('crypto'); crypto.createPublicKey({});",
+            "asymmetric publicEncrypt",
+            "const crypto = require('crypto'); crypto.publicEncrypt({}, Buffer.alloc(1));",
         ),
         (
-            "asymmetric createPrivateKey",
-            "const crypto = require('crypto'); crypto.createPrivateKey({});",
+            "asymmetric createDiffieHellman",
+            "const crypto = require('crypto'); crypto.createDiffieHellman(2048);",
         ),
         (
             "escaped",
@@ -5812,6 +5821,12 @@ fn crypto_inline_entropy_and_forged_provenance_never_emit_crypto_hostcalls_bd_2z
         "builtin:CryptoPbkdf2Sync",
         "builtin:CryptoPbkdf2",
         "builtin:CryptoScryptSync",
+        "builtin:CryptoScrypt",
+        "builtin:CryptoHkdfSync",
+        "builtin:CryptoHkdf",
+        "builtin:CryptoCreateSecretKey",
+        "builtin:CryptoCreatePrivateKey",
+        "builtin:CryptoCreatePublicKey",
         "builtin:CryptoCreateCipheriv",
         "builtin:CryptoCreateDecipheriv",
         "builtin:CryptoGetHashes",

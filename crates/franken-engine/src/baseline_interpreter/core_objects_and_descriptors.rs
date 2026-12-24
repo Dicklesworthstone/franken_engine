@@ -4129,8 +4129,11 @@ impl InterpreterCore {
             if winner.is_none_or(|current| register_label > current) {
                 winner = Some(register_label);
             }
+            // The bytes of a buffer, or the key in a key object.
             if let Value::Object(object_id) = self.read_reg(register)?
-                && let Some(backing_label) = self.binary_storage_label_ref(object_id)
+                && let Some(backing_label) = self
+                    .binary_storage_label_ref(object_id)
+                    .or_else(|| self.key_object_label_ref(object_id))
                 && winner.is_none_or(|current| backing_label > current)
             {
                 winner = Some(backing_label);
@@ -4513,6 +4516,16 @@ impl InterpreterCore {
         state: CryptoObjectState,
         already_owned_temporary_bytes: u64,
     ) -> Result<Value, InterpreterError> {
+        self.crypto_alloc_object_with_prototype(state, None, already_owned_temporary_bytes)
+    }
+
+    /// `None`: a plain object, which its caller gives its methods.
+    pub(super) fn crypto_alloc_object_with_prototype(
+        &mut self,
+        state: CryptoObjectState,
+        prototype: Option<ObjectId>,
+        already_owned_temporary_bytes: u64,
+    ) -> Result<Value, InterpreterError> {
         let state_bytes = Self::estimate_crypto_object_state_bytes(&state);
         self.check_temporary_memory_budget(
             already_owned_temporary_bytes
@@ -4524,7 +4537,10 @@ impl InterpreterCore {
         let previous_heap_len = self.heap.len();
         let previous_estimated_bytes = self.estimated_memory_bytes;
         let result = (|| {
-            let object_id = self.alloc_object_with_properties(&[])?;
+            let object_id = match prototype {
+                Some(_) => self.alloc_object_with_prototype(prototype)?,
+                None => self.alloc_object_with_properties(&[])?,
+            };
             self.apply_memory_component_delta(0, state_bytes)?;
             self.crypto_objects.insert(object_id, state);
             self.replace_pending_hostcall_result_label(Some(lifecycle_label))?;
@@ -4919,17 +4935,8 @@ impl InterpreterCore {
                 &invocation_label,
             ));
         };
-        let key_value = self.crypto_required_arg(args, 1, "crypto HMAC key")?;
-        self.check_temporary_memory_budget(
-            self.crypto_input_allocation_bound(&key_value, None)?
-                .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-        )?;
-        let key = Zeroizing::new(self.crypto_input_bytes(&key_value, None)?);
-        if key.len() > CRYPTO_MAX_INPUT_BYTES {
-            return Err(InterpreterError::RangeError {
-                message: "crypto HMAC key exceeds engine input limit".to_string(),
-            });
-        }
+        let key_value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let key = self.crypto_symmetric_key_argument(&key_value, &invocation_label)?;
         self.crypto_alloc_object(CryptoObjectState::HmacActive {
             algorithm,
             key,
@@ -5269,7 +5276,8 @@ impl InterpreterCore {
             | CryptoObjectState::CipherFinalized { .. }
             | CryptoObjectState::SignatureActive { .. }
             | CryptoObjectState::SignatureFinalized { .. }
-            // bd-53l89: key pair and sign/verify handles expose no digest lifecycle.
+            // bd-53l89: key and sign/verify handles expose no digest lifecycle.
+            | CryptoObjectState::SecretKey { .. }
             | CryptoObjectState::PrivateKey { .. }
             | CryptoObjectState::PublicKey { .. }
             | CryptoObjectState::WebCryptoKey { .. }
@@ -5348,8 +5356,9 @@ impl InterpreterCore {
                     got: "cipher receiver".to_string(),
                 });
             }
-            // bd-53l89: digest/final is not a key pair or sign/verify operation.
-            CryptoObjectState::PrivateKey { .. }
+            // bd-53l89: digest/final is not a key or sign/verify operation.
+            CryptoObjectState::SecretKey { .. }
+            | CryptoObjectState::PrivateKey { .. }
             | CryptoObjectState::PublicKey { .. }
             | CryptoObjectState::WebCryptoKey { .. }
             | CryptoObjectState::SignActive { .. }
@@ -5456,6 +5465,20 @@ impl InterpreterCore {
         }
     }
 
+    pub(super) fn crypto_prf_hash(
+        algorithm: CryptoHashAlgorithm,
+    ) -> crate::crypto_kdf_zeroized::PrfHash {
+        use crate::crypto_kdf_zeroized::PrfHash;
+        match algorithm {
+            CryptoHashAlgorithm::Sha1 => PrfHash::Sha1,
+            CryptoHashAlgorithm::Sha224 => PrfHash::Sha224,
+            CryptoHashAlgorithm::Sha256 => PrfHash::Sha256,
+            CryptoHashAlgorithm::Sha384 => PrfHash::Sha384,
+            CryptoHashAlgorithm::Sha512 => PrfHash::Sha512,
+            CryptoHashAlgorithm::Md5 => PrfHash::Md5,
+        }
+    }
+
     pub(super) fn crypto_pbkdf2_bytes(
         algorithm: CryptoHashAlgorithm,
         password: &[u8],
@@ -5463,15 +5486,13 @@ impl InterpreterCore {
         iterations: u32,
         output: &mut [u8],
     ) -> Result<(), InterpreterError> {
-        let prf_hash = match algorithm {
-            CryptoHashAlgorithm::Sha1 => crate::crypto_kdf_zeroized::PrfHash::Sha1,
-            CryptoHashAlgorithm::Sha224 => crate::crypto_kdf_zeroized::PrfHash::Sha224,
-            CryptoHashAlgorithm::Sha256 => crate::crypto_kdf_zeroized::PrfHash::Sha256,
-            CryptoHashAlgorithm::Sha384 => crate::crypto_kdf_zeroized::PrfHash::Sha384,
-            CryptoHashAlgorithm::Sha512 => crate::crypto_kdf_zeroized::PrfHash::Sha512,
-            CryptoHashAlgorithm::Md5 => crate::crypto_kdf_zeroized::PrfHash::Md5,
-        };
-        crate::crypto_kdf_zeroized::pbkdf2_zeroized(prf_hash, password, salt, iterations, output);
+        crate::crypto_kdf_zeroized::pbkdf2_zeroized(
+            Self::crypto_prf_hash(algorithm),
+            password,
+            salt,
+            iterations,
+            output,
+        );
         Ok(())
     }
 
@@ -5554,6 +5575,16 @@ impl InterpreterCore {
         Self::crypto_pbkdf2_bytes(algorithm, &password, &salt, iterations, &mut output)?;
         drop(password);
         drop(salt);
+        self.crypto_deliver_derived_key(output, callback, invocation_label)
+    }
+
+    /// The Buffer a key derivation returns, or hands to its callback.
+    fn crypto_deliver_derived_key(
+        &mut self,
+        output: Zeroizing<Vec<u8>>,
+        callback: Option<u32>,
+        invocation_label: Label,
+    ) -> Result<Value, InterpreterError> {
         let output_temporary_bytes = u64::try_from(output.capacity())
             .unwrap_or(u64::MAX)
             .saturating_add(Self::estimate_label_bytes(&invocation_label));
@@ -5587,7 +5618,12 @@ impl InterpreterCore {
         Ok(Value::Undefined)
     }
 
-    pub(super) fn crypto_scrypt_sync(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+    /// `scryptSync`, and `scrypt` with a callback after the optional options.
+    pub(super) fn crypto_scrypt(
+        &mut self,
+        args: RegRange,
+        asynchronous: bool,
+    ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
         let password_value = self.crypto_required_arg(args, 0, "scrypt password")?;
         let salt_value = self.crypto_required_arg(args, 1, "scrypt salt")?;
@@ -5598,7 +5634,12 @@ impl InterpreterCore {
                 message: "scrypt output exceeds engine Buffer cap".to_string(),
             });
         }
-        let options = self.builtin_arg(args, 3)?;
+        let mut options = self.builtin_arg(args, 3)?;
+        let callback = asynchronous.then(|| match self.builtin_arg(args, 4) {
+            Ok(None | Some(Value::Undefined)) => Ok(options.take().unwrap_or(Value::Undefined)),
+            callback => callback.map(|callback| callback.unwrap_or(Value::Undefined)),
+        });
+        let callback = callback.transpose()?;
         let option_integer = |this: &Self, names: &[&str], default: usize, allow_zero: bool| {
             let Some(Value::Object(options_id)) = options.as_ref() else {
                 return Ok(default);
@@ -5658,6 +5699,9 @@ impl InterpreterCore {
                 message: "invalid scrypt parameters".to_string(),
             }
         })?;
+        let callback = callback
+            .map(|callback| self.crypto_callback(&callback, &invocation_label))
+            .transpose()?;
         let r_bytes = 128u64.saturating_mul(u64::try_from(r).unwrap_or(u64::MAX));
         let b_workspace = r_bytes.saturating_mul(u64::try_from(p).unwrap_or(u64::MAX));
         let v_workspace = r_bytes.saturating_mul(u64::try_from(n).unwrap_or(u64::MAX));
@@ -5715,16 +5759,7 @@ impl InterpreterCore {
         }
         drop(password);
         drop(salt);
-        let output_temporary_bytes = u64::try_from(output.capacity())
-            .unwrap_or(u64::MAX)
-            .saturating_add(Self::estimate_label_bytes(&invocation_label));
-        self.crypto_output_value_with_temporary_budget(
-            &output,
-            None,
-            &invocation_label,
-            true,
-            output_temporary_bytes,
-        )
+        self.crypto_deliver_derived_key(output, callback, invocation_label)
     }
 
     pub(super) fn crypto_timing_safe_equal(
@@ -6525,13 +6560,9 @@ impl InterpreterCore {
         lifecycle_label: Label,
     ) -> Result<Value, InterpreterError> {
         let label_bytes = Self::estimate_label_bytes(&lifecycle_label);
-        let asymmetric_key_type = match algorithm {
-            CryptoKeyPairAlgorithm::Ed25519 => "ed25519",
-            CryptoKeyPairAlgorithm::EcP256 => "ec",
-        };
-        let public_type_value = Value::Str(JsString::from("public"));
-        let private_type_value = Value::Str(JsString::from("private"));
-        let asymmetric_type_value = Value::Str(JsString::from(asymmetric_key_type));
+        // Shared by all keys, so they outlive a refused pair.
+        let public_prototype = self.ensure_builtin_prototype("PublicKeyObject")?;
+        let private_prototype = self.ensure_builtin_prototype("PrivateKeyObject")?;
         self.check_temporary_memory_budget(
             CRYPTO_STATE_BASE_BYTES
                 .saturating_mul(2)
@@ -6541,21 +6572,6 @@ impl InterpreterCore {
                 .saturating_add(u64::try_from(public_key.capacity()).unwrap_or(u64::MAX))
                 .saturating_add(u64::try_from(public_key.len()).unwrap_or(u64::MAX))
                 .saturating_add(label_bytes.saturating_mul(4))
-                .saturating_add(Self::estimate_property_entry_bytes(
-                    "type",
-                    &public_type_value,
-                ))
-                .saturating_add(Self::estimate_property_entry_bytes(
-                    "type",
-                    &private_type_value,
-                ))
-                .saturating_add(
-                    Self::estimate_property_entry_bytes(
-                        "asymmetricKeyType",
-                        &asymmetric_type_value,
-                    )
-                    .saturating_mul(2),
-                )
                 .saturating_add(Self::estimate_property_entry_bytes(
                     "publicKey",
                     &Value::Undefined,
@@ -6577,25 +6593,16 @@ impl InterpreterCore {
                 algorithm,
                 private_key,
                 public_key,
+                exportable: false,
                 lifecycle_label: lifecycle_label.clone(),
             };
-            let public_id = self.alloc_object_with_properties(&[])?;
-            self.install_crypto_key_metadata_properties(
-                public_id,
-                public_type_value,
-                asymmetric_type_value.clone(),
-            )?;
+            let public_id = self.alloc_object_with_prototype(Some(public_prototype))?;
             self.apply_memory_component_delta(
                 0,
                 Self::estimate_crypto_object_state_bytes(&public_state),
             )?;
             self.crypto_objects.insert(public_id, public_state);
-            let private_id = self.alloc_object_with_properties(&[])?;
-            self.install_crypto_key_metadata_properties(
-                private_id,
-                private_type_value,
-                asymmetric_type_value,
-            )?;
+            let private_id = self.alloc_object_with_prototype(Some(private_prototype))?;
             self.apply_memory_component_delta(
                 0,
                 Self::estimate_crypto_object_state_bytes(&private_state),
@@ -6619,42 +6626,11 @@ impl InterpreterCore {
         outcome
     }
 
-    /// Install Node-compatible non-writable, non-enumerable `KeyObject`
-    /// metadata properties (`type`, `asymmetricKeyType`). These properties are
-    /// purely informational; branding and signing authority remain exclusively
-    /// authenticated by `self.crypto_objects` membership (contract §1).
-    fn install_crypto_key_metadata_properties(
+    pub(super) fn crypto_sign_sync(
         &mut self,
-        object_id: ObjectId,
-        key_type: Value,
-        asymmetric_key_type: Value,
-    ) -> Result<(), InterpreterError> {
-        for (name, value) in [
-            ("type", key_type),
-            ("asymmetricKeyType", asymmetric_key_type),
-        ] {
-            let defined = self.define_own_property_from_descriptor(
-                object_id,
-                RuntimePropertyKey::String(JsString::from(name)),
-                PropertyDescriptorFields {
-                    value: Some(value),
-                    writable: Some(false),
-                    get: None,
-                    set: None,
-                    enumerable: Some(false),
-                    configurable: Some(true),
-                },
-            )?;
-            if !defined {
-                return Err(InterpreterError::InternalError {
-                    details: format!("failed to install KeyObject.{name} metadata property"),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn crypto_sign_sync(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
         if args.count != 3 {
             return Err(InterpreterError::TypeError {
@@ -6665,29 +6641,29 @@ impl InterpreterCore {
         let algorithm_arg = self.builtin_arg(args, 0)?;
         let data_value = self.crypto_required_arg(args, 1, "message")?;
         let key_value = self.crypto_required_arg(args, 2, "key handle")?;
+        let key = self.crypto_key_argument(
+            module,
+            &key_value,
+            crypto_keys::KeyUse::Sign,
+            &invocation_label,
+        )?;
         let (algorithm, private_key, lifecycle_label) =
-            self.crypto_key_pair_private(&key_value).map_err(|error| {
-                self.crypto_map_key_handle_error(
-                    error,
-                    &invocation_label,
-                    Self::estimate_label_bytes(&invocation_label),
-                )
-            })?;
+            (key.algorithm, &key.private_key, &key.label);
         let key_scratch_bytes = u64::try_from(private_key.capacity())
             .unwrap_or(u64::MAX)
-            .saturating_add(Self::estimate_label_bytes(&lifecycle_label))
+            .saturating_add(Self::estimate_label_bytes(lifecycle_label))
             .saturating_add(Self::estimate_label_bytes(&invocation_label));
         self.check_temporary_memory_budget(
             key_scratch_bytes
                 .saturating_add(self.crypto_input_allocation_bound(&data_value, None)?)
                 .saturating_add(160)
-                .saturating_add(Self::estimate_label_bytes(&lifecycle_label))
+                .saturating_add(Self::estimate_label_bytes(lifecycle_label))
                 .saturating_add(Self::estimate_label_bytes(&invocation_label)),
         )?;
         let message = Zeroizing::new(self.crypto_input_bytes(&data_value, None)?);
         let result_label = self.clone_dominant_label_with_temporary_budget(
             &invocation_label,
-            &lifecycle_label,
+            lifecycle_label,
             key_scratch_bytes.saturating_add(u64::try_from(message.capacity()).unwrap_or(u64::MAX)),
         )?;
         let sign_scratch_bytes = key_scratch_bytes
@@ -6721,7 +6697,7 @@ impl InterpreterCore {
                         details: "P-256 signing scalar must be exactly 32 bytes".to_string(),
                     });
                 };
-                Self::p256_sign_detached_der(scalar_bytes, &message)
+                key.written(Self::p256_sign_detached_der(scalar_bytes, &message))
             }
         };
         self.crypto_output_value_with_temporary_budget(
@@ -6739,7 +6715,11 @@ impl InterpreterCore {
     /// the JoinInputs epilogue joins those operand labels onto the boolean,
     /// so a Secret message yields a Secret-labeled verdict (sound predicate
     /// secrecy).
-    pub(super) fn crypto_verify_sync(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+    pub(super) fn crypto_verify_sync(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
         if args.count != 4 {
             return Err(InterpreterError::TypeError {
@@ -6751,17 +6731,16 @@ impl InterpreterCore {
         let data_value = self.crypto_required_arg(args, 1, "message")?;
         let key_value = self.crypto_required_arg(args, 2, "key handle")?;
         let signature_value = self.crypto_required_arg(args, 3, "signature")?;
-        let (algorithm, public_key, lifecycle_label) =
-            self.crypto_key_pair_public(&key_value).map_err(|error| {
-                self.crypto_map_key_handle_error(
-                    error,
-                    &invocation_label,
-                    Self::estimate_label_bytes(&invocation_label),
-                )
-            })?;
-        let input_scratch_bytes = u64::try_from(public_key.capacity())
+        let key = self.crypto_key_argument(
+            module,
+            &key_value,
+            crypto_keys::KeyUse::Verify,
+            &invocation_label,
+        )?;
+        let lifecycle_label = &key.label;
+        let input_scratch_bytes = u64::try_from(key.public_key.capacity())
             .unwrap_or(u64::MAX)
-            .saturating_add(Self::estimate_label_bytes(&lifecycle_label))
+            .saturating_add(Self::estimate_label_bytes(lifecycle_label))
             .saturating_add(Self::estimate_label_bytes(&invocation_label))
             .saturating_add(self.crypto_input_allocation_bound(&data_value, None)?)
             .saturating_add(self.crypto_input_allocation_bound(&signature_value, None)?);
@@ -6770,14 +6749,14 @@ impl InterpreterCore {
         self.check_temporary_memory_budget(
             input_scratch_bytes
                 .saturating_add(96)
-                .saturating_add(Self::estimate_label_bytes(&lifecycle_label))
+                .saturating_add(Self::estimate_label_bytes(lifecycle_label))
                 .saturating_add(Self::estimate_label_bytes(&invocation_label)),
         )?;
         let message = Zeroizing::new(self.crypto_input_bytes(&data_value, None)?);
         let signature = Zeroizing::new(self.crypto_input_bytes(&signature_value, None)?);
         let result_label = self.clone_dominant_label_with_temporary_budget(
             &invocation_label,
-            &lifecycle_label,
+            lifecycle_label,
             input_scratch_bytes,
         )?;
         let verify_scratch_bytes =
@@ -6785,65 +6764,20 @@ impl InterpreterCore {
         self.charge_crypto_work(Self::crypto_byte_work(
             message.len().saturating_add(signature.len()),
         ))?;
-        let verified = match algorithm {
-            CryptoKeyPairAlgorithm::Ed25519 => {
-                self.require_null_ed25519_algorithm(
-                    algorithm_arg,
-                    "verify",
-                    &result_label,
-                    verify_scratch_bytes,
-                )?;
-                let Ok(public_key_bytes) = <[u8; 32]>::try_from(public_key.as_slice()) else {
-                    return Err(InterpreterError::InternalError {
-                        details: "ed25519 public key must be exactly 32 bytes".to_string(),
-                    });
-                };
-                match Self::ed25519_verify_detached(public_key_bytes, &message, &signature) {
-                    Ok(verified) => verified,
-                    Err("ERR_CRYPTO_INVALID_SIGNATURE_LENGTH") => {
-                        return Err(self.crypto_throw_node_error_with_temporary_budget(
-                            "RangeError",
-                            "ERR_CRYPTO_INVALID_SIGNATURE_LENGTH",
-                            format!(
-                                "Invalid Ed25519 signature length: expected 64 bytes, got {}",
-                                signature.len()
-                            ),
-                            &result_label,
-                            verify_scratch_bytes,
-                        ));
-                    }
-                    Err(other) => {
-                        return Err(InterpreterError::InternalError {
-                            details: other.to_string(),
-                        });
-                    }
-                }
-            }
-            CryptoKeyPairAlgorithm::EcP256 => {
-                self.require_sha256_p256_algorithm(
-                    algorithm_arg,
-                    &result_label,
-                    verify_scratch_bytes,
-                )?;
-                match Self::p256_verify_detached_der(&public_key, &message, &signature) {
-                    Ok(verified) => verified,
-                    Err("ERR_CRYPTO_INVALID_SIGNATURE") => {
-                        return Err(self.crypto_throw_node_error_with_temporary_budget(
-                            "RangeError",
-                            "ERR_CRYPTO_INVALID_SIGNATURE",
-                            "Invalid ECDSA signature encoding".to_string(),
-                            &result_label,
-                            verify_scratch_bytes,
-                        ));
-                    }
-                    Err(other) => {
-                        return Err(InterpreterError::InternalError {
-                            details: other.to_string(),
-                        });
-                    }
-                }
-            }
-        };
+        match key.algorithm {
+            CryptoKeyPairAlgorithm::Ed25519 => self.require_null_ed25519_algorithm(
+                algorithm_arg,
+                "verify",
+                &result_label,
+                verify_scratch_bytes,
+            )?,
+            CryptoKeyPairAlgorithm::EcP256 => self.require_sha256_p256_algorithm(
+                algorithm_arg,
+                &result_label,
+                verify_scratch_bytes,
+            )?,
+        }
+        let verified = key.verifies(&message, &signature)?;
         self.replace_pending_hostcall_result_label(Some(result_label))?;
         Ok(Value::Bool(verified))
     }
@@ -6959,18 +6893,27 @@ impl InterpreterCore {
     /// failed validation or key-type mismatch leaves `SignActive` intact.
     pub(super) fn crypto_object_sign(
         &mut self,
+        module: Option<&Ir3Module>,
         receiver: Option<Value>,
         builtin: &BuiltinFunction,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let object_id = self.crypto_receiver_id(receiver, builtin, "sign")?;
         let invocation_label = self.crypto_invocation_label(args)?;
-        if args.count == 0 || args.count > 2 {
+        if args.count > 2 {
             return Err(InterpreterError::TypeError {
                 expected: "sign(privateKey[, outputEncoding])".to_string(),
                 got: format!("{} argument(s)", args.count),
             });
         }
+        let key_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let key = self.crypto_context_key_argument(
+            module,
+            object_id,
+            &key_value,
+            crypto_keys::KeyUse::Sign,
+            &invocation_label,
+        )?;
         let retained_state_bytes = self
             .crypto_objects
             .get(&object_id)
@@ -7006,32 +6949,22 @@ impl InterpreterCore {
                 });
             }
         };
-        let key_value = self.crypto_required_arg(args, 0, "private key handle")?;
         let prior_and_invocation_label = self.clone_dominant_label_with_temporary_budget(
             previous.lifecycle_label(),
             &invocation_label,
             retained_state_bytes.saturating_add(invocation_label_bytes),
         )?;
         let prior_and_invocation_bytes = Self::estimate_label_bytes(&prior_and_invocation_label);
-        let (key_algorithm, private_key, key_label) =
-            self.crypto_key_pair_private(&key_value).map_err(|error| {
-                self.crypto_map_key_handle_error(
-                    error,
-                    &prior_and_invocation_label,
-                    retained_state_bytes
-                        .saturating_add(invocation_label_bytes)
-                        .saturating_add(prior_and_invocation_bytes),
-                )
-            })?;
+        let private_key = &key.private_key;
         let requested_output_encoding = self.builtin_arg(args, 1)?;
         let key_scratch_bytes = u64::try_from(private_key.capacity())
             .unwrap_or(u64::MAX)
-            .saturating_add(Self::estimate_label_bytes(&key_label))
+            .saturating_add(Self::estimate_label_bytes(&key.label))
             .saturating_add(invocation_label_bytes)
             .saturating_add(retained_state_bytes);
         let result_label = self.clone_dominant_label_with_temporary_budget(
             &prior_and_invocation_label,
-            &key_label,
+            &key.label,
             key_scratch_bytes.saturating_add(prior_and_invocation_bytes),
         )?;
         let result_label_bytes = Self::estimate_label_bytes(&result_label);
@@ -7062,7 +6995,7 @@ impl InterpreterCore {
                 ));
             }
         };
-        match key_algorithm {
+        match key.algorithm {
             CryptoKeyPairAlgorithm::Ed25519 => {
                 return Err(self.crypto_throw_node_error_with_temporary_budget(
                     "Error",
@@ -7107,7 +7040,7 @@ impl InterpreterCore {
                 details: "P-256 signing scalar must be exactly 32 bytes".to_string(),
             });
         };
-        let signature = Self::p256_sign_detached_der(scalar_bytes, input);
+        let signature = key.written(Self::p256_sign_detached_der(scalar_bytes, input));
         let next = CryptoObjectState::SignFinalized {
             lifecycle_label: result_label.clone(),
         };
@@ -7145,6 +7078,7 @@ impl InterpreterCore {
     /// invalid key/digest/encoding errors leave `VerifyActive` intact.
     pub(super) fn crypto_object_verify(
         &mut self,
+        module: Option<&Ir3Module>,
         receiver: Option<Value>,
         builtin: &BuiltinFunction,
         args: RegRange,
@@ -7157,6 +7091,14 @@ impl InterpreterCore {
                 got: format!("{} argument(s)", args.count),
             });
         }
+        let key_value = self.crypto_required_arg(args, 0, "public or private key handle")?;
+        let key = self.crypto_context_key_argument(
+            module,
+            object_id,
+            &key_value,
+            crypto_keys::KeyUse::Verify,
+            &invocation_label,
+        )?;
         let retained_state_bytes = self
             .crypto_objects
             .get(&object_id)
@@ -7192,7 +7134,6 @@ impl InterpreterCore {
                 });
             }
         };
-        let key_value = self.crypto_required_arg(args, 0, "public or private key handle")?;
         let signature_value = self.crypto_required_arg(args, 1, "signature")?;
         let signature_encoding = self.builtin_arg(args, 2)?;
         let prior_and_invocation_label = self.clone_dominant_label_with_temporary_budget(
@@ -7201,24 +7142,14 @@ impl InterpreterCore {
             retained_state_bytes.saturating_add(invocation_label_bytes),
         )?;
         let prior_and_invocation_bytes = Self::estimate_label_bytes(&prior_and_invocation_label);
-        let (key_algorithm, public_key, key_label) =
-            self.crypto_key_pair_public(&key_value).map_err(|error| {
-                self.crypto_map_key_handle_error(
-                    error,
-                    &prior_and_invocation_label,
-                    retained_state_bytes
-                        .saturating_add(invocation_label_bytes)
-                        .saturating_add(prior_and_invocation_bytes),
-                )
-            })?;
-        let key_scratch_bytes = u64::try_from(public_key.capacity())
+        let key_scratch_bytes = u64::try_from(key.public_key.capacity())
             .unwrap_or(u64::MAX)
-            .saturating_add(Self::estimate_label_bytes(&key_label))
+            .saturating_add(Self::estimate_label_bytes(&key.label))
             .saturating_add(invocation_label_bytes)
             .saturating_add(retained_state_bytes);
         let result_label = self.clone_dominant_label_with_temporary_budget(
             &prior_and_invocation_label,
-            &key_label,
+            &key.label,
             key_scratch_bytes.saturating_add(prior_and_invocation_bytes),
         )?;
         let result_label_bytes = Self::estimate_label_bytes(&result_label);
@@ -7232,7 +7163,7 @@ impl InterpreterCore {
                 )
             })?;
         let scratch_bytes = key_scratch_bytes.saturating_add(sig_bound);
-        match key_algorithm {
+        match key.algorithm {
             CryptoKeyPairAlgorithm::Ed25519 => {
                 return Err(self.crypto_throw_node_error_with_temporary_budget(
                     "Error",
@@ -7278,23 +7209,7 @@ impl InterpreterCore {
         self.charge_crypto_work(Self::crypto_byte_work(
             input.len().saturating_add(signature.len()),
         ))?;
-        let verified = match Self::p256_verify_detached_der(&public_key, input, &signature) {
-            Ok(verified) => verified,
-            Err("ERR_CRYPTO_INVALID_SIGNATURE") => {
-                return Err(self.crypto_throw_node_error_with_temporary_budget(
-                    "RangeError",
-                    "ERR_CRYPTO_INVALID_SIGNATURE",
-                    "Invalid ECDSA signature encoding".to_string(),
-                    &result_label,
-                    scratch_bytes.saturating_add(result_label_bytes),
-                ));
-            }
-            Err(other) => {
-                return Err(InterpreterError::InternalError {
-                    details: other.to_string(),
-                });
-            }
-        };
+        let verified = key.verifies(input, &signature)?;
         let next = CryptoObjectState::VerifyFinalized {
             lifecycle_label: result_label.clone(),
         };
@@ -7309,6 +7224,28 @@ impl InterpreterCore {
             return Err(error);
         }
         Ok(Value::Bool(verified))
+    }
+
+    /// The key given to a Sign or Verify context. A refused key says nothing
+    /// about the message, but its error is raised beside it.
+    pub(super) fn crypto_context_key_argument(
+        &mut self,
+        module: Option<&Ir3Module>,
+        context: ObjectId,
+        value: &Value,
+        wanted: crypto_keys::KeyUse,
+        invocation_label: &Label,
+    ) -> Result<crypto_keys::KeyArgument, InterpreterError> {
+        let state = self
+            .crypto_objects
+            .get(&context)
+            .expect("authenticated crypto receiver has state");
+        let label = self.clone_dominant_label_with_temporary_budget(
+            state.lifecycle_label(),
+            invocation_label,
+            Self::estimate_label_bytes(invocation_label),
+        )?;
+        self.crypto_key_argument(module, value, wanted, &label)
     }
 
     fn crypto_map_key_handle_error(
@@ -7483,15 +7420,16 @@ impl InterpreterCore {
                 &invocation_label,
             ));
         };
-        let key_value = self.crypto_required_arg(args, 1, "cipher key")?;
+        let key_value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let key = self.crypto_symmetric_key_argument(&key_value, &invocation_label)?;
         let iv_value = self.crypto_required_arg(args, 2, "cipher IV")?;
         self.check_temporary_memory_budget(
-            self.crypto_input_allocation_bound(&key_value, None)?
+            u64::try_from(key.capacity())
+                .unwrap_or(u64::MAX)
                 .saturating_add(self.crypto_input_allocation_bound(&iv_value, None)?)
                 .saturating_add(CRYPTO_STATE_BASE_BYTES)
                 .saturating_add(Self::estimate_label_bytes(&invocation_label)),
         )?;
-        let key = Zeroizing::new(self.crypto_input_bytes(&key_value, None)?);
         let iv = Zeroizing::new(self.crypto_input_bytes(&iv_value, None)?);
         if key.len() != key_len {
             drop(key);
@@ -8439,6 +8377,7 @@ impl InterpreterCore {
         &mut self,
         capability: &str,
         args: RegRange,
+        module: Option<&Ir3Module>,
     ) -> Result<Value, InterpreterError> {
         let receiver = match self.builtin_arg(args, 0)? {
             Some(receiver) => receiver,
@@ -8491,13 +8430,14 @@ impl InterpreterCore {
                 | CryptoObjectState::CipherFinalized { .. } => {
                     BuiltinFunctionKind::CryptoCipherUpdate
                 }
-                // Asymmetric keys never have a hash/HMAC/cipher lifecycle.
-                CryptoObjectState::PrivateKey { .. }
+                // Keys never have a hash/HMAC/cipher lifecycle.
+                CryptoObjectState::SecretKey { .. }
+                | CryptoObjectState::PrivateKey { .. }
                 | CryptoObjectState::PublicKey { .. }
                 | CryptoObjectState::WebCryptoKey { .. } => {
                     return Err(InterpreterError::TypeError {
                         expected: "hash, HMAC, sign, verify, or cipher receiver".to_string(),
-                        got: "key pair receiver".to_string(),
+                        got: "key receiver".to_string(),
                     });
                 }
             },
@@ -8571,21 +8511,23 @@ impl InterpreterCore {
                 self.crypto_set_auth_tag(receiver, &builtin, method_args)
             }
             BuiltinFunctionKind::CryptoObjectSign => {
-                self.crypto_object_sign(receiver, &builtin, method_args)
+                self.crypto_object_sign(module, receiver, &builtin, method_args)
             }
             BuiltinFunctionKind::CryptoObjectVerify => {
-                self.crypto_object_verify(receiver, &builtin, method_args)
+                self.crypto_object_verify(module, receiver, &builtin, method_args)
             }
             BuiltinFunctionKind::CryptoObjectEnd => {
                 self.crypto_object_end(receiver, &builtin, method_args)
             }
             BuiltinFunctionKind::CryptoSignFinal => self.crypto_signature_final(
+                module,
                 receiver,
                 &builtin,
                 method_args,
                 CryptoSignatureDirection::Sign,
             ),
             BuiltinFunctionKind::CryptoVerifyFinal => self.crypto_signature_final(
+                module,
                 receiver,
                 &builtin,
                 method_args,
@@ -11310,7 +11252,17 @@ impl InterpreterCore {
             "builtin:CryptoTimingSafeEqual" => self.crypto_timing_safe_equal(args),
             "builtin:CryptoPbkdf2Sync" => self.crypto_pbkdf2(args, false),
             "builtin:CryptoPbkdf2" => self.crypto_pbkdf2(args, true),
-            "builtin:CryptoScryptSync" => self.crypto_scrypt_sync(args),
+            "builtin:CryptoScryptSync" => self.crypto_scrypt(args, false),
+            "builtin:CryptoScrypt" => self.crypto_scrypt(args, true),
+            "builtin:CryptoHkdfSync" => self.crypto_hkdf(args, false),
+            "builtin:CryptoHkdf" => self.crypto_hkdf(args, true),
+            "builtin:CryptoCreateSecretKey" => self.crypto_create_secret_key(args),
+            "builtin:CryptoCreatePrivateKey" => {
+                self.crypto_create_asymmetric_key(module, args, crypto_keys::KeyUse::CreatePrivate)
+            }
+            "builtin:CryptoCreatePublicKey" => {
+                self.crypto_create_asymmetric_key(module, args, crypto_keys::KeyUse::CreatePublic)
+            }
             "builtin:CryptoCreateCipheriv" => {
                 self.crypto_create_cipher(args, CryptoCipherDirection::Encrypt)
             }
@@ -11326,8 +11278,8 @@ impl InterpreterCore {
             "builtin:CryptoRandomInt" => self.crypto_random_int(args),
             "builtin:CryptoRandomFillSync" => self.crypto_random_fill_sync(args),
             "builtin:CryptoGenerateKeyPairSync" => self.crypto_generate_key_pair_sync(args, module),
-            "builtin:CryptoSign" => self.crypto_sign_sync(args),
-            "builtin:CryptoVerify" => self.crypto_verify_sync(args),
+            "builtin:CryptoSign" => self.crypto_sign_sync(module, args),
+            "builtin:CryptoVerify" => self.crypto_verify_sync(module, args),
             "builtin:CryptoObjectUpdate"
             | "builtin:CryptoObjectDigest"
             | "builtin:CryptoObjectCopy"
@@ -11336,7 +11288,7 @@ impl InterpreterCore {
             | "builtin:CryptoObjectSetAuthTag"
             | "builtin:CryptoObjectSign"
             | "builtin:CryptoObjectVerify"
-            | "builtin:CryptoObjectEnd" => self.crypto_object_hostcall(cap, args),
+            | "builtin:CryptoObjectEnd" => self.crypto_object_hostcall(cap, args, module),
             "builtin:HttpCreateServer" => self.construct_http_server(args),
             "builtin:HttpGet" => self.construct_http_client_request(args, true),
             "builtin:HttpRequest" => self.construct_http_client_request(args, false),

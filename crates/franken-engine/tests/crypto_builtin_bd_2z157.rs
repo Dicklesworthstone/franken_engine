@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use frankenengine_engine::HybridRouter;
+use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::InterpreterError;
 use frankenengine_engine::declassification_pipeline::{
     AuthenticationPolicy, CryptographicCipherAlgorithm, CryptographicCipherMode,
@@ -989,9 +990,9 @@ fn asymmetric_inline_and_escaped_uses_remain_fail_closed() {
         "require('crypto').randomFillSync(Buffer.alloc(8));",
         "require('crypto').randomInt(10);",
         // bd-53l89 shipped ed25519/P-256 key generation, sign/verify, and
-        // streaming createSign/createVerify; unsupported key-import and raw
-        // alias forms below must still fail closed.
-        "const crypto = require('crypto'); crypto.createPublicKey({});",
+        // streaming createSign/createVerify, bd-8m6rw the import of keys; other
+        // asymmetric functions and raw alias forms must still fail closed.
+        "const crypto = require('crypto'); crypto.publicEncrypt({}, Buffer.alloc(1));",
         "const crypto = require('crypto'); crypto.generateKeyPairSync('p256');",
         "const crypto = require('crypto'); crypto;",
         "const crypto = require('crypto'); crypto['createHash']('sha256');",
@@ -1728,10 +1729,16 @@ fn invalid_key_options_and_throwing_getters_do_not_consume_entropy_bd_53l89() {
 
 #[test]
 fn public_keys_and_result_containers_cannot_acquire_signing_authority_bd_53l89() {
-    for receiver in [
-        "pair.publicKey",
-        "pair",
-        "{ type: 'private', privateKey: pair.privateKey }",
+    for (receiver, refusal) in [
+        (
+            "pair.publicKey",
+            "Invalid key object type public, expected private.",
+        ),
+        ("pair", "The \"key.key\" property must be"),
+        (
+            "{ type: 'private', privateKey: pair.privateKey }",
+            "The \"key.key\" property must be",
+        ),
     ] {
         let error = eval_crypto_error(&format!(
             "const crypto = require('crypto'); \
@@ -1739,7 +1746,7 @@ fn public_keys_and_result_containers_cannot_acquire_signing_authority_bd_53l89()
              crypto.sign(null, Buffer.from('x'), {receiver});"
         ));
         assert!(
-            error.contains("private key handle"),
+            error.contains(refusal),
             "{receiver} must not acquire signing authority: {error}"
         );
     }
@@ -1889,7 +1896,7 @@ fn streaming_p256_lifecycle_and_key_errors_bd_53l89() {
         ),
         (
             "crypto.createSign('sha256').update('abc').sign(pair.publicKey);",
-            "private key handle",
+            "Invalid key object type public, expected private.",
         ),
         (
             "const s = crypto.createSign('sha256'); s.sign(pair.privateKey); s.update('late');",
@@ -2046,8 +2053,8 @@ fn ed25519_sign_rejects_non_null_algorithm_and_foreign_keys_bd_53l89() {
 
     let foreign_key = eval_crypto_error("require('crypto').sign(null, Buffer.from('x'), {});");
     assert!(
-        foreign_key.contains("private key handle"),
-        "a non-handle key argument must raise the handle type error, got {foreign_key:?}"
+        foreign_key.contains("The \"key.key\" property must be of type string"),
+        "an object without a key must be refused, got {foreign_key:?}"
     );
 }
 
@@ -2101,6 +2108,457 @@ fn key_object_metadata_properties_and_sha256_case_aliases_bd_53l89() {
     assert_eq!(provider.calls.load(Ordering::Acquire), 2);
     assert_eq!(result.host_effect_transcript, recorder.recorded_entries());
     assert_eq!(result.host_effect_transcript.len(), 2);
+}
+
+/// Runs a CommonJS program that may load modules. `random` answers its requests
+/// for random bytes in order.
+fn run_commonjs(source: &str, random: Vec<Vec<u8>>) -> Result<String, (OrchestratorError, usize)> {
+    let mut package = crypto_package(source, true);
+    package.capabilities.push("module_load".to_string());
+    package.capabilities.push("console".to_string());
+    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+        parse_goal: ParseGoal::Script,
+        commonjs_entry: true,
+        ..OrchestratorConfig::default()
+    });
+    orchestrator.set_host_io(
+        Arc::new(ScriptedRandomHostIo::bytes(random)),
+        Some(Arc::new(InMemoryHostIoTranscript::recording())),
+    );
+    match orchestrator.execute(&package) {
+        Ok(result) => Ok(orchestrated_console(&result)),
+        Err(error) => Err((error, orchestrator.last_failed_console_output().len())),
+    }
+}
+
+/// Keys of RFC 6979 (P-256) and RFC 8032 (Ed25519) and small helpers.
+const KEYS: &str = r#"
+const crypto = require('crypto');
+const { KeyObject, createSecretKey, createPrivateKey, createPublicKey } = crypto;
+const ecJwk = { kty: 'EC', x: 'YP7UuiVanTHJYet0xjVtaMBJuJI7Yfps5mliLmDyn7Y', y: 'eQP-EAi4vJmkGunpVii8ZPLxsgwtfp9Rd6PClNRGIpk', crv: 'P-256', d: 'ya-p2EW6dRZrXCFXZ7HWk05Qw9s26JsSe4piKxIPZyE' };
+const edJwk = { kty: 'OKP', crv: 'Ed25519', x: '11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo', d: 'nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A' };
+const ec = createPrivateKey({ key: ecJwk, format: 'jwk' });
+const ed = createPrivateKey({ key: edJwk, format: 'jwk' });
+const ecOpen = createPublicKey(ec);
+const edOpen = createPublicKey(ed);
+const pem = ec.export({ type: 'pkcs8', format: 'pem' });
+const openPem = ecOpen.export({ type: 'spki', format: 'pem' });
+const der = ec.export({ type: 'pkcs8', format: 'der' });
+const secret = createSecretKey('top', 'utf8');
+const text = Buffer.from('text');
+const signed = (key) => crypto.sign('sha256', text, key);
+const holds = (key, signature) => crypto.verify('sha256', text, key, signature);
+const getter = (owner, name) => Object.getOwnPropertyDescriptor(owner, name).get;
+const chain = (value) => {
+  const names = [];
+  for (let p = Object.getPrototypeOf(value); names.at(-1) !== 'KeyObject2'; p = Object.getPrototypeOf(p)) names.push(p.constructor.name + p.constructor.length);
+  return names.join();
+};
+"#;
+
+/// Each program line is followed by what Node 26.15.1 answers.
+fn answers_like_node(table: &str) {
+    let lines: Vec<_> = table.trim().lines().collect();
+    let mut source = format!(
+        "{KEYS}\nconst show = (run) => {{ let text; try {{ text = String(run()); }} catch (error) \
+         {{ text = error.name + ' ' + error.code + ' ' + error.message; }} \
+         console.log(text.replaceAll('\\n', '\\\\n')); }};\n"
+    );
+    for row in lines.as_chunks::<2>().0 {
+        source += &format!("show(() => {});\n", row[0]);
+    }
+    let printed =
+        run_commonjs(&source, Vec::new()).unwrap_or_else(|(error, _)| panic!("{error:?}"));
+    let printed: Vec<_> = printed.lines().collect();
+    assert_eq!(printed.len() * 2, lines.len());
+    let wrong: Vec<_> = lines
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(printed)
+        .filter(|(row, printed)| row[1].trim_start() != *printed)
+        .map(|(row, printed)| format!("{}\n  Node {}\n  here {printed}", row[0], row[1].trim()))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// bd-8m6rw. What a key object is and shows. A program cannot make one of its own.
+#[test]
+fn the_classes_of_keys_match_node() {
+    answers_like_node(
+        r#"
+[secret.type, secret.symmetricKeySize, secret.asymmetricKeyType, secret.asymmetricKeyDetails].join()
+    secret,3,,
+[ec.type, ecOpen.type, ec.asymmetricKeyType, edOpen.asymmetricKeyType, ec.symmetricKeySize].join()
+    private,public,ec,ed25519,
+JSON.stringify([ecOpen.asymmetricKeyDetails, ed.asymmetricKeyDetails])
+    [{"namedCurve":"prime256v1"},{}]
+chain(secret) + ' ' + chain(ec) + ' ' + chain(edOpen)
+    SecretKeyObject1,KeyObject2 PrivateKeyObject1,AsymmetricKeyObject0,KeyObject2 PublicKeyObject1,AsymmetricKeyObject0,KeyObject2
+[secret, ec, edOpen, {}].map((key) => key instanceof KeyObject).join()
+    true,true,true,false
+Object.getPrototypeOf(secret.constructor) === KeyObject && Object.getPrototypeOf(Object.getPrototypeOf(ec.constructor)) === KeyObject
+    true
+JSON.stringify([Object.getOwnPropertyNames(ec), Object.getOwnPropertyNames(Object.getPrototypeOf(secret)), { ec, secret }])
+    [[],["constructor","symmetricKeySize","export"],{"ec":{},"secret":{}}]
+['type', 'equals'].map((name) => { const d = Object.getOwnPropertyDescriptor(KeyObject.prototype, name); return [d.enumerable, d.configurable, d.writable, (d.get || d.value).name, (d.get || d.value).length].join(':'); }).join()
+    false:true::get type:0,false:true:true:equals:1
+Object.prototype.toString.call(ec) + JSON.stringify(Object.getOwnPropertyDescriptor(KeyObject.prototype, Symbol.toStringTag))
+    [object KeyObject]{"value":"KeyObject","writable":false,"enumerable":false,"configurable":true}
+{ { ec.type = 'x'; }; return ec.type; }
+    private
+typeof globalThis.KeyObject
+    undefined
+new KeyObject('x', {})
+    TypeError ERR_INVALID_ARG_VALUE The argument 'type' is invalid. Received 'x'
+new KeyObject('secret')
+    TypeError ERR_INVALID_ARG_TYPE The "handle" argument must be of type object. Received undefined
+new (secret.constructor)()
+    TypeError ERR_INVALID_ARG_TYPE The "handle" argument must be of type object. Received undefined
+KeyObject('secret')
+    TypeError undefined Class constructor KeyObject cannot be invoked without 'new'
+{ class Mine extends KeyObject {}; return new Mine('secret', 5); }
+    TypeError ERR_INVALID_ARG_TYPE The "handle" argument must be of type object. Received type number (5)
+KeyObject.prototype.type
+    TypeError ERR_INVALID_THIS Value of "this" must be of type KeyObject
+getter(KeyObject.prototype, 'type').call({ type: 'secret' })
+    TypeError ERR_INVALID_THIS Value of "this" must be of type KeyObject
+getter(Object.getPrototypeOf(secret), 'symmetricKeySize').call({})
+    TypeError ERR_INVALID_THIS Value of "this" must be of type KeyObject
+KeyObject.prototype.equals.call({}, ec)
+    TypeError ERR_INVALID_THIS Value of "this" must be of type KeyObject
+{ const copy = structuredClone(ec); return [copy === ec, copy instanceof KeyObject, copy.type, copy.equals(ec), holds(ecOpen, signed(copy))].join(); }
+    false,true,private,true,true
+"#,
+    );
+}
+
+/// bd-8m6rw. PEM, DER, JWK and plain bytes, in and out, and what is refused.
+#[test]
+fn keys_are_read_and_written_as_in_node() {
+    answers_like_node(
+        r#"
+pem
+    -----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgya+p2EW6dRZrXCFX\nZ7HWk05Qw9s26JsSe4piKxIPZyGhRANCAARg/tS6JVqdMclh63TGNW1owEm4kjth\n+mzmaWIuYPKftnkD/hAIuLyZpBrp6VYovGTy8bIMLX6fUXejwpTURiKZ\n-----END PRIVATE KEY-----\n
+openPem
+    -----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYP7UuiVanTHJYet0xjVtaMBJuJI7\nYfps5mliLmDyn7Z5A/4QCLi8maQa6elWKLxk8vGyDC1+n1F3o8KU1EYimQ==\n-----END PUBLIC KEY-----\n
+ec.export({ type: 'sec1', format: 'pem' })
+    -----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIMmvqdhFunUWa1whV2ex1pNOUMPbNuibEnuKYisSD2choAoGCCqGSM49\nAwEHoUQDQgAEYP7UuiVanTHJYet0xjVtaMBJuJI7Yfps5mliLmDyn7Z5A/4QCLi8\nmaQa6elWKLxk8vGyDC1+n1F3o8KU1EYimQ==\n-----END EC PRIVATE KEY-----\n
+ed.export({ type: 'pkcs8', format: 'pem' }) + edOpen.export({ type: 'spki', format: 'pem' })
+    -----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\n-----END PUBLIC KEY-----\n
+der.toString('hex')
+    308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721a1440342000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299
+ec.export({ type: 'sec1', format: 'der' }).toString('hex')
+    30770201010420c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721a00a06082a8648ce3d030107a1440342000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299
+ed.export({ type: 'pkcs8', format: 'der' }).toString('hex') + ' ' + edOpen.export({ type: 'spki', format: 'der' }).toString('hex')
+    302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60 302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+JSON.stringify([ec, ecOpen, ed, edOpen, secret].map((key) => key.export({ format: 'jwk' })))
+    [{"kty":"EC","x":"YP7UuiVanTHJYet0xjVtaMBJuJI7Yfps5mliLmDyn7Y","y":"eQP-EAi4vJmkGunpVii8ZPLxsgwtfp9Rd6PClNRGIpk","crv":"P-256","d":"ya-p2EW6dRZrXCFXZ7HWk05Qw9s26JsSe4piKxIPZyE"},{"kty":"EC","x":"YP7UuiVanTHJYet0xjVtaMBJuJI7Yfps5mliLmDyn7Y","y":"eQP-EAi4vJmkGunpVii8ZPLxsgwtfp9Rd6PClNRGIpk","crv":"P-256"},{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","d":"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"},{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"},{"kty":"oct","k":"dG9w"}]
+[secret.export(), secret.export({}), secret.export({ format: 'buffer' }), createSecretKey('746f70', 'hex').export(), createSecretKey(new Uint8Array([116, 111, 112]).buffer).export()].join()
+    top,top,top,top,top
+createSecretKey(Buffer.alloc(0)).symmetricKeySize
+    0
+[createPrivateKey(pem), createPrivateKey(Buffer.from(pem)), createPrivateKey({ key: pem, passphrase: 'unused' }), createPrivateKey({ key: der, format: 'der', type: 'pkcs8' }), createPrivateKey({ key: der, format: 'der', type: 'sec1' }), createPrivateKey(ec.export({ type: 'sec1', format: 'pem' })), createPrivateKey({ key: ec.export({ type: 'sec1', format: 'der' }), format: 'der', type: 'sec1' })].map((key) => key.equals(ec)).join()
+    true,true,true,true,true,true,true
+[createPublicKey(pem), createPublicKey(openPem), createPublicKey({ key: ec }), createPublicKey({ key: ecOpen.export({ type: 'spki', format: 'der' }), format: 'der', type: 'spki' }), createPublicKey({ key: ecJwk, format: 'jwk' })].map((key) => key.equals(ecOpen)).join()
+    true,true,true,true,true
+createPrivateKey('note\r\n' + pem.replaceAll('\n', '\r\n') + 'end').equals(ec)
+    true
+createPrivateKey(pem.replaceAll('\n', '').replace('KEY-----M', 'KEY-----\nM').replace('-----END', '\n-----END')).equals(ec)
+    true
+createPublicKey({ key: { ...edJwk, x: edJwk.x.replaceAll('_', '/') + '=' }, format: 'jwk' }).equals(edOpen)
+    true
+[ec.equals(ecOpen), ec.equals(ed), secret.equals(ec), secret.equals(createSecretKey('tip')), secret.equals(createSecretKey('to'))].join()
+    false,false,false,false,false
+secret.equals('top')
+    TypeError ERR_INVALID_ARG_TYPE The "otherKeyObject" argument must be an instance of KeyObject. Received type string ('top')
+createPrivateKey(pem.slice(0, 80))
+    Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+createPrivateKey(pem.replaceAll('\n', ''))
+    Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+createPrivateKey(pem.replace('MIG', 'AIG'))
+    Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+createPrivateKey(openPem)
+    Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+createPublicKey('k')
+    Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+createPrivateKey({ key: der, format: 'der' })
+    TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received undefined
+createPublicKey({ key: der, format: 'der', type: 'x' })
+    TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received 'x'
+createPublicKey({ key: pem, format: 'x' })
+    TypeError ERR_INVALID_ARG_VALUE The property 'key.format' is invalid. Received 'x'
+createPrivateKey({ key: pem, passphrase: 5 })
+    TypeError ERR_INVALID_ARG_VALUE The property 'key.passphrase' is invalid. Received 5
+createPublicKey(null)
+    TypeError undefined Cannot destructure property 'key' of 'key' as it is null.
+createPublicKey({ key: 'k', format: 'jwk' })
+    TypeError ERR_INVALID_ARG_TYPE The "key.key" property must be of type object. Received type string ('k')
+createPublicKey(edOpen)
+    TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type public, expected private.
+createPublicKey(secret)
+    TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type secret, expected private.
+createSecretKey(5)
+    TypeError ERR_INVALID_ARG_TYPE The "key" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+createSecretKey('top', 'nope')
+    TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope
+ec.export()
+    TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received undefined
+ec.export({ type: 'pkcs8' })
+    TypeError ERR_INVALID_ARG_VALUE The property 'options.format' is invalid. Received undefined
+ec.export({ format: 'pem' })
+    TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+ecOpen.export({ type: 'pkcs8', format: 'pem' })
+    TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'pkcs8'
+ec.export({ type: 'pkcs1', format: 'pem' })
+    Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 can only be used for RSA keys.
+ed.export({ type: 'sec1', format: 'pem' })
+    Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding sec1 can only be used for EC keys.
+ec.export({ format: 'jwk', passphrase: 'x' })
+    Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding jwk does not support encryption.
+secret.export({ format: 'pem' })
+    TypeError ERR_INVALID_ARG_VALUE The property 'options.format' must be one of: undefined, 'buffer', 'jwk'. Received 'pem'
+secret.export(null)
+    TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received null
+"#,
+    );
+}
+
+#[test]
+fn a_malformed_jwk_is_refused_as_in_node() {
+    answers_like_node(
+        r#"
+createPublicKey({ key: {}, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK format
+createPublicKey({ key: { kty: 'xx' }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK xx is not a supported JWK key type
+createPublicKey({ key: { kty: 'EC' }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK EC key
+createPublicKey({ key: { ...ecJwk, crv: 'P-999' }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_CURVE Invalid EC curve name
+createPublicKey({ key: { ...ecJwk, x: 'AA' }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK EC key
+createPublicKey({ key: { ...ecJwk, y: ecJwk.x }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK EC key
+createPrivateKey({ key: { ...ecJwk, d: undefined }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK JWK does not contain private key material
+createPrivateKey({ key: { ...ecJwk, d: edJwk.d }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK EC key
+createPrivateKey({ key: { ...ecJwk, d: 'A'.repeat(43) }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK EC key
+createPublicKey({ key: { ...edJwk, crv: 'Ed999' }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK OKP key
+createPrivateKey({ key: { ...edJwk, d: 'AA' }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK OKP key
+createPrivateKey({ key: { ...edJwk, x: edJwk.d }, format: 'jwk' })
+    TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK OKP key
+"#,
+    );
+}
+
+/// bd-8m6rw. Every function that takes a key takes it in each form.
+#[test]
+fn keys_sign_verify_and_encrypt_as_in_node() {
+    answers_like_node(
+        r#"
+[holds(openPem, signed(pem)), holds({ key: openPem }, signed({ key: pem })), holds(pem, signed({ key: der, format: 'der', type: 'pkcs8' })), holds({ key: ecOpen }, signed({ key: ec }))].join()
+    true,true,true,true
+crypto.verify(null, text, edOpen.export({ type: 'spki', format: 'pem' }), crypto.sign(null, text, ed)) + crypto.sign(null, text, ed).toString('hex')
+    true30369eea4fbbb68f5e59f60616e6d455733f078eec27289873174ae7470957c4d700e86eeefb9fe96acdf8530e600f135598c6a37b0713729e45c5f08ad8f908
+{ const raw = signed({ key: ec, dsaEncoding: 'ieee-p1363' }); return [raw.length, holds({ key: ecOpen, dsaEncoding: 'ieee-p1363' }, raw), holds(ecOpen, raw)].join(); }
+    64,true,false
+[Buffer.alloc(3), Buffer.alloc(0), signed(ec).subarray(1)].map((signature) => [holds(ecOpen, signature), holds({ key: ecOpen, dsaEncoding: 'ieee-p1363' }, signature), crypto.verify(null, text, edOpen, signature), crypto.createVerify('sha256').update(text).verify(ecOpen, signature), crypto.createVerify('RSA-SHA256').update(text).verify(ecOpen, signature)].join()).join(' ')
+    false,false,false,false,false false,false,false,false,false false,false,false,false,false
+['sha256', 'RSA-SHA256'].map((name) => crypto.createVerify(name).update('text').verify({ key: openPem }, crypto.createSign(name).update('text').sign(pem, 'base64'), 'base64')).join()
+    true,true
+crypto.createSign('sha256').update(text).sign({ key: pem, dsaEncoding: 'ieee-p1363' }).length + ' ' + crypto.createSign('RSA-SHA256').update(text).sign({ key: pem, dsaEncoding: 'ieee-p1363' }).length
+    64 64
+['sha256', 'RSA-SHA256'].map((name) => { const signer = crypto.createSign(name).update('te'); return holds(ecOpen, signer.sign({ get key() { signer.update('xt'); return pem; } })); }).join()
+    true,true
+{ const seen = []; const key = { get dsaEncoding() { seen.push('dsaEncoding'); }, get key() { seen.push('key'); return pem; } }; return holds(ecOpen, signed(key)) + seen.filter((name, index) => seen.indexOf(name) === index).sort().join(); }
+    truedsaEncoding,key
+signed({ key: ec, dsaEncoding: 'x' })
+    TypeError ERR_INVALID_ARG_VALUE The property 'options.dsaEncoding' is invalid. Received 'x'
+signed(ecOpen)
+    TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type public, expected private.
+signed(openPem)
+    Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+signed(null)
+    Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+crypto.createSign('sha256').update(text).sign()
+    Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+crypto.createSign('RSA-SHA256').update(text).sign('')
+    Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+holds(secret, Buffer.alloc(64))
+    TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type secret, expected private or public.
+holds(undefined, Buffer.alloc(64))
+    TypeError undefined Cannot read properties of undefined (reading 'padding')
+crypto.createHmac('sha256', secret).update('x').digest('hex')
+    6732350941ea55d799b4404c48cac9b46518ca428b2a3f1d3d41664261182f1d
+crypto.createHmac('sha256', secret).update('x').digest('hex') === crypto.createHmac('sha256', 'top').update('x').digest('hex')
+    true
+{ const cipher = crypto.createCipheriv('aes-128-cbc', createSecretKey(Buffer.alloc(16, 7)), Buffer.alloc(16, 9)); return cipher.update('attack', 'utf8', 'hex') + cipher.final('hex'); }
+    fbd7c329baeb8118e7bc473ffd7c9618
+crypto.createCipheriv('aes-128-cbc', secret, Buffer.alloc(16))
+    RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length
+crypto.createHmac('sha256', ecOpen)
+    TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type public, expected secret.
+crypto.createCipheriv('aes-128-cbc', ec, Buffer.alloc(16))
+    TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type private, expected secret.
+"#,
+    );
+}
+
+#[test]
+fn hkdf_and_scrypt_match_node() {
+    answers_like_node(
+        r#"
+{ const k = crypto.hkdfSync('sha512', 'key', 'salt', 'info', 64); return Object.prototype.toString.call(k) + Buffer.from(k).toString('hex'); }
+    [object ArrayBuffer]24156e2c35525baaf3d0fbb92b734c8032a110a3f12e2596e441e1924870d84c3a500652a723738024432451046fd237efad8392fb686c5277a59e0105391653
+Buffer.from(crypto.hkdfSync('sha256', createSecretKey('key'), Buffer.from('salt'), new Uint8Array(0), 10)).toString('hex')
+    8919a18556d85961cfc3
+['sha1', 'sha224', 'sha384', 'md5'].map((name) => Buffer.from(crypto.hkdfSync(name, 'key', '', '', 70)).toString('hex')).join()
+    1673780341338b6ebb5c5249ea3e75e43465606e7ebc21b0be143b73885bfbcaaa3ff880a9c4ea242dc311db8027db3018a0a41a4d9859536d8f13d5f6a0a9e511230f749fec,262a9bd034d7229629373dd053a8aa24b7019ada5cb1e5e8d0d1990d1c7bd483c7f0009b2b8e1bb5c6655722488faf321e24d420df261fbe995ffe3cc6317fa5da7a5e041a7e,a9e9565cf0d3618b1b3e7a76a18c46b714b6a7cca3091a037b1b80f8286e05b27b988ebe96a5c7dd9638b7bdff973a6e61d64afb4ba244f5666266d6f53564f2aaed075e992c,12ac1927b61e93be26db73d69fbe61f5322c51964efcd78c6dfebc6a394ed996ef30406f6c8bae05e989c9cf2f57407c199c4d40c27cbc28b7b9c8ff19b8320280a2d82f1b73
+crypto.hkdfSync('nope', 'key', 'salt', 'info', 10)
+    TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+crypto.hkdfSync(5, 'key', 'salt', 'info', 10)
+    TypeError ERR_INVALID_ARG_TYPE The "digest" argument must be of type string. Received type number (5)
+crypto.hkdfSync('sha256', 5, 'salt', 'info', 10)
+    TypeError ERR_INVALID_ARG_TYPE The "ikm" argument must be of type string or an instance of SecretKeyObject, ArrayBuffer, TypedArray, DataView, or Buffer. Received type number (5)
+crypto.hkdfSync('sha256', 'key', 5, 'info', 10)
+    TypeError ERR_INVALID_ARG_TYPE The "salt" argument must be of type string or an instance of ArrayBuffer, TypedArray, DataView, or Buffer. Received type number (5)
+crypto.hkdfSync('sha256', 'key', 'salt', undefined, 10)
+    TypeError ERR_INVALID_ARG_TYPE The "info" argument must be of type string or an instance of ArrayBuffer, TypedArray, DataView, or Buffer. Received undefined
+crypto.hkdfSync('sha256', 'key', 'salt', 'info', -1)
+    RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+crypto.hkdfSync('sha256', 'key', 'salt', 'info', 1.5)
+    RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be an integer. Received 1.5
+crypto.hkdfSync('sha256', 'key', 'salt', 'info', 'x')
+    TypeError ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received type string ('x')
+crypto.hkdfSync('sha256', 'key', 'salt', 'info', 255 * 32 + 1)
+    RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length
+crypto.hkdfSync('sha256', 'key', 'salt', Buffer.alloc(1025), 10)
+    RangeError ERR_OUT_OF_RANGE The value of "info" is out of range. It must be must not contain more than 1024 bytes. Received 1025
+crypto.hkdfSync('sha256', 'key', 'salt', 'info', 0)
+    Error undefined HKDF derivation failed
+crypto.hkdf('sha256', 'key', 'salt', 'info', 10)
+    TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined
+crypto.scrypt('key', 'salt', 10)
+    TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined
+crypto.scrypt('key', 'salt', 10, { N: 16 })
+    TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received an instance of Object
+"#,
+    );
+}
+
+#[test]
+fn hkdf_and_scrypt_answer_their_callback_after_the_program() {
+    let printed = run_commonjs(
+        r#"
+const crypto = require('crypto');
+crypto.hkdf('sha512', 'key', 'salt', 'info', 8, (error, key) => {
+  console.log('hkdf', error, Object.prototype.toString.call(key), Buffer.from(key).toString('hex'));
+  crypto.scrypt('password', 'salt', 16, (failure, made) => {
+    console.log('scrypt', failure, made.toString('hex'), Buffer.isBuffer(made));
+    crypto.scrypt('password', 'salt', 16, { N: 1024, p: 2 }, (_, other) => {
+      console.log('options', other.toString('hex'), crypto.scryptSync('password', 'salt', 16, { cost: 1024, parallelization: 2 }).equals(other));
+    });
+  });
+});
+console.log('first');
+"#,
+        Vec::new(),
+    )
+    .unwrap_or_else(|(error, _)| panic!("{error:?}"));
+    assert_eq!(
+        printed,
+        "first\n\
+         hkdf null [object ArrayBuffer] 24156e2c35525baa\n\
+         scrypt null 745731af4484f323968969eda289aeee true\n\
+         options 1765486cf4c5597fb5308d16b99794d7 true"
+    );
+}
+
+/// The lifecycle contract, section 4: the private part of a key the engine
+/// made stays inside, also through a copy, and it signs all the same.
+#[test]
+fn the_private_part_of_a_generated_key_is_not_exported() {
+    let make = "const crypto = require('crypto'); \
+                const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });";
+    for attempt in [
+        "pair.privateKey.export({ type: 'pkcs8', format: 'pem' });",
+        "pair.privateKey.export({ type: 'sec1', format: 'der' });",
+        "pair.privateKey.export({ format: 'jwk' });",
+        "structuredClone(pair.privateKey).export({ format: 'jwk' });",
+        "Object.getPrototypeOf(pair.privateKey).export.call(pair.privateKey, { format: 'jwk' });",
+    ] {
+        let (error, printed) =
+            run_commonjs(&format!("{make} {attempt}"), vec![vec![0x42; 32]]).expect_err(attempt);
+        assert!(
+            error
+                .primary_error()
+                .to_string()
+                .contains("The private part of a generated key cannot be exported"),
+            "{attempt}: {error:?}"
+        );
+        assert_eq!(printed, 0, "{attempt}");
+    }
+    run_commonjs(
+        &format!(
+            "{make} const pem = pair.publicKey.export({{ type: 'spki', format: 'pem' }}); \
+             const text = Buffer.from('text'); \
+             const signature = crypto.sign('sha256', text, structuredClone(pair.privateKey)); \
+             if (!crypto.verify('sha256', text, pem, signature)) throw new Error('not signed'); \
+             if (!crypto.createPublicKey(pair.privateKey).equals(crypto.createPublicKey(pem))) \
+             throw new Error('another key');"
+        ),
+        vec![vec![0x42; 32]],
+    )
+    .unwrap_or_else(|(error, _)| panic!("{error:?}"));
+}
+
+/// A key keeps the label of what it was made of; which kind it is stays public.
+#[test]
+fn a_key_keeps_the_label_of_its_material() {
+    let make = "const crypto = require('crypto'); const drawn = crypto.randomBytes(32); \
+                const secret = crypto.createSecretKey(drawn); \
+                const known = crypto.createSecretKey(Buffer.alloc(32, 1)); \
+                const signer = crypto.createPrivateKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', \
+                d: 'nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A', \
+                x: '11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo' } });";
+    let draw = || vec![vec![0x11; 32]];
+    let printed = run_commonjs(
+        &format!(
+            "{make} console.log(secret.type, known.export().length, \
+             known.equals(crypto.createSecretKey(Buffer.alloc(32, 1))), \
+             crypto.sign(null, Buffer.from('text'), signer).length);"
+        ),
+        draw(),
+    )
+    .unwrap_or_else(|(error, _)| panic!("{error:?}"));
+    assert_eq!(printed, "secret 32 true 64");
+    for shown in [
+        "secret.export().toString('hex')",
+        "secret.export({ format: 'jwk' }).k",
+        "structuredClone(secret).export().toString('hex')",
+        "known.equals(secret)",
+        "secret.equals(known)",
+        "crypto.createCipheriv('aes-256-cbc', secret, Buffer.alloc(16)).final().toString('hex')",
+        "Buffer.from(crypto.hkdfSync('sha256', secret, '', '', 8)).toString('hex')",
+        "crypto.sign(null, drawn, signer).toString('hex')",
+    ] {
+        let (error, printed) =
+            run_commonjs(&format!("{make} console.log({shown});"), draw()).expect_err(shown);
+        assert!(
+            matches!(
+                error.primary_error(),
+                OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                    if capability.ends_with(":confidentiality")
+            ),
+            "{shown}: {error:?}"
+        );
+        assert_eq!(printed, 0, "{shown}");
+    }
 }
 
 /// bd-9vouw.113: a legacy RegExp static holds a copy of the last matched
@@ -2468,8 +2926,9 @@ fn streaming_create_sign_and_create_verify_p256_lifecycle_and_ifc_bd_53l89() {
         reusableVerify.update('hello world');
         let edVerifyCode = '';
         try { reusableVerify.verify(ed.publicKey, sigBuf); } catch (e) { edVerifyCode = e.code || e.name; }
-        let badDerCode = '';
-        try { reusableVerify.verify(ec.publicKey, '00', 'hex'); } catch (e) { badDerCode = e.code || e.name; }
+        // As in Node, a signature that is not one does not match, and that is
+        // an answer: it ends the object.
+        const badDer = crypto.createVerify('sha256').update('hello world').verify(ec.publicKey, '00', 'hex');
         if (!reusableVerify.verify(ec.publicKey, sigBuf)) {
             throw new Error('reusableVerify must remain intact after failed attempts');
         }
@@ -2508,8 +2967,8 @@ fn streaming_create_sign_and_create_verify_p256_lifecycle_and_ifc_bd_53l89() {
         if (edVerifyCode !== 'ERR_CRYPTO_UNSUPPORTED_OPERATION') {
             throw new Error('createVerify.verify(ed25519) must throw ERR_CRYPTO_UNSUPPORTED_OPERATION');
         }
-        if (badDerCode !== 'ERR_CRYPTO_INVALID_SIGNATURE') {
-            throw new Error('createVerify.verify(badDer) must throw ERR_CRYPTO_INVALID_SIGNATURE');
+        if (badDer !== false) {
+            throw new Error('createVerify.verify(badDer) must be false');
         }
         if (postVerifyUpdateCode !== 'ERR_CRYPTO_INVALID_STATE') {
             throw new Error('finalized Verify.update must throw ERR_CRYPTO_INVALID_STATE');
@@ -2688,12 +3147,12 @@ fn asymmetric_crypto_error_paths_preserve_ifc_exception_labels_bd_53l89() {
         (
             "sync_verify_p256_malformed_der_secret_key",
             vec![vec![0x42; 32]],
-            "RangeError:ERR_CRYPTO_INVALID_SIGNATURE",
+            "false",
             Label::Secret,
             "const crypto = require('crypto'); \
              const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
              let out = ''; \
-             try { crypto.verify('sha256', Buffer.from('public'), ec.publicKey, Buffer.from([0x00])); } catch (e) { out = e.name + ':' + e.code; } \
+             try { out = String(crypto.verify('sha256', Buffer.from('public'), ec.publicKey, Buffer.from([0x00]))); } catch (e) { out = e.name + ':' + e.code; } \
              out;",
         ),
     ] {

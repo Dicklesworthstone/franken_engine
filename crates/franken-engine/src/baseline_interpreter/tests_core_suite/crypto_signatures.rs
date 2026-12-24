@@ -16,6 +16,7 @@ fn fixture() -> (InterpreterCore, ObjectId, ObjectId) {
             algorithm: CryptoKeyPairAlgorithm::EcP256,
             private_key: Zeroizing::new(scalar.to_vec()),
             public_key: public_key.clone(),
+            exportable: true,
             lifecycle_label: Label::Secret,
         })
         .unwrap()
@@ -90,6 +91,7 @@ fn finish(
     };
     let method = core.crypto_test_method(id, name).unwrap();
     core.crypto_signature_final(
+        None,
         Some(Value::Object(id)),
         &method,
         RegRange {
@@ -239,6 +241,7 @@ fn streaming_p256_argument_errors_preserve_state_and_secret_key_labels() {
                 .verifying_key()
                 .to_bytes()
                 .to_vec(),
+            exportable: true,
             lifecycle_label: Label::Secret,
         })
         .unwrap()
@@ -355,16 +358,24 @@ fn streaming_p256_finalization_and_receiver_brand_are_not_forgeable() {
     core.write_reg_with_label(1, Value::Object(private), Label::Public)
         .unwrap();
     assert!(
-        core.crypto_object_hostcall("builtin:CryptoObjectSign", RegRange { start: 0, count: 2 })
-            .is_err()
+        core.crypto_object_hostcall(
+            "builtin:CryptoObjectSign",
+            RegRange { start: 0, count: 2 },
+            None
+        )
+        .is_err()
     );
     assert_eq!(core.pending_exception_label, Label::TopSecret);
     core.clear_pending_exception_slot();
     core.write_reg_with_label(0, Value::Object(verifier), Label::Public)
         .unwrap();
     assert!(
-        core.crypto_object_hostcall("builtin:CryptoObjectSign", RegRange { start: 0, count: 2 })
-            .is_err(),
+        core.crypto_object_hostcall(
+            "builtin:CryptoObjectSign",
+            RegRange { start: 0, count: 2 },
+            None
+        )
+        .is_err(),
         "Verify cannot acquire signing authority"
     );
     assert_eq!(core.pending_exception_label, Label::TopSecret);
@@ -372,6 +383,7 @@ fn streaming_p256_finalization_and_receiver_brand_are_not_forgeable() {
     let method = core.crypto_test_method(signer, "sign").unwrap();
     assert!(
         core.crypto_signature_final(
+            None,
             Some(Value::Object(forged)),
             &method,
             RegRange { start: 1, count: 1 },
@@ -400,6 +412,7 @@ fn streaming_p256_budget_refusals_are_atomic_and_message_storage_is_bounded() {
     let method = core.crypto_test_method(signer, "sign").unwrap();
     assert!(matches!(
         core.crypto_signature_final(
+            None,
             Some(Value::Object(signer)),
             &method,
             RegRange { start: 0, count: 1 },
@@ -413,6 +426,7 @@ fn streaming_p256_budget_refusals_are_atomic_and_message_storage_is_bounded() {
     core.config.instruction_budget = core.instructions_executed;
     assert!(matches!(
         core.crypto_signature_final(
+            None,
             Some(Value::Object(signer)),
             &method,
             RegRange { start: 0, count: 1 },
@@ -423,6 +437,7 @@ fn streaming_p256_budget_refusals_are_atomic_and_message_storage_is_bounded() {
     assert_eq!(core.crypto_objects[&signer], before);
     core.config.instruction_budget = u64::MAX;
     core.crypto_signature_final(
+        None,
         Some(Value::Object(signer)),
         &method,
         RegRange { start: 0, count: 1 },

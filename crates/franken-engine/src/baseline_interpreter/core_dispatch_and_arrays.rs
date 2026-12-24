@@ -5389,19 +5389,19 @@ impl InterpreterCore {
                 self.crypto_set_auth_tag(receiver, builtin, args)
             }
             BuiltinFunctionKind::CryptoObjectSign => {
-                self.crypto_object_sign(receiver, builtin, args)
+                self.crypto_object_sign(Some(module), receiver, builtin, args)
             }
             BuiltinFunctionKind::CryptoObjectVerify => {
-                self.crypto_object_verify(receiver, builtin, args)
+                self.crypto_object_verify(Some(module), receiver, builtin, args)
             }
             BuiltinFunctionKind::CryptoObjectEnd => {
                 self.crypto_object_end(receiver, builtin, args)
             }
             BuiltinFunctionKind::CryptoSignFinal => self.crypto_signature_final(
-                receiver, builtin, args, CryptoSignatureDirection::Sign,
+                Some(module), receiver, builtin, args, CryptoSignatureDirection::Sign,
             ),
             BuiltinFunctionKind::CryptoVerifyFinal => self.crypto_signature_final(
-                receiver, builtin, args, CryptoSignatureDirection::Verify,
+                Some(module), receiver, builtin, args, CryptoSignatureDirection::Verify,
             ),
             BuiltinFunctionKind::ConsoleLog => self.dispatch_console_hostcall("console:log", args, Some(module)),
             BuiltinFunctionKind::ConsoleError => {
@@ -5457,6 +5457,9 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::TemporalMethod => {
                 self.temporal_method(module, builtin, args, receiver, receiver_register)
+            }
+            BuiltinFunctionKind::KeyObjectMethod => {
+                self.key_object_method(Some(module), builtin, args, receiver, receiver_register)
             }
             // URL.prototype.toString / toJSON: the receiver URL's href
             // (bd-9vouw.157).
@@ -18269,6 +18272,7 @@ impl InterpreterCore {
                                     | BuiltinFunctionKind::NativeNetFunction
                                     | BuiltinFunctionKind::WebAssemblyConstructor
                             ) || standard_name.and_then(temporal::class).is_some()
+                                || standard_name.and_then(crypto_keys::class).is_some()
                                 || standard_name
                                     .and_then(disposal::Hint::from_constructor)
                                     .is_some() =>

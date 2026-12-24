@@ -6663,7 +6663,8 @@ impl InterpreterCore {
                 ..
             } => private_key.capacity().saturating_add(public_key.capacity()),
             CryptoObjectState::PublicKey { public_key, .. } => public_key.capacity(),
-            CryptoObjectState::WebCryptoKey { material, .. } => material.capacity(),
+            CryptoObjectState::SecretKey { material, .. }
+            | CryptoObjectState::WebCryptoKey { material, .. } => material.capacity(),
         };
         CRYPTO_STATE_BASE_BYTES
             .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
@@ -9947,6 +9948,9 @@ impl InterpreterCore {
         if matches!(standard_name, Some("Crypto" | "SubtleCrypto" | "CryptoKey")) {
             return Err(self.throw_js_error("TypeError", "Illegal constructor".to_string()));
         }
+        if let Some(class) = standard_name.and_then(crypto_keys::class) {
+            return self.construct_key_object(class, args);
+        }
         // ProxyCreate returns an exotic object whose prototype is forwarded
         // to the target. An explicit new.target is validated by the caller,
         // but its prototype must never be read or installed on the proxy.
@@ -12037,6 +12041,15 @@ impl InterpreterCore {
             let prototype = self.alloc_object_with_prototype(Some(parent))?;
             self.install_temporal_prototype(class, prototype)?;
             // A failed property installation must not publish half a prototype.
+            self.mutate_builtin_prototypes(|bp| {
+                bp.insert(canonical.to_string(), prototype);
+            });
+            return Ok(prototype);
+        }
+        if let Some(class) = crypto_keys::class(canonical) {
+            let parent = self.ensure_builtin_prototype(class.parent.unwrap_or("Object"))?;
+            let prototype = self.alloc_object_with_prototype(Some(parent))?;
+            self.install_key_prototype(class, prototype)?;
             self.mutate_builtin_prototypes(|bp| {
                 bp.insert(canonical.to_string(), prototype);
             });
@@ -14726,6 +14739,7 @@ impl InterpreterCore {
             .chain([TYPED_ARRAY_INTRINSIC])
             .chain(FUNCTION_KIND_INTRINSICS)
             .chain(temporal::CLASSES.iter().map(|class| class.name))
+            .chain(crypto_keys::CLASSES.iter().map(|class| class.name))
             .find(|name| *name == &*builtin.module_specifier)
             .ok_or_else(|| InterpreterError::TypeError {
                 expected: "standard constructor".to_string(),
@@ -14896,7 +14910,10 @@ impl InterpreterCore {
                 "RegExp" | "AggregateError" | "Proxy" => 2,
                 "Buffer" | "SuppressedError" => 3,
                 name if TypedArrayKind::from_type_name(name).is_some() => 3,
-                _ => temporal::class(name).map_or(1, |class| class.length),
+                _ => temporal::class(name)
+                    .map(|class| class.length)
+                    .or_else(|| crypto_keys::class(name).map(|class| class.length))
+                    .unwrap_or(1),
             }),
             "error" | "json" | "redirect" if name == "Response" => {
                 Value::BuiltinFunction(BuiltinFunction {
@@ -15105,6 +15122,10 @@ impl InterpreterCore {
             "Iterator" => Err(self.throw_js_error(
                 "TypeError",
                 "Constructor Iterator requires 'new'".to_string(),
+            )),
+            name if crypto_keys::class(name).is_some() => Err(self.throw_js_error(
+                "TypeError",
+                format!("Class constructor {name} cannot be invoked without 'new'"),
             )),
             name if event_target::EVENT_TARGET_FAMILY.contains(&name)
                 || temporal::class(name).is_some()

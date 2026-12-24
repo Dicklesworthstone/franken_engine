@@ -15870,6 +15870,10 @@ impl InterpreterCore {
                 })
                 .collect();
             members.push(("constants", constants));
+            members.push((
+                "KeyObject",
+                Value::BuiltinFunction(BuiltinFunction::standard_constructor("KeyObject")),
+            ));
             let object = self.alloc_object_with_properties(&members)?;
             self.install_web_crypto_module_exports(object)?;
             self.mutate_builtin_prototypes(|prototypes| {
@@ -17029,7 +17033,13 @@ impl InterpreterCore {
             NativeBuiltinModule::Module => vec!["createRequire"],
             NativeBuiltinModule::Crypto => crate::lowering_pipeline::CRYPTO_METHOD_NAMES
                 .into_iter()
-                .chain(["constants", "webcrypto", "subtle", "getRandomValues"])
+                .chain([
+                    "constants",
+                    "webcrypto",
+                    "subtle",
+                    "getRandomValues",
+                    "KeyObject",
+                ])
                 .collect(),
             NativeBuiltinModule::Zlib => crate::lowering_pipeline::ZLIB_METHOD_NAMES
                 .into_iter()
@@ -17940,6 +17950,7 @@ impl InterpreterCore {
                 continue;
             }
             let inert = builtin.kind == BuiltinFunctionKind::ThrowTypeError
+                || (!setter && builtin.kind == BuiltinFunctionKind::KeyObjectMethod)
                 || (!setter
                     && builtin.kind == BuiltinFunctionKind::NativeTimerPromisesGetter
                     && builtin.bound_object.is_some_and(|holder| {
@@ -20897,6 +20908,7 @@ impl InterpreterCore {
                     | BuiltinFunctionKind::DisposableStackMethod
                     | BuiltinFunctionKind::AsyncDisposableStackMethod
                     | BuiltinFunctionKind::TemporalMethod
+                    | BuiltinFunctionKind::KeyObjectMethod
             )
             && !(builtin.kind == BuiltinFunctionKind::StaticHostcall
                 && builtin.module_specifier.as_ref() == "builtin:StreamReadableFrom")

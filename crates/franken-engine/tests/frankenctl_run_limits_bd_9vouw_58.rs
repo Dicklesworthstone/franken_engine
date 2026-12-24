@@ -1,10 +1,9 @@
 //! bd-9vouw.58: default limits that real programs outgrow, on `frankenctl run`.
 //!
-//! - The parser's default token budget (65,536) is below what real packages
-//!   need: lodash 4.17.21 is 121,349 tokens and failed with "token budget
-//!   exceeded" before any of it ran, and `run` had no way to raise it.
-//!   `--parser-max-tokens` raises it; the budget stays fail-closed and strict
-//!   replay reuses the recorded value.
+//! - The parser's token budget. lodash 4.17.21 has 121,349 tokens and failed
+//!   with "token budget exceeded" before any of it ran. The commands now
+//!   accept 131,072 tokens (bd-v2k83), `--parser-max-tokens` raises that, and
+//!   the budget stays fail-closed; strict replay reuses the recorded value.
 //! - The event loop stopped after a fixed 10,000 turns, so 10,001 `setTimeout`
 //!   callbacks failed as an internal invariant violation. Turns are now
 //!   bounded by the instruction budget (at least 10,000), and exhausting them
@@ -15,13 +14,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// About 120,000 tokens (six per statement) in about 200 KB, well under the
-/// 1 MiB source-byte budget.
-fn large_source() -> String {
+/// Six tokens per statement, well under the 1 MiB source-byte budget.
+fn source_of(statements: usize) -> String {
     format!(
         "var s = 0;\n{}console.log(s);\n",
-        "s = s + 1;\n".repeat(20_000)
+        "s = s + 1;\n".repeat(statements)
     )
+}
+
+/// About 150,000 tokens in about 270 KB.
+fn large_source() -> String {
+    source_of(25_000)
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -161,7 +164,7 @@ fn default_token_budget_fails_closed_with_the_flag_named_bd_9vouw_58() {
     ]);
     assert!(
         !output.status.success(),
-        "a 120k-token source must not parse under the default budget"
+        "a 150k-token source must not parse under the default budget"
     );
     let stderr = stderr_of(&output);
     assert!(
@@ -172,6 +175,44 @@ fn default_token_budget_fails_closed_with_the_flag_named_bd_9vouw_58() {
         stderr.contains("--parser-max-tokens"),
         "the failure must name the flag that raises the budget, got: {stderr}"
     );
+}
+
+/// As many tokens as lodash.js has: `run`, `check` and `compile` take it.
+#[test]
+fn a_module_as_large_as_lodash_needs_no_flag_bd_v2k83() {
+    let dir = temp_dir("fe_run_parser_lodash");
+    let source = dir.join("large.js");
+    fs::write(&source, source_of(20_270)).expect("write source");
+    let input = utf8(&source);
+
+    let run = frankenctl(&[
+        "run",
+        "--input",
+        input,
+        "--extension-id",
+        "parser-ext",
+        "--instruction-budget",
+        "10000000",
+    ]);
+    assert!(run.status.success(), "run: {}", stderr_of(&run));
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("report json");
+    assert_eq!(report["console_output"][0]["message"], "20270");
+
+    let check = frankenctl(&["check", input, "--goal", "script"]);
+    let findings = String::from_utf8_lossy(&check.stdout).into_owned();
+    assert!(!findings.contains("UNANALYZABLE"), "check: {findings}");
+
+    let artifact = dir.join("large.artifact.json");
+    let compile = frankenctl(&[
+        "compile",
+        "--input",
+        input,
+        "--goal",
+        "script",
+        "--out",
+        utf8(&artifact),
+    ]);
+    assert!(compile.status.success(), "compile: {}", stderr_of(&compile));
 }
 
 #[test]
@@ -207,7 +248,7 @@ fn run_with_parser_max_tokens_parses_and_replays_strictly_bd_9vouw_58() {
         .iter()
         .filter_map(|entry| entry["message"].as_str())
         .collect();
-    assert_eq!(messages, vec!["20000"], "the program must run to the end");
+    assert_eq!(messages, vec!["25000"], "the program must run to the end");
     assert_eq!(
         report_json["replay_input"]["parser_max_token_count"].as_u64(),
         Some(200_000),

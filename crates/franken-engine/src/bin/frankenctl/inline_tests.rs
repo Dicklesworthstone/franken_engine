@@ -251,7 +251,7 @@ fn syntax_makes_an_untyped_file_a_module_bd_9vouw_541() {
                 (ParseGoal::Script, true)
             };
             assert_eq!(
-                goal_of_file(&input, &ParserOptions::default()),
+                goal_of_file(&input, &ParserOptions::for_programs()),
                 expected,
                 "{name}: {source}"
             );
@@ -483,7 +483,7 @@ fn parse_run_command_accepts_execution_limit_flags() {
             assert_eq!(options.budget.max_source_bytes, 4_194_304);
             assert_eq!(
                 options.budget.max_token_count,
-                ParserOptions::default().budget.max_token_count
+                ParserOptions::for_programs().budget.max_token_count
             );
         }
         other => panic!("expected run command, got {other:?}"),
@@ -517,8 +517,8 @@ fn execution_limit_flags_reject_zero_and_out_of_range_values() {
 #[test]
 fn cli_parser_options_raise_only_the_byte_budget() {
     // --max-source-bytes raises the byte cap alone; the token budget keeps
-    // the library default, which `run --parser-max-tokens` raises.
-    let defaults = ParserOptions::default();
+    // the commands' default, which `run --parser-max-tokens` overrides.
+    let defaults = ParserOptions::for_programs();
     let options = ExecutionOverrides::default().parser_options();
     assert_eq!(
         options.budget.max_source_bytes,

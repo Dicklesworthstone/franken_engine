@@ -958,7 +958,7 @@ fn analyze_source(
     let (parse_result, _event_ir) = parser.parse_with_event_ir(
         prepared_source.as_str(),
         parse_goal,
-        &ParserOptions::default(),
+        &ParserOptions::for_programs(),
     );
     let mut syntax_tree = match parse_result {
         Ok(tree) => tree,

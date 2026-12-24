@@ -571,10 +571,9 @@ struct RunArgs {
     /// cannot run ordinary programs; the override is bounded by
     /// [`MAX_RUN_INSTRUCTION_BUDGET`] and recorded for exact replay.
     instruction_budget: Option<u64>,
-    /// Override the parser token budget (bd-9vouw.58). The default (65,536)
-    /// is below what ordinary packages need (lodash 4.17.21: 121,349
-    /// tokens); the override is bounded by [`MAX_RUN_PARSER_TOKEN_COUNT`],
-    /// applies to required modules too, and is recorded for exact replay.
+    /// Override the parser token budget (bd-9vouw.58). It is bounded by
+    /// [`MAX_RUN_PARSER_TOKEN_COUNT`], applies to required modules too, and
+    /// is recorded for exact replay.
     parser_max_token_count: Option<u64>,
     /// Resource limits and version-sensitive built-ins for this run.
     overrides: ExecutionOverrides,
@@ -728,11 +727,10 @@ impl ExecutionOverrides {
         runtime_config.execution.max_console_entries = self.max_console_entries;
     }
 
-    /// Parser options for a CLI execution: the library defaults with the
-    /// `--max-source-bytes` override. The token budget keeps its default;
-    /// `run --parser-max-tokens` raises it.
+    /// Parser options for a CLI execution, with the `--max-source-bytes`
+    /// override. `run --parser-max-tokens` overrides the token budget.
     fn parser_options(&self) -> ParserOptions {
-        let mut options = ParserOptions::default();
+        let mut options = ParserOptions::for_programs();
         if let Some(max_source_bytes) = self.max_source_bytes {
             options.budget.max_source_bytes = max_source_bytes;
         }
@@ -2954,7 +2952,7 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut decision_id = "decision-frankenctl-compile".to_string();
     let mut policy_id = "frankenctl.compile.v1".to_string();
     let mut generated_unix_ns = None;
-    let mut parser_options = ParserOptions::default();
+    let mut parser_options = ParserOptions::for_programs();
     let mut profile_flow = false;
 
     let mut index = 0usize;
@@ -3275,7 +3273,7 @@ fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
     }
 
     let (parse_goal, commonjs_entry) = goal.map_or_else(
-        || goal_of_file(&input, &ParserOptions::default()),
+        || goal_of_file(&input, &ParserOptions::for_programs()),
         |goal| (goal, false),
     );
     Ok(CommandSpec::Check(CheckArgs {
@@ -18082,7 +18080,7 @@ fn build_replay_debug_state_producer(
     trace_path: &Path,
 ) -> Result<ReplayStateProducer, String> {
     let (goal, commonjs) = goal.map_or_else(
-        || goal_of_file(input, &ParserOptions::default()),
+        || goal_of_file(input, &ParserOptions::for_programs()),
         |goal| (goal, false),
     );
     let source = fs::read_to_string(input)
@@ -18101,7 +18099,7 @@ fn build_replay_debug_state_producer(
         .parse_with_options(
             prepared.prepared_source.as_str(),
             goal,
-            &ParserOptions::default(),
+            &ParserOptions::for_programs(),
         )
         .map_err(|error| format!("parse failed for `{source_label}`: {error}"))?;
     let ir0 = Ir0Module::from_syntax_tree_with_source(
@@ -20217,7 +20215,7 @@ fn analyze_react_doctor_input_path(
                     .parse_with_options(
                         compiled.generated_code.as_str(),
                         ParseGoal::Module,
-                        &ParserOptions::default(),
+                        &ParserOptions::for_programs(),
                     )
                     .map_err(|error| {
                         format!(
@@ -23472,9 +23470,9 @@ fn run_usage() -> String {
         "  recorded in the report's replay input so strict replay reuses it.",
         "",
         "  --parser-max-tokens overrides the parser token budget for the entry file",
-        "  and required modules (default 65536, at most 16777216; lodash.js needs",
-        "  121349). Exhaustion still fails closed; the value is recorded in the",
-        "  report's replay input so strict replay reuses it.",
+        "  and required modules (default 131072, at most 16777216). Exhaustion",
+        "  still fails closed; the value is recorded in the report's replay",
+        "  input so strict replay reuses it.",
         "",
         EXECUTION_OVERRIDES_HELP,
         "",

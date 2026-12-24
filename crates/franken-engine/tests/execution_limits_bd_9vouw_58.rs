@@ -169,12 +169,12 @@ fn default_runs_keep_limit_fields_off_the_replay_input() {
 #[test]
 fn token_budget_binds_by_default_and_the_run_flag_raises_it() {
     let dir = scratch_dir("tokens");
-    // ~80k tokens in ~230 KB: beyond the library's 65,536-token default,
-    // far below the 1 MiB byte cap. The default binds; main's
+    // ~160k tokens in ~470 KB: beyond the 131,072 tokens that the commands
+    // accept (bd-v2k83), below the 1 MiB byte cap. The default binds, and
     // `--parser-max-tokens` (bd-9vouw.58) raises it.
-    let elements: Vec<String> = (0..40_000).map(|i| i.to_string()).collect();
+    let elements: Vec<String> = (0..80_000).map(|i| i.to_string()).collect();
     let source = format!(
-        "const a=[{}]; console.log(a.length, a[39999]);\n",
+        "const a=[{}]; console.log(a.length, a[79999]);\n",
         elements.join(",")
     );
     let (default_run, _) = run(&dir, "big_literal_default", &source, &[]);
@@ -188,11 +188,16 @@ fn token_budget_binds_by_default_and_the_run_flag_raises_it() {
         &dir,
         "big_literal",
         &source,
-        &["--parser-max-tokens", "100000"],
+        &[
+            "--parser-max-tokens",
+            "200000",
+            "--instruction-budget",
+            "1000000",
+        ],
     );
     assert!(output.status.success(), "stderr: {}", stderr(&output));
-    // node: 40000 39999
-    assert_eq!(console_lines(&report.expect("report")), vec!["40000 39999"]);
+    // node: 80000 79999
+    assert_eq!(console_lines(&report.expect("report")), vec!["80000 79999"]);
 
     // A lower explicit token cap still binds and fails closed.
     let (capped, _) = run(

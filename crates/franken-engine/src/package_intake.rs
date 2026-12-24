@@ -606,7 +606,7 @@ fn extract_module(source: &str, label: &str, goal: ParseGoal) -> ExtractedModule
             .parse_with_options(
                 prepared.prepared_source.as_str(),
                 goal,
-                &ParserOptions::default(),
+                &ParserOptions::for_programs(),
             )
             .ok()
     }) else {
@@ -774,7 +774,7 @@ fn package_type(input: &Path) -> Option<String> {
 pub fn goal_of_package_file(file: &Path) -> (ParseGoal, bool) {
     match file.extension().and_then(|extension| extension.to_str()) {
         Some("jsx" | "tsx") => (ParseGoal::Module, false),
-        _ => goal_of_file(file, &ParserOptions::default()),
+        _ => goal_of_file(file, &ParserOptions::for_programs()),
     }
 }
 

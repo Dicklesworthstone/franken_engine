@@ -101,18 +101,18 @@ class ReleaseCLI(unittest.TestCase):
         self.assertIn("parse_event_ir hash mismatch", " ".join(denial["errors"]))
 
     def test_compile_parser_limits(self):
-        source = "/*" + "x" * (1 << 20) + "*/" + ";" * 65536 + "console.log(7);"
+        source = "/*" + "x" * (1 << 20) + "*/" + ";" * 131072 + "console.log(7);"
         size = len(source.encode())
         self.write("bundle.js", source)
         compile_js = ("compile", "--input", "bundle.js", "--goal", "script",
                       "--generated-unix-ns", "1")
         denied = (*compile_js, "--out", "refused.json")
         byte_limit = ("--max-source-bytes", str(size))
-        token_limit = ("--parser-max-tokens", "65548")
+        token_limit = ("--parser-max-tokens", "131084")
         self.invoke(*denied, status=2, error="max_source_bytes=1048576")
-        self.invoke(*denied, *byte_limit, status=2, error="max_token_count=65536")
-        self.invoke(*denied, *byte_limit, "--parser-max-tokens", "65547",
-                    status=2, error="token_count=65548 max_token_count=65547")
+        self.invoke(*denied, *byte_limit, status=2, error="max_token_count=131072")
+        self.invoke(*denied, *byte_limit, "--parser-max-tokens", "131083",
+                    status=2, error="token_count=131084 max_token_count=131083")
         self.invoke(*denied, *token_limit, "--max-source-bytes", str(size - 1),
                     status=2, error=f"source_bytes={size} max_source_bytes={size - 1}")
         for flag, cap in [("--max-source-bytes", 1 << 28), ("--parser-max-tokens", 1 << 24)]:

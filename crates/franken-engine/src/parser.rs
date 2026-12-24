@@ -342,6 +342,17 @@ impl Default for ParserOptions {
     }
 }
 
+impl ParserOptions {
+    /// The options for a whole program or module that a command reads. The
+    /// default token budget is half of what published modules need:
+    /// lodash 4.18.1 has 121,644 tokens (bd-v2k83).
+    pub fn for_programs() -> Self {
+        let mut options = Self::default();
+        options.budget.max_token_count = 131_072;
+        options
+    }
+}
+
 /// Which budget category exhausted during parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

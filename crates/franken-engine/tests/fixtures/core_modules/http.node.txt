@@ -1,0 +1,162 @@
+Agent: Agent/1
+ClientRequest: ClientRequest/3
+IncomingMessage: IncomingMessage/1
+OutgoingMessage: OutgoingMessage/1
+Server: Server/2
+ServerResponse: ServerResponse/2
+createServer: createServer/2
+get: get/3
+request: request/3
+setMaxIdleHTTPParsers: setMaxIdleHTTPParsers/1
+maxHeaderSize: number
+globalAgent: object
+status codes: {"100":"Continue","101":"Switching Protocols","102":"Processing","103":"Early Hints","200":"OK","201":"Created","202":"Accepted","203":"Non-Authoritative Information","204":"No Content","205":"Reset Content","206":"Partial Content","207":"Multi-Status","208":"Already Reported","226":"IM Used","300":"Multiple Choices","301":"Moved Permanently","302":"Found","303":"See Other","304":"Not Modified","305":"Use Proxy","307":"Temporary Redirect","308":"Permanent Redirect","400":"Bad Request","401":"Unauthorized","402":"Payment Required","403":"Forbidden","404":"Not Found","405":"Method Not Allowed","406":"Not Acceptable","407":"Proxy Authentication Required","408":"Request Timeout","409":"Conflict","410":"Gone","411":"Length Required","412":"Precondition Failed","413":"Payload Too Large","414":"URI Too Long","415":"Unsupported Media Type","416":"Range Not Satisfiable","417":"Expectation Failed","418":"I'm a Teapot","421":"Misdirected Request","422":"Unprocessable Entity","423":"Locked","424":"Failed Dependency","425":"Too Early","426":"Upgrade Required","428":"Precondition Required","429":"Too Many Requests","431":"Request Header Fields Too Large","451":"Unavailable For Legal Reasons","500":"Internal Server Error","501":"Not Implemented","502":"Bad Gateway","503":"Service Unavailable","504":"Gateway Timeout","505":"HTTP Version Not Supported","506":"Variant Also Negotiates","507":"Insufficient Storage","508":"Loop Detected","509":"Bandwidth Limit Exceeded","510":"Not Extended","511":"Network Authentication Required"}
+methods: ACL,BIND,CHECKOUT,CONNECT,COPY,DELETE,GET,HEAD,LINK,LOCK,M-SEARCH,MERGE,MKACTIVITY,MKCALENDAR,MKCOL,MOVE,NOTIFY,OPTIONS,PATCH,POST,PROPFIND,PROPPATCH,PURGE,PUT,QUERY,REBIND,REPORT,SEARCH,SOURCE,SUBSCRIBE,TRACE,UNBIND,UNLINK,UNLOCK,UNSUBSCRIBE
+chain: true,true,true,true,true,true
+outgoing.write: write/3
+outgoing.end: end/3
+outgoing.setHeader: setHeader/2
+outgoing.setHeaders: setHeaders/1
+outgoing.appendHeader: appendHeader/2
+outgoing.getHeader: getHeader/1
+outgoing.getHeaders: getHeaders/0
+outgoing.getHeaderNames: getHeaderNames/0
+outgoing.getRawHeaderNames: getRawHeaderNames/0
+outgoing.hasHeader: hasHeader/1
+outgoing.removeHeader: removeHeader/1
+outgoing.addTrailers: addTrailers/1
+outgoing.flushHeaders: flushHeaders/0
+outgoing.cork: cork/0
+outgoing.uncork: uncork/0
+outgoing.destroy: destroy/1
+outgoing.pipe: pipe/0
+outgoing.setTimeout: setTimeout/2
+response.writeHead: writeHead/3
+response.writeContinue: writeContinue/1
+response.writeProcessing: writeProcessing/1
+response.writeEarlyHints: writeEarlyHints/2
+response.assignSocket: assignSocket/1
+response.detachSocket: detachSocket/1
+blank prototype: false,200,
+one end: true,true,true
+empty end: false
+chunks: true,true,true
+own length: 3
+no date: false
+head: 200
+204: No Content
+304 with coding: false
+HTTP/1.0: false
+reason: So So
+unknown status: unknown
+flat list: 0
+list over fields: {"x-a":["1","2"]}
+cookies: [{"set-cookie":["a=1","b=2","c=3"],"x-new":["1","2"]},["set-cookie","x-new"],["Set-Cookie","X-New"]]
+Map of headers: true,false,2
+removed: false
+connection close: true
+trailers: true
+trailers without coding: Error ERR_HTTP_TRAILER_INVALID: Trailers are invalid with this transfer encoding
+early hints: true
+flushHeaders: true
+latin1 text: 0
+typed array: undefined
+late socket: null
+end callback: undefined
+end twice: true
+write after end: false
+destroyed: true,false
+implicit head is replaceable: ran
+strict length: Error ERR_HTTP_CONTENT_LENGTH_MISMATCH: Response body's content-length of 3 byte(s) does not match the content-length of 5 byte(s) set in header
+called on an object: true,1
+extended: true
+header name: TypeError ERR_INVALID_HTTP_TOKEN: Header name must be a valid HTTP token ["a b"]
+header name type: TypeError ERR_INVALID_HTTP_TOKEN: Header name must be a valid HTTP token ["5"]
+header undefined: TypeError ERR_HTTP_INVALID_HEADER_VALUE: Invalid value "undefined" for header "a"
+header value: TypeError ERR_INVALID_CHAR: Invalid character in header content ["a"]
+getHeader type: TypeError ERR_INVALID_ARG_TYPE: The "name" argument must be of type string. Received type number (5)
+setHeaders type: TypeError ERR_INVALID_ARG_TYPE: The "headers" argument must be an instance of Headers or Map. Received an instance of Object
+after head: Error ERR_HTTP_HEADERS_SENT: Cannot set headers after they are sent to the client
+append after head: Error ERR_HTTP_HEADERS_SENT: Cannot append headers after they are sent to the client
+remove after head: Error ERR_HTTP_HEADERS_SENT: Cannot remove headers after they are sent to the client
+head twice: Error ERR_HTTP_HEADERS_SENT: Cannot write headers after they are sent to the client
+status small: RangeError ERR_HTTP_INVALID_STATUS_CODE: Invalid status code: 99
+status text: RangeError ERR_HTTP_INVALID_STATUS_CODE: Invalid status code: abc
+reason characters: TypeError ERR_INVALID_CHAR: Invalid character in statusMessage
+odd list: TypeError ERR_INVALID_ARG_VALUE: The argument 'headers' is invalid. Received [ 'a' ]
+null chunk: TypeError ERR_STREAM_NULL_VALUES: May not write null values to stream
+number chunk: TypeError ERR_INVALID_ARG_TYPE: The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received type number (5)
+object chunk: TypeError ERR_INVALID_ARG_TYPE: The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received an instance of Object
+second socket: Error ERR_HTTP_SOCKET_ASSIGNED: ServerResponse has an already assigned socket
+trailer name: TypeError ERR_INVALID_HTTP_TOKEN: Trailer name must be a valid HTTP token ["a b"]
+name check: TypeError ERR_INVALID_HTTP_TOKEN: Header name must be a valid HTTP token ["a b"]
+name label: TypeError ERR_INVALID_HTTP_TOKEN: Field must be a valid HTTP token [""]
+value check: TypeError ERR_INVALID_CHAR: Invalid character in header content ["x"]
+value missing: TypeError ERR_HTTP_INVALID_HEADER_VALUE: Invalid value "undefined" for header "x"
+value fine: undefined
+implicit head: Error ERR_METHOD_NOT_IMPLEMENTED: The _implicitHeader() method is not implemented
+idle parsers: RangeError ERR_OUT_OF_RANGE: The value of "max" is out of range. It must be >= 1 && <= 9007199254740991. Received 0
+server options: TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received type number (5)
+incoming: [{"host":"a","accept":"x, y","cookie":"c=1; d=2","set-cookie":["s=1","s=2"],"x-own":"1, 2"},{"host":["a","b"],"accept":["x","y"],"cookie":["c=1","d=2"],"set-cookie":["s=1","s=2"],"x-own":["1","2"]},20,{},"",null,false,false]
+server: true,true,false,,7,60000,300000,0,,1
+close without listen: ERR_SERVER_NOT_RUNNING: Server is not running.
+request body: one|two
+one end -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello" socket,prefinish,finish
+empty end -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n" socket,prefinish,finish
+chunks -> "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: now\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nabcdeÃ©\r\n0\r\n\r\n" socket,prefinish,finish
+own length -> "HTTP/1.1 200 OK\r\ncontent-length: 3\r\nDate: now\r\nConnection: keep-alive\r\n\r\nabc" socket,prefinish,finish
+no date -> "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx" socket,prefinish,finish
+head -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\n\r\n" socket,prefinish,finish
+204 -> "HTTP/1.1 204 No Content\r\nDate: now\r\nConnection: keep-alive\r\n\r\n" socket,prefinish,finish
+304 with coding -> "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\nDate: now\r\nConnection: close\r\n\r\n" socket,prefinish,finish
+HTTP/1.0 -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: close\r\n\r\nab" socket,prefinish,finish
+reason -> "HTTP/1.1 299 So So\r\nX-One: 1\r\nDate: now\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" socket,prefinish,finish
+unknown status -> "HTTP/1.1 799 unknown\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n" socket,prefinish,finish
+flat list -> "HTTP/1.1 200 OK\r\nX-A: 1\r\nx-a: 2\r\nX-B: 3\r\nDate: now\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" socket,prefinish,finish
+list over fields -> "HTTP/1.1 200 OK\r\nX-A: 1\r\nX-A: 2\r\nDate: now\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" socket,prefinish,finish
+cookies -> "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nSet-Cookie: c=3\r\nX-New: 1\r\nX-New: 2\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n" socket,prefinish,finish
+Map of headers -> "HTTP/1.1 200 OK\r\na: 1\r\nset-cookie: x=1\r\nset-cookie: y=2\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n" socket,prefinish,finish
+removed -> "HTTP/1.1 200 OK\r\n\r\nab" socket,prefinish,finish
+connection close -> "HTTP/1.1 200 OK\r\nConnection: close\r\nDate: now\r\nContent-Length: 1\r\n\r\nx" socket,prefinish,finish
+trailers -> "HTTP/1.1 200 OK\r\nTrailer: X-Sum\r\nDate: now\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\nX-Sum: abc\r\n\r\n" socket,prefinish,finish
+trailers without coding -> "" socket
+early hints -> "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok" socket,prefinish,finish
+flushHeaders -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nlate\r\n0\r\n\r\n" socket,prefinish,finish
+latin1 text -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\né" socket,prefinish,finish
+typed array -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n" socket,prefinish,finish
+late socket -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n" socket,prefinish,finish
+end callback -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx" socket,prefinish,ended,finish
+end twice -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx" socket,prefinish,again null,finish
+write after end -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx" socket,prefinish,finish,callback ERR_STREAM_WRITE_AFTER_END,error ERR_STREAM_WRITE_AFTER_END
+destroyed -> "" socket,close
+implicit head is replaceable -> "HTTP/1.1 200 OK\r\nX-Hook: ran\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx" socket,prefinish,finish
+strict length -> "" socket
+called on an object -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nsub" socket,prefinish,finish
+extended -> "HTTP/1.1 200 OK\r\nX-Class: yes\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nsub" socket,prefinish,finish
+header name -> "" socket
+header name type -> "" socket
+header undefined -> "" socket
+header value -> "" socket
+getHeader type -> "" socket
+setHeaders type -> "" socket
+after head -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n" socket,prefinish,finish
+append after head -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n" socket,prefinish,finish
+remove after head -> "HTTP/1.1 200 OK\r\nDate: now\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n" socket,prefinish,finish
+head twice -> "" socket
+status small -> "" socket
+status text -> "" socket
+reason characters -> "" socket
+odd list -> "" socket
+null chunk -> "" socket
+number chunk -> "" socket
+object chunk -> "" socket
+second socket -> "" socket
+trailer name -> "" socket
+name check -> "" socket
+name label -> "" socket
+value check -> "" socket
+value missing -> "" socket
+value fine -> "" socket
+implicit head -> "" socket
+idle parsers -> "" socket
+server options -> "" socket

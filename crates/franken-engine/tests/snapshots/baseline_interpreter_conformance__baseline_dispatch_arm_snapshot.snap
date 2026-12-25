@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=509
-unique=492
+total=510
+unique=493
 shared=17
 
 builtin:AggregateError
@@ -161,6 +161,7 @@ builtin:HttpCreateServer
 builtin:HttpGet
 builtin:HttpMethods
 builtin:HttpRequest
+builtin:HttpResetConnection
 builtin:HttpStatusCodes
 builtin:HttpsAgent
 builtin:HttpsGet

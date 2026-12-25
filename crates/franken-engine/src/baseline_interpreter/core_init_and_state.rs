@@ -4,6 +4,112 @@ use frankenengine_extension_host::host_io::budget::HostIoBudgetError;
 pub(super) type LabeledOwnPropertyEntry = (JsString, Value, Label);
 pub(super) type LabeledOwnPropertyEntries = (Vec<LabeledOwnPropertyEntry>, Label);
 
+/// The reason phrases of `http.STATUS_CODES`, by status.
+const HTTP_STATUS_MESSAGES: [(u16, &str); 63] = [
+    (100, "Continue"),
+    (101, "Switching Protocols"),
+    (102, "Processing"),
+    (103, "Early Hints"),
+    (200, "OK"),
+    (201, "Created"),
+    (202, "Accepted"),
+    (203, "Non-Authoritative Information"),
+    (204, "No Content"),
+    (205, "Reset Content"),
+    (206, "Partial Content"),
+    (207, "Multi-Status"),
+    (208, "Already Reported"),
+    (226, "IM Used"),
+    (300, "Multiple Choices"),
+    (301, "Moved Permanently"),
+    (302, "Found"),
+    (303, "See Other"),
+    (304, "Not Modified"),
+    (305, "Use Proxy"),
+    (307, "Temporary Redirect"),
+    (308, "Permanent Redirect"),
+    (400, "Bad Request"),
+    (401, "Unauthorized"),
+    (402, "Payment Required"),
+    (403, "Forbidden"),
+    (404, "Not Found"),
+    (405, "Method Not Allowed"),
+    (406, "Not Acceptable"),
+    (407, "Proxy Authentication Required"),
+    (408, "Request Timeout"),
+    (409, "Conflict"),
+    (410, "Gone"),
+    (411, "Length Required"),
+    (412, "Precondition Failed"),
+    (413, "Payload Too Large"),
+    (414, "URI Too Long"),
+    (415, "Unsupported Media Type"),
+    (416, "Range Not Satisfiable"),
+    (417, "Expectation Failed"),
+    (418, "I'm a Teapot"),
+    (421, "Misdirected Request"),
+    (422, "Unprocessable Entity"),
+    (423, "Locked"),
+    (424, "Failed Dependency"),
+    (425, "Too Early"),
+    (426, "Upgrade Required"),
+    (428, "Precondition Required"),
+    (429, "Too Many Requests"),
+    (431, "Request Header Fields Too Large"),
+    (451, "Unavailable For Legal Reasons"),
+    (500, "Internal Server Error"),
+    (501, "Not Implemented"),
+    (502, "Bad Gateway"),
+    (503, "Service Unavailable"),
+    (504, "Gateway Timeout"),
+    (505, "HTTP Version Not Supported"),
+    (506, "Variant Also Negotiates"),
+    (507, "Insufficient Storage"),
+    (508, "Loop Detected"),
+    (509, "Bandwidth Limit Exceeded"),
+    (510, "Not Extended"),
+    (511, "Network Authentication Required"),
+];
+
+/// `http.METHODS`.
+const HTTP_METHODS: [&str; 35] = [
+    "ACL",
+    "BIND",
+    "CHECKOUT",
+    "CONNECT",
+    "COPY",
+    "DELETE",
+    "GET",
+    "HEAD",
+    "LINK",
+    "LOCK",
+    "M-SEARCH",
+    "MERGE",
+    "MKACTIVITY",
+    "MKCALENDAR",
+    "MKCOL",
+    "MOVE",
+    "NOTIFY",
+    "OPTIONS",
+    "PATCH",
+    "POST",
+    "PROPFIND",
+    "PROPPATCH",
+    "PURGE",
+    "PUT",
+    "QUERY",
+    "REBIND",
+    "REPORT",
+    "SEARCH",
+    "SOURCE",
+    "SUBSCRIBE",
+    "TRACE",
+    "UNBIND",
+    "UNLINK",
+    "UNLOCK",
+    "UNSUBSCRIBE",
+];
+
 /// Exact identity and the result of a lookup, including absence. Custom
 /// labels always come from the map, even at the level of a built-in label.
 type MutationLabelHit = (ObjectId, Option<&'static Label>);
@@ -8129,26 +8235,9 @@ impl InterpreterCore {
     }
 
     pub(super) fn http_status_message(status: u16) -> &'static str {
-        match status {
-            100 => "Continue",
-            200 => "OK",
-            201 => "Created",
-            202 => "Accepted",
-            204 => "No Content",
-            301 => "Moved Permanently",
-            302 => "Found",
-            304 => "Not Modified",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            403 => "Forbidden",
-            404 => "Not Found",
-            405 => "Method Not Allowed",
-            418 => "I'm a Teapot",
-            500 => "Internal Server Error",
-            502 => "Bad Gateway",
-            503 => "Service Unavailable",
-            _ => "",
-        }
+        HTTP_STATUS_MESSAGES
+            .binary_search_by_key(&status, |(code, _)| *code)
+            .map_or("", |at| HTTP_STATUS_MESSAGES[at].1)
     }
 
     pub(super) fn validate_http_header(name: &str, value: &str) -> Result<(), InterpreterError> {
@@ -8943,23 +9032,19 @@ impl InterpreterCore {
     }
 
     pub(super) fn http_status_codes(&mut self) -> Result<Value, InterpreterError> {
-        let status_codes = self.alloc_object_with_properties(&[
-            ("200", Value::str("OK")),
-            ("204", Value::str("No Content")),
-            ("301", Value::str("Moved Permanently")),
-            ("404", Value::str("Not Found")),
-            ("418", Value::str("I'm a Teapot")),
-            ("500", Value::str("Internal Server Error")),
-        ])?;
-        Ok(Value::Object(status_codes))
+        let codes =
+            HTTP_STATUS_MESSAGES.map(|(code, message)| (code.to_string(), Value::str(message)));
+        let members = codes
+            .iter()
+            .map(|(code, message)| (code.as_str(), message.clone()))
+            .collect::<Vec<_>>();
+        Ok(Value::Object(self.alloc_object_with_properties(&members)?))
     }
 
     pub(super) fn http_methods(&mut self) -> Result<Value, InterpreterError> {
-        let methods = [
-            "GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "CONNECT", "TRACE",
-        ]
-        .map(Value::str);
-        Ok(Value::Object(self.alloc_array_from_values(&methods)?))
+        Ok(Value::Object(
+            self.alloc_array_from_values(&HTTP_METHODS.map(Value::str))?,
+        ))
     }
 
     pub(super) fn alloc_http_headers_object(
@@ -8968,7 +9053,19 @@ impl InterpreterCore {
     ) -> Result<ObjectId, InterpreterError> {
         let object = self.alloc_object_with_properties(&[])?;
         for (name, header) in headers {
-            self.set_object_property(object, name.clone(), Value::str(header.value.as_str()))?;
+            let value = match &header.array_values {
+                Some(values) if values.is_empty() => continue,
+                // Cookies cannot be told apart once they are joined.
+                Some(values) if name == "set-cookie" => {
+                    let values = values.iter().map(|value| Value::str(value.as_str()));
+                    Value::Object(self.alloc_array_from_values(&values.collect::<Vec<_>>())?)
+                }
+                None if name == "set-cookie" => Value::Object(
+                    self.alloc_array_from_values(&[Value::str(header.value.as_str())])?,
+                ),
+                _ => Value::str(header.value.as_str()),
+            };
+            self.set_object_property(object, name.clone(), value)?;
         }
         Ok(object)
     }
@@ -8980,10 +9077,17 @@ impl InterpreterCore {
         let values: Vec<Value> = headers
             .values()
             .flat_map(|header| {
-                [
-                    Value::str(header.original_name.as_str()),
-                    Value::str(header.value.as_str()),
-                ]
+                // A list is one line for each of its values.
+                let lines = match &header.array_values {
+                    Some(values) => values.as_slice(),
+                    None => std::slice::from_ref(&header.value),
+                };
+                lines.iter().flat_map(|line| {
+                    [
+                        Value::str(header.original_name.as_str()),
+                        Value::str(line.as_str()),
+                    ]
+                })
             })
             .collect();
         self.alloc_array_from_values(&values)
@@ -9420,7 +9524,11 @@ impl InterpreterCore {
     pub(super) fn http_error_value(&mut self, code: &str) -> Result<Value, InterpreterError> {
         let prototype = self.ensure_builtin_prototype("Error")?;
         let error = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_like_object(error, "Error", code.to_string())?;
+        let message = match code {
+            "ECONNRESET" => "socket hang up",
+            _ => code,
+        };
+        self.initialize_error_like_object(error, "Error", message.to_string())?;
         self.set_object_property(error, "code".to_string(), Value::str(code))?;
         Ok(Value::Object(error))
     }
@@ -10194,6 +10302,39 @@ impl InterpreterCore {
             self.estimated_memory_bytes = previous_estimated_bytes;
         }
         result
+    }
+
+    /// A server ends the connection of a response that is not complete. The
+    /// client learns it as an error.
+    pub(super) fn http_reset_connection(
+        &mut self,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let receiver = self.builtin_arg(args, 0)?;
+        let response = self.http_receiver_id(receiver, "HttpServerResponse", |_| true)?;
+        let Some(state) = self.http_server_responses.get(&response) else {
+            return Ok(Value::Undefined);
+        };
+        if state.ended {
+            return Ok(Value::Undefined);
+        }
+        let request = state.client_request;
+        let completion = HttpServerCompletion {
+            server: state.server,
+            generation: state.server_generation,
+            response,
+        };
+        let label = state
+            .lifecycle_label
+            .clone()
+            .join(&self.writable_invocation_label(args)?);
+        self.schedule_http_task(PendingHttpTask::ClientError {
+            request,
+            code: "ECONNRESET".to_string(),
+            label: label.clone(),
+        })?;
+        self.complete_http_server_response(completion, label)?;
+        Ok(Value::Undefined)
     }
 
     pub(super) fn complete_http_server_response(
@@ -12012,11 +12153,12 @@ impl InterpreterCore {
         };
         state.fired = true;
 
+        let emitter = self.emitter_value(module, target);
         let invoke = |core: &mut Self| {
             core.invoke_callback_preflighted(
                 Some(module),
                 original_listener,
-                Value::Object(target),
+                emitter,
                 arguments,
                 Some(argument_label),
                 CallbackResult::Unused,
@@ -12032,6 +12174,34 @@ impl InterpreterCore {
         }?;
         self.replace_pending_hostcall_result_label(Some(result_label))?;
         Ok(result)
+    }
+
+    /// The object that holds the listeners of `receiver`. A function has its
+    /// listeners at its property storage: `Object.assign(app,
+    /// EventEmitter.prototype)` makes an emitter of the function `app`.
+    pub(super) fn emitter_key(
+        &mut self,
+        module: &Ir3Module,
+        receiver: &Value,
+        operation: &str,
+    ) -> Result<ObjectId, InterpreterError> {
+        let key = match receiver {
+            Value::Object(object) => Some(*object),
+            function if function.is_callable() => {
+                self.ensure_function_own_property_object(module, function)?
+            }
+            _ => None,
+        };
+        key.ok_or_else(|| InterpreterError::TypeError {
+            expected: format!("EventEmitter receiver for {operation}"),
+            got: receiver.type_name().to_string(),
+        })
+    }
+
+    /// The emitter whose listeners `key` holds, as its listeners see it.
+    fn emitter_value(&self, module: &Ir3Module, key: ObjectId) -> Value {
+        self.function_value_for_backing(module, key)
+            .unwrap_or(Value::Object(key))
     }
 
     /// Invoke the current snapshot for `event` with the emitter as `this`.
@@ -12137,6 +12307,7 @@ impl InterpreterCore {
         let emitted_anyway = self.guest_is_emitting(module)?
             || (self.completed_child_processes.contains_key(&target_id)
                 && matches!(event.as_str(), Some("exit" | "close")));
+        let emitter = self.emitter_value(module, target_id);
         for record in records {
             if let Some(property_object) =
                 Self::event_once_wrapper_property_object(&record.listener)
@@ -12162,7 +12333,7 @@ impl InterpreterCore {
                     return core.invoke_callback_with_labels(
                         Some(module),
                         record.listener,
-                        Value::Object(target_id),
+                        emitter.clone(),
                         arguments.clone(),
                         IsolatedCallLabels {
                             receiver: Label::Public,
@@ -12174,7 +12345,7 @@ impl InterpreterCore {
                 core.invoke_callback(
                     Some(module),
                     record.listener,
-                    Value::Object(target_id),
+                    emitter.clone(),
                     arguments.clone(),
                     Some(emission_label.clone()),
                     CallbackResult::Unused,

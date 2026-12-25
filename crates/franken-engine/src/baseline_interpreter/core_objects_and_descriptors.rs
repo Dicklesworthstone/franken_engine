@@ -11388,6 +11388,7 @@ impl InterpreterCore {
             | "builtin:CryptoObjectVerify"
             | "builtin:CryptoObjectEnd" => self.crypto_object_hostcall(cap, args, module),
             "builtin:HttpCreateServer" => self.construct_http_server(args),
+            "builtin:HttpResetConnection" => self.http_reset_connection(args),
             "builtin:HttpGet" => self.construct_http_client_request(args, true),
             "builtin:HttpRequest" => self.construct_http_client_request(args, false),
             "builtin:HttpsGet" => self.construct_http_client_request_for_protocol(args, true, true),
@@ -18203,14 +18204,19 @@ impl InterpreterCore {
                 match (module, native) {
                     // The module object is made from these parts.
                     (_, Some(NativeBuiltinModule::Module)) => self.module_module_parts(),
+                    (Some(module), Some(NativeBuiltinModule::Http)) => {
+                        self.http_core_module(module, false)
+                    }
                     (
                         Some(module),
                         Some(
                             native @ (NativeBuiltinModule::Crypto
+                            | NativeBuiltinModule::Events
                             | NativeBuiltinModule::Fs
                             | NativeBuiltinModule::Os
                             | NativeBuiltinModule::Path
                             | NativeBuiltinModule::Process
+                            | NativeBuiltinModule::Stream
                             | NativeBuiltinModule::Timers
                             | NativeBuiltinModule::Util),
                         ),

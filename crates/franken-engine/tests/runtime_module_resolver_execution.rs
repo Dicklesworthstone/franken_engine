@@ -4524,7 +4524,8 @@ import('http').then(namespace => console.log(namespace.default === http, namespa
 fn delivered_http_function_values_cannot_acquire_network_authority() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         for (name, invocation) in [
-            ("http", "api.createServer(() => {});"),
+            // Making a server is not a network operation. Listening is.
+            ("http", "api.createServer(() => {}).listen(0);"),
             ("http", "const get = api.get; get('http://127.0.0.1:9/');"),
             ("http", "api.request.call(null, 'http://127.0.0.1:9/');"),
             ("https", "api.get.apply(null, ['https://127.0.0.1:9/']);"),

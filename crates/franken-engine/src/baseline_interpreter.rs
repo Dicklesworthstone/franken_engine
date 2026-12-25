@@ -7811,6 +7811,8 @@ fn native_http_function_metadata(tag: &str) -> Option<(&'static str, &'static st
         "builtin:HttpGet" => ("builtin:HttpGet", "get", 3),
         "builtin:HttpRequest" => ("builtin:HttpRequest", "request", 3),
         "builtin:HttpAgent" => ("builtin:HttpAgent", "Agent", 1),
+        // Only the engine's own `http` module holds this one.
+        "builtin:HttpResetConnection" => ("builtin:HttpResetConnection", "resetConnection", 1),
         "builtin:HttpsGet" => ("builtin:HttpsGet", "get", 3),
         "builtin:HttpsRequest" => ("builtin:HttpsRequest", "request", 0),
         "builtin:HttpsAgent" => ("builtin:HttpsAgent", "Agent", 1),

@@ -551,7 +551,7 @@ pub fn hostcall_registry_row(tag: &str) -> Option<HostcallRegistryRow<'_>> {
         // listens inside the program only: what reaches it is labelled as the
         // program sent it.
         "builtin:HttpRequest" | "builtin:HttpsRequest" | "builtin:HttpGet"
-        | "builtin:HttpsGet" | "builtin:HttpCreateServer" => (
+        | "builtin:HttpsGet" | "builtin:HttpCreateServer" | "builtin:HttpResetConnection" => (
             Some(RuntimeCapability::NetworkEgress),
             HostcallResultContract::JoinInputs,
             HostcallDispatchBinding::Builtin,
@@ -2575,6 +2575,7 @@ mod tests {
             "builtin:HttpGet",
             "builtin:HttpsGet",
             "builtin:HttpCreateServer",
+            "builtin:HttpResetConnection",
         ] {
             assert_eq!(
                 RuntimeCapability::from_tag_str(tag),

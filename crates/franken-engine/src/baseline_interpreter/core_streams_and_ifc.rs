@@ -16050,9 +16050,10 @@ impl InterpreterCore {
         Ok(prototype)
     }
 
-    /// First-class HTTP modules share the already implemented request,
-    /// listener and Agent kernels. Loading either module grants no network
-    /// authority and performs no I/O. Every invocation checks its exact tag.
+    /// The native request, listener and Agent kernels: all of `https`, and
+    /// what `http_module.js` makes `http` from. Loading either module grants
+    /// no network authority and performs no I/O. Every invocation checks its
+    /// exact tag.
     pub(super) fn http_core_module(
         &mut self,
         module: &Ir3Module,
@@ -16078,6 +16079,7 @@ impl InterpreterCore {
                 "builtin:HttpGet",
                 "builtin:HttpRequest",
                 "builtin:HttpAgent",
+                "builtin:HttpResetConnection",
             ]
         };
         let mut members = Vec::with_capacity(tags.len() + 2);
@@ -16906,7 +16908,6 @@ impl InterpreterCore {
             NativeBuiltinModule::Console => self.console_core_module(),
             NativeBuiltinModule::Crypto => self.crypto_core_module(),
             NativeBuiltinModule::Zlib => self.zlib_core_module(),
-            NativeBuiltinModule::Http => self.http_core_module(module, false),
             NativeBuiltinModule::Https => self.http_core_module(module, true),
             NativeBuiltinModule::Net => self.net_core_module(module, false),
             NativeBuiltinModule::Tls => self.net_core_module(module, true),
@@ -16943,6 +16944,7 @@ impl InterpreterCore {
             | NativeBuiltinModule::Constants
             | NativeBuiltinModule::Dns
             | NativeBuiltinModule::DnsPromises
+            | NativeBuiltinModule::Http
             | NativeBuiltinModule::Http2
             | NativeBuiltinModule::Module
             | NativeBuiltinModule::V8
@@ -17024,16 +17026,6 @@ impl InterpreterCore {
                 .iter()
                 .map(|(_, name, _)| *name)
                 .collect(),
-            NativeBuiltinModule::Http => {
-                vec![
-                    "Agent",
-                    "METHODS",
-                    "STATUS_CODES",
-                    "createServer",
-                    "get",
-                    "request",
-                ]
-            }
             NativeBuiltinModule::Https => vec!["Agent", "get", "request"],
             NativeBuiltinModule::Net => {
                 NET_MODULE_FUNCTIONS.iter().map(|(name, _)| *name).collect()
@@ -17330,6 +17322,7 @@ impl InterpreterCore {
             NativeBuiltinModule::Constants
             | NativeBuiltinModule::Dns
             | NativeBuiltinModule::DnsPromises
+            | NativeBuiltinModule::Http
             | NativeBuiltinModule::Http2
             | NativeBuiltinModule::Module
             | NativeBuiltinModule::V8
@@ -17781,7 +17774,7 @@ impl InterpreterCore {
             return None;
         }
         let origin = self.closure_module_origins.get(closure_id)?;
-        const FACTORIES: [(NativeBuiltinModule, &str); 10] = [
+        const FACTORIES: [(NativeBuiltinModule, &str); 11] = [
             (
                 NativeBuiltinModule::AsyncHooks,
                 "\0franken-engine/native-async_hooks",
@@ -17812,6 +17805,7 @@ impl InterpreterCore {
                 "\0franken-engine/native-diagnostics_channel",
             ),
             (NativeBuiltinModule::Fs, "\0franken-engine/native-fs"),
+            (NativeBuiltinModule::Http, "\0franken-engine/native-http"),
             (
                 NativeBuiltinModule::WorkerThreads,
                 "\0franken-engine/native-worker_threads",
@@ -17958,16 +17952,23 @@ impl InterpreterCore {
                         | "get hasSubscribers() {\n      for (let i = 0; i < eventNames.length; i++) if (this[eventNames[i]].hasSubscribers) return true;\n      return false;\n    }"
                 );
         }
-        if provider == NativeBuiltinModule::WorkerThreads {
-            // The accessors of the two port classes read and write their
-            // receiver only. The module has no others, and no accessor in it
-            // captures a program's value.
+        // The accessors of the classes in these modules read and write their
+        // receiver only. The modules have no others, and no accessor in them
+        // captures a program's value.
+        let classes = match provider {
+            NativeBuiltinModule::Http => Some(include_str!("../lowering_pipeline/http_module.js")),
+            NativeBuiltinModule::WorkerThreads => Some(include_str!(
+                "../lowering_pipeline/worker_threads_module.js"
+            )),
+            _ => None,
+        };
+        if let Some(classes) = classes {
             let Some(source) = source else {
                 return false;
             };
             return code.arity == u32::from(setter)
                 && source.starts_with(if setter { "set " } else { "get " })
-                && include_str!("../lowering_pipeline/worker_threads_module.js").contains(source);
+                && classes.contains(source);
         }
         if provider == NativeBuiltinModule::StreamWeb {
             // Web Stream accessors are deferred receiver operations over the
@@ -18882,6 +18883,11 @@ impl InterpreterCore {
                 NativeBuiltinModule::Dns,
                 "\0franken-engine/native-dns",
                 Some("promises"),
+            ),
+            NativeBuiltinModule::Http => (
+                NativeBuiltinModule::Http,
+                "\0franken-engine/native-http",
+                None,
             ),
             NativeBuiltinModule::Http2 => (
                 NativeBuiltinModule::Http2,

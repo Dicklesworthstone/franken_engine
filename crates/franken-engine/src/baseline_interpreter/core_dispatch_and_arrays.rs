@@ -4102,12 +4102,7 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::EmitterOn => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for .on(event, listener)".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, ".on(event, listener)")?;
                 let listener = self.event_listener_arg(args)?;
                 let event = self.event_name_arg(args, 0)?;
                 if Self::is_internal_readable_pipe_listener(&listener) {
@@ -4170,18 +4165,13 @@ impl InterpreterCore {
                         return Err(error);
                     }
                 }
-                Ok(Value::Object(target_id))
+                Ok(receiver)
             }
             BuiltinFunctionKind::EmitterOnce
             | BuiltinFunctionKind::EmitterPrependListener
             | BuiltinFunctionKind::EmitterPrependOnceListener => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for listener registration".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "listener registration")?;
                 let listener = self.event_listener_arg(args)?;
                 let event = self.event_name_arg(args, 0)?;
                 if Self::is_internal_readable_pipe_listener(&listener) {
@@ -4289,16 +4279,11 @@ impl InterpreterCore {
                         return Err(error);
                     }
                 }
-                Ok(Value::Object(target_id))
+                Ok(receiver)
             }
             BuiltinFunctionKind::EmitterOff => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for removeListener".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "removeListener")?;
                 let listener = self.event_listener_arg(args)?;
                 let event = self.event_name_arg(args, 0)?;
                 let listener_label = self.join_arg_range_label(args)?;
@@ -4320,16 +4305,11 @@ impl InterpreterCore {
                     )?;
                     }
                 }
-                Ok(Value::Object(target_id))
+                Ok(receiver)
             }
             BuiltinFunctionKind::EmitterRemoveAllListeners => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for removeAllListeners".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "removeAllListeners")?;
                 let event = self.event_name_arg(args, 0)?;
                 let invalidates_pipe = event
                     .as_ref()
@@ -4395,16 +4375,11 @@ impl InterpreterCore {
                 if invalidates_pipe_drain {
                     self.detach_readable_pipes_to_destination(target_id);
                 }
-                Ok(Value::Object(target_id))
+                Ok(receiver)
             }
             BuiltinFunctionKind::EmitterListenerCount => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for listenerCount".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "listenerCount")?;
                 let count = if let Some(event) = self.event_name_arg(args, 0)? {
                     let records = self.guest_event_listener_records_for(target_id, &event);
                     if let Some(listener) = self.builtin_arg(args, 1)? {
@@ -4422,12 +4397,7 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::EmitterEventNames => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for eventNames".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "eventNames")?;
                 let names = self
                     .event_listeners
                     .get(&target_id)
@@ -4447,12 +4417,7 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::EmitterEmit => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for emit".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "emit")?;
                 let Some(event) = self.event_name_arg(args, 0)? else {
                     return Ok(Value::Bool(false));
                 };
@@ -4477,7 +4442,7 @@ impl InterpreterCore {
                         Some(module),
                         target_id,
                         &RuntimePropertyKey::from("emit"),
-                        Value::Object(target_id),
+                        receiver.clone(),
                         0,
                     )?;
                     if let Some(prop_label) = self.take_pending_hostcall_result_label() {
@@ -4491,7 +4456,7 @@ impl InterpreterCore {
                         .invoke_inline_method_call_with_argument_label(
                             Some(module),
                             emit_method,
-                            Value::Object(target_id),
+                            receiver,
                             monitor_args,
                             Some(emission_label.clone()),
                         )?;
@@ -4512,12 +4477,7 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::EmitterGetMaxListeners => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for getMaxListeners".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "getMaxListeners")?;
                 Ok(self
                     .event_max_listeners
                     .get(&target_id)
@@ -4526,12 +4486,7 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::EmitterSetMaxListeners => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for setMaxListeners".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "setMaxListeners")?;
                 let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let valid = match &value {
                     Value::Int(number) => *number >= 0,
@@ -4553,16 +4508,11 @@ impl InterpreterCore {
                 let next_bytes = Self::estimate_event_max_listeners_entry_bytes(&value);
                 self.apply_memory_component_delta(previous_bytes, next_bytes)?;
                 self.event_max_listeners.insert(target_id, value);
-                Ok(Value::Object(target_id))
+                Ok(receiver)
             }
             BuiltinFunctionKind::EmitterListeners => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for listeners".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "listeners")?;
                 let listeners = self
                     .event_name_arg(args, 0)?
                     .map(|event| {
@@ -4584,12 +4534,7 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::EmitterRawListeners => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(target_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "EventEmitter receiver for rawListeners".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
+                let target_id = self.emitter_key(module, &receiver, "rawListeners")?;
                 let listeners = self
                     .event_name_arg(args, 0)?
                     .map(|event| {

@@ -1,12 +1,13 @@
-//! `constants`, `dns`, `http2`, `v8` and `worker_threads` (bd-c7uks), and
-//! `module` (bd-9qapu).
+//! `constants`, `dns`, `http2`, `v8` and `worker_threads` (bd-c7uks),
+//! `module` (bd-9qapu), and `http` (bd-m7mgf).
 //!
 //! Packages load these modules for a table, a flag or a class: `graceful-fs`
 //! reads `constants`, `koa` asks `v8` whether it builds a snapshot, `pino` asks
 //! `worker_threads` whether it runs on the main thread, `@babel/core` asks
 //! `module` for the names of the core modules. The engine has no name lookup
-//! for programs, no HTTP/2, no V8, no threads and no replaceable loader. Each source says what
-//! it answers, and refuses the rest when it is called; none has a host effect.
+//! for programs, no HTTP/2, no V8, no threads and no replaceable loader. Each
+//! source says what it answers, and refuses the rest when it is called. Only
+//! `http` leads to a host effect, by the native functions that it is given.
 //!
 //! As with `process`, a program's `require` of one stays a runtime load in
 //! every goal, so its files and imports share one object.
@@ -27,6 +28,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
 pub(super) enum CoreModule {
     Constants,
     Dns,
+    Http,
     Http2,
     Module,
     V8,
@@ -70,6 +72,27 @@ static DNS: Entry = entry!(
         "WeakMap"
     ]
 );
+static HTTP: Entry = entry!(
+    "http",
+    "http_module.js",
+    &[
+        "Array",
+        "Boolean",
+        "Buffer",
+        "Date",
+        "Error",
+        "Math",
+        "Number",
+        "Object",
+        "Promise",
+        "RangeError",
+        "Set",
+        "String",
+        "Symbol",
+        "TypeError",
+        "Uint8Array"
+    ]
+);
 static HTTP2: Entry = entry!(
     "http2",
     "http2_module.js",
@@ -111,9 +134,10 @@ static WORKER_THREADS: Entry = entry!(
 
 impl CoreModule {
     #[cfg(test)]
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Constants,
         Self::Dns,
+        Self::Http,
         Self::Http2,
         Self::Module,
         Self::V8,
@@ -126,6 +150,7 @@ impl CoreModule {
             NativeBuiltinModule::Constants => Some((Self::Constants, None)),
             NativeBuiltinModule::Dns => Some((Self::Dns, None)),
             NativeBuiltinModule::DnsPromises => Some((Self::Dns, Some("promises"))),
+            NativeBuiltinModule::Http => Some((Self::Http, None)),
             NativeBuiltinModule::Http2 => Some((Self::Http2, None)),
             NativeBuiltinModule::Module => Some((Self::Module, None)),
             NativeBuiltinModule::V8 => Some((Self::V8, None)),
@@ -138,6 +163,7 @@ impl CoreModule {
         match self {
             Self::Constants => &CONSTANTS,
             Self::Dns => &DNS,
+            Self::Http => &HTTP,
             Self::Http2 => &HTTP2,
             Self::Module => &MODULE,
             Self::V8 => &V8,
@@ -167,9 +193,17 @@ impl CoreModule {
 }
 
 pub(super) fn is_binding(name: &str) -> bool {
-    [&CONSTANTS, &DNS, &HTTP2, &MODULE, &V8, &WORKER_THREADS]
-        .iter()
-        .any(|entry| entry.binding == name)
+    [
+        &CONSTANTS,
+        &DNS,
+        &HTTP,
+        &HTTP2,
+        &MODULE,
+        &V8,
+        &WORKER_THREADS,
+    ]
+    .iter()
+    .any(|entry| entry.binding == name)
 }
 
 /// The named exports, in Node's order. `constants` lacks the version and the
@@ -179,6 +213,7 @@ pub(crate) fn core_module_export_names(native: NativeBuiltinModule) -> Vec<&'sta
         NativeBuiltinModule::Constants => CONSTANTS_EXPORTS,
         NativeBuiltinModule::Dns => DNS_EXPORTS,
         NativeBuiltinModule::DnsPromises => DNS_PROMISES_EXPORTS,
+        NativeBuiltinModule::Http => HTTP_EXPORTS,
         NativeBuiltinModule::Http2 => HTTP2_EXPORTS,
         NativeBuiltinModule::Module => MODULE_EXPORTS,
         NativeBuiltinModule::V8 => V8_EXPORTS,
@@ -203,6 +238,11 @@ const DNS_PROMISES_EXPORTS: &str = "\
     NOTINITIALIZED LOADIPHLPAPI ADDRGETNETWORKPARAMS CANCELLED getServers resolve resolve4 \
     resolve6 resolveAny resolveCaa resolveCname resolveMx resolveNaptr resolveNs resolvePtr \
     resolveSoa resolveSrv resolveTlsa resolveTxt reverse \
+";
+const HTTP_EXPORTS: &str = "\
+    METHODS STATUS_CODES Agent ClientRequest IncomingMessage OutgoingMessage Server \
+    ServerResponse createServer validateHeaderName validateHeaderValue get request \
+    setMaxIdleHTTPParsers maxHeaderSize globalAgent \
 ";
 const HTTP2_EXPORTS: &str = "\
     connect constants createServer createSecureServer getDefaultSettings getPackedSettings \
@@ -291,6 +331,7 @@ mod tests {
                 module,
                 CoreModule::Constants
                     | CoreModule::Dns
+                    | CoreModule::Http
                     | CoreModule::Module
                     | CoreModule::WorkerThreads
             );
@@ -319,6 +360,7 @@ mod tests {
             "constants",
             "dns",
             "dns/promises",
+            "http",
             "http2",
             "module",
             "v8",

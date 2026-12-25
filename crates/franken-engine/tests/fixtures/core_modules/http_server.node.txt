@@ -1,0 +1,30 @@
+listening true
+address 127.0.0.1 IPv4 true true
+GET /plain 200 OK {content-length: "5", x-tag: "own class"} "hello"
+GET /chunks 200 OK {content-type: "text/plain", transfer-encoding: "chunked", x-tag: "own class"} "one two three"
+GET /json 201 Created {content-length: "7", content-type: "application/json", x-tag: "own class"} "{\"a\":1}"
+GET /reason 299 So So {transfer-encoding: "chunked", x-tag: "own class"} ""
+GET /none 204 No Content {x-tag: "own class"} ""
+GET /moved 302 Found {location: "/plain", transfer-encoding: "chunked", x-tag: "own class"} ""
+GET /cookies 200 OK {content-length: "1", set-cookie: ["a=1","b=2"], x-tag: "own class"} "c"
+twice ERR_HTTP_HEADERS_SENT
+twice ERR_HTTP_HEADERS_SENT
+twice false
+twice ERR_STREAM_WRITE_AFTER_END
+GET /twice 200 OK {content-length: "4", x-tag: "own class"} "once"
+GET /async 200 OK {content-length: "4", x-late: "yes", x-tag: "own class"} "late"
+GET /nowhere?x=1 404 Not Found {content-length: "15", x-tag: "own class"} "no /nowhere?x=1"
+GET /events 200 OK {content-length: "1", x-tag: "own class"} "x"
+request true true true 1.1 /request GET true true 127.0.0.1 1 1 true
+GET /request 200 OK {content-length: "0", x-tag: "own class"} ""
+HEAD /head 200 OK {content-length: "4", x-tag: "own class"} ""
+upload POST text/plain 5 true
+POST /upload 200 OK {content-length: "5", x-tag: "own class"} "HELLO"
+PUT /text 200 OK {content-length: "12", x-tag: "own class"} "6 characters"
+POST /iterate 200 OK {content-length: "7", x-tag: "own class"} "5 bytes"
+POST /unread 200 OK {content-length: "8", x-tag: "own class"} "not read"
+POST /piped 200 OK {transfer-encoding: "chunked", x-tag: "own class"} "hello"
+/dropped error ECONNRESET socket hang up
+listen twice ERR_SERVER_ALREADY_LISTEN
+events res prefinish, true true, ended, res finish, res close
+closed  false 

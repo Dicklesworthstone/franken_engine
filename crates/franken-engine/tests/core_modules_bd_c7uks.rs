@@ -1,7 +1,8 @@
 //! `constants`, `dns`, `http2`, `v8`, `worker_threads` and `cluster` as modules
-//! that a program can load (bd-c7uks), and all of `module` (bd-9qapu). Packages
-//! such as `graceful-fs`, `koa`, `axios`, `pino` and `@babel/core` load them on
-//! their way and used to stop there.
+//! that a program can load (bd-c7uks), all of `module` (bd-9qapu), and the
+//! classes of `http` (bd-m7mgf). Packages such as `graceful-fs`, `koa`, `axios`,
+//! `pino`, `@babel/core` and `express` load them on their way and used to stop
+//! there.
 //!
 //! `fixtures/core_modules/*.cjs` use what each module answers here, and
 //! `*.node.txt` is what Node v26.15.1 prints for the same files. The rest,
@@ -66,11 +67,19 @@ fn prints(files: &[(&str, &str)], flags: &[&str]) -> String {
     printed(&run(&dir.join(files[0].0), &all), files[0].1)
 }
 
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/core_modules")
+        .join(name)
+}
+
 fn matches_node(name: &str) {
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/core_modules");
-    let node =
-        std::fs::read_to_string(fixtures.join(format!("{name}.node.txt"))).expect("Node's text");
-    let engine = printed(&run(&fixtures.join(format!("{name}.cjs")), &[]), name);
+    prints_as_node(name, &run(&fixture(&format!("{name}.cjs")), &[]));
+}
+
+fn prints_as_node(name: &str, output: &Output) {
+    let node = std::fs::read_to_string(fixture(&format!("{name}.node.txt"))).expect("Node's text");
+    let engine = printed(output, name);
     let (node, engine): (Vec<_>, Vec<_>) = (node.lines().collect(), engine.lines().collect());
     let different: Vec<String> = (0..node.len().max(engine.len()))
         .filter(|&line| node.get(line) != engine.get(line))
@@ -122,6 +131,87 @@ fn module_lists_the_core_modules_of_node() {
     matches_node("module");
 }
 
+#[test]
+fn http_has_the_classes_and_tables_of_node() {
+    matches_node("http");
+}
+
+/// Runs the program with the listed grants under `agent-sandbox`.
+fn sandboxed(program: &Path, grants: &[&str], settings: serde_json::Value) -> Output {
+    let grants: Vec<_> = grants
+        .iter()
+        .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}))
+        .collect();
+    let mut policy = serde_json::json!({
+        "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+        "agent_id": "core-modules",
+        "tool_grants": grants,
+    });
+    for (name, value) in settings.as_object().expect("settings") {
+        policy[name] = value.clone();
+    }
+    let manifest = temp_dir("fe_core_module_policy").join("manifest.json");
+    std::fs::write(&manifest, policy.to_string()).expect("manifest");
+    Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+        .arg("agent-sandbox")
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--input")
+        .arg(program)
+        .args(["--instruction-budget", "50000000"])
+        .output()
+        .expect("frankenctl starts")
+}
+
+/// A server and its client over the loopback interface: a response class of the
+/// program, streams in both directions, `HEAD`, cookies, a late answer and a
+/// connection that the server drops.
+#[test]
+fn an_http_server_answers_as_under_node() {
+    // No address that a program can reach is allowed. Its own server needs none.
+    let output = sandboxed(
+        &fixture("http_server.cjs"),
+        &[
+            "builtin",
+            "console",
+            "module_load",
+            "timer",
+            "network_egress",
+        ],
+        serde_json::json!({"network_allowlist": ["127.0.0.1:9"]}),
+    );
+    prints_as_node("http_server", &output);
+}
+
+/// Express takes its `app` function for an emitter this way.
+#[test]
+fn a_function_with_the_methods_of_an_emitter_is_one() {
+    let program = r#"
+const EventEmitter = require('events');
+const app = function app() { return 'called'; };
+Object.assign(app, { extra: 1 });
+for (const key of Object.getOwnPropertyNames(EventEmitter.prototype)) {
+  if (key !== 'constructor') app[key] = EventEmitter.prototype[key];
+}
+const seen = [];
+console.log(app.on('mount', function (value) { seen.push(this === app, value); }) === app);
+console.log(app.once('mount', function () { seen.push('once', this === app); }) === app);
+console.log(app.emit('mount', 5), app.emit('mount', 6), app.emit('nothing'), seen.join());
+console.log(app.listenerCount('mount'), app.eventNames().join(), app(), app.name, app.extra);
+class Hub { static start() { return this.emit('start', 'up'); } }
+Object.setPrototypeOf(Hub, EventEmitter.prototype);
+Hub.on('start', function (word) { console.log(word, this === Hub); });
+console.log(Hub.start(), app.removeAllListeners() === app, app.listenerCount('mount'));
+try { app.emit('error', new Error('unheard')); } catch (error) { console.log(error.message); }
+try { app.on.call(5, 'x', () => {}); } catch (error) { console.log(error.name); }
+"#;
+    assert_eq!(
+        prints(&[("main.cjs", program)], &[]),
+        "true\ntrue\ntrue true false true,5,once,true,true,6\n1 mount called app 1\n\
+         up true\ntrue true 0\nunheard\nTypeError"
+    );
+}
+
 /// Node 22 leaves out the names that need the prefix, Node 24 lists them, and
 /// Node 26 has no `_stream_*` files any more.
 #[test]
@@ -148,10 +238,11 @@ fn the_list_of_core_modules_follows_the_selected_release() {
     }
 }
 
-const MODULES: [&str; 8] = [
+const MODULES: [&str; 9] = [
     "constants",
     "dns",
     "dns/promises",
+    "http",
     "http2",
     "module",
     "v8",
@@ -245,7 +336,7 @@ dns.lookup('localhost', (e, address, family) => console.log('localhost', e, addr
 /// print a text that is not protected.
 #[test]
 fn a_protected_value_stays_protected_on_its_way_through() {
-    const WAYS: [(&str, &str); 6] = [
+    const WAYS: [(&str, &str); 8] = [
         (
             "port",
             "const { port1, port2 } = new (require('worker_threads').MessageChannel)();\n\
@@ -274,31 +365,29 @@ fn a_protected_value_stays_protected_on_its_way_through() {
             "awaited lookup",
             "require('dns').promises.lookup(text).then((found) => console.log(found.address));",
         ),
+        (
+            "header of an outgoing message",
+            "const m = new (require('http').OutgoingMessage)(); m.setHeader('X', text); console.log(m.getHeader('x'));",
+        ),
+        (
+            "header of an incoming message",
+            "const m = new (require('http').IncomingMessage)(null);\n\
+             m._addHeaderLines(['X', text], 2); console.log(m.headers.x);",
+        ),
     ];
     let dir = temp_dir("fe_core_module_labels");
-    let manifest = dir.join("manifest.json");
-    let grants = ["builtin", "console", "module_load", "timer", "env_read"]
-        .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}));
-    let policy = serde_json::json!({
-        "schema_version": "franken-engine.agent-sandbox-manifest.v1",
-        "agent_id": "core-modules",
-        "tool_grants": grants,
-        "environment": {"ADDRESS": "10.47.11.3"},
-        "metadata": {"ifc.file_read_class": "credential"},
-    });
-    std::fs::write(&manifest, policy.to_string()).expect("manifest");
     for (name, way) in WAYS {
         for (value, protected) in [("process.env.ADDRESS", true), ("'10.47.11.3'", false)] {
             let program = dir.join("program.js");
             std::fs::write(&program, format!("const text = {value};\n{way}")).expect("program");
-            let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
-                .arg("agent-sandbox")
-                .arg("--manifest")
-                .arg(&manifest)
-                .arg("--input")
-                .arg(&program)
-                .output()
-                .expect("frankenctl starts");
+            let output = sandboxed(
+                &program,
+                &["builtin", "console", "module_load", "timer", "env_read"],
+                serde_json::json!({
+                    "environment": {"ADDRESS": "10.47.11.3"},
+                    "metadata": {"ifc.file_read_class": "credential"},
+                }),
+            );
             let error = String::from_utf8_lossy(&output.stderr);
             if protected {
                 assert_eq!(output.status.code(), Some(2), "{name}: {error}");

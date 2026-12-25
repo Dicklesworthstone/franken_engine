@@ -23,9 +23,8 @@ impl InterpreterCore {
                 got: "a detached ArrayBuffer".to_string(),
             });
         }
-        if new_len as u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH
-            || maximum.is_some_and(|maximum| new_len > maximum)
-        {
+        self.admit_buffer_length(new_len as u64)?;
+        if maximum.is_some_and(|maximum| new_len > maximum) {
             return Err(InterpreterError::RangeError {
                 message: "ArrayBuffer transfer length exceeds its maximum".to_string(),
             });

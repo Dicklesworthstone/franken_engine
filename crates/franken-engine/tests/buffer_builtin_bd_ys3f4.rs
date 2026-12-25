@@ -729,12 +729,11 @@ fn buffer_backing_bytes_obey_the_public_memory_budget() {
         }),
     );
     let error = tight.expect_err("a 1 MiB Buffer must fail under a 256 KiB memory budget");
-    let rendered = error.to_string().to_lowercase();
     assert!(
-        rendered.contains("memory budget")
-            || rendered.contains("total memory")
-            || rendered.contains("total cap"),
-        "expected a memory-budget failure, got: {error}"
+        error
+            .to_string()
+            .contains("RangeError: Array buffer allocation failed"),
+        "{error}"
     );
 
     let mut generous_router = HybridRouter::default();
@@ -755,6 +754,64 @@ fn buffer_backing_bytes_obey_the_public_memory_budget() {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(actual, "1048576");
+}
+
+/// One buffer may take all of the run's memory budget (it used to stop at
+/// 8 MiB, so `bson` could not load), and one that could never fit is Node's
+/// error, which the program can catch. Using the memory up ends the run.
+#[test]
+fn a_buffer_may_be_as_large_as_the_memory_budget() {
+    let run = |source: &str| {
+        HybridRouter::default()
+            .eval_with_budgets(
+                source,
+                Some(10_000_000),
+                Some(EngineMemoryBudget {
+                    max_heap_objects: 10_000,
+                    max_total_memory_bytes: 256 * 1024 * 1024,
+                }),
+            )
+            .map(|outcome| {
+                let lines = outcome.console_output.into_iter();
+                lines.map(|entry| entry.message).collect::<Vec<_>>()
+            })
+            .map_err(|error| error.to_string())
+    };
+    // The expected lines are Node's.
+    assert_eq!(
+        run(r#"const M = 1024 * 1024;
+const shown = (make) => { try { return make(); } catch (e) { return `${e.name}: ${e.message}`; } };
+console.log(shown(() => Buffer.alloc(17 * M).length), shown(() => new Uint8Array(17 * M).length), shown(() => new Float64Array(2 * M).length));
+console.log(shown(() => Buffer.from('x'.repeat(10 * M + 1)).length), shown(() => Buffer.concat([Buffer.alloc(5 * M), Buffer.alloc(5 * M)]).length));
+console.log(shown(() => new ArrayBuffer(12 * M).slice(0, 9 * M).byteLength), shown(() => { const b = new ArrayBuffer(1, { maxByteLength: 12 * M }); b.resize(12 * M); return b.byteLength; }));
+console.log(shown(() => structuredClone(new ArrayBuffer(9 * M)).byteLength), shown(() => new ArrayBuffer(9 * M).transfer(10 * M).byteLength));
+console.log(shown(() => new ArrayBuffer(2 ** 40)));
+console.log(shown(() => new Uint8Array(2 ** 40)));
+console.log(shown(() => Buffer.alloc(2 ** 40)));
+console.log(shown(() => Buffer.from({ length: 2 ** 40 })));
+console.log(shown(() => new ArrayBuffer(1).transfer(2 ** 40)));
+console.log(shown(() => 'ab'.repeat(2 ** 29)));
+"#)
+        .expect("large buffers fit"),
+        [
+            "17825792 17825792 2097152",
+            "10485761 10485760",
+            "9437184 12582912",
+            "9437184 10485760",
+            "RangeError: Array buffer allocation failed",
+            "RangeError: Array buffer allocation failed",
+            "RangeError: Array buffer allocation failed",
+            "RangeError: Array buffer allocation failed",
+            "RangeError: Array buffer allocation failed",
+            "RangeError: Invalid string length",
+        ]
+    );
+    let error = run(
+        "const kept = []; try { while (true) kept.push(new ArrayBuffer(1048576)); } \
+         catch (error) { console.log('caught'); }",
+    )
+    .expect_err("used up memory is not an exception");
+    assert!(error.contains("memory budget"), "{error}");
 }
 
 #[test]

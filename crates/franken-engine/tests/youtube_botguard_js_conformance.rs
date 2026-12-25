@@ -398,10 +398,10 @@ fn arraybuffer_backing_store_conformance_vectors() {
         ytbg_memory_error(
             "ytbg-arraybuffer-oversized-length-range-error",
             "arraybuffer",
-            "new ArrayBuffer(8388609)",
+            "new ArrayBuffer(1099511627776)",
             "eval.runtime.fault",
-            Some("per-buffer cap"),
-            8_388_609,
+            Some("Array buffer allocation failed"),
+            1_099_511_627_776,
             "budget_rejected",
         ),
     ];

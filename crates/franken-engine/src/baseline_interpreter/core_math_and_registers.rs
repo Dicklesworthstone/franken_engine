@@ -7467,22 +7467,11 @@ impl InterpreterCore {
         };
         self.ensure_heap_allocation_allowed()?;
 
-        let byte_length_u64 = u64::try_from(byte_length).map_err(|_| InterpreterError::RangeError {
-            message: format!(
-                "ArrayBuffer byteLength {byte_length} exceeds host addressable size; per-buffer cap is {} bytes, total cap is {} bytes, committed bytes are {}",
-                MAX_ARRAY_BUFFER_BYTE_LENGTH,
-                self.config.max_total_memory_bytes,
-                self.estimated_memory_bytes(),
-            ),
-        })?;
-        let byte_length_i64 = i64::try_from(byte_length).map_err(|_| InterpreterError::RangeError {
-            message: format!(
-                "ArrayBuffer byteLength {byte_length} exceeds JS integer storage; per-buffer cap is {} bytes, total cap is {} bytes, committed bytes are {}",
-                MAX_ARRAY_BUFFER_BYTE_LENGTH,
-                self.config.max_total_memory_bytes,
-                self.estimated_memory_bytes(),
-            ),
-        })?;
+        let byte_length_u64 = byte_length as u64;
+        let byte_length_i64 =
+            i64::try_from(byte_length).map_err(|_| InterpreterError::RangeError {
+                message: "Array buffer allocation failed".to_string(),
+            })?;
 
         // Every ArrayBuffer (constructed, a view's `.buffer`, a slice) inherits
         // from %ArrayBuffer.prototype%: `instanceof ArrayBuffer`, `constructor`

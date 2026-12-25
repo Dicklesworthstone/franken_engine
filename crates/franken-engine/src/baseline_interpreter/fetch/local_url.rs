@@ -67,7 +67,7 @@ impl InterpreterCore {
                     },
                 )?;
             self.json_charge_work()?;
-            if bytes.len() as u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH {
+            if bytes.len() as u64 > MAX_WHOLE_TRANSFORM_BYTES {
                 return Err(InterpreterError::RangeError {
                     message: "data URL body exceeds the engine's bounded response capacity"
                         .to_string(),

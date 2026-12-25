@@ -1745,15 +1745,16 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
     #[test]
     fn array_buffer_constructor_respects_caps_and_budget_without_publication() {
         let mut per_buffer_core = test_core();
+        let largest = per_buffer_core.config.max_total_memory_bytes;
         per_buffer_core.mutate_registers(|r| {
-            r[0] = Value::Int((MAX_ARRAY_BUFFER_BYTE_LENGTH + 1) as i64);
+            r[0] = Value::Int((largest + 1) as i64);
         });
         let per_buffer_err = per_buffer_core
             .dispatch_builtin_hostcall("builtin:ArrayBuffer", RegRange { start: 0, count: 1 }, None)
-            .expect_err("oversized ArrayBuffer should fail per-buffer cap");
+            .expect_err("an ArrayBuffer larger than the whole budget fails");
         assert!(
             matches!(per_buffer_err, InterpreterError::RangeError { .. }),
-            "expected RangeError for per-buffer cap, got {per_buffer_err:?}"
+            "expected a RangeError that the program can catch, got {per_buffer_err:?}"
         );
         assert_eq!(per_buffer_core.heap_size(), 0);
 

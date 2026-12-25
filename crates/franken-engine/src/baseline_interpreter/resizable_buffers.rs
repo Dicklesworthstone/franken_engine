@@ -18,9 +18,9 @@
 //! registered or not.
 //!
 //! Only a buffer's current bytes are allocated, so `maxByteLength` is
-//! bounded by what Node accepts on this host, and a resize past the
-//! per-buffer cap (`MAX_ARRAY_BUFFER_BYTE_LENGTH`) is a RangeError, as an
-//! allocation past it is.
+//! bounded by what Node accepts on this host, and a resize to more than the
+//! run could ever hold (`admit_buffer_length`) is a RangeError, as such an
+//! allocation is.
 
 use super::*;
 
@@ -180,7 +180,7 @@ impl InterpreterCore {
             // Both indices and their relative order have already been
             // validated. An abrupt prototype read wins over an allocation
             // failure, including a reservation beyond the host limit.
-            let byte_length = self.array_buffer_allocation_length(byte_length)?;
+            let byte_length = self.admit_buffer_length(byte_length)?;
             let max_byte_length = max_byte_length
                 .map(|max| {
                     usize::try_from(max)
@@ -390,13 +390,7 @@ impl InterpreterCore {
         new_len: usize,
         label: &Label,
     ) -> Result<(), InterpreterError> {
-        if new_len as u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "Array buffer allocation failed: byteLength {new_len} exceeds the per-buffer cap of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
-                ),
-            });
-        }
+        self.admit_buffer_length(new_len as u64)?;
         let object = self
             .heap
             .get(buffer.0 as usize)
@@ -748,13 +742,7 @@ impl InterpreterCore {
                     message: "Invalid array buffer length".to_string(),
                 });
             }
-            if new_len as u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH {
-                return Err(InterpreterError::RangeError {
-                    message: format!(
-                        "Array buffer allocation failed: byteLength {new_len} exceeds the per-buffer cap of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
-                    ),
-                });
-            }
+            self.admit_buffer_length(new_len as u64)?;
             let source_label = self
                 .stream_state_label(buffer)
                 .join(&self.binary_storage_label(buffer))

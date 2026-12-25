@@ -5230,7 +5230,7 @@ impl InterpreterCore {
             // Subtract before multiplying so saturation cannot undercount.
             result_len = (this_str.len() - 2).saturating_mul(count).saturating_add(2);
         }
-        if result_len > 10_000_000 {
+        if result_len > error_text::MAX_JS_STRING_LENGTH {
             return Err(InterpreterError::RangeError {
                 message: "Invalid string length".to_string(),
             });

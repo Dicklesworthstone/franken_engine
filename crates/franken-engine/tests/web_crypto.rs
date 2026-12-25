@@ -3772,7 +3772,7 @@ fn fatal_budget_memory_and_cancellation_from_algorithm_getters_are_not_rejection
             settings.cancellation_token = Some(token.clone());
             let getter = match kind {
                 "budget" => "while (true) {}",
-                "memory" => "new ArrayBuffer(8388608);",
+                "memory" => "const kept = []; while (true) kept.push(new ArrayBuffer(1048576));",
                 _ => "crypto.getRandomValues(new Uint8Array(1));",
             };
             let module = lower(&format!(

@@ -1122,8 +1122,12 @@ const MEMORY_ESTIMATE_WRITABLE_TERMINAL_BASE_BYTES: u64 = 192;
 /// Exact conservative charge for one node in the terminal-callback linked
 /// FIFO. Callback values, labels, and module provenance are charged separately.
 const MEMORY_ESTIMATE_WRITABLE_END_CALLBACK_BYTES: u64 = 160;
-/// BotGuard typed-array v1 per-buffer cap from bd-8enww.2.1.
-const MAX_ARRAY_BUFFER_BYTE_LENGTH: u64 = 8 * 1024 * 1024;
+/// The largest buffer of a run whose memory budget is larger still.
+const MAX_BUFFER_BYTES: u64 = 1 << 32;
+/// The largest input or output of one native operation that copies or reserves
+/// all of it at once: zlib on whole inputs, a decoded HTTP body, hashing,
+/// ciphers and derived keys.
+const MAX_WHOLE_TRANSFORM_BYTES: u64 = 8 * 1024 * 1024;
 const ZLIB_IO_CHUNK_BYTES: usize = 64 * 1024;
 /// Conservative upper bound for the two heap metadata records and their
 /// property strings published by one Buffer result. The exact allocator check
@@ -1138,7 +1142,7 @@ const ZLIB_WORK_UNIT_BYTES: u64 = 1024;
 /// Stateful hash/cipher objects retain at most this much guest-controlled
 /// material, and KDFs must prove their complete workspace below the global
 /// memory ceiling before starting expensive work (bd-2z157).
-const CRYPTO_MAX_INPUT_BYTES: usize = MAX_ARRAY_BUFFER_BYTE_LENGTH as usize;
+const CRYPTO_MAX_INPUT_BYTES: usize = MAX_WHOLE_TRANSFORM_BYTES as usize;
 const CRYPTO_STATE_BASE_BYTES: u64 = 192;
 const CRYPTO_WORK_UNIT_BYTES: u64 = 1024;
 /// One deterministic VM budget tick represents two scrypt ROMix block-mix

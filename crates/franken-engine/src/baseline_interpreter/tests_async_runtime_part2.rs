@@ -15435,7 +15435,7 @@ fn zlib_buffer_and_dictionary_backing_labels_reach_output_bd_fdqd4() {
 
 #[test]
 fn zlib_decompression_limit_refuses_without_heap_publication_bd_fdqd4() {
-    let oversized = vec![b'x'; MAX_ARRAY_BUFFER_BYTE_LENGTH as usize + 1];
+    let oversized = vec![b'x'; MAX_WHOLE_TRANSFORM_BYTES as usize + 1];
     let mut storage = vec![0u8; zlib_rs::compress_bound(oversized.len())];
     let compressed = {
         let (written, _) = zlib_rs::compress_slice(&mut storage, &oversized, Default::default());
@@ -15474,7 +15474,7 @@ fn zlib_codec_preflight_and_labeled_io_scheduling_are_atomic_bd_fdqd4() {
     core.config.max_total_memory_bytes = baseline
         // What the codec takes while it runs.
         .saturating_add(512 * 1024)
-        .saturating_add(MAX_ARRAY_BUFFER_BYTE_LENGTH.saturating_mul(2))
+        .saturating_add(MAX_WHOLE_TRANSFORM_BYTES.saturating_mul(2))
         .saturating_add(ZLIB_IO_CHUNK_BYTES as u64)
         .saturating_add(ZLIB_PUBLICATION_METADATA_BYTES)
         .saturating_sub(1);

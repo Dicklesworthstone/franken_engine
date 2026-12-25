@@ -115,9 +115,10 @@ fn repeat_negative_count_is_range_error_bd_8tsdh() {
 
 #[test]
 fn repeat_oversize_is_range_error_bd_8tsdh() {
-    // An oversize result fails closed with RangeError (previously TypeError): receiver
-    // length 2 * count 10_000_000 exceeds the result-size guard.
-    let out = eval(r#"let s = "ab"; s.repeat(10000000);"#);
+    // As in Node, a result longer than any string can be is a RangeError. One that a
+    // program can hold is made.
+    assert_eq!(eval(r#""ab".repeat(6000000).length;"#), "12000000");
+    let out = eval(r#"let s = "ab"; s.repeat(2 ** 29);"#);
     assert!(
         out.contains("RangeError: Invalid string length"),
         "oversize repeat should be a RangeError, got {out:?}"

@@ -24,7 +24,7 @@
 //! Expected lines are Node v22.2.0's output, captured programmatically.
 //!
 //! No-claim: `maxByteLength` above 2^45 is refused, as Node does on this
-//! host, and a resize past the 8 MiB per-buffer cap is a RangeError. A
+//! host, and a resize past the run's memory budget is a RangeError. A
 //! DataView constructor whose NewTarget's `prototype` getter resizes the
 //! buffer is not re-checked (ES2024 25.3.2.1 steps 11-14), and
 //! structuredClone does not preserve resizability.

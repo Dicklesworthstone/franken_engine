@@ -65,7 +65,7 @@ pub(super) const EXPORTS: [&str; 47] = [
 ];
 
 /// The largest output of one call, and so the largest useful window.
-const MAX_OUTPUT: usize = MAX_ARRAY_BUFFER_BYTE_LENGTH as usize;
+const MAX_OUTPUT: usize = MAX_WHOLE_TRANSFORM_BYTES as usize;
 /// Node's default and least `chunkSize`.
 const DEFAULT_CHUNK: usize = 16 * 1024;
 const LEAST_CHUNK: f64 = 64.0;
@@ -683,7 +683,7 @@ impl InterpreterCore {
     pub(super) fn zlib_output_limit_error(&self) -> InterpreterError {
         InterpreterError::RangeError {
             message: format!(
-                "zlib output exceeds the engine Buffer cap of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
+                "zlib output exceeds the engine limit of {MAX_OUTPUT} bytes for one call"
             ),
         }
     }

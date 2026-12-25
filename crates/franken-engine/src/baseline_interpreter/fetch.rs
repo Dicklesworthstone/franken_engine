@@ -1078,7 +1078,7 @@ impl InterpreterCore {
         // running. Codec workspaces have their own per-layer admission; in
         // particular strict Brotli's bounded 24-bit window is much larger
         // than the flate workspace.
-        let output_reserve = MAX_ARRAY_BUFFER_BYTE_LENGTH.saturating_mul(2);
+        let output_reserve = MAX_WHOLE_TRANSFORM_BYTES.saturating_mul(2);
         self.fetch_reserve(scratch, output_reserve)?;
         for coding in fetch_content_codings(headers).rev() {
             self.fetch_charge_bytes(bytes.len())?;
@@ -1087,7 +1087,7 @@ impl InterpreterCore {
             let decoded = brotli_codec::decode_http(
                 coding,
                 &bytes,
-                MAX_ARRAY_BUFFER_BYTE_LENGTH as usize,
+                MAX_WHOLE_TRANSFORM_BYTES as usize,
                 &mut |produced| {
                     self.fetch_charge_bytes(produced)
                         .map_err(ZlibOperationFailure::Resource)
@@ -1105,7 +1105,7 @@ impl InterpreterCore {
                 Err(ZlibOperationFailure::OutputLimit) => {
                     return Err(InterpreterError::InternalError {
                         details: format!(
-                            "Fetch decoded body exceeds the engine's bounded capacity of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
+                            "Fetch decoded body exceeds the engine's bounded capacity of {MAX_WHOLE_TRANSFORM_BYTES} bytes"
                         ),
                     });
                 }
@@ -2067,7 +2067,7 @@ mod tests {
             let objects = core.heap.len();
             let encoded = gzip_fixture(&[42; 4096]);
             let headers = vec![("content-encoding".into(), "gzip".into())];
-            let output_reserve = MAX_ARRAY_BUFFER_BYTE_LENGTH * 2;
+            let output_reserve = MAX_WHOLE_TRANSFORM_BYTES * 2;
             if memory_limited {
                 // Admit both output buffers, but refuse the codec workspace.
                 core.config.max_total_memory_bytes = core.estimated_memory_bytes()
@@ -2147,7 +2147,7 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(core.heap.len(), objects);
-        assert_eq!(scratch, MAX_ARRAY_BUFFER_BYTE_LENGTH * 2);
+        assert_eq!(scratch, MAX_WHOLE_TRANSFORM_BYTES * 2);
         assert_eq!(core.json_parse_temporary_bytes, 97 + scratch);
         core.json_release_temporary(scratch);
         core.json_release_temporary(97);

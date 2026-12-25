@@ -119,7 +119,7 @@ impl InterpreterCore {
             self.json_charge_work()?;
             let backing = self.buffer_backing(source)?;
             let maximum = backing.max_byte_length;
-            Self::structured_clone_transfer_length(backing.bytes.len())?;
+            self.admit_buffer_length(backing.bytes.len() as u64)?;
             state.reserve(self, CLONE_MEMO_ENTRY_BYTES)?;
             let target = self.alloc_array_buffer_object(0)?;
             self.mutate_heap(|heap| {
@@ -518,7 +518,9 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         self.json_charge_work()?;
         let length = self.buffer_backing(source)?.bytes.len();
-        Self::structured_clone_transfer_length(length)?;
+        // An empty shell must not bypass the admission that a sized allocation
+        // enforced, including native/replay-originated source buffers.
+        self.admit_buffer_length(length as u64)?;
         self.structured_clone_charge_transfer_work((length as u64).div_ceil(64))?;
         let label = self.binary_storage_label(source);
         state.label = state.label.join(&label);
@@ -548,19 +550,6 @@ impl InterpreterCore {
         }
         // All label admission still precedes every payload move.
         self.join_binary_storage_label(target, &label)
-    }
-
-    /// An empty shell must not bypass the per-buffer admission that a sized
-    /// allocation enforced, including native/replay-originated source buffers.
-    fn structured_clone_transfer_length(length: usize) -> Result<(), InterpreterError> {
-        if length as u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "Array buffer allocation failed: byteLength {length} exceeds the per-buffer cap of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
-                ),
-            });
-        }
-        Ok(())
     }
 
     /// Move the source allocation into its prepared destination. Called only
@@ -1276,15 +1265,16 @@ console.log(Array.from(new Uint8Array(copy.inner)).join(','), inner.byteLength, 
 
     #[test]
     fn empty_shells_do_not_bypass_the_per_buffer_limit() {
-        assert!(InterpreterCore::structured_clone_transfer_length(0).is_ok());
-        let maximum = usize::try_from(MAX_ARRAY_BUFFER_BYTE_LENGTH).unwrap();
-        assert!(InterpreterCore::structured_clone_transfer_length(maximum).is_ok());
-        if let Some(oversized) = maximum.checked_add(1) {
-            assert!(matches!(
-                InterpreterCore::structured_clone_transfer_length(oversized),
-                Err(InterpreterError::RangeError { .. })
-            ));
-        }
+        let mut core = runtime();
+        let source = core.alloc_array_buffer_object(4096).unwrap();
+        let mut state = state();
+        let target = core.alloc_array_buffer_object(0).unwrap();
+        core.config.max_total_memory_bytes = 4095;
+        assert!(matches!(
+            core.structured_clone_prepare_transfer(source, target, &mut state),
+            Err(InterpreterError::RangeError { .. })
+        ));
+        assert!(!core.buffer_backing(source).unwrap().detached);
     }
 
     #[test]

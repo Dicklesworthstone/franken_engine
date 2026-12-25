@@ -3658,31 +3658,20 @@ impl InterpreterCore {
         Ok(length)
     }
 
-    /// Host limits apply at CreateByteDataBlock, after the observable
-    /// options and newTarget.prototype reads, even on a 32-bit host.
-    pub(super) fn array_buffer_allocation_length(
-        &self,
-        length: u64,
-    ) -> Result<usize, InterpreterError> {
-        if length > MAX_ARRAY_BUFFER_BYTE_LENGTH {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "ArrayBuffer byteLength {length} exceeds per-buffer cap of {} bytes; total cap is {} bytes, committed bytes are {}",
-                    MAX_ARRAY_BUFFER_BYTE_LENGTH,
-                    self.config.max_total_memory_bytes,
-                    self.estimated_memory_bytes(),
-                ),
-            });
-        }
-
-        usize::try_from(length).map_err(|_| InterpreterError::RangeError {
-            message: format!(
-                "ArrayBuffer byteLength {length} exceeds host addressable size; per-buffer cap is {} bytes, total cap is {} bytes, committed bytes are {}",
-                MAX_ARRAY_BUFFER_BYTE_LENGTH,
-                self.config.max_total_memory_bytes,
-                self.estimated_memory_bytes(),
-            ),
-        })
+    /// Refuse a buffer that this run could never hold, with the error that Node
+    /// throws for one the host cannot. The program may catch it: nothing has
+    /// been allocated. A buffer that only does not fit beside what is live is
+    /// left to the allocation, where running out of memory ends the run.
+    ///
+    /// The limit applies at CreateByteDataBlock, after the observable options
+    /// and newTarget.prototype reads, even on a 32-bit host.
+    pub(super) fn admit_buffer_length(&self, length: u64) -> Result<usize, InterpreterError> {
+        usize::try_from(length)
+            .ok()
+            .filter(|_| length <= self.config.max_total_memory_bytes.min(MAX_BUFFER_BYTES))
+            .ok_or_else(|| InterpreterError::RangeError {
+                message: "Array buffer allocation failed".to_string(),
+            })
     }
 
     pub(super) fn typed_array_index_from_value(
@@ -3731,16 +3720,7 @@ impl InterpreterCore {
         kind: TypedArrayKind,
         length: usize,
     ) -> Result<usize, InterpreterError> {
-        length
-            .checked_mul(kind.element_size())
-            .filter(|byte_length| (*byte_length as u64) <= MAX_ARRAY_BUFFER_BYTE_LENGTH)
-            .ok_or_else(|| InterpreterError::RangeError {
-                message: format!(
-                    "{} length {length} exceeds per-buffer cap of {} bytes",
-                    kind.type_name(),
-                    MAX_ARRAY_BUFFER_BYTE_LENGTH,
-                ),
-            })
+        self.admit_buffer_length((length as u64).saturating_mul(kind.element_size() as u64))
     }
 
     pub(super) fn array_buffer_byte_length(
@@ -6898,21 +6878,12 @@ impl InterpreterCore {
                 message: format!("Buffer {argument} must be a finite non-negative number"),
             });
         }
-        let truncated = number.trunc();
-        if truncated > MAX_ARRAY_BUFFER_BYTE_LENGTH as f64 {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "Buffer {argument} {truncated} exceeds per-buffer cap of {} bytes",
-                    MAX_ARRAY_BUFFER_BYTE_LENGTH
-                ),
-            });
-        }
-        Ok(truncated as usize)
+        self.admit_buffer_length(number.trunc() as u64)
     }
 
     /// The size argument of `Buffer.alloc` and its variants. As in Node, a
     /// fraction is dropped and anything but a number from 0 to 2 ** 53 - 1 is
-    /// refused. A legal size above this engine's own limit is a RangeError too.
+    /// refused. A legal size that cannot be allocated is a RangeError too.
     fn required_buffer_size_arg(&mut self, args: RegRange) -> Result<usize, InterpreterError> {
         let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let number = match &value {
@@ -6924,12 +6895,7 @@ impl InterpreterCore {
             let wanted = format!(">= 0 && <= {MAX_SAFE_INTEGER}");
             return Err(self.buffer_number_out_of_range("size", &wanted, number));
         }
-        match self.buffer_numeric_length(&value, "size", false) {
-            Err(InterpreterError::RangeError { message }) => {
-                Err(self.throw_buffer_node_error("RangeError", "ERR_OUT_OF_RANGE", message))
-            }
-            length => length,
-        }
+        self.buffer_numeric_length(&value, "size", false)
     }
 
     /// Node's complaint about an argument that has to be a number.
@@ -7304,15 +7270,7 @@ impl InterpreterCore {
             let view = self.alloc_zeroed_buffer(0, 0)?;
             return self.buffer_from_result(view);
         }
-        let length = number.trunc();
-        if !length.is_finite() || length > MAX_ARRAY_BUFFER_BYTE_LENGTH as f64 {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "Buffer source length {length} exceeds per-buffer cap of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
-                ),
-            });
-        }
-        let length = length as usize;
+        let length = self.admit_buffer_length(number.trunc() as u64)?;
         let created = self.alloc_zeroed_buffer(length, 0)?;
         let target = self.typed_array_view_for_object(created)?.ok_or_else(|| {
             InterpreterError::InternalError {

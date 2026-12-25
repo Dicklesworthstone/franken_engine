@@ -3646,16 +3646,36 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn fs_path_argument(
+    /// The path that a file function is given: a string, the bytes of a
+    /// Buffer or a `file:` URL. The inner error is the program's mistake.
+    fn fs_path(
         &self,
         value: Option<&Value>,
-    ) -> Result<String, InterpreterError> {
+    ) -> Result<Result<String, fs_error::BadPath>, InterpreterError> {
+        let named_by_url = match value {
+            Some(Value::Object(id)) => self.url_objects.get(id),
+            _ => None,
+        };
+        if let Some(state) = named_by_url {
+            self.check_temporary_memory_budget(
+                Self::estimate_string_bytes(&state.href).saturating_mul(3),
+            )?;
+            return Ok(match Url::parse(&state.href) {
+                Ok(url) => fs_error::file_url_path(&url),
+                Err(_) => Err(fs_error::BadPath::Type),
+            });
+        }
         let path = match value {
             Some(Value::Str(text)) => {
                 self.check_temporary_memory_budget(u64::try_from(text.len()).unwrap_or(u64::MAX))?;
                 text.to_string()
             }
-            Some(value @ Value::Object(_)) => {
+            Some(value @ Value::Object(id))
+                if self
+                    .heap
+                    .get(id.0 as usize)
+                    .is_some_and(|object| object.typed_array.is_some()) =>
+            {
                 let view = self.buffer_like_view(value)?;
                 Self::reject_out_of_bounds_typed_array(&view, "filesystem path")?;
                 String::from_utf8(self.bytes_for_typed_array_view(&view)?).map_err(|_| {
@@ -3665,20 +3685,50 @@ impl InterpreterCore {
                     }
                 })?
             }
-            other => {
-                return Err(InterpreterError::TypeError {
-                    expected: "filesystem path of type string, Buffer or Uint8Array".to_string(),
-                    got: other.map_or("undefined", Value::type_name).to_string(),
-                });
-            }
+            _ => return Ok(Err(fs_error::BadPath::Type)),
         };
         if path.contains('\0') {
-            return Err(InterpreterError::TypeError {
-                expected: "filesystem path without NUL bytes".to_string(),
-                got: "path containing a NUL byte".to_string(),
-            });
+            return Ok(Err(fs_error::BadPath::Nul(path)));
         }
-        Ok(path)
+        Ok(Ok(path))
+    }
+
+    /// [`Self::fs_path`], with Node's error for a value that is none. `name`
+    /// is the name that Node's documentation gives the argument.
+    fn fs_path_argument(
+        &mut self,
+        value: Option<&Value>,
+        name: &str,
+    ) -> Result<String, InterpreterError> {
+        let bad = match self.fs_path(value)? {
+            Ok(path) => return Ok(path),
+            Err(bad) => bad,
+        };
+        let (code, message) = match bad {
+            fs_error::BadPath::Type => {
+                let received = self.node_received_description(value.unwrap_or(&Value::Undefined));
+                (
+                    "ERR_INVALID_ARG_TYPE",
+                    format!(
+                        "The \"{name}\" argument must be of type string or an instance of \
+                         Buffer or URL. Received {received}"
+                    ),
+                )
+            }
+            fs_error::BadPath::Nul(path) => {
+                let shown = self.inspect_with_depth(None, &Value::str(path), 0)?;
+                (
+                    "ERR_INVALID_ARG_VALUE",
+                    format!(
+                        "The argument '{name}' must be a string, Uint8Array, or URL without \
+                         null bytes. Received {shown}"
+                    ),
+                )
+            }
+            fs_error::BadPath::Url(code, message) => (code, message.to_string()),
+            fs_error::BadPath::Escape => return Err(self.throw_uri_malformed(None)),
+        };
+        Err(self.throw_buffer_node_error("TypeError", code, message))
     }
 
     pub(super) fn fs_value_argument(&self, value: &Value) -> String {
@@ -3988,10 +4038,11 @@ impl InterpreterCore {
                 format!("force={}", self.fs_option_is_true(args.get(1), "force")),
             ],
             FsOperation::Symlink | FsOperation::Rename => {
-                vec![self.fs_path_argument(args.get(1))?]
+                let [_, name] = fs_error::path_argument_names(operation);
+                vec![self.fs_path_argument(args.get(1), name)?]
             }
             FsOperation::CopyFile => vec![
-                self.fs_path_argument(args.get(1))?,
+                self.fs_path_argument(args.get(1), "dest")?,
                 format!("mode={}", self.fs_copy_mode_argument(args.get(2))?),
             ],
             FsOperation::Truncate => vec![self.fs_length_argument(args.get(1))?],
@@ -4409,10 +4460,13 @@ impl InterpreterCore {
             };
             return Ok(result);
         }
-        let args_label = self.join_arg_range_label(args)?;
+        let mut args_label = self.join_arg_range_label(args)?;
         let mut raw_args = Vec::with_capacity(args.count as usize);
         for offset in 0..args.count {
-            raw_args.push(self.read_reg(args.start + offset)?);
+            let value = self.read_reg(args.start + offset)?;
+            // A URL names its file by its own text.
+            args_label = args_label.join(&self.url_argument_state_label(&[Some(&value)]));
+            raw_args.push(value);
         }
         // New breadth operations carry an internal leading discriminator while
         // retaining the existing `fs:read` / `fs:write` capability tag. Keeping
@@ -4474,15 +4528,31 @@ impl InterpreterCore {
                 .first()
                 .map_or_else(String::new, |value| self.fs_value_argument(value))
         } else {
-            match self.fs_path_argument(logical_args.first()) {
-                Ok(path) => path,
-                // existsSync is the non-throwing predicate. Invalid paths
-                // return false without crossing the host boundary; resource
-                // and engine faults still propagate.
-                Err(InterpreterError::TypeError { .. }) if operation == FsOperation::Exists => {
-                    return Ok(Value::Bool(false));
+            // existsSync is the non-throwing predicate. Invalid paths return
+            // false without crossing the host boundary; resource and engine
+            // faults still propagate.
+            if operation == FsOperation::Exists {
+                match self.fs_path(logical_args.first()) {
+                    Ok(Ok(path)) if !path.is_empty() => {}
+                    Ok(_) | Err(InterpreterError::TypeError { .. }) => {
+                        return Ok(Value::Bool(false));
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
+            }
+            let [name, _] = fs_error::path_argument_names(operation);
+            match self.fs_path_argument(logical_args.first(), name) {
+                // Node resolves it against the working directory.
+                Ok(path) if path.is_empty() && operation == FsOperation::Realpath => {
+                    ".".to_string()
+                }
+                Ok(path) => path,
+                Err(error) => {
+                    if matches!(error, InterpreterError::UncaughtException { .. }) {
+                        self.join_pending_exception_label(&args_label)?;
+                    }
+                    return Err(error);
+                }
             }
         };
         let second_arg_value = logical_args.get(1).cloned();
@@ -4551,6 +4621,10 @@ impl InterpreterCore {
             FsOperation::Read | FsOperation::ReadFd => {
                 self.config.file_read_class.map(|class| class.label())
             }
+            // The answer tells which folders were there before.
+            FsOperation::Mkdir if operation_arguments.iter().any(|a| a == "recursive=true") => {
+                Some(Label::Internal)
+            }
             _ => None,
         };
         let filesystem_result_label =
@@ -4570,6 +4644,24 @@ impl InterpreterCore {
             }
             _ => None,
         };
+        // The system knows no file with an empty name. The host refuses one as
+        // an attempt to leave its folder, which would end the run.
+        let unnamed = failed_dest.as_deref() == Some("")
+            || (path.is_empty()
+                && !matches!(
+                    operation,
+                    FsOperation::Mkdtemp
+                        | FsOperation::ReadFd
+                        | FsOperation::WriteFd
+                        | FsOperation::Fsync
+                        | FsOperation::Fdatasync
+                        | FsOperation::Ftruncate
+                        | FsOperation::Fchmod
+                        | FsOperation::Futimes
+                        | FsOperation::CloseFd
+                        | FsOperation::CloseReadFd
+                        | FsOperation::Fstat
+                ));
         let effect = create_fs_effect(operation, path, operation_arguments, content);
         // A host boundary is also a cancellation checkpoint. Check before
         // replay/recording or provider entry, so revocation preserves exactly
@@ -4595,7 +4687,15 @@ impl InterpreterCore {
             None,
             self.host_effect_journal.clone(),
         );
-        let outcome = stack.handle_effect(effect.as_ref());
+        let outcome = if unnamed {
+            Err(EffectError::HandlerError {
+                handler: "filesystem".to_string(),
+                message: "empty path".to_string(),
+                code: Some("ENOENT".to_string()),
+            })
+        } else {
+            stack.handle_effect(effect.as_ref())
+        };
         // The provider and journal have already settled the irreversible effect
         // prefix. Cancellation is a host fault, not a catchable filesystem error
         // or a callback result; observe it before translating any outcome.

@@ -432,7 +432,9 @@ impl AgentSandboxManifest {
         .map_err(|error| AgentSandboxError::InvalidHostIoConfiguration {
             detail: error.to_string(),
         })?
-        .with_egress_policy(self.network_egress_policy()?);
+        .with_egress_policy(self.network_egress_policy()?)
+        // `__dirname` and `import.meta.url` give the program host paths.
+        .with_host_spelling();
         let provider: Arc<dyn HostIoProvider> = match self.host_io_budget {
             Some(budget) => {
                 Arc::new(provider.with_work_budget(HostIoWorkBudget::new(budget.limits()?)))

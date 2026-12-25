@@ -396,7 +396,7 @@ impl InterpreterCore {
             if !windows && !matches!(&hostname, Value::Str(host) if host.is_empty()) {
                 return Err(self.throw_legacy_url_type_error(
                     "ERR_INVALID_FILE_URL_HOST",
-                    "File URL host must be localhost or empty on this platform".to_string(),
+                    fs_error::FILE_URL_HOST_MESSAGE.to_string(),
                 ));
             }
             let pathname =

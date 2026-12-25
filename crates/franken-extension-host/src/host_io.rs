@@ -916,11 +916,29 @@ pub const SANDBOXED_HOST_IO_RANDOM_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 /// whole-operation deadline including DNS.
 pub const SANDBOXED_HOST_IO_NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `path` in its own spelling without its last `count` names.
+#[cfg(unix)]
+fn without_last_names(path: &str, mut count: usize) -> &str {
+    let mut rest = path;
+    while count > 0
+        && let Some((above, name)) = rest.rsplit_once('/')
+    {
+        rest = above;
+        count -= usize::from(!matches!(name, "" | "."));
+    }
+    while let Some(above) = rest.strip_suffix("/.") {
+        rest = above;
+    }
+    rest
+}
+
 #[cfg(unix)]
 #[derive(Debug)]
 struct MutationTarget {
     parent: OwnedFd,
     name: OsString,
+    /// How many names follow the first folder that had to be made for this.
+    below_first_made: Option<usize>,
 }
 
 /// Upper bound on symlink traversals during a descriptor-relative read
@@ -1087,6 +1105,8 @@ impl SandboxFdTable {
 #[derive(Debug, Clone)]
 pub struct SandboxedHostIo {
     root: PathBuf,
+    /// See [`Self::with_host_spelling`].
+    host_spelling: bool,
     /// Stable authority for every filesystem mutation. Holding this descriptor
     /// makes later root-path renames irrelevant to confinement.
     #[cfg(unix)]
@@ -1187,6 +1207,7 @@ impl SandboxedHostIo {
         let root = Self::create_canonical_root(&root)?;
         Ok(Self {
             root,
+            host_spelling: false,
             #[cfg(unix)]
             root_fd: std::sync::Arc::new(root_fd),
             max_bytes,
@@ -1237,6 +1258,30 @@ impl SandboxedHostIo {
         NetworkDeadline::new(timeout)?;
         self.network_timeout = timeout;
         Ok(self)
+    }
+
+    /// Also accept an absolute path below the root in the host's spelling, as
+    /// in `<root>/data/x.txt` for `/data/x.txt`. Guest code has that spelling
+    /// when its runtime names modules by their host path (`__dirname`,
+    /// `import.meta.url`). It selects the same files and nothing outside the
+    /// root. `realpath` answers such a path in the same spelling; every other
+    /// answer keeps the root private.
+    #[must_use]
+    pub fn with_host_spelling(mut self) -> Self {
+        self.host_spelling = true;
+        self
+    }
+
+    /// The part of `raw` below the root, when it is spelled as on the host.
+    fn below_host_root<'a>(&self, raw: &'a str) -> Option<&'a Path> {
+        self.host_spelling
+            .then(|| Path::new(raw).strip_prefix(&self.root).ok())
+            .flatten()
+    }
+
+    /// `raw` without the host's spelling of the root.
+    fn guest_path<'a>(&self, raw: &'a str) -> &'a Path {
+        self.below_host_root(raw).unwrap_or_else(|| Path::new(raw))
     }
 
     /// Configure the post-DNS destination IP egress policy (`[RC-C2]` / `g2vrp.9`).
@@ -1340,7 +1385,7 @@ impl SandboxedHostIo {
             });
         }
         let mut relative = PathBuf::new();
-        for component in Path::new(raw).components() {
+        for component in self.guest_path(raw).components() {
             match component {
                 Component::Normal(part) => relative.push(part),
                 Component::CurDir | Component::RootDir => {}
@@ -1389,6 +1434,20 @@ impl SandboxedHostIo {
             rendered.push_str(part);
         }
         Ok(rendered)
+    }
+
+    /// The host's spelling of a rendered guest path.
+    #[cfg(unix)]
+    fn render_host_path(&self, guest: &str) -> Result<String, HostIoError> {
+        let root = self.root.to_str().ok_or_else(|| HostIoError::Fs {
+            code: "EINVAL".to_string(),
+            detail: "the sandbox root is not UTF-8".to_string(),
+        })?;
+        Ok(match (root, guest) {
+            ("/", guest) => guest.to_string(),
+            (root, "/") => root.to_string(),
+            (root, guest) => format!("{root}{guest}"),
+        })
     }
 
     fn fs_error(action: &str, raw: &str, err: std::io::Error) -> HostIoError {
@@ -1448,7 +1507,8 @@ impl SandboxedHostIo {
     ) -> Result<ReadTarget, HostIoError> {
         control.check_host()?;
         self.confine(raw)?;
-        let work: std::collections::VecDeque<OsString> = Path::new(raw)
+        let work: std::collections::VecDeque<OsString> = self
+            .guest_path(raw)
             .components()
             .filter_map(|component| match component {
                 Component::Normal(part) => Some(part.to_owned()),
@@ -1683,7 +1743,8 @@ impl SandboxedHostIo {
     ) -> Result<MutationTarget, HostIoError> {
         control.check_host()?;
         self.confine(raw)?;
-        let normal: Vec<&OsStr> = Path::new(raw)
+        let normal: Vec<&OsStr> = self
+            .guest_path(raw)
             .components()
             .filter_map(|component| match component {
                 Component::Normal(part) => Some(part),
@@ -1701,7 +1762,8 @@ impl SandboxedHostIo {
             | rustix::fs::OFlags::DIRECTORY
             | rustix::fs::OFlags::NOFOLLOW
             | rustix::fs::OFlags::CLOEXEC;
-        for part in parents {
+        let mut below_first_made = None;
+        for (index, part) in parents.iter().enumerate() {
             control.check_host()?;
             let opened = match rustix::fs::openat(
                 &current,
@@ -1717,7 +1779,9 @@ impl SandboxedHostIo {
                         *part,
                         rustix::fs::Mode::from_raw_mode(0o777),
                     ) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            below_first_made.get_or_insert(parents.len() - index);
+                        }
                         // Another actor may have created the component. The
                         // no-follow open below is the authoritative check.
                         Err(err) if err == rustix::io::Errno::EXIST => {}
@@ -1743,6 +1807,7 @@ impl SandboxedHostIo {
         Ok(MutationTarget {
             parent: current,
             name: (*file_name).to_owned(),
+            below_first_made,
         })
     }
 
@@ -1830,19 +1895,20 @@ impl SandboxedHostIo {
     }
 
     #[cfg(unix)]
+    /// Whether it made the directory; a recursive call may find it there.
     fn mkdir_target(
         target: &MutationTarget,
         raw: &str,
         recursive: bool,
         control: &OperationControl,
-    ) -> Result<(), HostIoError> {
+    ) -> Result<bool, HostIoError> {
         control.check_host()?;
         match rustix::fs::mkdirat(
             &target.parent,
             &target.name,
             rustix::fs::Mode::from_raw_mode(0o777),
         ) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             Err(err) if recursive && err == rustix::io::Errno::EXIST => rustix::fs::openat(
                 &target.parent,
                 &target.name,
@@ -1852,7 +1918,7 @@ impl SandboxedHostIo {
                     | rustix::fs::OFlags::CLOEXEC,
                 rustix::fs::Mode::empty(),
             )
-            .map(|_| ())
+            .map(|_| false)
             // What is there is not a directory, so the name is taken.
             .map_err(|open_error| {
                 let error = match open_error {
@@ -2847,8 +2913,13 @@ impl SandboxedHostIo {
                 #[cfg(unix)]
                 {
                     let target = self.mutation_target(raw, recursive, control)?;
-                    Self::mkdir_target(&target, raw, recursive, control)?;
-                    FsMetaResult::Unit
+                    let made = Self::mkdir_target(&target, raw, recursive, control)?;
+                    match target.below_first_made.or(made.then_some(0)) {
+                        Some(below) if recursive => {
+                            FsMetaResult::String(without_last_names(raw, below).to_string())
+                        }
+                        _ => FsMetaResult::Unit,
+                    }
                 }
             }
             FsOperation::ReadDir => {
@@ -2976,7 +3047,7 @@ impl SandboxedHostIo {
                     code: "EINVAL".to_string(),
                     detail: "symlink requires a destination path".to_string(),
                 })?;
-                if Path::new(raw).has_root() {
+                if Path::new(raw).has_root() && self.below_host_root(raw).is_none() {
                     // The kernel interprets a stored absolute symlink target in
                     // the host namespace. Until guest-absolute targets have a
                     // dedicated encoding, preserve the previous fail-closed
@@ -3335,7 +3406,11 @@ impl SandboxedHostIo {
                             guest_components, ..
                         } => guest_components,
                     };
-                    FsMetaResult::String(Self::render_guest_path(&guest_components)?)
+                    let guest = Self::render_guest_path(&guest_components)?;
+                    FsMetaResult::String(match self.below_host_root(raw) {
+                        Some(_) => self.render_host_path(&guest)?,
+                        None => guest,
+                    })
                 }
             }
             FsOperation::Mkdtemp => {

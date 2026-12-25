@@ -236,6 +236,102 @@ fn realpath_has_its_native_form() {
     );
 }
 
+/// A sandboxed program finds the files beside itself by `__dirname`,
+/// `require.resolve` and `import.meta.url`, which give host paths, while the
+/// file functions see its folder as `/`. The bad paths are from Node 26.15.1.
+#[test]
+fn a_sandboxed_program_opens_the_files_beside_itself_bd_tbnyw() {
+    let root = temp_dir("fe_beside");
+    std::fs::create_dir(root.join("data")).expect("folder");
+    std::fs::write(root.join("data/x.txt"), "hello").expect("file");
+    std::fs::write(root.join("lib.js"), "module.exports = 1;").expect("library");
+    let outside = temp_dir("fe_beside_outside");
+    std::fs::write(outside.join("y.txt"), "outside").expect("outside file");
+    let grants = [
+        "builtin",
+        "console",
+        "module_load",
+        "fs_read",
+        "fs_write",
+        "timer",
+    ];
+    let run = |name: &str, source: &str| {
+        let program = root.join(name);
+        std::fs::write(&program, source).expect("program");
+        let output = sandboxed(&program, &grants, serde_json::json!({"host_io_root": root}));
+        printed(&output, name)
+    };
+    let source = r#"
+const fs = require('fs'), path = require('path'), { pathToFileURL } = require('url');
+const beside = path.join(__dirname, 'data/x.txt');
+const url = pathToFileURL(beside);
+for (const file of ['data/x.txt', '/data/x.txt', beside, url]) {
+  console.log(fs.readFileSync(file, 'utf8'), fs.existsSync(file), fs.statSync(file).size);
+}
+console.log(fs.readFileSync(require.resolve('./lib.js'), 'utf8').length);
+console.log(fs.realpathSync(__filename) === __filename, fs.realpathSync('main.js'));
+const out = path.join(__dirname, 'out');
+console.log(fs.mkdirSync(path.join(out, 'in/ner'), { recursive: true }) === out);
+console.log(fs.mkdirSync(out, { recursive: true }));
+fs.rmSync(path.join(out, 'in'), { recursive: true });
+fs.writeFileSync(path.join(out, 'one.txt'), 'one');
+fs.copyFileSync(pathToFileURL(path.join(out, 'one.txt')), new URL('out/two.txt', pathToFileURL(__filename)));
+console.log(fs.readdirSync('/out').join(), fs.readdirSync('/').sort().join());
+const bad = (f) => { try { console.log(f()); } catch (e) { console.log(e.name, e.code, e.message); } };
+bad(() => fs.readFileSync(OUTSIDE));
+bad(() => fs.readFileSync());
+bad(() => fs.renameSync('a', {}));
+bad(() => fs.statSync(new URL('http://a/b')));
+bad(() => fs.statSync(new URL('file://a/b')));
+bad(() => fs.statSync(new URL('file:///a%2Fb')));
+bad(() => fs.statSync('a\0b'));
+bad(() => fs.statSync(''));
+bad(() => [undefined, null, 5, {}, '', 'a\0b', new URL('http://a/b')].map(fs.existsSync).join());
+fs.readFile(url, 'utf8', (error, text) => {
+  console.log('callback', error, text);
+  fs.promises.readFile(url, 'utf8').then((text) => {
+    console.log('promise', text);
+    fs.mkdir('later/on', { recursive: true }, (error, first) => console.log(error, first));
+  });
+});
+"#;
+    let outside_file = format!("{:?}", outside.join("y.txt"));
+    let expected = format!(
+        "hello true 5\nhello true 5\nhello true 5\nhello true 5\n19\ntrue /main.js\n\
+         true\nundefined\n\
+         one.txt,two.txt data,lib.js,main.js,out\n\
+         Error ENOENT ENOENT: no such file or directory, open '{}'\n\
+         TypeError ERR_INVALID_ARG_TYPE The \"path\" argument must be of type string or an \
+         instance of Buffer or URL. Received undefined\n\
+         TypeError ERR_INVALID_ARG_TYPE The \"newPath\" argument must be of type string or an \
+         instance of Buffer or URL. Received an instance of Object\n\
+         TypeError ERR_INVALID_URL_SCHEME The URL must be of scheme file\n\
+         TypeError ERR_INVALID_FILE_URL_HOST File URL host must be \"localhost\" or empty on linux\n\
+         TypeError ERR_INVALID_FILE_URL_PATH File URL path must not include encoded / characters\n\
+         TypeError ERR_INVALID_ARG_VALUE The argument 'path' must be a string, Uint8Array, or URL \
+         without null bytes. Received 'a\\x00b'\n\
+         Error ENOENT ENOENT: no such file or directory, stat ''\n\
+         false,false,false,false,false,false,false\n\
+         callback null hello\npromise hello\nnull later",
+        outside.join("y.txt").display()
+    );
+    assert_eq!(
+        run("main.js", &source.replace("OUTSIDE", &outside_file)),
+        expected
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("out/two.txt")).expect("written"),
+        "one"
+    );
+
+    let module = "import fs from 'node:fs';\n\
+        import { fileURLToPath } from 'node:url';\n\
+        const file = new URL('./data/x.txt', import.meta.url);\n\
+        console.log(fs.readFileSync(file, 'utf8'), fs.readFileSync(fileURLToPath(file), 'utf8'));\n\
+        console.log(fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url));";
+    assert_eq!(run("main.mjs", module), "hello hello\ntrue");
+}
+
 /// Express takes its `app` function for an emitter this way.
 #[test]
 fn a_function_with_the_methods_of_an_emitter_is_one() {

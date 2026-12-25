@@ -1729,6 +1729,109 @@ fn bd_p5bsj_virtual_absolute_paths_never_select_the_host_root() {
     ));
 }
 
+/// A runtime that names modules by their host path hands guest code that
+/// spelling. Only a provider that is told so accepts it.
+#[cfg(unix)]
+#[test]
+fn a_path_in_the_host_spelling_names_the_same_file_and_nothing_outside_bd_tbnyw() {
+    let scratch = ScratchDir::new();
+    let outside = ScratchDir::new();
+    let strict = SandboxedHostIo::with_root(&scratch.path).expect("provider");
+    let provider = strict.clone().with_host_spelling();
+    let root = provider.root().to_path_buf();
+    std::fs::create_dir_all(root.join("data")).expect("folder");
+    std::fs::write(root.join("data/x.txt"), b"inside").expect("file");
+    std::fs::write(outside.path.join("secret.txt"), b"outside").expect("outside file");
+    std::os::unix::fs::symlink(outside.path.join("secret.txt"), root.join("leak")).expect("link");
+    std::os::unix::fs::symlink("data", root.join("alias")).expect("link");
+    let host = |rest: &str| format!("{}{rest}", root.to_str().expect("scratch root is UTF-8"));
+    let read = |provider: &SandboxedHostIo, path: &str| {
+        let path = path.to_string();
+        provider.perform(&HostIoRequest::FsRead { path }, &[HostIoCapability::FsRead])
+    };
+    let bytes = |text: &[u8]| {
+        Ok(HostIoResponse::FsRead {
+            bytes: text.to_vec(),
+        })
+    };
+
+    for path in [
+        host("/data/x.txt"),
+        host("//data/./x.txt"),
+        host("/alias/x.txt"),
+    ] {
+        assert_eq!(read(&provider, &path), bytes(b"inside"), "{path}");
+        assert!(
+            matches!(read(&strict, &path), Err(HostIoError::Fs { ref code, .. }) if code == "ENOENT"),
+            "{path}"
+        );
+    }
+    assert_eq!(read(&provider, "/data/x.txt"), bytes(b"inside"));
+    for path in [
+        host("/../secret.txt"),
+        host("/data/../../secret.txt"),
+        host("/leak"),
+        "/leak".to_string(),
+    ] {
+        assert!(
+            matches!(
+                read(&provider, &path),
+                Err(HostIoError::SandboxViolation { .. })
+            ),
+            "{path}"
+        );
+    }
+    // Another folder of the host, and one whose name only begins the same.
+    let secret = outside.path.join("secret.txt");
+    for path in [secret.to_str().expect("UTF-8"), &host("-other/data/x.txt")] {
+        assert!(
+            matches!(read(&provider, path), Err(HostIoError::Fs { ref code, .. }) if code == "ENOENT"),
+            "{path}"
+        );
+    }
+
+    // realpath keeps the spelling of the question.
+    let resolved = |path: &str| sandboxed_realpath(&provider, path).expect("realpath");
+    assert_eq!(resolved(&host("/alias/x.txt")), host("/data/x.txt"));
+    assert_eq!(resolved(&host("")), host(""));
+    assert_eq!(resolved("/alias/x.txt"), "/data/x.txt");
+
+    // A written file lands where its name says, not in a copy of the host's
+    // folders below the root.
+    provider
+        .perform(
+            &HostIoRequest::FsWrite {
+                path: host("/data/out.txt"),
+                data: b"out".to_vec(),
+            },
+            &[HostIoCapability::FsWrite],
+        )
+        .expect("write");
+    assert_eq!(
+        std::fs::read(root.join("data/out.txt")).expect("written"),
+        b"out"
+    );
+    let link = |target: String| {
+        provider.perform(
+            &HostIoRequest::FsMeta {
+                operation: FsOperation::Symlink,
+                path: target,
+                arguments: vec![host("/data/link")],
+                data: Vec::new(),
+            },
+            &[HostIoCapability::FsWrite],
+        )
+    };
+    for target in [secret.to_str().expect("UTF-8").to_string(), host("/../x")] {
+        assert!(matches!(
+            link(target),
+            Err(HostIoError::SandboxViolation { .. })
+        ));
+    }
+    link(host("/data/x.txt")).expect("link inside");
+    assert_eq!(read(&provider, "/data/link"), bytes(b"inside"));
+}
+
 #[cfg(unix)]
 #[test]
 fn bd_p5bsj_realpath_rejects_non_utf8_canonical_components() {
@@ -1765,6 +1868,50 @@ fn bd_p5bsj_realpath_rejects_components_outside_the_guest_path_grammar() {
         Err(HostIoError::Fs { code, detail })
             if code == "EINVAL" && detail.contains("guest path grammar")
     ));
+}
+
+/// Rows and results as in Node 26.
+#[cfg(unix)]
+#[test]
+fn a_recursive_mkdir_names_the_first_directory_it_made() {
+    let scratch = ScratchDir::new();
+    let provider = SandboxedHostIo::with_root(&scratch.path).expect("provider");
+    let mkdir = |path: &str, recursive: bool| {
+        provider.perform(
+            &HostIoRequest::FsMeta {
+                operation: FsOperation::Mkdir,
+                path: path.to_string(),
+                arguments: vec![format!("recursive={recursive}")],
+                data: Vec::new(),
+            },
+            &[HostIoCapability::FsWrite],
+        )
+    };
+    for (path, first) in [
+        ("/q1/q2/q3", Some("/q1")),
+        ("/q1/q2/q3", None),
+        ("/q1/q2/q4/q5", Some("/q1/q2/q4")),
+        ("/q1/q6", Some("/q1/q6")),
+        ("/q1/q7/", Some("/q1/q7/")),
+        ("/q1//q8//q9", Some("/q1//q8/")),
+        ("/q1/./q10/./q11", Some("/q1/./q10")),
+        ("s1/s2", Some("s1")),
+    ] {
+        let result = first.map_or(FsMetaResult::Unit, |first| {
+            FsMetaResult::String(first.to_string())
+        });
+        assert_eq!(
+            mkdir(path, true),
+            Ok(HostIoResponse::FsMeta { result }),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        mkdir("/q1/q12", false),
+        Ok(HostIoResponse::FsMeta {
+            result: FsMetaResult::Unit
+        })
+    );
 }
 
 #[test]

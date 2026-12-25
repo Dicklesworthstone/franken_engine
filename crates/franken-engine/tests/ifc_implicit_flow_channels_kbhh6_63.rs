@@ -98,6 +98,21 @@ impl Observer {
                     is_symbolic_link: false,
                 }),
             }),
+            // What goes to a descriptor is not kept: those rows ask what the
+            // program is told about it.
+            HostIoRequest::FsMeta {
+                operation: FsOperation::Open,
+                ..
+            } => Ok(HostIoResponse::FsMeta {
+                result: FsMetaResult::Unsigned(3),
+            }),
+            HostIoRequest::FsMeta {
+                operation: FsOperation::WriteFd,
+                data,
+                ..
+            } => Ok(HostIoResponse::FsMeta {
+                result: FsMetaResult::Unsigned(data.len() as u64),
+            }),
             HostIoRequest::FsMeta { path, .. } if !path.ends_with("secret.txt") => {
                 Err(HostIoError::Fs {
                     code: "ENOENT".to_string(),
@@ -4701,6 +4716,47 @@ fn the_size_of_a_buffer_is_public_when_only_its_bytes_are_protected() {
     );
 }
 
+/// `ifc.file_read_class` protects what a file holds. Its size follows from
+/// that, its kind and its times do not.
+#[test]
+fn the_size_of_a_protected_file_is_protected() {
+    let texts = ["a", "aaaaaaaa"];
+    for size in [
+        "fs.statSync('secret.txt').size",
+        "fs.statSync('secret.txt', { bigint: true }).size",
+        "JSON.stringify(fs.statSync('secret.txt'))",
+        "Object.values(fs.statSync('secret.txt')).join()",
+        "Object.assign({}, fs.statSync('secret.txt')).size",
+        "'x'.repeat(fs.statSync('secret.txt').size)",
+    ] {
+        for sink in [Sink::File, Sink::Console] {
+            let body = format!("{COMMONJS} send('first'); send({size});");
+            let sent = |credential, text| run(&body, sink, credential, text, true).output;
+            // `Internal` data may go to both, so an unclassified file shows its size.
+            let [short, long] = texts.map(|text| sent(false, text));
+            assert!(
+                short.len() == 2 && short != long,
+                "{size} {sink:?}: {short:?} / {long:?}"
+            );
+            for text in texts {
+                assert_eq!(sent(true, text), short[..1], "{size} {sink:?}");
+            }
+        }
+    }
+    let later = "fs.stat('secret.txt', (e, s) => { send('first'); send(s.size); });";
+    let awaited = "fs.promises.stat('secret.txt').then((s) => { send('first'); send(s.size); });";
+    for body in [later, awaited] {
+        let body = format!("{COMMONJS} {body}");
+        let sent = |credential| run(&body, Sink::Console, credential, "abc", true).output;
+        assert_eq!(sent(false), ["first", "3"], "{body}");
+        assert_eq!(sent(true), ["first"], "{body}");
+    }
+    let shown = "const s = fs.statSync('secret.txt'); \
+                 if (s.isFile() && !s.isDirectory()) send('file ' + s.mtimeMs + ' ' + s.mode);";
+    let shown = run(shown, Sink::Console, true, "abc", true).output;
+    assert_eq!(shown, ["file 0 33188"]);
+}
+
 /// `Object.assign` returns its target whatever it copied there, and a step of
 /// a delegated native iterator reports what it walked on its result. What was
 /// copied, from where, and how many steps there are keep their labels.
@@ -5178,9 +5234,235 @@ fn what_chose_a_built_in_counts_when_it_runs_the_programs_code() {
     );
 }
 
-/// The console runs guest code itself: the print method of a value, its
-/// `toString` for `%s`, the getters of a table. It prints what that returns, so
-/// that is checked too.
+/// What a second person found (bd-3h36g). A built-in parent works on the
+/// arguments of a class that has no constructor of its own, a derived
+/// constructor fails by what it returns, and `replace` moves the position of the
+/// expression it was given.
+#[test]
+fn what_a_parent_a_return_or_a_replacement_shows_about_protected_data_is_confined() {
+    assert_still_sends(&[
+        "const t = String(S).replace(/a/g, 'b'); String(S).replaceAll(/c/g, '');",
+        "const r = /a/g; [S, S + 'b'].map((x) => x.replace(r, '')); if (r.lastIndex !== 0) throw 1;",
+        "class E extends Error { code = 'X'; } const e = new E('bad ' + S); if (e.code !== 'X') throw 1;",
+        "class E extends Error {} let seen; try { throw new E('bad ' + S); } catch (e) { seen = e; } if (!(seen instanceof E)) throw 1;",
+        "class M extends Map {} const m = new M([['a', S], ['b', 1]]); if (!(m instanceof M)) throw 1;",
+        "class L extends Array {} const l = new L(); l.push(S); if (l.length !== 1) throw 1;",
+        "class P extends Promise {} new P((done) => done(S));",
+        "const E = require('events'); class M extends E {} const m = new M(); let n = 0; m.on('x', () => { n = 1; }); m.emit('x', S); if (n !== 1) throw 1;",
+        "class C extends Object { constructor() { super(); this.s = S; } } if (Object.keys(new C()).length !== 1) throw 1;",
+        "class C extends Object { constructor() { super(); return { s: S }; } } if (Object.keys(new C()).length !== 1) throw 1;",
+    ]);
+    let copied = [
+        ("own expression, message", "send((() => { class M extends RegExp { } try { new M('(' + S); } catch (e) { return e.message; } })());"),
+        ("own expression, flags", "send((() => { class M extends RegExp { } try { new M('a', S); } catch (e) { return e.message; } })());"),
+        ("own expression, Reflect.construct", "send((() => { class M extends RegExp { } try { Reflect.construct(M, ['(' + S]); } catch (e) { return e.message; } })());"),
+        ("own expression, spread", "send((() => { class M extends RegExp { } try { new M(...['(' + S]); } catch (e) { return e.message; } })());"),
+        ("own expression, bound", "send((() => { class M extends RegExp { } try { new (M.bind(null, '(' + S))(); } catch (e) { return e.message; } })());"),
+        ("own expression, Proxy of the class", "send((() => { class M extends RegExp { } try { new (new Proxy(M, {}))('(' + S); } catch (e) { return e.message; } })());"),
+        ("own expression, grandchild", "send((() => { class K extends RegExp { } class M extends K { } try { new M('(' + S); } catch (e) { return e.message; } })());"),
+        ("own expression, parent a Proxy", "send((() => { class M extends new Proxy(RegExp, {}) { } try { new M('(' + S); } catch (e) { return e.message; } })());"),
+        ("own expression, new.target", "send((() => { class M extends RegExp { } try { Reflect.construct(M, ['(' + S], Array); } catch (e) { return e.message; } })());"),
+        ("own expression, from map", "send((() => { class M extends RegExp { } let t; ['(' + S].map((x) => { try { new M(x); } catch (e) { t = e.message; } }); return t; })());"),
+        ("own set, adder", "send((() => { let t = ''; class M extends Set { add(x) { t += x; return this; } } new M([S]); return t; })());"),
+        ("own set, adder, characters", "send((() => { let t = ''; class M extends Set { add(x) { t += x; return this; } } new M(S); return t; })());"),
+        ("own map, setter", "send((() => { let t = ''; class M extends Map { set(k, v) { t += v; return this; } } new M([[1, S]]); return t; })());"),
+        ("own list, map", "send((() => { class L extends Array { } const l = L.from([S]); return l[0]; })());"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("replace, which", "let f = 0; const r = [/a/g, /a/g]; r[0].lastIndex = 5; r[1].lastIndex = 5; 'x'.replace(r[b], ''); if (r[1].lastIndex === 0) f = 1; if (f) emit(i);"),
+        ("replace, unchanged", "let f = 0; const r = [/a/g, /a/g]; r[0].lastIndex = 5; r[1].lastIndex = 5; 'x'.replace(r[b], ''); if (r[1].lastIndex === 5) f = 1; if (f) emit(i);"),
+        ("replaceAll, which", "let f = 0; const r = [/a/g, /a/g]; r[0].lastIndex = 5; r[1].lastIndex = 5; 'x'.replaceAll(r[b], ''); if (r[1].lastIndex === 0) f = 1; if (f) emit(i);"),
+        ("replace, global or text", "let f = 0; const r = [/a/g, 'a']; r[0].lastIndex = 5; 'x'.replace(r[b], ''); if (r[0].lastIndex === 5) f = 1; if (f) emit(i);"),
+        ("replace, name of the method", "let f = 0; const r = /a/g; r.lastIndex = 5; 'x'[['replace', 'slice'][b]](r, ''); if (r.lastIndex === 5) f = 1; if (f) emit(i);"),
+        ("replace by symbol", "let f = 0; const r = [/a/g, /a/g]; r[1].lastIndex = 5; r[b][Symbol.replace]('x', ''); if (r[1].lastIndex === 0) f = 1; if (f) emit(i);"),
+        ("replace, called back", "let f = 0; const r = [/a/g, /a/g]; r[1].lastIndex = 5; [r[b]].forEach(''.replace, 'x'); if (r[1].lastIndex === 0) f = 1; if (f) emit(i);"),
+        ("replace, frozen", "let f = 0; const r = [/a/g, /a/g]; Object.freeze(r[1]); try { 'x'.replace(r[b], ''); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("lastIndex an object", "let f = 0; const r = [/a/g, /a/g]; const o = {}; r[1].lastIndex = o; 'x'.replace(r[b], ''); if (r[1].lastIndex === o) f = 1; if (f) emit(i);"),
+        ("derived returns a number", "let f = 0; class C extends Object { constructor() { super(); return [undefined, 1][b]; } } try { new C(); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("derived returns before super", "let f = 0; class C extends Object { constructor() { return [undefined, {}][b]; } } try { new C(); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("derived returns, Reflect.construct", "let f = 0; class C extends Object { constructor() { super(); return [undefined, 1][b]; } } try { Reflect.construct(C, []); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("derived returns, super of a child", "let f = 0; class K extends Object { constructor() { super(); return [undefined, 1][b]; } } class C extends K { constructor() { super(); } } try { new C(); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("derived returns, in finally", "let f = 0; class C extends Object { constructor() { super(); try { return [undefined, 1][b]; } finally { } } } try { new C(); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("derived returns, arrow", "let f = 0; class C extends Object { constructor() { const g = () => super(); g(); return [undefined, 1][b]; } } try { new C(); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("base returns a number", "let f = 0; class C { constructor() { this.v = 1; return [undefined, { v: 0 }][b]; } } if (!new C().v) f = 1; if (f) emit(i);"),
+        ("trap returns a number", "let f = 0; const P = new Proxy(class { }, { construct() { return [{}, 1][b]; } }); try { new P(); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("own expression fails", "let f = 0; class M extends RegExp { } try { new M(['a', '('][b]); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("own expression fails, Reflect.construct", "let f = 0; class M extends RegExp { } try { Reflect.construct(M, [['a', '('][b]]); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("own expression fails, spread", "let f = 0; class M extends RegExp { } try { new M(...[['a', '('][b]]); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("own expression fails, parent a Proxy", "let f = 0; class M extends new Proxy(RegExp, {}) { } try { new M(['a', '('][b]); } catch (e) { f = 1; } if (f) emit(i);"),
+        ("own map, set", "let f = 0; class M extends Map { set() { f = 1; return this; } } new M([[], [[1, 1]]][b]); if (f) emit(i);"),
+        ("own set, iterable", "let f = 0; class M extends Set { } new M([[], { [Symbol.iterator]() { f = 1; return [][Symbol.iterator](); } }][b]); if (f) emit(i);"),
+        ("own set, drained", "let f = 0; class M extends Set { } const t = [[1].values(), [1].values()]; new M(t[b]); if (t[1].next().done) f = 1; if (f) emit(i);"),
+        ("own map, text of a key", "let f = 0; class M extends Map { } const v = { toString() { f = 1; return 'a'; } }; new M([[v, 1]]); new (class extends RegExp { })([{ toString() { return 'a'; } }, v][b]); if (f) emit(i);"),
+        ("own class of another module", "let f = 0; const E = require('events'); class M extends E { } try { new M([{}, { captureRejections: 1 }][b]); } catch (e) { f = 1; } if (f) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// `querystring` converts what is no string, and reads one option. Both had lost
+/// their label: a list or an error with protected data in it left as text, and
+/// the limit as the number of pairs (bd-3h36g).
+#[test]
+fn what_querystring_reads_of_its_arguments_keeps_its_label() {
+    assert_still_sends(&[
+        "const Q = require('querystring'); const v = { s: S }; if (Q.stringify({ a: 1, b: 2 }, ['-'], { toString: () => '+' }) !== 'a+1-b+2') throw 1;",
+        "const Q = require('querystring'); const v = { s: S, maxKeys: 1 }; if (Object.keys(Q.parse('a&b', null, null, v)).length !== 1) throw 1;",
+        "const Q = require('querystring'); if (Q.escape(['a b']) !== 'a%20b' || Q.unescape(['%41', 1]) !== 'A,1') throw 1;",
+        "const Q = require('querystring'); const t = [Q.escape(S), Q.stringify({ a: S }), Q.stringify({ a: [S, 1] })];",
+    ]);
+    let copied = [
+        ("escape a list", "send(Q.escape([S]));"),
+        ("escape a Buffer", "send(Q.escape(Buffer.from(S)));"),
+        ("escape an error", "send(Q.escape(new Error(S)));"),
+        (
+            "escape, own toString",
+            "send(Q.escape({ toString: () => S }));",
+        ),
+        ("unescape a list", "send(Q.unescape([S, 'a']));"),
+        ("unescape an error", "send(Q.unescape(new Error(S)));"),
+        (
+            "stringify, separator",
+            "send(Q.stringify({ a: 1, b: 2 }, [S]));",
+        ),
+        (
+            "stringify, equals",
+            "send(Q.stringify({ a: 1 }, null, [S]));",
+        ),
+        (
+            "stringify, both",
+            "send(Q.stringify({ a: 1, b: 2 }, [S], ['=']));",
+        ),
+        (
+            "stringify, valueOf",
+            "send(Q.stringify({ a: 1, b: 2 }, { valueOf: () => S }));",
+        ),
+    ]
+    .map(|(name, body)| {
+        let query = "const Q = require('querystring');";
+        (name, format!("{COMMONJS} {query} {body}"))
+    });
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("maxKeys", "if (Object.keys(Q.parse('a&b&c', null, null, { maxKeys: b + 1 })).length === 2) emit(i);"),
+        ("maxKeys there or not", "if (Object.keys(Q.parse('a&b&c', null, null, [{}, { maxKeys: 1 }][b])).length === 1) emit(i);"),
+        ("maxKeys from a getter", "if (Object.keys(Q.parse('a&b&c', null, null, { get maxKeys() { return b + 1; } })).length === 2) emit(i);"),
+        ("getter of maxKeys", "let n = 0; Q.parse('a', null, null, [{ maxKeys: 1 }, { get maxKeys() { n = 1; return 1; } }][b]); if (n) emit(i);"),
+        ("separator splits or not", "if (Object.keys(Q.parse('a-b', [['+', '-'][b]])).length === 2) emit(i);"),
+        ("equals splits or not", "if (Q.parse('a-b', '&', [['+', '-'][b]]).a) emit(i);"),
+        ("toString of a separator", "let n = 0; Q.stringify({ a: 1, b: 2 }, [{ toString: () => '-' }, { toString() { n = 1; return '-'; } }][b]); if (n) emit(i);"),
+        ("separator a symbol or not", "let n = 0; try { Q.stringify({ a: 1, b: 2 }, [Symbol('x'), '-'][b]); } catch (e) { n = 1; } if (!n) emit(i);"),
+        ("escape a symbol or not", "let n = 0; try { Q.escape([Symbol('x'), 'a'][b]); } catch (e) { n = 1; } if (!n) emit(i);"),
+        ("toString of what is escaped", "let n = 0; Q.escape([{ toString: () => 'a' }, { toString() { n = 1; return 'a'; } }][b]); if (n) emit(i);"),
+        ("toString of what is unescaped", "let n = 0; Q.unescape([{ toString: () => 'a' }, { toString() { n = 1; return 'a'; } }][b]); if (n) emit(i);"),
+    ]
+    .map(|(name, body)| {
+        let query = "const Q = require('querystring');";
+        (name, format!("{COMMONJS} {query} {body}"))
+    });
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// So do other built-ins that take text and are given something else, and those
+/// that read an option: what they answer keeps the label of what is in it.
+#[test]
+fn what_a_built_in_converts_by_itself_keeps_its_label() {
+    const LOADED: &str =
+        "const P = require('path'); const T = require('tls'); const e = new Error('x'); let n = 0;";
+    let harmless = [
+        "const v = [S]; if (P.format({ dir: ['a'], base: { toString: () => 'b' } }) !== 'a/b') throw 1;",
+        "const v = { s: S }; if (P.format({ dir: 'a', base: ['b'] }) !== 'a/b') throw 1;",
+        "if ('b'.localeCompare(['c']) !== -1) throw 1;",
+        "if (Buffer.from('a').toString(['hex']) !== '61') throw 1;",
+        "if (T.checkServerIdentity(['a.b'], { subject: { CN: 'a.b' } }) !== undefined) throw 1;",
+        "const t = 'b'.localeCompare(S);",
+        "e.message = S; structuredClone(e);",
+        "const d = fs.openSync('a', 'w'); if (fs.writeSync(d, Buffer.from('ab'), { offset: 1 }) !== 1) throw 1;",
+        "const d = fs.openSync('a', 'w'); if (fs.writeSync(d, Buffer.from('ab')) !== 2) throw 1; const o = { offset: S };",
+    ]
+    .map(|row| format!("{LOADED} {row}"));
+    assert_still_sends(&harmless.each_ref().map(String::as_str));
+    let copied = [
+        ("format, dir", "send(P.format({ dir: [S], base: 'b' }));"),
+        ("format, root", "send(P.format({ root: [S], base: 'b' }));"),
+        ("format, base", "send(P.format({ dir: 'a', base: [S] }));"),
+        ("format, name", "send(P.format({ name: { toString: () => S } }));"),
+        ("format, ext", "send(P.format({ name: 'a', ext: [[S]] }));"),
+        ("format, getter", "send(P.format({ get base() { return S; } }));"),
+        ("format, inherited", "send(P.format(Object.create({ base: S })));"),
+        ("format, win32", "send(P.win32.format({ dir: [S], base: 'b' }));"),
+        ("format, thrown", "try { P.format({ get base() { throw [S]; } }); } catch (x) { send(x); }"),
+        ("encoding", "try { Buffer.from('a').toString([S]); } catch (x) { send(x.message); }"),
+        ("encoding, nested", "try { Buffer.from('a').toString([[S]]); } catch (x) { send(x.message); }"),
+        ("identity, host", "send(T.checkServerIdentity([S], { subject: { CN: 'a' } }).message);"),
+        ("identity, host nested", "send(T.checkServerIdentity([[S]], { subject: { CN: 'a' } }).message);"),
+        ("clone, message", "e.message = [S]; send(structuredClone(e).message);"),
+        ("clone, message nested", "e.message = [[S]]; send(structuredClone(e).message);"),
+        ("clone, own toString", "e.message = { toString: () => S }; send(structuredClone(e).message);"),
+        ("clone of a clone", "e.message = [S]; send(structuredClone(structuredClone(e)).message);"),
+        ("clone, printed", "e.message = [S]; send(String(structuredClone(e)));"),
+        ("adder", "class M extends Map {} M.prototype.set = S; try { new M([[1, 2]]); } catch (x) { send(x.message); }"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {LOADED} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("format, there or not", "if (P.format([{ base: 'a' }, { dir: 'd', base: 'a' }][b]).length > 1) emit(i);"),
+        ("format, false or not", "if (P.format({ root: ['', '/'][b], base: 'a' }).length > 1) emit(i);"),
+        ("format, getter ran", "P.format([{ base: 'a' }, { get base() { n = 1; return 'a'; } }][b]); if (n) emit(i);"),
+        ("format, name converted", "P.format({ base: ['x', ''][b], name: { toString() { n = 1; return 'a'; } } }); if (n) emit(i);"),
+        ("localeCompare, list", "if ('b'.localeCompare([['a', 'c'][b]]) < 0) emit(i);"),
+        ("localeCompare, toString", "if ('b'.localeCompare({ toString: () => ['a', 'c'][b] }) < 0) emit(i);"),
+        ("localeCompare, toString ran", "'b'.localeCompare([{ toString: () => 'a' }, { toString() { n = 1; return 'a'; } }][b]); if (n) emit(i);"),
+        ("encoding", "if (Buffer.from('ab').toString([['utf8', 'hex'][b]]).length === 4) emit(i);"),
+        ("encoding known or not", "try { Buffer.from('ab').toString([['none', 'hex'][b]]); } catch (x) { n = 1; } if (!n) emit(i);"),
+        ("indexOf, encoding", "if (Buffer.from('xab').indexOf('6162', 0, [['utf8', 'hex'][b]]) === 1) emit(i);"),
+        ("includes, encoding", "if (Buffer.from('xab').includes('6162', 0, [['utf8', 'hex'][b]])) emit(i);"),
+        ("identity, name", "if (!T.checkServerIdentity('a.b', { subject: { CN: ['a.c', 'a.b'][b] } })) emit(i);"),
+        ("identity, name a list", "if (!T.checkServerIdentity('a.b', { subject: { CN: [['a.c', 'a.b'][b]] } })) emit(i);"),
+        ("identity, other names", "if (!T.checkServerIdentity('a.b', { subject: {}, subjectaltname: ['DNS:a.c', 'DNS:a.b'][b] })) emit(i);"),
+        ("identity, subject", "if (!T.checkServerIdentity('a.b', { subject: [{}, { CN: 'a.b' }][b] })) emit(i);"),
+        ("clone, message", "e.message = [['a', 'ab'][b]]; if (structuredClone(e).message.length === 2) emit(i);"),
+        ("write, offset", "const d = fs.openSync('a', 'w'); if (fs.writeSync(d, Buffer.from('ab'), { offset: b }) === 1) emit(i);"),
+        ("write, length", "const d = fs.openSync('a', 'w'); if (fs.writeSync(d, Buffer.from('ab'), { length: b + 1 }) === 2) emit(i);"),
+        ("write, options there or not", "const d = fs.openSync('a', 'w'); if (fs.writeSync(d, Buffer.from('ab'), [{}, { offset: 1 }][b]) === 1) emit(i);"),
+        ("scrypt, cost", "const C = require('crypto'); if (C.scryptSync('a', 'b', 4, { N: [2, 4][b] }).equals(C.scryptSync('a', 'b', 4, { N: 4 }))) emit(i);"),
+        ("scrypt, block size", "const C = require('crypto'); if (C.scryptSync('a', 'b', 4, { N: 2, blockSize: b + 1 }).equals(C.scryptSync('a', 'b', 4, { N: 2, r: 2 }))) emit(i);"),
+        ("scrypt, told later", "const C = require('crypto'); const k = C.scryptSync('a', 'b', 4, { N: 2, p: 2 }); C.scrypt('a', 'b', 4, { N: 2, p: b + 1 }, (x, y) => { if (y.equals(k)) emit(i); });"),
+        ("write, told later", "const d = fs.openSync('a', 'w'); fs.write(d, Buffer.from('ab'), { offset: b }, (x, m) => { if (m === 1) emit(i); });"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {LOADED} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
+/// An emitter answers about its listeners by reading its own state. Protected
+/// data elsewhere in the emitter does not count, and what chose the emitter, the
+/// event or the listener does.
 #[test]
 fn what_an_emitter_says_about_its_listeners_carries_only_their_labels() {
     const EMITTERS: &str = "const E = require('events'); const e = new E(), f = new E(); let n = 0; const count = () => { n += 1; };";
@@ -5223,6 +5505,9 @@ fn what_an_emitter_says_about_its_listeners_carries_only_their_labels() {
     );
 }
 
+/// The console runs guest code itself: the print method of a value, its
+/// `toString` for `%s`, the getters of a table. It prints what that returns, so
+/// that is checked too.
 #[test]
 fn what_a_console_method_reads_itself_is_checked() {
     let rows = [

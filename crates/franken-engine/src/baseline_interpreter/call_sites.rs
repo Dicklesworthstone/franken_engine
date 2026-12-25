@@ -329,9 +329,16 @@ impl InterpreterCore {
         };
         let name = read("name").unwrap_or_else(|| JsString::from("Error"));
         let message = read("message").unwrap_or_else(|| JsString::from(""));
-        let label = self
+        let mut label = self
             .runtime_property_label(error, &"name".into())
             .join(&self.runtime_property_label(error, &"message".into()));
+        for key in ["name", "message"] {
+            if let Some(value) = self.chain_data_property(error, key)
+                && let Some(contents) = self.dynamic_argument_label_ref(value)
+            {
+                label = label.join(contents);
+            }
+        }
         let line = if name.is_empty() {
             message
         } else if message.is_empty() {

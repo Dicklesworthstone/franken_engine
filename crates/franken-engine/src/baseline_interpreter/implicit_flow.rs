@@ -1141,6 +1141,8 @@ enum Running<'a> {
     Guest,
     Builtin(BuiltinFunction),
     HostCall(&'a str),
+    /// A built-in constructor for a class that has none of its own.
+    NativeParent,
     Operator(&'a Ir3Instruction),
     Unknown,
 }
@@ -1970,7 +1972,7 @@ impl InterpreterCore {
         // the labelled values next to it. Builtins and conversions look inside.
         let looks_inside = match self.running(module)? {
             Running::Guest | Running::Unknown => false,
-            Running::Builtin(_) | Running::HostCall(_) => true,
+            Running::Builtin(_) | Running::HostCall(_) | Running::NativeParent => true,
             Running::Operator(instruction) => self.operator_looks_inside(instruction)?,
         };
         self.raise_for_operands(module, looks_inside)
@@ -2034,8 +2036,9 @@ impl InterpreterCore {
                     _ => true,
                 }
             }
-            Running::Builtin(_) => !self.is_direct_argument(module, entered)?,
-            Running::HostCall(_) => !self.is_direct_argument(module, entered)?,
+            Running::Builtin(_) | Running::HostCall(_) | Running::NativeParent => {
+                !self.is_direct_argument(module, entered)?
+            }
             Running::Operator(instruction) => self.operator_enters_inside(instruction)?,
         };
         if !steps && !derives {
@@ -2206,7 +2209,7 @@ impl InterpreterCore {
                 Running::Builtin(builtin) => !builtin_keeps_callback_result(&builtin),
                 Running::HostCall(tag) => !hostcall_keeps_callback_result(tag),
                 Running::Operator(instruction) => operator_decides_on_callback(instruction),
-                Running::Unknown => true,
+                Running::NativeParent | Running::Unknown => true,
             };
         if decides || self.may_settle_later(value) {
             self.raise_run_label(label)?;
@@ -2528,7 +2531,39 @@ impl InterpreterCore {
                 forwarded(target)?
             }
             (Value::BuiltinFunction(builtin), ..) => Running::Builtin(builtin),
+            (constructor, _, None) if self.leaves_construction(module, constructor.clone())? => {
+                Running::NativeParent
+            }
             _ => Running::Guest,
         })
+    }
+
+    /// Whether constructing a class runs a built-in at once: neither the class
+    /// nor any parent before the built-in has a constructor (bd-3h36g).
+    fn leaves_construction(
+        &self,
+        module: &Ir3Module,
+        mut constructor: Value,
+    ) -> Result<bool, InterpreterError> {
+        for _ in 0..=self.config.max_call_depth {
+            let owner = self.foreign_closure_module(&constructor, module)?;
+            let owners = self.prototype_owner_ids(owner.as_deref().unwrap_or(module));
+            let key = match &constructor {
+                Value::Function(index) => (owners.function, *index),
+                Value::Closure(id) => (owners.closure, *id),
+                Value::BuiltinFunction(_) | Value::Str(_) => return Ok(true),
+                _ => return Ok(false),
+            };
+            let Some(prototype) = self.function_prototypes.get(&key) else {
+                return Ok(false);
+            };
+            let (_, has_none, parent, _) =
+                self.derived_constructor_metadata_of_prototype(*prototype)?;
+            if !has_none {
+                return Ok(false);
+            }
+            constructor = parent;
+        }
+        Ok(false)
     }
 }

@@ -4185,7 +4185,7 @@ impl InterpreterCore {
             }
             "string_code_point_at_impl" => Self::string_code_point_at_impl,
             "string_locale_compare_impl" => {
-                |core, _, value, args| core.string_locale_compare_impl(value, args)
+                |core, module, value, args| core.string_locale_compare_impl(module, value, args)
             }
             "string_normalize_impl" => Self::string_normalize_impl,
             "string_split_impl" => Self::string_split_impl,
@@ -4513,13 +4513,12 @@ impl InterpreterCore {
 
     pub(super) fn string_locale_compare_impl(
         &mut self,
+        module: &Ir3Module,
         this_str: &JsString,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let that_string = match self.builtin_arg(args, 0)? {
-            Some(value) => self.value_to_string(&value),
-            None => "undefined".to_string(),
-        };
+        let that_string = self.arg_or_undefined(args, 0)?;
+        let that_string = self.text_of(Some(module), that_string)?.to_string();
         let options = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
         let options = self.collation_options(&options)?;
         let ordering =
@@ -6297,6 +6296,14 @@ impl InterpreterCore {
                 if flags.contains('g')
                     && let Some(regexp_id) = regexp_id
                 {
+                    // Which expression this is shows only if it moves.
+                    let key = RuntimePropertyKey::String(JsString::from("lastIndex"));
+                    let at_start = self.heap.get(regexp_id.0 as usize).is_some_and(|regexp| {
+                        regexp.own_runtime_property_value(&key) == Some(Value::Int(0))
+                    });
+                    if !at_start {
+                        self.raise_for_kept_state(module, &label)?;
+                    }
                     self.set_regexp_last_index(regexp_id, 0)?;
                 }
                 self.regexp_all_captures(

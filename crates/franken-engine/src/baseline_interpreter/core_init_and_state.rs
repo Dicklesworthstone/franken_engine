@@ -4231,6 +4231,12 @@ impl InterpreterCore {
                 Value::Int(i64::try_from(metadata.size).unwrap_or(i64::MAX))
             },
         )?;
+        // It follows from what the file holds, unlike the rest here.
+        if let Some(class) = self.config.file_read_class {
+            let size = RuntimePropertyKey::String(JsString::from("size"));
+            let label = class.label().join(&Label::Internal);
+            self.set_own_runtime_property_label(object_id, &size, &label)?;
+        }
         self.set_object_property(
             object_id,
             "mode".to_string(),
@@ -4463,11 +4469,29 @@ impl InterpreterCore {
         }
         let mut args_label = self.join_arg_range_label(args)?;
         let mut raw_args = Vec::with_capacity(args.count as usize);
+        // What an option or a path holds decides what is answered. The bytes
+        // that are written, or that a read replaces, do not.
+        let mut chosen_by = Label::Public;
         for offset in 0..args.count {
             let value = self.read_reg(args.start + offset)?;
             // A URL names its file by its own text.
             args_label = args_label.join(&self.url_argument_state_label(&[Some(&value)]));
+            let is_path = match raw_args.first() {
+                None => true,
+                Some(Value::Str(first)) => offset == 1 && first.strip_prefix("\0fsop:").is_some(),
+                Some(_) => false,
+            };
+            if let Value::Object(id) = &value
+                && (is_path || self.binary_storage_label_ref(*id).is_none())
+                && let Some(contents) = self.dynamic_argument_label_ref(&value)
+            {
+                chosen_by = chosen_by.join(contents);
+            }
             raw_args.push(value);
+        }
+        if chosen_by != Label::Public {
+            args_label = args_label.join(&chosen_by);
+            self.join_into_pending_hostcall_result_label(Some(chosen_by))?;
         }
         // New breadth operations carry an internal leading discriminator while
         // retaining the existing `fs:read` / `fs:write` capability tag. Keeping
@@ -7663,24 +7687,40 @@ impl InterpreterCore {
         h_first_lower.starts_with(&prefix_lower) && h_first_lower.ends_with(&suffix_lower)
     }
 
+    /// `object[key]` as text; `None` if there is nothing.
+    fn text_option_of(
+        &mut self,
+        module: Option<&Ir3Module>,
+        object: &Value,
+        key: &str,
+    ) -> Result<Option<String>, InterpreterError> {
+        let Value::Object(object) = object else {
+            return Ok(None);
+        };
+        match self.option_of(module, *object, key)? {
+            Value::Undefined => Ok(None),
+            value => Ok(Some(self.text_of(module, value)?.to_string())),
+        }
+    }
+
     pub(super) fn tls_check_server_identity(
         &mut self,
+        module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         use std::net::IpAddr;
 
-        let host = self
-            .builtin_arg(args, 0)?
-            .map(|value| self.value_to_string(&value))
-            .unwrap_or_default();
+        let host = match self.builtin_arg(args, 0)? {
+            Some(host) => self.text_of(module, host)?.to_string(),
+            None => String::new(),
+        };
         let certificate = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-        let subject_alt_name = self
-            .fs_object_property(&certificate, "subjectaltname")
-            .map(|value| self.value_to_string(&value));
-        let common_name = self
-            .fs_object_property(&certificate, "subject")
-            .and_then(|subject| self.fs_object_property(&subject, "CN"))
-            .map(|value| self.value_to_string(&value));
+        let subject_alt_name = self.text_option_of(module, &certificate, "subjectaltname")?;
+        let subject = match &certificate {
+            Value::Object(certificate) => self.option_of(module, *certificate, "subject")?,
+            _ => Value::Undefined,
+        };
+        let common_name = self.text_option_of(module, &subject, "CN")?;
         let host_ip = host.parse::<IpAddr>().ok();
         let alt_matches = subject_alt_name.as_deref().is_some_and(|names| {
             names.split(',').any(|entry| {

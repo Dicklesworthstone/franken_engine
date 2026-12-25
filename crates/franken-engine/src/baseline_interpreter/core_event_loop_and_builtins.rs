@@ -6188,6 +6188,7 @@ impl InterpreterCore {
     /// storage provenance.
     pub(super) fn buffer_object_hostcall(
         &mut self,
+        module: Option<&Ir3Module>,
         capability: &str,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
@@ -6244,7 +6245,7 @@ impl InterpreterCore {
         let type_error_prototype_existed = self.builtin_prototypes.contains_key("TypeError");
         let range_error_prototype_existed = self.builtin_prototypes.contains_key("RangeError");
         let outcome = match capability {
-            "builtin:BufferObjectToString" => self.buffer_to_string(receiver, method_args),
+            "builtin:BufferObjectToString" => self.buffer_to_string(module, receiver, method_args),
             "builtin:BufferObjectReadUInt32LE" => {
                 self.buffer_read_integer(receiver, method_args, BufferIntegerKind::UInt32, true)
             }
@@ -6267,7 +6268,7 @@ impl InterpreterCore {
                     }
                 };
                 if let Err(resource_error) =
-                    self.replace_pending_hostcall_result_label(Some(backing_label))
+                    self.join_into_pending_hostcall_result_label(Some(backing_label))
                 {
                     self.rollback_buffer_object_error_publication(
                         heap_checkpoint,
@@ -6321,7 +6322,7 @@ impl InterpreterCore {
                     }
                 };
                 if let Err(resource_error) =
-                    self.replace_pending_hostcall_result_label(Some(backing_label))
+                    self.join_into_pending_hostcall_result_label(Some(backing_label))
                 {
                     self.rollback_buffer_object_error_publication(
                         heap_checkpoint,
@@ -7726,10 +7727,11 @@ impl InterpreterCore {
 
     pub(super) fn buffer_to_string(
         &mut self,
+        module: Option<&Ir3Module>,
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let (_, view) = self.buffer_receiver_view(receiver, "toString")?;
+        let (_, view) = self.buffer_receiver_view(receiver.clone(), "toString")?;
         let start = self.buffer_clamped_bound_arg(args, 1, view.length, 0)?;
         let end = self.buffer_clamped_bound_arg(args, 2, view.length, view.length)?;
         if start >= end {
@@ -7737,10 +7739,14 @@ impl InterpreterCore {
         }
         let encoding = match self.builtin_arg(args, 0)? {
             None | Some(Value::Undefined) => "utf8".to_string(),
-            Some(value) => self.value_to_string(&value).to_ascii_lowercase(),
+            Some(value) => self.text_of(module, value)?.to_string(),
         };
+        // Converting the encoding may have resized or detached the buffer.
+        let (_, view) = self.buffer_receiver_view(receiver, "toString")?;
         let bytes = self.typed_array_view_bytes(&view)?;
-        let text = match self.encode_buffer_bytes(&bytes[start..end], &encoding) {
+        let end = end.min(bytes.len());
+        let known = encoding.to_ascii_lowercase();
+        let text = match self.encode_buffer_bytes(&bytes[start.min(end)..end], &known) {
             Ok(text) => text,
             Err(InterpreterError::TypeError { .. }) => {
                 return Err(self.throw_buffer_node_error(
@@ -8028,6 +8034,7 @@ impl InterpreterCore {
     /// units. Node takes a string, a byte (`value >>> 0`) or a Uint8Array.
     fn buffer_search_needle(
         &mut self,
+        module: &Ir3Module,
         value: Value,
         encoding: Option<Value>,
     ) -> Result<(Vec<u8>, bool), InterpreterError> {
@@ -8036,8 +8043,8 @@ impl InterpreterCore {
                 let encoding = match encoding {
                     None | Some(Value::Undefined) => "utf8".to_string(),
                     Some(encoding) => {
-                        let name = self.value_to_string(&encoding);
-                        self.known_buffer_encoding(name)?
+                        let name = self.text_of(Some(module), encoding)?;
+                        self.known_buffer_encoding(name.to_string())?
                     }
                 };
                 let units = matches!(encoding.as_str(), "ucs2" | "ucs-2" | "utf16le" | "utf-16le");
@@ -8161,8 +8168,8 @@ impl InterpreterCore {
             (offset, self.builtin_arg(args, 2)?)
         };
         let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let (needle, units) = self.buffer_search_needle(value, encoding)?;
-        // Converting the offset may have resized or detached the buffer.
+        let (needle, units) = self.buffer_search_needle(module, value, encoding)?;
+        // The conversions may have resized or detached the buffer.
         let (_, view) = self.typed_array_receiver_view(Value::Object(target_id), method)?;
         // Node drops the odd last byte before it looks for UTF-16 units, and
         // an odd offset starts in the unit that holds it.

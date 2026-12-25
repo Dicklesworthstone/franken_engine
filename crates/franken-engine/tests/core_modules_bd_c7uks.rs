@@ -110,6 +110,13 @@ fn emitter_errors_and_limits_are_those_of_node() {
     matches_node("event_errors");
 }
 
+/// What a built-in converts by itself: the parts of `path.format`, the text of
+/// `localeCompare`, encodings, certificates, the message of a cloned error.
+#[test]
+fn built_ins_convert_what_is_no_text() {
+    matches_node("conversions");
+}
+
 /// `JSON.stringify` names the path that closes a circle.
 #[test]
 fn json_names_the_circle() {

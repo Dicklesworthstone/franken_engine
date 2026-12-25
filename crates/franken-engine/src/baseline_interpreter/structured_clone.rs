@@ -662,7 +662,7 @@ impl InterpreterCore {
         }
         if self.inspect_is_error(id) {
             return self
-                .structured_clone_error(id, context_label, state, tasks)
+                .structured_clone_error(module, id, context_label, state, tasks)
                 .map(Some);
         }
 
@@ -863,6 +863,7 @@ impl InterpreterCore {
     /// `cause`. Other own properties are not kept.
     fn structured_clone_error(
         &mut self,
+        module: Option<&Ir3Module>,
         id: ObjectId,
         context_label: &Label,
         state: &mut CloneState,
@@ -881,10 +882,13 @@ impl InterpreterCore {
                 .and_then(|object| object.properties.get(key).cloned())
                 .filter(|value| !matches!(value, Value::Accessor { .. }))
         };
-        let message = own(self, "message").map(|message| match message {
-            Value::Str(text) => text,
-            other => JsString::from(self.value_to_string(&other)),
-        });
+        let (message, text_label) = match own(self, "message") {
+            Some(message) => {
+                let (text, label) = self.text_and_label_of(module, message)?;
+                (Some(text), label)
+            }
+            None => (None, Label::Public),
+        };
         // Serializing an error reads its `stack`, which settles it, unless
         // protected data chose the error: that would show later on.
         if state.label == Label::Public {
@@ -897,6 +901,7 @@ impl InterpreterCore {
         let cause_key = RuntimePropertyKey::String(JsString::from("cause"));
         let message_label = self
             .runtime_property_label(id, &message_key)
+            .join(&text_label)
             .join(context_label);
         let stack_label = self
             .runtime_property_label(id, &stack_key)

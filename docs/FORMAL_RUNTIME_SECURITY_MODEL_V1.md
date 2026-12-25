@@ -142,6 +142,28 @@ judged by its own destination. The declaration grants no access, free manifest
 metadata cannot make one, and it is part of the signed replay input. The value
 returned directly by the old synchronous form `http.get(url)` stays `Internal`.
 
+## What a File Tells
+
+What `fs` reads is `Internal`, or has the label of `ifc.file_read_class` if that
+is higher. The class covers the bytes of a file and what follows from them, its
+size and the number of bytes that a read returned. Whether a file exists, its
+name, its kind, its mode and its times stay `Internal`.
+
+## What the Module Loader Reads
+
+The program and its modules are public: the operator chose them, and the engine
+gives their text away in errors, stacks and `Function.prototype.toString`. The
+files under `host_io_root` are not, and the loader can reach the same files
+when that folder lies in the program's own. So before `require`, `import`,
+`require.resolve` or `import.meta.resolve` asks for a path there, `run_label`
+rises to what `fs` gives: `Internal` for whether a file exists, and the label
+of `ifc.file_read_class` if it does. It rises for the run and not for a value,
+because the module can show its contents by an error, by an export or by what
+it does.
+
+A program whose own modules lie under `host_io_root` therefore sends nothing to
+the network after it has loaded one. Modules anywhere else change nothing.
+
 ## What the Environment Holds
 
 An environment variable is `Secret`, because an embedder may pass on its own.

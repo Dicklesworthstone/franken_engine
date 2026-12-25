@@ -416,6 +416,31 @@ pub(crate) fn ordinary_environment(
     serde_json::from_str(metadata.get(ORDINARY_ENVIRONMENT_KEY)?).ok()
 }
 
+const HOST_FILE_ROOT_KEY: &str = "ifc.host_file_root";
+
+/// Record in `metadata` the folder that the program's `fs` reads, whatever
+/// `metadata` says (bd-3h36g). A module that the program loads from there is
+/// file data like anything else in it.
+pub(crate) fn publish_host_file_root(
+    root: Option<&str>,
+    metadata: &mut std::collections::BTreeMap<String, String>,
+) {
+    metadata.remove(HOST_FILE_ROOT_KEY);
+    if let Some(root) = root {
+        metadata.insert(HOST_FILE_ROOT_KEY.to_string(), root.to_string());
+    }
+}
+
+/// The folder from [`publish_host_file_root`]. A replay can come after it is
+/// gone, and then only its name counts.
+pub(crate) fn host_file_root(
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> Option<std::path::PathBuf> {
+    let root = std::path::Path::new(metadata.get(HOST_FILE_ROOT_KEY)?);
+    let named = || std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    Some(root.canonicalize().unwrap_or_else(|_| named()))
+}
+
 /// Origins whose answers the operator declared public, so that a program may let
 /// one answer decide its next request (kbhh6.71). Anything else the network
 /// answers stays `Internal`.

@@ -13671,7 +13671,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn resolve_module_specifier(
-        &self,
+        &mut self,
         specifier: &str,
     ) -> Result<package_resolution::ModuleResolutionTarget, InterpreterError> {
         use package_resolution::ModuleResolutionTarget;
@@ -13683,6 +13683,7 @@ impl InterpreterCore {
         // like `require` but with the `import` condition. A private mapping
         // may select a native provider instead of a file.
         if Self::is_bare_module_specifier(specifier) {
+            self.raise_for_host_package(specifier, package_resolution::IMPORT_EXPORT_CONDITIONS)?;
             let target = self.resolve_bare_import_specifier(specifier)?;
             let ModuleResolutionTarget::File(candidate) = target else {
                 return Ok(target);
@@ -13691,6 +13692,7 @@ impl InterpreterCore {
             return Ok(ModuleResolutionTarget::File(canonical));
         }
         let resolved = self.resolve_specifier_base(specifier)?;
+        self.raise_for_host_file(&resolved)?;
         let candidate = self.resolve_module_candidate(&resolved).ok_or_else(|| {
             InterpreterError::ModuleResolutionFailed {
                 specifier: specifier.to_string(),
@@ -14006,7 +14008,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn resolve_require_specifier(
-        &self,
+        &mut self,
         specifier: &str,
     ) -> Result<String, InterpreterError> {
         let is_path_specifier = specifier.starts_with("./")
@@ -14024,12 +14026,14 @@ impl InterpreterCore {
                 other => other,
             };
             let resolved = self.resolve_specifier_base(relative)?;
+            self.raise_for_host_file(&resolved)?;
             self.resolve_require_candidate(&resolved, relative.ends_with('/'))?
                 .ok_or_else(|| InterpreterError::ModuleResolutionFailed {
                     specifier: specifier.to_string(),
                     reason: ModuleResolutionFailureReason::ModuleNotFound,
                 })?
         } else {
+            self.raise_for_host_package(specifier, package_resolution::REQUIRE_EXPORT_CONDITIONS)?;
             self.resolve_bare_require_specifier(specifier)?
         };
         let canonical = self.canonicalize_module_candidate(specifier, &candidate)?;
@@ -14581,6 +14585,9 @@ impl InterpreterCore {
                 specifier: resolved.to_string(),
                 error: "installed resolver cannot fall back to filesystem source".to_string(),
             });
+        }
+        if delivered.is_none() {
+            self.raise_for_host_file(Path::new(resolved))?;
         }
         // LOAD_AS_FILE/LOAD_INDEX must select a .node candidate before any
         // directory fallback, just as Node does. Selection is not permission

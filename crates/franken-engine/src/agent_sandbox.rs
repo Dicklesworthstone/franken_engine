@@ -55,7 +55,8 @@ use crate::capability::RuntimeCapability;
 use crate::evidence_ledger::{EvidenceEntry, EvidenceVerificationIdentity};
 use crate::execution_orchestrator::{ExtensionPackage, OrchestratorResult};
 use crate::ifc_artifacts::{
-    Label, ProtectedFileClass, PublicNetworkOrigins, publish_ordinary_environment,
+    Label, ProtectedFileClass, PublicNetworkOrigins, publish_host_file_root,
+    publish_ordinary_environment,
 };
 
 pub const AGENT_SANDBOX_MANIFEST_SCHEMA_VERSION: &str = "franken-engine.agent-sandbox-manifest.v1";
@@ -228,7 +229,9 @@ pub struct AgentSandboxManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_level: Option<String>,
     /// Sandbox filesystem root for host I/O. Absent ⇒ host I/O stays
-    /// deny-all (fail-closed default).
+    /// deny-all (fail-closed default). A module that the program loads from
+    /// this folder is file data: from then on the program sends only what a
+    /// program that has looked at a file may send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_io_root: Option<String>,
     /// Byte ceiling for sandboxed host I/O.
@@ -554,6 +557,7 @@ impl AgentSandboxManifest {
                 .unwrap_or_else(|| DEFAULT_AGENT_TRUST_LEVEL.to_string()),
         );
         PublicNetworkOrigins::publish(self.public_origins()?.as_ref(), &mut metadata);
+        publish_host_file_root(self.host_io_root.as_deref(), &mut metadata);
         let granted = self.granted_capabilities()?;
         let is_ordinary = granted.contains(&RuntimeCapability::EnvRead)
             && matches!(ProtectedFileClass::from_metadata(&metadata), Ok(None));

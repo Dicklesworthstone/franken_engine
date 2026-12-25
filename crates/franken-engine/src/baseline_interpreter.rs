@@ -17701,6 +17701,10 @@ pub struct InterpreterConfig {
     /// reads. It cannot change a sink clearance or grant a capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_read_class: Option<crate::ifc_artifacts::ProtectedFileClass>,
+    /// The folder that the program's `fs` reads. A module that is loaded from
+    /// it is as protected as any other file there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_file_root: Option<PathBuf>,
     /// The names of the environment variables, where the operator supplies
     /// them as ordinary data. Otherwise the names are not known here and every
     /// value is `Secret`. An empty list is an environment without variables:
@@ -17764,6 +17768,7 @@ impl PartialEq for InterpreterConfig {
             && self.disallow_dynamic_codegen == other.disallow_dynamic_codegen
             && self.restrict_codegen_to_caller_grants == other.restrict_codegen_to_caller_grants
             && self.file_read_class == other.file_read_class
+            && self.host_file_root == other.host_file_root
             && self.ordinary_environment == other.ordinary_environment
             && self.ordinary_random == other.ordinary_random
             && self.public_network_origins == other.public_network_origins
@@ -17807,6 +17812,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
+            host_file_root: None,
             ordinary_environment: None,
             public_network_origins: None,
             ifc_flow_policy: None,
@@ -17850,6 +17856,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
+            host_file_root: None,
             ordinary_environment: None,
             public_network_origins: None,
             ifc_flow_policy: None,
@@ -17899,6 +17906,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
+            host_file_root: None,
             ordinary_environment: None,
             public_network_origins: None,
             ifc_flow_policy: None,
@@ -17948,6 +17956,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             restrict_codegen_to_caller_grants: false,
             file_read_class: None,
+            host_file_root: None,
             ordinary_environment: None,
             public_network_origins: None,
             ifc_flow_policy: None,

@@ -4361,7 +4361,7 @@ mod module_resolution_security_tests {
         fs::write(&entry, "import './dep';")?;
         fs::write(&dep, "export const value = 1;")?;
 
-        let core = core_with_root(&root, &entry);
+        let mut core = core_with_root(&root, &entry);
         let resolved = core.resolve_module_specifier("./dep")?;
 
         assert_eq!(
@@ -4382,7 +4382,7 @@ mod module_resolution_security_tests {
         fs::write(&entry, "import '../outside';")?;
         fs::write(&outside, "export const secret = 1;")?;
 
-        let core = core_with_root(&root, &entry);
+        let mut core = core_with_root(&root, &entry);
         let err = core
             .resolve_module_specifier("../outside")
             .expect_err("parent import must not escape configured module root");
@@ -4407,7 +4407,7 @@ mod module_resolution_security_tests {
         fs::write(&entry, "import '/tmp/outside.js';")?;
         fs::write(&outside, "export const secret = 1;")?;
 
-        let core = core_with_root(&root, &entry);
+        let mut core = core_with_root(&root, &entry);
         let outside_specifier = outside.display().to_string();
         let err = core
             .resolve_module_specifier(&outside_specifier)
@@ -4438,7 +4438,7 @@ mod module_resolution_security_tests {
         fs::write(&entry, "import './neighbour';")?;
         fs::write(&neighbour, "export const value = 1;")?;
 
-        let core = core_no_root(&entry);
+        let mut core = core_no_root(&entry);
         let err = core
             .resolve_module_specifier("./neighbour")
             .expect_err("relative resolution without a module root must fail closed");

@@ -86,10 +86,10 @@ pub(super) fn names_no_core_module(specifier: &str) -> bool {
 
 /// The Node profile and load style occupy two slots. Matching also recognizes
 /// the Node profile's built-in keywords, without growing the condition list.
-const REQUIRE_EXPORT_CONDITIONS: &[&str] = &["node", "require"];
+pub(super) const REQUIRE_EXPORT_CONDITIONS: &[&str] = &["node", "require"];
 
 /// Conditions an ES module `import` matches (bd-mgfhs); `default` as well.
-const IMPORT_EXPORT_CONDITIONS: &[&str] = &["node", "import"];
+pub(super) const IMPORT_EXPORT_CONDITIONS: &[&str] = &["node", "import"];
 
 fn package_condition_matches(condition: &str, conditions: &[&str]) -> bool {
     // Both Node loaders match these branches in package.json order. This
@@ -1347,6 +1347,82 @@ impl InterpreterCore {
         )
     }
 
+    /// Before the loader asks for `path`. In the folder that the program's
+    /// `fs` reads, whether a file is there is `Internal`, and what it holds has
+    /// the label `fs` gives it. Neither a thrown error nor the loaded code
+    /// carries that label, so the run does (bd-3h36g).
+    pub(super) fn raise_for_host_file(&mut self, path: &Path) -> Result<(), InterpreterError> {
+        let Some(root) = self.config.host_file_root.as_deref() else {
+            return Ok(());
+        };
+        let is_below = |at: &Path| at.canonicalize().is_ok_and(|real| real.starts_with(root));
+        if !path.starts_with(root) && !path.ancestors().any(is_below) {
+            return Ok(());
+        }
+        let class = self.config.file_read_class.map(|class| class.label());
+        let label = match class {
+            Some(class) if path.symlink_metadata().is_ok() => class.join(&Label::Internal),
+            _ => Label::Internal,
+        };
+        self.raise_run_label(&label)
+    }
+
+    /// [`Self::raise_for_host_file`] for every place where a package can be that
+    /// the current module names. The package that the module belongs to can map
+    /// a name into that folder.
+    pub(super) fn raise_for_host_package(
+        &mut self,
+        specifier: &str,
+        defaults: &[&str],
+    ) -> Result<(), InterpreterError> {
+        if self.config.host_file_root.is_none() {
+            return Ok(());
+        }
+        let Some(root) = self.canonical_module_root_path() else {
+            return Ok(());
+        };
+        let start = self
+            .current_module_specifier
+            .as_deref()
+            .and_then(|label| Path::new(label).parent())
+            .and_then(|directory| directory.canonicalize().ok())
+            .filter(|directory| directory.starts_with(&root))
+            .unwrap_or_else(|| root.clone());
+        let installed = |from: &Path, name: &str| -> Vec<PathBuf> {
+            Self::commonjs_node_module_directories(from, &root)
+                .into_iter()
+                .map(|directory| directory.join(name))
+                .collect()
+        };
+        let mut places = installed(&start, specifier);
+        // The lookup itself reports a manifest or a mapping that is wrong.
+        if let Ok(Some((scope, manifest))) = self.require_package_scope(specifier, &start, &root) {
+            let conditions = self.effective_module_conditions(specifier, defaults)?;
+            if let Some(imports) = &manifest.imports
+                && specifier.starts_with('#')
+            {
+                match resolve_package_imports_target(&scope, specifier, imports, &conditions) {
+                    Ok(ExportsTargetResolution::Found(path)) => places.push(path),
+                    Ok(ExportsTargetResolution::Package(name)) => {
+                        places.extend(installed(&scope, &name));
+                    }
+                    _ => {}
+                }
+            } else if let Some(exports) = &manifest.exports
+                && let Some((name, subpath)) = split_package_specifier(specifier)
+                && manifest.name.as_ref().and_then(serde_json::Value::as_str) == Some(name)
+                && let Ok(path) =
+                    resolve_package_exports(&scope, &format!(".{subpath}"), exports, &conditions)
+            {
+                places.push(path);
+            }
+        }
+        for place in places {
+            self.raise_for_host_file(&place)?;
+        }
+        Ok(())
+    }
+
     /// The module root, canonicalized: the boundary every resolved module and
     /// every `node_modules` lookup must stay inside.
     pub(super) fn canonical_module_root_path(&self) -> Option<PathBuf> {
@@ -1460,7 +1536,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn resolve_require_specifier_from_paths(
-        &self,
+        &mut self,
         specifier: &str,
         paths: &[String],
     ) -> Result<String, InterpreterError> {
@@ -1473,6 +1549,7 @@ impl InterpreterCore {
         let mut directories = Vec::new();
         let mut seen = BTreeSet::new();
         for path in paths {
+            self.raise_for_host_file(&root.join(path))?;
             let start = self.contained_require_search_base(specifier, &root, Path::new(path))?;
             let expanded = if relative {
                 vec![start]
@@ -1490,7 +1567,15 @@ impl InterpreterCore {
         if specifier.starts_with('#') || Path::new(specifier).is_absolute() {
             return self.resolve_require_specifier(specifier);
         }
-        let conditions = self.effective_module_conditions(specifier, REQUIRE_EXPORT_CONDITIONS)?;
+        for directory in &directories {
+            self.raise_for_host_file(&directory.join(specifier))?;
+        }
+        let conditions: Vec<String> = self
+            .effective_module_conditions(specifier, REQUIRE_EXPORT_CONDITIONS)?
+            .iter()
+            .map(|condition| (*condition).to_string())
+            .collect();
+        let conditions: Vec<&str> = conditions.iter().map(String::as_str).collect();
         let package = if relative {
             None
         } else {
@@ -1508,6 +1593,7 @@ impl InterpreterCore {
             let target =
                 resolve_package_exports(&scope, &format!(".{subpath}"), exports, &conditions)
                     .map_err(failed)?;
+            self.raise_for_host_file(&target)?;
             if !target.is_file() {
                 return Err(failed(ModuleResolutionFailureReason::ModuleNotFound));
             }
@@ -1651,6 +1737,7 @@ impl InterpreterCore {
                 .and_then(|directory| directory.canonicalize().ok())
                 .filter(|directory| directory.starts_with(&root))
                 .unwrap_or_else(|| root.clone());
+            self.raise_for_host_package(specifier, IMPORT_EXPORT_CONDITIONS)?;
             let conditions =
                 self.effective_module_conditions(specifier, IMPORT_EXPORT_CONDITIONS)?;
             self.resolve_import_meta_package(specifier, &start, &root, &conditions)?
@@ -1678,6 +1765,7 @@ impl InterpreterCore {
                 "module URL escapes module root".to_string(),
             )));
         }
+        self.raise_for_host_file(&path)?;
         // Missing descendants still inherit their nearest existing parent's
         // containment boundary. This check never opens target file contents.
         if let Some(existing) = path.ancestors().find(|ancestor| ancestor.exists()) {
@@ -2238,7 +2326,7 @@ mod tests {
         ] {
             write_package_fixture(root.path(), path, "0");
         }
-        let core = package_test_core(root.path());
+        let mut core = package_test_core(root.path());
         for (request, selected) in [
             ("./exact", "exact"),
             ("./value", "value.js"),
@@ -2295,7 +2383,7 @@ mod tests {
         ] {
             write_package_fixture(root.path(), path, text);
         }
-        let core = package_test_core(root.path());
+        let mut core = package_test_core(root.path());
         for (request, selected) in [
             ("./addon", "addon.node"),
             ("./addon.node", "addon.node"),

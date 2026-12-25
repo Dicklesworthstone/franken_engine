@@ -4698,7 +4698,7 @@ impl InterpreterCore {
         args: RegRange,
         asynchronous: bool,
     ) -> Result<Value, InterpreterError> {
-        let invocation_label = self.crypto_invocation_label(args)?;
+        let mut invocation_label = self.crypto_invocation_label(args)?;
         let password_value = self.crypto_required_arg(args, 0, "scrypt password")?;
         let salt_value = self.crypto_required_arg(args, 1, "scrypt salt")?;
         let key_len_value = self.crypto_required_arg(args, 2, "scrypt key length")?;
@@ -4714,6 +4714,22 @@ impl InterpreterCore {
             callback => callback.map(|callback| callback.unwrap_or(Value::Undefined)),
         });
         let callback = callback.transpose()?;
+        // The options decide which key it is.
+        if let Some(Value::Object(options)) = &options {
+            for name in [
+                "N",
+                "cost",
+                "r",
+                "blockSize",
+                "p",
+                "parallelization",
+                "maxmem",
+            ] {
+                let name = RuntimePropertyKey::String(JsString::from(name));
+                invocation_label =
+                    invocation_label.join(&self.runtime_property_label(*options, &name));
+            }
+        }
         let option_integer = |this: &Self, names: &[&str], default: usize, allow_zero: bool| {
             let Some(Value::Object(options_id)) = options.as_ref() else {
                 return Ok(default);
@@ -8072,21 +8088,19 @@ impl InterpreterCore {
         }
     }
 
-    /// bd-tu0c3: read an own string-ish property of the `path.format` path
-    /// object; absent/`undefined` reads as `''`, other values are coerced with
-    /// the engine's standard stringification (Node coerces via template
-    /// literals). Own-property only (no prototype walk), mirroring
-    /// [`Self::resolve_fs_read_encoding`]'s options-bag handling.
-    pub(super) fn path_format_object_property(&self, object_id: ObjectId, key: &str) -> String {
-        match self
-            .heap
-            .get(object_id.0 as usize)
-            .and_then(|object| object.properties.get(key).cloned())
-        {
-            None | Some(Value::Undefined) => String::new(),
-            Some(Value::Str(s)) => s.to_string(),
-            Some(other) => self.value_to_string(&other),
+    /// A part of the object that `path.format` is given, as text: `''` for
+    /// whatever is false, as in Node (bd-tu0c3).
+    fn path_format_part(
+        &mut self,
+        module: Option<&Ir3Module>,
+        object_id: ObjectId,
+        key: &str,
+    ) -> Result<String, InterpreterError> {
+        let part = self.option_of(module, object_id, key)?;
+        if !part.is_truthy() {
+            return Ok(String::new());
         }
+        Ok(self.text_of(module, part)?.to_string())
     }
 
     /// bd-qmy52: raw hostcall argument at `offset`, `None` when absent (the
@@ -8114,28 +8128,39 @@ impl InterpreterCore {
 
     /// bd-qmy52: optional custom separator argument for querystring
     /// parse/stringify. Node treats any FALSY value (`undefined`, `null`,
-    /// `''`, `0`, `false`, `NaN`) as "use the default" and stringifies
-    /// everything else (`String(sep)`).
-    pub(super) fn qs_separator_arg(
-        &self,
+    /// `''`, `0`, `false`, `NaN`) as "use the default". `parse` converts
+    /// everything else with `String`, which takes a symbol. `stringify`
+    /// (`added`) adds it to a text, which asks `valueOf` first.
+    fn qs_separator_arg(
+        &mut self,
+        module: Option<&Ir3Module>,
         args: RegRange,
         offset: u32,
         default: &str,
+        added: bool,
     ) -> Result<String, InterpreterError> {
-        let value = self
-            .builtin_optional_arg(args, offset)?
-            .unwrap_or(Value::Undefined);
-        if !value.is_truthy() {
-            return Ok(default.to_string());
+        match self.arg_or_undefined(args, offset)? {
+            value if !value.is_truthy() => Ok(default.to_string()),
+            Value::Str(text) => Ok(text.to_string()),
+            value @ Value::Symbol(_) if !added => Ok(self.value_to_string(&value)),
+            value => self
+                .scoped_conversion(|core| {
+                    let value = if added {
+                        core.coerce_runtime_primitive(module, value, false)?
+                    } else {
+                        value
+                    };
+                    core.conversion_to_string(module, value)
+                })
+                .map(|text| text.to_string()),
         }
-        Ok(self.value_to_string(&value))
     }
 
     /// bd-qmy52: `options.maxKeys` for `querystring.parse`. Default 1000
     /// pairs; a number that is `<= 0`, `Infinity`, `NaN`, or non-integer
     /// disables the limit (Node's `--pairs === 0` countdown never reaches 0
     /// for those); a non-number `maxKeys` (or no/non-object options) keeps the
-    /// default. Own-property read only, like the other options bags.
+    /// default.
     pub(super) fn qs_parse_object(
         &mut self,
         input: &str,
@@ -8159,28 +8184,25 @@ impl InterpreterCore {
         Ok(Value::Object(object_id))
     }
 
-    pub(super) fn qs_max_pairs_arg(
-        &self,
+    fn qs_max_pairs_arg(
+        &mut self,
+        module: Option<&Ir3Module>,
         args: RegRange,
         offset: u32,
     ) -> Result<Option<u64>, InterpreterError> {
         const DEFAULT_MAX_PAIRS: u64 = 1000;
-        let Some(Value::Object(options_id)) = self.builtin_optional_arg(args, offset)? else {
+        let Value::Object(options_id) = self.arg_or_undefined(args, offset)? else {
             return Ok(Some(DEFAULT_MAX_PAIRS));
         };
-        let max_keys = self
-            .heap
-            .get(options_id.0 as usize)
-            .and_then(|object| object.properties.get("maxKeys").cloned());
-        Ok(match max_keys {
-            Some(Value::Int(n)) => {
+        Ok(match self.option_of(module, options_id, "maxKeys")? {
+            Value::Int(n) => {
                 if n > 0 {
                     Some(n as u64)
                 } else {
                     None
                 }
             }
-            Some(Value::Float(f)) => {
+            Value::Float(f) => {
                 let v = f.inner();
                 if v.is_finite() && v > 0.0 && v.fract() == 0.0 {
                     Some(v as u64)
@@ -9682,7 +9704,7 @@ impl InterpreterCore {
             "builtin:TlsRootCertificates" => self.tls_root_certificates(),
             "builtin:TlsGetCiphers" => self.tls_get_ciphers(),
             "builtin:TlsCreateSecureContext" => self.tls_create_secure_context(),
-            "builtin:TlsCheckServerIdentity" => self.tls_check_server_identity(args),
+            "builtin:TlsCheckServerIdentity" => self.tls_check_server_identity(module, args),
             "builtin:TlsCreateServer" => self.construct_tls_server(args),
             "builtin:TlsConnect" => self.connect_tls_socket(args),
             "builtin:EventsOnce" => {
@@ -11244,11 +11266,17 @@ impl InterpreterCore {
                         return Err(self.throw_path_arg_type_error("pathObject", "object", &value));
                     }
                 };
-                let root = self.path_format_object_property(object_id, "root");
-                let dir = self.path_format_object_property(object_id, "dir");
-                let base = self.path_format_object_property(object_id, "base");
-                let name = self.path_format_object_property(object_id, "name");
-                let ext = self.path_format_object_property(object_id, "ext");
+                let dir = self.path_format_part(module, object_id, "dir")?;
+                let root = self.path_format_part(module, object_id, "root")?;
+                let base = self.path_format_part(module, object_id, "base")?;
+                let (name, ext) = if base.is_empty() {
+                    (
+                        self.path_format_part(module, object_id, "name")?,
+                        self.path_format_part(module, object_id, "ext")?,
+                    )
+                } else {
+                    (String::new(), String::new())
+                };
                 Ok(Value::str(node_path_posix_format(
                     &root, &dir, &base, &name, &ext,
                 )))
@@ -11415,14 +11443,12 @@ impl InterpreterCore {
                 let Value::Str(input) = input else {
                     return Ok(Value::Object(self.alloc_object_with_properties(&[])?));
                 };
-                let sep = self.qs_separator_arg(args, 1, "&")?;
-                let eq = self.qs_separator_arg(args, 2, "=")?;
-                let max_pairs = self.qs_max_pairs_arg(args, 3)?;
+                let sep = self.qs_separator_arg(module, args, 1, "&", false)?;
+                let eq = self.qs_separator_arg(module, args, 2, "=", false)?;
+                let max_pairs = self.qs_max_pairs_arg(module, args, 3)?;
                 self.qs_parse_object(input.as_ref(), &sep, &eq, max_pairs)
             }
             "builtin:QuerystringStringify" => {
-                let sep = self.qs_separator_arg(args, 1, "&")?;
-                let eq = self.qs_separator_arg(args, 2, "=")?;
                 let value = self
                     .builtin_optional_arg(args, 0)?
                     .unwrap_or(Value::Undefined);
@@ -11431,6 +11457,8 @@ impl InterpreterCore {
                 let Value::Object(object_id) = value else {
                     return Ok(Value::str(""));
                 };
+                let sep = self.qs_separator_arg(module, args, 1, "&", true)?;
+                let eq = self.qs_separator_arg(module, args, 2, "=", true)?;
                 let end = args.start.checked_add(args.count).ok_or(
                     InterpreterError::RegisterOutOfBounds {
                         register: args.start,
@@ -11441,26 +11469,14 @@ impl InterpreterCore {
                     .map(Value::Str)
             }
             "builtin:QuerystringEscape" => {
-                // Node coerces the argument with String() before escaping
-                // (bun: qs.escape(42) is '42').
-                let value = self
-                    .builtin_optional_arg(args, 0)?
-                    .unwrap_or(Value::Undefined);
-                let coerced = match value {
-                    Value::Str(s) => s,
-                    other => JsString::from(self.value_to_string(&other)),
-                };
-                Ok(Value::str(self.qs_escape_js_string(&coerced)?))
+                let text = self.arg_or_undefined(args, 0)?;
+                let text = self.text_of(module, text)?;
+                Ok(Value::str(self.qs_escape_js_string(&text)?))
             }
             "builtin:QuerystringUnescape" => {
-                let value = self
-                    .builtin_optional_arg(args, 0)?
-                    .unwrap_or(Value::Undefined);
-                let coerced = match &value {
-                    Value::Str(s) => s.to_string(),
-                    other => self.value_to_string(other),
-                };
-                Ok(Value::str(node_qs_unescape(&coerced)))
+                let text = self.arg_or_undefined(args, 0)?;
+                let text = self.text_of(module, text)?;
+                Ok(Value::str(node_qs_unescape(&text)))
             }
 
             // Node `os` builtins (bd-qmy52): FIXED deterministic engine-
@@ -11783,7 +11799,7 @@ impl InterpreterCore {
             "builtin:BufferIsBuffer" => self.buffer_is_buffer_builtin(args),
             "builtin:BufferIsEncoding" => self.buffer_is_encoding_builtin(args),
             "builtin:BufferObjectToString" | "builtin:BufferObjectReadUInt32LE" => {
-                self.buffer_object_hostcall(cap, args)
+                self.buffer_object_hostcall(module, cap, args)
             }
             "builtin:MathPow" => {
                 let base = self.math_number_at(args, 0, module)?;

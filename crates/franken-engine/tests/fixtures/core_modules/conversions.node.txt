@@ -1,0 +1,55 @@
+posix own methods "a/b" a,b
+posix base before name "a/b" a,b
+posix name and ext "d/n.e" n,e
+posix lists "a,b/c" 
+posix false parts "n" 
+posix true "true/true" 
+posix same text, not the same value "ab" 
+posix getter "a/b" 
+posix inherited "a/b" 
+posix symbol TypeError Cannot convert a Symbol value to a string 
+posix throws RangeError no 
+win32 own methods "a\\b" a,b
+win32 base before name "a\\b" a,b
+win32 name and ext "d\\n.e" n,e
+win32 lists "a,b\\c" 
+win32 false parts "n" 
+win32 true "true\\true" 
+win32 same text, not the same value "ab" 
+win32 getter "a\\b" 
+win32 inherited "a\\b" 
+win32 symbol TypeError Cannot convert a Symbol value to a string 
+win32 throws RangeError no 
+localeCompare 0 -1 
+localeCompare 1 1 
+localeCompare 2 -1 c
+localeCompare 3 1 
+localeCompare 4 -1 
+localeCompare 5 -1 
+localeCompare 6 -1 
+localeCompare 7 1 
+localeCompare 8 TypeError Cannot convert a Symbol value to a string 
+toString 0 "3631" 
+toString 1 "3631" hex
+toString 2 "61" 
+toString 3 "3631" 
+toString 4 TypeError Unknown encoding: NoNe 
+toString 5 TypeError Unknown encoding: null 
+toString 6 TypeError Unknown encoding: 5 
+toString 7 TypeError Cannot convert a Symbol value to a string 
+identity host with a method true a.b
+identity host a list true 
+identity getters true 
+identity inherited true 
+identity other false 
+identity alternative names true 
+clone, message a text [true,"m",true] 
+clone, message a list [true,"a,b",true] 
+clone, message a method [true,"t",true] 
+clone, message a number [true,"1",true] 
+clone, message a nothing [true,"undefined",true] 
+clone, message a symbol TypeError Cannot convert a Symbol value to a string 
+adder a list TypeError '[object Array]' returned for property 'set' of object '#<Own>' is not a function 
+adder a number TypeError '1' returned for property 'set' of object '#<Own>' is not a function 
+adder a object TypeError '#<Object>' returned for property 'set' of object '#<Own>' is not a function 
+adder a null TypeError 'null' returned for property 'set' of object '#<Own>' is not a function 

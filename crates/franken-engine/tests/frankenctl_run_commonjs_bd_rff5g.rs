@@ -2731,6 +2731,164 @@ for (const text of ['return typeof process', 'return typeof require', 'return ty
     );
 }
 
+/// The program's `fs` reads `host_io_root`. The loader reaches the same files if
+/// that folder lies in the program's own. A module there is a file the program
+/// has read, whether it parses, runs, fails or is missing. Each program also runs
+/// with another `host_io_root`: `data` then belongs to the program, and its text
+/// or answer comes out.
+#[test]
+fn a_module_below_host_io_root_is_a_file_that_the_program_read_bd_3h36g() {
+    let dir = temp_dir("fe_loader_files");
+    let app = dir.join("app.js");
+    let entry = dir.join("app.mjs");
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        fs::write(path, text).expect(name);
+    };
+    let own = r##"{"name": "own", "imports": {"#d/*": "./data/*"}, "exports": {"./*": "./*"}}"##;
+    write("package.json", own);
+    write("other/empty.txt", "");
+    write("lib.js", "module.exports = 'lib';\n");
+    write("data/secret.txt", "Zq7Kw3\n");
+    write("data/secret.json", "Zq7Kw3 and more\n");
+    write("data/value.json", "{\"key\": \"Zq7Kw3\"}\n");
+    write("data/assign.txt", "KEY = 'Zq7Kw3';\n");
+    write("data/present.js", "exports.text = 'Zq7Kw3';\n");
+    write("data/present.mjs", "globalThis.TEXT = 'Zq7Kw3';\n");
+    write("data/pkg/package.json", "{\"main\": \"./Zq7Kw3.js\"}\n");
+    write("data/pkg/Zq7Kw3.js", "module.exports = __filename;\n");
+    write("data/node_modules/inside/index.js", "module.exports = 1;\n");
+    std::os::unix::fs::symlink("data/secret.txt", dir.join("link.js")).expect("link.js");
+    let sandbox = |program: &str, root: &str, class: Option<&str>| {
+        let input = if program.contains("/* module */") {
+            &entry
+        } else {
+            &app
+        };
+        fs::write(input, program).expect("program");
+        let grants = ["builtin", "console", "module_load", "fs_read", "network"]
+            .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}));
+        let mut policy = serde_json::json!({
+            "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+            "agent_id": "loader",
+            "tool_grants": grants,
+            "host_io_root": dir.join(root),
+            "network_allowlist": ["127.0.0.1:1"],
+        });
+        if let Some(class) = class {
+            policy["metadata"] = serde_json::json!({"ifc.file_read_class": class});
+        }
+        let manifest = dir.join("manifest.json");
+        fs::write(&manifest, policy.to_string()).expect("manifest");
+        frankenctl(&[
+            "agent-sandbox",
+            "--manifest",
+            utf8(&manifest),
+            "--input",
+            utf8(input),
+        ])
+    };
+
+    // The report also holds, for a replay, every byte that the run read and the
+    // names of the modules. Only what the program printed counts here.
+    let printed = |run: &Output| -> String {
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("report");
+        [
+            "/replay/console_output",
+            "/replay_input/execution/console_output",
+        ]
+        .iter()
+        .filter_map(|place| report.pointer(place))
+        .map(ToString::to_string)
+        .collect()
+    };
+    // A program sees the same code for a refused request as for a closed port.
+    let sent = |run: &Output| {
+        printed(run).contains("ERR_NETWORK") && !stderr_of(run).contains("network request refused")
+    };
+
+    // What a file holds, on a sink that takes ordinary files.
+    let mut wrong = Vec::new();
+    for program in [
+        "try { require('./data/secret.txt'); } catch (e) { console.log(e.message); }",
+        "try { require('./data/secret.txt'); } catch (e) { console.log(e.stack); }",
+        "try { require('./data/secret.json'); } catch (e) { console.log(e.message); }",
+        "import('./data/secret.txt').catch((e) => console.log(e.message));",
+        "try { require('./link'); } catch (e) { console.log(e.message); }",
+        "try { require('#d/secret.txt'); } catch (e) { console.log(e.message); }",
+        "try { require('own/data/secret.txt'); } catch (e) { console.log(e.message); }",
+        "require('./data/assign.txt'); console.log(KEY);",
+        "console.log(require('./data/value.json').key);",
+        "console.log(require('./data/present').text);",
+        "console.log(require('./data/pkg'));",
+        "console.log(require.resolve('./data/pkg'));",
+        "/* module */ import './data/present.mjs'; console.log(TEXT);",
+    ] {
+        let own = sandbox(program, "other", Some("credential"));
+        let read = sandbox(program, "data", Some("credential"));
+        if !printed(&own).contains("Zq7Kw3")
+            || printed(&read).contains("Zq7Kw3")
+            || !stderr_of(&read).contains("console:log:confidentiality")
+        {
+            wrong.push(format!(
+                "{program}: {} {}",
+                stderr_of(&own),
+                stderr_of(&read)
+            ));
+        }
+    }
+
+    // Whether a file is there, on the sink that ordinary files stay away from.
+    let look = |place: &str| format!("let f = 1; try {{ {place}; }} catch {{ f = 0; }}");
+    let ask =
+        "require('http').get('http://127.0.0.1:1/' + f).on('error', (e) => console.log(e.code));";
+    for place in [
+        look("require('./data/absent')"),
+        look("require('./data/present')"),
+        look("require('./data')"),
+        look("require('./data/../data/absent.js')"),
+        look("require('#d/absent.js')"),
+        look("require('own/data/absent.js')"),
+        look("require.resolve('./data/absent')"),
+        look("require.resolve('./absent', { paths: ['./data'] })"),
+        look("require.resolve('inside', { paths: ['./data'] })"),
+        look("require.resolve('own/data/absent.js', { paths: ['.'] })"),
+        "/* module */ import { get } from 'http'; import './data/present.mjs'; const f = 1; \
+         const require = () => ({ get });"
+            .to_string(),
+    ] {
+        let program = format!("{place} {ask}");
+        let own = sandbox(&program, "other", None);
+        let read = sandbox(&program, "data", None);
+        if !sent(&own) || !stderr_of(&read).contains("network request refused") {
+            wrong.push(format!(
+                "{program}: {} {}",
+                stderr_of(&own),
+                stderr_of(&read)
+            ));
+        }
+    }
+
+    // The program's other modules, and packages that are nowhere, say nothing
+    // about the folder.
+    for place in [
+        look("require('./lib')"),
+        look("require('./absent')"),
+        look("require('absent')"),
+        look("require('#absent')"),
+        look("require('own/lib.js')"),
+        look("require.resolve('absent', { paths: ['.'] })"),
+    ] {
+        let program = format!("{place} {ask}");
+        let read = sandbox(&program, "data", Some("credential"));
+        if !sent(&read) {
+            wrong.push(format!("{program}: {}", stderr_of(&read)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// uuid, nanoid and ulid make identifiers of random bytes. An operator can
 /// give a run such bytes, which are then ordinary data; a key that the engine
 /// generates is not.

@@ -1016,11 +1016,12 @@ impl InterpreterCore {
             0,
         )?;
         if !adder.is_callable() {
-            let shown = self.value_to_string(&adder);
+            let shown = self.value_in_message(module, &adder);
+            let holder = self.value_in_message(module, &Value::Object(collection_id));
             return Err(self.throw_js_error(
                 "TypeError",
                 format!(
-                    "'{shown}' returned for property '{key}' of object '#<{type_tag}>' is not a function"
+                    "'{shown}' returned for property '{key}' of object '{holder}' is not a function"
                 ),
             ));
         }

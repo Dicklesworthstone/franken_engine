@@ -641,6 +641,56 @@ impl InterpreterCore {
         self.finish_property_read_observation(saved, outcome)
     }
 
+    /// `ToString` of what a built-in reads by itself. What the conversion
+    /// reads counts for the result.
+    pub(super) fn text_of(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: Value,
+    ) -> Result<JsString, InterpreterError> {
+        match value {
+            Value::Str(text) => Ok(text),
+            value => self.scoped_conversion(|core| core.conversion_to_string(module, value)),
+        }
+    }
+
+    /// [`Self::text_of`] for a caller that keeps the label itself.
+    pub(super) fn text_and_label_of(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: Value,
+    ) -> Result<(JsString, Label), InterpreterError> {
+        let earlier = self.take_pending_hostcall_result_label();
+        let text = self.text_of(module, value);
+        let label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        self.join_into_pending_hostcall_result_label(earlier)?;
+        match text {
+            Ok(text) => Ok((text, label)),
+            Err(error) => {
+                self.join_into_pending_hostcall_result_label(Some(label))?;
+                Err(error)
+            }
+        }
+    }
+
+    /// `object[key]`, read as the program reads it, for a built-in. What the
+    /// read observes counts for the result.
+    pub(super) fn option_of(
+        &mut self,
+        module: Option<&Ir3Module>,
+        object: ObjectId,
+        key: &str,
+    ) -> Result<Value, InterpreterError> {
+        self.scoped_conversion(|core| {
+            let key = RuntimePropertyKey::String(JsString::from(key));
+            let value = core.generic_get(module, object, &key)?;
+            core.observe_scoped_callback_result()?;
+            Ok(value)
+        })
+    }
+
     pub(super) fn conversion_to_string(
         &mut self,
         module: Option<&Ir3Module>,

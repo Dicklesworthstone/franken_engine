@@ -7413,6 +7413,7 @@ impl ExecutionOrchestrator {
             .min(memory_budget_bytes);
         quickjs_config.granted_capabilities = granted_capabilities.clone();
         quickjs_config.file_read_class = file_read_class;
+        quickjs_config.host_file_root = crate::ifc_artifacts::host_file_root(&package.metadata);
         quickjs_config.ordinary_environment =
             crate::ifc_artifacts::ordinary_environment(&package.metadata);
         quickjs_config.public_network_origins = public_network_origins.clone();
@@ -7453,6 +7454,7 @@ impl ExecutionOrchestrator {
             v8_config.max_total_memory_bytes.min(memory_budget_bytes);
         v8_config.granted_capabilities = granted_capabilities;
         v8_config.file_read_class = file_read_class;
+        v8_config.host_file_root = quickjs_config.host_file_root.clone();
         v8_config.ordinary_environment = quickjs_config.ordinary_environment.clone();
         v8_config.public_network_origins = public_network_origins;
         v8_config.sandbox_policy = self.config.sandbox_policy.clone();

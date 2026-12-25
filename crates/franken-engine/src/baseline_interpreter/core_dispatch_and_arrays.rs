@@ -1208,7 +1208,7 @@ impl InterpreterCore {
             BuiltinFunctionKind::StringLocaleCompare => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let value = Self::require_object_coercible_to_js_string(&receiver)?;
-                self.string_locale_compare_impl(&value, args)
+                self.string_locale_compare_impl(module, &value, args)
             }
             BuiltinFunctionKind::StringNormalize => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
@@ -4691,7 +4691,7 @@ impl InterpreterCore {
                 got: "unsupported TypedArray method".to_string(),
             }),
             BuiltinFunctionKind::BufferToString => {
-                self.buffer_to_string(receiver.unwrap_or(Value::Undefined), args)
+                self.buffer_to_string(Some(module), receiver.unwrap_or(Value::Undefined), args)
             }
             BuiltinFunctionKind::BufferSharedSlice | BuiltinFunctionKind::BufferSubarray => {
                 self.buffer_shared_slice(
@@ -7368,6 +7368,11 @@ impl InterpreterCore {
             {
                 self.pc_label_stack.pop();
             }
+            let failure_label = if frame.derived_constructor {
+                return_label.clone()
+            } else {
+                Label::Public
+            };
             let completion = if frame.derived_constructor {
                 if return_val.is_object_like() {
                     Ok((return_val, return_label))
@@ -7400,6 +7405,12 @@ impl InterpreterCore {
                     }
                     _ => (return_val, return_label),
                 })
+            };
+            let completion = if completion.is_err() {
+                // What the constructor returned made it fail (bd-3h36g).
+                self.raise_run_label(&failure_label).and(completion)
+            } else {
+                completion
             };
             if frame.derived_constructor
                 && let Some(binding_id) = top_derived_binding_id

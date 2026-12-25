@@ -1,12 +1,15 @@
 //! Private FormData state and lazy realm constructors from the native Buffer
 //! factory. Public module exports and guest globals never select the helpers.
-//! The global `process` is made in the same way when a program first reads it.
+//! The global `process`, and the globals that come with `worker_threads`, are
+//! made in the same way when a program first reads them.
 
 use super::*;
 
 const BUFFER_CARRIER_KEY: &str = "\0franken-engine/native-buffer";
 const FORM_DATA_INTRINSICS_KEY: &str = "__franken_form_data_intrinsics";
 const STREAM_WEB_CARRIER_KEY: &str = "\0franken-engine/native-stream/web";
+const THREADS_CARRIER_KEY: &str = "\0franken-engine/native-worker_threads";
+const THREAD_GLOBALS_KEY: &str = "__franken_thread_globals";
 
 pub(super) const NATIVE_WEB_STREAM_CONSTRUCTORS: [&str; 15] = [
     "ReadableStream",
@@ -26,10 +29,35 @@ pub(super) const NATIVE_WEB_STREAM_CONSTRUCTORS: [&str; 15] = [
     "TextDecoderStream",
 ];
 
+macro_rules! thread_globals {
+    ($($name:literal),+ $(,)?) => {
+        [$(($name, concat!("get ", $name), concat!("set ", $name))),+]
+    };
+}
+const NAVIGATOR: &str = "navigator";
+/// The globals that `worker_threads_module.js` defines, each with the names of
+/// its two accessor functions (bd-zf91j).
+const THREAD_GLOBALS: [(&str, &str, &str); 8] = thread_globals![
+    "MessageChannel",
+    "MessagePort",
+    "BroadcastChannel",
+    "MessageEvent",
+    "CloseEvent",
+    "ErrorEvent",
+    "Navigator",
+    "navigator",
+];
+
 pub(super) fn native_web_constructor_accessor_name(
     name: Option<&str>,
     setter: bool,
 ) -> &'static str {
+    if let Some((_, getter_name, setter_name)) = THREAD_GLOBALS
+        .into_iter()
+        .find(|(global, ..)| Some(*global) == name)
+    {
+        return if setter { setter_name } else { getter_name };
+    }
     match (name, setter) {
         (Some("File"), false) => "get File",
         (Some("File"), true) => "set File",
@@ -278,6 +306,65 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Keep the globals that come with `worker_threads` on the private carrier
+    /// and out of the exports. The three that the module exports too are the
+    /// same classes, whatever a program does to its exports later.
+    pub(super) fn capture_thread_globals(
+        &mut self,
+        carrier: ObjectId,
+        exports: &Value,
+    ) -> Result<(), InterpreterError> {
+        let missing = || InterpreterError::InternalError {
+            details: "native worker_threads factory omitted its globals".to_string(),
+        };
+        let Value::Object(exports) = exports else {
+            return Err(missing());
+        };
+        let key = RuntimePropertyKey::String(JsString::from(THREAD_GLOBALS_KEY));
+        let Some(Value::Object(globals)) = self.own_data_value(*exports, &key) else {
+            return Err(missing());
+        };
+        for (name, ..) in THREAD_GLOBALS {
+            let key = RuntimePropertyKey::String(JsString::from(name));
+            let value = self.own_data_value(globals, &key).ok_or_else(missing)?;
+            self.json_store_parsed_property(carrier, JsString::from(name), value)?;
+        }
+        if self.remove_object_property(*exports, THREAD_GLOBALS_KEY)? {
+            Ok(())
+        } else {
+            Err(missing())
+        }
+    }
+
+    fn own_data_value(&self, object: ObjectId, key: &RuntimePropertyKey) -> Option<Value> {
+        match self
+            .heap
+            .get(object.0 as usize)?
+            .own_runtime_property_descriptor(key)?
+        {
+            BaselineSymbolProperty::Data(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn thread_global(&mut self, module: &Ir3Module, name: &str) -> Result<Value, InterpreterError> {
+        // As with Web Streams, reading a class grants nothing: delivering a
+        // message still needs the timer capability.
+        self.source_builtin_module(module, NativeBuiltinModule::WorkerThreads, None)?;
+        self.observe_scoped_callback_result()?;
+        let key = RuntimePropertyKey::String(JsString::from(name));
+        let kept = self
+            .builtin_prototypes
+            .get(THREADS_CARRIER_KEY)
+            .copied()
+            .and_then(|carrier| Some((carrier, self.own_data_value(carrier, &key)?)));
+        let (carrier, value) = kept.ok_or_else(|| InterpreterError::InternalError {
+            details: "native worker_threads factory did not retain its globals".to_string(),
+        })?;
+        self.json_observe_label(self.own_stored_runtime_property_label(carrier, &key))?;
+        Ok(value)
+    }
+
     fn web_stream_intrinsics(
         &mut self,
         module: Option<&Ir3Module>,
@@ -444,8 +531,12 @@ impl InterpreterCore {
         for name in ["File", "FormData"]
             .into_iter()
             .chain(NATIVE_WEB_STREAM_CONSTRUCTORS)
+            .chain(THREAD_GLOBALS.into_iter().map(|(name, ..)| name))
             .chain(process)
         {
+            // Node's `navigator` is enumerable and stays an accessor without a
+            // setter, so a program cannot assign it.
+            let fixed = name == NAVIGATOR;
             self.set_object_property(
                 global,
                 name.to_string(),
@@ -453,11 +544,16 @@ impl InterpreterCore {
                     get: Some(Arc::new(Value::BuiltinFunction(
                         BuiltinFunction::native_web_constructor_accessor(name, global, false),
                     ))),
-                    set: Some(Arc::new(Value::BuiltinFunction(
-                        BuiltinFunction::native_web_constructor_accessor(name, global, true),
-                    ))),
+                    set: (!fixed).then(|| {
+                        Arc::new(Value::BuiltinFunction(
+                            BuiltinFunction::native_web_constructor_accessor(name, global, true),
+                        ))
+                    }),
                 },
             )?;
+            if fixed {
+                continue;
+            }
             self.set_own_property_attributes(
                 global,
                 &RuntimePropertyKey::String(JsString::from(name)),
@@ -475,6 +571,13 @@ impl InterpreterCore {
             Some("File") => ("File", NativeBuiltinModule::Buffer),
             Some("FormData") => ("FormData", NativeBuiltinModule::Buffer),
             Some("process") => ("process", NativeBuiltinModule::Process),
+            Some(candidate)
+                if let Some((name, ..)) = THREAD_GLOBALS
+                    .into_iter()
+                    .find(|(name, ..)| *name == candidate) =>
+            {
+                (name, NativeBuiltinModule::WorkerThreads)
+            }
             Some(candidate) => {
                 let matched = NATIVE_WEB_STREAM_CONSTRUCTORS
                     .into_iter()
@@ -534,6 +637,8 @@ impl InterpreterCore {
                 let process = core.source_builtin_module(module, provider, None)?;
                 core.observe_scoped_callback_result()?;
                 process
+            } else if provider == NativeBuiltinModule::WorkerThreads {
+                core.thread_global(module, name)?
             } else {
                 let intrinsics = if provider == NativeBuiltinModule::StreamWeb {
                     core.web_stream_intrinsics(Some(module))?

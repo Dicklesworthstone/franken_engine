@@ -1,0 +1,35 @@
+typeof: function,function,function,object
+in: true,true
+MessageChannel: true
+MessagePort: true
+BroadcastChannel: true
+not in the module: 0
+MessageEvent class: MessageEvent 1 Event length,name,prototype
+MessageEvent prototype: constructor,data[get]e,origin[get]e,lastEventId[get]e,source[get]e,ports[get]e,initMessageEvente,Symbol(Symbol.toStringTag)
+new MessageEvent: TypeError undefined: MessageEvent constructor: 1 argument required, but 0 found.
+CloseEvent class: CloseEvent 1 Event length,name,prototype
+CloseEvent prototype: constructor,wasClean[get]e,code[get]e,reason[get]e,Symbol(Symbol.toStringTag)
+new CloseEvent: TypeError undefined: CloseEvent constructor: 1 argument required, but 0 found.
+ErrorEvent class: ErrorEvent 2 Event length,name,prototype
+ErrorEvent prototype: constructor,message[get]e,filename[get]e,lineno[get]e,colno[get]e,error[get]e,Symbol(Symbol.toStringTag)
+new ErrorEvent: TypeError undefined: ErrorEvent constructor: 1 argument required, but 0 found.
+Navigator class: Navigator 0  length,name,prototype
+Navigator prototype: constructor,hardwareConcurrency[get]e,language[get]e,languages[get]e,userAgent[get]e,platform[get]e
+new Navigator: TypeError ERR_ILLEGAL_CONSTRUCTOR: Illegal constructor
+message event: 1,o�,l,true,true,true,x,true,false,true,[object MessageEvent]
+empty message event: ,"","",,0
+init: x null
+message event with number: TypeError undefined: MessageEvent constructor: Expected 5 to be one of: Null, Undefined, Object.
+message event with text: TypeError undefined: MessageEvent constructor: Expected a to be one of: Null, Undefined, Object.
+message event with ports 5: TypeError undefined: MessageEvent constructor: eventInitDict.ports (5) is not iterable.
+message event with ports [5]: TypeError undefined: MessageEvent constructor: Expected eventInitDict.ports[0] ("5") to be an instance of MessagePort.
+message event with source 5: TypeError undefined: MessageEvent constructor: Expected eventInitDict.source ("5") to be an instance of MessagePort.
+close event: true,1,r,close
+empty close event: false,0,""
+error event: m,f,3,-1,e
+empty error event: "","",0,0,
+navigator: number,en-US,en-US,true,Node.js/26,Linux x86_64,[object Object]
+assigned navigator: true
+strictly assigned navigator: TypeError undefined: Cannot set property navigator of #<Object> which has only a getter
+message: 1,true,true,"",,0
+broadcast: hello,true

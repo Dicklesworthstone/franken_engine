@@ -1,6 +1,7 @@
 //! `constants`, `dns`, `http2`, `v8`, `worker_threads` and `cluster` as modules
 //! that a program can load (bd-c7uks), all of `module` (bd-9qapu), the classes
-//! of `http` (bd-m7mgf) and those of `zlib` (bd-bogmv). Packages such as `graceful-fs`, `koa`, `axios`,
+//! of `http` (bd-m7mgf), those of `zlib` (bd-bogmv), and the globals that come
+//! with `worker_threads` (bd-zf91j). Packages such as `graceful-fs`, `koa`, `axios`,
 //! `pino`, `@babel/core` and `express` load them on their way and used to stop
 //! there.
 //!
@@ -151,6 +152,11 @@ fn zlib_streams_work_like_those_of_node() {
 #[test]
 fn a_checksum_is_that_of_node() {
     matches_node("crc32");
+}
+
+#[test]
+fn ports_events_and_navigator_are_globals() {
+    matches_node("message_globals");
 }
 
 /// Runs the program with the listed grants under `agent-sandbox`.
@@ -354,7 +360,7 @@ dns.lookup('localhost', (e, address, family) => console.log('localhost', e, addr
 /// print a text that is not protected.
 #[test]
 fn a_protected_value_stays_protected_on_its_way_through() {
-    const WAYS: [(&str, &str); 9] = [
+    const WAYS: [(&str, &str); 10] = [
         (
             "port",
             "const { port1, port2 } = new (require('worker_threads').MessageChannel)();\n\
@@ -397,6 +403,10 @@ fn a_protected_value_stays_protected_on_its_way_through() {
             "const z = require('zlib'), s = z.createGzip(), parts = [];\n\
              s.on('data', (part) => parts.push(part));\n\
              s.on('end', () => console.log(z.gunzipSync(Buffer.concat(parts)).toString())); s.end(text);",
+        ),
+        (
+            "message event",
+            "console.log(new MessageEvent('x', { data: [text] }).data[0]);",
         ),
     ];
     let dir = temp_dir("fe_core_module_labels");

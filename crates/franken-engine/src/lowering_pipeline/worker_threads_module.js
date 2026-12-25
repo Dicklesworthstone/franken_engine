@@ -19,23 +19,138 @@
     return failure(TypeError, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM',
       `The feature worker_threads.${name} is unavailable in this engine`);
   }
+  // Only this module can make what programs may not construct.
+  const make = {};
   let timers;
   function later(task, first, second) {
     if (timers === undefined) timers = load('timers');
     timers.setImmediate(task, first, second);
   }
 
-  // ---- messages ----
+  // ---- events ----
+  // Globals of Node without a module of their own (bd-zf91j).
+  const details = new WeakMap();
+  function detail(event, name) {
+    const values = details.get(event);
+    if (values === undefined || !(name in values)) throw new TypeError('Illegal invocation');
+    return values[name];
+  }
+  const written = (value) => (typeof value === 'string' ? `"${value}"` : String(value));
+  function settings(Class, given, init) {
+    if (given === 0) {
+      throw new TypeError(`${Class.name} constructor: 1 argument required, but 0 found.`);
+    }
+    if (init === undefined || init === null) return {};
+    if (typeof init === 'object' || typeof init === 'function') return init;
+    throw new TypeError(`${Class.name} constructor: Expected ${init} to be one of: ` +
+      'Null, Undefined, Object.');
+  }
+  const flags = ({ bubbles, cancelable, composed }) => ({ bubbles, cancelable, composed });
+  // As in Node, a negative number keeps its sign.
+  function whole(value, bits) {
+    const number = Math.trunc(Number(value)) % 2 ** bits;
+    return number || 0;
+  }
+  const wellFormed = (value) => (value === undefined ? '' : `${value}`.toWellFormed());
+  function portOf(value, name) {
+    if (value instanceof MessagePort) return value;
+    throw new TypeError(`MessageEvent constructor: Expected eventInitDict.${name} ` +
+      `("${written(value)}") to be an instance of MessagePort.`);
+  }
+  function portsOf(value) {
+    if (value === undefined) return Object.freeze([]);
+    if (value === null || typeof value !== 'object' ||
+      typeof value[Symbol.iterator] !== 'function') {
+      throw new TypeError(`MessageEvent constructor: eventInitDict.ports (${written(value)})` +
+        ' is not iterable.');
+    }
+    return Object.freeze([...value].map((entry, index) => portOf(entry, `ports[${index}]`)));
+  }
   class MessageEvent extends Event {
-    constructor(type, data) {
-      super(type);
-      const hidden = (value) => ({ value, enumerable: false, configurable: true });
-      Object.defineProperties(this, {
-        data: hidden(data), origin: hidden(''), lastEventId: hidden(''),
-        source: hidden(null), ports: hidden([])
+    constructor(type, eventInitDict) {
+      const init = settings(MessageEvent, arguments.length, eventInitDict);
+      super(type, flags(init));
+      const { data, lastEventId, origin, source } = init;
+      details.set(this, {
+        data: data === undefined ? null : data,
+        lastEventId: lastEventId === undefined ? '' : `${lastEventId}`,
+        origin: wellFormed(origin),
+        ports: portsOf(init.ports),
+        source: source === undefined || source === null ? null : portOf(source, 'source')
       });
     }
+    get data() { return detail(this, 'data'); }
+    get origin() { return detail(this, 'origin'); }
+    get lastEventId() { return detail(this, 'lastEventId'); }
+    get source() { return detail(this, 'source'); }
+    get ports() { return detail(this, 'ports'); }
+    initMessageEvent(type, bubbles = false, cancelable = false, data = null, origin = '',
+      lastEventId = '', source = null, ports = []) {
+      detail(this, 'data');
+      return new MessageEvent(type,
+        { bubbles, cancelable, data, origin, lastEventId, source, ports });
+    }
   }
+  class CloseEvent extends Event {
+    constructor(type, eventInitDict) {
+      const init = settings(CloseEvent, arguments.length, eventInitDict);
+      super(type, flags(init));
+      const { code, reason, wasClean } = init;
+      details.set(this,
+        { code: whole(code, 16), reason: wellFormed(reason), wasClean: Boolean(wasClean) });
+    }
+    get wasClean() { return detail(this, 'wasClean'); }
+    get code() { return detail(this, 'code'); }
+    get reason() { return detail(this, 'reason'); }
+  }
+  class ErrorEvent extends Event {
+    constructor(type, eventInitDict) {
+      const init = settings(ErrorEvent, arguments.length, eventInitDict);
+      super(type, flags(init));
+      const { colno, error, filename, lineno, message } = init;
+      details.set(this, {
+        colno: whole(colno, 32), error, filename: wellFormed(filename),
+        lineno: whole(lineno, 32), message: message === undefined ? '' : `${message}`
+      });
+    }
+    get message() { return detail(this, 'message'); }
+    get filename() { return detail(this, 'filename'); }
+    get lineno() { return detail(this, 'lineno'); }
+    get colno() { return detail(this, 'colno'); }
+    get error() { return detail(this, 'error'); }
+  }
+  const setLength = (Class, value) =>
+    Object.defineProperty(Class, 'length', { value, configurable: true });
+  for (const Class of [MessageEvent, CloseEvent]) setLength(Class, 1);
+  setLength(ErrorEvent, 2);
+
+  // ---- navigator ----
+  const languages = Object.freeze(['en-US']);
+  class Navigator {
+    constructor(key) {
+      if (key !== make) throw failure(TypeError, 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+    }
+    get hardwareConcurrency() { return load('os').availableParallelism(); }
+    get language() { return languages[0]; }
+    get languages() { return languages; }
+    get userAgent() { return `Node.js/${load('process').versions.node.split('.')[0]}`; }
+    get platform() {
+      const { arch, platform } = load('process');
+      return `${platform[0].toUpperCase()}${platform.slice(1)} ${arch === 'x64' ? 'x86_64' : arch}`;
+    }
+  }
+  setLength(Navigator, 0);
+  for (const Class of [MessageEvent, CloseEvent, ErrorEvent, Navigator]) {
+    for (const name of Object.getOwnPropertyNames(Class.prototype)) {
+      if (name !== 'constructor') Object.defineProperty(Class.prototype, name, { enumerable: true });
+    }
+    if (Class !== Navigator) {
+      Object.defineProperty(Class.prototype, Symbol.toStringTag,
+        { value: Class.name, configurable: true });
+    }
+  }
+
+  // ---- messages ----
   const states = new WeakMap();
   const uncloneable = new WeakSet();
   const untransferable = new WeakSet();
@@ -55,7 +170,7 @@
     state.scheduled = false;
     const waiting = state.queue;
     state.queue = [];
-    for (const data of waiting) target.dispatchEvent(new MessageEvent('message', data));
+    for (const data of waiting) target.dispatchEvent(new MessageEvent('message', { data }));
   }
   function schedule(target, state) {
     if (state.started && !state.scheduled && state.queue.length > 0) {
@@ -97,7 +212,6 @@
   }
 
   // ---- ports ----
-  const make = {};
   class MessagePort extends EventTarget {
     constructor(key) {
       if (key !== make) {
@@ -189,7 +303,7 @@
     emit(type, value) {
       const heard = this.listenerCount(type) > 0;
       const data = type === 'message' || type === 'messageerror';
-      this.dispatchEvent(data ? new MessageEvent(type, value) : new Event(type));
+      this.dispatchEvent(data ? new MessageEvent(type, { data: value }) : new Event(type));
       return heard;
     }
     listenerCount(type) {
@@ -335,6 +449,11 @@
       if (value === undefined) environment.delete(key);
       else environment.set(key, value);
     },
-    getEnvironmentData(key) { return environment.get(key); }
+    getEnvironmentData(key) { return environment.get(key); },
+    // Captured and removed by the native loader before a program sees the module.
+    __franken_thread_globals: {
+      MessageChannel, MessagePort, BroadcastChannel, MessageEvent, CloseEvent, ErrorEvent, Navigator,
+      navigator: new Navigator(make)
+    }
   };
 })()

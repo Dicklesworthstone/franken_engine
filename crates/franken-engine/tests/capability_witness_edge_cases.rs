@@ -37,11 +37,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use frankenengine_engine::capability_witness::{
-    CapabilityWitness, ConfidenceInterval, CustomTheoremExtension, DenialRecord, LifecycleState,
-    PromotionTheoremInput, PromotionTheoremKind, ProofKind, ProofObligation, PublicationEntryKind,
-    RollbackToken, SourceCapabilitySet, WitnessBuilder, WitnessError, WitnessPublicationConfig,
-    WitnessPublicationError, WitnessPublicationEvent, WitnessPublicationPipeline,
-    WitnessPublicationQuery, WitnessSchemaVersion, WitnessStore, WitnessValidator,
+    CapabilityWitness, CapabilityWitnessTrustRoot, ConfidenceInterval, CustomTheoremExtension,
+    DenialRecord, LifecycleState, PromotionTheoremInput, PromotionTheoremKind, ProofKind,
+    ProofObligation, PublicationEntryKind, RollbackToken, SourceCapabilitySet, WitnessBuilder,
+    WitnessError, WitnessPublicationConfig, WitnessPublicationError, WitnessPublicationEvent,
+    WitnessPublicationPipeline, WitnessPublicationQuery, WitnessSchemaVersion, WitnessStore,
+    WitnessValidator,
 };
 use frankenengine_engine::engine_object_id::{self, EngineObjectId, ObjectDomain, SchemaId};
 use frankenengine_engine::hash_tiers::ContentHash;
@@ -183,6 +184,21 @@ fn apply_passing_promotion_theorems(witness: &mut CapabilityWitness) {
     rebind_witness(witness, &test_signing_key());
 }
 
+/// The key that signs and approves the witnesses of this file.
+fn trust_root() -> CapabilityWitnessTrustRoot {
+    CapabilityWitnessTrustRoot::single_authority(test_signing_key().verification_key())
+}
+
+/// Approves a validated witness that a store holds: the approval goes back in
+/// under the same witness ID.
+fn approve_in(store: &mut WitnessStore, id: &EngineObjectId) {
+    let mut witness = store.get(id).unwrap().clone();
+    witness
+        .add_promotion_signature(&test_signing_key())
+        .unwrap();
+    store.insert(witness);
+}
+
 fn build_test_witness() -> CapabilityWitness {
     let cap_read = Capability::new("read-data");
     let cap_write = Capability::new("write-data");
@@ -231,13 +247,18 @@ fn build_promoted_witness(seed: u64) -> CapabilityWitness {
     .unwrap();
     apply_passing_promotion_theorems(&mut witness);
     witness.transition_to(LifecycleState::Validated).unwrap();
-    witness.transition_to(LifecycleState::Promoted).unwrap();
+    witness
+        .add_promotion_signature(&test_signing_key())
+        .unwrap();
+    witness
+        .transition_to_with_trust_root(LifecycleState::Promoted, &trust_root())
+        .unwrap();
     witness
 }
 
 fn publication_pipeline(epoch: u64, key_seed: u8) -> (WitnessPublicationPipeline, SigningKey) {
     let head_signing_key = SigningKey::from_bytes([key_seed; 32]).unwrap();
-    let pipeline = WitnessPublicationPipeline::new(
+    let mut pipeline = WitnessPublicationPipeline::new(
         SecurityEpoch::from_raw(epoch),
         head_signing_key.clone(),
         WitnessPublicationConfig {
@@ -247,6 +268,7 @@ fn publication_pipeline(epoch: u64, key_seed: u8) -> (WitnessPublicationPipeline
         },
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     (pipeline, head_signing_key)
 }
 
@@ -855,7 +877,7 @@ fn store_transition_unknown_witness_errors() {
 
 #[test]
 fn store_tracks_active_per_extension_independently() {
-    let mut store = WitnessStore::new();
+    let mut store = WitnessStore::with_trust_root(trust_root());
 
     // Witness for extension A
     let cap_a = Capability::new("cap-a");
@@ -896,6 +918,7 @@ fn store_tracks_active_per_extension_independently() {
     // Activate both
     for wid in [&wa_id, &wb_id] {
         store.transition(wid, LifecycleState::Validated).unwrap();
+        approve_in(&mut store, wid);
         store.transition(wid, LifecycleState::Promoted).unwrap();
         store.transition(wid, LifecycleState::Active).unwrap();
     }
@@ -1427,6 +1450,7 @@ fn pipeline_checkpoints_emitted_at_interval() {
         },
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
 
     // Publish 3 witnesses → 3 log entries → checkpoints at entries 2
     for seed in 130..133 {
@@ -1475,6 +1499,7 @@ fn pipeline_with_governance_records_entries() {
         },
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
 
     let w = build_promoted_witness(150);
     let wid = w.witness_id.clone();
@@ -1779,7 +1804,8 @@ fn lattice_multi_hop_expansion_satisfies_merge() {
 fn pipeline_accepts_active_witness_for_publication() {
     let (mut pipeline, _) = publication_pipeline(2200, 27);
     let mut w = build_promoted_witness(190);
-    w.transition_to(LifecycleState::Active).unwrap();
+    w.transition_to_with_trust_root(LifecycleState::Active, &trust_root())
+        .unwrap();
     // Active state should also be accepted for publication
     let pub_id = pipeline.publish_witness(w, 100);
     assert!(pub_id.is_ok());
@@ -1865,12 +1891,13 @@ fn different_transcript_hash_produces_different_witness() {
 
 #[test]
 fn store_serde_roundtrip_preserves_active_pairs() {
-    let mut store = WitnessStore::new();
+    let mut store = WitnessStore::with_trust_root(trust_root());
     let w = build_test_witness();
     let wid = w.witness_id.clone();
     let ext_id = w.extension_id.clone();
     store.insert(w);
     store.transition(&wid, LifecycleState::Validated).unwrap();
+    approve_in(&mut store, &wid);
     store.transition(&wid, LifecycleState::Promoted).unwrap();
     store.transition(&wid, LifecycleState::Active).unwrap();
 

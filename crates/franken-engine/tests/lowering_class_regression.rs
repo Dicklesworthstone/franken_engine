@@ -139,9 +139,8 @@ fn static_only_class_declaration_without_constructor_lowers_static_member() {
     )));
     assert!(ops.iter().any(|op| matches!(
         op,
-        Ir1Op::SetProperty {
+        Ir1Op::DefineMethod {
             key: Ir1PropertyKey::Static(key),
-            ..
         } if key == "make"
     )));
 }

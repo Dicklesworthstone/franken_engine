@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use frankenengine_engine::ambient_authority::{
     AuditConfig, AuditResult, ExemptionRegistry, ForbiddenCallCategory, SourceAuditor,
@@ -19,6 +20,7 @@ use frankenengine_engine::hash_tiers::ContentHash;
 use frankenengine_engine::ir_contract::{
     CapabilityTag, Ir3Instruction, Ir3Module, RegRange, WitnessEventKind,
 };
+use frankenengine_extension_host::host_io::SandboxedHostIo;
 use serde::Serialize;
 
 const CLAIM_ID: &str = "FE-CLAIM-006";
@@ -26,6 +28,10 @@ const BEAD_ID: &str = "bd-ly6hp.4";
 const SCHEMA_VERSION: &str =
     "franken-engine.idea-wizard-xiii-capability-typed-ambient-authority-proof.runtime.v1";
 const COVERED_INPUT_SUBSET: &str = "capability_typed_manifest_ir_hostcall_v1";
+/// What the module asks for. It exists below the root of every case, so only
+/// the grant decides whether the module gets it.
+const DECLARED_FILE: &str = "declared.txt";
+const DECLARED_TEXT: &str = "read with the declared capability";
 
 fn execution_caps() -> BTreeSet<RuntimeCapability> {
     BTreeSet::from([
@@ -94,8 +100,12 @@ fn hostcall_module(capability: &str) -> Ir3Module {
         ContentHash::compute(format!("manifest:{capability}").as_bytes()),
         "bd-ly6hp.4-manifest-hostcall",
     );
+    module.constant_pool = vec![DECLARED_FILE.into()];
     module.instructions = vec![
-        Ir3Instruction::LoadInt { dst: 0, value: 1 },
+        Ir3Instruction::LoadStr {
+            dst: 0,
+            pool_index: 0,
+        },
         Ir3Instruction::HostCall {
             capability: CapabilityTag(capability.to_string()),
             args: RegRange { start: 0, count: 1 },
@@ -115,7 +125,11 @@ fn run_hostcall_case(
 ) -> RuntimeCase {
     let mut config = InterpreterConfig::quickjs_defaults();
     config.granted_capabilities = granted.clone();
-    let lane = QuickJsLane::with_config(config);
+    let root = tempfile::tempdir().expect("host root");
+    std::fs::write(root.path().join(DECLARED_FILE), DECLARED_TEXT).expect("declared file");
+    let host = SandboxedHostIo::with_root(root.path()).expect("sandboxed host");
+    let mut lane = QuickJsLane::with_config(config);
+    lane.set_host_io(Arc::new(host), None);
     let result = lane.execute(&hostcall_module(capability), case_id);
 
     match (expected, result) {

@@ -25,11 +25,11 @@ use std::collections::BTreeSet;
 use std::collections::BTreeMap;
 
 use frankenengine_engine::capability_witness::{
-    CapabilityWitness, ConfidenceInterval, CustomTheoremExtension, DenialRecord, LifecycleState,
-    PromotionTheoremInput, PromotionTheoremKind, PromotionTheoremReport, ProofKind,
-    ProofObligation, PublicationEntryKind, RollbackToken, SourceCapabilitySet, WitnessBuilder,
-    WitnessError, WitnessIndexQuery, WitnessPublicationConfig, WitnessPublicationPipeline,
-    WitnessSchemaVersion, WitnessStore, WitnessValidator,
+    CapabilityWitness, CapabilityWitnessTrustRoot, ConfidenceInterval, CustomTheoremExtension,
+    DenialRecord, LifecycleState, PromotionTheoremInput, PromotionTheoremKind,
+    PromotionTheoremReport, ProofKind, ProofObligation, PublicationEntryKind, RollbackToken,
+    SourceCapabilitySet, WitnessBuilder, WitnessError, WitnessIndexQuery, WitnessPublicationConfig,
+    WitnessPublicationPipeline, WitnessSchemaVersion, WitnessStore, WitnessValidator,
 };
 use frankenengine_engine::engine_object_id::{self, EngineObjectId, ObjectDomain, SchemaId};
 use frankenengine_engine::hash_tiers::ContentHash;
@@ -1195,11 +1195,17 @@ fn test_signing_key() -> SigningKey {
     SigningKey::from_bytes([0x42u8; 32]).unwrap()
 }
 
-fn trust_theorem_report_signer(witness: &mut CapabilityWitness, signing_key: &SigningKey) {
-    witness.metadata.insert(
-        "trusted_synthesizer_verification_key".to_string(),
-        signing_key.verification_key().to_hex(),
-    );
+/// Names the signer of theorem reports. It is part of what the synthesizer
+/// signs, so it is set before the witness is built.
+const REPORT_SIGNER: &str = "trusted_synthesizer_verification_key";
+
+fn test_key_hex() -> String {
+    test_signing_key().verification_key().to_hex()
+}
+
+/// The key that signs and approves the witnesses of this file.
+fn trust_root() -> CapabilityWitnessTrustRoot {
+    CapabilityWitnessTrustRoot::single_authority(test_signing_key().verification_key())
 }
 
 trait TestPromotionTheoremSigning {
@@ -1261,7 +1267,7 @@ fn make_proof(cap: &Capability, kind: ProofKind, tag: &str) -> ProofObligation {
 /// Build a minimal valid witness in Draft state via WitnessBuilder.
 fn build_minimal_witness() -> CapabilityWitness {
     let cap = Capability::new("fs.read");
-    let mut witness = WitnessBuilder::new(
+    WitnessBuilder::new(
         test_extension_id(),
         test_policy_id(),
         SecurityEpoch::from_raw(1),
@@ -1272,10 +1278,9 @@ fn build_minimal_witness() -> CapabilityWitness {
     .proof(make_proof(&cap, ProofKind::StaticAnalysis, "proof-fs-read"))
     .confidence(ConfidenceInterval::from_trials(1000, 980))
     .replay_seed(42)
+    .meta(REPORT_SIGNER, test_key_hex())
     .build()
-    .expect("build minimal witness");
-    trust_theorem_report_signer(&mut witness, &test_signing_key());
-    witness
+    .expect("build minimal witness")
 }
 
 /// Build a witness with multiple capabilities and denial records.
@@ -1283,7 +1288,7 @@ fn build_rich_witness() -> CapabilityWitness {
     let cap_read = Capability::new("fs.read");
     let cap_write = Capability::new("fs.write");
     let cap_net = Capability::new("net.connect");
-    let mut witness = WitnessBuilder::new(
+    WitnessBuilder::new(
         test_extension_id(),
         test_policy_id(),
         SecurityEpoch::from_raw(5),
@@ -1310,10 +1315,9 @@ fn build_rich_witness() -> CapabilityWitness {
     .transcript_hash(ContentHash::compute(b"rich-transcript"))
     .meta("owner", "test-team")
     .meta("version", "3")
+    .meta(REPORT_SIGNER, test_key_hex())
     .build()
-    .expect("build rich witness");
-    trust_theorem_report_signer(&mut witness, &test_signing_key());
-    witness
+    .expect("build rich witness")
 }
 
 fn make_promotion_input(witness: &CapabilityWitness) -> PromotionTheoremInput {
@@ -1331,14 +1335,18 @@ fn make_promotion_input(witness: &CapabilityWitness) -> PromotionTheoremInput {
 }
 
 fn promote_witness(witness: &mut CapabilityWitness) {
-    trust_theorem_report_signer(witness, &test_signing_key());
     let input = make_promotion_input(witness);
     let report = witness.evaluate_promotion_theorems(&input).unwrap();
     witness
         .apply_promotion_theorem_report(&report)
         .expect("promotion theorem report should be valid");
     witness.transition_to(LifecycleState::Validated).unwrap();
-    witness.transition_to(LifecycleState::Promoted).unwrap();
+    witness
+        .add_promotion_signature(&test_signing_key())
+        .unwrap();
+    witness
+        .transition_to_with_trust_root(LifecycleState::Promoted, &trust_root())
+        .unwrap();
 }
 
 // ===========================================================================
@@ -1954,10 +1962,22 @@ fn full_lifecycle_transition_chain() {
     witness
         .apply_promotion_theorem_report(&report)
         .expect("promotion theorem report should be valid");
-    witness.transition_to(LifecycleState::Promoted).unwrap();
+    witness
+        .add_promotion_signature(&test_signing_key())
+        .unwrap();
+    witness
+        .transition_to_with_trust_root(LifecycleState::Promoted, &trust_root())
+        .unwrap();
     assert_eq!(witness.lifecycle_state, LifecycleState::Promoted);
 
-    witness.transition_to(LifecycleState::Active).unwrap();
+    // Without the operator's trust root nothing becomes active.
+    assert!(matches!(
+        witness.transition_to(LifecycleState::Active),
+        Err(WitnessError::SignatureInvalid { .. })
+    ));
+    witness
+        .transition_to_with_trust_root(LifecycleState::Active, &trust_root())
+        .unwrap();
     assert_eq!(witness.lifecycle_state, LifecycleState::Active);
 
     witness.transition_to(LifecycleState::Revoked).unwrap();
@@ -2120,11 +2140,13 @@ fn store_transition_draft_to_validated() {
 
 #[test]
 fn store_active_for_extension_tracks_active_witness() {
-    let mut store = WitnessStore::new();
+    let mut store = WitnessStore::with_trust_root(trust_root());
     let mut witness = build_minimal_witness();
     let ext_id = witness.extension_id.clone();
     promote_witness(&mut witness);
-    witness.transition_to(LifecycleState::Active).unwrap();
+    witness
+        .transition_to_with_trust_root(LifecycleState::Active, &trust_root())
+        .unwrap();
     let wid = witness.witness_id.clone();
     store.insert(witness);
     let active = store.active_for_extension(&ext_id).unwrap();
@@ -2274,6 +2296,7 @@ fn pipeline_publish_and_query() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     let pub_id = pipeline.publish_witness(witness, 100).unwrap();
@@ -2295,6 +2318,7 @@ fn pipeline_publish_draft_fails() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let witness = build_minimal_witness();
     let result = pipeline.publish_witness(witness, 100);
     assert!(matches!(
@@ -2315,6 +2339,7 @@ fn pipeline_duplicate_publish_fails() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     let witness_clone = witness.clone();
@@ -2338,6 +2363,7 @@ fn pipeline_revoke_and_query_excluding_revoked() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     let wid = witness.witness_id.clone();
@@ -2365,6 +2391,7 @@ fn pipeline_revoke_empty_reason_fails() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     let wid = witness.witness_id.clone();
@@ -2388,6 +2415,7 @@ fn pipeline_revoke_already_revoked_fails() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     let wid = witness.witness_id.clone();
@@ -2412,6 +2440,7 @@ fn pipeline_events_emitted() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     let wid = witness.witness_id.clone();
@@ -2435,6 +2464,7 @@ fn pipeline_evidence_entries_emitted() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     pipeline.publish_witness(witness, 100).unwrap();
@@ -2455,6 +2485,7 @@ fn pipeline_verify_publication_succeeds() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     let pub_id = pipeline.publish_witness(witness, 100).unwrap();
@@ -2477,6 +2508,7 @@ fn pipeline_log_entries_grow_with_publications() {
         },
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     pipeline.publish_witness(witness, 100).unwrap();
@@ -2496,6 +2528,7 @@ fn pipeline_query_by_extension_id() {
         WitnessPublicationConfig::default(),
     )
     .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
     let mut witness = build_rich_witness();
     promote_witness(&mut witness);
     let ext_id = witness.extension_id.clone();
@@ -2576,12 +2609,13 @@ fn custom_theorem_extension_serde_roundtrip() {
 
 #[test]
 fn store_supersedes_previous_active_witness_on_new_active() {
-    let mut store = WitnessStore::new();
+    let mut store = WitnessStore::with_trust_root(trust_root());
 
     // First witness -> Active
     let mut w1 = build_minimal_witness();
     promote_witness(&mut w1);
-    w1.transition_to(LifecycleState::Active).unwrap();
+    w1.transition_to_with_trust_root(LifecycleState::Active, &trust_root())
+        .unwrap();
     let w1_id = w1.witness_id.clone();
     let ext_id = w1.extension_id.clone();
     store.insert(w1);
@@ -2598,10 +2632,12 @@ fn store_supersedes_previous_active_witness_on_new_active() {
     .require(cap.clone())
     .proof(make_proof(&cap, ProofKind::StaticAnalysis, "proof2"))
     .confidence(ConfidenceInterval::from_trials(1000, 990))
+    .meta(REPORT_SIGNER, test_key_hex())
     .build()
     .unwrap();
     promote_witness(&mut w2);
-    w2.transition_to(LifecycleState::Active).unwrap();
+    w2.transition_to_with_trust_root(LifecycleState::Active, &trust_root())
+        .unwrap();
     let w2_id = w2.witness_id.clone();
     store.insert(w2);
 

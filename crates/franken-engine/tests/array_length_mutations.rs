@@ -10,14 +10,18 @@ use frankenengine_engine::runtime_config::RuntimeConfig;
 use std::collections::BTreeMap;
 
 fn run(source: &str, lane: LaneChoice) -> Result<Vec<String>, String> {
+    run_with(source, lane, RuntimeConfig::default())
+}
+
+fn run_with(source: &str, lane: LaneChoice, runtime: RuntimeConfig) -> Result<Vec<String>, String> {
     let mut orchestrator = ExecutionOrchestrator::try_new_lab_with_runtime_config(
         OrchestratorConfig {
             force_lane: Some(lane),
             ..OrchestratorConfig::default()
         },
-        RuntimeConfig::default(),
+        runtime,
     )
-    .expect("ordinary runtime budgets");
+    .expect("runtime budgets");
     let package = ExtensionPackage {
         extension_id: "sparse-length-mutations".into(),
         source: source.into(),
@@ -46,8 +50,15 @@ fn length_mutators_preserve_live_callbacks_and_partial_failures() {
     let expected: Vec<_> = include_str!("fixtures/array_storage/length_mutations.expected")
         .lines()
         .collect();
+    // The whole fixture needs 1.2 million instructions.
+    let mut runtime = RuntimeConfig::default();
+    runtime.execution.deterministic_budget = 5_000_000;
+    runtime.execution.throughput_budget = 5_000_000;
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        assert_eq!(run(source, lane).expect("native length mutation"), expected);
+        assert_eq!(
+            run_with(source, lane, runtime.clone()).expect("native length mutation"),
+            expected
+        );
     }
 }
 

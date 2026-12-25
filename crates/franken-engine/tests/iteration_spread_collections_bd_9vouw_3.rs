@@ -397,7 +397,7 @@ const sensitive = 'label-marker';
 class CustomMap extends Map {{ set(key, value) {{ return super.set(key, value); }} }}
 const first = {{ get 0() {{ return sensitive; }}, get 1() {{ return Math.abs(-7); }} }};
 const second = {{ get 0() {{ return String('public'); }}, get 1() {{ return Math.abs(-9); }} }};
-new {}([first, second]);
+[...new {}([first, second]).keys()][0];
 "#,
             if subclass { "CustomMap" } else { "Map" }
         );
@@ -474,11 +474,11 @@ fn exposed_collection_prefixes_retain_labels_after_failed_construction() {
         let yielded = if pairs {
             "{ 0: key, get 1() { return sensitive; } }"
         } else {
-            "(sensitive === 'private-value' ? key : key)"
+            "[key][Number(sensitive !== 'private-value')]"
         };
-        let completion = "console.log('public-control'); read.call(exposed, key);";
-        let source = format!(
-            r#"
+        let program = |after_failure: &str| {
+            format!(
+                r#"
 const sensitive = 'label-marker';
 const key = 'key-marker';
 const original = {constructor}.prototype.{adder};
@@ -489,15 +489,24 @@ Object.defineProperty({constructor}.prototype, '{adder}', {{
 }});
 function* entries() {{ yield {yielded}; throw new Error('stop'); }}
 try {{ new {constructor}(entries()); }} catch (error) {{}}
-{completion}
+{after_failure}
+read.call(exposed, key);
 "#
-        );
+            )
+        };
+        let silent = program("");
+        let printing = program("console.log('public-control');");
         for config in constructor_configurations() {
             let alias_register = config.max_registers - 1;
             let key_register = alias_register - 1;
-            let mut construct = labelled_constructor_module(&source, alias_register);
-            replace_constructor_marker(&mut construct, "key-marker", key_register);
-            for label in [Label::Public, Label::Secret] {
+            for (label, prints) in [
+                (Label::Public, true),
+                (Label::Secret, true),
+                (Label::Secret, false),
+            ] {
+                let source = if prints { &printing } else { &silent };
+                let mut construct = labelled_constructor_module(source, alias_register);
+                replace_constructor_marker(&mut construct, "key-marker", key_register);
                 let mut core = InterpreterCore::new(config.clone(), "collection-retained-prefix");
                 let key = core.alloc_object_with_prototype(None).unwrap();
                 core.seed_register(key_register, Value::Object(key))
@@ -506,14 +515,25 @@ try {{ new {constructor}(entries()); }} catch (error) {{}}
                     .unwrap();
                 core.set_register_label(alias_register, label.clone())
                     .unwrap();
-                let result = core
-                    .execute(&construct)
-                    .expect("construction failure is caught");
-                // This public sink proves the catch PC and the seed's
-                // callback scope have rejoined before the cached read
-                // observes the collection through its preexisting alias.
-                assert_eq!(core.console_output().len(), 1);
-                assert_eq!(core.console_output()[0].message, "public-control");
+                let result = core.execute(&construct);
+                if prints && label == Label::Secret {
+                    // An error that leaves a constructor holding protected data
+                    // counts for the whole run (bd-y5haz).
+                    assert!(
+                        matches!(result, Err(InterpreterError::CapabilityDenied { .. })),
+                        "{constructor}.{method}: {result:?}"
+                    );
+                    assert!(core.console_output().is_empty(), "{constructor}.{method}");
+                    continue;
+                }
+                let result = result.expect("construction failure is caught");
+                if prints {
+                    // The catch PC and the seed's callback scope have rejoined
+                    // before the cached read observes the collection through
+                    // its preexisting alias.
+                    assert_eq!(result.console_output.len(), 1);
+                    assert_eq!(result.console_output[0].message, "public-control");
+                }
                 let expected = if method == "get" {
                     Value::str("private-value")
                 } else {
@@ -527,6 +547,46 @@ try {{ new {constructor}(entries()); }} catch (error) {{}}
                     "{constructor}.{method}"
                 );
             }
+        }
+    }
+}
+
+/// bd-jhyku: a generator that threw, or that was asked again after its end,
+/// had the memory recounted in the middle of a call and lost what the call had
+/// reserved; sorting text in place missed the room for texts on their way to a
+/// new place.
+#[test]
+fn failed_generators_and_sorted_texts_leave_an_exact_memory_estimate() {
+    let generators = "function* one() { yield 1; } \
+         function* stops() { yield [1, 2]; throw new Error('stop'); }";
+    for body in [
+        "try { for (const entry of stops()) {} } catch (error) {}",
+        "try { for (const entry of stops()) { continue; } } catch (error) {} \
+         try { for (const entry of stops()) {} } catch (error) {}",
+        "try { new Set(stops()); } catch (error) {}",
+        "try { new Map(stops()); } catch (error) {}",
+        "try { Array.from(stops()); } catch (error) {}",
+        "try { [...stops()]; } catch (error) {}",
+        "const used = one(); for (const entry of used) {} for (const entry of used) {} \
+         new Set(used); Array.from(used);",
+        "const unused = one(); unused.return(5); for (const entry of unused) {} new Set(unused);",
+        "const unused = stops(); try { unused.throw(new Error('early')); } catch (error) {} \
+         new Set(unused);",
+        "['a long enough text', 'b', 'another long text', 'a', 'zzzzzzzzzz', 'c'].sort();",
+        "['b', 'c', 'd', 'the first long text', 'the second long text'].sort().reverse().sort();",
+        "[3, 'a long enough text', 1, 'b', 2.5, 'another long text'].sort();",
+        "Object.getOwnPropertyNames(String.prototype).sort();",
+    ] {
+        let module = lower_constructor_source(&format!("{generators} {body}"));
+        for config in constructor_configurations() {
+            let mut core = InterpreterCore::new(config, "exact-memory-estimate");
+            core.execute(&module)
+                .unwrap_or_else(|error| panic!("{body}: {error:?}"));
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes(),
+                "{body}"
+            );
         }
     }
 }
@@ -559,9 +619,20 @@ values.call(exposed).next().done;
                     .unwrap();
                 core.set_register_label(alias_register, label.clone())
                     .unwrap();
-                let result = core.execute(&construct).expect("empty iteration succeeds");
-                assert_eq!(core.console_output().len(), 1);
-                assert_eq!(core.console_output()[0].message, "public-control");
+                let result = core.execute(&construct);
+                if label == Label::Secret {
+                    // How long the iteration went on depended on the secret,
+                    // so nothing after it may be printed.
+                    assert!(
+                        matches!(result, Err(InterpreterError::CapabilityDenied { .. })),
+                        "{constructor}: {result:?}"
+                    );
+                    assert!(core.console_output().is_empty(), "{constructor}");
+                    continue;
+                }
+                let result = result.expect("empty iteration succeeds");
+                assert_eq!(result.console_output.len(), 1);
+                assert_eq!(result.console_output[0].message, "public-control");
                 assert_eq!(result.value, Value::Bool(true), "{constructor}");
                 assert_eq!(result.completion_label, label, "{constructor}");
                 assert_eq!(
@@ -613,9 +684,20 @@ fn direct_and_borrowed_collection_writes_label_preexisting_aliases() {
                     core.seed_register(alias_register, value).unwrap();
                     core.set_register_label(alias_register, label.clone())
                         .unwrap();
-                    let result = core.execute(&write).expect("collection write succeeds");
-                    assert_eq!(core.console_output().len(), 1);
-                    assert_eq!(core.console_output()[0].message, "public-control");
+                    let result = core.execute(&write);
+                    if label == Label::Secret && (borrowed || constructor == "Set") {
+                        // `call` and a protected element count for the whole
+                        // run, so there is no output after them.
+                        assert!(
+                            matches!(result, Err(InterpreterError::CapabilityDenied { .. })),
+                            "{constructor}, borrowed={borrowed}: {result:?}"
+                        );
+                        assert!(core.console_output().is_empty());
+                        continue;
+                    }
+                    let result = result.expect("collection write succeeds");
+                    assert_eq!(result.console_output.len(), 1);
+                    assert_eq!(result.console_output[0].message, "public-control");
                     assert_eq!(
                         result.value,
                         if pairs {
@@ -658,7 +740,7 @@ const source = {{
         return {{ next() {{ return {{ done: true }}; }} }};
     }}
 }};
-const selected = choice ? source : source;
+const selected = [source][Number(!choice)];
 console.log('public-control');
 {operation};
 "#
@@ -666,10 +748,16 @@ console.log('public-control');
         for config in constructor_configurations() {
             let input_register = config.max_registers - 1;
             let module = labelled_constructor_module(&source, input_register);
-            assert!(module.instructions.iter().any(|instruction| matches!(
-                instruction,
-                Ir3Instruction::HostCall { capability: actual, .. } if actual.0 == capability
-            )));
+            // A static method is called through the function it is now.
+            assert!(
+                capability == "builtin:ObjectFromEntries"
+                    || module.instructions.iter().any(|instruction| matches!(
+                        instruction,
+                        Ir3Instruction::HostCall { capability: actual, .. }
+                            if actual.0 == capability
+                    )),
+                "{capability}"
+            );
             for label in [Label::Public, Label::Secret] {
                 let mut core = InterpreterCore::new(config.clone(), "classified-iterable-input");
                 core.seed_register(input_register, Value::Bool(true))
@@ -677,20 +765,22 @@ console.log('public-control');
                 core.set_register_label(input_register, label.clone())
                     .unwrap();
                 let outcome = core.execute(&module);
-                if label == Label::Public {
-                    outcome.expect("public iterator selection permits its callback");
-                    assert_eq!(core.console_output().len(), 2, "{capability}");
-                    assert_eq!(core.console_output()[1].message, "iterator-callback");
+                let printed = if label == Label::Public {
+                    let result = outcome.expect("public iterator selection permits its callback");
+                    assert_eq!(result.console_output.len(), 2, "{capability}");
+                    assert_eq!(result.console_output[1].message, "iterator-callback");
+                    result.console_output
                 } else {
                     assert!(
                         matches!(outcome, Err(InterpreterError::CapabilityDenied { .. })),
                         "{capability}: {outcome:?}"
                     );
                     assert_eq!(core.console_output().len(), 1, "{capability}");
-                }
-                // Reaching this public sink proves the conditional PC ended;
-                // only the selected iterable's register carries the input label.
-                assert_eq!(core.console_output()[0].message, "public-control");
+                    core.console_output().to_vec()
+                };
+                // The selection itself does not mark the run; only the
+                // selected iterable's register carries the input label.
+                assert_eq!(printed[0].message, "public-control");
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes(),

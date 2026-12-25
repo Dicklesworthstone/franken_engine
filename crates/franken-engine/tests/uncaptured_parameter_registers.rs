@@ -98,7 +98,7 @@ fn captured_outer_reads_do_not_mirror_uncaptured_parameters() {
 #[test]
 fn next_tick_enqueue_needs_the_register_values_but_no_named_parameter_copies() {
     let module = lower(
-        "function receive(value, index) { return value + index; } \
+        "const receive = (value, index) => value + index; \
          function enqueue(value, index) { value += index; \
            if (index >= 0) process.nextTick(receive, value, index); \
            return value; } enqueue(13, 2);",

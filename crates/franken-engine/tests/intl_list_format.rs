@@ -6,7 +6,10 @@ use frankenengine_engine::HybridRouter;
 
 fn console_output(source: &str) -> Result<String, String> {
     let mut engine = HybridRouter::default();
-    let outcome = engine.eval(source).map_err(|error| error.to_string())?;
+    // The table of exact cases needs 176,000 instructions.
+    let outcome = engine
+        .eval_with_instruction_budget(source, 1_000_000)
+        .map_err(|error| error.to_string())?;
     Ok(outcome
         .console_output
         .iter()

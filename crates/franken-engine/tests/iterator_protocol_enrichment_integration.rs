@@ -841,7 +841,7 @@ fn enrichment_step_indices_in_trace_are_sequential() {
 fn enrichment_schema_version_format() {
     assert!(ITERATOR_PROTOCOL_SCHEMA_VERSION.starts_with("franken-engine."));
     assert!(ITERATOR_PROTOCOL_SCHEMA_VERSION.contains("iterator-protocol"));
-    assert!(ITERATOR_PROTOCOL_SCHEMA_VERSION.ends_with(".v2"));
+    assert!(ITERATOR_PROTOCOL_SCHEMA_VERSION.ends_with(".v3"));
 }
 
 #[test]

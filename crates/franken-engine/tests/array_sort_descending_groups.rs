@@ -5,8 +5,9 @@
 use frankenengine_engine::HybridRouter;
 
 fn check(source: &str, expected: &[&str]) {
+    // The largest program needs 224,000 instructions.
     let outcome = HybridRouter::default()
-        .eval(source)
+        .eval_with_instruction_budget(source, 1_000_000)
         .unwrap_or_else(|error| panic!("evaluation failed: {error}"));
     let lines: Vec<_> = outcome
         .console_output

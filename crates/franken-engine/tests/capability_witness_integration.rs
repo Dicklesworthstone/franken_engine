@@ -21,12 +21,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use frankenengine_engine::capability_witness::{
-    CapabilityEscrowReceiptRecord, CapabilityWitness, ConfidenceInterval, CustomTheoremExtension,
-    DenialRecord, LifecycleState, PromotionTheoremInput, PromotionTheoremKind, ProofKind,
-    ProofObligation, PublicationEntryKind, RollbackToken, SourceCapabilitySet, WitnessBuilder,
-    WitnessError, WitnessIndexQuery, WitnessIndexStore, WitnessPublicationConfig,
-    WitnessPublicationError, WitnessPublicationPipeline, WitnessPublicationQuery,
-    WitnessReplayJoinQuery, WitnessSchemaVersion, WitnessStore, WitnessValidator,
+    CapabilityEscrowReceiptRecord, CapabilityWitness, CapabilityWitnessTrustRoot,
+    ConfidenceInterval, CustomTheoremExtension, DenialRecord, LifecycleState,
+    PromotionTheoremInput, PromotionTheoremKind, ProofKind, ProofObligation, PublicationEntryKind,
+    RollbackToken, SourceCapabilitySet, WitnessBuilder, WitnessError, WitnessIndexQuery,
+    WitnessIndexStore, WitnessPublicationConfig, WitnessPublicationError,
+    WitnessPublicationPipeline, WitnessPublicationQuery, WitnessReplayJoinQuery,
+    WitnessSchemaVersion, WitnessStore, WitnessValidator,
 };
 use frankenengine_engine::engine_object_id::{self, EngineObjectId, ObjectDomain, SchemaId};
 use frankenengine_engine::hash_tiers::ContentHash;
@@ -168,6 +169,19 @@ fn rebind(witness: &mut CapabilityWitness, sk: &SigningKey) {
     witness.synthesizer_signature = sig.to_bytes().to_vec();
 }
 
+/// The key that signs and approves the witnesses of this file.
+fn trust_root() -> CapabilityWitnessTrustRoot {
+    CapabilityWitnessTrustRoot::single_authority(make_sk(13).verification_key())
+}
+
+/// Approves a validated witness that a store holds: the approval goes back in
+/// under the same witness ID.
+fn approve_in(store: &mut WitnessStore, id: &EngineObjectId) {
+    let mut witness = store.get(id).unwrap().clone();
+    witness.add_promotion_signature(&make_sk(13)).unwrap();
+    store.insert(witness);
+}
+
 fn build_draft_witness() -> CapabilityWitness {
     let cap_r = Capability::new("read-data");
     let cap_w = Capability::new("write-data");
@@ -216,7 +230,9 @@ fn build_promoted(seed: u64) -> CapabilityWitness {
     .unwrap();
     apply_passing_theorems(&mut w, &make_sk(13));
     w.transition_to(LifecycleState::Validated).unwrap();
-    w.transition_to(LifecycleState::Promoted).unwrap();
+    w.add_promotion_signature(&make_sk(13)).unwrap();
+    w.transition_to_with_trust_root(LifecycleState::Promoted, &trust_root())
+        .unwrap();
     w
 }
 
@@ -246,7 +262,9 @@ fn build_promoted_for_extension(
     .unwrap();
     apply_passing_theorems(&mut w, &make_sk(13));
     w.transition_to(LifecycleState::Validated).unwrap();
-    w.transition_to(LifecycleState::Promoted).unwrap();
+    w.add_promotion_signature(&make_sk(13)).unwrap();
+    w.transition_to_with_trust_root(LifecycleState::Promoted, &trust_root())
+        .unwrap();
     w
 }
 
@@ -260,12 +278,14 @@ fn index_ctx() -> EventContext {
 }
 
 fn default_pipeline(sk: &SigningKey) -> WitnessPublicationPipeline {
-    WitnessPublicationPipeline::new(
+    let mut pipeline = WitnessPublicationPipeline::new(
         SecurityEpoch::from_raw(500),
         SigningKey::from_bytes(*sk.as_bytes()).unwrap(),
         WitnessPublicationConfig::default(),
     )
-    .unwrap()
+    .unwrap();
+    pipeline.set_witness_trust_root(trust_root());
+    pipeline
 }
 
 fn governance_config() -> WitnessPublicationConfig {
@@ -775,8 +795,16 @@ fn full_lifecycle_draft_to_superseded() {
     let mut w = build_draft_witness();
     assert_eq!(w.lifecycle_state, LifecycleState::Draft);
     w.transition_to(LifecycleState::Validated).unwrap();
-    w.transition_to(LifecycleState::Promoted).unwrap();
-    w.transition_to(LifecycleState::Active).unwrap();
+    w.add_promotion_signature(&make_sk(13)).unwrap();
+    w.transition_to_with_trust_root(LifecycleState::Promoted, &trust_root())
+        .unwrap();
+    // Without the operator's trust root nothing becomes active.
+    assert!(matches!(
+        w.transition_to(LifecycleState::Active),
+        Err(WitnessError::SignatureInvalid { .. })
+    ));
+    w.transition_to_with_trust_root(LifecycleState::Active, &trust_root())
+        .unwrap();
     w.transition_to(LifecycleState::Superseded).unwrap();
     assert!(w.lifecycle_state.is_terminal());
 }
@@ -785,8 +813,11 @@ fn full_lifecycle_draft_to_superseded() {
 fn full_lifecycle_draft_to_revoked() {
     let mut w = build_draft_witness();
     w.transition_to(LifecycleState::Validated).unwrap();
-    w.transition_to(LifecycleState::Promoted).unwrap();
-    w.transition_to(LifecycleState::Active).unwrap();
+    w.add_promotion_signature(&make_sk(13)).unwrap();
+    w.transition_to_with_trust_root(LifecycleState::Promoted, &trust_root())
+        .unwrap();
+    w.transition_to_with_trust_root(LifecycleState::Active, &trust_root())
+        .unwrap();
     w.transition_to(LifecycleState::Revoked).unwrap();
     assert!(w.lifecycle_state.is_terminal());
 }
@@ -1201,12 +1232,13 @@ fn store_insert_and_get() {
 
 #[test]
 fn store_lifecycle_to_active() {
-    let mut s = WitnessStore::new();
+    let mut s = WitnessStore::with_trust_root(trust_root());
     let w = build_draft_witness();
     let wid = w.witness_id.clone();
     let eid = w.extension_id.clone();
     s.insert(w);
     s.transition(&wid, LifecycleState::Validated).unwrap();
+    approve_in(&mut s, &wid);
     s.transition(&wid, LifecycleState::Promoted).unwrap();
     s.transition(&wid, LifecycleState::Active).unwrap();
     assert!(s.active_for_extension(&eid).is_some());
@@ -1215,12 +1247,13 @@ fn store_lifecycle_to_active() {
 
 #[test]
 fn store_supersedes_old_active() {
-    let mut s = WitnessStore::new();
+    let mut s = WitnessStore::with_trust_root(trust_root());
     let w1 = build_draft_witness();
     let w1_id = w1.witness_id.clone();
     let eid = w1.extension_id.clone();
     s.insert(w1);
     s.transition(&w1_id, LifecycleState::Validated).unwrap();
+    approve_in(&mut s, &w1_id);
     s.transition(&w1_id, LifecycleState::Promoted).unwrap();
     s.transition(&w1_id, LifecycleState::Active).unwrap();
 
@@ -1242,6 +1275,7 @@ fn store_supersedes_old_active() {
     let w2_id = w2.witness_id.clone();
     s.insert(w2);
     s.transition(&w2_id, LifecycleState::Validated).unwrap();
+    approve_in(&mut s, &w2_id);
     s.transition(&w2_id, LifecycleState::Promoted).unwrap();
     s.transition(&w2_id, LifecycleState::Active).unwrap();
 
@@ -1254,12 +1288,13 @@ fn store_supersedes_old_active() {
 
 #[test]
 fn store_revoke_removes_active() {
-    let mut s = WitnessStore::new();
+    let mut s = WitnessStore::with_trust_root(trust_root());
     let w = build_draft_witness();
     let wid = w.witness_id.clone();
     let eid = w.extension_id.clone();
     s.insert(w);
     s.transition(&wid, LifecycleState::Validated).unwrap();
+    approve_in(&mut s, &wid);
     s.transition(&wid, LifecycleState::Promoted).unwrap();
     s.transition(&wid, LifecycleState::Active).unwrap();
     s.transition(&wid, LifecycleState::Revoked).unwrap();
@@ -1287,7 +1322,7 @@ fn store_iter() {
 
 #[test]
 fn store_invalid_transition_error() {
-    let mut s = WitnessStore::new();
+    let mut s = WitnessStore::with_trust_root(trust_root());
     let w = build_draft_witness();
     let wid = w.witness_id.clone();
     s.insert(w);
@@ -1472,6 +1507,7 @@ fn pipeline_publish_promoted_witness() {
         governance_config(),
     )
     .unwrap();
+    p.set_witness_trust_root(trust_root());
     let w = build_promoted(1);
     let pub_id = p.publish_witness(w, 90_000).unwrap();
     assert_eq!(p.publications().len(), 1);
@@ -1525,6 +1561,7 @@ fn pipeline_second_publish_has_consistency_chain() {
         },
     )
     .unwrap();
+    p.set_witness_trust_root(trust_root());
     let w1 = build_promoted(10);
     let w2 = build_promoted(11);
     p.publish_witness(w1, 100).unwrap();
@@ -1550,6 +1587,7 @@ fn pipeline_revoke_published_witness() {
         governance_config(),
     )
     .unwrap();
+    p.set_witness_trust_root(trust_root());
     let w = build_promoted(20);
     let wid = w.witness_id.clone();
     p.publish_witness(w, 1_000).unwrap();
@@ -1684,6 +1722,7 @@ fn pipeline_verify_published_artifact() {
         },
     )
     .unwrap();
+    p.set_witness_trust_root(trust_root());
     let w = build_promoted(70);
     let pub_id = p.publish_witness(w, 1000).unwrap();
     p.verify_publication(
@@ -1708,6 +1747,7 @@ fn pipeline_verify_static_artifact() {
         },
     )
     .unwrap();
+    p.set_witness_trust_root(trust_root());
     let w = build_promoted(71);
     p.publish_witness(w, 1000).unwrap();
     let art = p.publications()[0].clone();
@@ -1733,6 +1773,7 @@ fn pipeline_verify_revoked_artifact() {
         },
     )
     .unwrap();
+    p.set_witness_trust_root(trust_root());
     let w = build_promoted(72);
     let wid = w.witness_id.clone();
     p.publish_witness(w, 1000).unwrap();
@@ -1837,12 +1878,14 @@ fn unsigned_bytes_deterministic() {
 
 #[test]
 fn witness_index_round_trip_and_index_queries_are_byte_identical() {
-    let mut index = WitnessIndexStore::new(InMemoryStorageAdapter::new());
+    let mut index = WitnessIndexStore::with_trust_root(InMemoryStorageAdapter::new(), trust_root());
     let ctx = index_ctx();
 
     let extension = ext_id();
     let mut witness = build_promoted_for_extension(extension.clone(), "read-data", 101, 5_000);
-    witness.transition_to(LifecycleState::Active).unwrap();
+    witness
+        .transition_to_with_trust_root(LifecycleState::Active, &trust_root())
+        .unwrap();
     let indexed = index.index_witness(&witness, 5_000, &ctx).unwrap();
 
     let by_id = index
@@ -1886,7 +1929,7 @@ fn witness_index_round_trip_and_index_queries_are_byte_identical() {
 
 #[test]
 fn witness_index_cursor_pagination_is_deterministic() {
-    let mut index = WitnessIndexStore::new(InMemoryStorageAdapter::new());
+    let mut index = WitnessIndexStore::with_trust_root(InMemoryStorageAdapter::new(), trust_root());
     let ctx = index_ctx();
     let extension = ext_id();
 
@@ -1945,7 +1988,7 @@ fn witness_index_cursor_pagination_is_deterministic() {
 
 #[test]
 fn witness_index_replay_join_links_receipts_to_witness_windows() {
-    let mut index = WitnessIndexStore::new(InMemoryStorageAdapter::new());
+    let mut index = WitnessIndexStore::with_trust_root(InMemoryStorageAdapter::new(), trust_root());
     let ctx = index_ctx();
     let extension = ext_id();
 
@@ -2057,13 +2100,13 @@ fn witness_index_determinism_holds_across_timing_and_insert_order() {
         error_code: None,
     };
 
-    let mut idx_a = WitnessIndexStore::new(InMemoryStorageAdapter::new());
+    let mut idx_a = WitnessIndexStore::with_trust_root(InMemoryStorageAdapter::new(), trust_root());
     idx_a.index_witness(&w1, 1_000, &ctx).unwrap();
     idx_a.index_witness(&w2, 2_000, &ctx).unwrap();
     idx_a.index_escrow_receipt(r1.clone(), &ctx).unwrap();
     idx_a.index_escrow_receipt(r2.clone(), &ctx).unwrap();
 
-    let mut idx_b = WitnessIndexStore::new(InMemoryStorageAdapter::new());
+    let mut idx_b = WitnessIndexStore::with_trust_root(InMemoryStorageAdapter::new(), trust_root());
     idx_b.index_witness(&w2, 2_000, &ctx).unwrap();
     idx_b.index_witness(&w1, 1_000, &ctx).unwrap();
     idx_b.index_escrow_receipt(r2, &ctx).unwrap();
@@ -2076,7 +2119,7 @@ fn witness_index_determinism_holds_across_timing_and_insert_order() {
 
 #[test]
 fn witness_index_schema_migration_keeps_data_queryable() {
-    let mut index = WitnessIndexStore::new(InMemoryStorageAdapter::new());
+    let mut index = WitnessIndexStore::with_trust_root(InMemoryStorageAdapter::new(), trust_root());
     let ctx = index_ctx();
     let extension = ext_id();
     let witness = build_promoted_for_extension(extension, "cap-z", 41, 4_100);

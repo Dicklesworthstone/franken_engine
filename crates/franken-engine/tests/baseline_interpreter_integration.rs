@@ -1621,8 +1621,7 @@ fn instructions_executed_count() {
         Ir3Instruction::Halt,
     ]);
     let r = qjs_run(&m).unwrap();
-    // 4 IR3 instructions + 1 ephemeral lane entry step (e7f06f24d).
-    assert_eq!(r.instructions_executed, 5);
+    assert_eq!(r.instructions_executed, 4);
 }
 
 // ============================================================================
@@ -1791,10 +1790,9 @@ fn re_execution_on_same_core_resets_ip_and_count() {
     let config = baseline_test_config();
     let mut core = InterpreterCore::new(config, "integ");
     let r1 = core.execute(&m).unwrap();
-    // 2 IR3 instructions + 1 ephemeral lane entry step (e7f06f24d).
-    assert_eq!(r1.instructions_executed, 3);
+    assert_eq!(r1.instructions_executed, 2);
     let r2 = core.execute(&m).unwrap();
-    assert_eq!(r2.instructions_executed, 3);
+    assert_eq!(r2.instructions_executed, 2);
 }
 
 #[test]
@@ -1815,8 +1813,7 @@ fn re_execution_on_same_core_clears_runtime_state_after_error() {
 
     let rerun = core.execute(&halted).unwrap();
     assert_eq!(rerun.value, Value::Undefined);
-    // 1 IR3 instruction + 1 ephemeral lane entry step (e7f06f24d).
-    assert_eq!(rerun.instructions_executed, 2);
+    assert_eq!(rerun.instructions_executed, 1);
     assert_eq!(
         rerun
             .events

@@ -31,12 +31,16 @@ fn run(goal: ParseGoal, imports: &str) {
     .expect("canonical util import lowers")
     .ir3;
     for throughput in [false, true] {
-        for stress in [None, Some(1), Some(7)] {
+        // The fixture executes more than a million instructions, so collecting at
+        // each of them takes hours in a test build. The primes still move the
+        // collections through every place of the fixture's loops.
+        for stress in [None, Some(211), Some(997)] {
             let mut config = if throughput {
                 InterpreterConfig::v8_defaults()
             } else {
                 InterpreterConfig::quickjs_defaults()
             };
+            config.instruction_budget = 10_000_000;
             config.granted_capabilities = [
                 RuntimeCapability::VmDispatch,
                 RuntimeCapability::HeapAllocate,

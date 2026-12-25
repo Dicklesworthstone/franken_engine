@@ -561,8 +561,8 @@ fn locale_string_retains_observed_labels_across_later_callbacks_and_catch() {
 /// copy the elements sized a buffer by it unchecked, so
 /// `splice.call({ length: 2 ** 53 + 2 }, ...)` aborted the whole process
 /// (Test262 splice/length-and-deleteCount-exceeding-integer-limit). Methods
-/// that copy every element charge the buffer to the memory budget first:
-/// the run ends with a budget error instead. splice on an array-like copies
+/// that copy every element charge the work and the buffer first: the run
+/// ends with a budget error instead. splice on an array-like copies
 /// only what it removes and moves, and returns Node's two-element array.
 /// `push` past 2^53 - 1 is Node's TypeError. A change-by-copy method's
 /// ArrayCreate rejects a length past 2^32 - 1 first, with Node's RangeError
@@ -575,15 +575,20 @@ fn huge_array_like_lengths_are_budgeted_not_fatal() {
         ),
         Ok("2 a undefined false 9007199254740989 false".to_string())
     );
-    for source in [
-        "Array.prototype.sort.call({ length: 2 ** 53 - 1 });",
-        "Array.prototype.toSorted.call({ length: 2 ** 32 - 1 });",
+    for (source, budget) in [
+        // Asks for every index first, which is work.
+        (
+            "Array.prototype.sort.call({ length: 2 ** 53 - 1 });",
+            "BudgetExhausted",
+        ),
+        // Reserves the copy first, which is memory.
+        (
+            "Array.prototype.toSorted.call({ length: 2 ** 32 - 1 });",
+            "MemoryBudgetExceeded",
+        ),
     ] {
         let error = console_output(source).expect_err(source);
-        assert!(
-            error.contains("MemoryBudgetExceeded"),
-            "`{source}` must end with a budget error, got {error}"
-        );
+        assert!(error.starts_with(budget), "`{source}`: {error}");
     }
     assert_eq!(
         console_output(

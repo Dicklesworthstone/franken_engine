@@ -365,13 +365,29 @@ fn literal_methods_resolve_once_before_arguments_and_preserve_the_receiver() {
                 result.console_output[0].message, expected,
                 "{lane:?}: {source}"
             );
-            assert_eq!(
-                result
-                    .hostcall_decisions
-                    .iter()
-                    .filter(|d| d.capability.0 == tag && d.allowed)
-                    .count(),
-                calls,
+            // A call with a spread argument has an entry of its own beside
+            // the method's, at the same instruction. A grant that repeats the
+            // last one of its tag is counted and not recorded, so the
+            // method's may be missing there.
+            let granted_at = |capability: &str| {
+                let entries = result.hostcall_decisions.iter();
+                let mut at = entries
+                    .filter(|d| d.allowed && d.capability.0 == capability)
+                    .map(|d| d.instruction_index)
+                    .collect::<Vec<_>>();
+                let all = at.len();
+                at.dedup();
+                assert_eq!(at.len(), all, "{lane:?}: {source}: twice for one call");
+                at
+            };
+            let method = granted_at(tag);
+            let counted = granted_at(&format!("builtin:ApplyHostCall:{tag}"))
+                .iter()
+                .filter(|at| !method.contains(at))
+                .count();
+            assert_eq!(method.len() + counted, calls, "{lane:?}: {source}");
+            assert!(
+                result.folded_hostcall_decisions >= counted as u64,
                 "{lane:?}: {source}"
             );
             assert!(
@@ -391,12 +407,7 @@ fn literal_methods_keep_exact_native_authority_and_guardplane_denials() {
         ("builtin:ArrayPrototypeSome", "[1].some(x=>x);"),
     ] {
         let module = lower(source);
-        assert!(
-            module
-                .required_capabilities
-                .iter()
-                .any(|cap| cap.0 == "builtin")
-        );
+        assert!(module.required_capabilities.iter().any(|cap| cap.0 == tag));
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
             let denied = execute(&module, lane, Some(RuntimeCapability::Builtin), None);
             assert!(

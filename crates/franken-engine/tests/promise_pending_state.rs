@@ -5,7 +5,9 @@
 //! panicking or publishing a resumption guarantee that the public contract does
 //! not exercise.
 
-use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+use frankenengine_engine::baseline_interpreter::{
+    InterpreterConfig, InterpreterCore, InterpreterError, Value,
+};
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::ir_contract::{
     CapabilityTag, Ir3FunctionDesc, Ir3Instruction, Ir3Module, RegRange,
@@ -137,8 +139,10 @@ fn fulfilled_promise_await_returns_async_result_promise() {
     );
 }
 
+/// The rejection settles the result promise of the async function. Nothing
+/// handles that promise, so the finished run reports it, as Node does.
 #[test]
-fn rejected_promise_await_rejects_async_boundary_without_aborting() {
+fn rejected_promise_await_rejects_the_result_promise_which_nothing_handles() {
     let module = async_module(
         vec![
             Ir3Instruction::LoadStr {
@@ -156,10 +160,12 @@ fn rejected_promise_await_rejects_async_boundary_without_aborting() {
         vec!["boom".to_string()],
     );
 
-    let value = execute_public_async_module(&module);
+    let error = InterpreterCore::new(test_config(), "promise-pending-state-test")
+        .execute(&module)
+        .expect_err("nothing handles the rejected result promise");
     assert!(
-        matches!(value, Value::Promise(_)),
-        "async rejection should be captured in the async result promise, got {value:?}"
+        matches!(&error, InterpreterError::UncaughtException { value } if value.contains("boom")),
+        "{error:?}"
     );
 }
 

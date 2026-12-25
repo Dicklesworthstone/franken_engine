@@ -99,7 +99,10 @@ const REJECTED: &[(&str, &str)] = &[
     ),
     ("var af = async (await) => {};", "reserved word here"),
     ("var af = async await => 1;", "reserved word here"),
-    ("'use strict'; var af = yield => 1;", "reserved word here"),
+    (
+        "'use strict'; var af = yield => 1;",
+        "reserved word in strict mode code",
+    ),
     ("() => {} = 1;", "after an arrow function body"),
     ("async () => {} = 1;", "after an arrow function body"),
     ("var x = (() => {}.x);", "after an arrow function body"),

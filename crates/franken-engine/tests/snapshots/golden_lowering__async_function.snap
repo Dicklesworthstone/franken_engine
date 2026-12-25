@@ -12,12 +12,13 @@ source:
   async function load() { return 1; }
 
 constant_pool:
-  <empty>
+  [0000] "load"
 
 instructions:
-  0000: {"CreateAsyncFunction":{"dst":1,"function_index":1,"capture_count":0}}
-  0001: {"Move":{"dst":0,"src":1}}
-  0002: {"Return":{"value":0}}
-  0003: "Halt"
-  0004: {"LoadInt":{"dst":0,"value":1}}
-  0005: {"Return":{"value":0}}
+  0000: {"DeclareBinding":{"name_pool_index":0,"kind":7}}
+  0001: {"CreateAsyncFunction":{"dst":1,"function_index":1,"capture_count":0}}
+  0002: {"PutName":{"src":1,"name_pool_index":0,"strict":false}}
+  0003: {"Return":{"value":0}}
+  0004: "Halt"
+  0005: {"LoadInt":{"dst":0,"value":1}}
+  0006: {"Return":{"value":0}}

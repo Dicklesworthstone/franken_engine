@@ -108,6 +108,12 @@ fn reported(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+/// The identifiers that ICU reports, sorted.
+pub(super) fn reported_names() -> impl Iterator<Item = &'static str> {
+    let zones = DATA.split("\n\n").nth(1).unwrap_or_default();
+    zones.lines().filter_map(|line| line.split(' ').next())
+}
+
 fn english_name(zone: &str, time: f64, offset: i64) -> Option<&'static str> {
     let (names, rest) = DATA.split_once("\n\n")?;
     let (zones, _) = rest.split_once("\n\n")?;

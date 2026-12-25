@@ -1083,3 +1083,53 @@ fn number_format_digit_options_keep_getter_and_coercion_order() {
          1.3",
     );
 }
+
+#[test]
+fn supported_values_are_those_that_the_services_take() {
+    let printed = HybridRouter::default()
+        .eval_with_instruction_budget(
+            r#"
+            const zones = Intl.supportedValuesOf('timeZone');
+            const units = Intl.supportedValuesOf('unit');
+            const currencies = Intl.supportedValuesOf('currency');
+            const sorted = (list) => list.every((value, i) => i === 0 || list[i - 1] < value);
+            console.log(zones.length, units.length, currencies.length, [zones, units, currencies].every(sorted));
+            for (const unit of units) new Intl.NumberFormat('en', { style: 'unit', unit });
+            for (const currency of currencies) {
+                for (const locale of ['en', 'de', 'ja']) new Intl.NumberFormat(locale, { style: 'currency', currency }).format(1.5);
+            }
+            console.log(zones.filter((zone) => zone.startsWith('A')).every((timeZone) =>
+                new Intl.DateTimeFormat('en', { timeZone }).resolvedOptions().timeZone === timeZone));
+            for (const calendar of Intl.supportedValuesOf('calendar')) {
+                console.log(new Intl.DateTimeFormat('en', { calendar }).resolvedOptions().calendar);
+            }
+            for (const numberingSystem of Intl.supportedValuesOf('numberingSystem')) {
+                console.log(new Intl.NumberFormat('ar-EG', { numberingSystem }).format(5));
+            }
+            console.log(Intl.supportedValuesOf('collation').length);
+            for (const key of [undefined, 'Unit', { toString() { return 'zone'; } }]) {
+                try { Intl.supportedValuesOf(key); } catch (error) { console.log(String(error)); }
+            }
+            const { value, ...rest } = Object.getOwnPropertyDescriptor(Intl, 'supportedValuesOf');
+            console.log(value.name, value.length, JSON.stringify(rest));
+            "#,
+            10_000_000,
+        )
+        .expect("program")
+        .console_output;
+    let printed: Vec<&str> = printed.iter().map(|entry| entry.message.as_str()).collect();
+    assert_eq!(
+        printed,
+        [
+            "418 45 162 true",
+            "true",
+            "gregory",
+            "5",
+            "0",
+            "RangeError: Invalid key : undefined",
+            "RangeError: Invalid key : Unit",
+            "RangeError: Invalid key : zone",
+            "supportedValuesOf 1 {\"writable\":true,\"enumerable\":false,\"configurable\":true}",
+        ]
+    );
+}

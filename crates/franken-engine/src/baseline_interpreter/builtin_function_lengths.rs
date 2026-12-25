@@ -213,6 +213,7 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("Intl", "RelativeTimeFormat", 0),
     ("Intl", "Segmenter", 0),
     ("Intl", "getCanonicalLocales", 1),
+    ("Intl", "supportedValuesOf", 1),
     ("Intl.Collator", "supportedLocalesOf", 1),
     ("Intl.Collator.boundCompare", "", 2),
     ("Intl.Collator.prototype", "compare", 2),

@@ -899,6 +899,7 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::IntlConstructor
         | K::IntlMethod
         | K::IntlGetCanonicalLocales
+        | K::IntlSupportedValuesOf
         | K::ObjectPrototypeToLocaleString
         | K::ArrayToLocaleString
         | K::BigIntToLocaleString

@@ -671,6 +671,23 @@ pub(super) fn numbering_system(tag: &str) -> &'static str {
     locale_row(tag).map_or("latn", |row| tables().layouts[row.layout].numbering_system)
 }
 
+/// The currencies that `Intl.supportedValuesOf` lists: those in use, in Node
+/// 26. Any other code of three letters is formatted as well.
+pub(super) const CURRENCIES: &str = "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND \
+     BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUC CUP CVE CZK \
+     DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD \
+     HKD HNL HRK HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF \
+     KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP \
+     MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP \
+     PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS \
+     SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD \
+     UYU UZS VES VND VUV WST XAF XCD XCG XDR XOF XPF XSU YER ZAR ZMW ZWG ZWL";
+
+/// The names of the units, sorted.
+pub(super) fn unit_names() -> impl Iterator<Item = &'static str> {
+    UNITS.iter().map(|unit| unit[0])
+}
+
 fn currency_digits(code: &str) -> u32 {
     tables()
         .currency_digits

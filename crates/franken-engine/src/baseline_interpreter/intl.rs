@@ -207,17 +207,30 @@ impl InterpreterCore {
     /// constructor and canonical prototype materializes lazily on first access,
     /// matching `alloc_webassembly_shell` so startup heap budgets stay flat).
     pub(super) fn alloc_intl_object(&mut self) -> Result<ObjectId, InterpreterError> {
-        let intl = self.alloc_object_with_properties(&[(
-            "getCanonicalLocales",
-            Value::BuiltinFunction(BuiltinFunction::new_kind(
+        let functions = [
+            (
+                "getCanonicalLocales",
                 BuiltinFunctionKind::IntlGetCanonicalLocales,
-            )),
-        )])?;
-        self.set_own_property_attributes(
-            intl,
-            &RuntimePropertyKey::String(JsString::from("getCanonicalLocales")),
-            NON_ENUMERABLE_DATA_ATTRIBUTES,
-        )?;
+            ),
+            (
+                "supportedValuesOf",
+                BuiltinFunctionKind::IntlSupportedValuesOf,
+            ),
+        ]
+        .map(|(name, kind)| {
+            (
+                name,
+                Value::BuiltinFunction(BuiltinFunction::new_kind(kind)),
+            )
+        });
+        let intl = self.alloc_object_with_properties(&functions)?;
+        for (name, _) in functions {
+            self.set_own_property_attributes(
+                intl,
+                &RuntimePropertyKey::String(JsString::from(name)),
+                NON_ENUMERABLE_DATA_ATTRIBUTES,
+            )?;
+        }
         for service in SERVICES {
             let get_spec = format!("Intl.get:{service}");
             let set_spec = format!("Intl.set:{service}");
@@ -1141,6 +1154,51 @@ impl InterpreterCore {
             .map(Value::str)
             .collect();
         let array = self.alloc_array_from_values(&list)?;
+        if observed != Label::Public {
+            self.taint_intl_object_properties(array, &observed)?;
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
+        Ok(Value::Object(array))
+    }
+
+    /// `Intl.supportedValuesOf(key)` (ECMA-402 8.3.2): what the services here
+    /// take, which is less than what ICU does. DateTimeFormat knows one
+    /// calendar, Collator only the usual order, and NumberFormat one numbering
+    /// system for every language; a few languages have another of their own.
+    pub(super) fn intl_supported_values_of(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let key = self.intl_to_string(module, key)?;
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        let values: Vec<Value> = match key.as_str() {
+            "calendar" => vec![Value::str("gregory")],
+            "collation" => Vec::new(),
+            "currency" => number_locale::CURRENCIES
+                .split(' ')
+                .map(Value::str)
+                .collect(),
+            "numberingSystem" => vec![Value::str("latn")],
+            "timeZone" => time_zones::reported_names().map(Value::str).collect(),
+            "unit" => number_locale::unit_names().map(Value::str).collect(),
+            _ => {
+                if observed != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
+                }
+                return Err(InterpreterError::RangeError {
+                    message: format!("Invalid key : {key}"),
+                });
+            }
+        };
+        let array = self.alloc_array_from_values(&values)?;
         if observed != Label::Public {
             self.taint_intl_object_properties(array, &observed)?;
             self.replace_pending_hostcall_result_label(Some(observed))?;

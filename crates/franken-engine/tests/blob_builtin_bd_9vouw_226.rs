@@ -2773,6 +2773,15 @@ fn blob_and_collection_prototype_getters_preserve_secret_ifc_labels() {
             Value::str("en-US"),
         ),
         (
+            "intl_supported_values_of_secret_key_preserves_label",
+            r#"
+                Intl.supportedValuesOf('__secret_values_key__')[0];
+            "#,
+            "__secret_values_key__",
+            Value::str("unit"),
+            Value::str("acre"),
+        ),
+        (
             "text_decoder_secret_encoding_getter_preserves_label",
             r#"
                 new TextDecoder('__secret_td_enc__').encoding;

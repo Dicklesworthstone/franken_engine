@@ -3453,6 +3453,9 @@ impl InterpreterCore {
             BuiltinFunctionKind::IntlGetCanonicalLocales => {
                 self.intl_get_canonical_locales(module, args)
             }
+            BuiltinFunctionKind::IntlSupportedValuesOf => {
+                self.intl_supported_values_of(module, args)
+            }
             BuiltinFunctionKind::FinalizationRegistryMethod => {
                 let method = builtin
                     .module_specifier

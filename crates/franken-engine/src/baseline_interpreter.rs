@@ -4645,6 +4645,8 @@ pub enum BuiltinFunctionKind {
     /// by `module_specifier`.
     CryptoStreamGetter,
     CryptoStreamSetter,
+    /// `Intl.supportedValuesOf` (ECMA-402 8.3.2). Append only.
+    IntlSupportedValuesOf,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6767,6 +6769,7 @@ impl BuiltinFunction {
             })
             .unwrap_or("intlMethod"),
             BuiltinFunctionKind::IntlGetCanonicalLocales => "getCanonicalLocales",
+            BuiltinFunctionKind::IntlSupportedValuesOf => "supportedValuesOf",
             BuiltinFunctionKind::RegExpPrototypeExec => "exec",
             BuiltinFunctionKind::DateUtc => "UTC",
             BuiltinFunctionKind::DateParse => "parse",
@@ -7111,7 +7114,7 @@ impl BuiltinFunction {
             K::FinalizationRegistryMethod => "FinalizationRegistry.prototype",
             K::RegExpSymbolMethod => "RegExp.prototype",
             K::TypedArrayStaticMethod => "TypedArray",
-            K::IntlConstructor | K::IntlGetCanonicalLocales => "Intl",
+            K::IntlConstructor | K::IntlGetCanonicalLocales | K::IntlSupportedValuesOf => "Intl",
             K::IntlMethod => match self
                 .module_specifier
                 .0

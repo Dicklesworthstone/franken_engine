@@ -186,3 +186,54 @@ let twice; try { new Stamp(obj); } catch (e) { twice = e instanceof TypeError; }
         "true true 0",
     );
 }
+
+/// Any object can hold private elements, whatever its own properties or traps
+/// say, and only once (bd-1mnq4; output of Node v26.15.1).
+#[test]
+fn every_kind_of_object_holds_private_elements_bd_1mnq4() {
+    check(
+        r##"const returning = (object) => class { constructor(...list) { return object(...list); } };
+const probe = (parent) => class extends parent {
+  #x = 1;
+  #m() { return 'm' + this.#x; }
+  get #g() { return this.#x + 1; }
+  static read(o) { try { return [o.#x, o.#m(), o.#g].join('/'); } catch (e) { return e.name; } }
+  static write(o, x) { o.#x = x; return this.read(o); }
+  static has(o) { return #x in o; }
+};
+const kinds = {
+  function: () => () => 1,
+  bound: () => Math.max.bind(null),
+  promise: () => new Promise(() => {}),
+  generator: () => (function* () {})(),
+  iterator: () => [][Symbol.iterator](),
+  proxy: () => new Proxy({}, { get: () => 'trap', has: () => true }),
+  functionProxy: () => new Proxy(() => 1, {}),
+  frozen: () => Object.freeze({}),
+};
+const lines = [];
+for (const [name, make] of Object.entries(kinds)) {
+  const Probe = probe(returning(make));
+  const one = new Probe();
+  const twice = probe(returning((o) => o));
+  let again;
+  new twice(one);
+  try { new twice(one); again = 'stamped twice'; } catch (e) { again = e.name; }
+  lines.push([name, Probe.read(one), Probe.write(one, 5), Probe.has(one), Probe.has(make()), Probe.read(make()), again].join(' '));
+}
+class Task extends Promise { #left = 3; tick() { return --this.#left; } }
+const task = new Task(() => {});
+task.tick();
+lines.push('Promise subclass ' + task.tick());
+lines.join('\n');"##,
+        r##"function 1/m1/2 5/m5/6 true false TypeError TypeError
+bound 1/m1/2 5/m5/6 true false TypeError TypeError
+promise 1/m1/2 5/m5/6 true false TypeError TypeError
+generator 1/m1/2 5/m5/6 true false TypeError TypeError
+iterator 1/m1/2 5/m5/6 true false TypeError TypeError
+proxy 1/m1/2 5/m5/6 true false TypeError TypeError
+functionProxy 1/m1/2 5/m5/6 true false TypeError TypeError
+frozen 1/m1/2 5/m5/6 true false TypeError TypeError
+Promise subclass 1"##,
+    );
+}

@@ -603,13 +603,15 @@ fn error_data_arguments(name: &str) -> Option<std::ops::Range<u32>> {
     }
 }
 
-fn constructed_error_data(constructor: &Value) -> Option<std::ops::Range<u32>> {
+/// The name of a builtin constructor. A class's builtin parent is known by
+/// that alone.
+fn standard_constructor(constructor: &Value) -> Option<&str> {
     match constructor {
-        Value::Str(name) => error_data_arguments(name.as_str()?),
+        Value::Str(name) => name.as_str(),
         Value::BuiltinFunction(builtin)
             if builtin.kind == BuiltinFunctionKind::StandardConstructor =>
         {
-            error_data_arguments(&builtin.module_specifier)
+            Some(&builtin.module_specifier)
         }
         _ => None,
     }
@@ -1667,6 +1669,25 @@ impl InterpreterCore {
         self.raise_for_shaping_value(target, key, value)
     }
 
+    /// A setter is about to get a labelled value. The object and the key of an
+    /// assignment have counted; the label of the property itself is pending.
+    /// Any other caller has what chose the property in its observation scope.
+    pub(super) fn raise_for_setter(&mut self, module: &Ir3Module) -> Result<(), InterpreterError> {
+        let mut label = self.pending_hostcall_result_label.as_ref();
+        let assignment = matches!(
+            self.running(module)?,
+            Running::Operator(instruction)
+                if matches!(operand_use(instruction), OperandUse::Store { .. })
+        );
+        if !assignment && let Some(observed) = self.active_execution_context_label() {
+            label = higher(label, observed);
+        }
+        match label.cloned() {
+            Some(label) => self.raise_run_label(&label),
+            None => Ok(()),
+        }
+    }
+
     /// Native code is about to store a labelled value; see
     /// `store_shapes_object`.
     pub(super) fn raise_for_shaping_value(
@@ -2168,10 +2189,13 @@ impl InterpreterCore {
             BuiltinFunctionKind::CryptoCopy => Some(0..0),
             _ => None,
         };
+        // `Object.freeze(object)` changes its argument, not `Object`.
+        let target = receiver.filter(|_| builtin.kind != BuiltinFunctionKind::StaticHostcall);
         let label = self.returned_object_label(
             builtin_use(builtin),
             data,
             [Some(callee), receiver],
+            target,
             args,
             result,
         )?;
@@ -2213,23 +2237,43 @@ impl InterpreterCore {
         if !self.may_label_object(result, observed) {
             return Ok(None);
         }
-        self.returned_object_label(hostcall_use(tag), data_arguments(tag), NONE, args, result)
+        // The constructor has reported the list and the keys, which decide how
+        // many entries there are. The map keeps the label of its values.
+        if tag == "builtin:Map" {
+            let label = self.higher_range(higher(None, observed), args)?;
+            return Ok(Some(label.cloned().unwrap_or(Label::Public)));
+        }
+        // The target is in the list of the spread arguments.
+        if tag.strip_prefix(APPLY_HOSTCALL_TARGET_PREFIX) == Some("builtin:ObjectAssign") {
+            return self
+                .join_arg_range_with_object_mutation_label(args)
+                .map(Some);
+        }
+        self.returned_object_label(
+            hostcall_use(tag),
+            data_arguments(tag),
+            NONE,
+            None,
+            args,
+            result,
+        )
     }
 
-    /// Whether `constructor` makes errors. A class's builtin parent is known
-    /// by its name alone.
+    /// Whether `constructor` makes errors.
     pub(super) fn constructs_error(constructor: &Value) -> bool {
-        constructed_error_data(constructor).is_some()
+        standard_constructor(constructor)
+            .and_then(error_data_arguments)
+            .is_some()
     }
 
-    /// What `args` say about the reference to the error `constructor` has just
-    /// made from them, or `None` if it makes something else.
-    pub(super) fn new_error_label(
+    /// What `args` say about the reference to the error that `constructor` has
+    /// just made from them, or `None` if it makes something else.
+    pub(super) fn new_object_label(
         &self,
         constructor: &Value,
         args: RegRange,
     ) -> Result<Option<Label>, InterpreterError> {
-        let Some(data) = constructed_error_data(constructor) else {
+        let Some(data) = standard_constructor(constructor).and_then(error_data_arguments) else {
             return Ok(None);
         };
         let label = self.higher_beside(None, &data, args)?;
@@ -2286,20 +2330,22 @@ impl InterpreterCore {
         }
     }
 
-    /// A method that returns its receiver returns it whatever was stored, and
-    /// a new object with `data` among its arguments is one whatever that is.
+    /// A function that returns the `target` it stores in, or its first argument
+    /// without one, returns it whatever was stored. A new object with `data`
+    /// among its arguments is one whatever that is.
     fn returned_object_label(
         &self,
         usage: BuiltinUse,
         data: Option<std::ops::Range<u32>>,
-        [callee, receiver]: [Option<Reg>; 2],
+        called: [Option<Reg>; 2],
+        target: Option<Reg>,
         args: RegRange,
         result: &Value,
     ) -> Result<Option<Label>, InterpreterError> {
-        let chosen = self.higher_registers(None, [callee, receiver])?;
+        let chosen = self.higher_registers(None, called)?;
         let label = match (usage, data) {
             (BuiltinUse::Stores(keys), _) => {
-                let target = receiver.or((args.count > 0).then_some(args.start));
+                let target = target.or((args.count > 0).then_some(args.start));
                 if !matches!(target, Some(register) if self.read_reg_ref(register)? == result) {
                     return Ok(None);
                 }

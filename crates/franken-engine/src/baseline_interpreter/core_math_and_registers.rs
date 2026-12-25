@@ -955,6 +955,38 @@ impl InterpreterCore {
         Ok((key, value))
     }
 
+    /// [`Self::collection_seed_entry`] for a Map that stores the pair itself.
+    /// The label of the value comes back apart from the others, which `label`
+    /// takes: which keys the map has, and how many, does not depend on a value.
+    fn map_seed_entry(
+        &mut self,
+        module: Option<&Ir3Module>,
+        entry: &Value,
+        label: &mut Label,
+    ) -> Result<(Value, Value, Label), InterpreterError> {
+        if !entry.is_object_like() {
+            return Err(self.not_an_entry(module, entry));
+        }
+        let key = self.iterator_protocol_value_property(
+            module,
+            entry.clone(),
+            &RuntimePropertyKey::String(JsString::from("0")),
+        )?;
+        self.observe_scoped_callback_result()?;
+        self.observe_collection_seed_label(label);
+        let saved = self.begin_property_observation(std::iter::empty())?;
+        let value = self.iterator_protocol_value_property(
+            module,
+            entry.clone(),
+            &RuntimePropertyKey::String(JsString::from("1")),
+        );
+        let value = self.finish_property_read_observation(saved, value)?;
+        let value_label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        Ok((key, value, value_label))
+    }
+
     /// The adder a Map, Set, WeakMap or WeakSet constructor (`type_tag`)
     /// calls for each element of its iterable (ES2020 23.1.1.1, 23.2.1.1,
     /// 23.3.1.1, 23.4.1.1 step 5): Get(collection, "set" / "add"), read
@@ -1086,13 +1118,13 @@ impl InterpreterCore {
         self.observe_collection_seed_label(&mut label);
         while let Some(entry) = self.next_collection_seed(module, &mut source)? {
             self.observe_collection_seed_label(&mut label);
-            let (key, value) = match self.collection_seed_entry(module, &entry) {
+            let (key, value, value_label) = match self.map_seed_entry(module, &entry, &mut label) {
                 Ok(pair) => pair,
                 Err(error) => return self.close_collection_seed(module, source, error),
             };
-            self.observe_collection_seed_label(&mut label);
             let key_str = Self::collection_key_repr(&key);
             self.persist_collection_seed_label(map_id)?;
+            self.join_direct_object_mutation_label(map_id, &value_label)?;
 
             // Charged like `map_collection_set`: a raw insert here left the
             // entries (and a duplicate key's replacement growth) out of the
@@ -9830,9 +9862,17 @@ impl InterpreterCore {
     fn constructor_observes_arguments(builtin: &BuiltinFunction) -> bool {
         builtin.kind == BuiltinFunctionKind::StandardConstructor
             && Self::standard_constructor_name(builtin).is_ok_and(|name| {
+                // The entries of a collection count for its reference: a loop
+                // over it does not ask how many it has.
                 matches!(
                     name,
-                    "DataView" | "Headers" | "Response" | "Request" | "SuppressedError"
+                    "DataView"
+                        | "Headers"
+                        | "Map"
+                        | "Request"
+                        | "Response"
+                        | "Set"
+                        | "SuppressedError"
                 ) || temporal::class(name).is_some()
             })
     }
@@ -11484,13 +11524,18 @@ impl InterpreterCore {
     /// every private method and accessor of `fields`, then run each field
     /// initializer and static block in declaration order with `receiver` as
     /// `this`. A public field's value becomes an own enumerable, writable,
-    /// configurable data property of `target` (CreateDataPropertyOrThrow: a
-    /// non-extensible target throws), a private field's a private element;
-    /// the value's IFC label is stored with it.
+    /// configurable data property of `target`, the object that holds the
+    /// properties of `receiver`; a private field's becomes a private element.
+    /// The value's IFC label is stored with it.
+    ///
+    /// The class runs these functions whatever its constructor was given, so
+    /// calling them says nothing about the arguments. What they read through
+    /// `this` has the label of `receiver` at least.
     pub(super) fn run_class_field_initializers(
         &mut self,
         module: &Ir3Module,
         receiver: Value,
+        receiver_label: &Label,
         target: ObjectId,
         fields: &Value,
     ) -> Result<(), InterpreterError> {
@@ -11554,13 +11599,28 @@ impl InterpreterCore {
             ) {
                 continue;
             }
-            let (value, label) = self.invoke_inline_method_call_with_argument_label(
-                Some(module),
-                function.clone(),
-                receiver.clone(),
-                Vec::new(),
-                None,
-            )?;
+            let (value, label) = if *receiver_label == Label::Public {
+                self.invoke_callback(
+                    Some(module),
+                    function.clone(),
+                    receiver.clone(),
+                    Vec::new(),
+                    None,
+                    CallbackResult::Forwarded,
+                )?
+            } else {
+                self.invoke_callback_with_labels(
+                    Some(module),
+                    function.clone(),
+                    receiver.clone(),
+                    Vec::new(),
+                    IsolatedCallLabels {
+                        receiver: receiver_label.clone(),
+                        arguments: IsolatedArgumentLabels::Public,
+                    },
+                    CallbackResult::Forwarded,
+                )?
+            };
             if *kind == CLASS_ELEMENT_STATIC_BLOCK {
                 continue;
             }
@@ -11575,12 +11635,76 @@ impl InterpreterCore {
                 self.name_anonymous_function_value(module, &value, &key)?;
             }
             self.run_pre_runtime_property_access_hook(module, target, &key)?;
-            self.run_pre_prototype_write_hook(Some(module), target, &key)?;
-            self.set_own_runtime_property_label(target, &key, &label)?;
-            self.set_object_runtime_property(target, key.clone(), value)?;
-            self.set_own_property_attributes(target, &key, PropertyAttributes::DEFAULT)?;
+            self.define_class_field(module, target, key, value, &label)?;
         }
         Ok(())
+    }
+
+    /// CreateDataPropertyOrThrow (ES2020 7.3.7) for a class field. A parent
+    /// constructor may return any object: a Proxy asks its handler, a typed
+    /// array stores an element, a function already has a `name`, and what
+    /// cannot be defined throws.
+    fn define_class_field(
+        &mut self,
+        module: &Ir3Module,
+        target: ObjectId,
+        key: RuntimePropertyKey,
+        value: Value,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        let object = self
+            .heap
+            .get(target.0 as usize)
+            .ok_or(InterpreterError::ObjectNotFound { id: target.0 })?;
+        let ordinary = object.brand().is_none()
+            && !object.is_array
+            && object.typed_array.is_none()
+            && object.primitive_value().is_none();
+        let simple = ordinary
+            && match object.own_runtime_property_descriptor(&key) {
+                None => object.extensible(),
+                Some(BaselineSymbolProperty::Data(_)) => {
+                    object.own_property_attributes(&key) == PropertyAttributes::DEFAULT
+                }
+                Some(BaselineSymbolProperty::Accessor { .. }) => false,
+            };
+        if simple {
+            self.run_pre_prototype_write_hook(Some(module), target, &key)?;
+            self.set_own_runtime_property_label(target, &key, label)?;
+            return self.set_object_runtime_property(target, key, value);
+        }
+        self.raise_for_shaping_value(target, &key, label)?;
+        let pending = self.take_pending_hostcall_result_label();
+        let defined = self.proxy_aware_define_own_property_with_label(
+            Some(module),
+            target,
+            key.clone(),
+            PropertyDescriptorFields {
+                value: Some(value),
+                writable: Some(true),
+                enumerable: Some(true),
+                configurable: Some(true),
+                ..PropertyDescriptorFields::default()
+            },
+            label,
+            0,
+        );
+        // Whether the definition succeeds can depend on the value, and nothing
+        // else reports what a handler or the object looked at.
+        if !matches!(defined, Ok(true)) {
+            self.raise_run_label(label)?;
+        }
+        if let Some(observed) = self.take_pending_hostcall_result_label() {
+            self.raise_run_label(&observed)?;
+        }
+        if pending.is_some() {
+            self.replace_pending_hostcall_result_label(pending)?;
+        }
+        if defined? {
+            Ok(())
+        } else {
+            Err(self.refused_definition(target, &key))
+        }
     }
 
     /// SetFunctionName (ES2020 9.2.11) of a fresh anonymous function value
@@ -11667,16 +11791,22 @@ impl InterpreterCore {
         Ok(())
     }
 
-    /// The object holding `value`'s [[PrivateElements]]: an object itself, a
-    /// function's own-property backing object (none before it has one), no
-    /// primitive.
+    /// The object holding `value`'s [[PrivateElements]]: an object itself, the
+    /// object that holds the own properties of a function, promise or iterator
+    /// (none before it has one), no primitive.
     pub(super) fn private_elements_holder(
         &self,
         module: &Ir3Module,
         value: &Value,
     ) -> Result<Option<ObjectId>, InterpreterError> {
+        if let Some(key) = Self::exotic_own_property_key(value) {
+            return Ok(self.function_prototypes.get(&key).copied());
+        }
         match value {
             Value::Object(object_id) => Ok(Some(*object_id)),
+            Value::BuiltinFunction(builtin) if Self::is_callable_proxy(value) => {
+                Self::callable_proxy_record_id(builtin).map(Some)
+            }
             Value::Function(_)
             | Value::Closure(_)
             | Value::GeneratorFunction(_)
@@ -11782,6 +11912,10 @@ impl InterpreterCore {
                     set: Some(setter), ..
                 },
             )) => {
+                if new_label != Label::Public {
+                    // The class has the setter, and the object has counted.
+                    return self.call_setter(module, setter, value.clone(), new_value, new_label);
+                }
                 self.invoke_inline_method_call_with_argument_label(
                     Some(module),
                     setter,
@@ -11809,17 +11943,7 @@ impl InterpreterCore {
         value: &Value,
         name: SymbolId,
     ) -> Result<bool, InterpreterError> {
-        let is_object = matches!(
-            value,
-            Value::Object(_)
-                | Value::Function(_)
-                | Value::Closure(_)
-                | Value::GeneratorFunction(_)
-                | Value::AsyncFunction(_)
-                | Value::AsyncGeneratorFunction(_)
-                | Value::BuiltinFunction(_)
-        );
-        if !is_object {
+        if !value.is_object_like() {
             return Err(InterpreterError::type_error(format!(
                 "Cannot use 'in' operator to search for '{}' in {}",
                 self.private_name_text(name),
@@ -11841,44 +11965,57 @@ impl InterpreterCore {
 
     /// Run the instance fields of the derived constructor on top of the call
     /// stack once its super() has initialized `this` (ES2022 15.7.14
-    /// SuperCall step 11 InitializeInstanceElements).
+    /// SuperCall step 11 InitializeInstanceElements). `this` may be any object
+    /// a parent returned. The label of `this` then says which object it is,
+    /// and that object changes. It does not when a native parent made a `fresh`
+    /// one: the label says what it was made from.
     pub(super) fn run_derived_class_instance_fields(
         &mut self,
         module: Option<&Ir3Module>,
+        fresh: bool,
     ) -> Result<(), InterpreterError> {
-        let (fields, this_value) =
+        let (fields, this_value, this_label) =
             if let Some(binding_id) = self.call_stack.top_derived_this_binding() {
                 let previous_bytes = self.derived_this_bindings_memory_bytes();
-                let (fields, this_value) = match self.derived_this_bindings.get_mut(&binding_id) {
-                    Some(binding) => (
-                        binding.class_instance_fields.take(),
-                        binding.this_value.clone(),
-                    ),
-                    None => (None, Value::Undefined),
-                };
+                let (fields, this_value, this_label) =
+                    match self.derived_this_bindings.get_mut(&binding_id) {
+                        Some(binding) => (
+                            binding.class_instance_fields.take(),
+                            binding.this_value.clone(),
+                            binding.this_label.clone(),
+                        ),
+                        None => (None, Value::Undefined, Label::Public),
+                    };
                 if fields.is_some() {
                     let _ = self.apply_memory_component_delta(
                         previous_bytes,
                         self.derived_this_bindings_memory_bytes(),
                     );
                 }
-                (fields, this_value)
+                (fields, this_value, this_label)
             } else {
                 let Some(frame) = self.call_stack.last_mut() else {
                     return Ok(());
                 };
-                (frame.class_instance_fields.take(), frame.this_value.clone())
+                (
+                    frame.class_instance_fields.take(),
+                    frame.this_value.clone(),
+                    frame.this_label.clone(),
+                )
             };
         let Some(fields) = fields else {
-            return Ok(());
-        };
-        let Value::Object(object_id) = this_value else {
             return Ok(());
         };
         let module = module.ok_or_else(|| InterpreterError::InternalError {
             details: "class field initializers need the executing module".to_string(),
         })?;
-        self.run_class_field_initializers(module, Value::Object(object_id), object_id, &fields)
+        let Some(target) = self.own_property_holder(Some(module), &this_value, true)? else {
+            return Ok(());
+        };
+        if !fresh {
+            self.raise_run_label(&this_label)?;
+        }
+        self.run_class_field_initializers(module, this_value, &this_label, target, &fields)
     }
 
     pub(super) fn register_derived_constructor_metadata(

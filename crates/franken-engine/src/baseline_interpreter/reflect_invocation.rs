@@ -894,6 +894,13 @@ impl InterpreterCore {
             }
             parent => parent,
         };
+        // The others can return an object that existed before.
+        let fresh = matches!(&parent, Value::BuiltinFunction(builtin) if !matches!(
+            builtin.kind,
+            BuiltinFunctionKind::BoundFunction
+                | BuiltinFunctionKind::CallableProxy
+                | BuiltinFunctionKind::GeneratedFunction
+        ));
         let labels = IsolatedCallLabels {
             receiver: super_label,
             arguments: IsolatedArgumentLabels::Public,
@@ -921,7 +928,7 @@ impl InterpreterCore {
         self.initialize_active_derived_this(value.clone(), label)?;
         // The derived class's instance fields initialize once super() returns
         // (ES2022 SuperCall step 11), whichever form the call took.
-        self.run_derived_class_instance_fields(module)?;
+        self.run_derived_class_instance_fields(module, fresh)?;
         Ok(value)
     }
 

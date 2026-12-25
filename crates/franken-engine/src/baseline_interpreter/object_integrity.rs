@@ -1352,8 +1352,16 @@ impl InterpreterCore {
             }
             return self.own_property_descriptor_value(object_id, key);
         };
-        let Some(trap) = self.proxy_trap_value(module, &handler, "getOwnPropertyDescriptor")?
-        else {
+        // Which properties an object has, and with which attributes, is public.
+        // Here a function decides it: which one the handler names, or that it
+        // names none, and what that function answers.
+        let earlier = self.take_pending_hostcall_result_label();
+        let trap = self.proxy_trap_value(module, &handler, "getOwnPropertyDescriptor");
+        if let Some(chosen) = self.pending_hostcall_result_label.clone() {
+            self.raise_run_label(&chosen)?;
+        }
+        self.join_into_pending_hostcall_result_label(earlier)?;
+        let Some(trap) = trap? else {
             return self.proxy_aware_own_property_descriptor(module, target, key, depth + 1);
         };
         let trap_target = self.proxy_trap_target(object_id, target);
@@ -1369,6 +1377,7 @@ impl InterpreterCore {
                 vec![trap_target, key.value()],
             )?;
             if let Some(trap_label) = self.take_pending_hostcall_result_label() {
+                self.raise_run_label(&trap_label)?;
                 combined_label = combined_label.join(&trap_label);
             }
             let name = self.key_in_message(key);
@@ -1413,9 +1422,10 @@ impl InterpreterCore {
             if let Some(ext_label) = self.take_pending_hostcall_result_label() {
                 combined_label = combined_label.join(&ext_label);
             }
-            let (mut fields, desc_label) =
-                self.read_property_descriptor_with_label(module, &result)?;
-            combined_label = combined_label.join(&desc_label);
+            let (mut fields, shape_label, value_label) =
+                self.read_property_descriptor_with_split_labels(module, &result)?;
+            self.raise_run_label(&shape_label)?;
+            combined_label = combined_label.join(&shape_label).join(&value_label);
             // Proxy [[GetOwnProperty]] completes its returned descriptor BEFORE
             // compatibility checks. Missing value/writable/accessor fields must
             // participate in the invariants, including the non-writable report

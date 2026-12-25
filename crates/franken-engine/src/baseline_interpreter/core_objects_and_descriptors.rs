@@ -542,6 +542,33 @@ impl InterpreterCore {
         }
     }
 
+    /// Call the program's own setter with a labelled value. The value does not
+    /// decide whether the setter runs, so nothing but the parameter gets its
+    /// label. What did decide that must count in the run label already.
+    pub(super) fn call_setter(
+        &mut self,
+        module: &Ir3Module,
+        setter: Value,
+        receiver: Value,
+        assigned: Value,
+        label: Label,
+    ) -> Result<(), InterpreterError> {
+        self.outside_observation(|core| {
+            core.invoke_callback_with_labels(
+                Some(module),
+                setter,
+                receiver,
+                vec![assigned],
+                IsolatedCallLabels {
+                    receiver: Label::Public,
+                    arguments: IsolatedArgumentLabels::Uniform(label),
+                },
+                CallbackResult::Forwarded,
+            )
+        })?;
+        Ok(())
+    }
+
     pub(super) fn resolve_accessor_set(
         &mut self,
         module: Option<&Ir3Module>,
@@ -567,6 +594,19 @@ impl InterpreterCore {
                         Ok::<_, InterpreterError>(label.clone())
                     })
                     .transpose()?;
+                if let Some(running) = module
+                    && assigned_label.is_some()
+                    && let Some(label) = &argument_label
+                    && *label != Label::Public
+                    && !matches!(set.as_ref(), Value::BuiltinFunction(_))
+                {
+                    self.raise_for_setter(running)?;
+                    let label = label.clone();
+                    self.call_setter(running, set.as_ref().clone(), receiver, assigned, label)?;
+                    self.observe_scoped_callback_result()?;
+                    return Ok(true);
+                }
+                self.observe_assigned_label(assigned_label)?;
                 let (_, label) = self.invoke_inline_method_call_with_argument_label(
                     module,
                     set.as_ref().clone(),
@@ -10070,7 +10110,8 @@ impl InterpreterCore {
                 {
                     // The list stays reachable from its slot while the
                     // initializers run, then is released.
-                    self.run_class_field_initializers(module, target, target_id, &fields)?;
+                    let label = self.get_register_label(args.start)?.clone();
+                    self.run_class_field_initializers(module, target, &label, target_id, &fields)?;
                     self.set_class_fields_slot(target_id, None)?;
                 }
                 Ok(Value::Undefined)
@@ -14128,8 +14169,11 @@ impl InterpreterCore {
                 {
                     self.join_object_mutation_label(map_id, &label)?;
                 }
-                if input_label != Label::Public {
-                    self.join_into_pending_hostcall_result_label(Some(input_label))?;
+                // Reading the list has reported what its entries and their
+                // keys say. The values are in the map, with its label.
+                let given = self.join_arg_range_label(args)?;
+                if given != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(given))?;
                 }
 
                 Ok(Value::Object(map_id))

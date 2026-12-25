@@ -144,3 +144,75 @@ const n = new N();
         "f,g,h,k",
     );
 }
+
+/// A parent constructor may return a function, a promise or an iterator. The
+/// fields of the subclass are its properties; they used to vanish without an
+/// error (bd-1mnq4; output of Node v26.15.1).
+#[test]
+fn fields_are_defined_on_any_object_a_parent_returns_bd_1mnq4() {
+    check(
+        r##"class Callable { constructor(f) { return Object.setPrototypeOf(f, new.target.prototype); } }
+class Named extends Callable { x = 1; name = 'named'; ['k' + 1] = this.x + 1; double() { return this(2) * 2; } }
+const g = new Named((n) => n + 1);
+class Later extends Callable { x = 1; constructor(...list) { super(...list); this.seen = this.x; } }
+const h = new Later(() => 5);
+class Task extends Promise { x = 1; }
+const task = new Task(() => {});
+const next = Task.resolve(1).then(() => 2);
+class Old { constructor() { return (function* () { yield 7; })(); } }
+class Steps extends Old { x = 1; }
+const steps = new Steps();
+class Walk extends (class { constructor() { return [8][Symbol.iterator](); } }) { x = 1; }
+const walk = new Walk();
+[
+  [g.x, g.name, g.k1, g(1), g.double(), Object.keys(g).join('+')].join(),
+  [h.x, h.seen, h()].join(),
+  [task.x, Object.keys(task).join('+'), next.x, next instanceof Task].join(),
+  [steps.x, steps.next().value, Object.keys(steps).join('+')].join(),
+  [walk.x, walk.next().value].join(),
+].join(' ');"##,
+        r##"1,named,2,2,6,name+x+k1 1,1,5 1,x,1,true 1,7,x 1,8"##,
+    );
+}
+
+/// Each field is defined, not assigned: a Proxy's `defineProperty` trap runs,
+/// an accessor or hidden property is replaced, and an object that cannot take
+/// the property throws what Node throws (bd-1mnq4; output of Node v26.15.1).
+#[test]
+fn a_field_is_defined_as_an_own_property_bd_1mnq4() {
+    check(
+        r##"const said = (make) => { try { const made = make(); return Array.isArray(made) ? made.join('+') : made; } catch (e) { return e.name + ': ' + e.message; } };
+const returning = (object) => class { constructor() { return object(); } };
+const seen = [];
+const handler = { defineProperty(t, k, d) { seen.push(String(k) + JSON.stringify(d)); return Reflect.defineProperty(t, k, d); } };
+class Watched extends returning(() => new Proxy({}, handler)) { x = 1; y = this.x + 1; }
+class Refused extends returning(() => new Proxy({}, { defineProperty: () => false })) { x = 1; }
+class Frozen extends returning(() => Object.freeze({})) { x = 1; }
+class Fixed extends returning(() => Object.defineProperty({}, 'x', { value: 5 })) { x = 1; }
+class Hidden extends returning(() => Object.defineProperty({}, 'x', { value: 5, configurable: true })) { x = 1; }
+class Got extends returning(() => ({ get x() { return 5; } })) { x = 1; }
+class List extends returning(() => [1, 2]) { 0 = 9; 4 = 5; }
+class Short extends returning(() => [1, 2]) { length = 1; }
+class Bytes extends returning(() => new Uint8Array(2)) { 0 = 300; }
+[
+  said(() => { const w = new Watched(); return [w.x, w.y, seen.join('+')]; }),
+  said(() => new Refused().x),
+  said(() => new Frozen().x),
+  said(() => new Fixed().x),
+  said(() => JSON.stringify(Object.getOwnPropertyDescriptor(new Hidden(), 'x'))),
+  said(() => JSON.stringify(Object.getOwnPropertyDescriptor(new Got(), 'x'))),
+  said(() => { const l = new List(); return [l.length, l[0], l[4]]; }),
+  said(() => new Short().length),
+  said(() => new Bytes()[0]),
+].join('\n');"##,
+        r##"1+2+x{"value":1,"writable":true,"enumerable":true,"configurable":true}+y{"value":2,"writable":true,"enumerable":true,"configurable":true}
+TypeError: 'defineProperty' on proxy: trap returned falsish for property 'x'
+TypeError: Cannot define property x, object is not extensible
+TypeError: Cannot redefine property: x
+{"value":1,"writable":true,"enumerable":true,"configurable":true}
+{"value":1,"writable":true,"enumerable":true,"configurable":true}
+5+9+5
+TypeError: Cannot redefine property: length
+44"##,
+    );
+}

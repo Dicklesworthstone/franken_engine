@@ -2430,7 +2430,12 @@ impl InterpreterCore {
                 return Ok(false);
             };
             if object.brand() == Some(PROXY_TYPE_TAG) {
-                if let Some(fields) = self.proxy_target_descriptor_fields(module, id, &key, 0)? {
+                // The descriptor's label covers the property's value too, which
+                // a key does not tell.
+                let before = self.take_pending_hostcall_result_label();
+                let fields = self.proxy_target_descriptor_fields(module, id, &key, 0)?;
+                self.replace_pending_hostcall_result_label(before)?;
+                if let Some(fields) = fields {
                     return Ok(fields.enumerable == Some(true));
                 }
                 let Some(next) = self.proxy_aware_prototype_link(module, id)? else {
@@ -11026,6 +11031,21 @@ impl InterpreterCore {
         self.proxy_aware_set_labelled(module, object_id, key, value, receiver, depth, None)
     }
 
+    /// A caller whose observation scope does not say what the assigned value
+    /// holds leaves it to the paths of `proxy_aware_set_labelled` that use it.
+    pub(super) fn observe_assigned_label(
+        &mut self,
+        assigned: Option<&Label>,
+    ) -> Result<(), InterpreterError> {
+        match (assigned, &self.active_inline_callback_context_label) {
+            (Some(label), Some(context)) if label > context => {
+                self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
+                self.json_observe_label(label.clone())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The same for a caller that knows the label of the assigned value; see
     /// `resolve_accessor_set`.
     #[expect(
@@ -11119,12 +11139,26 @@ impl InterpreterCore {
                 }
                 return Ok(true);
             }
+            if self
+                .heap
+                .get(object_id.0 as usize)
+                .is_some_and(|object| object.typed_array.is_some())
+            {
+                self.observe_assigned_label(assigned)?;
+            }
             let mut define_on_receiver = false;
             if let Some(key) = key.as_str() {
                 match self
                     .typed_array_set_runtime_property(module, object_id, key, &value, &receiver)?
                 {
-                    Some(TypedArraySetOutcome::Done(success)) => return Ok(success),
+                    Some(TypedArraySetOutcome::Done(success)) => {
+                        if let Some(label) = assigned
+                            && *label != Label::Public
+                        {
+                            self.join_written_bytes_label(object_id, label)?;
+                        }
+                        return Ok(success);
+                    }
                     Some(TypedArraySetOutcome::DefineOnReceiver) => define_on_receiver = true,
                     None => {}
                 }
@@ -11216,6 +11250,7 @@ impl InterpreterCore {
                         // Object.prototype.__proto__ has a setter, called on
                         // the receiver (bd-9vouw.284).
                         if getter.module_specifier.0.as_deref() == Some("Object.__proto__") {
+                            self.observe_assigned_label(assigned)?;
                             self.object_proto_setter_call(module, receiver, value)?;
                             return Ok(true);
                         }
@@ -11234,6 +11269,8 @@ impl InterpreterCore {
                     }
                 }
             }
+            // No setter runs: the value is stored, or a Proxy gets it.
+            self.observe_assigned_label(assigned)?;
             // OrdinarySetWithOwnDescriptor consults Receiver.[[GetOwnProperty]]
             // and then Receiver.[[DefineOwnProperty]]. Unwrapping a Proxy here
             // skips both traps, including splice's species-result length write.
@@ -11423,6 +11460,7 @@ impl InterpreterCore {
             return Ok(true);
         };
 
+        self.observe_assigned_label(assigned)?;
         if let Some(result) = self.invoke_proxy_trap(
             module,
             handler,
@@ -12207,6 +12245,11 @@ impl InterpreterCore {
                     (CopyKeys::General(keys), count, bytes)
                 };
             if let Some(keys_label) = self.take_pending_hostcall_result_label() {
+                // A name that a trap answers can also be one that the source
+                // does not have. Then the target shows it by what it lacks.
+                if use_target_set {
+                    self.raise_run_label(&keys_label)?;
+                }
                 structural_label = structural_label.join(&keys_label);
                 accumulated_label = accumulated_label.join(&keys_label);
             }
@@ -12240,39 +12283,48 @@ impl InterpreterCore {
                     self.run_pre_runtime_property_access_hook(module, source_id, &key)?;
                 }
                 self.clear_pending_hostcall_result_label();
-                let stored_label = self.runtime_property_label(source_id, &key);
-                accumulated_label = accumulated_label.join(&stored_label);
-                let copied = self.copied_from_getter(
-                    module,
-                    source_id,
-                    &key,
-                    source.clone(),
-                    &structural_label,
-                )?;
-                let (value, getter_label) = match copied {
-                    Some(read) => read,
-                    None => {
-                        let value = self.proxy_aware_get_runtime_property(
-                            module,
-                            source_id,
-                            &key,
-                            source.clone(),
-                            0,
-                        )?;
-                        let label = self.take_pending_hostcall_result_label();
-                        (value, label.unwrap_or(Label::Public))
-                    }
+                // What one value is says nothing about the next one: only the
+                // properties copied so far count for what follows, and they
+                // are in `structural_label`.
+                let mut observation = if self.active_inline_callback_context_label.is_some() {
+                    Some(self.begin_property_observation(std::iter::empty())?)
+                } else {
+                    None
                 };
-                let label = structural_label.join(&stored_label).join(&getter_label);
-                accumulated_label = accumulated_label.join(&label);
-                self.copy_data_property_write(
+                let mut read = self.read_property_to_copy(
                     module,
-                    target_id,
-                    key,
-                    value,
-                    use_target_set,
-                    label,
-                )?;
+                    (source_id, &source),
+                    &key,
+                    &structural_label,
+                    &mut accumulated_label,
+                );
+                // Nor does it say whether a setter runs: that there is such a
+                // property does.
+                if use_target_set && let Some(saved) = observation.take() {
+                    let (value, mut label) = self.finish_property_read_observation(saved, read)?;
+                    if let Some(observed) = self.take_pending_hostcall_result_label() {
+                        label = label.join(&observed);
+                        accumulated_label = accumulated_label.join(&observed);
+                    }
+                    observation = Some(self.begin_property_observation(std::iter::empty())?);
+                    read = self
+                        .json_observe_label(structural_label.clone())
+                        .map(|()| (value, label));
+                }
+                let copied = read.and_then(|(value, label)| {
+                    self.copy_data_property_write(
+                        module,
+                        target_id,
+                        key,
+                        value,
+                        use_target_set,
+                        label,
+                    )
+                });
+                match observation {
+                    Some(saved) => self.finish_property_read_observation(saved, copied)?,
+                    None => copied?,
+                }
                 if let Some(setter_label) = self.take_pending_hostcall_result_label() {
                     accumulated_label = accumulated_label.join(&setter_label);
                 }
@@ -12367,6 +12419,39 @@ impl InterpreterCore {
                 }
                 RuntimePropertyKey::Symbol(_) => true,
             })
+    }
+
+    /// Get(source, key), and the label of the value. `seen` takes the label of
+    /// everything read.
+    fn read_property_to_copy(
+        &mut self,
+        module: Option<&Ir3Module>,
+        (source_id, source): (ObjectId, &Value),
+        key: &RuntimePropertyKey,
+        structural_label: &Label,
+        seen: &mut Label,
+    ) -> Result<(Value, Label), InterpreterError> {
+        let stored_label = self.runtime_property_label(source_id, key);
+        *seen = seen.join(&stored_label);
+        let copied =
+            self.copied_from_getter(module, source_id, key, source.clone(), structural_label)?;
+        let (value, getter_label) = match copied {
+            Some(read) => read,
+            None => {
+                let value = self.proxy_aware_get_runtime_property(
+                    module,
+                    source_id,
+                    key,
+                    source.clone(),
+                    0,
+                )?;
+                let label = self.take_pending_hostcall_result_label();
+                (value, label.unwrap_or(Label::Public))
+            }
+        };
+        let label = structural_label.join(&stored_label).join(&getter_label);
+        *seen = seen.join(&label);
+        Ok((value, label))
     }
 
     pub(super) fn copy_data_property_write(

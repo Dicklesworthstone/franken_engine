@@ -7446,7 +7446,7 @@ impl InterpreterCore {
                 self.write_reg_with_label(frame.return_reg, effective_val, effective_label)?;
             }
             if frame.initialize_derived_this_on_return {
-                self.run_derived_class_instance_fields(module)?;
+                self.run_derived_class_instance_fields(module, false)?;
             }
             Ok(None)
         } else {
@@ -10250,7 +10250,7 @@ impl InterpreterCore {
             None => (None, None),
         };
         if let Some(result) = builtin_parent_object {
-            let args_label = match self.new_error_label(&active_callee, args)? {
+            let args_label = match self.new_object_label(&active_callee, args)? {
                 Some(label) => {
                     self.clear_pending_hostcall_result_label();
                     label
@@ -10281,7 +10281,12 @@ impl InterpreterCore {
             self.write_reg_with_label(return_reg, result, result_label)?;
             self.ip = return_ip;
             if initialize_derived_this_on_return {
-                self.run_derived_class_instance_fields(Some(module))?;
+                // A bound function, Proxy or class of another module can
+                // return an object that existed before.
+                self.run_derived_class_instance_fields(
+                    Some(module),
+                    foreign_parent_label.is_none(),
+                )?;
             }
             return Ok(());
         }
@@ -10364,6 +10369,7 @@ impl InterpreterCore {
                 self.run_class_field_initializers(
                     module,
                     Value::Object(*object_id),
+                    &Label::Public,
                     *object_id,
                     fields,
                 )?;
@@ -11724,14 +11730,28 @@ impl InterpreterCore {
                     .as_ref()
                     .unwrap_or(&Label::Public),
             );
-            let (result, callback_label) = self.invoke_inline_method_call_with_argument_label(
+            let method = method.unwrap_or(Value::Undefined);
+            // A native iterator reports what it walks on the properties of its
+            // result, and reading `done` below counts for the run.
+            let native = matches!(&method, Value::BuiltinFunction(builtin)
+                if builtin.kind == BuiltinFunctionKind::IteratorNext);
+            let (result, callback_label) = self.invoke_callback(
                 Some(module),
-                method.unwrap_or(Value::Undefined),
+                method,
                 receiver.unwrap_or(Value::Undefined),
                 vec![argument],
                 Some(lookup_label.clone()),
+                if native {
+                    CallbackResult::Unused
+                } else {
+                    CallbackResult::ByInstruction
+                },
             )?;
-            label = lookup_label.join(&callback_label);
+            label = if native {
+                lookup_label
+            } else {
+                lookup_label.join(&callback_label)
+            };
             self.replace_pending_hostcall_result_label(Some(label.clone()))?;
             result
         };
@@ -18190,7 +18210,13 @@ impl InterpreterCore {
                             &callee_label,
                             &new_target_label,
                         )?;
-                        let result_label = self.join_arg_range_label(args)?;
+                        let result_label = match self.new_object_label(&callee_value, args)? {
+                            Some(label) => {
+                                self.clear_pending_hostcall_result_label();
+                                label
+                            }
+                            None => self.join_arg_range_label(args)?,
+                        };
                         let result_label = self
                             .join_owned_label_with_temporary_budget(result_label, &callee_label)?;
                         let result_label = self.join_owned_label_with_temporary_budget(
@@ -18475,7 +18501,7 @@ impl InterpreterCore {
                         // `new String(secret)` would read as Public and leak via
                         // a later egress hostcall (same under-tainting family as
                         // bd-n2mjy / bd-0zybl / bd-ooaka.1).
-                        let args_label = match self.new_error_label(&callee_val, args)? {
+                        let args_label = match self.new_object_label(&callee_val, args)? {
                             Some(label) => {
                                 self.clear_pending_hostcall_result_label();
                                 label
@@ -18621,6 +18647,7 @@ impl InterpreterCore {
                                     Some(fields) => self.run_class_field_initializers(
                                         module,
                                         this_val.clone(),
+                                        &Label::Public,
                                         this_id,
                                         &fields,
                                     ),

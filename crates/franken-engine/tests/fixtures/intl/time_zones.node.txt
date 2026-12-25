@@ -1,0 +1,128 @@
+zone America/New_York America/New_York
+zone us/eastern America/New_York
+zone EST America/Panama
+zone EST5EDT EST5EDT
+zone Etc/GMT+5 Etc/GMT+5
+zone Asia/Kolkata Asia/Calcutta
+zone Europe/Kyiv Europe/Kiev
+zone europe/london Europe/London
+zone UTC UTC
+zone Zulu UTC
+zone Etc/UTC UTC
+zone gmt UTC
+zone +05:30 +05:30
+zone -0800 -08:00
+zone +05 +05:00
+zone -00:00 +00:00
+zone  RangeError: Invalid time zone specified: 
+zone Nope/Zone RangeError: Invalid time zone specified: Nope/Zone
+zone +24:00 RangeError: Invalid time zone specified: +24:00
+zone +5 RangeError: Invalid time zone specified: +5
+zone +05:30:00 RangeError: Invalid time zone specified: +05:30:00
+zone GMT+5 RangeError: Invalid time zone specified: GMT+5
+zone local RangeError: Invalid time zone specified: local
+America/New_York EST/EDT | Eastern Standard Time/Eastern Daylight Time | GMT-5/GMT-4 | GMT-05:00/GMT-04:00
+America/Chicago CST/CDT | Central Standard Time/Central Daylight Time | GMT-6/GMT-5 | GMT-06:00/GMT-05:00
+America/Denver MST/MDT | Mountain Standard Time/Mountain Daylight Time | GMT-7/GMT-6 | GMT-07:00/GMT-06:00
+America/Phoenix MST/MST | Mountain Standard Time/Mountain Standard Time | GMT-7/GMT-7 | GMT-07:00/GMT-07:00
+America/Los_Angeles PST/PDT | Pacific Standard Time/Pacific Daylight Time | GMT-8/GMT-7 | GMT-08:00/GMT-07:00
+America/Anchorage AKST/AKDT | Alaska Standard Time/Alaska Daylight Time | GMT-9/GMT-8 | GMT-09:00/GMT-08:00
+America/Adak HAST/HADT | Hawaii-Aleutian Standard Time/Hawaii-Aleutian Daylight Time | GMT-10/GMT-9 | GMT-10:00/GMT-09:00
+Pacific/Honolulu HST/HST | Hawaii-Aleutian Standard Time/Hawaii-Aleutian Standard Time | GMT-10/GMT-10 | GMT-10:00/GMT-10:00
+America/Halifax AST/ADT | Atlantic Standard Time/Atlantic Daylight Time | GMT-4/GMT-3 | GMT-04:00/GMT-03:00
+America/St_Johns GMT-3:30/GMT-2:30 | Newfoundland Standard Time/Newfoundland Daylight Time | GMT-3:30/GMT-2:30 | GMT-03:30/GMT-02:30
+America/Sao_Paulo GMT-3/GMT-3 | Brasilia Standard Time/Brasilia Standard Time | GMT-3/GMT-3 | GMT-03:00/GMT-03:00
+Europe/London GMT/GMT+1 | Greenwich Mean Time/British Summer Time | GMT+0/GMT+1 | GMT+00:00/GMT+01:00
+Europe/Dublin GMT/GMT+1 | Greenwich Mean Time/Irish Standard Time | GMT+0/GMT+1 | GMT+00:00/GMT+01:00
+Europe/Paris GMT+1/GMT+2 | Central European Standard Time/Central European Summer Time | GMT+1/GMT+2 | GMT+01:00/GMT+02:00
+Europe/Moscow GMT+3/GMT+3 | Moscow Standard Time/Moscow Standard Time | GMT+3/GMT+3 | GMT+03:00/GMT+03:00
+Africa/Casablanca GMT+1/GMT+1 | GMT+01:00/GMT+01:00 | GMT+1/GMT+1 | GMT+01:00/GMT+01:00
+Africa/Lagos GMT+1/GMT+1 | West Africa Time/West Africa Time | GMT+1/GMT+1 | GMT+01:00/GMT+01:00
+Asia/Kolkata GMT+5:30/GMT+5:30 | India Standard Time/India Standard Time | GMT+5:30/GMT+5:30 | GMT+05:30/GMT+05:30
+Asia/Kathmandu GMT+5:45/GMT+5:45 | Nepal Time/Nepal Time | GMT+5:45/GMT+5:45 | GMT+05:45/GMT+05:45
+Asia/Tokyo GMT+9/GMT+9 | Japan Standard Time/Japan Standard Time | GMT+9/GMT+9 | GMT+09:00/GMT+09:00
+Asia/Tehran GMT+3:30/GMT+3:30 | Iran Standard Time/Iran Standard Time | GMT+3:30/GMT+3:30 | GMT+03:30/GMT+03:30
+Australia/Lord_Howe GMT+11/GMT+10:30 | Lord Howe Daylight Time/Lord Howe Standard Time | GMT+11/GMT+10:30 | GMT+11:00/GMT+10:30
+Pacific/Chatham GMT+13:45/GMT+12:45 | Chatham Daylight Time/Chatham Standard Time | GMT+13:45/GMT+12:45 | GMT+13:45/GMT+12:45
+Pacific/Apia GMT+13/GMT+13 | Samoa Standard Time/Samoa Standard Time | GMT+13/GMT+13 | GMT+13:00/GMT+13:00
+Antarctica/Troll GMT/GMT+2 | Greenwich Mean Time/GMT+02:00 | GMT+0/GMT+2 | GMT+00:00/GMT+02:00
+EST5EDT GMT-5/GMT-4 | GMT-05:00/GMT-04:00 | GMT-5/GMT-4 | GMT-05:00/GMT-04:00
+UTC UTC/UTC | Coordinated Universal Time/Coordinated Universal Time | GMT+0/GMT+0 | GMT+00:00/GMT+00:00
++00:00 GMT/GMT | Greenwich Mean Time/Greenwich Mean Time | GMT+0/GMT+0 | GMT+00:00/GMT+00:00
+-08:00 GMT-8/GMT-8 | GMT-08:00/GMT-08:00 | GMT-8/GMT-8 | GMT-08:00/GMT-08:00
+3/10, 01:00 EST | 3/10, 01:30 EST | 3/10, 03:00 EDT | 3/10, 03:30 EDT
+11/3, 01:00 EDT | 11/3, 01:30 EDT | 11/3, 01:00 EST | 11/3, 01:30 EST | 11/3, 02:00 EST
+4/7, 01:30 GMT+11 | 4/7, 01:45 GMT+11 | 4/7, 01:30 GMT+10:30 | 4/7, 01:45 GMT+10:30 | 4/7, 02:00 GMT+10:30
+12/29, 23:00 GMT-10 | 12/31, 00:00 GMT+14 | 12/31, 01:00 GMT+14
+6/1, 01:00 GMT+1 | 12/18, 01:00 GMT+1 | 7/6, 01:00 GMT+1 | 1/22, 00:00 GMT
+11/18, 11:03 GMT-4:56:02 | 11/18, 12:00 GMT-5 | 11/18, 13:00 GMT-5
+3/1, 03:00 GMT+3 | 6/9, 03:00 GMT+3 | 9/17, 03:00 GMT+3 | 12/26, 02:00 GMT+2 | 4/4, 04:00 GMT+4 | 7/13, 04:00 GMT+4 | 10/21, 03:00 GMT+3 | 1/29, 03:00 GMT+3
+1/16/2024, 2:05:09 AM | 1/16/2024 | 2:05:09 AM GMT+9
+Tuesday, January 16, 2024 at 2:05:09 AM Japan Standard Time
+January 16, 2024 at 2:05:09 AM GMT+9
+Jan 16, 2024, 2:05:09 AM
+1/16/24, 2:05 AM
+16.1.2024, 02:05:09 | 16/01/2024, 02:05:09 | 2024/1/16 2:05:09 | 16/01/2024 02:05:09
+1/15/2024, 9:05:09 AM | 1/15/2024 | 9:05:09 AM PST
+Monday, January 15, 2024 at 9:05:09 AM Pacific Standard Time
+January 15, 2024 at 9:05:09 AM PST
+Jan 15, 2024, 9:05:09 AM
+1/15/24, 9:05 AM
+15.1.2024, 09:05:09 | 15/01/2024, 09:05:09 | 2024/1/15 9:05:09 | 15/01/2024 09:05:09
+{"locale":"en-US","calendar":"gregory","numberingSystem":"latn","timeZone":"Asia/Calcutta","weekday":"short","era":"short","year":"numeric","month":"long","day":"numeric","timeZoneName":"long"}
+RangeError: Invalid time zone specified: Mars/Phobos
+RangeError: Value Short out of range for Intl.DateTimeFormat options property timeZoneName
+01/15/2024 AD, 18:05:09 month:01,literal:/,day:15,literal:/,year:2024,literal: ,era:AD,literal:, ,hour:18,literal::,minute:05,literal::,second:09
+07/15/2024, 00:05:09 month,literal,day,literal,year,literal,hour,literal,minute,literal,second
+short Jan 15, 2024 AD | Dec 17, 52 BC
+long Jan 15, 2024 Anno Domini | Dec 17, 52 Before Christ
+narrow Jan 15, 2024 A | Dec 17, 52 B
+- - - - - => 1/15/2024 | 1/15/2024, EST | 12 PM | 12 PM EST
+- - - - numeric => 15 | 15, EST | 15, 12 PM | 15, 12 PM EST
+- - - numeric - => 1 | 1, EST | 1, 12 PM | 1, 12 PM EST
+- - - numeric numeric => 1/15 | 1/15, EST | 1/15, 12 PM | 1/15, 12 PM EST
+- - - short - => Jan | Jan, EST | Jan, 12 PM | Jan, 12 PM EST
+- - - short numeric => Jan 15 | Jan 15, EST | Jan 15, 12 PM | Jan 15, 12 PM EST
+- - - long - => January | January at EST | January at 12 PM | January at 12 PM EST
+- - - long numeric => January 15 | January 15 at EST | January 15 at 12 PM | January 15 at 12 PM EST
+- - numeric - - => 2024 | 2024, EST | 2024, 12 PM | 2024, 12 PM EST
+- - numeric numeric - => 1/2024 | 1/2024, EST | 1/2024, 12 PM | 1/2024, 12 PM EST
+- - numeric numeric numeric => 1/15/2024 | 1/15/2024, EST | 1/15/2024, 12 PM | 1/15/2024, 12 PM EST
+- - numeric short - => Jan 2024 | Jan 2024, EST | Jan 2024, 12 PM | Jan 2024, 12 PM EST
+- - numeric short numeric => Jan 15, 2024 | Jan 15, 2024, EST | Jan 15, 2024, 12 PM | Jan 15, 2024, 12 PM EST
+- - numeric long - => January 2024 | January 2024 at EST | January 2024 at 12 PM | January 2024 at 12 PM EST
+- - numeric long numeric => January 15, 2024 | January 15, 2024 at EST | January 15, 2024 at 12 PM | January 15, 2024 at 12 PM EST
+- short - - - => 1/15/2024 AD | 1/15/2024 AD, EST
+- short - numeric numeric => 1/15 AD | 1/15 AD, EST | 1/15 AD, 12 PM | 1/15 AD, 12 PM EST
+- short - short numeric => Jan 15 AD | Jan 15 AD, EST | Jan 15 AD, 12 PM | Jan 15 AD, 12 PM EST
+- short - long numeric => January 15 AD | January 15 AD at EST | January 15 AD at 12 PM | January 15 AD at 12 PM EST
+- short numeric - - => 2024 AD | 2024 AD, EST | 2024 AD, 12 PM | 2024 AD, 12 PM EST
+- short numeric numeric - => 1/2024 AD | 1/2024 AD, EST | 1/2024 AD, 12 PM | 1/2024 AD, 12 PM EST
+- short numeric numeric numeric => 1/15/2024 AD | 1/15/2024 AD, EST | 1/15/2024 AD, 12 PM | 1/15/2024 AD, 12 PM EST
+- short numeric short - => Jan 2024 AD | Jan 2024 AD, EST | Jan 2024 AD, 12 PM | Jan 2024 AD, 12 PM EST
+- short numeric short numeric => Jan 15, 2024 AD | Jan 15, 2024 AD, EST | Jan 15, 2024 AD, 12 PM | Jan 15, 2024 AD, 12 PM EST
+- short numeric long - => January 2024 AD | January 2024 AD at EST | January 2024 AD at 12 PM | January 2024 AD at 12 PM EST
+- short numeric long numeric => January 15, 2024 AD | January 15, 2024 AD at EST | January 15, 2024 AD at 12 PM | January 15, 2024 AD at 12 PM EST
+short - - - - => Mon | Mon, EST | Mon 12 PM | Mon, 12 PM EST
+short - - - numeric => 15 Mon | 15 Mon, EST | 15 Mon, 12 PM | 15 Mon, 12 PM EST
+short - - numeric numeric => Mon, 1/15 | Mon, 1/15, EST | Mon, 1/15, 12 PM | Mon, 1/15, 12 PM EST
+short - - short - => Jan Mon | Jan Mon, EST | Jan Mon, 12 PM | Jan Mon, 12 PM EST
+short - - short numeric => Mon, Jan 15 | Mon, Jan 15, EST | Mon, Jan 15, 12 PM | Mon, Jan 15, 12 PM EST
+short - - long numeric => Mon, January 15 | Mon, January 15 at EST | Mon, January 15 at 12 PM | Mon, January 15 at 12 PM EST
+short - numeric - - => 2024 Mon | 2024 Mon, EST | 2024 Mon, 12 PM | 2024 Mon, 12 PM EST
+short - numeric numeric - => 1/2024 Mon | 1/2024 Mon, EST | 1/2024 Mon, 12 PM | 1/2024 Mon, 12 PM EST
+short - numeric numeric numeric => Mon, 1/15/2024 | Mon, 1/15/2024, EST | Mon, 1/15/2024, 12 PM | Mon, 1/15/2024, 12 PM EST
+short - numeric short - => Jan 2024 Mon | Jan 2024 Mon, EST | Jan 2024 Mon, 12 PM | Jan 2024 Mon, 12 PM EST
+short - numeric short numeric => Mon, Jan 15, 2024 | Mon, Jan 15, 2024, EST | Mon, Jan 15, 2024, 12 PM | Mon, Jan 15, 2024, 12 PM EST
+short - numeric long - => January 2024 Mon | January 2024 Mon at EST | January 2024 Mon at 12 PM | January 2024 Mon at 12 PM EST
+short - numeric long numeric => Mon, January 15, 2024 | Mon, January 15, 2024 at EST | Mon, January 15, 2024 at 12 PM | Mon, January 15, 2024 at 12 PM EST
+short short - numeric numeric => Mon, 1/15 AD | Mon, 1/15 AD, EST | Mon, 1/15 AD, 12 PM | Mon, 1/15 AD, 12 PM EST
+short short - short numeric => Mon, Jan 15 AD | Mon, Jan 15 AD, EST | Mon, Jan 15 AD, 12 PM | Mon, Jan 15 AD, 12 PM EST
+short short - long numeric => Mon, January 15 AD | Mon, January 15 AD at EST | Mon, January 15 AD at 12 PM | Mon, January 15 AD at 12 PM EST
+short short numeric - - => 2024 AD Mon | 2024 AD Mon, EST | 2024 AD Mon, 12 PM | 2024 AD Mon, 12 PM EST
+short short numeric numeric - => 1/2024 AD Mon | 1/2024 AD Mon, EST | 1/2024 AD Mon, 12 PM | 1/2024 AD Mon, 12 PM EST
+short short numeric numeric numeric => Mon, 1/15/2024 AD | Mon, 1/15/2024 AD, EST | Mon, 1/15/2024 AD, 12 PM | Mon, 1/15/2024 AD, 12 PM EST
+short short numeric short - => Jan 2024 AD Mon | Jan 2024 AD Mon, EST | Jan 2024 AD Mon, 12 PM | Jan 2024 AD Mon, 12 PM EST
+short short numeric short numeric => Mon, Jan 15, 2024 AD | Mon, Jan 15, 2024 AD, EST | Mon, Jan 15, 2024 AD, 12 PM | Mon, Jan 15, 2024 AD, 12 PM EST
+short short numeric long - => January 2024 AD Mon | January 2024 AD Mon at EST | January 2024 AD Mon at 12 PM | January 2024 AD Mon at 12 PM EST
+short short numeric long numeric => Mon, January 15, 2024 AD | Mon, January 15, 2024 AD at EST | Mon, January 15, 2024 AD at 12 PM | Mon, January 15, 2024 AD at 12 PM EST

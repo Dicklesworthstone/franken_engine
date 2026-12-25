@@ -329,6 +329,32 @@ console.log(new Temporal.ZonedDateTime(0n, "UTC").toLocaleString("en-US"));
     );
 }
 
+/// Node 26.15.1 prints these lines. A `timeZone` moves an Instant only: the
+/// plain types have none, and a ZonedDateTime keeps its own.
+#[test]
+fn locale_formatting_uses_the_zone_of_the_value() {
+    both(
+        r#"
+const at="2024-01-15T17:05:09", options=[undefined,{timeZone:"Asia/Tokyo"},{timeZoneName:"short"},{timeZoneName:"longOffset"},{timeStyle:"full"}];
+const show=(value)=>console.log(options.map(o=>{try{return value.toLocaleString("en-US",o);}catch(e){return e.name+": "+e.message;}}).join(" | "));
+show(Temporal.PlainDateTime.from(at));
+show(Temporal.Instant.from(at+"Z"));
+show(Temporal.ZonedDateTime.from(at+"[America/New_York]"));
+show(Temporal.ZonedDateTime.from(at+"[+05:30]"));
+show(Temporal.ZonedDateTime.from("2024-07-15T17:05:09[Europe/London]"));
+console.log(Temporal.PlainDate.from("2024-01-15").toLocaleString("en-US",{timeZone:"Asia/Tokyo",timeZoneName:"short"}));
+"#,
+        &[
+            "1/15/2024, 5:05:09 PM | 1/15/2024, 5:05:09 PM | 1/15/2024, 5:05:09 PM | 1/15/2024, 5:05:09 PM | 5:05:09 PM",
+            "1/15/2024, 5:05:09 PM | 1/16/2024, 2:05:09 AM | 1/15/2024, 5:05:09 PM UTC | 1/15/2024, 5:05:09 PM GMT+00:00 | 5:05:09 PM Coordinated Universal Time",
+            "1/15/2024, 5:05:09 PM EST | TypeError: Invalid time zone specified: America/New_York | 1/15/2024, 5:05:09 PM EST | 1/15/2024, 5:05:09 PM GMT-05:00 | 5:05:09 PM Eastern Standard Time",
+            "1/15/2024, 5:05:09 PM GMT+5:30 | TypeError: Invalid time zone specified: +05:30 | 1/15/2024, 5:05:09 PM GMT+5:30 | 1/15/2024, 5:05:09 PM GMT+05:30 | 5:05:09 PM GMT+05:30",
+            "7/15/2024, 5:05:09 PM GMT+1 | TypeError: Invalid time zone specified: Europe/London | 7/15/2024, 5:05:09 PM GMT+1 | 7/15/2024, 5:05:09 PM GMT+01:00 | 5:05:09 PM British Summer Time",
+            "1/15/2024",
+        ],
+    );
+}
+
 fn core() -> InterpreterCore {
     let config = InterpreterConfig {
         node_builtins: NodeBuiltinTarget::Node26,

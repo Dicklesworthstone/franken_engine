@@ -12358,67 +12358,6 @@ impl InterpreterCore {
 
     /// Date.prototype getters, setters and formatters (ES2020 20.4.4) over the
     /// receiver's [[DateValue]]. Local time is UTC in this hermetic engine.
-    /// The locale tag and options of a Date toLocale*String call. Local
-    /// time is UTC, so a `timeZone` option must name UTC; component and
-    /// style options (`month: 'long'`, `dateStyle`, `hour12`, ...) are not
-    /// formatted and are refused by name.
-    pub(super) fn date_locale_request(
-        &self,
-        method: &str,
-        locales: &Value,
-        options: &Value,
-    ) -> Result<Option<String>, InterpreterError> {
-        let refuse = |what: String| InterpreterError::TypeError {
-            expected: format!("a locale and options Date.prototype.{method} formats"),
-            got: what,
-        };
-        let locale = match locales {
-            Value::Undefined => None,
-            Value::Str(tag) => Some(tag.to_string()),
-            Value::Object(list)
-                if self
-                    .heap
-                    .get(list.0 as usize)
-                    .is_some_and(|object| object.is_array) =>
-            {
-                match self.array_like_values(*list)?.into_iter().next() {
-                    None => None,
-                    Some(Value::Str(tag)) => Some(tag.to_string()),
-                    Some(other) => return Err(refuse(format!("locale {}", other.type_name()))),
-                }
-            }
-            other => return Err(refuse(format!("locales {}", other.type_name()))),
-        };
-        match options {
-            Value::Undefined => {}
-            Value::Object(options_id) => {
-                let object = self
-                    .heap
-                    .get(options_id.0 as usize)
-                    .ok_or(InterpreterError::ObjectNotFound { id: options_id.0 })?;
-                for (key, value) in &object.properties {
-                    if key.starts_with("__") || matches!(value, Value::Undefined) {
-                        continue;
-                    }
-                    let utc = match value {
-                        Value::Str(zone) => zone.as_str().is_some_and(|zone| {
-                            ["utc", "etc/utc", "gmt", "etc/gmt"]
-                                .contains(&zone.to_ascii_lowercase().as_str())
-                        }),
-                        _ => false,
-                    };
-                    match key.as_str() {
-                        "timeZone" if utc => {}
-                        "localeMatcher" => {}
-                        other => return Err(refuse(format!("option {other}"))),
-                    }
-                }
-            }
-            other => return Err(refuse(format!("options {}", other.type_name()))),
-        }
-        Ok(locale)
-    }
-
     /// Date.prototype.toJSON (ES2020 20.4.4.37) is generic: ToObject(this),
     /// ToPrimitive with hint "number" (null for a non-finite Number), then
     /// Invoke(O, "toISOString"). It demanded a Date receiver and formatted
@@ -12609,9 +12548,8 @@ impl InterpreterCore {
                 if !t.is_finite() {
                     return Ok(Value::str("Invalid Date"));
                 }
-                let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-                let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                let locale = self.date_locale_request(method, &locales, &options)?;
+                // A call with arguments is a DateTimeFormat and does not get
+                // here.
                 let fields = date_locale::DateFields {
                     year: year_from_time(t) as i64,
                     month: month_from_time(t) as u32,
@@ -12620,7 +12558,7 @@ impl InterpreterCore {
                     minute: minute(t) as u32,
                     second: second(t) as u32,
                 };
-                return date_locale::format_date_locale(fields, locale.as_deref(), kind)
+                return date_locale::format_date_locale(fields, None, kind)
                     .map(Value::str)
                     .map_err(|what| InterpreterError::TypeError {
                         expected: format!("a locale Date.prototype.{method} formats"),

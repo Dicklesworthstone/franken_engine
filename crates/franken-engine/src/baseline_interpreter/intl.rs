@@ -25,7 +25,8 @@
 //! Number, BigInt and Date formatting uses the corresponding constructor's
 //! provider lookup. NumberFormat supports ranges and range parts over
 //! the same decimal, currency and percent layouts as formatToParts.
-//! DateTimeFormat lacks ranges. DisplayNames and Locale are unavailable.
+//! DateTimeFormat has the zone rules of Temporal (`time_zones`) and lacks
+//! ranges. DisplayNames and Locale are unavailable.
 //! Constructors and `supportedLocalesOf` share one
 //! provider inventory. Segmenter exposes the en/en-US root provider over
 //! UAX #29, without new locale tailoring (see `intl_segmenter`). Service
@@ -37,6 +38,7 @@
 use super::*;
 
 use date_locale::{DateComponents, Digits, FormatStyle, HourCycle, MonthStyle, TextWidth};
+use time_zones::{Zone, ZoneStyle};
 
 /// Part type, text and optional metadata (relative time unit or range source).
 type FormattedParts = Vec<(&'static str, String, Option<&'static str>)>;
@@ -51,10 +53,20 @@ pub(super) enum DateOptionsFor {
     DateString,
     TimeString,
     String,
-    /// Temporal has already resolved the wall time in the receiver's zone.
-    ZonedDateTime {
-        offset_seconds: i64,
-    },
+    /// Temporal.ZonedDateTime, which shows its zone by default.
+    ZonedDateTime,
+}
+
+/// Which zone a value is shown in.
+#[derive(Debug)]
+pub(super) enum ShownIn {
+    /// That of the `timeZone` option.
+    Asked,
+    /// A Temporal.ZonedDateTime brings its own.
+    Own(Zone),
+    /// None: the fields of the other Temporal types are read as UTC, and a
+    /// `timeZone` or `timeZoneName` option has no effect on them.
+    Nowhere,
 }
 
 /// The service constructors on `Intl`.
@@ -750,6 +762,7 @@ impl InterpreterCore {
                 selected.as_ref(),
                 &options,
                 DateOptionsFor::Constructor,
+                &ShownIn::Asked,
             )?,
             "Collator" => self.intl_collator_options(module, requested, &options)?,
             "PluralRules" => self.intl_plural_rules_options(module, requested, &options)?,
@@ -2047,6 +2060,7 @@ impl InterpreterCore {
         selected: Option<&IntlLocaleSelection>,
         options: &Value,
         caller: DateOptionsFor,
+        shown_in: &ShownIn,
     ) -> Result<Vec<(&'static str, Value)>, InterpreterError> {
         const SERVICE: &str = "DateTimeFormat";
         const NUMERIC: [&str; 2] = ["numeric", "2-digit"];
@@ -2078,23 +2092,27 @@ impl InterpreterCore {
             SERVICE,
         )?;
         let zone = self.intl_option(module, options, "timeZone")?;
-        if !matches!(zone, Value::Undefined) {
-            if matches!(caller, DateOptionsFor::ZonedDateTime { .. }) {
-                return Err(Self::intl_refusal(
-                    SERVICE,
-                    "timeZone supplied for a ZonedDateTime".to_string(),
-                ));
+        let zone = match (zone, shown_in) {
+            (Value::Undefined, ShownIn::Own(own)) => own.name.clone(),
+            (Value::Undefined, _) => "UTC".to_string(),
+            (_, ShownIn::Own(own)) => {
+                return Err(InterpreterError::type_error(format!(
+                    "Invalid time zone specified: {}",
+                    own.name
+                )));
             }
-            let zone = self.intl_to_string(module, zone)?;
-            if !["utc", "etc/utc", "gmt", "etc/gmt"].contains(&zone.to_ascii_lowercase().as_str()) {
-                return Err(Self::intl_refusal(
-                    SERVICE,
-                    format!("timeZone {zone} (UTC only)"),
-                ));
+            (zone, _) => {
+                let asked = self.intl_to_string(module, zone)?;
+                Zone::from_name(&asked)
+                    .ok_or_else(|| InterpreterError::RangeError {
+                        message: format!("Invalid time zone specified: {asked}"),
+                    })?
+                    .name
             }
-        }
+        };
         let weekday = self.intl_string_option(module, options, "weekday", &TEXT, SERVICE)?;
-        for key in ["era", "dayPeriod", "fractionalSecondDigits"] {
+        let era = self.intl_string_option(module, options, "era", &TEXT, SERVICE)?;
+        for key in ["dayPeriod", "fractionalSecondDigits"] {
             if !matches!(self.intl_option(module, options, key)?, Value::Undefined) {
                 return Err(Self::intl_refusal(SERVICE, format!("option {key}")));
             }
@@ -2105,15 +2123,25 @@ impl InterpreterCore {
         let hour = self.intl_string_option(module, options, "hour", &NUMERIC, SERVICE)?;
         let minute = self.intl_string_option(module, options, "minute", &NUMERIC, SERVICE)?;
         let second = self.intl_string_option(module, options, "second", &NUMERIC, SERVICE)?;
-        let time_zone_name = self.intl_option(module, options, "timeZoneName")?;
-        let time_zone_name = match time_zone_name {
-            Value::Undefined => None,
-            other => match self.intl_to_string(module, other)?.as_str() {
-                "short" => Some("short"),
-                "long" => Some("long"),
-                other => return Err(Self::intl_refusal(SERVICE, format!("timeZoneName {other}"))),
-            },
-        };
+        let time_zone_name = self.intl_string_option(
+            module,
+            options,
+            "timeZoneName",
+            &[
+                "short",
+                "long",
+                "shortOffset",
+                "longOffset",
+                "shortGeneric",
+                "longGeneric",
+            ],
+            SERVICE,
+        )?;
+        if let Some(name) = &time_zone_name
+            && ZoneStyle::from_name(name).is_none()
+        {
+            return Err(Self::intl_refusal(SERVICE, format!("timeZoneName {name}")));
+        }
         self.intl_string_option(
             module,
             options,
@@ -2129,7 +2157,7 @@ impl InterpreterCore {
         let has_time = [&hour, &minute, &second]
             .iter()
             .any(|value| value.is_some());
-        let has_components = has_date || has_time || time_zone_name.is_some();
+        let has_components = has_date || has_time || era.is_some() || time_zone_name.is_some();
         if (date_style.is_some() || time_style.is_some()) && has_components {
             return Err(InterpreterError::TypeError {
                 expected: "dateStyle and timeStyle without date-time component options".to_string(),
@@ -2153,7 +2181,7 @@ impl InterpreterCore {
                 DateOptionsFor::TimeString => !has_time,
                 DateOptionsFor::Constructor
                 | DateOptionsFor::String
-                | DateOptionsFor::ZonedDateTime { .. } => !has_date && !has_time,
+                | DateOptionsFor::ZonedDateTime => !has_date && !has_time,
             };
         let default_date = need_defaults
             && matches!(
@@ -2161,21 +2189,18 @@ impl InterpreterCore {
                 DateOptionsFor::Constructor
                     | DateOptionsFor::DateString
                     | DateOptionsFor::String
-                    | DateOptionsFor::ZonedDateTime { .. }
+                    | DateOptionsFor::ZonedDateTime
             );
         let default_time = need_defaults
             && matches!(
                 caller,
-                DateOptionsFor::TimeString
-                    | DateOptionsFor::String
-                    | DateOptionsFor::ZonedDateTime { .. }
+                DateOptionsFor::TimeString | DateOptionsFor::String | DateOptionsFor::ZonedDateTime
             );
-        let time_zone_name =
-            if need_defaults && matches!(caller, DateOptionsFor::ZonedDateTime { .. }) {
-                time_zone_name.or(Some("short"))
-            } else {
-                time_zone_name
-            };
+        let time_zone_name = if need_defaults && caller == DateOptionsFor::ZonedDateTime {
+            time_zone_name.or_else(|| Some("short".to_string()))
+        } else {
+            time_zone_name
+        };
         let provider = selected.map_or("en-US", |selection| selection.locale.as_str());
         let keywords = selected.map_or(&[][..], |selection| selection.keywords.as_slice());
         let requested_cycle = keywords
@@ -2226,7 +2251,7 @@ impl InterpreterCore {
             ("locale", Value::str(locale)),
             ("calendar", Value::str("gregory")),
             ("numberingSystem", Value::str("latn")),
-            ("timeZone", Value::str("UTC")),
+            ("timeZone", Value::str(zone)),
         ];
         let numeric = || Some("numeric".to_string());
         let (year, month, day) = if default_date {
@@ -2245,13 +2270,14 @@ impl InterpreterCore {
         }
         for (key, value) in [
             ("weekday", weekday),
+            ("era", era),
             ("year", year),
             ("month", month),
             ("day", day),
             ("hour", hour),
             ("minute", minute),
             ("second", second),
-            ("timeZoneName", time_zone_name.map(str::to_string)),
+            ("timeZoneName", time_zone_name),
             ("dateStyle", date_style),
             ("timeStyle", time_style),
         ] {
@@ -2280,6 +2306,7 @@ impl InterpreterCore {
         time: f64,
         locales: &Value,
         options: &Value,
+        shown_in: ShownIn,
     ) -> Result<Value, InterpreterError> {
         let selected = self.intl_resolved_locale(module, "DateTimeFormat", locales)?;
         if matches!(options, Value::Null) {
@@ -2303,8 +2330,13 @@ impl InterpreterCore {
         if observed != Label::Public {
             self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
         }
-        let resolved =
-            self.intl_date_time_format_options(module, selected.as_ref(), options, caller)?;
+        let resolved = self.intl_date_time_format_options(
+            module,
+            selected.as_ref(),
+            options,
+            caller,
+            &shown_in,
+        )?;
         if let Some(pending) = self.take_pending_hostcall_result_label() {
             observed = observed.join(&pending);
         }
@@ -2315,28 +2347,14 @@ impl InterpreterCore {
             intl_check_locale_extensions("DateTimeFormat", selected, &resolved)?;
         }
         let resolved_id = self.alloc_object_with_properties(&resolved)?;
-        let request = self.intl_date_request_from(resolved_id)?;
-        let mut parts = self
+        let mut request = self.intl_date_request_from(resolved_id)?;
+        if matches!(shown_in, ShownIn::Nowhere) {
+            request.zone = None;
+            request.components.time_zone_name = None;
+        }
+        let parts = self
             .intl_format_date_parts(time, &request)
             .map_err(|what| Self::intl_refusal("DateTimeFormat", what))?;
-        // The bundled formatter has UTC names. Use a numeric GMT offset
-        // for other zones without guessing a locale-specific abbreviation.
-        if let DateOptionsFor::ZonedDateTime { offset_seconds } = caller
-            && offset_seconds != 0
-            && let Some((_, part)) = parts
-                .0
-                .iter_mut()
-                .find(|(kind, _)| *kind == date_locale::PartType::TimeZoneName)
-        {
-            let sign = if offset_seconds < 0 { '-' } else { '+' };
-            let seconds = offset_seconds.unsigned_abs();
-            let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-            *part = match (m, s) {
-                (0, 0) => format!("GMT{sign}{h}"),
-                (_, 0) => format!("GMT{sign}{h}:{m:02}"),
-                _ => format!("GMT{sign}{h}:{m:02}:{s:02}"),
-            };
-        }
         let formatted = Value::str(parts.joined());
         if observed != Label::Public {
             self.replace_pending_hostcall_result_label(Some(observed))?;
@@ -2387,12 +2405,18 @@ impl InterpreterCore {
             .map_or(locale.as_str(), |(base, _)| base);
         let hour_cycle = HourCycle::from_name(&self.intl_resolved_string(resolved, "hourCycle"))
             .unwrap_or_else(|| HourCycle::locale_default(provider));
+        let zone = self.intl_resolved_string(resolved, "timeZone");
+        let zone = Zone::from_reported(zone).ok_or_else(|| {
+            Self::intl_refusal("DateTimeFormat", "a changed timeZone".to_string())
+        })?;
         Ok(IntlDateRequest {
             locale: provider.to_string(),
+            zone: Some(zone),
             date_style: style(text("dateStyle")),
             time_style: style(text("timeStyle")),
             components: DateComponents {
                 weekday: width(text("weekday")),
+                era: width(text("era")),
                 year: digits(text("year")),
                 month,
                 day: digits(text("day")),
@@ -2400,7 +2424,9 @@ impl InterpreterCore {
                 minute: digits(text("minute")),
                 second: digits(text("second")),
                 hour_cycle,
-                time_zone_name: width(text("timeZoneName")),
+                time_zone_name: text("timeZoneName")
+                    .as_deref()
+                    .and_then(ZoneStyle::from_name),
             },
         })
     }
@@ -2418,6 +2444,14 @@ impl InterpreterCore {
         request: &IntlDateRequest,
     ) -> Result<date_locale::DateParts, String> {
         use date_math::*;
+        let offset = match &request.zone {
+            Some(zone) => zone
+                .offset(time)
+                .ok_or_else(|| format!("a time in {}", zone.name))?,
+            None => 0,
+        };
+        let zone = |style| Some(request.zone.as_ref()?.label(time, offset, style));
+        let time = time + offset as f64 * 1000.0;
         let fields = date_locale::DateFields {
             year: year_from_time(time) as i64,
             month: month_from_time(time) as u32,
@@ -2434,6 +2468,7 @@ impl InterpreterCore {
                 request.date_style,
                 request.time_style,
                 request.components.hour_cycle,
+                &zone,
             );
         }
         // The locale's default numeric date, time or both (the layouts every
@@ -2441,6 +2476,7 @@ impl InterpreterCore {
         let numeric = Some(Digits::Numeric);
         let date = DateComponents {
             weekday: None,
+            era: None,
             year: numeric,
             month: Some(MonthStyle::Digits(Digits::Numeric)),
             day: numeric,
@@ -2476,7 +2512,12 @@ impl InterpreterCore {
         };
         match kind {
             Some(kind) => date_locale::format_date_locale_parts(fields, locale, kind),
-            None => date_locale::format_date_components_parts(fields, locale, &request.components),
+            None => date_locale::format_date_components_parts(
+                fields,
+                locale,
+                &request.components,
+                &zone,
+            ),
         }
     }
 
@@ -3161,6 +3202,7 @@ impl InterpreterCore {
 /// What an Intl.DateTimeFormat lays out.
 struct IntlDateRequest {
     locale: String,
+    zone: Option<Zone>,
     date_style: Option<FormatStyle>,
     time_style: Option<FormatStyle>,
     components: DateComponents,

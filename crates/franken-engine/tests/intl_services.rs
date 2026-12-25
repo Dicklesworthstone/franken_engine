@@ -2,7 +2,7 @@
 //! getCanonicalLocales over the engine's locale formatters.
 //!
 //! Date.prototype.toLocale*String with options are DateTimeFormats over
-//! ToDateTimeOptions (they refused every option but a UTC timeZone).
+//! ToDateTimeOptions.
 //!
 //! `Intl` was not defined, so `new Intl.NumberFormat(...)`,
 //! `Intl.DateTimeFormat().resolvedOptions().timeZone` and luxon threw a
@@ -306,14 +306,32 @@ fn date_time_format_honors_all_four_hour_cycles() {
     );
 }
 
+/// Time zones, their names, eras and the order of the parts (bd-n4nzp).
+#[test]
+fn dates_in_other_time_zones_match_node() {
+    let node = include_str!("fixtures/intl/time_zones.node.txt");
+    let engine = console_output(include_str!("fixtures/intl/time_zones.js")).expect("program");
+    let different: Vec<_> = node
+        .lines()
+        .zip(engine.lines())
+        .filter(|(node, engine)| node != engine)
+        .collect();
+    assert!(different.is_empty(), "{different:#?}");
+    assert_eq!(engine.lines().count(), node.lines().count());
+}
+
 /// Locale negotiation does not make unsupported formatting options usable.
-/// The bounded providers must still refuse patterns and time zones they lack.
+/// The bounded providers must still refuse patterns and zone names they lack.
 #[test]
 fn unsupported_formatting_options_are_refused() {
     for source in [
         "new Intl.NumberFormat('en', { notation: 'compact' });",
         "new Intl.DateTimeFormat('de', { month: 'long' });",
-        "new Intl.DateTimeFormat('en', { timeZone: 'America/New_York' });",
+        "new Intl.DateTimeFormat('de', { timeZoneName: 'short' });",
+        "new Intl.DateTimeFormat('en', { timeZoneName: 'shortGeneric' });",
+        "new Intl.DateTimeFormat('en', { era: 'short', month: 'short' });",
+        "new Intl.DateTimeFormat('en', { weekday: 'short', month: 'long' });",
+        "new Intl.DateTimeFormat('en', { weekday: 'short', year: '2-digit' });",
     ] {
         let program = format!(
             "try {{ {source} console.log('none'); }} catch (e) {{ console.log(e.constructor.name); }}"

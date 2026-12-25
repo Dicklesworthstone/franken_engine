@@ -377,21 +377,25 @@ impl InterpreterCore {
         options: &Value,
     ) -> ResultOf<Value> {
         use intl::DateOptionsFor as Format;
-        // Civil fields enter the existing UTC layout provider without a
-        // host-zone round trip. Floor before converting to f64 so an instant
-        // one nanosecond before midnight remains on the preceding day.
+        // Civil fields are formatted as if they were UTC. Floor before
+        // converting to f64 so an instant one nanosecond before midnight
+        // remains on the preceding day.
         let millis = |n: i128| n.div_euclid(1_000_000) as f64;
+        let mut shown_in = intl::ShownIn::Nowhere;
         let (mode, time) = match value {
             TV::PlainDate(d) => (Format::DateString, millis(d.epoch_ns_for_utc().as_i128())),
             TV::PlainTime(t) => (Format::TimeString, millis(t.epoch_ns_for_utc().as_i128())),
             TV::PlainDateTime(dt) => (Format::String, millis(dt.epoch_ns_for_utc().as_i128())),
-            TV::Instant(i) => (Format::String, i.epoch_milliseconds() as f64),
-            TV::ZonedDateTime(z) => (
-                Format::ZonedDateTime {
-                    offset_seconds: z.offset_nanoseconds() / 1_000_000_000,
-                },
-                millis(z.to_plain_date_time().epoch_ns_for_utc().as_i128()),
-            ),
+            TV::Instant(i) => {
+                shown_in = intl::ShownIn::Asked;
+                (Format::String, i.epoch_milliseconds() as f64)
+            }
+            TV::ZonedDateTime(z) => {
+                shown_in = time_zones::Zone::from_rules(*z.time_zone())
+                    .map(intl::ShownIn::Own)
+                    .ok_or_else(|| range("unknown time zone"))?;
+                (Format::ZonedDateTime, z.epoch_milliseconds() as f64)
+            }
             TV::PlainMonthDay(_) | TV::PlainYearMonth(_) => {
                 let requested = self.intl_locale_list(module, locales)?;
                 let input = self.temporal_option(module, options, "calendar")?;
@@ -424,7 +428,7 @@ impl InterpreterCore {
         {
             return Err(range("mismatched calendars"));
         }
-        self.date_to_locale_with_options(module, mode, time, locales, options)
+        self.date_to_locale_with_options(module, mode, time, locales, options, shown_in)
     }
 
     fn temporal_localize_duration(

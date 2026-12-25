@@ -893,7 +893,7 @@ impl InterpreterCore {
                     let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                     let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                     return self.date_to_locale_with_options(
-                        module, caller, time, &locales, &options,
+                        module, caller, time, &locales, &options, intl::ShownIn::Asked,
                     );
                 }
                 self.date_prototype_method(Some(module), method, receiver, args)

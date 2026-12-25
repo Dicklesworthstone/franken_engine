@@ -143,6 +143,7 @@ mod set_algebra;
 mod structured_clone;
 mod temporal;
 mod text_codec;
+mod time_zones;
 mod uint8_codec;
 mod web_crypto;
 mod zlib;

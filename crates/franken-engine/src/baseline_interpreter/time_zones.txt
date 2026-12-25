@@ -1,0 +1,759 @@
+Greenwich Mean Time
+East Africa Time
+Western European Standard Time
+Western European Summer Time
+Central European Standard Time
+Central European Summer Time
+West Africa Time
+Central Africa Time
+Eastern European Standard Time
+Eastern European Summer Time
+South Africa Standard Time
+Hawaii-Aleutian Standard Time
+Hawaii-Aleutian Daylight Time
+Alaska Standard Time
+Alaska Daylight Time
+Atlantic Standard Time
+Brasilia Standard Time
+Brasilia Summer Time
+Argentina Standard Time
+Argentina Summer Time
+Western Argentina Standard Time
+Western Argentina Summer Time
+Paraguay Standard Time
+Paraguay Summer Time
+Mountain Standard Time
+Mountain Daylight Time
+Central Daylight Time
+Central Standard Time
+Atlantic Daylight Time
+Amazon Standard Time
+Amazon Summer Time
+Colombia Standard Time
+Colombia Summer Time
+Eastern Standard Time
+Eastern Daylight Time
+Venezuela Time
+French Guiana Time
+Mexican Pacific Daylight Time
+Mexican Pacific Standard Time
+Chile Summer Time
+Chile Standard Time
+West Greenland Standard Time
+West Greenland Summer Time
+Pacific Standard Time
+Pacific Daylight Time
+Yukon Time
+Acre Standard Time
+Acre Summer Time
+Greenland Standard Time
+Greenland Summer Time
+Ecuador Time
+Guyana Time
+Cuba Standard Time
+Cuba Daylight Time
+Bolivia Time
+Peru Standard Time
+Peru Summer Time
+St. Pierre & Miquelon Standard Time
+St. Pierre & Miquelon Daylight Time
+Uruguay Standard Time
+Uruguay Summer Time
+Fernando de Noronha Standard Time
+Fernando de Noronha Summer Time
+Suriname Time
+East Greenland Summer Time
+East Greenland Standard Time
+Newfoundland Standard Time
+Newfoundland Daylight Time
+Australian Western Standard Time
+Casey Time
+Davis Time
+Dumont d’Urville Time
+Australian Eastern Daylight Time
+Australian Eastern Standard Time
+Mawson Time
+New Zealand Standard Time
+New Zealand Daylight Time
+Rothera Time
+Syowa Time
+Vostok Time
+Arabian Standard Time
+Almaty Standard Time
+Almaty Summer Time
+East Kazakhstan Time
+Kazakhstan Time
+Anadyr Standard Time
+Anadyr Summer Time
+Magadan Summer Time
+Magadan Standard Time
+Kamchatka Standard Time
+Aqtau Standard Time
+Aqtau Summer Time
+West Kazakhstan Time
+Aqtobe Standard Time
+Aqtobe Summer Time
+Turkmenistan Standard Time
+Arabian Daylight Time
+Gulf Standard Time
+Azerbaijan Summer Time
+Azerbaijan Standard Time
+Indochina Time
+Krasnoyarsk Standard Time
+Kyrgyzstan Time
+Brunei Time
+India Standard Time
+Yakutsk Standard Time
+Yakutsk Summer Time
+Irkutsk Standard Time
+Lanka Time
+Bangladesh Standard Time
+Bangladesh Summer Time
+Timor-Leste Time
+Central Indonesia Time
+Tajikistan Time
+Israel Standard Time
+Israel Daylight Time
+Hong Kong Standard Time
+Hong Kong Summer Time
+Khovd Standard Time
+Khovd Summer Time
+Irkutsk Summer Time
+Western Indonesia Time
+Eastern Indonesia Time
+Afghanistan Time
+Kamchatka Summer Time
+Pakistan Standard Time
+Pakistan Summer Time
+Nepal Time
+Vladivostok Standard Time
+Vladivostok Summer Time
+Krasnoyarsk Summer Time
+Malaysia Time
+Macao Standard Time
+Macao Summer Time
+China Standard Time
+Philippine Standard Time
+Philippine Summer Time
+Novosibirsk Summer Time
+Novosibirsk Standard Time
+Omsk Standard Time
+Omsk Summer Time
+Korean Standard Time
+North Korea Time
+Kyzylorda Standard Time
+Kyzylorda Summer Time
+Myanmar Time
+Sakhalin Standard Time
+Sakhalin Summer Time
+Uzbekistan Summer Time
+Uzbekistan Standard Time
+Korean Daylight Time
+China Daylight Time
+Singapore Standard Time
+Taiwan Standard Time
+Taiwan Daylight Time
+Georgia Summer Time
+Georgia Standard Time
+Iran Standard Time
+Iran Daylight Time
+Bhutan Time
+Japan Standard Time
+Ulaanbaatar Standard Time
+Ulaanbaatar Summer Time
+Yekaterinburg Standard Time
+Yekaterinburg Summer Time
+Armenia Summer Time
+Armenia Standard Time
+Azores Standard Time
+Azores Summer Time
+Cape Verde Standard Time
+South Georgia Time
+Falkland Islands Standard Time
+Falkland Islands Summer Time
+Australian Central Standard Time
+Australian Central Daylight Time
+Australian Central Western Standard Time
+Australian Central Western Daylight Time
+Lord Howe Standard Time
+Lord Howe Daylight Time
+Australian Western Daylight Time
+Moscow Summer Time
+Moscow Standard Time
+Samara Standard Time
+Irish Standard Time
+Türkiye Standard Time
+Türkiye Summer Time
+Further-eastern European Time
+British Summer Time
+Samara Summer Time
+Volgograd Standard Time
+Volgograd Summer Time
+Indian Ocean Time
+Christmas Island Time
+Cocos Islands Time
+French Southern & Antarctic Time
+Seychelles Time
+Maldives Time
+Mauritius Standard Time
+Mauritius Summer Time
+Réunion Time
+Samoa Standard Time
+Samoa Daylight Time
+Papua New Guinea Time
+Chatham Standard Time
+Chatham Daylight Time
+Easter Island Summer Time
+Easter Island Standard Time
+Vanuatu Standard Time
+Vanuatu Summer Time
+Phoenix Islands Time
+Tokelau Time
+Fiji Standard Time
+Fiji Summer Time
+Tuvalu Time
+Galapagos Time
+Gambier Time
+Solomon Islands Time
+Guam Standard Time
+Chamorro Standard Time
+Line Islands Time
+Kosrae Time
+Marshall Islands Time
+Marquesas Time
+American Samoa Standard Time
+Nauru Time
+Niue Time
+Norfolk Island Standard Time
+Norfolk Island Daylight Time
+New Caledonia Standard Time
+New Caledonia Summer Time
+Palau Time
+Pitcairn Time
+Pohnpei Time
+Cook Islands Standard Time
+Cook Islands Summer Time
+Northern Mariana Islands Time
+Tahiti Time
+Gilbert Islands Time
+Tonga Standard Time
+Tonga Summer Time
+Chuuk Time
+Wake Island Time
+Wallis & Futuna Time
+
+Africa/Abidjan  0:0=0
+Africa/Accra  0:0=0
+Africa/Addis_Ababa  0:12=1
+Africa/Algiers  0:0=2,4=3 246236400:0=2,4=4,8=5 325468800:0=2,4=3 357523200:4=4
+Africa/Asmera  0:12=1
+Africa/Bamako  0:0=0
+Africa/Bangui  0:4=6
+Africa/Banjul  0:0=0
+Africa/Bissau 0=0
+Africa/Blantyre  0:8=7
+Africa/Brazzaville  0:4=6
+Africa/Bujumbura  0:8=7
+Africa/Cairo  0:8=8,12=9
+Africa/Casablanca  0:0=2,4=3 448243200:0=2,4=4 1212278400:0=2,4=3 1540692000: 1789866000:0=2
+Africa/Ceuta  0:0=2,4=3 448243200:4=4,8=5
+Africa/Conakry  0:0=0
+Africa/Dakar  0:0=0
+Africa/Dar_es_Salaam  0:12=1
+Africa/Djibouti  0:12=1
+Africa/Douala  0:4=6
+Africa/El_Aaiun 0=2,4=3 1540692000: 1789866000:0=2
+Africa/Freetown  0:0=0
+Africa/Gaborone  0:8=7
+Africa/Harare  0:8=7
+Africa/Johannesburg  0:8=10
+Africa/Juba  0:8=7 947930400:8=7,12=1
+Africa/Kampala  0:12=1
+Africa/Khartoum  0:8=7 947930400:8=7,12=1
+Africa/Kigali  0:8=7
+Africa/Kinshasa  0:4=6
+Africa/Lagos  0:4=6
+Africa/Libreville  0:4=6
+Africa/Lome  0:0=0
+Africa/Luanda  0:4=6
+Africa/Lubumbashi  0:8=7
+Africa/Lusaka  0:8=7
+Africa/Malabo  0:4=6
+Africa/Maputo  0:8=7
+Africa/Maseru  0:8=10
+Africa/Mbabane  0:8=10
+Africa/Mogadishu  0:12=1
+Africa/Monrovia  63593100:0=0
+Africa/Nairobi  0:12=1
+Africa/Ndjamena  0:4=6
+Africa/Niamey  0:4=6
+Africa/Nouakchott  0:0=0
+Africa/Ouagadougou  0:0=0
+Africa/Porto-Novo  0:4=6
+Africa/Sao_Tome  0:0=0,4=6
+Africa/Tripoli  0:4=4,8=8 386463600:4=4,8=5 641775600:4=4,8=8 860108400:8=5 875916000:4=4,8=8 1364515200:8=5 1382659200:8=8
+Africa/Tunis  0:4=4,8=5
+Africa/Windhoek  0:8=10 637970400:4=6,8=7 778640400:4=6 1508796000:8=7
+America/Adak  439034400:-40=11,-36=12
+America/Anchorage  439030800:-36=13,-32=14
+America/Anguilla  0:-16=15
+America/Antigua  0:-16=15
+America/Araguaina  0:-12=16,-8=17
+America/Argentina/La_Rioja  0:-16=20,-12=18,-8=19 938919600:-12=19 952052400:-16=20,-12=18,-8=19
+America/Argentina/Rio_Gallegos  0:-12=18,-8=19 938919600:-12=19 952052400:-16=20,-12=18,-8=19
+America/Argentina/Salta  0:-12=18,-8=19 938919600:-12=19 952052400:-12=18,-8=19
+America/Argentina/San_Juan  0:-16=20,-12=18,-8=19 938919600:-12=19 952052400:-16=20,-12=18,-8=19
+America/Argentina/San_Luis  0:-16=20,-12=18,-8=19 655963200:-16=20,-12=21 675748800:-12=18 938919600:-12=21 952052400:-16=20,-12=18,-8=19 1200880800:-16=20,-12=21 1255233600:-12=18
+America/Argentina/Tucuman  0:-12=18,-8=19 938919600:-12=19 952052400:-16=20,-12=18,-8=19
+America/Argentina/Ushuaia  0:-12=18,-8=19 938919600:-12=19 952052400:-12=18,-8=19
+America/Aruba  0:-16=15
+America/Asuncion  0:-16=22,-12=22 181368000:-16=22,-12=23 1728961200:-12=22
+America/Bahia  0:-12=16,-8=17
+America/Bahia_Banderas  0:-28=24,-24=25,-20=26 1288508400:-24=27,-20=26
+America/Barbados  0:-16=15,-12=28
+America/Belem  0:-12=16,-8=17
+America/Belize  0:-24=27,-20=26
+America/Blanc-Sablon  0:-16=15
+America/Boa_Vista  0:-16=29,-12=30
+America/Bogota  0:-20=31,-16=32
+America/Boise  0:-28=24,-24=25
+America/Buenos_Aires  0:-12=18,-8=19 938919600:-12=19 952052400:-12=18,-8=19
+America/Cambridge_Bay  0:-28=24,-24=25 941356800:-24=27,-20=26 972802800:-24=27,-20=33 986115600:-28=24,-24=25
+America/Campo_Grande  0:-16=29,-12=30
+America/Cancun  0:-24=27,-20=33 828864000:-24=27,-20=26 877849200:-20=33,-16=34 902037600:-24=27,-20=26 1422777600:-20=33
+America/Caracas  0:-18=35,-16=35
+America/Catamarca  0:-12=18,-8=19 938919600:-12=19 952052400:-16=20,-12=18,-8=19
+America/Cayenne  0:-12=36
+America/Cayman  0:-20=33
+America/Chicago  0:-24=27,-20=26
+America/Chihuahua  0:-24=27,-20=26 891766800:-28=38,-24=37 1667116800:-24=27
+America/Ciudad_Juarez  0:-24=27,-20=26 891766800:-28=38,-24=37 1667116800:-28=24,-24=27 1678611600:-28=24,-24=25
+America/Coral_Harbour  0:-20=33
+America/Cordoba  0:-12=18,-8=19 938919600:-12=19 952052400:-12=18,-8=19
+America/Costa_Rica  0:-24=27,-20=26
+America/Coyhaique  0:-16=40,-12=39 1742439600:
+America/Creston  0:-28=24
+America/Cuiaba  0:-16=29,-12=30
+America/Curacao  0:-16=15
+America/Danmarkshavn  0:-12=41,-8=42,0=0
+America/Dawson  120646800:-32=43,-28=44 1604214000:-28=45
+America/Dawson_Creek  0:-32=43,-28=44 84013200:-28=24
+America/Denver  0:-28=24,-24=25
+America/Detroit  0:-20=33,-16=34
+America/Dominica  0:-16=15
+America/Edmonton  0:-28=24,-24=25
+America/Eirunepe  0:-20=46,-16=47 1214283600:-20=46,-16=29
+America/El_Salvador  0:-24=27,-20=26
+America/Fort_Nelson  0:-32=43,-28=44 1425808800:-28=24
+America/Fortaleza  0:-12=16,-8=17
+America/Glace_Bay  0:-16=15,-12=28
+America/Godthab  0:-12=41,-8=42 1679792400:-8=41 1711414800:-8=48,-4=49
+America/Goose_Bay  0:-16=15,-12=28
+America/Grand_Turk  0:-20=33,-16=34 1425798000:-16=15 1520751600:-20=33,-16=34
+America/Grenada  0:-16=15
+America/Guadeloupe  0:-16=15
+America/Guatemala  0:-24=27,-20=26
+America/Guayaquil  0:-20=50
+America/Guyana  0:-16=51,-15=51,-12=51
+America/Halifax  0:-16=15,-12=28
+America/Havana  0:-20=52,-16=53
+America/Hermosillo  0:-28=38,-24=37
+America/Indiana/Knox  0:-24=27,-20=26 688546800:-20=33 1143961200:-24=27,-20=26
+America/Indiana/Marengo  0:-20=33,-16=34 126687600:-20=26 152089200:-20=33,-16=34
+America/Indiana/Petersburg  0:-24=27,-20=26 247042800:-20=33 1143961200:-24=27,-20=26 1194159600:-20=33,-16=34
+America/Indiana/Tell_City  0:-20=33,-16=34 1143961200:-24=27,-20=26
+America/Indiana/Vevay  0:-20=33,-16=34
+America/Indiana/Vincennes  0:-20=33,-16=34 1143961200:-24=27,-20=26 1194159600:-20=33,-16=34
+America/Indiana/Winamac  0:-20=33,-16=34 1143961200:-24=27,-20=26,-16=34 1194156000:-20=33,-16=34
+America/Indianapolis  0:-20=33,-16=34
+America/Inuvik  0:-32=43,-28=44,-24=25 309945600:-28=24,-24=25
+America/Iqaluit  0:-24=27,-20=33,-16=34 954662400:-20=26 972802800:-20=33,-16=34
+America/Jamaica  0:-20=33,-16=34
+America/Jujuy  0:-12=18,-8=19 657086400:-8=19 699415200:-12=18,-8=19 938919600:-12=19 952052400:-12=18,-8=19
+America/Juneau  0:-32=43,-28=44 325677600: 341402400:-32=43,-28=44 439030800:-36=13,-32=14
+America/Kentucky/Monticello  0:-24=27,-20=26 972802800:-20=33,-16=34
+America/Kralendijk  0:-16=15
+America/La_Paz  0:-16=54
+America/Lima  0:-20=55,-16=56
+America/Los_Angeles  0:-32=43,-28=44
+America/Louisville  0:-20=33,-16=34 126687600:-20=26 152089200:-20=33,-16=34
+America/Lower_Princes  0:-16=15
+America/Maceio  0:-12=16,-8=17
+America/Managua  0:-24=27,-20=33 290584800:-24=27,-20=26 694260000:-24=27,-20=33 1113112800:-24=27,-20=26
+America/Manaus  0:-16=29,-12=30
+America/Marigot  0:-16=15
+America/Martinique  0:-16=15,-12=28
+America/Matamoros  0:-24=27,-20=26
+America/Mazatlan  0:-28=38,-24=37
+America/Mendoza  0:-12=18,-8=19 655963200:-8=19 731469600:-12=18 938919600:-12=19 952052400:-12=18,-8=19
+America/Menominee  0:-20=33 104914800:-24=27,-20=26
+America/Merida  0:-24=27,-20=33 828864000:-24=27,-20=26
+America/Metlakatla  0:-36=13,-32=43,-28=44 1457866800:-36=13,-32=14 1541325600:-36=13,-32=43 1552215600:-36=13,-32=14
+America/Mexico_City  0:-24=27,-20=26
+America/Miquelon  0:-16=15,-12=57,-8=58
+America/Moncton  0:-16=15,-12=28
+America/Monterrey  0:-24=27,-20=26
+America/Montevideo  0:-12=59,-10=60,-8=60,-6=60
+America/Montserrat  0:-16=15
+America/Nassau  0:-20=33,-16=34
+America/New_York  0:-20=33,-16=34
+America/Nome  439030800:-36=13,-32=14
+America/Noronha  0:-8=61,-4=62
+America/North_Dakota/Beulah  0:-28=24,-24=25 1289116800:-24=27,-20=26
+America/North_Dakota/Center  0:-28=24,-24=25 720000000:-24=27,-20=26
+America/North_Dakota/New_Salem  0:-28=24,-24=25 1067155200:-24=27,-20=26
+America/Ojinaga  0:-24=27,-20=26 891766800:-28=24,-24=25 1667116800:-24=27,-20=26
+America/Panama  0:-20=33
+America/Paramaribo  185686200:-14=63,-12=63
+America/Phoenix  0:-28=24
+America/Port-au-Prince  0:-20=33,-16=34
+America/Port_of_Spain  0:-16=15
+America/Porto_Velho  0:-16=29,-12=30
+America/Puerto_Rico  0:-16=15
+America/Punta_Arenas  0:-16=40,-12=39 1480806000:
+America/Rankin_Inlet  0:-24=27,-20=26 972802800:-20=33 986112000:-24=27,-20=26
+America/Recife  0:-12=16,-8=17
+America/Regina  0:-24=27
+America/Resolute  0:-24=27,-20=26 972802800:-20=33 986112000:-24=27,-20=26 1162105200:-20=33 1173600000:-24=27,-20=26
+America/Rio_Branco  0:-20=46,-16=47 1214283600:-20=46,-16=29
+America/Santarem  0:-16=29,-12=30 1214280000:-12=16
+America/Santiago  0:-16=40,-12=39
+America/Santo_Domingo  152082000:-20=33,-16=15
+America/Sao_Paulo  0:-12=16,-8=17
+America/Scoresbysund 0=64 370400400:-4=65,0=64 1711846800:-8=48,-4=49
+America/Sitka  0:-32=43,-28=44 439030800:-36=13,-32=14
+America/St_Barthelemy  0:-16=15
+America/St_Johns  0:-14=66,-10=67,-6=67
+America/St_Kitts  0:-16=15
+America/St_Lucia  0:-16=15
+America/St_Thomas  0:-16=15
+America/St_Vincent  0:-16=15
+America/Swift_Current  0:-28=24,-24=27
+America/Tegucigalpa  0:-24=27,-20=26
+America/Thule  0:-16=15,-12=28
+America/Tijuana  0:-32=43,-28=44
+America/Toronto  0:-20=33,-16=34
+America/Tortola  0:-16=15
+America/Vancouver  0:-32=43,-28=44
+America/Whitehorse  0:-32=43,-28=44 1604214000:-28=45
+America/Winnipeg  0:-24=27,-20=26
+America/Yakutat  439030800:-36=13,-32=14
+Antarctica/Casey  0:32=68,44=69
+Antarctica/Davis  0:20=70,28=70
+Antarctica/DumontDUrville  0:40=71
+Antarctica/Macquarie  0:40=73,44=72
+Antarctica/Mawson  0:20=74,24=74
+Antarctica/McMurdo  0:48=75,52=76
+Antarctica/Palmer  0:-16=40,-12=18,-8=19 403070400:-16=40,-12=39 1480820400:
+Antarctica/Rothera  0:-12=77,0=77
+Antarctica/Syowa  0:12=78
+Antarctica/Troll  0:0=0
+Antarctica/Vostok  0:0=79,20=79,28=79
+Arctic/Longyearbyen  0:4=4,8=5
+Asia/Aden  0:12=80
+Asia/Almaty  0:24=81,28=82 670363200:20=81,24=82 695768400:24=81,28=82 1099166400:20=84,24=83
+Asia/Amman  0:8=8,12=9 1666908000:
+Asia/Anadyr  0:52=85,56=86 386420400:48=85,52=86 670341600:44=85,48=86 695746800:48=85,52=86 1269698400:44=88,48=87 1301151600:48=89
+Asia/Aqtau  692823600:16=90,20=90,24=91 796168800:16=90,20=91 1099173600:20=92 1709229600:20=84
+Asia/Aqtobe  692823600:16=93,20=93,24=94 1099170000:20=92 1709229600:20=84
+Asia/Ashgabat  695772000:20=95
+Asia/Atyrau  1099173600:20=92 1709229600:20=84
+Asia/Baghdad  0:12=80,16=96
+Asia/Bahrain  0:12=80,16=97
+Asia/Baku  670370400:12=99,16=98 717548400:16=99,20=98
+Asia/Bangkok  0:28=100
+Asia/Barnaul  1459022400:28=101
+Asia/Beirut  0:8=8,12=9
+Asia/Bishkek  683582400:20=102 1123783200:24=102
+Asia/Brunei  0:32=103
+Asia/Calcutta  0:22=104
+Asia/Chita  0:36=105,40=106 670352400:32=105,36=106 695757600:36=105,40=106 1301158800:40=105 1414256400:32=107,36=105
+Asia/Colombo  0:22=104,24=108,26=108
+Asia/Damascus  0:8=8,12=9 1666904400:
+Asia/Dhaka  38772000:24=109,28=110
+Asia/Dili  0:32=112,36=111
+Asia/Dubai  0:16=97
+Asia/Dushanbe  684363600:20=113
+Asia/Famagusta  0:8=8,12=9 1473282000:8=8 1521939600:8=8,12=9
+Asia/Gaza  0:8=114,12=115 820447200:8=8,12=9
+Asia/Hebron  0:8=114,12=115 820447200:8=8,12=9
+Asia/Hong_Kong  0:32=116,36=117
+Asia/Hovd  0:24=118,28=118,32=119
+Asia/Irkutsk  0:32=107,36=120 670356000:28=107,32=120 695761200:32=107,36=120 1301162400:32=107,36=107
+Asia/Jakarta  0:28=121
+Asia/Jayapura  0:36=122
+Asia/Jerusalem  0:8=114,12=115
+Asia/Kabul  0:18=123
+Asia/Kamchatka  0:48=89,52=124 670341600:44=89,48=124 695746800:48=89,52=124 1269698400:44=89,48=124 1301151600:48=89
+Asia/Karachi  38775600:20=125,24=126
+Asia/Katmandu  0:22=127,23=127
+Asia/Khandyga  0:36=105,40=106 670352400:32=105,36=106 695757600:36=105,40=106 1072882800:40=128,44=129 1301155200:36=105,40=105,44=128
+Asia/Krasnoyarsk  0:28=101,32=130 670359600:24=101,28=130 695764800:28=101,32=130 1301166000:28=101,32=101
+Asia/Kuala_Lumpur 32=131
+Asia/Kuching  378662400:32=131
+Asia/Kuwait  0:12=80
+Asia/Macau  0:32=132,36=133 945619200:32=134
+Asia/Magadan  0:44=88,48=87 670345200:40=88,44=87 695750400:44=88,48=87 1301151600:40=88,44=88,48=88
+Asia/Makassar  0:32=112
+Asia/Manila  0:32=135,36=136
+Asia/Muscat  0:16=97
+Asia/Nicosia  0:8=8,12=9
+Asia/Novokuznetsk  0:28=101,32=130 670359600:24=101,28=130 695764800:28=101,32=130 1269716400:24=138,28=137 1301169600:28=138 1414263600:28=101
+Asia/Novosibirsk  0:28=138,32=137 670359600:24=138,28=137 695764800:28=138,32=137 738086400:24=138,28=137 1301169600:24=138,28=138 1469304000:28=101
+Asia/Omsk  0:24=139,28=140 670363200:20=139,24=140 695768400:24=139,28=140 1301169600:24=139,28=139
+Asia/Oral  1099173600:20=92 1709229600:20=84
+Asia/Phnom_Penh  0:28=100
+Asia/Pontianak  0:28=121,32=112
+Asia/Pyongyang  0:34=142,36=141
+Asia/Qatar  0:12=80,16=97
+Asia/Qostanay  1099170000:20=84,24=83
+Asia/Qyzylorda  692823600:20=143,24=143 701812800:20=143,24=144 1099170000:20=92,24=83 1709229600:20=84
+Asia/Rangoon  0:26=145
+Asia/Riyadh  0:12=80
+Asia/Saigon  171820800:28=100
+Asia/Sakhalin  0:44=146,48=147 670345200:40=146,44=147 695750400:44=146,48=147 859647600:40=146,44=147 1301155200:40=88,44=146 1459008000: 1461686400:44=88
+Asia/Samarkand  683661600:20=149,24=148
+Asia/Seoul  0:36=141,40=150
+Asia/Shanghai  0:32=134,36=151
+Asia/Singapore  0:30=152,32=152
+Asia/Srednekolymsk  0:44=88,48=87 670345200:40=88,44=87 695750400:44=88,48=87 1301151600:48=88 1461427200:44=88
+Asia/Taipei  0:32=153,36=154
+Asia/Tashkent  670363200:20=149,24=148
+Asia/Tbilisi  670370400:12=156,16=155 780436800:16=156,20=155 1088276400:12=156,16=155 1111878000:16=156
+Asia/Tehran  0:14=157,16=157,18=158,20=158
+Asia/Thimphu  0:22=104,24=159
+Asia/Tokyo  0:36=160
+Asia/Tomsk  1464465600:28=101
+Asia/Ulaanbaatar  0:28=161,32=161,36=162
+Asia/Urumqi 
+Asia/Ust-Nera  0:36=105,44=88,48=87 670345200:40=88,44=87 695750400:44=88,48=87 1301151600:40=128,44=128,48=88
+Asia/Vientiane  0:28=100
+Asia/Vladivostok  0:40=128,44=129 670348800:36=128,40=129 695754000:40=128,44=129 1301155200:40=128,44=128
+Asia/Yakutsk  0:36=105,40=106 670352400:32=105,36=106 695757600:36=105,40=106 1301158800:36=105,40=105
+Asia/Yekaterinburg  695772000:20=163,24=164 1301173200:20=163,24=163
+Asia/Yerevan  670370400:12=166,16=165 811897200:16=166,20=165
+Atlantic/Azores  0:-4=167,0=168 725421600:0=2,4=3 740278800:-4=167,0=168
+Atlantic/Bermuda  0:-16=15,-12=28
+Atlantic/Canary  0:0=2,4=3
+Atlantic/Cape_Verde  0:-8=169,-4=169
+Atlantic/Faeroe  0:0=2,4=3
+Atlantic/Madeira  0:0=2,4=3
+Atlantic/Reykjavik  0:0=0
+Atlantic/South_Georgia  0:-8=170
+Atlantic/St_Helena  0:0=0
+Atlantic/Stanley  0:-16=171,-12=171,-8=172 495601200:-16=171,-12=172 1283666400:-12=171
+Australia/Adelaide  0:38=173,42=174
+Australia/Brisbane  0:40=73,44=72
+Australia/Broken_Hill  0:38=173,42=174
+Australia/Darwin  0:38=173
+Australia/Eucla  0:35=175,39=176
+Australia/Hobart  0:40=73,44=72
+Australia/Lindeman  0:40=73,44=72
+Australia/Lord_Howe  0:40=73,42=177,44=178,46=178
+Australia/Melbourne  0:40=73,44=72
+Australia/Perth  0:32=68,36=179
+Australia/Sydney  0:40=73,44=72
+Europe/Amsterdam  0:4=4,8=5
+Europe/Andorra  0:4=4,8=5
+Europe/Astrakhan  701820000:12=181,16=180 1301180400:12=181,16=181 1459033200:16=182
+Europe/Athens  0:8=8,12=9
+Europe/Belgrade  0:4=4,8=5
+Europe/Berlin  0:4=4,8=5
+Europe/Bratislava  0:4=4,8=5
+Europe/Brussels  0:4=4,8=5
+Europe/Bucharest  0:8=8,12=9
+Europe/Budapest  0:4=4,8=5
+Europe/Busingen  0:4=4,8=5
+Europe/Chisinau  0:12=181,16=180 641944800:8=8,12=9
+Europe/Copenhagen  0:4=4,8=5
+Europe/Dublin 2079s=183,4=183 -37242000:0=0 69818400:0=0,4=183
+Europe/Gibraltar  0:4=4,8=5
+Europe/Guernsey  57722400:0=0
+Europe/Helsinki  0:8=8,12=9
+Europe/Isle_of_Man  57722400:0=0
+Europe/Istanbul  0:8=8,12=9 267915600:8=8,12=184,16=185 482799600:8=8,12=9 1473195600:12=184
+Europe/Jersey  57722400:0=0
+Europe/Kaliningrad  0:12=181,16=180 606870000:8=8,12=9 1301184000:8=8,12=186
+Europe/Kiev  0:12=181,16=180 646783200:8=8,12=9
+Europe/Kirov  1414274400:12=181
+Europe/Lisbon  0:0=2,4=4 228268800:0=2,4=3 717555600:4=4,8=5 828234000:0=2,4=3
+Europe/Ljubljana  0:4=4,8=5
+Europe/London 4=187,8=187 -37242000:0=0 69818400:0=0,4=187
+Europe/Luxembourg  0:4=4,8=5
+Europe/Madrid  0:4=4,8=5
+Europe/Malta  0:4=4,8=5
+Europe/Mariehamn  0:8=8,12=9
+Europe/Minsk  0:12=181,16=180 670374000:8=8,12=9 1301184000:12=186 1414360800:12=181
+Europe/Monaco  0:4=4,8=5
+Europe/Moscow  0:12=181,16=180 670374000:8=8,12=9 695779200:12=181,16=180 1301180400:12=181,16=181
+Europe/Oslo  0:4=4,8=5
+Europe/Paris  0:4=4,8=5
+Europe/Podgorica  0:4=4,8=5
+Europe/Prague  0:4=4,8=5
+Europe/Riga  0:12=181,16=180 606870000:8=8,12=9
+Europe/Rome  0:4=4,8=5
+Europe/Samara  606866400:12=181,16=180 670374000:12=9 686102400:12=182,16=182,20=188 1269727200:12=182,16=188 1301180400:16=182
+Europe/San_Marino  0:4=4,8=5
+Europe/Sarajevo  0:4=4,8=5
+Europe/Saratov  701820000:12=181,16=180 1301180400:12=181,16=181 1480806000:16=182
+Europe/Simferopol  0:8=8,12=181,16=180 701827200:8=8,12=9,16=180 780447600:12=181,16=180 859683600:8=8,12=9,16=181 1414274400:12=181
+Europe/Skopje  0:4=4,8=5
+Europe/Sofia  0:8=8,12=9
+Europe/Stockholm  0:4=4,8=5
+Europe/Tallinn  0:12=181,16=180 606870000:8=8,12=9
+Europe/Tirane  0:4=4,8=5
+Europe/Ulyanovsk  695779200:12=181,16=180 1301180400:12=181,16=181 1459033200:16=182
+Europe/Vaduz  0:4=4,8=5
+Europe/Vatican  0:4=4,8=5
+Europe/Vienna  0:4=4,8=5
+Europe/Vilnius  0:12=181,16=180 606870000:8=8,12=9 891133200:4=4,8=5 941331600:8=8,12=9
+Europe/Volgograd  0:16=189,20=190 575416800:12=189,16=190 670374000:16=189 701820000:12=189,16=190 1301180400:12=189,16=189 1609020000:12=181
+Europe/Warsaw  0:4=4,8=5
+Europe/Zagreb  0:4=4,8=5
+Europe/Zurich  0:4=4,8=5
+Indian/Antananarivo  0:12=1
+Indian/Chagos  0:20=191,24=191
+Indian/Christmas  0:28=192
+Indian/Cocos  0:26=193
+Indian/Comoro  0:12=1
+Indian/Kerguelen  0:20=194
+Indian/Mahe  0:16=195
+Indian/Maldives  0:20=196
+Indian/Mauritius  0:16=197,20=198
+Indian/Mayotte  0:12=1
+Indian/Reunion  0:16=199
+Pacific/Apia  0:-44=200,-40=201,52=200,56=201
+Pacific/Auckland  0:48=75,52=76
+Pacific/Bougainville  0:40=202
+Pacific/Chatham  0:51=203,55=204
+Pacific/Easter  0:-28=206,-24=205 384922800:-24=206,-20=205
+Pacific/Efate  0:44=207,48=208
+Pacific/Enderbury  0:-48=209,-44=209,52=209
+Pacific/Fakaofo  0:-44=210,52=210
+Pacific/Fiji  0:48=211,52=212
+Pacific/Funafuti  0:48=213
+Pacific/Galapagos  0:-24=214,-20=50 722930400:-24=214
+Pacific/Gambier  0:-36=215
+Pacific/Guadalcanal  0:44=216
+Pacific/Guam  0:40=217 977493600:40=218
+Pacific/Honolulu  0:-40=11
+Pacific/Kiritimati  0:-38400s=219,-40=219,56=219
+Pacific/Kosrae  0:44=220,48=220
+Pacific/Kwajalein 48=221
+Pacific/Majuro  0:48=221
+Pacific/Marquesas  0:-38=222
+Pacific/Midway  436363200:-44=223
+Pacific/Nauru  0:46=224,48=224
+Pacific/Niue  0:-44=225
+Pacific/Norfolk  0:44=226,46=226,48=227,50=227
+Pacific/Noumea  0:44=228,48=229
+Pacific/Pago_Pago  436363200:-44=223
+Pacific/Palau  0:36=230
+Pacific/Pitcairn  0:-34=231,-32=231
+Pacific/Ponape  0:44=232
+Pacific/Port_Moresby  0:40=202
+Pacific/Rarotonga  0:-42=233,-40=233,-38=234
+Pacific/Saipan  0:40=235 977493600:40=218
+Pacific/Tahiti  0:-40=236
+Pacific/Tarawa  0:48=237
+Pacific/Tongatapu  0:52=238,56=239
+Pacific/Truk  0:40=240
+Pacific/Wake  0:48=241
+Pacific/Wallis  0:48=242
+
+Africa/Asmera Africa/Asmara
+Africa/Bamako Africa/Timbuktu
+Africa/Cairo Egypt
+Africa/Tripoli Libya
+America/Adak America/Atka US/Aleutian
+America/Anchorage US/Alaska
+America/Buenos_Aires America/Argentina/Buenos_Aires
+America/Catamarca America/Argentina/Catamarca America/Argentina/ComodRivadavia
+America/Chicago US/Central
+America/Coral_Harbour America/Atikokan
+America/Cordoba America/Argentina/Cordoba America/Rosario
+America/Denver America/Shiprock Navajo US/Mountain
+America/Detroit US/Michigan
+America/Edmonton America/Yellowknife Canada/Mountain
+America/Godthab America/Nuuk
+America/Halifax Canada/Atlantic
+America/Havana Cuba
+America/Indiana/Knox America/Knox_IN US/Indiana-Starke
+America/Indianapolis America/Fort_Wayne America/Indiana/Indianapolis US/East-Indiana
+America/Iqaluit America/Pangnirtung
+America/Jamaica Jamaica
+America/Jujuy America/Argentina/Jujuy
+America/Los_Angeles US/Pacific
+America/Louisville America/Kentucky/Louisville
+America/Manaus Brazil/West
+America/Mazatlan Mexico/BajaSur
+America/Mendoza America/Argentina/Mendoza
+America/Mexico_City Mexico/General
+America/New_York US/Eastern
+America/Noronha Brazil/DeNoronha
+America/Panama EST
+America/Phoenix MST US/Arizona
+America/Regina Canada/Saskatchewan
+America/Rio_Branco America/Porto_Acre Brazil/Acre
+America/Santiago Chile/Continental
+America/Sao_Paulo Brazil/East
+America/St_Johns Canada/Newfoundland
+America/St_Thomas America/Virgin
+America/Tijuana America/Ensenada America/Santa_Isabel Mexico/BajaNorte
+America/Toronto America/Montreal America/Nipigon America/Thunder_Bay Canada/Eastern
+America/Vancouver Canada/Pacific
+America/Whitehorse Canada/Yukon
+America/Winnipeg America/Rainy_River Canada/Central
+Antarctica/McMurdo Antarctica/South_Pole
+Arctic/Longyearbyen Atlantic/Jan_Mayen
+Asia/Ashgabat Asia/Ashkhabad
+Asia/Calcutta Asia/Kolkata
+Asia/Dhaka Asia/Dacca
+Asia/Hong_Kong Hongkong
+Asia/Jerusalem Asia/Tel_Aviv Israel
+Asia/Katmandu Asia/Kathmandu
+Asia/Macau Asia/Macao
+Asia/Makassar Asia/Ujung_Pandang
+Asia/Nicosia Europe/Nicosia
+Asia/Rangoon Asia/Yangon
+Asia/Saigon Asia/Ho_Chi_Minh
+Asia/Seoul ROK
+Asia/Shanghai Asia/Chongqing Asia/Chungking Asia/Harbin PRC
+Asia/Singapore Singapore
+Asia/Taipei ROC
+Asia/Tehran Iran
+Asia/Thimphu Asia/Thimbu
+Asia/Tokyo Japan
+Asia/Ulaanbaatar Asia/Choibalsan Asia/Ulan_Bator
+Asia/Urumqi Asia/Kashgar
+Atlantic/Faeroe Atlantic/Faroe
+Atlantic/Reykjavik Iceland
+Australia/Adelaide Australia/South
+Australia/Brisbane Australia/Queensland
+Australia/Broken_Hill Australia/Yancowinna
+Australia/Darwin Australia/North
+Australia/Hobart Australia/Currie Australia/Tasmania
+Australia/Lord_Howe Australia/LHI
+Australia/Melbourne Australia/Victoria
+Australia/Perth Australia/West
+Australia/Sydney Australia/ACT Australia/Canberra Australia/NSW
+Europe/Athens EET
+Europe/Brussels CET MET
+Europe/Chisinau Europe/Tiraspol
+Europe/Dublin Eire
+Europe/Istanbul Asia/Istanbul Turkey
+Europe/Kiev Europe/Kyiv Europe/Uzhgorod Europe/Zaporozhye
+Europe/Lisbon Portugal WET
+Europe/London Europe/Belfast GB GB-Eire
+Europe/Moscow W-SU
+Europe/Warsaw Poland
+Pacific/Auckland NZ
+Pacific/Chatham NZ-CHAT
+Pacific/Easter Chile/EasterIsland
+Pacific/Enderbury Pacific/Kanton
+Pacific/Honolulu HST Pacific/Johnston US/Hawaii
+Pacific/Kwajalein Kwajalein
+Pacific/Pago_Pago Pacific/Samoa US/Samoa
+Pacific/Ponape Pacific/Pohnpei
+Pacific/Truk Pacific/Chuuk Pacific/Yap
+UTC Etc/GMT Etc/GMT+0 Etc/GMT-0 Etc/GMT0 Etc/Greenwich Etc/UCT Etc/UTC Etc/Universal Etc/Zulu GMT GMT+0 GMT-0 GMT0 Greenwich UCT Universal Zulu

@@ -1,12 +1,14 @@
 //! `Date.prototype.toLocaleString` / `toLocaleDateString` /
 //! `toLocaleTimeString` formatting (ECMA-402 subset).
 //!
-//! The engine is hermetic: local time is UTC, so these format the UTC
-//! fields, as Node does with `TZ=UTC`. Without ICU it knows the default
+//! The engine is hermetic: local time is UTC, as in Node with `TZ=UTC`. The
+//! caller shifts the fields into another `timeZone` first. Without ICU it knows the default
 //! numeric layouts of a few locales (en-US, en-GB, de, fr, ja), and for
 //! en-US the Intl.DateTimeFormat components (`{ month: 'long', day:
 //! 'numeric' }`) and date/time styles; anything else is a typed refusal,
 //! never a string that differs from Node's.
+
+use super::time_zones::ZoneStyle;
 
 /// Which of the three methods is formatting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +18,7 @@ pub(super) enum DateLocaleKind {
     Time,
 }
 
-/// A date's UTC fields; `month` is 0-based, `year` proleptic Gregorian.
+/// A date's fields in the zone it is shown in; `month` is 0-based, `year` proleptic Gregorian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DateFields {
     pub(super) year: i64,
@@ -84,6 +86,7 @@ fn layout(locale: Option<&str>) -> Result<Layout, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PartType {
     Weekday,
+    Era,
     Year,
     Month,
     Day,
@@ -99,6 +102,7 @@ impl PartType {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Weekday => "weekday",
+            Self::Era => "era",
             Self::Year => "year",
             Self::Month => "month",
             Self::Day => "day",
@@ -340,11 +344,11 @@ impl HourCycle {
     }
 }
 
-/// The Intl.DateTimeFormat components the engine lays out (en-US, the UTC
-/// time zone).
+/// The Intl.DateTimeFormat components the engine lays out (en-US).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DateComponents {
     pub(super) weekday: Option<TextWidth>,
+    pub(super) era: Option<TextWidth>,
     pub(super) year: Option<Digits>,
     pub(super) month: Option<MonthStyle>,
     pub(super) day: Option<Digits>,
@@ -352,7 +356,7 @@ pub(super) struct DateComponents {
     pub(super) minute: Option<Digits>,
     pub(super) second: Option<Digits>,
     pub(super) hour_cycle: HourCycle,
-    pub(super) time_zone_name: Option<TextWidth>,
+    pub(super) time_zone_name: Option<ZoneStyle>,
 }
 
 const MONTH_NAMES: [&str; 12] = [
@@ -417,19 +421,15 @@ fn era_year(fields: &DateFields) -> i64 {
     }
 }
 
-/// The ` UTC` / ` Coordinated Universal Time` a `timeZoneName` adds.
-fn push_time_zone_name(parts: &mut DateParts, name: Option<TextWidth>) {
-    let Some(width) = name else {
-        return;
-    };
-    parts.literal(" ");
-    parts.push(
-        PartType::TimeZoneName,
-        match width {
-            TextWidth::Long => "Coordinated Universal Time",
-            _ => "UTC",
-        },
-    );
+fn era_name(fields: &DateFields, width: TextWidth) -> &'static str {
+    match (fields.year > 0, width) {
+        (true, TextWidth::Long) => "Anno Domini",
+        (true, TextWidth::Short) => "AD",
+        (true, TextWidth::Narrow) => "A",
+        (false, TextWidth::Long) => "Before Christ",
+        (false, TextWidth::Short) => "BC",
+        (false, TextWidth::Narrow) => "B",
+    }
 }
 
 fn en_us_only(locale: Option<&str>) -> Result<(), String> {
@@ -443,12 +443,14 @@ fn en_us_only(locale: Option<&str>) -> Result<(), String> {
 }
 
 /// Format `fields` with `dateStyle` / `timeStyle` (en-US), as typed pieces.
+/// `zone` gives the text of the time zone, if one is shown.
 pub(super) fn format_date_styles_parts(
     fields: DateFields,
     locale: Option<&str>,
     date_style: Option<FormatStyle>,
     time_style: Option<FormatStyle>,
     hour_cycle: HourCycle,
+    zone: &dyn Fn(ZoneStyle) -> Option<String>,
 ) -> Result<DateParts, String> {
     use PartType::{Day, Month, Weekday, Year};
     en_us_only(locale)?;
@@ -492,9 +494,9 @@ pub(super) fn format_date_styles_parts(
     });
     let time = time_style.map(|style| {
         let second = !matches!(style, FormatStyle::Short);
-        let zone = match style {
-            FormatStyle::Full => Some(TextWidth::Long),
-            FormatStyle::Long => Some(TextWidth::Short),
+        let zone_style = match style {
+            FormatStyle::Full => Some(ZoneStyle::Long),
+            FormatStyle::Long => Some(ZoneStyle::Short),
             _ => None,
         };
         let mut time = clock(
@@ -504,7 +506,10 @@ pub(super) fn format_date_styles_parts(
             second.then_some(Digits::TwoDigit),
             hour_cycle,
         );
-        push_time_zone_name(&mut time, zone);
+        if let Some(name) = zone_style.and_then(zone) {
+            time.literal(" ");
+            time.push(PartType::TimeZoneName, name);
+        }
         time
     });
     Ok(match (date, time) {
@@ -580,8 +585,9 @@ pub(super) fn format_date_components_parts(
     fields: DateFields,
     locale: Option<&str>,
     components: &DateComponents,
+    zone: &dyn Fn(ZoneStyle) -> Option<String>,
 ) -> Result<DateParts, String> {
-    use PartType::{Day, Month, Weekday, Year};
+    use PartType::{Day, Era, Month, TimeZoneName, Weekday, Year};
     en_us_only(locale)?;
     let year = components
         .year
@@ -594,6 +600,8 @@ pub(super) fn format_date_components_parts(
         MonthStyle::Digits(width) => number(i64::from(fields.month) + 1, width),
         MonthStyle::Text(width) => named(MONTH_NAMES[fields.month as usize % 12], width),
     });
+    let has_month_and_day = month.is_some() && day.is_some();
+    let has_year = year.is_some();
     let mut core = DateParts::default();
     match (month, day, year) {
         (Some(month), Some(day), Some(year)) if month_text => {
@@ -638,21 +646,55 @@ pub(super) fn format_date_components_parts(
             return Err("a day and year without a month".to_string());
         }
     }
-    let mut date = DateParts::default();
-    if let Some(width) = components.weekday {
-        date.push(Weekday, named(WEEKDAY_NAMES[weekday_index(&fields)], width));
-        if !core.is_empty() {
-            date.literal(", ");
+    if let Some(width) = components.era {
+        // ICU writes `AD (month: Jan)` where it has no pattern.
+        if !has_year && !has_month_and_day {
+            return Err("an era with neither a year nor a month and a day".to_string());
         }
+        core.literal(" ");
+        core.push(Era, era_name(&fields, width));
     }
     let has_core = !core.is_empty();
-    date.append(core);
+    let mut date = DateParts::default();
+    match components
+        .weekday
+        .map(|width| named(WEEKDAY_NAMES[weekday_index(&fields)], width))
+    {
+        Some(weekday) if has_month_and_day || !has_core => {
+            date.push(Weekday, weekday);
+            if has_core {
+                date.literal(", ");
+            }
+            date.append(core);
+        }
+        // `15 Mon`, `Jan Mon`, `1/2024 Mon`; ICU orders the rest differently
+        // from one width to the next.
+        Some(weekday) => {
+            match (components.month, components.year) {
+                (Some(MonthStyle::Text(TextWidth::Short)), None)
+                | (Some(_), Some(_))
+                | (None, None | Some(Digits::Numeric)) => {}
+                (Some(_), None) => {
+                    return Err("a weekday and a month without a day".to_string());
+                }
+                (None, Some(Digits::TwoDigit)) => {
+                    return Err("a weekday and a two-digit year only".to_string());
+                }
+            }
+            date.append(core);
+            date.literal(" ");
+            date.push(Weekday, weekday);
+        }
+        None => date.append(core),
+    }
     let has_time =
         components.hour.is_some() || components.minute.is_some() || components.second.is_some();
     if components.second.is_some() && components.minute.is_none() && components.hour.is_some() {
         return Err("an hour and second without a minute".to_string());
     }
-    let time = has_time.then(|| {
+    let zone_name = components.time_zone_name.and_then(zone);
+    let has_zone_name = zone_name.is_some();
+    let mut time = if has_time {
         let mut time = clock(
             &fields,
             components.hour,
@@ -660,25 +702,30 @@ pub(super) fn format_date_components_parts(
             components.second,
             components.hour_cycle,
         );
-        push_time_zone_name(&mut time, components.time_zone_name);
-        time
-    });
-    Ok(match time {
-        Some(time) if !date.is_empty() => {
-            let glue = if !has_core {
-                " "
-            } else if matches!(components.month, Some(MonthStyle::Text(TextWidth::Long))) {
-                " at "
-            } else {
-                ", "
-            };
-            date.literal(glue);
-            date.append(time);
-            date
+        if has_zone_name {
+            time.literal(" ");
         }
-        Some(time) => time,
-        None => date,
-    })
+        time
+    } else {
+        DateParts::default()
+    };
+    if let Some(name) = zone_name {
+        time.push(TimeZoneName, name);
+    }
+    if time.is_empty() {
+        return Ok(date);
+    }
+    if !date.is_empty() {
+        date.literal(if !has_core && !has_zone_name {
+            " "
+        } else if matches!(components.month, Some(MonthStyle::Text(TextWidth::Long))) {
+            " at "
+        } else {
+            ", "
+        });
+    }
+    date.append(time);
+    Ok(date)
 }
 
 #[cfg(test)]

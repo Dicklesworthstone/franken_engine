@@ -197,7 +197,7 @@ fn locale_strings() {
 }
 
 /// An unavailable locale falls back to the bundled default. A malformed
-/// tag and an unsupported time zone retain their distinct errors.
+/// tag and an unknown time zone are RangeErrors.
 #[test]
 fn locale_strings_distinguish_missing_data_and_invalid_requests() {
     assert_eq!(
@@ -205,10 +205,11 @@ fn locale_strings_distinguish_missing_data_and_invalid_requests() {
             "var d = new Date(0); function attempt(f) { try { f(); return 'ok'; } \
              catch (e) { return e.constructor.name; } } \
              [d.toLocaleDateString('en-US', { month: 'long' }), \
-             attempt(() => d.toLocaleString('en-US', { timeZone: 'America/New_York' })), \
+             d.toLocaleString('en-US', { timeZone: 'America/New_York' }), \
+             attempt(() => d.toLocaleString('en-US', { timeZone: 'America/New_Yorke' })), \
              d.toLocaleString('es-ES'), attempt(() => d.toLocaleString('es_ES'))].join('|');"
         ),
-        "January|TypeError|1/1/1970, 12:00:00 AM|RangeError"
+        "January|12/31/1969, 7:00:00 PM|RangeError|1/1/1970, 12:00:00 AM|RangeError"
     );
 }
 

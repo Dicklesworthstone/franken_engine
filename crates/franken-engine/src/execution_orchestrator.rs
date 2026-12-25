@@ -1031,6 +1031,8 @@ struct CellExecutionDispatch<'a> {
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
     timer_effect_authority: Arc<dyn TimerEffectAuthority>,
     module_resolver: Option<(ExecutionModuleResolver, ContentHash)>,
+    /// The text that was compiled, unless a function of the program has it.
+    entry_text: Option<&'a str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -6016,6 +6018,10 @@ impl ExecutionOrchestrator {
                         host_effect_journal: host_effect_journal.clone(),
                         timer_effect_authority,
                         module_resolver,
+                        entry_text: (ir3.function_sources.is_empty()
+                            && source_ingestion.original_source_hash
+                                == source_ingestion.normalized_source_hash)
+                            .then_some(package.source.as_str()),
                     },
                 );
                 if let Ok((routed, _)) = &result {
@@ -7635,6 +7641,7 @@ impl ExecutionOrchestrator {
             host_effect_journal,
             timer_effect_authority,
             module_resolver,
+            entry_text,
         } = dispatch;
         let guardplane_adapter = self.guardplane_adapter_for_package(package);
         if let Ok(mut guard) = self.last_guardplane.lock() {
@@ -7658,6 +7665,9 @@ impl ExecutionOrchestrator {
         )?;
         if let Some((_, collector)) = &self.profiling_session {
             lane_router.install_profiling_collector(collector.clone());
+        }
+        if let Some(text) = entry_text {
+            lane_router.install_entry_source(&ir3.header.source_label, text);
         }
         // bd-f5b04.2.7: thread the installed sandboxed host-I/O provider (+ recorder)
         // into whichever lane runs, so authorized `fs:` hostcalls perform and record

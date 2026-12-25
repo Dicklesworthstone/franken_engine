@@ -1,7 +1,8 @@
 //! First-class assert exports through the native parse/lower/execute path.
 //! No filesystem/module-loader authority is granted by this test harness.
-//! Human-facing Node diff/stack rendering and the newer Assert class are not
-//! claimed here. Exact-prototype comparison retains the util contract.
+//! What a failure says is compared with Node in
+//! `assert_messages_match_node_bd_gz5bt.rs`. Exact-prototype comparison
+//! retains the util contract.
 
 #![forbid(unsafe_code)]
 

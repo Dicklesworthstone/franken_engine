@@ -3588,6 +3588,13 @@ impl LaneRouter {
         self.profiling_data = None;
     }
 
+    /// See [`InterpreterConfig::entry_source`].
+    pub(crate) fn install_entry_source(&mut self, label: &str, text: &str) {
+        let source = Some((label.to_string(), Arc::from(text)));
+        self.quickjs.config.entry_source.clone_from(&source);
+        self.v8.config.entry_source = source;
+    }
+
     /// Stop collecting and return the completed session. Later executions
     /// cannot change this report, and a second disable returns `None`.
     pub fn disable_profiling(&mut self) -> Option<crate::profiling::Profiler> {

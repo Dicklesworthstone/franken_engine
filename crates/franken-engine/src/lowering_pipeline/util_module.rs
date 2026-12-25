@@ -205,6 +205,8 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         PROCESS_ARGV_INTRINSIC => Some(crate::capability::UTIL_PROCESS_ARGV_CAPABILITY),
         PROCESS_EXEC_ARGV_INTRINSIC => Some(crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY),
         CALLBACKIFY_NEXT_TICK_INTRINSIC => Some("builtin:UtilCallbackifyNextTick"),
+        "%AssertCallExpression" => Some("builtin:AssertCallExpression"),
+        "%AssertLineDiff" => Some("builtin:AssertLineDiff"),
         "%AsyncFrame" => Some("builtin:AsyncFrame"),
         "%EventsConstructorRef" => Some("builtin:EventEmitterConstructorRef"),
         "%EventsOnce" => Some("builtin:EventsOnce"),
@@ -388,8 +390,13 @@ const TTY_SOURCE: &str = r#"(function () {
 /// `punycode` (bd-9vouw.538), which markdown-it and tough-cookie load.
 const PUNYCODE_SOURCE: &str = include_str!("punycode_module.js");
 
-// A private dependency, not an ambient HostCall or a public util property.
-const ASSERT_PLACEHOLDERS: [(&str, &str); 1] = [("__franken_assert_util", MODULE_BINDING)];
+// A private dependency, not an ambient HostCall or a public util property, and
+// what its messages need from the engine (baseline_interpreter/assert_text.rs).
+const ASSERT_PLACEHOLDERS: [(&str, &str); 3] = [
+    ("__franken_assert_util", MODULE_BINDING),
+    ("__franken_assert_call_expression", "%AssertCallExpression"),
+    ("__franken_assert_line_diff", "%AssertLineDiff"),
+];
 
 const EVENTS_PLACEHOLDERS: [(&str, &str); 3] = [
     ("__franken_events_constructor", "%EventsConstructorRef"),
@@ -573,16 +580,18 @@ const EVENTS_GLOBALS: [&str; 14] = [
     "queueMicrotask",
 ];
 
-const ASSERT_GLOBALS: [&str; 11] = [
+const ASSERT_GLOBALS: [&str; 13] = [
     "Array",
     "Date",
     "Error",
+    "JSON",
     "Map",
     "Object",
     "Reflect",
     "RegExp",
     "Set",
     "String",
+    "Symbol",
     "TypeError",
     "Uint8Array",
 ];
@@ -3898,6 +3907,8 @@ mod assert_tests {
             ASSERT_GLOBALS.iter().map(|name| name.to_string()).collect();
         expected.extend(
             [
+                "__franken_assert_call_expression",
+                "__franken_assert_line_diff",
                 "__franken_assert_util",
                 "__franken_node_major",
                 "__franken_util_type_tag",
@@ -3914,6 +3925,8 @@ mod assert_tests {
             protected,
             [
                 MODULE_BINDING,
+                "%AssertCallExpression",
+                "%AssertLineDiff",
                 "%NodeBuiltinMajor",
                 TYPE_TAG_INTRINSIC,
                 "globalThis",

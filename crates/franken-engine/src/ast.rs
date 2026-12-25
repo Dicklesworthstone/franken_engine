@@ -199,6 +199,11 @@ impl FunctionSourceText {
         self.source.len()
     }
 
+    /// The text of the program that contains the function.
+    pub(crate) fn shared_backing(&self) -> std::sync::Arc<str> {
+        std::sync::Arc::clone(&self.source)
+    }
+
     /// Several ranges from one parse share this immutable source owner.
     pub(crate) fn shares_backing(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.source, &other.source)

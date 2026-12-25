@@ -17349,6 +17349,7 @@ impl InterpreterCore {
                 "notStrictEqual",
                 "deepStrictEqual",
                 "notDeepStrictEqual",
+                "partialDeepStrictEqual",
                 "match",
                 "doesNotMatch",
                 "ifError",
@@ -17357,6 +17358,7 @@ impl InterpreterCore {
                 "rejects",
                 "doesNotReject",
                 "strict",
+                "Assert",
             ],
             NativeBuiltinModule::StringDecoder => vec!["StringDecoder"],
             NativeBuiltinModule::Readline => vec![

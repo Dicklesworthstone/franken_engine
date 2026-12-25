@@ -1,0 +1,4 @@
+79	call tracker => true
+83	names => [["AssertionError","AssertionError",1],["ok","ok",0],["fail","fail",5],["equal","equal",3],["notEqual","notEqual",3],["deepEqual","deepEqual",3],["notDeepEqual","notDeepEqual",3],["deepStrictEqual","deepStrictEqual",3],["notDeepStrictEqual","notDeepStrictEqual",3],["strictEqual","strictEqual",3],["notStrictEqual","notStrictEqual",3],["partialDeepStrictEqual","partialDeepStrictEqual",3],["match","match",3],["doesNotMatch","doesNotMatch",3],["throws","throws",1],["rejects","rejects",1],["doesNotThrow","doesNotThrow",1],["doesNotReject","doesNotReject",1],["ifError","ifError",1],["strict","strict",0],["Assert","Assert",1]]
+84	own name => ["ok",0,"strict",0]
+85	identity => [true,true,true,true,true,false,true,true,true]

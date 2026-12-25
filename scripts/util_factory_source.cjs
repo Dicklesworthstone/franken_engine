@@ -35,7 +35,11 @@ function assertionFactories(directory, typeTag) {
   const source = utilFactorySource(assertFile);
   function loadCandidate() {
     return evaluateFactory(source, {
-      __franken_assert_util: candidateUtil, __franken_util_type_tag: typeTag
+      __franken_assert_util: candidateUtil, __franken_util_type_tag: typeTag,
+      // Only the text of a message comes from these two. The engine's texts
+      // are compared with Node in crates/franken-engine/tests/fixtures/assert.
+      __franken_assert_call_expression: () => undefined,
+      __franken_assert_line_diff: (actual, expected) => '\n+ ' + actual + '\n- ' + expected,
     }, assertFile);
   }
   return { candidateUtil, loadCandidate };

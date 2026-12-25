@@ -1,0 +1,4 @@
+33	symbolKey => "{\n  [Symbol(s)]: 1,\n  a: 1,\n  b: 2\n}"
+42	proxy => "{\n  a: 1\n}"
+44	custom => "{\n  [Symbol(nodejs.util.inspect.custom)]: [Function: [nodejs.util.inspect.custom]],\n  a: 1\n}"
+47	typeTag => "{\n  [Symbol(Symbol.toStringTag)]: 'Tag',\n  a: 1\n}"

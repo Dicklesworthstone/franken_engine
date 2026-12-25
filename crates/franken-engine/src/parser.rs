@@ -10818,7 +10818,6 @@ fn try_parse_postfix_with_min_base(
         },
         PrivateMember {
             name: String,
-            property_src: &'a str,
             optional: bool,
         },
         DotMember {
@@ -11039,11 +11038,7 @@ fn try_parse_postfix_with_min_base(
                     )));
                 }
                 bounds.dots.pop();
-                links.push(PeeledLink::PrivateMember {
-                    name,
-                    property_src,
-                    optional,
-                });
+                links.push(PeeledLink::PrivateMember { name, optional });
                 end = object_src.len();
                 continue;
             }
@@ -11159,15 +11154,13 @@ fn try_parse_postfix_with_min_base(
     };
 
     let mut is_first_link = true;
-    let mut prev_call_site_slice: Option<&str> = Some(base_src);
+    let mut prev_call_site_slice: Option<&str> = call_site(base_src);
     for link in links.into_iter().rev() {
         let first_link = is_first_link;
         is_first_link = false;
         match link {
             PeeledLink::TaggedTemplate { template_src } => {
-                let diagnostic_site = context
-                    .function_sources
-                    .position_of_slice(prev_call_site_slice.unwrap_or(template_src));
+                let diagnostic_site = context.function_sources.position_of_slice(template_src);
                 prev_call_site_slice = None;
                 let template = match parse_template_literal(
                     template_src,
@@ -11244,9 +11237,11 @@ fn try_parse_postfix_with_min_base(
                 call_src,
                 optional,
             } => {
-                let diagnostic_site = context
-                    .function_sources
-                    .position_of_slice(prev_call_site_slice.unwrap_or(open_paren_slice));
+                let diagnostic_site = context.function_sources.position_of_slice(
+                    prev_call_site_slice
+                        .filter(|_| !optional)
+                        .unwrap_or(open_paren_slice),
+                );
                 prev_call_site_slice = None;
                 let arguments = match parse_comma_separated_exprs(
                     args_src,
@@ -11326,12 +11321,8 @@ fn try_parse_postfix_with_min_base(
                     }
                 };
             }
-            PeeledLink::PrivateMember {
-                name,
-                property_src,
-                optional,
-            } => {
-                prev_call_site_slice = Some(property_src);
+            PeeledLink::PrivateMember { name, optional } => {
+                prev_call_site_slice = None;
                 if first_link && matches!(base_kind, PostfixBase::Normal) {
                     current = parenthesized_chain_boundary(base_src, current);
                 }
@@ -11359,7 +11350,7 @@ fn try_parse_postfix_with_min_base(
                 property_src,
                 optional,
             } => {
-                prev_call_site_slice = Some(property_src);
+                prev_call_site_slice = call_site(property_src);
                 if first_link && matches!(base_kind, PostfixBase::Normal) {
                     current = parenthesized_chain_boundary(base_src, current);
                 }
@@ -13838,6 +13829,14 @@ fn is_module_binding_identifier(input: &str) -> bool {
     } else {
         valid(input)
     }
+}
+
+/// V8 reports a call at the last token before its parenthesis if that is a
+/// name, and else at the parenthesis: `(f)(x)`, `o.default(x)`, `f?.(x)`.
+fn call_site(token: &str) -> Option<&str> {
+    let callable = matches!(token, "super" | "import")
+        || is_identifier(token) && !is_unconditional_reserved_keyword(token);
+    callable.then_some(token)
 }
 
 /// ES2020 unconditional reserved keywords — identifiers that are never legal

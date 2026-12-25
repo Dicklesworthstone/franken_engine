@@ -2584,6 +2584,8 @@ struct PreparedEvalSource {
 #[derive(Debug)]
 pub struct PreparedHybridEval {
     ir3: std::sync::Arc<Ir3Module>,
+    /// The program's text, unless a function of the program has it.
+    text: Option<String>,
     compact_tier1: Option<baseline_interpreter::CompactTier1Program>,
     route_reason: RouteReason,
     source_ingestion: SourceIngestionSummary,
@@ -3288,6 +3290,10 @@ fn compile_prepared_eval_detailed(
     let compact_tier1 = baseline_interpreter::CompactTier1Program::compile_prepared(&ir3);
 
     Ok(PreparedHybridEval {
+        text: ir3
+            .function_sources
+            .is_empty()
+            .then_some(prepared.prepared_source),
         ir3,
         compact_tier1,
         route_reason,
@@ -3333,6 +3339,9 @@ fn execute_prepared_eval(
     })?;
     if let Some(observation) = observation {
         lane_router.set_eval_observation(observation);
+    }
+    if let Some(text) = &prepared.text {
+        lane_router.install_entry_source(&prepared.ir3.header.source_label, text);
     }
     let routed = match (dispatch_policy, prepared.compact_tier1.as_ref()) {
         (PreparedTierDispatchPolicy::Production, Some(compact_tier1)) => {

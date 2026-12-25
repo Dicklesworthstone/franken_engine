@@ -3757,6 +3757,75 @@ fn an_error_keeps_the_label_of_its_text() {
     );
 }
 
+/// A failed assertion compares, prints and quotes what it was given. Its message and
+/// its stack keep the label, and what was compared decides them (bd-gz5bt).
+#[test]
+fn a_failed_assertion_keeps_the_label_of_what_it_compared() {
+    assert_still_sends(&[
+        "const o = { s: S }; require('assert').strictEqual(1, 1);",
+        "const o = { s: S }; let m; try { require('assert').strictEqual(1, 2); } catch (e) { m = e.message; } if (m.includes('1 !== 2'))",
+        "const o = { s: S }; let m; try { require('assert').deepStrictEqual({ a: 1 }, { a: 2 }); } catch (e) { m = e.message; } if (m.includes('+ '))",
+        "const o = { s: S }; const assert = require('assert'); let m; try { assert(false); } catch (e) { m = e.message; } if (m.includes('assert(false)'))",
+        "const o = { s: S }; require('assert').throws(() => { throw new Error('x'); }, /x/);",
+    ]);
+    let copied = [
+        ("equal, message", "send((() => { const assert = require('assert'); try { assert.equal(S, 1); } catch (e) { return e.message; } })());"),
+        ("strictEqual, message", "send((() => { const assert = require('assert'); try { assert.strictEqual(S, 'x'); } catch (e) { return e.message; } })());"),
+        ("strictEqual, stack", "send((() => { const assert = require('assert'); try { assert.strictEqual(S, 'x'); } catch (e) { return e.stack; } })());"),
+        ("strictEqual, expected, message", "send((() => { const assert = require('assert'); try { assert.strictEqual('x', S); } catch (e) { return e.message; } })());"),
+        ("strictEqual, long, message", "send((() => { const assert = require('assert'); try { assert.strictEqual(S.repeat(9), S.repeat(9) + 'x'); } catch (e) { return e.message; } })());"),
+        ("deepStrictEqual, message", "send((() => { const assert = require('assert'); try { assert.deepStrictEqual({a: 1, b: S}, {a: 1, b: 'x'}); } catch (e) { return e.message; } })());"),
+        ("deepStrictEqual, key, message", "send((() => { const assert = require('assert'); try { assert.deepStrictEqual({[S]: 1}, {a: 1}); } catch (e) { return e.message; } })());"),
+        ("deepStrictEqual, lines, message", "send((() => { const assert = require('assert'); try { assert.deepStrictEqual(['a\\nb', S], ['a\\nb', 'x']); } catch (e) { return e.message; } })());"),
+        ("deepEqual, shown", "send((() => { const assert = require('assert'); try { assert.deepEqual({a: [S]}, {a: ['x']}); } catch (e) { return require('util').inspect(e); } })());"),
+        ("notDeepStrictEqual, message", "send((() => { const assert = require('assert'); try { assert.notDeepStrictEqual({a: S}, {a: S}); } catch (e) { return e.message; } })());"),
+        ("partial, message", "send((() => { const assert = require('assert'); try { require('assert').partialDeepStrictEqual({a: S}, {a: 'x'}); } catch (e) { return e.message; } })());"),
+        ("match, message", "send((() => { const assert = require('assert'); try { assert.match(S, /^never$/); } catch (e) { return e.message; } })());"),
+        ("match, own text, message", "send((() => { const assert = require('assert'); try { assert.match('x', new RegExp(S)); } catch (e) { return e.message; } })());"),
+        ("own message, message", "send((() => { const assert = require('assert'); try { assert.ok(false, S); } catch (e) { return e.message; } })());"),
+        ("fail, message", "send((() => { const assert = require('assert'); try { assert.fail(S); } catch (e) { return e.message; } })());"),
+        ("ifError, message", "send((() => { const assert = require('assert'); try { assert.ifError(S); } catch (e) { return e.message; } })());"),
+        ("ifError, error, stack", "send((() => { const assert = require('assert'); try { assert.ifError(new Error(S)); } catch (e) { return e.stack; } })());"),
+        ("throws, other text, message", "send((() => { const assert = require('assert'); try { assert.throws(() => { throw new Error(S); }, /^never$/); } catch (e) { return e.message; } })());"),
+        ("throws, other object, message", "send((() => { const assert = require('assert'); try { assert.throws(() => { throw new Error(S); }, {message: 'x'}); } catch (e) { return e.message; } })());"),
+        ("doesNotThrow, message", "send((() => { const assert = require('assert'); try { assert.doesNotThrow(() => { throw new Error(S); }); } catch (e) { return e.message; } })());"),
+        ("wrong argument, message", "send((() => { const assert = require('assert'); try { assert.throws(S); } catch (e) { return e.message; } })());"),
+        ("actual", "send((() => { const assert = require('assert'); try { assert.strictEqual(S, 'x'); } catch (e) { return e.actual; } })());"),
+        ("expected", "send((() => { const assert = require('assert'); try { assert.strictEqual('x', S); } catch (e) { return e.expected; } })());"),
+        ("Assert class", "send((() => { const {Assert} = require('assert'); const a = new Assert(); try { a.strictEqual(S, 'x'); } catch (e) { return e.message; } })());"),
+        ("AssertionError", "send(new (require('assert').AssertionError)({actual: S, expected: 'x', operator: 'strictEqual'}).message);"),
+        ("AssertionError, operator", "send(new (require('assert').AssertionError)({actual: 1, expected: 2, operator: S}).message);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("equal or not", "const assert = require('assert'); try { assert.strictEqual(b, 0); emit(i); } catch (e) {}"),
+        ("message that differs", "const assert = require('assert'); let m; try { assert.strictEqual(b, 7); } catch (e) { m = e.message; } if (m.includes('1 !== 7')) emit(i);"),
+        ("length of the message", "const assert = require('assert'); let m; try { assert.strictEqual('x'.repeat(b), 'y'); } catch (e) { m = e.message.length; } if (m % 2) emit(i);"),
+        ("lines of the difference", "const assert = require('assert'); let m; try { assert.deepStrictEqual([1, 2, 3, [1, 1000][b]], [1, 2, 3, 7]); } catch (e) { m = e.message.split('\\n').length + e.message.length; } if (m % 2) emit(i);"),
+        ("number of elements", "const assert = require('assert'); let m; try { assert.deepStrictEqual(new Array(b + 1).fill(0), []); } catch (e) { m = e.message.split('\\n').length; } if (m % 2) emit(i);"),
+        ("chosen value", "const assert = require('assert'); let m; try { assert.deepStrictEqual([{a: 1}, {b: 1}][b], {}); } catch (e) { m = e.message; } if (m.includes('b: 1')) emit(i);"),
+        ("chosen error class", "const assert = require('assert'); let m; try { assert.throws(() => { throw new [Error, RangeError][b]('x'); }, TypeError); } catch (e) { m = e.message; } if (m.includes('RangeError')) emit(i);"),
+        ("chosen expected class", "const assert = require('assert'); try { assert.throws(() => { throw new Error('x'); }, [TypeError, Error][b]); emit(i); } catch (e) {}"),
+        ("thrown or not", "const assert = require('assert'); try { assert.throws(() => { if (b) throw new Error('x'); }); emit(i); } catch (e) {}"),
+        ("partial or not", "const {partialDeepStrictEqual: p} = require('assert'); try { p({a: b}, {a: 1}); emit(i); } catch (e) {}"),
+        ("line of the caller", "const assert = require('assert'); let m;\nconst f = [\n() => assert(false),\n() => assert(0)][b];\ntry { f(); } catch (e) { m = e.message; } if (m.includes('assert(0)')) emit(i);"),
+        ("stack line of the caller", "const assert = require('assert'); let m;\nconst f = [\n() => assert(false),\n() => assert(false)][b];\ntry { f(); } catch (e) { m = e.stack.split('\\n')[4] + e.stack; } const n = /:(\\d+):\\d+\\)?/.exec(m); if (n && n[1] % 2) emit(i);"),
+        ("type of the wrong argument", "const assert = require('assert'); let m; try { assert.throws([1, 'x'][b]); } catch (e) { m = e.message; } if (m.includes('string')) emit(i);"),
+        ("generated or own message", "const assert = require('assert'); let g; try { assert.ok(false, [undefined, 'x'][b]); } catch (e) { g = e.generatedMessage; } if (!g) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// The fields of a class run whatever its constructor was given, on whatever
 /// object the parent returned. Each keeps the label of its own value. What an
 /// initializer reads through `this`, and which object a class stamps, keep

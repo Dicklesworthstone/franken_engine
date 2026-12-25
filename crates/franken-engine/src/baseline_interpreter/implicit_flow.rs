@@ -525,6 +525,8 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:BufferIsBuffer"
             | "builtin:BufferIsEncoding"
             | "builtin:BufferObjectToString"
+            | "builtin:AssertCallExpression"
+            | "builtin:AssertLineDiff"
             | "builtin:UtilFormat"
             | "builtin:UtilInspect"
             | "builtin:PathBasename"

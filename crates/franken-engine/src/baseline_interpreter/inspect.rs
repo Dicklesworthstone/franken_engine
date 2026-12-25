@@ -3671,7 +3671,9 @@ impl InterpreterCore {
         let error_kind = object
             .error_data()
             .and_then(NativeErrorKind::intrinsic_name);
-        if let Some(view) = typed_array.as_ref().filter(|view| view.is_buffer) {
+        if state.custom_inspect
+            && let Some(view) = typed_array.as_ref().filter(|view| view.is_buffer)
+        {
             return self.inspect_buffer(state, id, view);
         }
         let constructor = match self.shown_constructor_name(state.module, id)? {
@@ -3760,6 +3762,7 @@ impl InterpreterCore {
             // prototype, so the chain only reaches Object.prototype.
             let name = view.kind.type_name();
             let constructor = match constructor.as_deref() {
+                None | Some("Object") if view.is_buffer => "Buffer",
                 None | Some("Object") => name,
                 Some(other) => other,
             };
@@ -4129,7 +4132,11 @@ impl InterpreterCore {
             entries.push(entry);
         }
         entries.extend(inherited);
-        self.sort_inspect_entries(state, &mut entries[property_start..])?;
+        let sorted_start = match entry_kind {
+            EntryKind::Object => 0,
+            _ => property_start,
+        };
+        self.sort_inspect_entries(state, &mut entries[sorted_start..])?;
         state.seen.pop();
         let (base, opening) = state.with_reference(Some(identity), base, braces.0);
         let rendered = self.reduce_to_single_string(

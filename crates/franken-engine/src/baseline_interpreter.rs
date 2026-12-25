@@ -72,6 +72,7 @@ mod arguments;
 mod array_from;
 mod array_generic;
 mod array_reduce;
+mod assert_text;
 mod async_generator;
 mod atomics;
 mod bigint_ops;
@@ -17643,6 +17644,10 @@ pub struct InterpreterConfig {
     /// Optional cancellation token for checkpoint-based cancellation.
     #[serde(skip)]
     pub cancellation_token: Option<CancellationToken>,
+    /// Name and text of an entry program without functions, which a failed
+    /// `assert(value)` quotes. The functions of any other program have it.
+    #[serde(skip)]
+    pub entry_source: Option<(String, Arc<str>)>,
     /// Checkpoint density (default: every 1000 instructions).
     pub checkpoint_density: u64,
     /// The entry program is a host-declared CommonJS module (bd-rff5g): its
@@ -17769,7 +17774,8 @@ impl PartialEq for InterpreterConfig {
             && self.witness_mode == other.witness_mode
             && self.disable_persistent_native_cache == other.disable_persistent_native_cache
             && self.node_builtins == other.node_builtins
-        // Note: cancellation_token is intentionally excluded from comparison
+        // cancellation_token and entry_source belong to a run, not to the
+        // configuration.
     }
 }
 
@@ -17814,6 +17820,7 @@ impl InterpreterConfig {
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
             cancellation_token: None,
+            entry_source: None,
             checkpoint_density: 1000,
         }
     }
@@ -17856,6 +17863,7 @@ impl InterpreterConfig {
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
             cancellation_token: None,
+            entry_source: None,
             checkpoint_density: 1000,
         }
     }
@@ -17904,6 +17912,7 @@ impl InterpreterConfig {
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
             cancellation_token: None,
+            entry_source: None,
             checkpoint_density: 1000,
         }
     }
@@ -17952,6 +17961,7 @@ impl InterpreterConfig {
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
             cancellation_token: None,
+            entry_source: None,
             checkpoint_density: 1000,
         }
     }

@@ -9228,6 +9228,11 @@ impl InterpreterCore {
             // `require('util')` (lowering_pipeline/util_module.rs).
             "builtin:UtilInspect" => self.util_inspect_builtin(module, args),
             "builtin:UtilFormat" => self.util_format_builtin(module, args),
+            "builtin:AssertLineDiff" => self.assert_line_diff(args),
+            "builtin:AssertCallExpression" => match module {
+                Some(module) => self.assert_call_expression(module, args),
+                None => Ok(Value::Undefined),
+            },
             "builtin:UtilTypeTag" => {
                 let value = self.arg_or_undefined(args, 0)?;
                 Ok(Value::str(self.util_type_tag(&value)?))

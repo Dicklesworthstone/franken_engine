@@ -1,0 +1,1 @@
+10	object => "{ [Symbol(s)]: 3, a: 2, b: 1 }"

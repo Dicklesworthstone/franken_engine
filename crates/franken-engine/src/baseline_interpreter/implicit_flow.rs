@@ -550,6 +550,8 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:CryptoSign"
             | "builtin:CryptoVerify"
             | "builtin:CryptoTimingSafeEqual"
+            | "builtin:CryptoGetCipherInfo"
+            | "builtin:CryptoHash"
             | "builtin:CryptoPbkdf2Sync"
             | "builtin:CryptoScryptSync"
             | "builtin:CryptoHkdfSync"
@@ -706,6 +708,8 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
             | "builtin:CryptoObjectFinal"
             | "builtin:CryptoObjectGetAuthTag"
             | "builtin:CryptoObjectSetAuthTag"
+            | "builtin:CryptoObjectSetAAD"
+            | "builtin:CryptoObjectSetAutoPadding"
             | "builtin:CryptoObjectSign"
             | "builtin:CryptoObjectVerify"
             | "builtin:CryptoObjectEnd"
@@ -848,6 +852,8 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::CryptoCipherFinal
         | K::CryptoGetAuthTag
         | K::CryptoSetAuthTag
+        | K::CryptoSetAAD
+        | K::CryptoSetAutoPadding
         | K::CryptoObjectSign
         | K::CryptoObjectVerify
         | K::CryptoObjectEnd

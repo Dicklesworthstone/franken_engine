@@ -5533,6 +5533,8 @@ fn crypto_deterministic_static_surface_lowers_with_exact_capabilities_bd_2z157()
          crypto.createDecipheriv('aes-128-ctr', Buffer.alloc(16), Buffer.alloc(16));\n\
          crypto.getHashes();\n\
          crypto.getCiphers();\n\
+         crypto.getCipherInfo('aes-128-ctr');\n\
+         crypto.hash('sha256', 'abc');\n\
          crypto.constants.RSA_PKCS1_PADDING;\n\
          try { crypto.randomInt(5, 5); } catch (_error) {}\n\
          try { crypto.randomInt(0); } catch (_error) {}\n",
@@ -5556,6 +5558,8 @@ fn crypto_deterministic_static_surface_lowers_with_exact_capabilities_bd_2z157()
         ("builtin:CryptoCreateDecipheriv", 1),
         ("builtin:CryptoGetHashes", 1),
         ("builtin:CryptoGetCiphers", 1),
+        ("builtin:CryptoGetCipherInfo", 1),
+        ("builtin:CryptoHash", 1),
         ("builtin:CryptoConstants", 1),
         ("builtin:CryptoInvalidRandomInt", 2),
     ] {
@@ -5927,17 +5931,24 @@ fn authenticated_crypto_object_aliases_lower_to_finite_hostcalls_bd_1by6p() {
         "const crypto = require('crypto');\n\
          const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.alloc(32), Buffer.alloc(12));\n\
          decipher.setAuthTag(Buffer.alloc(16));\n\
+         decipher.setAAD(Buffer.alloc(4));\n\
+         decipher.setAutoPadding(false);\n\
          decipher.update(Buffer.alloc(8));\n\
          decipher.final();\n",
         "crypto_gcm_set_auth_tag_bd_2z157.js",
     );
-    assert!(ops_deep_match(&gcm_ops, &|op| matches!(
-        op,
-        Ir1Op::HostCall {
-            capability,
-            arg_count: 2
-        } if capability == "builtin:CryptoObjectSetAuthTag"
-    )));
+    for setter in ["SetAuthTag", "SetAAD", "SetAutoPadding"] {
+        assert!(
+            ops_deep_match(&gcm_ops, &|op| matches!(
+                op,
+                Ir1Op::HostCall {
+                    capability,
+                    arg_count: 2
+                } if capability.strip_prefix("builtin:CryptoObject") == Some(setter)
+            )),
+            "{setter}"
+        );
+    }
 
     for (label, source) in [
         (

@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=517
-unique=500
+total=521
+unique=504
 shared=17
 
 builtin:AggregateError
@@ -98,8 +98,10 @@ builtin:CryptoCreateSecretKey
 builtin:CryptoCreateSign
 builtin:CryptoCreateVerify
 builtin:CryptoGenerateKeyPairSync
+builtin:CryptoGetCipherInfo
 builtin:CryptoGetCiphers
 builtin:CryptoGetHashes
+builtin:CryptoHash
 builtin:CryptoHkdf
 builtin:CryptoHkdfSync
 builtin:CryptoInvalidRandomInt
@@ -108,7 +110,9 @@ builtin:CryptoObjectDigest
 builtin:CryptoObjectEnd
 builtin:CryptoObjectFinal
 builtin:CryptoObjectGetAuthTag
+builtin:CryptoObjectSetAAD
 builtin:CryptoObjectSetAuthTag
+builtin:CryptoObjectSetAutoPadding
 builtin:CryptoObjectSign
 builtin:CryptoObjectUpdate
 builtin:CryptoObjectVerify

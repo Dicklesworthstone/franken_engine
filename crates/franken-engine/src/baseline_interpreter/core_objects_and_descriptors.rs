@@ -3,28 +3,6 @@ pub(super) mod brotli_codec;
 use super::core_math_and_registers::{NumberFormat, PreparedDataView};
 use super::*;
 
-/// Evaluates `$body` with `$cipher` as the AES that `$key` is long enough
-/// for. `$body` may leave the function, as may a key of another length.
-macro_rules! with_aes_of {
-    ($key:expr, $cipher:ident => $body:expr) => {
-        match $key.len() {
-            16 => {
-                type $cipher = aes::Aes128;
-                $body
-            }
-            24 => {
-                type $cipher = aes::Aes192;
-                $body
-            }
-            32 => {
-                type $cipher = aes::Aes256;
-                $body
-            }
-            _ => return Err("invalid AES key length"),
-        }
-    };
-}
-
 impl InterpreterCore {
     pub(super) fn eval_arith_values(
         left: &Value,
@@ -3249,36 +3227,9 @@ impl InterpreterCore {
             }
         };
         let seed = match self.builtin_arg(args, 1)? {
-            None | Some(Value::Undefined) => 0.0,
-            Some(Value::Int(seed)) => seed as f64,
-            Some(Value::Float(seed)) => seed.inner(),
-            Some(other) => {
-                return Err(self.key_type_error(
-                    &label,
-                    "\"value\" argument",
-                    "of type number",
-                    &other,
-                ));
-            }
+            None | Some(Value::Undefined) => 0,
+            Some(seed) => self.crypto_uint32_argument("value", &seed, &label)?,
         };
-        if seed.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&seed) {
-            // NaN and the infinities have no whole part either.
-            let wanted = if seed.fract() == 0.0 {
-                ">= 0 && <= 4294967295"
-            } else {
-                "an integer"
-            };
-            let received = node_out_of_range_received(seed);
-            return Err(self.key_error(
-                &label,
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                format!(
-                    "The value of \"value\" is out of range. It must be {wanted}. Received {received}"
-                ),
-            ));
-        }
-        let seed = seed as u32;
         let work = |len| {
             u64::try_from(len)
                 .unwrap_or(u64::MAX)
@@ -3333,28 +3284,6 @@ impl InterpreterCore {
         u64::try_from(bytes)
             .unwrap_or(u64::MAX)
             .div_ceil(CRYPTO_WORK_UNIT_BYTES)
-    }
-
-    /// Conservative transient peak for the cipher output pipeline.
-    ///
-    /// Stateful cipher calls can retain the complete transformed output, a
-    /// cloned raw tail, and the string-decoder combined buffer together.  A
-    /// string publication can then retain up to four times that combined
-    /// buffer while producing a `JsString`.  This helper intentionally also
-    /// covers the cheaper Buffer-publication branch so callers can preflight
-    /// once before invoking RustCrypto.
-    pub(super) fn crypto_output_pipeline_peak_bytes(
-        transformed_bound: u64,
-        raw_output_bound: u64,
-        previous_remainder_bound: u64,
-    ) -> u64 {
-        let stream_combined_bound = raw_output_bound.saturating_add(previous_remainder_bound);
-        transformed_bound
-            .saturating_add(raw_output_bound)
-            .saturating_add(stream_combined_bound)
-            .saturating_add(stream_combined_bound.saturating_mul(4))
-            .saturating_add(MEMORY_ESTIMATE_STRING_BASE_BYTES.saturating_mul(2))
-            .saturating_add(CRYPTO_OUTPUT_PUBLICATION_METADATA_BYTES)
     }
 
     pub(super) fn crypto_output_publication_peak_bytes(
@@ -3685,6 +3614,30 @@ impl InterpreterCore {
         label: &Label,
         already_owned_temporary_bytes: u64,
     ) -> InterpreterError {
+        self.crypto_throw_error_with(
+            name,
+            message,
+            label,
+            u64::try_from(code.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(4)
+                .saturating_add(already_owned_temporary_bytes),
+            |core, error_id, _| {
+                core.set_object_property(error_id, "code".to_string(), Value::str(code))
+            },
+        )
+    }
+
+    /// Throw a new error of the class `name`. `complete` gets it and its
+    /// message, and gives it the properties that not every error has.
+    pub(super) fn crypto_throw_error_with(
+        &mut self,
+        name: &str,
+        message: String,
+        label: &Label,
+        already_owned_temporary_bytes: u64,
+        complete: impl FnOnce(&mut Self, ObjectId, &str) -> Result<(), InterpreterError>,
+    ) -> InterpreterError {
         // Error materialization captures up to 50 stack frames.  Every frame
         // owns formatting fields before the final stack string is installed,
         // and the error/prototype objects own four string-valued properties.
@@ -3701,8 +3654,7 @@ impl InterpreterCore {
             .saturating_mul(4);
         let property_materialization_bound = u64::try_from(
             name.len()
-                .saturating_add(code.len())
-                .saturating_add(message.capacity()),
+                .saturating_add(message.capacity().saturating_mul(2)),
         )
         .unwrap_or(u64::MAX)
         .saturating_mul(4)
@@ -3717,12 +3669,20 @@ impl InterpreterCore {
         ) {
             return error;
         }
-        if let Err(error) = self.ensure_builtin_prototype(name) {
-            return error;
-        }
+        let prototype = match self.ensure_builtin_prototype(name) {
+            Ok(prototype) => prototype,
+            Err(error) => return error,
+        };
         let previous_heap_len = self.heap.len();
         let previous_estimated_bytes = self.estimated_memory_bytes;
-        let thrown = match self.construct_buffer_node_error(name, code, message) {
+        let thrown = self
+            .alloc_object_with_prototype(Some(prototype))
+            .and_then(|error_id| {
+                self.initialize_error_like_object(error_id, name, message.clone())?;
+                complete(self, error_id, &message)?;
+                Ok(Value::Object(error_id))
+            });
+        let thrown = match thrown {
             Ok(value) => value,
             Err(error) => {
                 self.rollback_heap_to_len(previous_heap_len);
@@ -3876,44 +3836,23 @@ impl InterpreterCore {
                 ("update", BuiltinFunctionKind::CryptoUpdate),
                 ("verify", BuiltinFunctionKind::CryptoVerifyFinal),
             ],
-            Some(
-                CryptoObjectState::CipherActive {
-                    mode: CryptoCipherMode::Gcm,
-                    direction: CryptoCipherDirection::Encrypt,
-                    ..
-                }
-                | CryptoObjectState::CipherFinalized {
-                    mode: CryptoCipherMode::Gcm,
-                    direction: CryptoCipherDirection::Encrypt,
-                    ..
-                },
-            ) => &[
-                ("update", BuiltinFunctionKind::CryptoCipherUpdate),
-                ("final", BuiltinFunctionKind::CryptoCipherFinal),
-                ("getAuthTag", BuiltinFunctionKind::CryptoGetAuthTag),
-            ],
-            Some(
-                CryptoObjectState::CipherActive {
-                    mode: CryptoCipherMode::Gcm,
-                    direction: CryptoCipherDirection::Decrypt,
-                    ..
-                }
-                | CryptoObjectState::CipherFinalized {
-                    mode: CryptoCipherMode::Gcm,
-                    direction: CryptoCipherDirection::Decrypt,
-                    ..
-                },
-            ) => &[
-                ("update", BuiltinFunctionKind::CryptoCipherUpdate),
-                ("final", BuiltinFunctionKind::CryptoCipherFinal),
-                ("setAuthTag", BuiltinFunctionKind::CryptoSetAuthTag),
-            ],
-            Some(
-                CryptoObjectState::CipherActive { .. } | CryptoObjectState::CipherFinalized { .. },
-            ) => &[
-                ("update", BuiltinFunctionKind::CryptoCipherUpdate),
-                ("final", BuiltinFunctionKind::CryptoCipherFinal),
-            ],
+            Some(state) => match state.cipher_direction() {
+                Some(CryptoCipherDirection::Encrypt) => &[
+                    ("update", BuiltinFunctionKind::CryptoCipherUpdate),
+                    ("final", BuiltinFunctionKind::CryptoCipherFinal),
+                    ("setAutoPadding", BuiltinFunctionKind::CryptoSetAutoPadding),
+                    ("getAuthTag", BuiltinFunctionKind::CryptoGetAuthTag),
+                    ("setAAD", BuiltinFunctionKind::CryptoSetAAD),
+                ],
+                Some(CryptoCipherDirection::Decrypt) => &[
+                    ("update", BuiltinFunctionKind::CryptoCipherUpdate),
+                    ("final", BuiltinFunctionKind::CryptoCipherFinal),
+                    ("setAutoPadding", BuiltinFunctionKind::CryptoSetAutoPadding),
+                    ("setAuthTag", BuiltinFunctionKind::CryptoSetAuthTag),
+                    ("setAAD", BuiltinFunctionKind::CryptoSetAAD),
+                ],
+                None => return Ok(()),
+            },
             _ => return Ok(()),
         };
         for &(name, kind) in methods {
@@ -3969,8 +3908,18 @@ impl InterpreterCore {
         already_owned_temporary_bytes: u64,
     ) -> Result<Value, InterpreterError> {
         let payload_bound = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        // A Buffer needs the bytes once more, a string up to four times.
+        let publication_bound = if matches!(encoding, None | Some(Value::Undefined)) {
+            payload_bound.div_ceil(4)
+        } else {
+            payload_bound
+        };
         self.check_temporary_memory_budget(already_owned_temporary_bytes.saturating_add(
-            Self::crypto_output_publication_peak_bytes(payload_bound, label, publish_result_label),
+            Self::crypto_output_publication_peak_bytes(
+                publication_bound,
+                label,
+                publish_result_label,
+            ),
         ))?;
         let previous_heap_len = self.heap.len();
         let previous_estimated_bytes = self.estimated_memory_bytes;
@@ -4153,7 +4102,8 @@ impl InterpreterCore {
             ));
         };
         let key_value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-        let key = self.crypto_symmetric_key_argument(&key_value, &invocation_label)?;
+        let key =
+            self.crypto_symmetric_key_argument(&key_value, &Value::Undefined, &invocation_label)?;
         self.charge_crypto_work(Self::crypto_byte_work(key.len()))?;
         self.crypto_alloc_object(CryptoObjectState::HmacActive {
             algorithm,
@@ -5038,11 +4988,6 @@ impl InterpreterCore {
         Ok(Value::Object(self.alloc_array_from_values(&values)?))
     }
 
-    pub(super) fn crypto_get_ciphers(&mut self) -> Result<Value, InterpreterError> {
-        let values = CRYPTO_CIPHERS.map(|(name, _, _)| Value::str(name));
-        Ok(Value::Object(self.alloc_array_from_values(&values)?))
-    }
-
     pub(super) fn crypto_constants(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
         if args.count != 0 {
             return Err(InterpreterError::TypeError {
@@ -5638,21 +5583,6 @@ impl InterpreterCore {
             "The value of max must be greater than min".to_string(),
             &invocation_label,
         ))
-    }
-
-    /// Upper bound of the bounded variable-length AES-GCM initialization
-    /// vector window (bd-lnqta). Live Node/Bun probes (2026-08-26; OpenSSL-
-    /// and BoringSSL-backed runtimes) emit byte-for-byte identical tags for
-    /// IV lengths 1..=128 and reject 0 and >=129 with ERR_CRYPTO_INVALID_IV.
-    pub(super) const CRYPTO_GCM_MAX_IV_LEN: usize = 128;
-
-    /// bd-lnqta: AES-GCM admits the bounded variable-length window above;
-    /// the other modes take exactly one block.
-    pub(super) fn crypto_cipher_iv_length_ok(mode: CryptoCipherMode, iv_len: usize) -> bool {
-        match mode {
-            CryptoCipherMode::Gcm => (1..=Self::CRYPTO_GCM_MAX_IV_LEN).contains(&iv_len),
-            CryptoCipherMode::Cbc | CryptoCipherMode::Ctr => iv_len == 16,
-        }
     }
 
     /// Generate authenticated keys with journaled entropy. Option getters run
@@ -6718,147 +6648,6 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn crypto_create_cipher(
-        &mut self,
-        args: RegRange,
-        direction: CryptoCipherDirection,
-    ) -> Result<Value, InterpreterError> {
-        let invocation_label = self.crypto_invocation_label(args)?;
-        let algorithm_name = self.crypto_required_string_arg(args, 0, "cipher algorithm")?;
-        let Some((_, mode, key_len)) = CRYPTO_CIPHERS
-            .into_iter()
-            .find(|(known, _, _)| algorithm_name.eq_ignore_ascii_case(known))
-        else {
-            return Err(self.crypto_throw_node_error(
-                "Error",
-                "ERR_CRYPTO_UNKNOWN_CIPHER",
-                "Unknown cipher".to_string(),
-                &invocation_label,
-            ));
-        };
-        let key_value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-        let key = self.crypto_symmetric_key_argument(&key_value, &invocation_label)?;
-        let iv_value = self.crypto_required_arg(args, 2, "cipher IV")?;
-        self.check_temporary_memory_budget(
-            u64::try_from(key.capacity())
-                .unwrap_or(u64::MAX)
-                .saturating_add(self.crypto_input_allocation_bound(&iv_value, None)?)
-                .saturating_add(CRYPTO_STATE_BASE_BYTES)
-                .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-        )?;
-        let iv = Zeroizing::new(self.crypto_input_bytes(&iv_value, None)?);
-        if key.len() != key_len {
-            drop(key);
-            drop(iv);
-            return Err(self.crypto_throw_node_error(
-                "RangeError",
-                "ERR_CRYPTO_INVALID_KEYLEN",
-                "Invalid key length".to_string(),
-                &invocation_label,
-            ));
-        }
-        if !Self::crypto_cipher_iv_length_ok(mode, iv.len()) {
-            drop(key);
-            drop(iv);
-            return Err(self.crypto_throw_node_error(
-                "TypeError",
-                "ERR_CRYPTO_INVALID_IV",
-                "Invalid initialization vector".to_string(),
-                &invocation_label,
-            ));
-        }
-        self.crypto_alloc_object(CryptoObjectState::CipherActive {
-            mode,
-            direction,
-            key,
-            iv,
-            input: Zeroizing::new(Vec::new()),
-            auth_tag: None,
-            emitted: 0,
-            output_encoding: None,
-            output_remainder: Zeroizing::new(Vec::new()),
-            lifecycle_label: invocation_label,
-        })
-    }
-
-    pub(super) fn crypto_transform_cipher_all(
-        mode: CryptoCipherMode,
-        direction: CryptoCipherDirection,
-        key: &[u8],
-        iv: &[u8],
-        input: &[u8],
-        auth_tag: Option<&[u8]>,
-    ) -> Result<CryptoCipherOutput, &'static str> {
-        match (mode, direction) {
-            (CryptoCipherMode::Cbc, CryptoCipherDirection::Encrypt) => {
-                let mut output = Zeroizing::new(Vec::with_capacity(input.len().saturating_add(16)));
-                output.extend_from_slice(input);
-                let input_len = output.len();
-                output.resize(input_len.saturating_add(16), 0);
-                let output_len = with_aes_of!(key, Aes => {
-                    cbc::Encryptor::<Aes>::new_from_slices(key, iv)
-                        .map_err(|_| "invalid AES-CBC key or IV")?
-                        .encrypt_padded_mut::<Pkcs7>(&mut output, input_len)
-                        .map_err(|_| "AES-CBC padding failed")?
-                        .len()
-                });
-                output.truncate(output_len);
-                Ok((output, None))
-            }
-            (CryptoCipherMode::Cbc, CryptoCipherDirection::Decrypt) => {
-                let mut output = Zeroizing::new(input.to_vec());
-                let output_len = with_aes_of!(key, Aes => {
-                    cbc::Decryptor::<Aes>::new_from_slices(key, iv)
-                        .map_err(|_| "invalid AES-CBC key or IV")?
-                        .decrypt_padded_mut::<Pkcs7>(&mut output)
-                        .map_err(|_| "bad decrypt")?
-                        .len()
-                });
-                output.truncate(output_len);
-                Ok((output, None))
-            }
-            (CryptoCipherMode::Ctr, _) => {
-                let mut output = Zeroizing::new(input.to_vec());
-                with_aes_of!(key, Aes => {
-                    ctr::Ctr128BE::<Aes>::new_from_slices(key, iv)
-                        .map_err(|_| "invalid AES-CTR key or IV")?
-                        .apply_keystream(&mut output);
-                });
-                Ok((output, None))
-            }
-            (CryptoCipherMode::Gcm, CryptoCipherDirection::Encrypt) => {
-                if iv.len() == 12 && key.len() == 32 {
-                    let cipher = <aes_gcm::Aes256Gcm as AeadKeyInit>::new_from_slice(key)
-                        .map_err(|_| "invalid AES-256-GCM key")?;
-                    let nonce = aes_gcm::Nonce::<aes::cipher::consts::U12>::from_slice(iv);
-                    let mut output = Zeroizing::new(input.to_vec());
-                    let tag = cipher
-                        .encrypt_in_place_detached(nonce, b"", &mut output)
-                        .map_err(|_| "AES-256-GCM encryption failed")?;
-                    Ok((output, Some(Zeroizing::new(tag.to_vec()))))
-                } else {
-                    Self::crypto_gcm_kernel_transform(key, iv, input, direction, auth_tag)
-                }
-            }
-            (CryptoCipherMode::Gcm, CryptoCipherDirection::Decrypt) => {
-                if iv.len() == 12 && key.len() == 32 {
-                    let cipher = <aes_gcm::Aes256Gcm as AeadKeyInit>::new_from_slice(key)
-                        .map_err(|_| "invalid AES-256-GCM key")?;
-                    let nonce = aes_gcm::Nonce::<aes::cipher::consts::U12>::from_slice(iv);
-                    let tag =
-                        aes_gcm::Tag::from_slice(auth_tag.ok_or("authentication tag not set")?);
-                    let mut output = Zeroizing::new(input.to_vec());
-                    cipher
-                        .decrypt_in_place_detached(nonce, b"", &mut output, tag)
-                        .map_err(|_| "unable to authenticate data")?;
-                    Ok((output, None))
-                } else {
-                    Self::crypto_gcm_kernel_transform(key, iv, input, direction, auth_tag)
-                }
-            }
-        }
-    }
-
     /// bd-53l89 slice 2: pure Ed25519 detached signing over the stored seed
     /// (contract §2/§6 — deterministic Ed25519 nonce, no extra entropy).
     pub(super) fn ed25519_sign_detached(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
@@ -6911,702 +6700,6 @@ impl InterpreterCore {
         let signature = p256::ecdsa::Signature::from_der(signature)
             .map_err(|_| "ERR_CRYPTO_INVALID_SIGNATURE")?;
         Ok(verifying_key.verify(message, &signature).is_ok())
-    }
-
-    /// bd-lnqta: the shared GCM kernel covers every key size and also
-    /// initialization vectors that are not 96 bits long, while preserving
-    /// Node's no-AAD, full-tag contract. The kernel authenticates ciphertext
-    /// before allocating plaintext.
-    pub(super) fn crypto_gcm_kernel_transform(
-        key: &[u8],
-        iv: &[u8],
-        input: &[u8],
-        direction: CryptoCipherDirection,
-        auth_tag: Option<&[u8]>,
-    ) -> Result<CryptoCipherOutput, &'static str> {
-        debug_assert!(
-            (1..=Self::CRYPTO_GCM_MAX_IV_LEN).contains(&iv.len()),
-            "caller must bound-check the GCM IV window before dispatching here"
-        );
-        let map_error = |error| match error {
-            crate::crypto_aead::AesGcmError::InvalidKeyLength => "invalid AES-GCM key",
-            crate::crypto_aead::AesGcmError::InvalidIvLength => "invalid AES-GCM IV",
-            crate::crypto_aead::AesGcmError::InvalidTagLength
-            | crate::crypto_aead::AesGcmError::AuthenticationFailed => {
-                "unable to authenticate data"
-            }
-            crate::crypto_aead::AesGcmError::InputTooLong => "AES-GCM input too long",
-            crate::crypto_aead::AesGcmError::AllocationFailed => "AES-GCM allocation failed",
-        };
-        match direction {
-            CryptoCipherDirection::Encrypt => {
-                let (output, tag) = crate::crypto_aead::aes_gcm_encrypt(key, iv, b"", input, 16)
-                    .map_err(map_error)?;
-                Ok((output, Some(tag)))
-            }
-            CryptoCipherDirection::Decrypt => {
-                let provided = auth_tag.ok_or("authentication tag not set")?;
-                if provided.len() != 16 {
-                    return Err("unable to authenticate data");
-                }
-                let output = crate::crypto_aead::aes_gcm_decrypt(key, iv, b"", input, provided)
-                    .map_err(map_error)?;
-                Ok((output, None))
-            }
-        }
-    }
-
-    pub(super) fn crypto_transform_cbc_prefix(
-        direction: CryptoCipherDirection,
-        key: &[u8],
-        iv: &[u8],
-        input: &[u8],
-        prefix_len: usize,
-    ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-        if prefix_len == 0 {
-            return Ok(Zeroizing::new(Vec::new()));
-        }
-        let Some(prefix) = input.get(..prefix_len) else {
-            return Err("AES-CBC prefix exceeds buffered input");
-        };
-        let mut output = Zeroizing::new(prefix.to_vec());
-        let output_len = with_aes_of!(key, Aes => match direction {
-            CryptoCipherDirection::Encrypt => cbc::Encryptor::<Aes>::new_from_slices(key, iv)
-                .map_err(|_| "invalid AES-CBC key or IV")?
-                .encrypt_padded_mut::<NoPadding>(&mut output, prefix_len)
-                .map_err(|_| "AES-CBC block encryption failed")?
-                .len(),
-            CryptoCipherDirection::Decrypt => cbc::Decryptor::<Aes>::new_from_slices(key, iv)
-                .map_err(|_| "invalid AES-CBC key or IV")?
-                .decrypt_padded_mut::<NoPadding>(&mut output)
-                .map_err(|_| "AES-CBC block decryption failed")?
-                .len(),
-        });
-        output.truncate(output_len);
-        Ok(output)
-    }
-
-    pub(super) fn crypto_cipher_update(
-        &mut self,
-        receiver: Option<Value>,
-        builtin: &BuiltinFunction,
-        args: RegRange,
-    ) -> Result<Value, InterpreterError> {
-        let object_id = self.crypto_receiver_id(receiver, builtin, "update")?;
-        let invocation_label = self.crypto_invocation_label(args)?;
-        let input_value = self.crypto_required_arg(args, 0, "cipher update input")?;
-        let input_encoding = self.builtin_arg(args, 1)?;
-        let requested_output_encoding = self.builtin_arg(args, 2)?;
-        let retained_state_bytes = self
-            .crypto_objects
-            .get(&object_id)
-            .map(Self::estimate_crypto_object_state_bytes)
-            .expect("authenticated crypto receiver has state");
-        self.check_temporary_memory_budget(
-            retained_state_bytes
-                .saturating_add(
-                    self.crypto_update_input_allocation_bound(
-                        &input_value,
-                        input_encoding.as_ref(),
-                    )?,
-                )
-                .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-        )?;
-        let previous = self.crypto_state_snapshot(object_id)?;
-        if let CryptoObjectState::CipherFinalized {
-            lifecycle_label, ..
-        } = &previous
-        {
-            let label = self.clone_dominant_label_with_temporary_budget(
-                lifecycle_label,
-                &invocation_label,
-                Self::estimate_crypto_object_state_bytes(&previous)
-                    .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-            )?;
-            return Err(self.crypto_throw_node_error_with_temporary_budget(
-                "Error",
-                "ERR_CRYPTO_INVALID_STATE",
-                "Cipher context already finalized".to_string(),
-                &label,
-                retained_state_bytes.saturating_add(Self::estimate_label_bytes(&invocation_label)),
-            ));
-        }
-        let bytes =
-            Zeroizing::new(self.crypto_update_input_bytes(&input_value, input_encoding.as_ref())?);
-        let CryptoObjectState::CipherActive {
-            mode,
-            direction,
-            key,
-            iv,
-            input,
-            auth_tag,
-            emitted,
-            output_encoding: previous_output_encoding,
-            output_remainder: previous_output_remainder,
-            lifecycle_label,
-        } = &previous
-        else {
-            return Err(InterpreterError::TypeError {
-                expected: "cipher receiver".to_string(),
-                got: "hash/HMAC receiver".to_string(),
-            });
-        };
-        let next_input_len =
-            input
-                .len()
-                .checked_add(bytes.len())
-                .ok_or_else(|| InterpreterError::RangeError {
-                    message: "cipher input length overflow".to_string(),
-                })?;
-        if next_input_len > CRYPTO_MAX_INPUT_BYTES {
-            return Err(InterpreterError::RangeError {
-                message: "cipher input exceeds engine Buffer cap".to_string(),
-            });
-        }
-        let next_lifecycle_label = self.clone_dominant_label_with_temporary_budget(
-            lifecycle_label,
-            &invocation_label,
-            Self::estimate_crypto_object_state_bytes(&previous)
-                .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-                .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-        )?;
-        let next_input_bytes = u64::try_from(next_input_len).unwrap_or(u64::MAX);
-        let candidate_state_bytes = CRYPTO_STATE_BASE_BYTES
-            .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
-            .saturating_add(u64::try_from(key.capacity()).unwrap_or(u64::MAX))
-            .saturating_add(u64::try_from(iv.capacity()).unwrap_or(u64::MAX))
-            .saturating_add(next_input_bytes)
-            .saturating_add(
-                auth_tag
-                    .as_ref()
-                    .map_or(0, |tag| u64::try_from(tag.capacity()).unwrap_or(u64::MAX)),
-            )
-            .saturating_add(u64::try_from(previous_output_remainder.capacity()).unwrap_or(u64::MAX))
-            .saturating_add(Self::estimate_label_bytes(&next_lifecycle_label));
-        let invocation_label_bytes = Self::estimate_label_bytes(&invocation_label);
-        let next_lifecycle_label_bytes = Self::estimate_label_bytes(&next_lifecycle_label);
-        let previous_remainder_bytes =
-            u64::try_from(previous_output_remainder.capacity()).unwrap_or(u64::MAX);
-        // Peak CTR/GCM update retains the state snapshot, decoded bytes,
-        // candidate state, full transformed output, sliced incremental output,
-        // and its published Buffer/string together. Preflight the complete set
-        // before growing the candidate input or invoking RustCrypto.
-        self.check_temporary_memory_budget(
-            Self::estimate_crypto_object_state_bytes(&previous)
-                .saturating_add(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX))
-                .saturating_add(candidate_state_bytes)
-                .saturating_add(Self::crypto_output_pipeline_peak_bytes(
-                    next_input_bytes,
-                    next_input_bytes,
-                    previous_remainder_bytes,
-                ))
-                // The standalone joined label, published backing-store label,
-                // and pending hostcall-result label can coexist.  The
-                // candidate state's copy is already in candidate_state_bytes.
-                .saturating_add(next_lifecycle_label_bytes.saturating_mul(3))
-                .saturating_add(invocation_label_bytes),
-        )?;
-        self.charge_crypto_work(Self::crypto_byte_work(next_input_len))?;
-        let mut next_input = Zeroizing::new(Vec::with_capacity(next_input_len));
-        next_input.extend_from_slice(input);
-        next_input.extend_from_slice(&bytes);
-        let full_output = match mode {
-            CryptoCipherMode::Cbc => {
-                let complete_blocks = next_input.len() / 16;
-                let emitted_blocks = match direction {
-                    CryptoCipherDirection::Encrypt => complete_blocks,
-                    // Retain the last complete ciphertext block until final so
-                    // PKCS#7 padding is validated before its plaintext escapes.
-                    CryptoCipherDirection::Decrypt => complete_blocks.saturating_sub(1),
-                };
-                Self::crypto_transform_cbc_prefix(
-                    *direction,
-                    key,
-                    iv,
-                    &next_input,
-                    emitted_blocks.saturating_mul(16),
-                )
-                .map_err(|message| InterpreterError::InternalError {
-                    details: message.to_string(),
-                })?
-            }
-            CryptoCipherMode::Gcm if *direction == CryptoCipherDirection::Decrypt => {
-                // Authenticated plaintext cannot escape before final verifies
-                // the caller-supplied tag.
-                Zeroizing::new(Vec::new())
-            }
-            CryptoCipherMode::Ctr | CryptoCipherMode::Gcm => {
-                Self::crypto_transform_cipher_all(
-                    *mode,
-                    *direction,
-                    key,
-                    iv,
-                    &next_input,
-                    auth_tag.as_ref().map(|tag| tag.as_slice()),
-                )
-                .map_err(|message| InterpreterError::InternalError {
-                    details: message.to_string(),
-                })?
-                .0
-            }
-        };
-        let raw_output = Zeroizing::new(full_output.get(*emitted..).unwrap_or_default().to_vec());
-        let next_emitted = full_output.len();
-        let canonical_output_encoding =
-            Self::crypto_canonical_output_encoding(&requested_output_encoding);
-        let encoding_mismatch = canonical_output_encoding.as_ref().is_ok_and(|encoding| {
-            encoding.as_ref().is_some_and(|encoding| {
-                previous_output_encoding
-                    .as_ref()
-                    .is_some_and(|previous| previous != encoding)
-            })
-        });
-        let (output, next_output_encoding, next_output_remainder, output_encoding_for_publication) =
-            match canonical_output_encoding {
-                Ok(None) | Err(()) => (
-                    raw_output,
-                    previous_output_encoding.clone(),
-                    previous_output_remainder.clone(),
-                    requested_output_encoding,
-                ),
-                Ok(Some(_)) if encoding_mismatch => {
-                    drop(raw_output);
-                    (
-                        Zeroizing::new(Vec::new()),
-                        previous_output_encoding.clone(),
-                        previous_output_remainder.clone(),
-                        None,
-                    )
-                }
-                Ok(Some(encoding)) => {
-                    let (output, remainder) = Self::crypto_encoded_stream_chunk(
-                        previous_output_remainder,
-                        &raw_output,
-                        &encoding,
-                        false,
-                    );
-                    (
-                        output,
-                        Some(encoding.clone()),
-                        remainder,
-                        Some(Value::str(encoding)),
-                    )
-                }
-            };
-        let next = CryptoObjectState::CipherActive {
-            mode: *mode,
-            direction: *direction,
-            key: key.clone(),
-            iv: iv.clone(),
-            input: next_input,
-            auth_tag: auth_tag.clone(),
-            emitted: next_emitted,
-            output_encoding: next_output_encoding,
-            output_remainder: next_output_remainder,
-            lifecycle_label: next_lifecycle_label.clone(),
-        };
-        let previous_state_bytes = Self::estimate_crypto_object_state_bytes(&previous);
-        let next_state_bytes = Self::estimate_crypto_object_state_bytes(&next);
-        let previous_heap_len = self.heap.len();
-        let previous_estimated_bytes = self.estimated_memory_bytes;
-        let result = (|| {
-            self.apply_memory_component_delta(previous_state_bytes, next_state_bytes)?;
-            self.crypto_objects.insert(object_id, next);
-            if encoding_mismatch {
-                return Err(self.crypto_throw_node_error_with_temporary_budget(
-                    "Error",
-                    "ERR_INTERNAL_ASSERTION",
-                    "Cannot change encoding".to_string(),
-                    &next_lifecycle_label,
-                    previous_state_bytes
-                        .saturating_add(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX))
-                        .saturating_add(u64::try_from(full_output.capacity()).unwrap_or(u64::MAX))
-                        .saturating_add(u64::try_from(output.capacity()).unwrap_or(u64::MAX))
-                        .saturating_add(invocation_label_bytes),
-                ));
-            }
-            self.crypto_output_value_with_temporary_budget(
-                &output,
-                output_encoding_for_publication,
-                &next_lifecycle_label,
-                true,
-                previous_state_bytes
-                    .saturating_add(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX))
-                    .saturating_add(u64::try_from(full_output.capacity()).unwrap_or(u64::MAX))
-                    .saturating_add(u64::try_from(output.capacity()).unwrap_or(u64::MAX))
-                    .saturating_add(invocation_label_bytes)
-                    .saturating_add(next_lifecycle_label_bytes),
-            )
-        })();
-        if result
-            .as_ref()
-            .is_err_and(|error| !matches!(error, InterpreterError::UncaughtException { .. }))
-        {
-            self.crypto_objects.insert(object_id, previous);
-            self.rollback_heap_to_len(previous_heap_len);
-            self.estimated_memory_bytes = previous_estimated_bytes;
-        }
-        result
-    }
-
-    pub(super) fn crypto_cipher_final(
-        &mut self,
-        receiver: Option<Value>,
-        builtin: &BuiltinFunction,
-        args: RegRange,
-    ) -> Result<Value, InterpreterError> {
-        let object_id = self.crypto_receiver_id(receiver, builtin, "final")?;
-        let invocation_label = self.crypto_invocation_label(args)?;
-        let requested_output_encoding = self.builtin_arg(args, 0)?;
-        let retained_state_bytes = self
-            .crypto_objects
-            .get(&object_id)
-            .map(Self::estimate_crypto_object_state_bytes)
-            .expect("authenticated crypto receiver has state");
-        let invocation_label_bytes = Self::estimate_label_bytes(&invocation_label);
-        self.check_temporary_memory_budget(
-            retained_state_bytes.saturating_add(invocation_label_bytes),
-        )?;
-        let previous = self.crypto_state_snapshot(object_id)?;
-        let CryptoObjectState::CipherActive {
-            mode,
-            direction,
-            key,
-            iv,
-            input,
-            auth_tag: expected_auth_tag,
-            emitted,
-            output_encoding: previous_output_encoding,
-            output_remainder: previous_output_remainder,
-            lifecycle_label,
-        } = &previous
-        else {
-            let label = self.clone_dominant_label_with_temporary_budget(
-                previous.lifecycle_label(),
-                &invocation_label,
-                Self::estimate_crypto_object_state_bytes(&previous)
-                    .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-            )?;
-            return Err(self.crypto_throw_node_error_with_temporary_budget(
-                "Error",
-                "ERR_CRYPTO_INVALID_STATE",
-                "Cipher context already finalized".to_string(),
-                &label,
-                retained_state_bytes.saturating_add(invocation_label_bytes),
-            ));
-        };
-        let next_lifecycle_label = self.clone_dominant_label_with_temporary_budget(
-            lifecycle_label,
-            &invocation_label,
-            Self::estimate_crypto_object_state_bytes(&previous)
-                .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-        )?;
-        let transformed_bound = u64::try_from(input.len().saturating_add(16)).unwrap_or(u64::MAX);
-        let previous_remainder_bound =
-            u64::try_from(previous_output_remainder.capacity()).unwrap_or(u64::MAX);
-        let next_lifecycle_label_bytes = Self::estimate_label_bytes(&next_lifecycle_label);
-        let candidate_state_bytes = CRYPTO_STATE_BASE_BYTES
-            .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
-            .saturating_add(16)
-            .saturating_add(next_lifecycle_label_bytes);
-        self.check_temporary_memory_budget(
-            retained_state_bytes
-                .saturating_add(candidate_state_bytes)
-                .saturating_add(Self::crypto_output_pipeline_peak_bytes(
-                    transformed_bound,
-                    transformed_bound,
-                    previous_remainder_bound,
-                ))
-                .saturating_add(next_lifecycle_label_bytes.saturating_mul(3))
-                .saturating_add(invocation_label_bytes),
-        )?;
-        self.charge_crypto_work(Self::crypto_byte_work(input.len()))?;
-        let transformed = Self::crypto_transform_cipher_all(
-            *mode,
-            *direction,
-            key,
-            iv,
-            input,
-            expected_auth_tag.as_ref().map(|tag| tag.as_slice()),
-        );
-        let (full_output, auth_tag) = match transformed {
-            Ok(output) => output,
-            Err(message) => {
-                // Node consumes the cipher context on the first final attempt,
-                // including a decrypt that fails padding validation. Install a
-                // keyless tombstone before exposing the native error so retrying
-                // final/update cannot reuse key, IV, or buffered ciphertext.
-                let next = CryptoObjectState::CipherFinalized {
-                    mode: *mode,
-                    direction: *direction,
-                    auth_tag: None,
-                    lifecycle_label: next_lifecycle_label.clone(),
-                };
-                self.apply_memory_component_delta(
-                    Self::estimate_crypto_object_state_bytes(&previous),
-                    Self::estimate_crypto_object_state_bytes(&next),
-                )?;
-                self.crypto_objects.insert(object_id, next);
-                let error_code = if *mode == CryptoCipherMode::Cbc
-                    && *direction == CryptoCipherDirection::Decrypt
-                    && (input.is_empty() || input.len() % 16 != 0)
-                {
-                    "ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH"
-                } else {
-                    "ERR_OSSL_BAD_DECRYPT"
-                };
-                return Err(self.crypto_throw_node_error_with_temporary_budget(
-                    "Error",
-                    error_code,
-                    message.to_string(),
-                    &next_lifecycle_label,
-                    retained_state_bytes.saturating_add(invocation_label_bytes),
-                ));
-            }
-        };
-        let raw_output = Zeroizing::new(full_output.get(*emitted..).unwrap_or_default().to_vec());
-        let canonical_output_encoding =
-            Self::crypto_canonical_output_encoding(&requested_output_encoding);
-        let encoding_mismatch = canonical_output_encoding.as_ref().is_ok_and(|encoding| {
-            encoding.as_ref().is_some_and(|encoding| {
-                previous_output_encoding
-                    .as_ref()
-                    .is_some_and(|previous| previous != encoding)
-            })
-        });
-        let (output, output_encoding_for_publication) = match canonical_output_encoding {
-            Ok(None) | Err(()) => (raw_output, requested_output_encoding),
-            Ok(Some(_)) if encoding_mismatch => {
-                drop(raw_output);
-                (Zeroizing::new(Vec::new()), None)
-            }
-            Ok(Some(encoding)) => {
-                let (output, _) = Self::crypto_encoded_stream_chunk(
-                    previous_output_remainder,
-                    &raw_output,
-                    &encoding,
-                    true,
-                );
-                (output, Some(Value::str(encoding)))
-            }
-        };
-        let next = CryptoObjectState::CipherFinalized {
-            mode: *mode,
-            direction: *direction,
-            auth_tag,
-            lifecycle_label: next_lifecycle_label.clone(),
-        };
-        let previous_state_bytes = Self::estimate_crypto_object_state_bytes(&previous);
-        let next_state_bytes = Self::estimate_crypto_object_state_bytes(&next);
-        let previous_heap_len = self.heap.len();
-        let previous_estimated_bytes = self.estimated_memory_bytes;
-        let result = (|| {
-            self.apply_memory_component_delta(previous_state_bytes, next_state_bytes)?;
-            self.crypto_objects.insert(object_id, next);
-            if encoding_mismatch {
-                return Err(self.crypto_throw_node_error_with_temporary_budget(
-                    "Error",
-                    "ERR_INTERNAL_ASSERTION",
-                    "Cannot change encoding".to_string(),
-                    &next_lifecycle_label,
-                    previous_state_bytes
-                        .saturating_add(u64::try_from(full_output.capacity()).unwrap_or(u64::MAX))
-                        .saturating_add(u64::try_from(output.capacity()).unwrap_or(u64::MAX))
-                        .saturating_add(invocation_label_bytes),
-                ));
-            }
-            self.crypto_output_value_with_temporary_budget(
-                &output,
-                output_encoding_for_publication,
-                &next_lifecycle_label,
-                true,
-                previous_state_bytes
-                    .saturating_add(u64::try_from(full_output.capacity()).unwrap_or(u64::MAX))
-                    .saturating_add(u64::try_from(output.capacity()).unwrap_or(u64::MAX))
-                    .saturating_add(invocation_label_bytes)
-                    .saturating_add(next_lifecycle_label_bytes),
-            )
-        })();
-        if result
-            .as_ref()
-            .is_err_and(|error| !matches!(error, InterpreterError::UncaughtException { .. }))
-        {
-            self.crypto_objects.insert(object_id, previous);
-            self.rollback_heap_to_len(previous_heap_len);
-            self.estimated_memory_bytes = previous_estimated_bytes;
-        }
-        result
-    }
-
-    pub(super) fn crypto_get_auth_tag(
-        &mut self,
-        receiver: Option<Value>,
-        builtin: &BuiltinFunction,
-        args: RegRange,
-    ) -> Result<Value, InterpreterError> {
-        let object_id = self.crypto_receiver_id(receiver, builtin, "getAuthTag")?;
-        let invocation_label = self.crypto_invocation_label(args)?;
-        let retained_state_bytes = self
-            .crypto_objects
-            .get(&object_id)
-            .map(Self::estimate_crypto_object_state_bytes)
-            .expect("authenticated crypto receiver has state");
-        let invocation_label_bytes = Self::estimate_label_bytes(&invocation_label);
-        self.check_temporary_memory_budget(
-            retained_state_bytes.saturating_add(invocation_label_bytes),
-        )?;
-        let state = self.crypto_state_snapshot(object_id)?;
-        let label = self.clone_dominant_label_with_temporary_budget(
-            state.lifecycle_label(),
-            &invocation_label,
-            Self::estimate_crypto_object_state_bytes(&state)
-                .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-        )?;
-        let CryptoObjectState::CipherFinalized {
-            mode: CryptoCipherMode::Gcm,
-            direction: CryptoCipherDirection::Encrypt,
-            auth_tag: Some(auth_tag),
-            ..
-        } = state
-        else {
-            return Err(self.crypto_throw_node_error_with_temporary_budget(
-                "Error",
-                "ERR_CRYPTO_INVALID_STATE",
-                "Authentication tag is available only after final".to_string(),
-                &label,
-                retained_state_bytes.saturating_add(invocation_label_bytes),
-            ));
-        };
-        self.crypto_output_value_with_temporary_budget(
-            &auth_tag,
-            None,
-            &label,
-            true,
-            invocation_label_bytes
-                .saturating_add(Self::estimate_label_bytes(&label))
-                .saturating_add(u64::try_from(auth_tag.capacity()).unwrap_or(u64::MAX)),
-        )
-    }
-
-    pub(super) fn crypto_set_auth_tag(
-        &mut self,
-        receiver: Option<Value>,
-        builtin: &BuiltinFunction,
-        args: RegRange,
-    ) -> Result<Value, InterpreterError> {
-        let object_id = self.crypto_receiver_id(receiver, builtin, "setAuthTag")?;
-        let invocation_label = self.crypto_invocation_label(args)?;
-        let tag_value = self.crypto_required_arg(args, 0, "authentication tag")?;
-        let retained_state_bytes = self
-            .crypto_objects
-            .get(&object_id)
-            .map(Self::estimate_crypto_object_state_bytes)
-            .expect("authenticated crypto receiver has state");
-        let tag_allocation_bound = self.crypto_input_allocation_bound(&tag_value, None)?;
-        let invocation_label_bytes = Self::estimate_label_bytes(&invocation_label);
-        let dominant_label_bytes = self
-            .crypto_objects
-            .get(&object_id)
-            .map(|state| {
-                let winner = if state.lifecycle_label() >= &invocation_label {
-                    state.lifecycle_label()
-                } else {
-                    &invocation_label
-                };
-                Self::estimate_label_bytes(winner)
-            })
-            .expect("authenticated crypto receiver has state");
-        // The retained state is already included in estimated_memory_bytes.
-        // During this transactional replacement, however, its snapshot and a
-        // second candidate clone coexist with the decoded tag and the joined
-        // lifecycle label. Preflight that complete transient peak before the
-        // first allocation; checking each clone in isolation would let their
-        // overlapping lifetimes exceed the configured memory cap.
-        self.check_temporary_memory_budget(
-            retained_state_bytes
-                .saturating_mul(2)
-                .saturating_add(tag_allocation_bound.saturating_mul(2))
-                .saturating_add(invocation_label_bytes)
-                .saturating_add(dominant_label_bytes.saturating_mul(2)),
-        )?;
-        let tag = Zeroizing::new(self.crypto_input_bytes(&tag_value, None)?);
-        let previous = self.crypto_state_snapshot(object_id)?;
-        let CryptoObjectState::CipherActive {
-            mode: CryptoCipherMode::Gcm,
-            direction: CryptoCipherDirection::Decrypt,
-            key,
-            iv,
-            input,
-            auth_tag: previous_auth_tag,
-            emitted,
-            output_encoding,
-            output_remainder,
-            lifecycle_label,
-        } = &previous
-        else {
-            let label = self.clone_dominant_label_with_temporary_budget(
-                previous.lifecycle_label(),
-                &invocation_label,
-                Self::estimate_crypto_object_state_bytes(&previous)
-                    .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-            )?;
-            return Err(self.crypto_throw_node_error_with_temporary_budget(
-                "Error",
-                "ERR_CRYPTO_INVALID_STATE",
-                "setAuthTag is available only on an active GCM decipher".to_string(),
-                &label,
-                retained_state_bytes
-                    .saturating_add(tag_allocation_bound)
-                    .saturating_add(invocation_label_bytes),
-            ));
-        };
-        let next_lifecycle_label = self.clone_dominant_label_with_temporary_budget(
-            lifecycle_label,
-            &invocation_label,
-            Self::estimate_crypto_object_state_bytes(&previous)
-                .saturating_add(u64::try_from(tag.capacity()).unwrap_or(u64::MAX))
-                .saturating_add(Self::estimate_label_bytes(&invocation_label)),
-        )?;
-        if previous_auth_tag.is_some() {
-            return Err(self.crypto_throw_node_error_with_temporary_budget(
-                "Error",
-                "ERR_CRYPTO_INVALID_STATE",
-                "Authentication tag has already been set".to_string(),
-                &next_lifecycle_label,
-                retained_state_bytes
-                    .saturating_add(tag_allocation_bound)
-                    .saturating_add(invocation_label_bytes),
-            ));
-        }
-        if tag.len() != 16 {
-            return Err(self.crypto_throw_node_error_with_temporary_budget(
-                "TypeError",
-                "ERR_CRYPTO_INVALID_AUTH_TAG",
-                "Invalid authentication tag length: expected 16 bytes".to_string(),
-                &next_lifecycle_label,
-                retained_state_bytes
-                    .saturating_add(tag_allocation_bound)
-                    .saturating_add(invocation_label_bytes),
-            ));
-        }
-        let next = CryptoObjectState::CipherActive {
-            mode: CryptoCipherMode::Gcm,
-            direction: CryptoCipherDirection::Decrypt,
-            key: key.clone(),
-            iv: iv.clone(),
-            input: input.clone(),
-            auth_tag: Some(tag),
-            emitted: *emitted,
-            output_encoding: output_encoding.clone(),
-            output_remainder: output_remainder.clone(),
-            lifecycle_label: next_lifecycle_label,
-        };
-        self.apply_memory_component_delta(
-            Self::estimate_crypto_object_state_bytes(&previous),
-            Self::estimate_crypto_object_state_bytes(&next),
-        )?;
-        self.crypto_objects.insert(object_id, next);
-        Ok(Value::Object(object_id))
     }
 
     pub(super) fn crypto_rethrow_native_error_with_label(
@@ -7762,6 +6855,8 @@ impl InterpreterCore {
             "builtin:CryptoObjectFinal" => BuiltinFunctionKind::CryptoCipherFinal,
             "builtin:CryptoObjectGetAuthTag" => BuiltinFunctionKind::CryptoGetAuthTag,
             "builtin:CryptoObjectSetAuthTag" => BuiltinFunctionKind::CryptoSetAuthTag,
+            "builtin:CryptoObjectSetAAD" => BuiltinFunctionKind::CryptoSetAAD,
+            "builtin:CryptoObjectSetAutoPadding" => BuiltinFunctionKind::CryptoSetAutoPadding,
             "builtin:CryptoObjectSign" => match state {
                 CryptoObjectState::SignatureActive {
                     direction: CryptoSignatureDirection::Sign,
@@ -7825,6 +6920,12 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::CryptoSetAuthTag => {
                 self.crypto_set_auth_tag(receiver, &builtin, method_args)
+            }
+            BuiltinFunctionKind::CryptoSetAAD => {
+                self.crypto_set_aad(module, receiver, &builtin, method_args)
+            }
+            BuiltinFunctionKind::CryptoSetAutoPadding => {
+                self.crypto_set_auto_padding(receiver, &builtin, method_args)
             }
             BuiltinFunctionKind::CryptoObjectSign => {
                 self.crypto_object_sign(module, receiver, &builtin, method_args)
@@ -10580,13 +9681,15 @@ impl InterpreterCore {
                 self.crypto_create_asymmetric_key(module, args, crypto_keys::KeyUse::CreatePublic)
             }
             "builtin:CryptoCreateCipheriv" => {
-                self.crypto_create_cipher(args, CryptoCipherDirection::Encrypt)
+                self.crypto_create_cipher(module, args, CryptoCipherDirection::Encrypt)
             }
             "builtin:CryptoCreateDecipheriv" => {
-                self.crypto_create_cipher(args, CryptoCipherDirection::Decrypt)
+                self.crypto_create_cipher(module, args, CryptoCipherDirection::Decrypt)
             }
             "builtin:CryptoGetHashes" => self.crypto_get_hashes(),
             "builtin:CryptoGetCiphers" => self.crypto_get_ciphers(),
+            "builtin:CryptoGetCipherInfo" => self.crypto_get_cipher_info(module, args),
+            "builtin:CryptoHash" => self.crypto_one_shot_hash(module, args),
             "builtin:CryptoConstants" => self.crypto_constants(args),
             "builtin:CryptoInvalidRandomInt" => self.crypto_invalid_random_int(args),
             "builtin:CryptoRandomBytes" => self.crypto_random_bytes(args),
@@ -10603,6 +9706,8 @@ impl InterpreterCore {
             | "builtin:CryptoObjectFinal"
             | "builtin:CryptoObjectGetAuthTag"
             | "builtin:CryptoObjectSetAuthTag"
+            | "builtin:CryptoObjectSetAAD"
+            | "builtin:CryptoObjectSetAutoPadding"
             | "builtin:CryptoObjectSign"
             | "builtin:CryptoObjectVerify"
             | "builtin:CryptoObjectEnd" => self.crypto_object_hostcall(cap, args, module),

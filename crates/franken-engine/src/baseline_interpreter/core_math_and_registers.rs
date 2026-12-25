@@ -6684,21 +6684,7 @@ impl InterpreterCore {
             CryptoObjectState::SignActive { input, .. }
             | CryptoObjectState::VerifyActive { input, .. }
             | CryptoObjectState::SignatureActive { input, .. } => input.capacity(),
-            CryptoObjectState::CipherActive {
-                key,
-                iv,
-                input,
-                auth_tag,
-                output_encoding,
-                output_remainder,
-                ..
-            } => key
-                .capacity()
-                .saturating_add(iv.capacity())
-                .saturating_add(input.capacity())
-                .saturating_add(auth_tag.as_ref().map_or(0, |tag| tag.capacity()))
-                .saturating_add(output_encoding.as_ref().map_or(0, String::capacity))
-                .saturating_add(output_remainder.capacity()),
+            CryptoObjectState::CipherActive { cipher, .. } => cipher.retained_bytes(),
             CryptoObjectState::CipherFinalized { auth_tag, .. } => {
                 auth_tag.as_ref().map_or(0, |tag| tag.capacity())
             }

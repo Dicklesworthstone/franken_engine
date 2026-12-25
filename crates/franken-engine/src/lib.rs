@@ -155,6 +155,7 @@ pub mod certified_rewrite_optimizer;
 pub mod change_point_detector;
 pub mod checkpoint;
 pub mod checkpoint_frontier;
+pub(crate) mod cipher_stream;
 #[cfg(feature = "governance-surfaces")]
 pub mod claim_atom_lattice;
 #[cfg(feature = "governance-surfaces")]

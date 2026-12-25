@@ -50,11 +50,6 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes::cipher::{
-    BlockDecryptMut, BlockEncryptMut, KeyIvInit, StreamCipher,
-    block_padding::{NoPadding, Pkcs7},
-};
-use aes_gcm::aead::{AeadInPlace, KeyInit as AeadKeyInit};
 use ed25519_dalek::{
     Signature as Ed25519Signature, Signer as Ed25519Signer, Verifier as Ed25519Verifier,
     VerifyingKey,
@@ -182,6 +177,7 @@ use crate::capability::{
 use crate::checkpoint::{
     CancellationToken, CheckpointAction, CheckpointGuard, DensityConfig, LoopSite,
 };
+use crate::cipher_stream::{CryptoCipherDirection, CryptoCipherMode};
 use crate::crypto_kdf_zeroized::StreamingDigest;
 use crate::deterministic_replay::{NondeterminismSource, NondeterminismTrace};
 use crate::engine_object_id::{EngineObjectId, ObjectDomain, SchemaId, derive_id};
@@ -1290,43 +1286,6 @@ impl CryptoHashAlgorithm {
     }
 }
 
-/// How AES is applied. The length of the key, which was checked when the
-/// cipher was made, selects AES-128, AES-192 or AES-256.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CryptoCipherMode {
-    Cbc,
-    Ctr,
-    Gcm,
-}
-
-/// The names OpenSSL has for the supported ciphers, in `getCiphers()` order,
-/// with their key length in bytes.
-const CRYPTO_CIPHERS: [(&str, CryptoCipherMode, usize); 15] = [
-    ("aes-128-cbc", CryptoCipherMode::Cbc, 16),
-    ("aes-128-ctr", CryptoCipherMode::Ctr, 16),
-    ("aes-128-gcm", CryptoCipherMode::Gcm, 16),
-    ("aes-192-cbc", CryptoCipherMode::Cbc, 24),
-    ("aes-192-ctr", CryptoCipherMode::Ctr, 24),
-    ("aes-192-gcm", CryptoCipherMode::Gcm, 24),
-    ("aes-256-cbc", CryptoCipherMode::Cbc, 32),
-    ("aes-256-ctr", CryptoCipherMode::Ctr, 32),
-    ("aes-256-gcm", CryptoCipherMode::Gcm, 32),
-    ("aes128", CryptoCipherMode::Cbc, 16),
-    ("aes192", CryptoCipherMode::Cbc, 24),
-    ("aes256", CryptoCipherMode::Cbc, 32),
-    ("id-aes128-gcm", CryptoCipherMode::Gcm, 16),
-    ("id-aes192-gcm", CryptoCipherMode::Gcm, 24),
-    ("id-aes256-gcm", CryptoCipherMode::Gcm, 32),
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CryptoCipherDirection {
-    Encrypt,
-    Decrypt,
-}
-
-type CryptoCipherOutput = (Zeroizing<Vec<u8>>, Option<Zeroizing<Vec<u8>>>);
-
 /// Authenticated state for JS-visible crypto objects. No guest-writable heap
 /// property participates in branding or lifecycle decisions: ObjectId
 /// membership in `InterpreterCore::crypto_objects` is the authority.
@@ -1358,19 +1317,10 @@ enum CryptoObjectState {
         lifecycle_label: Label,
     },
     CipherActive {
-        mode: CryptoCipherMode,
-        direction: CryptoCipherDirection,
-        key: Zeroizing<Vec<u8>>,
-        iv: Zeroizing<Vec<u8>>,
-        input: Zeroizing<Vec<u8>>,
-        auth_tag: Option<Zeroizing<Vec<u8>>>,
-        emitted: usize,
-        output_encoding: Option<String>,
-        output_remainder: Zeroizing<Vec<u8>>,
+        cipher: Box<crypto_ciphers::ActiveCipher>,
         lifecycle_label: Label,
     },
     CipherFinalized {
-        mode: CryptoCipherMode,
         direction: CryptoCipherDirection,
         auth_tag: Option<Zeroizing<Vec<u8>>>,
         lifecycle_label: Label,
@@ -1485,6 +1435,15 @@ impl CryptoObjectState {
         }
     }
 
+    /// `None` for anything but a cipher.
+    fn cipher_direction(&self) -> Option<CryptoCipherDirection> {
+        match self {
+            Self::CipherActive { cipher, .. } => Some(cipher.direction()),
+            Self::CipherFinalized { direction, .. } => Some(*direction),
+            _ => None,
+        }
+    }
+
     fn supports_lifecycle_capability(&self, capability: &str) -> bool {
         match self {
             Self::HashActive { .. } | Self::HashFinalized { .. } => matches!(
@@ -1521,18 +1480,18 @@ impl CryptoObjectState {
                             )
                     )
             }
-            Self::CipherActive {
-                mode, direction, ..
-            }
-            | Self::CipherFinalized {
-                mode, direction, ..
-            } => match capability {
-                "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectFinal" => true,
+            // A cipher of another mode than GCM has the methods for the tag
+            // too. They throw.
+            Self::CipherActive { .. } | Self::CipherFinalized { .. } => match capability {
+                "builtin:CryptoObjectUpdate"
+                | "builtin:CryptoObjectFinal"
+                | "builtin:CryptoObjectSetAAD"
+                | "builtin:CryptoObjectSetAutoPadding" => true,
                 "builtin:CryptoObjectGetAuthTag" => {
-                    *mode == CryptoCipherMode::Gcm && *direction == CryptoCipherDirection::Encrypt
+                    self.cipher_direction() == Some(CryptoCipherDirection::Encrypt)
                 }
                 "builtin:CryptoObjectSetAuthTag" => {
-                    *mode == CryptoCipherMode::Gcm && *direction == CryptoCipherDirection::Decrypt
+                    self.cipher_direction() == Some(CryptoCipherDirection::Decrypt)
                 }
                 _ => false,
             },
@@ -4678,6 +4637,9 @@ pub enum BuiltinFunctionKind {
     ErrorStackSetter,
     /// A method of V8's `CallSite`, named by `module_specifier`.
     CallSiteMethod,
+    /// Two more methods of a cipher. Append only.
+    CryptoSetAAD,
+    CryptoSetAutoPadding,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6695,6 +6657,8 @@ impl BuiltinFunction {
             BuiltinFunctionKind::CryptoCipherFinal => "final",
             BuiltinFunctionKind::CryptoGetAuthTag => "getAuthTag",
             BuiltinFunctionKind::CryptoSetAuthTag => "setAuthTag",
+            BuiltinFunctionKind::CryptoSetAAD => "setAAD",
+            BuiltinFunctionKind::CryptoSetAutoPadding => "setAutoPadding",
             BuiltinFunctionKind::CryptoObjectSign => "sign",
             BuiltinFunctionKind::CryptoObjectVerify => "verify",
             BuiltinFunctionKind::CryptoObjectEnd => "end",
@@ -7291,6 +7255,16 @@ impl BuiltinFunction {
             | K::Test262Done
             | K::ObjectProtoSetter => Some(1),
             K::PromiseCapabilityExecutor | K::RequireResolve => Some(2),
+            K::CryptoGetAuthTag => Some(0),
+            K::CryptoDigest | K::CryptoCopy | K::CryptoCipherFinal | K::CryptoSetAutoPadding => {
+                Some(1)
+            }
+            K::CryptoUpdate
+            | K::CryptoSetAAD
+            | K::CryptoSetAuthTag
+            | K::CryptoObjectSign
+            | K::CryptoSignFinal => Some(2),
+            K::CryptoCipherUpdate | K::CryptoObjectVerify | K::CryptoVerifyFinal => Some(3),
             K::IteratorNext
             | K::IteratorDispose
             | K::AsyncIteratorDispose
@@ -7351,6 +7325,17 @@ impl BuiltinFunction {
             )
         {
             return "";
+        }
+        // Node's `crypto` names these after how it makes them.
+        if self.kind == BuiltinFunctionKind::StaticHostcall {
+            match self.module_specifier.as_ref() {
+                "builtin:CryptoGetHashes"
+                | "builtin:CryptoGetCiphers"
+                | "builtin:CryptoTimingSafeEqual" => return "",
+                "builtin:CryptoSign" => return "signOneShot",
+                "builtin:CryptoVerify" => return "verifyOneShot",
+                _ => {}
+            }
         }
         match self.display_name() {
             "@@iterator" => "[Symbol.iterator]",
@@ -21827,6 +21812,7 @@ mod core_init_and_state;
 mod core_math_and_registers;
 mod core_objects_and_descriptors;
 mod core_streams_and_ifc;
+mod crypto_ciphers;
 mod crypto_keys;
 mod crypto_signatures;
 mod dense_elems;

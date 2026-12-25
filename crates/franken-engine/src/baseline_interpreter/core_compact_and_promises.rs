@@ -8294,32 +8294,22 @@ impl InterpreterCore {
                 CryptoObjectState::CipherActive { .. } | CryptoObjectState::CipherFinalized { .. },
                 "final",
             ) => BuiltinFunctionKind::CryptoCipherFinal,
-            (
-                CryptoObjectState::CipherActive {
-                    mode: CryptoCipherMode::Gcm,
-                    direction: CryptoCipherDirection::Encrypt,
-                    ..
-                }
-                | CryptoObjectState::CipherFinalized {
-                    mode: CryptoCipherMode::Gcm,
-                    direction: CryptoCipherDirection::Encrypt,
-                    ..
-                },
-                "getAuthTag",
-            ) => BuiltinFunctionKind::CryptoGetAuthTag,
-            (
-                CryptoObjectState::CipherActive {
-                    mode: CryptoCipherMode::Gcm,
-                    direction: CryptoCipherDirection::Decrypt,
-                    ..
-                }
-                | CryptoObjectState::CipherFinalized {
-                    mode: CryptoCipherMode::Gcm,
-                    direction: CryptoCipherDirection::Decrypt,
-                    ..
-                },
-                "setAuthTag",
-            ) => BuiltinFunctionKind::CryptoSetAuthTag,
+            (state, "getAuthTag")
+                if state.cipher_direction() == Some(CryptoCipherDirection::Encrypt) =>
+            {
+                BuiltinFunctionKind::CryptoGetAuthTag
+            }
+            (state, "setAuthTag")
+                if state.cipher_direction() == Some(CryptoCipherDirection::Decrypt) =>
+            {
+                BuiltinFunctionKind::CryptoSetAuthTag
+            }
+            (state, "setAAD") if state.cipher_direction().is_some() => {
+                BuiltinFunctionKind::CryptoSetAAD
+            }
+            (state, "setAutoPadding") if state.cipher_direction().is_some() => {
+                BuiltinFunctionKind::CryptoSetAutoPadding
+            }
             _ => return None,
         };
         let mut builtin = BuiltinFunction::new_kind(kind);

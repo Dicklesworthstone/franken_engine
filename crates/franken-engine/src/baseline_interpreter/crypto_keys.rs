@@ -514,7 +514,7 @@ fn jwk_bytes(value: &Value) -> Option<Zeroizing<Vec<u8>>> {
 /// Node's list of what an argument may be.
 const KEY_TYPES: &str = "of type string or an instance of ArrayBuffer, Buffer, TypedArray, \
                          DataView, KeyObject, or CryptoKey";
-const KEY_TEXT_TYPES: &str =
+pub(super) const KEY_TEXT_TYPES: &str =
     "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView";
 
 fn text(value: &Value) -> Option<&str> {
@@ -597,11 +597,20 @@ impl InterpreterCore {
             .map(CryptoObjectState::lifecycle_label)
     }
 
-    fn key_arg(&self, args: RegRange, index: u32) -> ResultOf<Value> {
+    pub(super) fn key_arg(&self, args: RegRange, index: u32) -> ResultOf<Value> {
         Ok(self.builtin_arg(args, index)?.unwrap_or(Value::Undefined))
     }
 
-    /// An error whose cause may have been read out of a labelled value.
+    /// The label of an error whose cause may have been read out of a labelled
+    /// value: `label` and that of all that was observed. The run has it from
+    /// here on.
+    pub(super) fn crypto_error_label(&mut self, label: &Label) -> ResultOf<Label> {
+        let label = label.join(&self.json_parse_context_label()?);
+        self.raise_run_label(&label)?;
+        Ok(label)
+    }
+
+    /// An error with the [`Self::crypto_error_label`].
     pub(super) fn key_error(
         &mut self,
         label: &Label,
@@ -609,14 +618,10 @@ impl InterpreterCore {
         code: &str,
         message: impl Into<String>,
     ) -> InterpreterError {
-        let label = match self.json_parse_context_label() {
-            Ok(context) => label.join(&context),
-            Err(error) => return error,
-        };
-        if let Err(error) = self.raise_run_label(&label) {
-            return error;
+        match self.crypto_error_label(label) {
+            Ok(label) => self.crypto_throw_node_error(name, code, message.into(), &label),
+            Err(error) => error,
         }
-        self.crypto_throw_node_error(name, code, message.into(), &label)
     }
 
     pub(super) fn key_type_error(
@@ -635,8 +640,76 @@ impl InterpreterCore {
         )
     }
 
+    /// `value` as a whole number from 0 to 2^32 - 1. `name` is that of an
+    /// argument, or `options.` and the name of an option.
+    pub(super) fn crypto_uint32_argument(
+        &mut self,
+        name: &str,
+        value: &Value,
+        label: &Label,
+    ) -> ResultOf<u32> {
+        let number = match value {
+            Value::Int(number) => *number as f64,
+            Value::Float(number) => number.inner(),
+            other => {
+                let kind = if name.contains('.') {
+                    "property"
+                } else {
+                    "argument"
+                };
+                let subject = format!("\"{name}\" {kind}");
+                return Err(self.key_type_error(label, &subject, "of type number", other));
+            }
+        };
+        if number.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&number) {
+            return Ok(number as u32);
+        }
+        // NaN and the infinities have no whole part either.
+        let wanted = if number.fract() == 0.0 {
+            ">= 0 && <= 4294967295"
+        } else {
+            "an integer"
+        };
+        let received = node_out_of_range_received(number);
+        Err(self.key_error(
+            label,
+            "RangeError",
+            "ERR_OUT_OF_RANGE",
+            format!(
+                "The value of \"{name}\" is out of range. It must be {wanted}. Received {received}"
+            ),
+        ))
+    }
+
+    /// The `options` argument, which must be an object that is not a list.
+    /// `None` for one that has no properties of its own here.
+    pub(super) fn crypto_options_object(
+        &mut self,
+        options: &Value,
+        label: &Label,
+    ) -> ResultOf<Option<ObjectId>> {
+        match options {
+            Value::Object(id)
+                if !self
+                    .heap
+                    .get(id.0 as usize)
+                    .is_some_and(|object| object.is_array) =>
+            {
+                Ok(Some(*id))
+            }
+            other
+                if matches!(other, Value::Object(_))
+                    || other.is_callable()
+                    || !other.is_object_like() =>
+            {
+                Err(self.key_type_error(label, "\"options\" argument", "of type object", other))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// `util.inspect(value)`, cut as in `ERR_INVALID_ARG_VALUE`.
-    fn inspected_argument(&mut self, value: &Value) -> ResultOf<String> {
+    pub(super) fn inspected_argument(&mut self, value: &Value) -> ResultOf<String> {
         let inspected = self.inspect_with_depth(None, value, 2)?;
         if inspected.chars().count() <= 128 {
             return Ok(inspected);
@@ -644,7 +717,7 @@ impl InterpreterCore {
         Ok(inspected.chars().take(128).chain("...".chars()).collect())
     }
 
-    fn key_property_error(
+    pub(super) fn key_property_error(
         &mut self,
         label: &Label,
         property: &str,
@@ -679,11 +752,11 @@ impl InterpreterCore {
         }
     }
 
-    fn is_text_or_bytes(&self, value: &Value) -> bool {
+    pub(super) fn is_text_or_bytes(&self, value: &Value) -> bool {
         matches!(value, Value::Str(_)) || self.crypto_binary_view_range(value, true).is_ok()
     }
 
-    fn key_bytes(
+    pub(super) fn key_bytes(
         &self,
         value: &Value,
         encoding: Option<&Value>,
@@ -703,7 +776,7 @@ impl InterpreterCore {
     }
 
     /// The bytes of a string or buffer that has passed `is_text_or_bytes`.
-    fn text_or_bytes(
+    pub(super) fn text_or_bytes(
         &mut self,
         value: &Value,
         encoding: &Value,
@@ -757,7 +830,7 @@ impl InterpreterCore {
 
     /// Run `read` with the labels of `args` and of the bytes that it reads
     /// through them counted for its result, and for nothing after it.
-    fn observe_arguments(
+    pub(super) fn observe_arguments(
         &mut self,
         receiver: Option<u32>,
         args: RegRange,
@@ -823,11 +896,13 @@ impl InterpreterCore {
         })
     }
 
-    /// The key handed to `createHmac` or a cipher: a string, a buffer or a
-    /// secret key object. Its label is part of the call's.
+    /// The key handed to `createHmac` or a cipher: a string, which is in
+    /// `encoding`, a buffer or a secret key object. Its label is part of the
+    /// call's.
     pub(super) fn crypto_symmetric_key_argument(
         &mut self,
         value: &Value,
+        encoding: &Value,
         label: &Label,
     ) -> ResultOf<Zeroizing<Vec<u8>>> {
         let state = match value {
@@ -843,7 +918,9 @@ impl InterpreterCore {
             }
             Some(CryptoObjectState::PublicKey { .. }) => "public",
             Some(CryptoObjectState::PrivateKey { .. }) => "private",
-            _ if self.is_text_or_bytes(value) => return self.key_bytes(value, None, label),
+            _ if self.is_text_or_bytes(value) => {
+                return self.text_or_bytes(value, encoding, label);
+            }
             _ => return Err(self.key_type_error(label, "\"key\" argument", KEY_TYPES, value)),
         };
         Err(self.key_kind_error(label, kind, "secret"))

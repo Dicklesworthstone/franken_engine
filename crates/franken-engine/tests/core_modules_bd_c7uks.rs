@@ -1,7 +1,7 @@
 //! `constants`, `dns`, `http2`, `v8`, `worker_threads`, `cluster` and `vm` as
 //! modules that a program can load (bd-c7uks), all of `module` (bd-9qapu), the classes
-//! of `http` (bd-m7mgf), those of `zlib` (bd-bogmv), and the globals that come
-//! with `worker_threads` (bd-zf91j). Packages such as `graceful-fs`, `koa`, `axios`,
+//! of `http` (bd-m7mgf), those of `zlib` (bd-bogmv), the ciphers of `crypto`
+//! (bd-vmf1q), and the globals that come with `worker_threads` (bd-zf91j). Packages such as `graceful-fs`, `koa`, `axios`,
 //! `pino`, `@babel/core` and `express` load them on their way and used to stop
 //! there.
 //!
@@ -115,6 +115,11 @@ fn dns_answers_addresses_and_checks_arguments_like_node() {
 #[test]
 fn http2_has_the_tables_and_settings_of_node() {
     matches_node("http2");
+}
+
+#[test]
+fn ciphers_and_one_shot_hashes_are_those_of_node() {
+    matches_node("ciphers");
 }
 
 #[test]

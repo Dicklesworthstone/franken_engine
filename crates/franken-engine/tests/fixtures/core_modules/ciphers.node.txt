@@ -1,0 +1,312 @@
+hash nope: Error undefined: Digest method nope is not supported
+update after final: Error undefined: Trying to add data in unsupported state
+final twice: Error ERR_CRYPTO_INVALID_STATE: Invalid state
+final twice, gcm: Error ERR_CRYPTO_INVALID_STATE: Invalid state
+update after final, gcm: Error undefined: Trying to add data in unsupported state
+bad decrypt: Error ERR_OSSL_BAD_DECRYPT: error:1C800064:Provider routines::bad decrypt {opensslErrorStack=["error:1C800064:Provider routines::bad decrypt"],library="Provider routines",reason="bad decrypt"}
+empty decrypt: Error ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH: error:1C80006B:Provider routines::wrong final block length {opensslErrorStack=["error:1C80006B:Provider routines::wrong final block length"],library="Provider routines",reason="wrong final block length"}
+short decrypt: Error ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH: error:1C80006B:Provider routines::wrong final block length {opensslErrorStack=["error:1C80006B:Provider routines::wrong final block length"],library="Provider routines",reason="wrong final block length"}
+gcm without tag: Error undefined: Unsupported state or unable to authenticate data
+gcm wrong tag: Error undefined: Unsupported state or unable to authenticate data
+gcm wrong tag, nothing else: Error undefined: Unsupported state or unable to authenticate data
+gcm final after failure: Error ERR_CRYPTO_INVALID_STATE: Invalid state
+getAuthTag before final: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation getAuthTag
+getAuthTag twice: true
+getAuthTag on decipher: undefined
+setAuthTag on cipher: undefined
+setAuthTag twice: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation setAuthTag
+setAuthTag after update: hello
+setAuthTag after final: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation setAuthTag
+setAuthTag of 0: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 0
+setAuthTag of 3: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 3
+setAuthTag of 4: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 4
+setAuthTag of 8: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 8
+setAuthTag of 11: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 11
+setAuthTag of 12: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 12
+setAuthTag of 13: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 13
+setAuthTag of 14: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 14
+setAuthTag of 15: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 15
+setAuthTag of 17: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 17
+setAuthTag of 32: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 32
+setAuthTag abcdefghijklmnop: object
+setAuthTag 5: TypeError ERR_INVALID_ARG_TYPE: The "buffer" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+setAuthTag null: TypeError ERR_INVALID_ARG_TYPE: The "buffer" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received null
+setAuthTag undefined: TypeError ERR_INVALID_ARG_TYPE: The "buffer" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received undefined
+setAuthTag [object Object]: TypeError ERR_INVALID_ARG_TYPE: The "buffer" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received an instance of Object
+setAuthTag text with encoding: object
+authTagLength 0: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 0
+authTagLength 3: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 3
+authTagLength 4: Buffer cdb977c2
+authTagLength 8: Buffer cdb977c214b6b963
+authTagLength 12: Buffer cdb977c214b6b963152520ac
+authTagLength 13: Buffer cdb977c214b6b963152520ac18
+authTagLength 15: Buffer cdb977c214b6b963152520ac18db77
+authTagLength 16: Buffer cdb977c214b6b963152520ac18db7784
+authTagLength 17: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 17
+authTagLength x: TypeError ERR_INVALID_ARG_VALUE: The property 'options.authTagLength' is invalid. Received 'x'
+authTagLength null: Buffer cdb977c214b6b963152520ac18db7784
+authTagLength -1: TypeError ERR_INVALID_ARG_VALUE: The property 'options.authTagLength' is invalid. Received -1
+authTagLength 1.5: TypeError ERR_INVALID_ARG_VALUE: The property 'options.authTagLength' is invalid. Received 1.5
+authTagLength on cbc: object
+short tag verifies: hello
+short tag, wrong: Error undefined: Unsupported state or unable to authenticate data
+setAAD after final: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation setAAD
+setAAD after empty update: object
+setAAD then empty update then setAAD: Buffer 647d3b86423e86f8fe309d37fa162464
+setAAD empty: Buffer bf1cc337181e1c21022e88a85dc22fd4
+setAAD long: Buffer 6be2c73b7056c4f70dfa359b0be5d600
+setAAD view: Buffer 86042fd74539c739b0777c50ad1693d9
+setAAD array buffer: Buffer 86042fd74539c739b0777c50ad1693d9
+setAAD with encoding: Buffer 0ebeae56022da574fed9e7c0e49a15c1
+setAAD option length: Buffer b7eefce6780c14364842c8ddd64437d8
+setAAD option length wrong: TypeError ERR_INVALID_ARG_VALUE: The property 'options.plaintextLength' is invalid. Received 'x'
+setAAD undefined: TypeError ERR_INVALID_ARG_TYPE: The "aadbuf" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received undefined
+setAAD null: TypeError ERR_INVALID_ARG_TYPE: The "aadbuf" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received null
+setAAD [object Object]: TypeError ERR_INVALID_ARG_TYPE: The "aadbuf" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received an instance of Object
+setAAD 1: TypeError ERR_INVALID_ARG_TYPE: The "aadbuf" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received an instance of Array
+setAAD true: TypeError ERR_INVALID_ARG_TYPE: The "aadbuf" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type boolean (true)
+setAAD on ctr: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation setAAD
+setAAD on decipher after update: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation setAAD
+setAutoPadding on ctr: true
+setAutoPadding on gcm: true
+setAutoPadding after update: Error ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH: error:1C80006B:Provider routines::wrong final block length {opensslErrorStack=["error:1C80006B:Provider routines::wrong final block length"],library="Provider routines",reason="wrong final block length"}
+setAutoPadding after update, whole: Buffer 07b9f822f532dc5fde60cff773c193d0
+setAutoPadding 0: 16
+setAutoPadding "": 16
+setAutoPadding "false": 32
+setAutoPadding null: 16
+setAutoPadding undefined: 16
+setAutoPadding 1: 32
+decipher without padding: Buffer 68656c6c6f0b0b0b0b0b0b0b0b0b0b0b
+decipher without padding, sizes: 16,16,16,0
+decipher padding changed late: 16,16
+cipher, no arguments: TypeError ERR_INVALID_ARG_TYPE: The "cipher" argument must be of type string. Received undefined
+decipher, no arguments: TypeError ERR_INVALID_ARG_TYPE: The "cipher" argument must be of type string. Received undefined
+cipher, algorithm 5: TypeError ERR_INVALID_ARG_TYPE: The "cipher" argument must be of type string. Received type number (5)
+decipher, algorithm 5: TypeError ERR_INVALID_ARG_TYPE: The "cipher" argument must be of type string. Received type number (5)
+cipher, unknown: Error ERR_CRYPTO_UNKNOWN_CIPHER: Unknown cipher
+decipher, unknown: Error ERR_CRYPTO_UNKNOWN_CIPHER: Unknown cipher
+cipher, short key: RangeError ERR_CRYPTO_INVALID_KEYLEN: Invalid key length
+decipher, short key: RangeError ERR_CRYPTO_INVALID_KEYLEN: Invalid key length
+cipher, short iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+decipher, short iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+cipher, no iv: TypeError ERR_INVALID_ARG_TYPE: The "iv" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received undefined
+decipher, no iv: TypeError ERR_INVALID_ARG_TYPE: The "iv" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received undefined
+cipher, null iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+decipher, null iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+cipher, key 5: TypeError ERR_INVALID_ARG_TYPE: The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey. Received type number (5)
+decipher, key 5: TypeError ERR_INVALID_ARG_TYPE: The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey. Received type number (5)
+cipher, iv 5: TypeError ERR_INVALID_ARG_TYPE: The "iv" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+decipher, iv 5: TypeError ERR_INVALID_ARG_TYPE: The "iv" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+cipher, empty gcm iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+decipher, empty gcm iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+cipher, gcm null iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+decipher, gcm null iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+cipher, ecb with iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+decipher, ecb with iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+cipher, ecb empty iv: object
+decipher, ecb empty iv: object
+cipher, ecb empty text iv: object
+decipher, ecb empty text iv: object
+cipher, upper case: object
+decipher, upper case: object
+cipher, text key: object
+decipher, text key: object
+ecb 16: 719269b32c2ac65fd26f606d805d93f0bb4933a5b9605e9a18172d18ace03e9e 01234567890123456789abcdef
+ecb 24: 58a637d3c2c7fa62d9ec4c381f6120776752b584444d4cde2f5974874c31684c 01234567890123456789abcdef
+ecb 32: 32c3f5e1e0b0f0181201d8bb41977556b23ece22f206e25f80be6b486525468c 01234567890123456789abcdef
+update 5: TypeError ERR_INVALID_ARG_TYPE: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)
+update null: TypeError ERR_INVALID_ARG_TYPE: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received null
+update undefined: TypeError ERR_INVALID_ARG_TYPE: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received undefined
+update [object Object]: TypeError ERR_INVALID_ARG_TYPE: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of Object
+update 1: TypeError ERR_INVALID_ARG_TYPE: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of Array
+update true: TypeError ERR_INVALID_ARG_TYPE: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type boolean (true)
+update with bad encoding: Buffer 
+update output encoding: B7n4IvUy3F/eYM/3c8GT|0JhUPfALcMs8BLuKVtWxjQ4=
+update hex to hex: 07b9f822f532dc5fde60cff773c193d0|98543df00b70cb3c04bb8a56d5b18d0e
+update view: Buffer c185eaa31e6691c5b5e53c3afaf7f7ed
+other output encoding later: TypeError ERR_INVALID_ARG_VALUE: The argument 'outputEncoding' cannot be changed from 'hex'. Received 'base64'
+utf8 split over updates: [][][][naïve €uro ][][][😀 text that is ][][][]long
+info aes-256-gcm: {"mode":"gcm","name":"id-aes256-gcm","nid":901,"keyLength":32,"blockSize":1,"ivLength":12}
+info AES-128-CBC: {"mode":"cbc","name":"aes-128-cbc","nid":419,"keyLength":16,"blockSize":16,"ivLength":16}
+info aes-192-ctr: {"mode":"ctr","name":"aes-192-ctr","nid":905,"keyLength":24,"blockSize":1,"ivLength":16}
+info aes-128-ecb: {"mode":"ecb","name":"aes-128-ecb","nid":418,"keyLength":16,"blockSize":16}
+info aes256: {"mode":"cbc","name":"aes-256-cbc","nid":427,"keyLength":32,"blockSize":16,"ivLength":16}
+info id-aes128-gcm: {"mode":"gcm","name":"id-aes128-gcm","nid":895,"keyLength":16,"blockSize":1,"ivLength":12}
+info nope: undefined
+info : undefined
+info 901: {"mode":"gcm","name":"id-aes256-gcm","nid":901,"keyLength":32,"blockSize":1,"ivLength":12}
+info 419: {"mode":"cbc","name":"aes-128-cbc","nid":419,"keyLength":16,"blockSize":16,"ivLength":16}
+info 1000000: undefined
+info key length: {"mode":"cbc","name":"aes-256-cbc","nid":427,"keyLength":32,"blockSize":16,"ivLength":16}undefined
+info iv length: {"mode":"gcm","name":"id-aes256-gcm","nid":901,"keyLength":32,"blockSize":1,"ivLength":16}undefined{"mode":"cbc","name":"aes-256-cbc","nid":427,"keyLength":32,"blockSize":16,"ivLength":16}
+info of undefined: TypeError ERR_INVALID_ARG_TYPE: The "nameOrNid" argument must be one of type string or number. Received undefined
+info of null: TypeError ERR_INVALID_ARG_TYPE: The "nameOrNid" argument must be one of type string or number. Received null
+info of [object Object]: TypeError ERR_INVALID_ARG_TYPE: The "nameOrNid" argument must be one of type string or number. Received an instance of Object
+info of true: TypeError ERR_INVALID_ARG_TYPE: The "nameOrNid" argument must be one of type string or number. Received type boolean (true)
+info options 5: TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received type number (5)
+info options null: TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received null
+info key length text: TypeError ERR_INVALID_ARG_TYPE: The "options.keyLength" property must be of type number. Received type string ('x')
+info iv length text: RangeError ERR_OUT_OF_RANGE: The value of "options.ivLength" is out of range. It must be an integer. Received 1.5
+hash md5: 900150983cd24fb0d6963f7d28e17f72
+hash sha1: a9993e364706816aba3e25717850c26c9cd0d89d
+hash sha224: 23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7
+hash sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+hash sha384: cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7
+hash sha512: ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+hash SHA256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+hash RSA-SHA256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+hash 5: TypeError ERR_INVALID_ARG_TYPE: The "algorithm" argument must be of type string. Received type number (5)
+hash undefined: TypeError ERR_INVALID_ARG_TYPE: The "algorithm" argument must be of type string. Received undefined
+hash to hex: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+hash to base64: "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+hash to base64url: "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"
+hash to latin1: "ºx\u0016¿\u0001ÏêAA@Þ]®\"#°\u0003a£\u0017z´\u0010ÿaò\u0000\u0015­"
+hash to buffer: Buffer ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+hash to HEX: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+hash to utf8: "�x\u0016��\u0001��AA@�]�\"#�\u0003a��\u0017z��\u0010�a�\u0000\u0015�"
+hash to nope: TypeError ERR_INVALID_ARG_VALUE: The argument 'outputEncoding' is invalid. Received 'nope'
+hash to 5: TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received type number (5)
+hash to null: TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received null
+hash to undefined: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+hash of [object Uint8Array]: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+hash of [object Uint16Array]: 7b11c1133330cd161071bf23a0c9b6ce5320a8f3a0f83620035a72be46df4104
+hash of [object DataView]: 709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c
+hash of [object ArrayBuffer]: TypeError ERR_INVALID_ARG_TYPE: The "input" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of ArrayBuffer
+hash of [object Number]: TypeError ERR_INVALID_ARG_TYPE: The "input" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)
+hash of [object Null]: TypeError ERR_INVALID_ARG_TYPE: The "input" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received null
+hash of [object Undefined]: TypeError ERR_INVALID_ARG_TYPE: The "input" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received undefined
+hash of [object Object]: TypeError ERR_INVALID_ARG_TYPE: The "input" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of Object
+hash options object: ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=
+aad both ways: body
+aad differs: Error undefined: Unsupported state or unable to authenticate data
+unknown cipher, bad key: Error ERR_CRYPTO_UNKNOWN_CIPHER: Unknown cipher
+unknown cipher, key 5: TypeError ERR_INVALID_ARG_TYPE: The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey. Received type number (5)
+key 5, iv 5: TypeError ERR_INVALID_ARG_TYPE: The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey. Received type number (5)
+short key, short iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+short key, no iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+short gcm key, empty iv: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+short gcm key, bad tag length: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 3
+empty iv, bad tag length: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+iv 5, tag length x: TypeError ERR_INVALID_ARG_TYPE: The "iv" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+unknown cipher, tag length x: TypeError ERR_INVALID_ARG_VALUE: The property 'options.authTagLength' is invalid. Received 'x'
+cbc, tag length x: TypeError ERR_INVALID_ARG_VALUE: The property 'options.authTagLength' is invalid. Received 'x'
+order of option reads: encoding,authTagLength
+option getter throws: Error undefined: mine
+options 5: object
+options null: object
+options text: object
+key encoding: Buffer 808b387d3d541e036b3292c648292039
+key encoding 5: TypeError ERR_INVALID_ARG_TYPE: The "options.encoding" property must be of type string. Received type number (5)
+key encoding nope: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+gcm iv of 1: Buffer 8b481d2452b06ec2df719a8e8e879876
+gcm iv of 8: Buffer 609215ef0fd924e3a7f4204938b2ae4f
+gcm iv of 128: Buffer 522eaf2a1241dfdfeba186a4dff6cb45
+gcm iv of 129: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+gcm iv of 200: TypeError ERR_CRYPTO_INVALID_IV: Invalid initialization vector
+key object: Buffer 808b387d3d541e036b3292c648292039
+array buffer key and iv: Buffer 808b387d3d541e036b3292c648292039
+update to buffer: Buffer 07b9f822f532dc5fde60cff773c193d0 | 99219867d2c25185cc6666b47e148103
+final to buffer: Buffer 808b387d3d541e036b3292c648292039
+update to : Buffer 07b9f822f532dc5fde60cff773c193d0 | 99219867d2c25185cc6666b47e148103
+final to : Buffer 808b387d3d541e036b3292c648292039
+update to null: Buffer 07b9f822f532dc5fde60cff773c193d0 | 99219867d2c25185cc6666b47e148103
+final to null: Buffer 808b387d3d541e036b3292c648292039
+update to 0: Buffer 07b9f822f532dc5fde60cff773c193d0 | 99219867d2c25185cc6666b47e148103
+final to 0: Buffer 808b387d3d541e036b3292c648292039
+update to false: Buffer 07b9f822f532dc5fde60cff773c193d0 | 99219867d2c25185cc6666b47e148103
+final to false: Buffer 808b387d3d541e036b3292c648292039
+update to 5: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: 5
+final to 5: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: 5
+update to [object Object]: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: {}
+final to [object Object]: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: {}
+update to nope: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+final to nope: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+update to utf-8: string "\u0007��\"�2�_�`��s��" | 99219867d2c25185cc6666b47e148103
+final to utf-8: string "��8}=T\u001e\u0003k2��H) 9"
+update to UTF8: string "\u0007��\"�2�_�`��s��" | 99219867d2c25185cc6666b47e148103
+final to UTF8: string "��8}=T\u001e\u0003k2��H) 9"
+update to ucs2: string "뤇⋸㋵応惞셳킓" | 99219867d2c25185cc6666b47e148103
+final to ucs2: string "讀紸吽̞㉫욒⥈㤠"
+update to binary: string "\u0007¹ø\"õ2Ü_Þ`Ï÷sÁÐ" | 99219867d2c25185cc6666b47e148103
+final to binary: string "8}=T\u001e\u0003k2ÆH) 9"
+update to ascii: string "\u00079x\"u2\\_^`OwsA\u0013P" | 99219867d2c25185cc6666b47e148103
+final to ascii: string "\u0000\u000b8}=T\u001e\u0003k2\u0012FH) 9"
+update to base64url: string "B7n4IvUy3F_eYM_3c8GT" | 99219867d2c25185cc6666b47e148103
+final to base64url: string "gIs4fT1UHgNrMpLGSCkgOQ"
+update to Hex: string "07b9f822f532dc5fde60cff773c193d0" | 99219867d2c25185cc6666b47e148103
+final to Hex: string "808b387d3d541e036b3292c648292039"
+bad output encoding consumes the text: Buffer 4519fbd60214994e7f0d1d6a01069cd6
+bad output encoding after hex: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+5 after hex: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: 5
+utf8 after utf-8: string
+binary after latin1: string
+buffer after hex: Buffer 9f8ccd8d4f7cf41cb7212020f4784482
+changed encoding ends the cipher: Error ERR_CRYPTO_INVALID_STATE: Invalid state
+changed encoding consumes the text: 9b
+base64 rest: |Ztub||Rg==
+base64 rest, dropped: |0
+ucs2 rest: "a","\ud83d","\ude00b"""
+utf8 rest at the end: ["a","�"]
+hex of odd length: TypeError ERR_INVALID_ARG_VALUE: The argument 'encoding' is invalid for data of length 3. Received 'hex'
+hex with a bad digit: Buffer 07
+HEX: Buffer 07b9
+input encoding 5: Buffer 66db
+input encoding buffer: Buffer 66db
+input base64: Buffer 07b9f8
+update of ArrayBuffer: TypeError ERR_INVALID_ARG_TYPE: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of ArrayBuffer
+update after final, wrong kind: TypeError ERR_INVALID_ARG_TYPE: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)
+lone surrogate: Buffer e80645
+setAAD bad encoding: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+setAAD encoding 5: TypeError ERR_INVALID_ARG_TYPE: The "options.encoding" property must be of type string. Received type number (5)
+setAAD encoding 5 of bytes: TypeError ERR_INVALID_ARG_TYPE: The "options.encoding" property must be of type string. Received type number (5)
+setAAD wrong kind after final: TypeError ERR_INVALID_ARG_TYPE: The "aadbuf" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+setAAD length on wrong kind: TypeError ERR_INVALID_ARG_VALUE: The property 'options.plaintextLength' is invalid. Received -1
+setAAD options 5: object
+setAAD encoding buffer: object
+setAAD after setAuthTag: Buffer 
+setAuthTag bad encoding: TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+setAuthTag ArrayBuffer: object
+setAuthTag twice, wrong length: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation setAuthTag
+setAuthTag on cbc: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation setAuthTag
+getAuthTag on cbc: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation getAuthTag
+decipher option, other length: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 16
+decipher tag length 3: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 3
+decipher tag length 17: TypeError ERR_CRYPTO_INVALID_AUTH_TAG: Invalid authentication tag length: 17
+final failed, then update: Error undefined: Trying to add data in unsupported state
+setAutoPadding after failure: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation setAutoPadding
+setAutoPadding no argument: Buffer 
+tag after failed final: Error ERR_CRYPTO_INVALID_STATE: Invalid state for operation getAuthTag
+stack array: true 1 opensslErrorStack,library,reason,code stack,message,opensslErrorStack,library,reason,code
+methods: update3,final1,setAutoPadding1,setAAD2,getAuthTag0 setAuthTag2
+functions: createCipheriv4,createDecipheriv4,getCipherInfo1,hash3,0
+info of alias aes128: {"mode":"cbc","name":"aes-128-cbc","nid":419,"keyLength":16,"blockSize":16,"ivLength":16}
+info of AES256: {"mode":"cbc","name":"aes-256-cbc","nid":427,"keyLength":32,"blockSize":16,"ivLength":16}
+info of -1: undefined
+info of 1.5: undefined
+info of 901.5: undefined
+info of NaN: undefined
+info ivLength 0 of ecb: {"mode":"ecb","name":"aes-128-ecb","nid":418,"keyLength":16,"blockSize":16}
+info ivLength 5 of ecb: undefined
+info ivLength 0 of gcm: {"mode":"gcm","name":"id-aes128-gcm","nid":895,"keyLength":16,"blockSize":1}
+info ivLength 129 of gcm: {"mode":"gcm","name":"id-aes128-gcm","nid":895,"keyLength":16,"blockSize":1,"ivLength":129}
+info both: {"mode":"gcm","name":"id-aes128-gcm","nid":895,"keyLength":16,"blockSize":1,"ivLength":16}
+info keyLength -1: RangeError ERR_OUT_OF_RANGE: The value of "options.keyLength" is out of range. It must be >= 0 && <= 4294967295. Received -1
+info keyLength 2**31: undefined
+info keyLength undefined: {"mode":"gcm","name":"id-aes128-gcm","nid":895,"keyLength":16,"blockSize":1,"ivLength":12}
+info keyLength null: TypeError ERR_INVALID_ARG_TYPE: The "options.keyLength" property must be of type number. Received null
+info options array: TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received an instance of Array
+info options function: TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received function 
+info prototype: false
+ciphers known: aes-128-cbc,aes-128-ctr,aes-128-ecb,aes-128-gcm,aes-192-cbc,aes-192-ctr,aes-192-ecb,aes-192-gcm,aes-256-cbc,aes-256-ctr,aes-256-ecb,aes-256-gcm,aes128,aes192,aes256,id-aes128-gcm,id-aes192-gcm,id-aes256-gcm
+hash with nothing: TypeError ERR_INVALID_ARG_TYPE: The "algorithm" argument must be of type string. Received undefined
+hash options 5: TypeError ERR_INVALID_ARG_TYPE: The "outputEncoding" argument must be of type string. Received type number (5)
+hash options nope: TypeError ERR_INVALID_ARG_VALUE: The argument 'outputEncoding' is invalid. Received 'nope'
+hash options empty: ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb
+hash options length same: ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb
+hash options length other: Error undefined: Output length 16 is invalid for sha256, which does not support XOF
+hash options length x: TypeError ERR_INVALID_ARG_TYPE: The "outputLength" argument must be of type number. Received type string ('x')
+hash array option: TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received an instance of Array
+hash of lone surrogate: 83d544ccc223c057d2bf80d3f2a32982c32c3c0db8e2674820da5064783fb097
+hash wrong both: TypeError ERR_INVALID_ARG_TYPE: The "input" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)
+hash unknown, bad encoding: TypeError ERR_INVALID_ARG_VALUE: The argument 'outputEncoding' is invalid. Received 'nope'

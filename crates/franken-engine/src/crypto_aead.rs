@@ -180,6 +180,110 @@ impl GcmState {
     }
 }
 
+/// Where GCM begins for `key` and `iv`: the hash that its tag is made of, and
+/// the counter block that masks the tag. The text uses the blocks after it.
+pub(crate) fn gcm_start(
+    key: &[u8],
+    iv: &[u8],
+) -> Result<(GcmHash, Zeroizing<[u8; 16]>), AesGcmError> {
+    validate_lengths(key.len(), iv.len(), 0, 0, 16)?;
+    let state = GcmState::new(key, iv)?;
+    let hash = GcmHash {
+        key: state.hash_key,
+        value: Zeroizing::new([0; 16]),
+        partial: Zeroizing::new([0; 16]),
+        partial_bytes: 0,
+        data_bytes: 0,
+        text_bytes: 0,
+    };
+    Ok((hash, state.initial_counter))
+}
+
+/// GHASH over associated data and then a ciphertext, each given in parts.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct GcmHash {
+    key: Zeroizing<[u8; 16]>,
+    value: Zeroizing<[u8; 16]>,
+    partial: Zeroizing<[u8; 16]>,
+    partial_bytes: usize,
+    data_bytes: u64,
+    text_bytes: u64,
+}
+
+impl GcmHash {
+    /// More of the data that is authenticated only. All of it comes before
+    /// the text.
+    pub(crate) fn associated_data(&mut self, data: &[u8]) {
+        debug_assert_eq!(self.text_bytes, 0);
+        self.data_bytes = self.data_bytes.saturating_add(data.len() as u64);
+        self.absorb(data);
+    }
+
+    /// More of the ciphertext.
+    pub(crate) fn text(&mut self, text: &[u8]) {
+        if self.text_bytes == 0 && !text.is_empty() {
+            self.fill_block();
+        }
+        self.text_bytes = self.text_bytes.saturating_add(text.len() as u64);
+        self.absorb(text);
+    }
+
+    /// The hash of all that was given and of its two lengths.
+    pub(crate) fn finish(&self) -> Zeroizing<[u8; 16]> {
+        let mut hash = self.clone();
+        hash.fill_block();
+        let mut lengths = [0; 16];
+        lengths[..8].copy_from_slice(&hash.data_bytes.saturating_mul(8).to_be_bytes());
+        lengths[8..].copy_from_slice(&hash.text_bytes.saturating_mul(8).to_be_bytes());
+        hash.blocks(&lengths);
+        hash.value.clone()
+    }
+
+    fn absorb(&mut self, mut bytes: &[u8]) {
+        if self.partial_bytes > 0 {
+            let taken = bytes.len().min(16 - self.partial_bytes);
+            self.partial[self.partial_bytes..][..taken].copy_from_slice(&bytes[..taken]);
+            self.partial_bytes += taken;
+            bytes = &bytes[taken..];
+            if self.partial_bytes < 16 {
+                return;
+            }
+            self.fill_block();
+        }
+        let (whole, rest) = bytes.split_at(bytes.len() - bytes.len() % 16);
+        self.blocks(whole);
+        self.partial[..rest.len()].copy_from_slice(rest);
+        self.partial_bytes = rest.len();
+    }
+
+    /// End an unfinished block with zeros.
+    fn fill_block(&mut self) {
+        if self.partial_bytes > 0 {
+            self.partial[self.partial_bytes..].fill(0);
+            let block = self.partial.clone();
+            self.partial_bytes = 0;
+            self.blocks(&block[..]);
+        }
+    }
+
+    /// GHASH goes on from a value when that is added to the next block.
+    fn blocks(&mut self, blocks: &[u8]) {
+        let Some((first, rest)) = blocks.split_first_chunk::<16>() else {
+            return;
+        };
+        let mut first = Zeroizing::new(*first);
+        for (byte, before) in first.iter_mut().zip(self.value.iter()) {
+            *byte ^= before;
+        }
+        let mut hash = GHash::new(universal_hash::Key::<GHash>::from_slice(&self.key[..]));
+        hash.update_padded(&first[..]);
+        hash.update_padded(rest);
+        let mut value = hash.finalize();
+        self.value.copy_from_slice(&value);
+        value.as_mut_slice().zeroize();
+    }
+}
+
 fn increment_counter(counter: &mut [u8; 16]) {
     let low = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]);
     // inc32 wraps only the low word. The input bound admits fewer than a full

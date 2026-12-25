@@ -21169,6 +21169,8 @@ impl InterpreterCore {
             BuiltinFunctionKind::CryptoCipherFinal => "builtin:CryptoObjectFinal",
             BuiltinFunctionKind::CryptoGetAuthTag => "builtin:CryptoObjectGetAuthTag",
             BuiltinFunctionKind::CryptoSetAuthTag => "builtin:CryptoObjectSetAuthTag",
+            BuiltinFunctionKind::CryptoSetAAD => "builtin:CryptoObjectSetAAD",
+            BuiltinFunctionKind::CryptoSetAutoPadding => "builtin:CryptoObjectSetAutoPadding",
             BuiltinFunctionKind::CryptoObjectSign => "builtin:CryptoObjectSign",
             BuiltinFunctionKind::CryptoObjectVerify => "builtin:CryptoObjectVerify",
             BuiltinFunctionKind::CryptoObjectEnd => "builtin:CryptoObjectEnd",

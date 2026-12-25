@@ -1436,7 +1436,7 @@ pub(super) fn is_require_crypto_module_initializer(
 /// Supported native crypto exports, shared by lowering and runtime providers.
 /// Randomness still requires RandomRead at the invocation boundary; loading
 /// the crypto module supplies no entropy or additional authority.
-pub(crate) const CRYPTO_METHOD_NAMES: [&str; 26] = [
+pub(crate) const CRYPTO_METHOD_NAMES: [&str; 28] = [
     "createHash",
     "createHmac",
     "createSign",
@@ -1455,6 +1455,8 @@ pub(crate) const CRYPTO_METHOD_NAMES: [&str; 26] = [
     "createDecipheriv",
     "getHashes",
     "getCiphers",
+    "getCipherInfo",
+    "hash",
     "generateKeyPairSync",
     "sign",
     "verify",
@@ -1488,6 +1490,8 @@ pub(crate) fn crypto_method_capability(method: &str) -> Option<&'static str> {
         "createDecipheriv" => Some("builtin:CryptoCreateDecipheriv"),
         "getHashes" => Some("builtin:CryptoGetHashes"),
         "getCiphers" => Some("builtin:CryptoGetCiphers"),
+        "getCipherInfo" => Some("builtin:CryptoGetCipherInfo"),
+        "hash" => Some("builtin:CryptoHash"),
         // bd-53l89 slice 1: ed25519 generation lowers to the typed
         // RandomRead-authority hostcall; P-256 arrives with the ECDSA slice.
         "generateKeyPairSync" => Some("builtin:CryptoGenerateKeyPairSync"),
@@ -1502,6 +1506,16 @@ pub(crate) fn crypto_method_capability(method: &str) -> Option<&'static str> {
         "randomFill" => Some("builtin:CryptoRandomFill"),
         _ => None,
     }
+}
+
+/// The methods of what `createCipheriv` and `createDecipheriv` return.
+pub(super) fn is_cipher_method(method: &str) -> bool {
+    matches!(method, "update" | "final") || is_cipher_setter(method) || method == "getAuthTag"
+}
+
+/// Those that return the cipher itself.
+pub(super) fn is_cipher_setter(method: &str) -> bool {
+    matches!(method, "setAuthTag" | "setAAD" | "setAutoPadding")
 }
 
 /// A literal `randomInt` range that is already invalid must throw before drawing
@@ -1593,6 +1607,8 @@ pub(super) fn crypto_object_method_capability(method: &str) -> Option<&'static s
         "final" => Some("builtin:CryptoObjectFinal"),
         "getAuthTag" => Some("builtin:CryptoObjectGetAuthTag"),
         "setAuthTag" => Some("builtin:CryptoObjectSetAuthTag"),
+        "setAAD" => Some("builtin:CryptoObjectSetAAD"),
+        "setAutoPadding" => Some("builtin:CryptoObjectSetAutoPadding"),
         "sign" => Some("builtin:CryptoObjectSign"),
         "verify" => Some("builtin:CryptoObjectVerify"),
         "end" => Some("builtin:CryptoObjectEnd"),
@@ -1717,9 +1733,7 @@ pub(super) fn crypto_object_builtin_call_capability(
         {
             Some(capability)
         }
-        LoweringOnlyModuleAliasSurface::CryptoCipherObject
-            if matches!(method, "update" | "final" | "getAuthTag" | "setAuthTag") =>
-        {
+        LoweringOnlyModuleAliasSurface::CryptoCipherObject if is_cipher_method(method) => {
             Some(capability)
         }
         LoweringOnlyModuleAliasSurface::CryptoSignObject
@@ -1777,9 +1791,7 @@ pub(super) fn is_crypto_object_alias_usage(
             LoweringOnlyModuleAliasSurface::CryptoHmacObject => {
                 matches!(method, "update" | "digest")
             }
-            LoweringOnlyModuleAliasSurface::CryptoCipherObject => {
-                matches!(method, "update" | "final" | "getAuthTag" | "setAuthTag")
-            }
+            LoweringOnlyModuleAliasSurface::CryptoCipherObject => is_cipher_method(method),
             LoweringOnlyModuleAliasSurface::CryptoSignObject => {
                 matches!(method, "update" | "end" | "sign")
             }
@@ -1810,7 +1822,7 @@ pub(super) fn is_discarded_crypto_identity_call(
                 matches!(method, "update" | "copy")
             }
             LoweringOnlyModuleAliasSurface::CryptoHmacObject => method == "update",
-            LoweringOnlyModuleAliasSurface::CryptoCipherObject => method == "setAuthTag",
+            LoweringOnlyModuleAliasSurface::CryptoCipherObject => is_cipher_setter(method),
             LoweringOnlyModuleAliasSurface::CryptoSignObject
             | LoweringOnlyModuleAliasSurface::CryptoVerifyObject => {
                 matches!(method, "update" | "end")
@@ -10510,6 +10522,8 @@ pub(super) fn crypto_flow_kind_supports_capability(
                 | "builtin:CryptoObjectFinal"
                 | "builtin:CryptoObjectGetAuthTag"
                 | "builtin:CryptoObjectSetAuthTag"
+                | "builtin:CryptoObjectSetAAD"
+                | "builtin:CryptoObjectSetAutoPadding"
         ),
         CryptoFlowObjectKind::Sign => matches!(
             capability,
@@ -11983,6 +11997,8 @@ pub(super) fn hostcall_exception_is_operand_derived(
             | "builtin:CryptoCreateDecipheriv"
             | "builtin:CryptoGetHashes"
             | "builtin:CryptoGetCiphers"
+            | "builtin:CryptoGetCipherInfo"
+            | "builtin:CryptoHash"
             | "builtin:CryptoConstants"
             | "builtin:ZlibConstants"
             | "builtin:OsConstants"
@@ -11993,6 +12009,8 @@ pub(super) fn hostcall_exception_is_operand_derived(
             | "builtin:CryptoObjectFinal"
             | "builtin:CryptoObjectGetAuthTag"
             | "builtin:CryptoObjectSetAuthTag"
+            | "builtin:CryptoObjectSetAAD"
+            | "builtin:CryptoObjectSetAutoPadding"
             | "builtin:CryptoObjectSign"
             | "builtin:CryptoObjectVerify"
             | "builtin:CryptoObjectEnd"
@@ -12490,6 +12508,8 @@ fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
                 | "builtin:CryptoCreatePublicKey"
                 | "builtin:CryptoGetHashes"
                 | "builtin:CryptoGetCiphers"
+                | "builtin:CryptoGetCipherInfo"
+                | "builtin:CryptoHash"
                 | "builtin:CryptoConstants"
                 | "builtin:CryptoRandomUUID"
                 | "builtin:CryptoRandomBytes"
@@ -14796,6 +14816,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         | "builtin:CryptoObjectFinal"
                         | "builtin:CryptoObjectGetAuthTag"
                         | "builtin:CryptoObjectSetAuthTag"
+                        | "builtin:CryptoObjectSetAAD"
+                        | "builtin:CryptoObjectSetAutoPadding"
                         | "builtin:CryptoObjectSign"
                         | "builtin:CryptoObjectVerify"
                         | "builtin:CryptoObjectEnd"
@@ -14951,7 +14973,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                                     }
                                 };
                             }
-                            "builtin:CryptoObjectSetAuthTag" => {
+                            "builtin:CryptoObjectSetAuthTag"
+                            | "builtin:CryptoObjectSetAAD"
+                            | "builtin:CryptoObjectSetAutoPadding" => {
                                 crypto_flow_states.insert(
                                     origin,
                                     CryptoFlowObjectState {
@@ -15020,10 +15044,21 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 if hostcall_is_operand_derived
                     && matches!(
                         capability.as_str(),
-                        "builtin:CryptoGetHashes" | "builtin:CryptoGetCiphers"
+                        "builtin:CryptoGetHashes"
+                            | "builtin:CryptoGetCiphers"
+                            | "builtin:CryptoGetCipherInfo"
                     )
                 {
                     result_shape = FlowValueShape::ClosedResult;
+                }
+                // `crypto.hash(algorithm, data)` returns text, and with a third
+                // argument text or a Buffer.
+                if hostcall_is_operand_derived && capability == "builtin:CryptoHash" {
+                    result_shape = if inputs.len() <= 2 {
+                        FlowValueShape::Primitive
+                    } else {
+                        FlowValueShape::ClosedResult
+                    };
                 }
                 if hostcall_is_operand_derived
                     && matches!(

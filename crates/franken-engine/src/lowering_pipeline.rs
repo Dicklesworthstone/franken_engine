@@ -19829,7 +19829,7 @@ fn try_lower_postfix_chain_to_ir1(
                             matches!(method, "update" | "digest")
                         }
                         LoweringOnlyModuleAliasSurface::CryptoCipherObject => {
-                            matches!(method, "update" | "final" | "getAuthTag" | "setAuthTag")
+                            is_cipher_method(method)
                         }
                         LoweringOnlyModuleAliasSurface::CryptoSignObject => {
                             matches!(method, "update" | "end" | "sign")

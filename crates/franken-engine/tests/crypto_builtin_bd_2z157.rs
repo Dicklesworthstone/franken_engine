@@ -2257,11 +2257,14 @@ fn a_program_can_use_random_bytes_without_showing_them() {
                 "ERR_INVALID_ARG_TYPE The \"callback\" argument must be of type function. Received type string ('x')",
             ),
         ),
+        // These are Node 26's lengths. Before it `getCipherInfo` has 2, and in
+        // Node 22 `hash` has 2; this engine does not tell them apart yet
+        // (bd-ltxwg).
         (
             "console.log(Object.keys(crypto).filter((k) => typeof crypto[k] === 'function') \
              .map((k) => k + crypto[k].length).sort().join());",
             0,
-            "KeyObject2,createCipheriv4,createDecipheriv4,createHash2,createHmac3,createPrivateKey1,createPublicKey1,createSecretKey2,createSign2,createVerify2,generateKeyPairSync2,getCiphers0,getHashes0,getRandomValues1,hkdf6,hkdfSync5,pbkdf26,pbkdf2Sync5,randomBytes2,randomFill4,randomFillSync1,randomInt3,randomUUID1,scrypt4,scryptSync3,sign4,timingSafeEqual0,verify5",
+            "KeyObject2,createCipheriv4,createDecipheriv4,createHash2,createHmac3,createPrivateKey1,createPublicKey1,createSecretKey2,createSign2,createVerify2,generateKeyPairSync2,getCipherInfo1,getCiphers0,getHashes0,getRandomValues1,hash3,hkdf6,hkdfSync5,pbkdf26,pbkdf2Sync5,randomBytes2,randomFill4,randomFillSync1,randomInt3,randomUUID1,scrypt4,scryptSync3,sign4,timingSafeEqual0,verify5",
         ),
     ] {
         let source = format!("const crypto = require('crypto'); {source}");

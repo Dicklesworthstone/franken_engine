@@ -1,4 +1,5 @@
 use super::*;
+use crate::cipher_stream::{CipherError, CipherStream};
 use crate::ir_contract::{
     CapabilityTag, Ir3FunctionDesc, IrHeader, IrLevel, IrSchemaVersion, RegRange,
 };
@@ -5694,6 +5695,41 @@ fn crypto_lifecycle_error_materialization_refusal_is_atomic_bd_2z157() {
     assert_eq!(core.instructions_executed, instructions_before);
 }
 
+/// What a cipher call needs whatever the length of its text: the state after
+/// it and the bookkeeping of its output.
+fn crypto_call_bytes() -> u64 {
+    std::mem::size_of::<crypto_ciphers::ActiveCipher>() as u64
+        + 2 * MEMORY_ESTIMATE_STRING_BASE_BYTES
+        + CRYPTO_OUTPUT_PUBLICATION_METADATA_BYTES
+}
+
+/// Give `call` a little more memory each time until it has enough, and return
+/// how much that is. Before that it must refuse the call without a trace.
+fn crypto_smallest_headroom(
+    core: &mut InterpreterCore,
+    object: ObjectId,
+    mut call: impl FnMut(&mut InterpreterCore) -> Result<Value, InterpreterError>,
+) -> u64 {
+    let state_before = core.crypto_objects[&object].clone();
+    let heap_len_before = core.heap.len();
+    let memory_before = core.estimated_memory_bytes();
+    let instructions_before = core.instructions_executed;
+    for headroom in (0..).step_by(32) {
+        core.config.max_total_memory_bytes = memory_before + headroom;
+        let outcome = call(core);
+        if !matches!(outcome, Err(InterpreterError::MemoryBudgetExceeded { .. })) {
+            outcome.expect("a call with enough memory");
+            assert_ne!(core.crypto_objects[&object], state_before);
+            return headroom;
+        }
+        assert_eq!(core.crypto_objects[&object], state_before);
+        assert_eq!(core.heap.len(), heap_len_before);
+        assert_eq!(core.estimated_memory_bytes(), memory_before);
+        assert_eq!(core.instructions_executed, instructions_before);
+    }
+    unreachable!("the headroom grows until the call succeeds")
+}
+
 #[test]
 fn crypto_cipher_update_preflights_full_output_pipeline_bd_2z157() {
     let mut core = quickjs_test_core();
@@ -5709,6 +5745,7 @@ fn crypto_cipher_update_preflights_full_output_pipeline_bd_2z157() {
     core.write_reg(2, Value::Object(iv)).expect("seed CTR IV");
     let Value::Object(cipher) = core
         .crypto_create_cipher(
+            None,
             RegRange { start: 0, count: 3 },
             CryptoCipherDirection::Encrypt,
         )
@@ -5730,61 +5767,25 @@ fn crypto_cipher_update_preflights_full_output_pipeline_bd_2z157() {
     let update = core
         .crypto_test_method(cipher, "update")
         .expect("authenticated cipher update method");
-    let state = &core.crypto_objects[&cipher];
-    let CryptoObjectState::CipherActive {
-        key,
-        iv,
-        input,
-        auth_tag,
-        output_remainder,
-        lifecycle_label,
-        ..
-    } = state
-    else {
-        panic!("cipher must remain active")
-    };
-    let retained_state_bytes = InterpreterCore::estimate_crypto_object_state_bytes(state);
-    let next_input_bytes = u64::try_from(input.len() + 1024).expect("bounded test input");
-    let label_bytes = InterpreterCore::estimate_label_bytes(lifecycle_label);
-    let candidate_state_bytes = CRYPTO_STATE_BASE_BYTES
-        .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
-        .saturating_add(u64::try_from(key.capacity()).expect("bounded key"))
-        .saturating_add(u64::try_from(iv.capacity()).expect("bounded IV"))
-        .saturating_add(next_input_bytes)
-        .saturating_add(
-            auth_tag
-                .as_ref()
-                .map_or(0, |tag| u64::try_from(tag.capacity()).unwrap_or(u64::MAX)),
-        )
-        .saturating_add(u64::try_from(output_remainder.capacity()).expect("bounded remainder"))
-        .saturating_add(label_bytes);
-    let aggregate_peak = retained_state_bytes
-        .saturating_add(1024)
-        .saturating_add(candidate_state_bytes)
-        .saturating_add(InterpreterCore::crypto_output_pipeline_peak_bytes(
-            next_input_bytes,
-            next_input_bytes,
-            0,
-        ))
-        .saturating_add(label_bytes.saturating_mul(3));
-    let state_before = state.clone();
-    let heap_len_before = core.heap.len();
-    let memory_before = core.estimated_memory_bytes();
-    let instructions_before = core.instructions_executed;
-    core.config.max_total_memory_bytes = memory_before.saturating_add(aggregate_peak - 1);
-
-    assert!(matches!(
+    let headroom = crypto_smallest_headroom(&mut core, cipher, |core| {
         core.crypto_cipher_update(
             Some(Value::Object(cipher)),
             &update,
             RegRange { start: 0, count: 3 },
-        ),
-        Err(InterpreterError::MemoryBudgetExceeded { .. })
-    ));
-    assert_eq!(core.crypto_objects[&cipher], state_before);
-    assert_eq!(core.heap.len(), heap_len_before);
-    assert_eq!(core.estimated_memory_bytes(), memory_before);
-    assert_eq!(core.instructions_executed, instructions_before);
+        )
+    });
+    // The text, its ciphertext with room for one more block, and that once
+    // more as whole characters and up to four times as a string.
+    let ciphertext = 1024 + 16;
+    let needed = crypto_call_bytes() + 1024 + ciphertext + 5 * ciphertext;
+    assert!(
+        (needed..needed + 32).contains(&headroom),
+        "{headroom}, {needed}"
+    );
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
 }
 
 #[test]
@@ -5803,6 +5804,7 @@ fn crypto_cipher_final_preflights_full_output_pipeline_bd_2z157() {
     core.write_reg(2, Value::Object(iv)).expect("seed GCM IV");
     let Value::Object(decipher) = core
         .crypto_create_cipher(
+            None,
             RegRange { start: 0, count: 3 },
             CryptoCipherDirection::Decrypt,
         )
@@ -5812,8 +5814,18 @@ fn crypto_cipher_final_preflights_full_output_pipeline_bd_2z157() {
     };
     core.clear_pending_hostcall_result_label();
 
+    let mut sealing = CipherStream::new(
+        CryptoCipherMode::Gcm,
+        CryptoCipherDirection::Encrypt,
+        &[4; 32],
+        &[5; 12],
+    )
+    .expect("GCM key and IV");
+    let sealed = sealing.update(&[7; 1024]).expect("encrypt");
+    sealing = sealed.next;
+    let expected_tag = sealing.finish().expect("finish").1.expect("GCM tag");
     let tag = core
-        .alloc_buffer_from_bytes(&[6; 16])
+        .alloc_buffer_from_bytes(&*expected_tag)
         .expect("allocate GCM tag");
     core.write_reg(0, Value::Object(tag)).expect("seed GCM tag");
     let set_auth_tag = core
@@ -5827,7 +5839,7 @@ fn crypto_cipher_final_preflights_full_output_pipeline_bd_2z157() {
     .expect("install GCM tag");
 
     let ciphertext = core
-        .alloc_buffer_from_bytes(&[7; 1024])
+        .alloc_buffer_from_bytes(&sealed.output)
         .expect("allocate GCM ciphertext");
     core.write_reg(0, Value::Object(ciphertext))
         .expect("seed GCM ciphertext");
@@ -5847,49 +5859,23 @@ fn crypto_cipher_final_preflights_full_output_pipeline_bd_2z157() {
     let final_method = core
         .crypto_test_method(decipher, "final")
         .expect("authenticated decipher final method");
-    let state = &core.crypto_objects[&decipher];
-    let CryptoObjectState::CipherActive {
-        input,
-        output_remainder,
-        lifecycle_label,
-        ..
-    } = state
-    else {
-        panic!("decipher must remain active")
-    };
-    let retained_state_bytes = InterpreterCore::estimate_crypto_object_state_bytes(state);
-    let transformed_bound = u64::try_from(input.len() + 16).expect("bounded test input");
-    let label_bytes = InterpreterCore::estimate_label_bytes(lifecycle_label);
-    let candidate_state_bytes = CRYPTO_STATE_BASE_BYTES
-        .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
-        .saturating_add(16)
-        .saturating_add(label_bytes);
-    let aggregate_peak = retained_state_bytes
-        .saturating_add(candidate_state_bytes)
-        .saturating_add(InterpreterCore::crypto_output_pipeline_peak_bytes(
-            transformed_bound,
-            transformed_bound,
-            u64::try_from(output_remainder.capacity()).expect("bounded remainder"),
-        ))
-        .saturating_add(label_bytes.saturating_mul(3));
-    let state_before = state.clone();
-    let heap_len_before = core.heap.len();
-    let memory_before = core.estimated_memory_bytes();
-    let instructions_before = core.instructions_executed;
-    core.config.max_total_memory_bytes = memory_before.saturating_add(aggregate_peak - 1);
-
-    assert!(matches!(
+    let headroom = crypto_smallest_headroom(&mut core, decipher, |core| {
         core.crypto_cipher_final(
             Some(Value::Object(decipher)),
             &final_method,
             RegRange { start: 0, count: 1 },
-        ),
-        Err(InterpreterError::MemoryBudgetExceeded { .. })
-    ));
-    assert_eq!(core.crypto_objects[&decipher], state_before);
-    assert_eq!(core.heap.len(), heap_len_before);
-    assert_eq!(core.estimated_memory_bytes(), memory_before);
-    assert_eq!(core.instructions_executed, instructions_before);
+        )
+    });
+    // The withheld text, and that as whole characters and as a string.
+    let needed = crypto_call_bytes() + 1024 + 5 * 1024;
+    assert!(
+        (needed..needed + 32).contains(&headroom),
+        "{headroom}, {needed}"
+    );
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
 }
 
 #[test]
@@ -5940,6 +5926,7 @@ fn crypto_gcm_auth_tag_is_private_labeled_and_transactional_bd_2z157() {
     core.write_reg(2, Value::Object(iv)).expect("seed GCM IV");
     let Value::Object(decipher) = core
         .crypto_create_cipher(
+            None,
             RegRange { start: 0, count: 3 },
             CryptoCipherDirection::Decrypt,
         )
@@ -5971,10 +5958,9 @@ fn crypto_gcm_auth_tag_is_private_labeled_and_transactional_bd_2z157() {
     assert!(matches!(
         core.crypto_objects.get(&decipher),
         Some(CryptoObjectState::CipherActive {
-            auth_tag: Some(tag),
+            cipher,
             lifecycle_label: Label::Secret,
-            ..
-        }) if tag.as_slice() == [7; 16]
+        }) if cipher.expected_tag.as_ref().is_some_and(|tag| tag.as_slice() == [7; 16])
     ));
     assert_eq!(
         core.estimated_memory_bytes(),
@@ -5999,6 +5985,7 @@ fn crypto_gcm_auth_tag_is_private_labeled_and_transactional_bd_2z157() {
         .expect("seed second GCM IV");
     let Value::Object(refused) = core
         .crypto_create_cipher(
+            None,
             RegRange { start: 0, count: 3 },
             CryptoCipherDirection::Decrypt,
         )
@@ -6012,29 +5999,50 @@ fn crypto_gcm_auth_tag_is_private_labeled_and_transactional_bd_2z157() {
     let refused_method = core
         .crypto_test_method(refused, "setAuthTag")
         .expect("second authenticated GCM setAuthTag method");
-    let before = core.crypto_objects[&refused].clone();
-    let memory_before = core.estimated_memory_bytes();
-    let retained_state_bytes =
-        InterpreterCore::estimate_crypto_object_state_bytes(&core.crypto_objects[&refused]);
-    let tag_value = Value::Object(classified_tag);
-    let obsolete_per_allocation_headroom = retained_state_bytes
-        .saturating_add(
-            core.crypto_input_allocation_bound(&tag_value, None)
-                .expect("bound classified tag"),
-        )
-        .saturating_add(InterpreterCore::estimate_label_bytes(&Label::Secret));
-    core.config.max_total_memory_bytes =
-        memory_before.saturating_add(obsolete_per_allocation_headroom);
-    assert!(matches!(
+    let headroom = crypto_smallest_headroom(&mut core, refused, |core| {
         core.crypto_set_auth_tag(
             Some(Value::Object(refused)),
             &refused_method,
             RegRange { start: 0, count: 1 },
-        ),
-        Err(InterpreterError::MemoryBudgetExceeded { .. })
-    ));
-    assert_eq!(core.crypto_objects[&refused], before);
-    assert_eq!(core.estimated_memory_bytes(), memory_before);
+        )
+    });
+    assert!(headroom >= 16, "{headroom}");
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+/// The ciphertext and the tag that AES-256-GCM makes of `text` in one part.
+fn crypto_test_seal(key: &[u8], iv: &[u8], text: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let stream = CipherStream::new(
+        CryptoCipherMode::Gcm,
+        CryptoCipherDirection::Encrypt,
+        key,
+        iv,
+    )
+    .unwrap_or_else(|_| panic!("encryption must admit IV length {}", iv.len()));
+    let step = stream.update(text).expect("encrypt");
+    let (rest, tag) = step.next.finish().expect("finish");
+    assert!(rest.is_empty(), "GCM keeps no ciphertext back");
+    let tag = tag.expect("GCM encryption must produce an auth tag");
+    (step.output.to_vec(), tag.to_vec())
+}
+
+fn crypto_test_open(
+    key: &[u8],
+    iv: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8],
+) -> Result<Vec<u8>, CipherError> {
+    CipherStream::new(
+        CryptoCipherMode::Gcm,
+        CryptoCipherDirection::Decrypt,
+        key,
+        iv,
+    )?
+    .open(Zeroizing::new(ciphertext.to_vec()), tag)
+    .map(|text| text.to_vec())
 }
 
 #[test]
@@ -6111,36 +6119,19 @@ fn crypto_gcm_variable_nonce_matches_node_bun_goldens_bd_lnqta() {
     ];
     for &(iv_len, ciphertext_hex, tag_hex) in goldens {
         let iv = vec![7u8; iv_len];
-        let (ciphertext, tag) = InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherMode::Gcm,
-            CryptoCipherDirection::Encrypt,
-            &KEY,
-            &iv,
-            PLAINTEXT,
-            None,
-        )
-        .unwrap_or_else(|_| panic!("encryption must admit IV length {iv_len}"));
+        let (ciphertext, tag) = crypto_test_seal(&KEY, &iv, PLAINTEXT);
         assert_eq!(
             ciphertext.as_slice(),
             unhex(ciphertext_hex),
             "ciphertext divergence at IV length {iv_len}"
         );
-        let tag = tag.expect("GCM encryption must produce an auth tag");
         assert_eq!(
             tag.as_slice(),
             unhex(tag_hex),
             "tag divergence at IV length {iv_len}"
         );
-        let (plaintext, decrypted_tag) = InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherMode::Gcm,
-            CryptoCipherDirection::Decrypt,
-            &KEY,
-            &iv,
-            &ciphertext,
-            Some(tag.as_slice()),
-        )
-        .unwrap_or_else(|_| panic!("decryption must admit IV length {iv_len}"));
-        assert!(decrypted_tag.is_none(), "decryption emits no tag");
+        let plaintext = crypto_test_open(&KEY, &iv, &ciphertext, &tag)
+            .unwrap_or_else(|_| panic!("decryption must admit IV length {iv_len}"));
         assert_eq!(plaintext.as_slice(), PLAINTEXT);
     }
     // Empty plaintext tags at representative lengths, including the
@@ -6152,17 +6143,8 @@ fn crypto_gcm_variable_nonce_matches_node_bun_goldens_bd_lnqta() {
     ];
     for &(iv_len, tag_hex) in empty_goldens {
         let iv = vec![7u8; iv_len];
-        let (ciphertext, tag) = InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherMode::Gcm,
-            CryptoCipherDirection::Encrypt,
-            &KEY,
-            &iv,
-            b"",
-            None,
-        )
-        .expect("empty-payload encryption must succeed");
+        let (ciphertext, tag) = crypto_test_seal(&KEY, &iv, b"");
         assert!(ciphertext.is_empty());
-        let tag = tag.expect("empty payload still carries an auth tag");
         assert_eq!(tag.as_slice(), unhex(tag_hex));
     }
 }
@@ -6172,50 +6154,23 @@ fn crypto_gcm_variable_nonce_refuses_tampered_material_bd_lnqta() {
     const KEY: [u8; 32] = [1; 32];
     const PLAINTEXT: &[u8] = b"hello variable nonce";
     let iv = vec![7u8; 13];
-    let encrypt = |plaintext: &[u8]| {
-        InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherMode::Gcm,
-            CryptoCipherDirection::Encrypt,
-            &KEY,
-            &iv,
-            plaintext,
-            None,
-        )
-        .expect("baseline encryption")
-    };
     // A flipped auth-tag bit must refuse authentication without
     // releasing plaintext.
-    let (ciphertext, tag) = encrypt(PLAINTEXT);
-    let mut tag = tag.expect("auth tag present");
+    let (ciphertext, mut tag) = crypto_test_seal(&KEY, &iv, PLAINTEXT);
     tag[15] ^= 0x01;
-    assert!(matches!(
-        InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherMode::Gcm,
-            CryptoCipherDirection::Decrypt,
-            &KEY,
-            &iv,
-            &ciphertext,
-            Some(tag.as_slice()),
-        ),
-        Err("unable to authenticate data")
-    ));
+    assert_eq!(
+        crypto_test_open(&KEY, &iv, &ciphertext, &tag),
+        Err(CipherError::Unauthentic)
+    );
     // So must a flipped final ciphertext bit under the untampered tag.
-    let (ciphertext, tag) = encrypt(PLAINTEXT);
-    let tag = tag.expect("auth tag present");
+    let (ciphertext, tag) = crypto_test_seal(&KEY, &iv, PLAINTEXT);
     let mut tampered = ciphertext.clone();
     let last = tampered.len() - 1;
     tampered[last] ^= 0x80;
-    assert!(matches!(
-        InterpreterCore::crypto_transform_cipher_all(
-            CryptoCipherMode::Gcm,
-            CryptoCipherDirection::Decrypt,
-            &KEY,
-            &iv,
-            &tampered,
-            Some(tag.as_slice()),
-        ),
-        Err("unable to authenticate data")
-    ));
+    assert_eq!(
+        crypto_test_open(&KEY, &iv, &tampered, &tag),
+        Err(CipherError::Unauthentic)
+    );
 }
 
 #[test]
@@ -6841,6 +6796,7 @@ fn crypto_create_cipher_enforces_bounded_gcm_iv_window_bd_lnqta() {
         assert!(
             matches!(
                 core.crypto_create_cipher(
+                    None,
                     RegRange { start: 0, count: 3 },
                     CryptoCipherDirection::Encrypt,
                 ),
@@ -6871,6 +6827,7 @@ fn crypto_create_cipher_enforces_bounded_gcm_iv_window_bd_lnqta() {
             .expect("seed accepted IV register");
         let created = core
             .crypto_create_cipher(
+                None,
                 RegRange { start: 0, count: 3 },
                 CryptoCipherDirection::Encrypt,
             )

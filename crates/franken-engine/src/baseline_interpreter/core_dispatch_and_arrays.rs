@@ -5353,6 +5353,12 @@ impl InterpreterCore {
             BuiltinFunctionKind::CryptoSetAuthTag => {
                 self.crypto_set_auth_tag(receiver, builtin, args)
             }
+            BuiltinFunctionKind::CryptoSetAAD => {
+                self.crypto_set_aad(Some(module), receiver, builtin, args)
+            }
+            BuiltinFunctionKind::CryptoSetAutoPadding => {
+                self.crypto_set_auto_padding(receiver, builtin, args)
+            }
             BuiltinFunctionKind::CryptoObjectSign => {
                 self.crypto_object_sign(Some(module), receiver, builtin, args)
             }

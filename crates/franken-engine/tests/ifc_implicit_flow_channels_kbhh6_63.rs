@@ -1680,6 +1680,9 @@ fn crypto_calls_and_reflect_set_keep_protected_data_in_their_results() {
          const text = Buffer.concat([c.update(S, 'utf8'), c.final()]); \
          const d = crypto.createDecipheriv('aes-256-gcm', key, iv); \
          d.setAuthTag(c.getAuthTag()); d.update(text); d.final();",
+        "const c = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 8 }); \
+         c.setAAD(S).setAutoPadding(false); c.final(); c.getAuthTag();",
+        "crypto.hash('sha256', S); crypto.getCipherInfo('aes-256-gcm', { mark: S });",
         "crypto.scryptSync(S, 'salt', 16, { N: 16 });",
         "crypto.pbkdf2Sync(S, 'salt', 1, 16, 'sha256');",
         "crypto.timingSafeEqual(Buffer.from(S), Buffer.from(S));",
@@ -1713,6 +1716,13 @@ fn crypto_calls_and_reflect_set_keep_protected_data_in_their_results() {
             "authentication tag",
             "(() => { const c = crypto.createCipheriv('aes-256-gcm', key, iv); c.final(); return c.getAuthTag().toString('hex'); })()",
         ),
+        (
+            "tag of protected associated data",
+            "(() => { const c = crypto.createCipheriv('aes-256-gcm', Buffer.alloc(32), iv); \
+             c.setAAD(S); c.final(); return c.getAuthTag().toString('hex'); })()",
+        ),
+        ("hash in one call", "crypto.hash('sha256', S)"),
+        ("hash in one call, bytes", "crypto.hash('sha256', Buffer.from(S), 'buffer').toString('hex')"),
         (
             "derived key",
             "crypto.pbkdf2Sync(S, 'salt', 1, 16, 'sha256').toString('hex')",
@@ -1773,6 +1783,52 @@ fn crypto_calls_and_reflect_set_keep_protected_data_in_their_results() {
             "which cipher",
             "const c = crypto.createCipheriv(['aes-256-cbc', 'aes-256-gcm'][b], Buffer.alloc(32), Buffer.alloc(16)); \
              if (c.update('abc', 'utf8', 'hex')) emit(i);",
+        ),
+        (
+            "whether it pads",
+            "const c = crypto.createCipheriv('aes-256-cbc', Buffer.alloc(32), Buffer.alloc(16)); \
+             c.setAutoPadding([true, false][b]); if (c.final().length === 0) emit(i);",
+        ),
+        (
+            "whether it can still pad",
+            "const c = [0, 1].map(() => crypto.createCipheriv('aes-256-cbc', Buffer.alloc(32), Buffer.alloc(16))); \
+             c[b].final(); try { c[1].setAutoPadding(true); } catch { emit(i); }",
+        ),
+        (
+            "which cipher gets associated data",
+            "const c = [0, 1].map(() => crypto.createCipheriv('aes-256-gcm', Buffer.alloc(32), Buffer.alloc(12))); \
+             c[b].setAAD('x'); c.map((one) => one.final()); \
+             if (c[1].getAuthTag().toString('hex') !== '530f8afbc74536b9a963b4f1c4cb738b') emit(i);",
+        ),
+        (
+            "how long a tag is",
+            "const c = crypto.createCipheriv('aes-256-gcm', Buffer.alloc(32), Buffer.alloc(12), { authTagLength: [16, 8][b] }); \
+             c.final(); if (c.getAuthTag().length === 8) emit(i);",
+        ),
+        (
+            "whether a tag length is allowed",
+            "try { crypto.createCipheriv('aes-256-gcm', Buffer.alloc(32), Buffer.alloc(12), { authTagLength: [16, 5][b] }); } catch { emit(i); }",
+        ),
+        (
+            "whether the key length fits",
+            "if (!crypto.getCipherInfo('aes-256-cbc', { keyLength: [32, 5][b] })) emit(i);",
+        ),
+        (
+            "which cipher is asked about",
+            "if (crypto.getCipherInfo(['aes-256-cbc', 'aes-256-gcm'][b]).mode === 'gcm') emit(i);",
+        ),
+        (
+            "which digest in one call",
+            "if (crypto.hash(['sha256', 'sha1'][b], 'a').length === 40) emit(i);",
+        ),
+        (
+            "whether an encoding is known",
+            "try { crypto.hash('sha256', 'a', ['hex', 'nope'][b]); } catch { emit(i); }",
+        ),
+        (
+            "whether an output encoding was changed",
+            "const c = crypto.createCipheriv('aes-256-ctr', Buffer.alloc(32), Buffer.alloc(16)); \
+             c.update('a', 'utf8', 'hex'); try { c.update('a', 'utf8', ['hex', 'base64'][b]); } catch { emit(i); }",
         ),
         (
             "a bad authentication tag",

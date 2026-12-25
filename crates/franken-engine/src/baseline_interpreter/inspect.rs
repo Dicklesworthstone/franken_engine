@@ -1329,26 +1329,34 @@ impl InterpreterCore {
     /// `type <typeof> (<inspected>)` with an inspection longer than 28
     /// characters cut to 25 and `...` (bd-9vouw.181).
     pub(super) fn node_received_description(&mut self, value: &Value) -> String {
+        self.node_received_description_in(None, value)
+    }
+
+    /// The same, with the names of the program's own functions and classes.
+    pub(super) fn node_received_description_in(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+    ) -> String {
         match value {
             Value::Undefined => "undefined".to_string(),
             Value::Null => "null".to_string(),
-            // The name of a program's own function is not known here.
             _ if value.is_callable() => {
-                format!("function {}", self.inspect_function_name(None, value))
+                format!("function {}", self.inspect_function_name(module, value))
             }
             Value::Object(id) => match self
-                .shown_constructor_name(None, self.past_proxies(*id))
+                .shown_constructor_name(module, self.past_proxies(*id))
                 .ok()
                 .flatten()
             {
                 Some(name) => format!("an instance of {name}"),
                 None => self
-                    .inspect_with_depth(None, value, -1)
+                    .inspect_with_depth(module, value, -1)
                     .unwrap_or_else(|_| "an object".to_string()),
             },
             _ => {
                 let inspected = self
-                    .inspect_with_depth(None, value, INSPECT_DEPTH)
+                    .inspect_with_depth(module, value, INSPECT_DEPTH)
                     .unwrap_or_default();
                 let inspected = if inspected.chars().count() > 28 {
                     format!("{}...", inspected.chars().take(25).collect::<String>())

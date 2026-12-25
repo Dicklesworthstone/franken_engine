@@ -325,6 +325,66 @@ of/0,allocUnsafeSlow/1,copyBytesFrom/3
     assert_eq!(eval(source), expected);
 }
 
+/// The factories are ordinary functions in Node, so `new` works on them.
+/// form-data writes `new Buffer.alloc(0)`. Node v26.15.1 printed the lines.
+#[test]
+fn buffer_factories_accept_new() {
+    let source = r#"const tried = (make) => { try { const made = make(); return Buffer.isBuffer(made) ? made.toString('hex') || 'empty' : String(made); }
+  catch (error) { return error.name + ' ' + error.code + ' ' + error.message; } };
+const { alloc, from } = Buffer; const list = [1, 2, 3];
+[
+  () => new Buffer.alloc(0), () => new Buffer.alloc(3, 7), () => new alloc(2), () => new Buffer.allocUnsafe(4).length,
+  () => new Buffer.allocUnsafeSlow(1).length, () => new Buffer.from('hi'), () => new from(list), () => new Buffer.from('aGk=', 'base64'),
+  () => new Buffer.concat([Buffer.from('a'), Buffer.from('b')]), () => new Buffer.copyBytesFrom(new Uint8Array(list), 1),
+  () => new Buffer.from('x') instanceof Buffer, () => new Buffer.alloc,
+  () => new Buffer.from(5), () => new Buffer.alloc(-1),
+].map(tried).join('\n');"#;
+    let expected = r#"empty
+070707
+0000
+4
+1
+6869
+010203
+6869
+6162
+0203
+true
+TypeError ERR_INVALID_ARG_TYPE The "size" argument must be of type number. Received undefined
+TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type number (5)
+RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received -1"#;
+    assert_eq!(eval(source), expected);
+}
+
+/// What `Buffer.from` cannot take is named as Node v26.15.1 names it.
+#[test]
+fn buffer_from_names_what_it_cannot_take() {
+    let source = r#"class Point {}
+[5, 5n, true, null, undefined, Symbol('s'), function named() {}, {}, Object.create(null), new Map(), new Point()]
+  .map((value) => { try { return Buffer.from(value); } catch (error) { return error.code + ' ' + error.message; } })
+  .join('\n');"#;
+    let expected = [
+        "type number (5)",
+        "type bigint (5n)",
+        "type boolean (true)",
+        "null",
+        "undefined",
+        "type symbol (Symbol(s))",
+        "function named",
+        "an instance of Object",
+        "[Object: null prototype] {}",
+        "an instance of Map",
+        "an instance of Point",
+    ]
+    .map(|received| {
+        format!(
+            "ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of \
+             Buffer, ArrayBuffer, or Array or an Array-like Object. Received {received}"
+        )
+    });
+    assert_eq!(eval(source), expected.join("\n"));
+}
+
 /// Instances inherit from Buffer.prototype, which inherits from Uint8Array.prototype.
 #[test]
 fn buffer_instances_link_to_buffer_prototype() {

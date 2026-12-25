@@ -7100,7 +7100,7 @@ impl InterpreterCore {
                 return self.buffer_from_string(args, &text);
             }
             if !source.is_object_like() || source.is_callable() {
-                return self.buffer_from_invalid_source(&source);
+                return self.buffer_from_invalid_source(module, &source);
             }
             if let Value::Object(object_id) = source {
                 self.observe_binary_source_object(object_id)?;
@@ -7221,7 +7221,7 @@ impl InterpreterCore {
                     return self.buffer_from_string(args, &text);
                 }
             }
-            return self.buffer_from_invalid_source(&source);
+            return self.buffer_from_invalid_source(module, &source);
         }
     }
 
@@ -7263,13 +7263,17 @@ impl InterpreterCore {
         Ok(Value::Object(view))
     }
 
-    fn buffer_from_invalid_source(&mut self, source: &Value) -> Result<Value, InterpreterError> {
+    fn buffer_from_invalid_source(
+        &mut self,
+        module: Option<&Ir3Module>,
+        source: &Value,
+    ) -> Result<Value, InterpreterError> {
+        let received = self.node_received_description_in(module, source);
         let error = self.construct_buffer_node_error(
             "TypeError",
             "ERR_INVALID_ARG_TYPE",
             format!(
-                "The first argument must be a string, Buffer, ArrayBuffer, Array, or array-like object. Received {}",
-                source.type_name()
+                "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received {received}"
             ),
         )?;
         let description = self.uncaught_exception_description(&error);
@@ -7289,7 +7293,7 @@ impl InterpreterCore {
         let source = if source.is_object_like() {
             source
         } else if matches!(source, Value::Null | Value::Undefined) {
-            return self.buffer_from_invalid_source(&source);
+            return self.buffer_from_invalid_source(module, &source);
         } else {
             Value::Object(self.alloc_primitive_wrapper(source)?)
         };

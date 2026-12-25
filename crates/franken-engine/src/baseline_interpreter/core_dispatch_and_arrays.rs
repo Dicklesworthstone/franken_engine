@@ -18311,6 +18311,30 @@ impl InterpreterCore {
                         continue;
                     }
 
+                    // Node's Buffer factories are ordinary functions that
+                    // return an object, so `new Buffer.alloc(0)` (form-data)
+                    // is the same as the call.
+                    if let Value::BuiltinFunction(builtin) = &callee_val
+                        && builtin.kind == BuiltinFunctionKind::StaticHostcall
+                        && matches!(
+                            &*builtin.module_specifier,
+                            "builtin:BufferAlloc"
+                                | "builtin:BufferAllocUnsafe"
+                                | "builtin:BufferAllocUnsafeSlow"
+                                | "builtin:BufferConcat"
+                                | "builtin:BufferCopyBytesFrom"
+                                | "builtin:BufferFrom"
+                        )
+                    {
+                        return Ok(DispatchOutcome::BuiltinCall {
+                            builtin: builtin.clone(),
+                            callee,
+                            args,
+                            dst,
+                            receiver: None,
+                        });
+                    }
+
                     if let Value::BuiltinFunction(builtin) = &callee_val {
                         if !self.is_constructible_value(&callee_val) {
                             return Err(InterpreterError::TypeError {

@@ -25,16 +25,6 @@ macro_rules! with_aes_of {
     };
 }
 
-// The operation has already admitted and reserved the full output cap.
-// Initialize one writable window at a time, keeping all prior bytes and
-// the same allocation through publication. At the cap the codec must
-// still use its separate one-byte overflow probe.
-fn zlib_output_window(output: &mut Vec<u8>, offset: usize, limit: usize) -> &mut [u8] {
-    let end = offset.saturating_add(ZLIB_IO_CHUNK_BYTES).min(limit);
-    output.resize(end, 0);
-    &mut output[offset..end]
-}
-
 impl InterpreterCore {
     pub(super) fn eval_arith_values(
         left: &Value,
@@ -3085,11 +3075,12 @@ impl InterpreterCore {
 
     /// Allocate a builtin constants object whose entries match Node's
     /// `{ writable: false, enumerable: true, configurable: false }` descriptors.
-    fn alloc_readonly_constants_object(
+    pub(super) fn alloc_readonly_constants_object(
         &mut self,
         entries: &[(&str, Value)],
     ) -> Result<ObjectId, InterpreterError> {
         let constants = self.alloc_object_with_properties(entries)?;
+        self.store_prototype_link(constants, None);
         let readonly = PropertyAttributes {
             writable: false,
             enumerable: true,
@@ -3103,152 +3094,6 @@ impl InterpreterCore {
             )?;
         }
         Ok(constants)
-    }
-
-    pub(super) fn zlib_constants(&mut self) -> Result<Value, InterpreterError> {
-        let entries = [
-            ("Z_BEST_COMPRESSION", Value::Int(9)),
-            ("Z_NO_COMPRESSION", Value::Int(0)),
-            ("Z_DEFAULT_COMPRESSION", Value::Int(-1)),
-            // Node's numeric brotli parameter/mode constants; options.params
-            // uses these exact keys in both the facade and module-object path.
-            ("BROTLI_PARAM_QUALITY", Value::Int(4)),
-            ("BROTLI_PARAM_LGWIN", Value::Int(6)),
-            ("BROTLI_PARAM_LGBLOCK", Value::Int(7)),
-            ("BROTLI_PARAM_SIZE_HINT", Value::Int(9)),
-            ("BROTLI_MODE_GENERIC", Value::Int(0)),
-            ("BROTLI_MODE_TEXT", Value::Int(1)),
-            ("BROTLI_MODE_FONT", Value::Int(2)),
-            ("BROTLI_DEFAULT_QUALITY", Value::Int(11)),
-            ("BROTLI_DEFAULT_WINDOW", Value::Int(22)),
-        ];
-        Ok(Value::Object(
-            self.alloc_readonly_constants_object(&entries)?,
-        ))
-    }
-
-    pub(super) fn zlib_input_byte_length(&self, value: &Value) -> Result<usize, InterpreterError> {
-        match value {
-            Value::Str(text) => Ok(text.len()),
-            Value::Object(_) => Ok(self.buffer_like_view(value)?.byte_length),
-            other => Err(InterpreterError::TypeError {
-                expected: "string, Buffer, or Uint8Array zlib input".to_string(),
-                got: other.type_name().to_string(),
-            }),
-        }
-    }
-
-    pub(super) fn zlib_input_bytes(&self, value: &Value) -> Result<Vec<u8>, InterpreterError> {
-        match value {
-            Value::Str(text) => {
-                self.check_buffer_temporary_bytes(text.len())?;
-                Ok(text.as_bytes().to_vec())
-            }
-            Value::Object(_) => self.bytes_for_buffer_like(value),
-            other => Err(InterpreterError::TypeError {
-                expected: "string, Buffer, or Uint8Array zlib input".to_string(),
-                got: other.type_name().to_string(),
-            }),
-        }
-    }
-
-    pub(super) fn zlib_options_value(
-        &self,
-        args: RegRange,
-    ) -> Result<Option<Value>, InterpreterError> {
-        Ok(match self.builtin_arg(args, 1)? {
-            Some(Value::Object(object_id)) => Some(Value::Object(object_id)),
-            _ => None,
-        })
-    }
-
-    pub(super) fn zlib_level(&self, options: Option<&Value>) -> Result<i32, InterpreterError> {
-        let Some(level) = options.and_then(|value| self.fs_object_property(value, "level")) else {
-            return Ok(6);
-        };
-        let level = match level {
-            Value::Int(level) => i32::try_from(level).ok(),
-            Value::Float(level) if level.inner().fract() == 0.0 => {
-                i32::try_from(level.inner() as i64).ok()
-            }
-            _ => None,
-        }
-        .ok_or_else(|| InterpreterError::RangeError {
-            message: "zlib level must be an integer between -1 and 9".to_string(),
-        })?;
-        if !(-1..=9).contains(&level) {
-            return Err(InterpreterError::RangeError {
-                message: format!("zlib level {level} is outside -1..=9"),
-            });
-        }
-        Ok(if level == -1 { 6 } else { level })
-    }
-
-    pub(super) fn zlib_dictionary_value(
-        &self,
-        options: Option<&Value>,
-    ) -> Result<Option<Value>, InterpreterError> {
-        let Some(dictionary) =
-            options.and_then(|value| self.fs_object_property(value, "dictionary"))
-        else {
-            return Ok(None);
-        };
-        if matches!(dictionary, Value::Undefined) {
-            return Ok(None);
-        }
-        let Value::Object(_) = dictionary else {
-            return Err(InterpreterError::TypeError {
-                expected: "Buffer or Uint8Array zlib dictionary".to_string(),
-                got: dictionary.type_name().to_string(),
-            });
-        };
-        self.buffer_like_view(&dictionary)?;
-        Ok(Some(dictionary))
-    }
-
-    pub(super) fn zlib_work_cost(
-        input_len: usize,
-        dictionary_len: usize,
-        compress: bool,
-        level: i32,
-    ) -> u64 {
-        let units = |bytes: u64| {
-            (bytes.saturating_add(ZLIB_WORK_UNIT_BYTES - 1) / ZLIB_WORK_UNIT_BYTES).max(1)
-        };
-        let input_bytes = u64::try_from(input_len).unwrap_or(u64::MAX);
-        let dictionary_bytes = u64::try_from(dictionary_len).unwrap_or(u64::MAX);
-        let output_bound = if compress {
-            u64::try_from(zlib_rs::compress_bound(input_len))
-                .unwrap_or(u64::MAX)
-                .saturating_add(32)
-                .min(MAX_ARRAY_BUFFER_BYTE_LENGTH)
-        } else {
-            MAX_ARRAY_BUFFER_BYTE_LENGTH
-        };
-        let input_units = units(input_bytes.saturating_add(dictionary_bytes));
-        let level_multiplier = if compress {
-            u64::try_from(level.max(1)).unwrap_or(1)
-        } else {
-            1
-        };
-        input_units
-            .saturating_mul(level_multiplier)
-            .saturating_add(units(output_bound))
-    }
-
-    pub(super) fn charge_zlib_work(&mut self, work_cost: u64) -> Result<(), InterpreterError> {
-        let Some(next_executed) = self
-            .instructions_executed
-            .checked_add(work_cost)
-            .filter(|&next| next <= self.config.instruction_budget)
-        else {
-            return Err(InterpreterError::BudgetExhausted {
-                executed: self.instructions_executed,
-                budget: self.config.instruction_budget,
-            });
-        };
-        self.instructions_executed = next_executed;
-        Ok(())
     }
 
     fn zlib_crc32_bytes(&self, mut crc: u32, bytes: &[u8]) -> Result<u32, InterpreterError> {
@@ -3307,7 +3152,7 @@ impl InterpreterCore {
         result
     }
 
-    fn zlib_crc32(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+    pub(super) fn zlib_crc32(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
         if self
             .config
             .cancellation_token
@@ -3328,7 +3173,7 @@ impl InterpreterCore {
         let input = match data {
             Value::Str(text) => Input::Text(text),
             _ => {
-                let view = if let Value::Object(id) = data {
+                let view = if let Value::Object(id) = &data {
                     let object = self
                         .heap
                         .get(id.0 as usize)
@@ -3345,11 +3190,11 @@ impl InterpreterCore {
                     None
                 };
                 let Some((buffer, start, length, bounds)) = view else {
-                    return Err(self.crypto_throw_node_error(
-                        "TypeError",
-                        "ERR_INVALID_ARG_TYPE",
-                        "CRC32 data must be a string or an ArrayBuffer view".to_string(),
+                    return Err(self.key_type_error(
                         &label,
+                        "\"data\" argument",
+                        "of type string or an instance of Buffer, TypedArray, or DataView",
+                        &data,
                     ));
                 };
                 // Node and Bun checksum the current visible span. A transfer or
@@ -3364,30 +3209,36 @@ impl InterpreterCore {
             }
         };
         let seed = match self.builtin_arg(args, 1)? {
-            None | Some(Value::Undefined) => Some(0),
-            Some(Value::Int(seed)) => u32::try_from(seed).ok(),
-            Some(Value::Float(seed)) => {
-                let value = seed.inner();
-                ((0.0..=f64::from(u32::MAX)).contains(&value) && value.fract() == 0.0)
-                    .then_some(value as u32)
-            }
-            _ => {
-                return Err(self.crypto_throw_node_error(
-                    "TypeError",
-                    "ERR_INVALID_ARG_TYPE",
-                    "CRC32 value must be a number".to_string(),
+            None | Some(Value::Undefined) => 0.0,
+            Some(Value::Int(seed)) => seed as f64,
+            Some(Value::Float(seed)) => seed.inner(),
+            Some(other) => {
+                return Err(self.key_type_error(
                     &label,
+                    "\"value\" argument",
+                    "of type number",
+                    &other,
                 ));
             }
         };
-        let Some(seed) = seed else {
-            return Err(self.crypto_throw_node_error(
+        if seed.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&seed) {
+            // NaN and the infinities have no whole part either.
+            let wanted = if seed.fract() == 0.0 {
+                ">= 0 && <= 4294967295"
+            } else {
+                "an integer"
+            };
+            let received = node_out_of_range_received(seed);
+            return Err(self.key_error(
+                &label,
                 "RangeError",
                 "ERR_OUT_OF_RANGE",
-                "CRC32 value must be an unsigned 32-bit integer".to_string(),
-                &label,
+                format!(
+                    "The value of \"value\" is out of range. It must be {wanted}. Received {received}"
+                ),
             ));
-        };
+        }
+        let seed = seed as u32;
         let work = |len| {
             u64::try_from(len)
                 .unwrap_or(u64::MAX)
@@ -3420,635 +3271,6 @@ impl InterpreterCore {
         };
         self.replace_pending_hostcall_result_label(Some(label))?;
         Ok(Value::Int(i64::from(crc)))
-    }
-
-    pub(super) fn zlib_codec_preflight(
-        &self,
-        input_len: usize,
-        dictionary_len: usize,
-    ) -> Result<(), ZlibOperationFailure> {
-        let input_len = u64::try_from(input_len).map_err(|_| {
-            ZlibOperationFailure::Resource(InterpreterError::RangeError {
-                message: "zlib input exceeds memory accounting range".to_string(),
-            })
-        })?;
-        let dictionary_len = u64::try_from(dictionary_len).map_err(|_| {
-            ZlibOperationFailure::Resource(InterpreterError::RangeError {
-                message: "zlib dictionary exceeds memory accounting range".to_string(),
-            })
-        })?;
-        if input_len > MAX_ARRAY_BUFFER_BYTE_LENGTH || dictionary_len > MAX_ARRAY_BUFFER_BYTE_LENGTH
-        {
-            return Err(ZlibOperationFailure::OutputLimit);
-        }
-        self.check_temporary_memory_budget(
-            input_len
-                .saturating_add(dictionary_len)
-                .saturating_add(ZLIB_CODEC_WORKSPACE_BYTES)
-                .saturating_add(MAX_ARRAY_BUFFER_BYTE_LENGTH)
-                .saturating_add(ZLIB_IO_CHUNK_BYTES as u64),
-        )?;
-        Ok(())
-    }
-
-    pub(super) fn zlib_deflate_bytes(
-        &self,
-        format: ZlibFormat,
-        input: &[u8],
-        dictionary: Option<&[u8]>,
-        level: i32,
-    ) -> Result<Vec<u8>, ZlibOperationFailure> {
-        self.zlib_codec_preflight(input.len(), dictionary.map_or(0, <[u8]>::len))?;
-        let output_limit =
-            usize::try_from(MAX_ARRAY_BUFFER_BYTE_LENGTH).expect("8 MiB zlib limit fits usize");
-        if format == ZlibFormat::Gzip {
-            let output = brotli_codec::Output::reserved(
-                output_limit,
-                "failed to allocate admitted gzip output",
-            )?;
-            let mut encoder = GzBuilder::new()
-                .mtime(0)
-                .write(output, Compression::new(u32::try_from(level).unwrap_or(6)));
-            encoder
-                .write_all(input)
-                .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-            return encoder
-                .finish()
-                .map_err(|_| ZlibOperationFailure::OutputLimit)?
-                .into_bytes();
-        }
-
-        // The size of the first output window can affect stored-block
-        // boundaries. Give the encoder the full admitted compression bound.
-        let mut output = Vec::with_capacity(output_limit);
-        let bound = zlib_rs::compress_bound(input.len()).saturating_add(32);
-        output.resize(bound.min(output_limit), 0);
-        let zlib_header = format == ZlibFormat::Zlib;
-        let mut encoder = zlib_rs::Deflate::new(level, zlib_header, 15);
-        if let Some(dictionary) = dictionary {
-            encoder
-                .set_dictionary(dictionary)
-                .map_err(|error| ZlibOperationFailure::data(error.as_str()))?;
-        }
-        let mut overflow = [0u8; 1];
-        loop {
-            let before_in = encoder.total_in();
-            let before_out = encoder.total_out();
-            let input_offset = usize::try_from(before_in)
-                .map_err(|_| ZlibOperationFailure::data("invalid deflate input offset"))?;
-            let output_offset =
-                usize::try_from(before_out).map_err(|_| ZlibOperationFailure::OutputLimit)?;
-            let output_slice = if output_offset < output_limit {
-                if output_offset == output.len() {
-                    output.resize(output_limit, 0);
-                }
-                &mut output[output_offset..]
-            } else {
-                &mut overflow[..]
-            };
-            let status = encoder
-                .compress(
-                    input.get(input_offset..).ok_or_else(|| {
-                        ZlibOperationFailure::data("invalid deflate input offset")
-                    })?,
-                    output_slice,
-                    zlib_rs::DeflateFlush::Finish,
-                )
-                .map_err(|error| ZlibOperationFailure::data(error.as_str()))?;
-            let produced = encoder.total_out().saturating_sub(before_out);
-            if output_offset >= output_limit && produced > 0 {
-                return Err(ZlibOperationFailure::OutputLimit);
-            }
-            if status == zlib_rs::Status::StreamEnd {
-                let written = usize::try_from(encoder.total_out())
-                    .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-                if written > output_limit {
-                    return Err(ZlibOperationFailure::OutputLimit);
-                }
-                output.truncate(written);
-                return Ok(output);
-            }
-            if encoder.total_in() == before_in && encoder.total_out() == before_out {
-                return Err(ZlibOperationFailure::data(
-                    "deflate made no forward progress",
-                ));
-            }
-        }
-    }
-
-    pub(super) fn zlib_inflate_stream(
-        &self,
-        input: &[u8],
-        dictionary: Option<&[u8]>,
-        zlib_header: bool,
-    ) -> Result<Vec<u8>, ZlibOperationFailure> {
-        self.zlib_codec_preflight(input.len(), dictionary.map_or(0, <[u8]>::len))?;
-        let output_limit =
-            usize::try_from(MAX_ARRAY_BUFFER_BYTE_LENGTH).expect("8 MiB zlib limit fits usize");
-        let mut output = Vec::with_capacity(output_limit);
-        let mut overflow = [0u8; 1];
-        let mut decoder = zlib_rs::Inflate::new(zlib_header, 15);
-        let mut dictionary_installed = false;
-        if !zlib_header {
-            if let Some(dictionary) = dictionary {
-                decoder
-                    .set_dictionary(dictionary)
-                    .map_err(|error| ZlibOperationFailure::data(error.as_str()))?;
-                dictionary_installed = true;
-            }
-        }
-
-        loop {
-            let before_in = decoder.total_in();
-            let before_out = decoder.total_out();
-            let input_offset = usize::try_from(before_in)
-                .map_err(|_| ZlibOperationFailure::data("invalid inflate input offset"))?;
-            let output_offset =
-                usize::try_from(before_out).map_err(|_| ZlibOperationFailure::OutputLimit)?;
-            let output_slice = if output_offset < output_limit {
-                zlib_output_window(&mut output, output_offset, output_limit)
-            } else {
-                &mut overflow[..]
-            };
-            let status = match decoder.decompress(
-                input
-                    .get(input_offset..)
-                    .ok_or_else(|| ZlibOperationFailure::data("invalid inflate input offset"))?,
-                output_slice,
-                zlib_rs::InflateFlush::Finish,
-            ) {
-                Ok(status) => status,
-                Err(zlib_rs::InflateError::NeedDict { .. }) if !dictionary_installed => {
-                    let Some(dictionary) = dictionary else {
-                        return Err(ZlibOperationFailure::need_dictionary(
-                            "preset dictionary is required",
-                        ));
-                    };
-                    decoder
-                        .set_dictionary(dictionary)
-                        .map_err(|error| ZlibOperationFailure::need_dictionary(error.as_str()))?;
-                    dictionary_installed = true;
-                    continue;
-                }
-                Err(error) => {
-                    return Err(ZlibOperationFailure::data(error.as_str()));
-                }
-            };
-            let produced = decoder.total_out().saturating_sub(before_out);
-            if output_offset >= output_limit && produced > 0 {
-                return Err(ZlibOperationFailure::OutputLimit);
-            }
-            if status == zlib_rs::Status::StreamEnd {
-                let written = usize::try_from(decoder.total_out())
-                    .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-                if written > output_limit {
-                    return Err(ZlibOperationFailure::OutputLimit);
-                }
-                output.truncate(written);
-                return Ok(output);
-            }
-            if decoder.total_in() == before_in && decoder.total_out() == before_out {
-                return Err(ZlibOperationFailure::data(
-                    "truncated or invalid compressed data",
-                ));
-            }
-        }
-    }
-
-    pub(super) fn zlib_gunzip_bytes(&self, input: &[u8]) -> Result<Vec<u8>, ZlibOperationFailure> {
-        self.zlib_codec_preflight(input.len(), 0)?;
-        let output_limit =
-            usize::try_from(MAX_ARRAY_BUFFER_BYTE_LENGTH).expect("8 MiB zlib limit fits usize");
-        let mut output = Vec::with_capacity(output_limit);
-        let mut decoder = MultiGzDecoder::new(input);
-        let mut written = 0usize;
-        while written < output_limit {
-            let count = decoder
-                .read(zlib_output_window(&mut output, written, output_limit))
-                .map_err(|error| ZlibOperationFailure::data(error.to_string()))?;
-            if count == 0 {
-                output.truncate(written);
-                return Ok(output);
-            }
-            written = written
-                .checked_add(count)
-                .ok_or(ZlibOperationFailure::OutputLimit)?;
-        }
-        let mut overflow = [0u8; 1];
-        match decoder.read(&mut overflow) {
-            Ok(0) => {
-                output.truncate(written);
-                Ok(output)
-            }
-            Ok(_) => Err(ZlibOperationFailure::OutputLimit),
-            Err(error) => Err(ZlibOperationFailure::data(error.to_string())),
-        }
-    }
-
-    pub(super) fn zlib_inflate_bytes(
-        &self,
-        format: ZlibFormat,
-        input: &[u8],
-        dictionary: Option<&[u8]>,
-    ) -> Result<Vec<u8>, ZlibOperationFailure> {
-        match format {
-            ZlibFormat::Gzip => self.zlib_gunzip_bytes(input),
-            ZlibFormat::Zlib => self.zlib_inflate_stream(input, dictionary, true),
-            ZlibFormat::Raw => self.zlib_inflate_stream(input, dictionary, false),
-            ZlibFormat::Auto if input.starts_with(&[0x1f, 0x8b]) => self.zlib_gunzip_bytes(input),
-            ZlibFormat::Auto => self.zlib_inflate_stream(input, dictionary, true),
-            // Brotli never reaches the shared flate paths: dispatch_zlib_hostcall
-            // routes it through brotli_codec before this helper.
-            ZlibFormat::Brotli => Err(ZlibOperationFailure::data(
-                "brotli inflate must use the dedicated brotli codec",
-            )),
-        }
-    }
-
-    pub(super) fn alloc_zlib_buffer(
-        &mut self,
-        bytes: &[u8],
-        live_output_capacity: usize,
-        label: &Label,
-        publish_hostcall_label: bool,
-    ) -> Result<Value, InterpreterError> {
-        let label_bytes = Self::estimate_label_bytes(label);
-        let live_temporary_bytes = u64::try_from(live_output_capacity)
-            .unwrap_or(u64::MAX)
-            // One backing label and, for synchronous calls, one pending-result
-            // label can both be retained while the codec output Vec is live.
-            // A third charge covers the temporary clones used by the joins.
-            .saturating_add(label_bytes.saturating_mul(3));
-        let live_temporary_bytes =
-            usize::try_from(live_temporary_bytes).map_err(|_| InterpreterError::RangeError {
-                message: "zlib temporary memory exceeds accounting range".to_string(),
-            })?;
-        let previous_heap_len = self.heap.len();
-        let previous_estimated_bytes = self.estimated_memory_bytes;
-        let result = (|| {
-            let object_id =
-                self.alloc_fresh_buffer_object(bytes.len(), Some(bytes), live_temporary_bytes)?;
-            self.join_binary_storage_label(object_id, label)?;
-            if publish_hostcall_label {
-                self.replace_pending_hostcall_result_label(Some(label.clone()))?;
-            }
-            Ok(Value::Object(object_id))
-        })();
-        if result.is_err() {
-            self.rollback_heap_to_len(previous_heap_len);
-            self.estimated_memory_bytes = previous_estimated_bytes;
-        }
-        result
-    }
-
-    pub(super) fn zlib_output_limit_error(&self) -> InterpreterError {
-        InterpreterError::RangeError {
-            message: format!(
-                "zlib output exceeds the engine Buffer cap of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
-            ),
-        }
-    }
-
-    pub(super) fn zlib_sync_data_error(
-        &mut self,
-        code: &'static str,
-        message: String,
-        label: &Label,
-    ) -> InterpreterError {
-        // Materialize the shared prototype outside the transaction so a
-        // rollback can never leave builtin_prototypes pointing past heap.len().
-        if let Err(error) = self.ensure_builtin_prototype("Error") {
-            return error;
-        }
-        let dominant_label = if label > &self.pending_exception_label {
-            label
-        } else {
-            &self.pending_exception_label
-        };
-        if let Err(error) =
-            self.check_temporary_memory_budget(Self::estimate_label_bytes(dominant_label))
-        {
-            return error;
-        }
-        let next_pending_label = dominant_label.clone();
-        let previous_label_bytes = Self::estimate_label_bytes(&self.pending_exception_label);
-        let next_label_bytes = Self::estimate_label_bytes(&next_pending_label);
-        let previous_heap_len = self.heap.len();
-        let previous_estimated_bytes = self.estimated_memory_bytes;
-        let thrown = match self.construct_buffer_node_error("Error", code, message) {
-            Ok(value) => value,
-            Err(error) => {
-                self.rollback_heap_to_len(previous_heap_len);
-                self.estimated_memory_bytes = previous_estimated_bytes;
-                return error;
-            }
-        };
-        if let Err(error) =
-            self.apply_memory_component_delta(previous_label_bytes, next_label_bytes)
-        {
-            self.rollback_heap_to_len(previous_heap_len);
-            self.estimated_memory_bytes = previous_estimated_bytes;
-            return error;
-        }
-        self.pending_exception = Some(thrown.clone());
-        self.pending_exception_label = next_pending_label;
-        InterpreterError::UncaughtException {
-            value: self.uncaught_exception_description(&thrown),
-        }
-    }
-
-    pub(super) fn schedule_zlib_data_error_callback(
-        &mut self,
-        callback: u32,
-        code: &'static str,
-        message: String,
-        invocation_label: Label,
-    ) -> Result<Value, InterpreterError> {
-        // Keep the canonical Error prototype outside the rollback boundary;
-        // builtin_prototypes must never retain an ObjectId truncated below.
-        self.ensure_builtin_prototype("Error")?;
-        let previous_heap_len = self.heap.len();
-        let previous_estimated_bytes = self.estimated_memory_bytes;
-        let error = match self.construct_buffer_node_error("Error", code, message) {
-            Ok(error) => error,
-            Err(error) => {
-                self.rollback_heap_to_len(previous_heap_len);
-                self.estimated_memory_bytes = previous_estimated_bytes;
-                return Err(error);
-            }
-        };
-        if let Err(schedule_error) =
-            self.schedule_io_callback_with_label(callback, vec![error], invocation_label)
-        {
-            self.rollback_heap_to_len(previous_heap_len);
-            self.estimated_memory_bytes = previous_estimated_bytes;
-            return Err(schedule_error);
-        }
-        Ok(Value::Undefined)
-    }
-
-    pub(super) fn dispatch_zlib_hostcall(
-        &mut self,
-        cap: &str,
-        args: RegRange,
-    ) -> Result<Value, InterpreterError> {
-        let (compress, format, asynchronous) = match cap {
-            "builtin:ZlibCrc32" => return self.zlib_crc32(args),
-            "builtin:ZlibGzipSync" => (true, ZlibFormat::Gzip, false),
-            "builtin:ZlibGunzipSync" => (false, ZlibFormat::Gzip, false),
-            "builtin:ZlibDeflateSync" => (true, ZlibFormat::Zlib, false),
-            "builtin:ZlibInflateSync" => (false, ZlibFormat::Zlib, false),
-            "builtin:ZlibDeflateRawSync" => (true, ZlibFormat::Raw, false),
-            "builtin:ZlibInflateRawSync" => (false, ZlibFormat::Raw, false),
-            "builtin:ZlibUnzipSync" => (false, ZlibFormat::Auto, false),
-            "builtin:ZlibBrotliCompressSync" => (true, ZlibFormat::Brotli, false),
-            "builtin:ZlibBrotliDecompressSync" => (false, ZlibFormat::Brotli, false),
-            "builtin:ZlibGzip" => (true, ZlibFormat::Gzip, true),
-            "builtin:ZlibGunzip" => (false, ZlibFormat::Gzip, true),
-            "builtin:ZlibDeflate" => (true, ZlibFormat::Zlib, true),
-            "builtin:ZlibInflate" => (false, ZlibFormat::Zlib, true),
-            "builtin:ZlibDeflateRaw" => (true, ZlibFormat::Raw, true),
-            "builtin:ZlibInflateRaw" => (false, ZlibFormat::Raw, true),
-            "builtin:ZlibUnzip" => (false, ZlibFormat::Auto, true),
-            "builtin:ZlibBrotliCompress" => (true, ZlibFormat::Brotli, true),
-            "builtin:ZlibBrotliDecompress" => (false, ZlibFormat::Brotli, true),
-            _ => {
-                return Err(InterpreterError::InternalError {
-                    details: format!("unknown zlib builtin {cap}"),
-                });
-            }
-        };
-        let input_value =
-            self.builtin_arg(args, 0)?
-                .ok_or_else(|| InterpreterError::TypeError {
-                    expected: "zlib input argument".to_string(),
-                    got: "missing argument".to_string(),
-                })?;
-        let callback = if asynchronous {
-            let callback = self
-                .builtin_arg(args, args.count.saturating_sub(1))?
-                .and_then(|value| match value {
-                    Value::Closure(closure_id) => Some(closure_id),
-                    _ => None,
-                });
-            Some(callback.ok_or_else(|| InterpreterError::TypeError {
-                expected: "zlib callback function".to_string(),
-                got: "missing or non-callable callback".to_string(),
-            })?)
-        } else {
-            None
-        };
-        let options = self.zlib_options_value(args)?;
-        let level = self.zlib_level(options.as_ref())?;
-        let dictionary_value = self.zlib_dictionary_value(options.as_ref())?;
-        let input_len = self.zlib_input_byte_length(&input_value)?;
-        let dictionary_len = dictionary_value
-            .as_ref()
-            .map(|value| self.buffer_like_view(value).map(|view| view.byte_length))
-            .transpose()?
-            .unwrap_or(0);
-        let input_len_u64 = u64::try_from(input_len).unwrap_or(u64::MAX);
-        let dictionary_len_u64 = u64::try_from(dictionary_len).unwrap_or(u64::MAX);
-        if input_len_u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH
-            || dictionary_len_u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH
-        {
-            return Err(self.zlib_output_limit_error());
-        }
-
-        // Authenticate the full invocation label through borrowed register and
-        // Buffer-backing labels. Then prove the worst physical peak before the
-        // first attacker-sized clone or codec instruction: input + dictionary
-        // copies, codec workspace, the bounded output Vec, a maximum-size
-        // published Buffer, metadata, and all retained/temporary label clones.
-        let invocation_label = {
-            let mut dominant_label: Option<&Label> = None;
-            for index in 0..args.count {
-                let register =
-                    args.start
-                        .checked_add(index)
-                        .ok_or(InterpreterError::RegisterOutOfBounds {
-                            register: args.start,
-                            max: u32::MAX,
-                        })?;
-                let candidate = self.get_register_label(register)?;
-                if dominant_label.is_none_or(|current| candidate > current) {
-                    dominant_label = Some(candidate);
-                }
-            }
-            if let Value::Object(object_id) = &input_value
-                && let Some(candidate) = self.binary_storage_label_ref(*object_id)
-                && dominant_label.is_none_or(|current| candidate > current)
-            {
-                dominant_label = Some(candidate);
-            }
-            if let Some(Value::Object(object_id)) = dictionary_value.as_ref()
-                && let Some(candidate) = self.binary_storage_label_ref(*object_id)
-                && dominant_label.is_none_or(|current| candidate > current)
-            {
-                dominant_label = Some(candidate);
-            }
-            let label_bytes = dominant_label.map(Self::estimate_label_bytes).unwrap_or(0);
-            self.check_temporary_memory_budget(
-                input_len_u64
-                    .saturating_add(dictionary_len_u64)
-                    .saturating_add(ZLIB_CODEC_WORKSPACE_BYTES)
-                    .saturating_add(MAX_ARRAY_BUFFER_BYTE_LENGTH.saturating_mul(2))
-                    .saturating_add(ZLIB_IO_CHUNK_BYTES as u64)
-                    .saturating_add(ZLIB_PUBLICATION_METADATA_BYTES)
-                    .saturating_add(label_bytes.saturating_mul(3)),
-            )?;
-            dominant_label.cloned().unwrap_or(Label::Public)
-        };
-
-        self.charge_zlib_work(Self::zlib_work_cost(
-            input_len,
-            dictionary_len,
-            compress,
-            level,
-        ))?;
-        let input = self.zlib_input_bytes(&input_value)?;
-        let dictionary = dictionary_value
-            .as_ref()
-            .map(|value| self.bytes_for_buffer_like(value))
-            .transpose()?;
-        let result = if format == ZlibFormat::Brotli {
-            // bd-zlib-residual-l6ev2: Brotli has its own parameter surface
-            // (options.params keyed by zlib.constants.BROTLI_PARAM_*) and its
-            // own codec; it never shares the deflate dictionary/level path.
-            let (quality, lgwin) = self.zlib_brotli_params(options.as_ref())?;
-            if compress {
-                brotli_codec::compress(
-                    &input,
-                    quality,
-                    lgwin,
-                    MAX_ARRAY_BUFFER_BYTE_LENGTH as usize,
-                )
-            } else {
-                brotli_codec::decompress(&input, MAX_ARRAY_BUFFER_BYTE_LENGTH as usize)
-            }
-        } else if compress {
-            self.zlib_deflate_bytes(format, &input, dictionary.as_deref(), level)
-        } else {
-            self.zlib_inflate_bytes(format, &input, dictionary.as_deref())
-        };
-        // Codec workspaces are gone when the helper returns. Release the
-        // caller-owned input and dictionary clones before allocating the
-        // output Buffer so the publication preflight can describe the exact
-        // remaining peak: output Vec capacity + committed Buffer + labels.
-        drop(input);
-        drop(dictionary);
-
-        match (result, callback) {
-            (Ok(bytes), None) => {
-                let live_output_capacity = bytes.capacity();
-                self.alloc_zlib_buffer(&bytes, live_output_capacity, &invocation_label, true)
-            }
-            (Ok(bytes), Some(callback)) => {
-                let previous_heap_len = self.heap.len();
-                let previous_estimated_bytes = self.estimated_memory_bytes;
-                let live_output_capacity = bytes.capacity();
-                let value =
-                    self.alloc_zlib_buffer(&bytes, live_output_capacity, &invocation_label, false)?;
-                drop(bytes);
-                if let Err(error) = self.schedule_io_callback_with_label(
-                    callback,
-                    vec![Value::Null, value],
-                    invocation_label,
-                ) {
-                    self.rollback_heap_to_len(previous_heap_len);
-                    self.estimated_memory_bytes = previous_estimated_bytes;
-                    return Err(error);
-                }
-                Ok(Value::Undefined)
-            }
-            (Err(ZlibOperationFailure::Data { code, message }), None) => {
-                Err(self.zlib_sync_data_error(code, message, &invocation_label))
-            }
-            (Err(ZlibOperationFailure::Data { code, message }), Some(callback)) => {
-                self.schedule_zlib_data_error_callback(callback, code, message, invocation_label)
-            }
-            (Err(ZlibOperationFailure::OutputLimit), _) => Err(self.zlib_output_limit_error()),
-            (Err(ZlibOperationFailure::Resource(error)), _) => Err(error),
-        }
-    }
-
-    /// Read one `options.params` entry keyed by a `zlib.constants.BROTLI_PARAM_*`
-    /// numeric constant (the fixture shape is
-    /// `{ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }`, so the
-    /// property name is the decimal form of the constant).
-    pub(super) fn zlib_brotli_param(
-        &self,
-        options: Option<&Value>,
-        key: f64,
-    ) -> Result<Option<i64>, InterpreterError> {
-        let Some(params) = options.and_then(|value| self.fs_object_property(value, "params"))
-        else {
-            return Ok(None);
-        };
-        if matches!(params, Value::Undefined) {
-            return Ok(None);
-        }
-        let Value::Object(_) = &params else {
-            return Err(InterpreterError::TypeError {
-                expected: "object zlib brotli params".to_string(),
-                got: params.type_name().to_string(),
-            });
-        };
-        let key_name = if key.fract() == 0.0 {
-            format!("{}", key as i64)
-        } else {
-            format!("{key}")
-        };
-        match self.fs_object_property(&params, &key_name) {
-            None | Some(Value::Undefined) => Ok(None),
-            Some(Value::Int(value)) => Ok(Some(value)),
-            Some(Value::Float(value)) if value.inner().fract() == 0.0 => {
-                Ok(Some(value.inner() as i64))
-            }
-            Some(other) => Err(InterpreterError::RangeError {
-                message: format!(
-                    "zlib brotli parameter {key_name} must be an integer, got {}",
-                    other.type_name()
-                ),
-            }),
-        }
-    }
-
-    /// Parse the (quality, lgwin) pair for Brotli compression from
-    /// `options.params`. Unspecified parameters fall back to the Brotli
-    /// defaults Node exposes (`BROTLI_DEFAULT_QUALITY` = 11,
-    /// `BROTLI_DEFAULT_WINDOW` = 22).
-    pub(super) fn zlib_brotli_params(
-        &self,
-        options: Option<&Value>,
-    ) -> Result<(u32, u32), InterpreterError> {
-        const BROTLI_PARAM_QUALITY: f64 = 4.0;
-        const BROTLI_PARAM_LGWIN: f64 = 6.0;
-        let mut quality = 11u32;
-        let mut lgwin = 22u32;
-        if let Some(parsed) = self.zlib_brotli_param(options, BROTLI_PARAM_QUALITY)? {
-            let parsed = u32::try_from(parsed).map_err(|_| InterpreterError::RangeError {
-                message: format!("zlib brotli quality {parsed} is outside 0..=11"),
-            })?;
-            if parsed > 11 {
-                return Err(InterpreterError::RangeError {
-                    message: format!("zlib brotli quality {parsed} is outside 0..=11"),
-                });
-            }
-            quality = parsed;
-        }
-        if let Some(parsed) = self.zlib_brotli_param(options, BROTLI_PARAM_LGWIN)? {
-            let parsed = u32::try_from(parsed).map_err(|_| InterpreterError::RangeError {
-                message: format!("zlib brotli lgwin {parsed} is outside 10..=24"),
-            })?;
-            if !(10..=24).contains(&parsed) {
-                return Err(InterpreterError::RangeError {
-                    message: format!("zlib brotli lgwin {parsed} is outside 10..=24"),
-                });
-            }
-            lgwin = parsed;
-        }
-        Ok((quality, lgwin))
     }
 
     // ---------------------------------------------------------------------
@@ -11304,24 +10526,32 @@ impl InterpreterCore {
             "builtin:NetConnect" | "builtin:NetCreateConnection" => {
                 self.connect_loopback_socket(args)
             }
-            "builtin:ZlibCrc32" | "builtin:ZlibGzipSync" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibGunzipSync" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibDeflateSync" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibInflateSync" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibDeflateRawSync" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibInflateRawSync" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibUnzipSync" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibBrotliCompressSync" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibBrotliDecompressSync" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibGzip" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibGunzip" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibDeflate" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibInflate" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibDeflateRaw" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibInflateRaw" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibUnzip" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibBrotliCompress" => self.dispatch_zlib_hostcall(cap, args),
-            "builtin:ZlibBrotliDecompress" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibCrc32" | "builtin:ZlibGzipSync" => {
+                self.dispatch_zlib_hostcall(module, cap, args)
+            }
+            "builtin:ZlibGunzipSync" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibDeflateSync" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibInflateSync" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibDeflateRawSync" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibInflateRawSync" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibUnzipSync" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibBrotliCompressSync" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibBrotliDecompressSync" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibGzip" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibGunzip" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibDeflate" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibInflate" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibDeflateRaw" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibInflateRaw" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibUnzip" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibBrotliCompress" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibBrotliDecompress" => self.dispatch_zlib_hostcall(module, cap, args),
+            "builtin:ZlibStreamOpen"
+            | "builtin:ZlibStreamWrite"
+            | "builtin:ZlibStreamLeft"
+            | "builtin:ZlibStreamParams"
+            | "builtin:ZlibStreamReset"
+            | "builtin:ZlibStreamClose" => self.dispatch_zlib_stream(module, cap, args),
             "builtin:CryptoCreateHash" => self.crypto_create_hash(args),
             "builtin:CryptoCreateHmac" => self.crypto_create_hmac(args),
             "builtin:CryptoCreateSign" => match self.builtin_arg(args, 0)? {
@@ -13054,7 +12284,8 @@ impl InterpreterCore {
             | "builtin:NativeBufferModule"
             | "builtin:NativeStringDecoderModule"
             | "builtin:NativeStreamModule"
-            | "builtin:NativeWebStreamsModule" => {
+            | "builtin:NativeWebStreamsModule"
+            | "builtin:NativeZlibModule" => {
                 if args.count != 0 {
                     return Err(InterpreterError::TypeError {
                         expected: "zero native module dependency arguments".to_string(),
@@ -13072,6 +12303,10 @@ impl InterpreterCore {
                     // native Buffer carrier under Builtin authority without
                     // requiring ModuleLoad (bd-305gi.3, bd-cskfd).
                     self.source_builtin_module(module, NativeBuiltinModule::Buffer, None)
+                } else if cap == "builtin:NativeZlibModule" {
+                    // Its codecs reach nothing outside the program, and each
+                    // operation has its own gate.
+                    self.source_builtin_module(module, NativeBuiltinModule::Zlib, None)
                 } else if cap == "builtin:NativeWebStreamsModule" {
                     let descriptor = NativeBuiltinModule::StreamWeb.record("native-web-dependency");
                     if let Some(missing) = descriptor

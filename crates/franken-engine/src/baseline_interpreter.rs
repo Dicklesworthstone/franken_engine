@@ -59,7 +59,6 @@ use ed25519_dalek::{
     Signature as Ed25519Signature, Signer as Ed25519Signer, Verifier as Ed25519Verifier,
     VerifyingKey,
 };
-use flate2::{Compression, GzBuilder, read::MultiGzDecoder};
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use regex::RegexBuilder;
@@ -146,6 +145,7 @@ mod temporal;
 mod text_codec;
 mod uint8_codec;
 mod web_crypto;
+mod zlib;
 #[cfg(test)]
 use async_generator::AsyncGeneratorPhase;
 use async_generator::{AsyncGeneratorObject, AsyncGeneratorRuntime};
@@ -156,6 +156,7 @@ use object_integrity::ObjectIntegrityOperation;
 use primitive_conversion::PrimitiveConversion;
 pub(crate) use primitive_conversion::integer_prefix;
 use reflect_invocation::ReflectPropertyOperation;
+use zlib::codec::Failure as ZlibOperationFailure;
 
 use frankenengine_core::baseline_interpreter::windows_path;
 use frankenengine_core::object_model::{
@@ -1122,10 +1123,6 @@ const MEMORY_ESTIMATE_WRITABLE_TERMINAL_BASE_BYTES: u64 = 192;
 const MEMORY_ESTIMATE_WRITABLE_END_CALLBACK_BYTES: u64 = 160;
 /// BotGuard typed-array v1 per-buffer cap from bd-8enww.2.1.
 const MAX_ARRAY_BUFFER_BYTE_LENGTH: u64 = 8 * 1024 * 1024;
-/// Conservative workspace charge for zlib-rs's 32 KiB window, hash chains,
-/// pending buffers, and wrapper state. The current pure-Rust deflater uses
-/// roughly 311 KiB before caller-owned input/output storage.
-const ZLIB_CODEC_WORKSPACE_BYTES: u64 = 512 * 1024;
 const ZLIB_IO_CHUNK_BYTES: usize = 64 * 1024;
 /// Conservative upper bound for the two heap metadata records and their
 /// property strings published by one Buffer result. The exact allocator check
@@ -1175,44 +1172,6 @@ enum HostcallCapabilityClass {
     Runtime(RuntimeCapability),
     InternalAllowed,
     Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ZlibFormat {
-    Gzip,
-    Zlib,
-    Raw,
-    Auto,
-    Brotli,
-}
-
-#[derive(Debug)]
-enum ZlibOperationFailure {
-    Data { code: &'static str, message: String },
-    OutputLimit,
-    Resource(InterpreterError),
-}
-
-impl From<InterpreterError> for ZlibOperationFailure {
-    fn from(error: InterpreterError) -> Self {
-        Self::Resource(error)
-    }
-}
-
-impl ZlibOperationFailure {
-    fn data(message: impl Into<String>) -> Self {
-        Self::Data {
-            code: "Z_DATA_ERROR",
-            message: message.into(),
-        }
-    }
-
-    fn need_dictionary(message: impl Into<String>) -> Self {
-        Self::Data {
-            code: "Z_NEED_DICT",
-            message: message.into(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7729,7 +7688,6 @@ impl GlobalSeeds {
 
 /// Realm-owned provider objects, shared by bare and node-prefixed loads.
 const CRYPTO_MODULE_KEY: &str = "<module crypto>";
-const ZLIB_MODULE_KEY: &str = "<module zlib>";
 const HTTP_MODULE_KEY: &str = "<module http>";
 const HTTPS_MODULE_KEY: &str = "<module https>";
 const CHILD_PROCESS_MODULE_KEY: &str = "<module child_process>";
@@ -8349,6 +8307,16 @@ fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static s
         // What `isUtf8` and `isAscii` of `require('buffer')` call for long
         // input (bd-5g52h).
         .or_else(|| (tag == "builtin:BufferValidateBytes").then_some(("buffer", "validateBytes")))
+        // What `zlib_module.js` calls to run its streams (bd-bogmv).
+        .or(match tag {
+            "builtin:ZlibStreamOpen" => Some(("zlib", "streamOpen")),
+            "builtin:ZlibStreamWrite" => Some(("zlib", "streamWrite")),
+            "builtin:ZlibStreamLeft" => Some(("zlib", "streamLeft")),
+            "builtin:ZlibStreamParams" => Some(("zlib", "streamParams")),
+            "builtin:ZlibStreamReset" => Some(("zlib", "streamReset")),
+            "builtin:ZlibStreamClose" => Some(("zlib", "streamClose")),
+            _ => None,
+        })
         // querystring's native methods, including the parse/decode and
         // stringify/encode identity aliases (bd-305gi).
         .or_else(|| {
@@ -21526,6 +21494,9 @@ pub struct InterpreterCore {
     /// Non-forgeable hash/HMAC/cipher state keyed by the JS-visible object's
     /// heap identity. Guest `__type` fields are never consulted (bd-2z157).
     crypto_objects: BTreeMap<ObjectId, CryptoObjectState>,
+    /// The codecs of `node:zlib` streams, keyed by the private handle object
+    /// that the stream keeps.
+    zlib_streams: BTreeMap<ObjectId, zlib::ZlibStream>,
     stream_pipelines: BTreeMap<u32, StreamPipelineState>,
     next_stream_pipeline_token: u32,
     /// Finite `Readable.from` streams keyed by their JS-visible heap object.

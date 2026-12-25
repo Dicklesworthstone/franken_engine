@@ -1,0 +1,63 @@
+hidden: 107
+hidden codecs: 63
+proto of constants: null,null,null,null
+proto of codes: true
+kind range: throws RangeError ERR_OUT_OF_RANGE The value of "kind" is out of range. It must be >= 0 and <= 5. Received 9
+kind type: throws TypeError ERR_INVALID_ARG_TYPE The "kind" argument must be of type number. Received type string ('a')
+params range: throws RangeError ERR_OUT_OF_RANGE The value of "level" is out of range. It must be >= -1 and <= 9. Received 12
+params type: throws TypeError ERR_INVALID_ARG_TYPE The "level" argument must be of type number. Received type string ('1')
+params none: undefined
+reset closed: throws Error ERR_INTERNAL_ASSERTION zlib binding closed
+closed: true null
+sync closed: TypeError
+without new: true
+statics: Gzip 1,Zlib 2,ZlibBase 4
+brotli statics: BrotliCompress 1,Brotli 2,Zlib 2
+values: bytesWritten=0,_outOffset=0,_chunkSize=16384,_defaultFlushFlag=0,_finishFlushFlag=4,_defaultFullFlushFlag=3,_flushBoundIdx=0,_info=undefined,_maxOutputLength=9007199254740991,_rejectGarbageAfterEnd=false,_level=-1,_strategy=0,_mode=3
+brotli values: _outOffset=0,_chunkSize=16384,_defaultFlushFlag=0,_finishFlushFlag=2,_defaultFullFlushFlag=1,_flushBoundIdx=1,_info=undefined,_maxOutputLength=9007199254740991,_rejectGarbageAfterEnd=false
+names: _writeState,_readableState,_writableState,allowHalfOpen,bytesWritten,_handle,_outBuffer,_outOffset,_chunkSize,_defaultFlushFlag,_finishFlushFlag,_defaultFullFlushFlag,_flushBoundIdx,_info,_maxOutputLength,_rejectGarbageAfterEnd,_level,_strategy,_mode
+info: buffer,engine Gzip 5 true
+write state: Uint32Array 2 16384 true
+keys of prototype: _closed,reset,_flush,_final,flush,close,_destroy,_transform,_processChunk
+describe closed: functiontruetrue
+option errors: throws RangeError ERR_OUT_OF_RANGE The value of "options.level" is out of range. It must be >= -1 and <= 9. Received 12
+option errors 2: throws TypeError ERR_INVALID_ARG_TYPE The "options.params[key]" property must be of type number. Received type string ('a')
+option errors 3: throws TypeError ERR_INVALID_ARG_TYPE The "options.dictionary" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received type string ('abc')
+exported: createGzip 011 createGzip1,constants 010 ,codes 010 ,Gzip 111 Gzip1,gzipSync 111 syncBufferWrapper2,gzip 111 asyncBufferWrapper3,Z_SYNC_FLUSH 000 
+gzip: data,prefinish,finish,data,end,close in 54000 true true
+gzip end: data,prefinish,finish,data,end,close in 54000 true true
+gzip empty: prefinish,finish,data,end,close in 0 true true
+gunzip callback: data,written,prefinish,ended,finish,end,close size 54000 in 123 true true
+gunzip short: data,prefinish,finish,error Error Z_BUF_ERROR -5 unexpected end of file,close size 10843 in 50 true true
+gunzip bad: error Error Z_DATA_ERROR -3 incorrect header check,close size 0 in 0 true true
+gunzip nothing: prefinish,finish,error Error Z_BUF_ERROR -5 unexpected end of file,close size 0 in 0 true true
+inflate junk: data,end,prefinish,finish,close size 54000 in 111 true true
+inflate junk end: data,end,prefinish,finish,close size 54000 in 111 true true
+inflate junk later: data,end,prefinish,finish,close size 54000 in 111 true true
+inflate refuse junk: data,error TypeError ERR_TRAILING_JUNK_AFTER_STREAM_END undefined Trailing junk found after the end of the compressed stream,close size 54000 in 111 true true
+raw: data,prefinish,finish,end,close size 54000 in 105 true true
+two members: data,prefinish,finish,end,close size 108000 in 246 true true
+flush: data,flushed,data,again,prefinish,finish,data,end,close size 26 in 6 true true
+flush after end: data,prefinish,finish,data,end,flushed,close size 11 in 3 true true
+params: data,params undefined 0,same,prefinish,finish,data,end,close size 23 in 6 true true
+params stored: data,prefinish,finish,data,end,close size 516 in 500 true true
+close: close,closed size 0 in 0 true true
+destroy: error Error undefined undefined stop,close,written null size 0 in 0 true true
+reset: data,prefinish,finish,data,end,close size 22 in 6 true true
+brotli: prefinish,finish,data,end,close in 54000 true true
+brotli flush: data,flushed,prefinish,finish,data,end,close in 6 true true
+brotli bad: error Error ERR__ERROR_FORMAT_PADDING_2 -15 Decompression failed,close in 0 true true
+small chunks: data,prefinish,finish,end,close size 54000 in 123 true true
+string data gzip: data,prefinish,finish,data,end,close in 3 true true
+dictionary: error Error Z_NEED_DICT 2 Missing dictionary,close size 0 in 0 true true
+default finish: data,prefinish,finish,end,close size 17809 in 60 true true
+readable: true
+for await: 54000
+pipeline: true
+bad pipeline: Z_DATA_ERROR -3
+writeSync: 0 true hello hello
+processChunk: 45157 null 100
+processChunk rest: 54000
+too large: throws RangeError ERR_BUFFER_TOO_LARGE Cannot create a Buffer larger than 100 bytes
+own class: true
+async info: null buffer,engine 3

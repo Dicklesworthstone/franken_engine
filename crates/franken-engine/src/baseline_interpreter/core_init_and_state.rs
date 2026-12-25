@@ -1702,6 +1702,7 @@ impl InterpreterCore {
             url_search_params: BTreeMap::new(),
             cluster_facades: BTreeMap::new(),
             crypto_objects: BTreeMap::new(),
+            zlib_streams: BTreeMap::new(),
             stream_pipelines: BTreeMap::new(),
             next_stream_pipeline_token: 0,
             readable_from_streams: BTreeMap::new(),

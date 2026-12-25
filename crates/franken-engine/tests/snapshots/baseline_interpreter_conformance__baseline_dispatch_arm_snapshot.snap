@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=510
-unique=493
+total=517
+unique=500
 shared=17
 
 builtin:AggregateError
@@ -225,6 +225,7 @@ builtin:NativeEventsModule
 builtin:NativeStreamModule
 builtin:NativeStringDecoderModule
 builtin:NativeWebStreamsModule
+builtin:NativeZlibModule
 builtin:NetConnect
 builtin:NetCreateConnection
 builtin:NetCreateServer
@@ -492,6 +493,12 @@ builtin:ZlibInflate
 builtin:ZlibInflateRaw
 builtin:ZlibInflateRawSync
 builtin:ZlibInflateSync
+builtin:ZlibStreamClose
+builtin:ZlibStreamLeft
+builtin:ZlibStreamOpen
+builtin:ZlibStreamParams
+builtin:ZlibStreamReset
+builtin:ZlibStreamWrite
 builtin:ZlibUnzip
 builtin:ZlibUnzipSync
 builtin:isFinite

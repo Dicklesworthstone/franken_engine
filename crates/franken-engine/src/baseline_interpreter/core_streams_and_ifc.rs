@@ -7612,6 +7612,7 @@ impl InterpreterCore {
         self.clear_url_execution_state();
         self.clear_cluster_execution_state();
         self.clear_crypto_execution_state();
+        self.clear_zlib_execution_state();
         self.clear_stream_pipeline_execution_state()?;
         self.clear_readable_execution_state();
         self.clear_writable_execution_state();
@@ -16365,32 +16366,6 @@ impl InterpreterCore {
         Ok(prototype)
     }
 
-    /// The codec functions retain their existing work, output, memory and
-    /// callback-label checks when passed across a module or invoked indirectly.
-    pub(super) fn zlib_core_module(&mut self) -> Result<Value, InterpreterError> {
-        if let Some(object) = self.builtin_prototypes.get(ZLIB_MODULE_KEY) {
-            return Ok(Value::Object(*object));
-        }
-        let constants = self.zlib_constants()?;
-        let mut members: Vec<(&str, Value)> = crate::lowering_pipeline::ZLIB_METHOD_NAMES
-            .iter()
-            .map(|&name| {
-                let tag = crate::lowering_pipeline::zlib_method_capability(name)
-                    .expect("native zlib exports share the lowering inventory");
-                (
-                    name,
-                    Value::BuiltinFunction(BuiltinFunction::static_hostcall(tag)),
-                )
-            })
-            .collect();
-        members.push(("constants", constants));
-        let object = self.alloc_object_with_properties(&members)?;
-        self.mutate_builtin_prototypes(|prototypes| {
-            prototypes.insert(ZLIB_MODULE_KEY.to_string(), object);
-        });
-        Ok(Value::Object(object))
-    }
-
     /// `require('timers')` (bd-9vouw.231): Node's timers module, whose six
     /// timer functions are the realm's own. xml2js reads
     /// `require('timers').setImmediate`; the timers facade lowers only the
@@ -16640,6 +16615,7 @@ impl InterpreterCore {
             ("signals", signals),
             ("priority", priority),
         ])?;
+        self.store_prototype_link(object_id, None);
         Ok(Value::Object(object_id))
     }
 
@@ -16907,7 +16883,6 @@ impl InterpreterCore {
         match native {
             NativeBuiltinModule::Console => self.console_core_module(),
             NativeBuiltinModule::Crypto => self.crypto_core_module(),
-            NativeBuiltinModule::Zlib => self.zlib_core_module(),
             NativeBuiltinModule::Https => self.http_core_module(module, true),
             NativeBuiltinModule::Net => self.net_core_module(module, false),
             NativeBuiltinModule::Tls => self.net_core_module(module, true),
@@ -16949,6 +16924,7 @@ impl InterpreterCore {
             | NativeBuiltinModule::Module
             | NativeBuiltinModule::V8
             | NativeBuiltinModule::WorkerThreads
+            | NativeBuiltinModule::Zlib
             | NativeBuiltinModule::DiagnosticsChannel => {
                 self.source_builtin_module(module, native, import_bound)
             }
@@ -17153,10 +17129,7 @@ impl InterpreterCore {
                     "KeyObject",
                 ])
                 .collect(),
-            NativeBuiltinModule::Zlib => crate::lowering_pipeline::ZLIB_METHOD_NAMES
-                .into_iter()
-                .chain(["constants"])
-                .collect(),
+            NativeBuiltinModule::Zlib => zlib::EXPORTS.to_vec(),
             NativeBuiltinModule::Buffer => vec![
                 "Buffer",
                 "SlowBuffer",
@@ -17774,7 +17747,7 @@ impl InterpreterCore {
             return None;
         }
         let origin = self.closure_module_origins.get(closure_id)?;
-        const FACTORIES: [(NativeBuiltinModule, &str); 11] = [
+        const FACTORIES: [(NativeBuiltinModule, &str); 12] = [
             (
                 NativeBuiltinModule::AsyncHooks,
                 "\0franken-engine/native-async_hooks",
@@ -17810,6 +17783,7 @@ impl InterpreterCore {
                 NativeBuiltinModule::WorkerThreads,
                 "\0franken-engine/native-worker_threads",
             ),
+            (NativeBuiltinModule::Zlib, "\0franken-engine/native-zlib"),
         ];
         let provider = FACTORIES
             .iter()
@@ -17960,6 +17934,7 @@ impl InterpreterCore {
             NativeBuiltinModule::WorkerThreads => Some(include_str!(
                 "../lowering_pipeline/worker_threads_module.js"
             )),
+            NativeBuiltinModule::Zlib => Some(include_str!("../lowering_pipeline/zlib_module.js")),
             _ => None,
         };
         if let Some(classes) = classes {
@@ -18788,6 +18763,11 @@ impl InterpreterCore {
             NativeBuiltinModule::Buffer => (
                 NativeBuiltinModule::Buffer,
                 "\0franken-engine/native-buffer",
+                None,
+            ),
+            NativeBuiltinModule::Zlib => (
+                NativeBuiltinModule::Zlib,
+                "\0franken-engine/native-zlib",
                 None,
             ),
             NativeBuiltinModule::Util => {

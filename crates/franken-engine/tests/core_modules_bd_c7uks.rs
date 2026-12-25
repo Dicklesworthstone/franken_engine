@@ -1,6 +1,6 @@
 //! `constants`, `dns`, `http2`, `v8`, `worker_threads` and `cluster` as modules
-//! that a program can load (bd-c7uks), all of `module` (bd-9qapu), and the
-//! classes of `http` (bd-m7mgf). Packages such as `graceful-fs`, `koa`, `axios`,
+//! that a program can load (bd-c7uks), all of `module` (bd-9qapu), the classes
+//! of `http` (bd-m7mgf) and those of `zlib` (bd-bogmv). Packages such as `graceful-fs`, `koa`, `axios`,
 //! `pino`, `@babel/core` and `express` load them on their way and used to stop
 //! there.
 //!
@@ -136,6 +136,23 @@ fn http_has_the_classes_and_tables_of_node() {
     matches_node("http");
 }
 
+#[test]
+fn zlib_checks_options_and_input_like_node() {
+    matches_node("zlib");
+}
+
+#[test]
+fn zlib_streams_work_like_those_of_node() {
+    matches_node("zlib_streams");
+}
+
+/// Which bytes and which seeds `zlib.crc32` takes, and what it answers for
+/// every UTF-16 unit and for texts and buffers cut at any place.
+#[test]
+fn a_checksum_is_that_of_node() {
+    matches_node("crc32");
+}
+
 /// Runs the program with the listed grants under `agent-sandbox`.
 fn sandboxed(program: &Path, grants: &[&str], settings: serde_json::Value) -> Output {
     let grants: Vec<_> = grants
@@ -238,7 +255,7 @@ fn the_list_of_core_modules_follows_the_selected_release() {
     }
 }
 
-const MODULES: [&str; 9] = [
+const MODULES: [&str; 10] = [
     "constants",
     "dns",
     "dns/promises",
@@ -248,6 +265,7 @@ const MODULES: [&str; 9] = [
     "v8",
     "worker_threads",
     "cluster",
+    "zlib",
 ];
 
 #[test]
@@ -336,7 +354,7 @@ dns.lookup('localhost', (e, address, family) => console.log('localhost', e, addr
 /// print a text that is not protected.
 #[test]
 fn a_protected_value_stays_protected_on_its_way_through() {
-    const WAYS: [(&str, &str); 8] = [
+    const WAYS: [(&str, &str); 9] = [
         (
             "port",
             "const { port1, port2 } = new (require('worker_threads').MessageChannel)();\n\
@@ -373,6 +391,12 @@ fn a_protected_value_stays_protected_on_its_way_through() {
             "header of an incoming message",
             "const m = new (require('http').IncomingMessage)(null);\n\
              m._addHeaderLines(['X', text], 2); console.log(m.headers.x);",
+        ),
+        (
+            "zlib stream",
+            "const z = require('zlib'), s = z.createGzip(), parts = [];\n\
+             s.on('data', (part) => parts.push(part));\n\
+             s.on('end', () => console.log(z.gunzipSync(Buffer.concat(parts)).toString())); s.end(text);",
         ),
     ];
     let dir = temp_dir("fe_core_module_labels");

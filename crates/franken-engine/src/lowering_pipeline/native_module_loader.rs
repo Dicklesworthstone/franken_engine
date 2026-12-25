@@ -125,7 +125,10 @@ impl Walk for ModuleReferences<'_> {
 pub(super) fn deferred(initializer: Expression) -> Result<Expression, LoweringPipelineError> {
     if matches!(&initializer, Expression::Call { callee, arguments, .. }
         if matches!(callee.as_ref(), Expression::Identifier(name)
-            if matches!(name.as_str(), "%NativeWebStreamsModule" | "%NativeBufferModule"))
+            if matches!(
+                name.as_str(),
+                "%NativeWebStreamsModule" | "%NativeBufferModule" | "%NativeZlibModule"
+            ))
             && arguments.is_empty())
     {
         // This provider already owns the realm cache and authenticates every
@@ -357,7 +360,10 @@ mod rewrite_tests {
                         assert_eq!(arguments.len(), 1, "defer {name}");
                     }
                     Expression::ArrowFunction { params, body, .. }
-                        if matches!(name.as_str(), "%buffer_module" | "%web_streams") =>
+                        if matches!(
+                            name.as_str(),
+                            "%buffer_module" | "%web_streams" | "%zlib_module"
+                        ) =>
                     {
                         assert!(params.is_empty(), "provider arrow takes no args for {name}");
                         assert!(
@@ -374,6 +380,7 @@ mod rewrite_tests {
                                                         id.as_str(),
                                                         "%NativeBufferModule"
                                                             | "%NativeWebStreamsModule"
+                                                            | "%NativeZlibModule"
                                                     )
                                             ) && arguments.is_empty()
                                     )

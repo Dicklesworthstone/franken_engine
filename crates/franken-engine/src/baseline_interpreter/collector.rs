@@ -1607,6 +1607,13 @@ impl InterpreterCore {
             }
             live
         });
+        self.zlib_streams.retain(|id, stream| {
+            let live = !heap.is_reclaimed(id.0 as usize);
+            if !live {
+                released_state_bytes = released_state_bytes.saturating_add(stream.memory_bytes());
+            }
+            live
+        });
         // A reclaimed stream's terminal state had nothing pending (pending
         // ones are roots, bd-9vouw.164).
         self.writable_terminal_states.retain(|id, state| {
@@ -2496,6 +2503,7 @@ impl InterpreterCore {
             cluster_facades,
             // Weak: no heap references, purged after the sweep.
             crypto_objects: _,
+            zlib_streams: _,
             stream_pipelines,
             next_stream_pipeline_token: _,
             readable_from_streams,

@@ -447,6 +447,7 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:ZlibGzipSync"
             | "builtin:ZlibInflateRawSync"
             | "builtin:ZlibInflateSync"
+            | "builtin:ZlibStreamOpen"
             | "builtin:ZlibUnzipSync"
             | "builtin:ArrayFrom"
             | "builtin:ArrayOf"
@@ -705,7 +706,15 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
             | "builtin:CryptoObjectSetAuthTag"
             | "builtin:CryptoObjectSign"
             | "builtin:CryptoObjectVerify"
-            | "builtin:CryptoObjectEnd" => BuiltinUse::Stores(1),
+            | "builtin:CryptoObjectEnd"
+            // The same holds for a stream of `node:zlib`. How much it gives
+            // back depends on the data, and so does the size of that Buffer:
+            // `zlib_module.js` branches on it with its label.
+            | "builtin:ZlibStreamWrite"
+            | "builtin:ZlibStreamLeft"
+            | "builtin:ZlibStreamParams"
+            | "builtin:ZlibStreamReset"
+            | "builtin:ZlibStreamClose" => BuiltinUse::Stores(1),
             _ => match tag.strip_prefix(APPLY_HOSTCALL_TARGET_PREFIX) {
                 Some(target) if hostcall_derives_result(target) => BuiltinUse::Derives,
                 Some(_) => BuiltinUse::Acts,

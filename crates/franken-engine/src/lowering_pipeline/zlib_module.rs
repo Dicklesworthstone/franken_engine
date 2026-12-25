@@ -1,20 +1,20 @@
-//! First-class compression exports, sharing existing codec hostcalls and budgets.
-//! No provider, external engine, new codec, or new capability is introduced.
+//! `node:zlib`: the functions that work on a whole input, and the stream classes
+//! (bd-bogmv). Both use the native codecs with their budgets and labels.
 
 pub(super) const BINDING: &str = "%zlib_module";
 pub(super) const SOURCE: &str = include_str!("zlib_module.js");
 pub(super) const GLOBALS: [&str; 9] = [
     "ArrayBuffer",
-    "DataView",
+    "Buffer",
+    "Error",
     "Object",
     "RangeError",
-    "Reflect",
     "String",
+    "Symbol",
     "TypeError",
-    "Uint8Array",
     "Uint32Array",
 ];
-pub(super) const PLACEHOLDERS: [(&str, &str); 19] = [
+pub(super) const PLACEHOLDERS: [(&str, &str); 26] = [
     ("__franken_zlib_gzip_sync", "%ZlibGzipSync"),
     ("__franken_zlib_gunzip_sync", "%ZlibGunzipSync"),
     ("__franken_zlib_deflate_sync", "%ZlibDeflateSync"),
@@ -40,6 +40,13 @@ pub(super) const PLACEHOLDERS: [(&str, &str); 19] = [
     ("__franken_zlib_brotli_compress", "%ZlibBrotliCompress"),
     ("__franken_zlib_brotli_decompress", "%ZlibBrotliDecompress"),
     ("__franken_zlib_constants", "%ZlibConstants"),
+    ("__franken_zlib_crc32", "%ZlibCrc32"),
+    ("__franken_zlib_stream_open", "%ZlibStreamOpen"),
+    ("__franken_zlib_stream_write", "%ZlibStreamWrite"),
+    ("__franken_zlib_stream_left", "%ZlibStreamLeft"),
+    ("__franken_zlib_stream_params", "%ZlibStreamParams"),
+    ("__franken_zlib_stream_reset", "%ZlibStreamReset"),
+    ("__franken_zlib_stream_close", "%ZlibStreamClose"),
 ];
 
 pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
@@ -63,6 +70,13 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%ZlibBrotliCompress" => Some("builtin:ZlibBrotliCompress"),
         "%ZlibBrotliDecompress" => Some("builtin:ZlibBrotliDecompress"),
         "%ZlibConstants" => Some("builtin:ZlibConstants"),
+        "%ZlibCrc32" => Some("builtin:ZlibCrc32"),
+        "%ZlibStreamOpen" => Some("builtin:ZlibStreamOpen"),
+        "%ZlibStreamWrite" => Some("builtin:ZlibStreamWrite"),
+        "%ZlibStreamLeft" => Some("builtin:ZlibStreamLeft"),
+        "%ZlibStreamParams" => Some("builtin:ZlibStreamParams"),
+        "%ZlibStreamReset" => Some("builtin:ZlibStreamReset"),
+        "%ZlibStreamClose" => Some("builtin:ZlibStreamClose"),
         _ => None,
     }
 }
@@ -71,7 +85,8 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
 // request in this program belongs to one of its proven top-level aliases.
 // Mixing an elided alias with a materialized one would ignore public export
 // replacement through the latter. Constants also have observable identity,
-// so they use the cached module rather than repeated native allocations.
+// so they use the cached module rather than repeated native allocations. And
+// only the module's functions answer the option `info`.
 pub(super) fn claimed_declarators(
     body: &[super::Statement],
 ) -> std::collections::BTreeSet<(usize, usize)> {
@@ -84,6 +99,7 @@ pub(super) fn claimed_declarators(
     struct Uses {
         requests: usize,
         constants: bool,
+        info: bool,
     }
     impl Walk for Uses {
         fn expression(&mut self, expression: &mut Expression) -> Outcome {
@@ -106,6 +122,13 @@ pub(super) fn claimed_declarators(
             {
                 self.constants = true;
             }
+            if let Expression::ObjectLiteral(properties) = &*expression {
+                self.info |= properties.iter().any(|property| {
+                    property.computed
+                        || matches!(&property.key, Expression::Identifier(n) if n == "info")
+                        || matches!(&property.key, Expression::StringLiteral(n) if *n == "info")
+                });
+            }
             walk_expression(self, expression)
         }
     }
@@ -124,8 +147,9 @@ pub(super) fn claimed_declarators(
     let mut uses = Uses {
         requests: 0,
         constants: false,
+        info: false,
     };
-    if uses.statements(&mut body.to_vec()).is_err() || uses.constants {
+    if uses.statements(&mut body.to_vec()).is_err() || uses.constants || uses.info {
         return BTreeSet::new();
     }
     let confirmed = super::super::confirmed_zlib_module_aliases(body, &BTreeMap::new());
@@ -160,8 +184,8 @@ pub(super) fn claimed_declarators(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        PureModule, is_module_declaration, module_source, parse_module_source,
-        rewrite_util_requires, tests::free_names,
+        PureModule, is_module_declaration, module_source, module_source_with_runtime_sources,
+        parse_module_source, rewrite_util_requires, tests::free_names,
     };
     use super::*;
     use crate::ast::{ParseGoal, SyntaxTree};
@@ -192,6 +216,7 @@ mod tests {
             "const a=require('zlib'); const b=require('node:zlib'); b.gzipSync=f; a.gzipSync('x');",
             "const z=require('node:zlib'); console.log(z.constants===z.constants);",
             "const {crc32}=require('node:zlib'); const check=crc32; check('package');",
+            "const z=require('zlib'); z.gzipSync('x', {info: true});",
         ] {
             let tree = parse(source);
             let rewritten = rewrite_util_requires(&tree)
@@ -304,15 +329,24 @@ mod tests {
     fn compression_source_uses_exact_native_contracts_and_protects_guest_object_binding() {
         let mut expected: BTreeSet<String> = GLOBALS.iter().map(|s| (*s).into()).collect();
         expected.extend(PLACEHOLDERS.iter().map(|(name, _)| (*name).into()));
+        expected.insert("__franken_core_dependency".into());
         assert_eq!(
             free_names(&mut parse_module_source(PureModule::Zlib).unwrap()),
             expected
         );
+        // A program loads the retained factory, which protects its globals.
         let names: BTreeSet<String> = GLOBALS.iter().map(|name| (*name).into()).collect();
-        let mut protected = BTreeSet::from(["globalThis".to_string()]);
-        protected.extend(PLACEHOLDERS.iter().map(|(_, name)| (*name).into()));
         assert_eq!(
             free_names(&mut module_source(&names, PureModule::Zlib).unwrap()),
+            BTreeSet::from(["%NativeZlibModule".to_string()])
+        );
+        let mut protected = BTreeSet::from(["globalThis".to_string()]);
+        protected.extend(PLACEHOLDERS.iter().map(|(_, name)| (*name).into()));
+        protected.insert("%NativeCoreDependency".into());
+        assert_eq!(
+            free_names(
+                &mut module_source_with_runtime_sources(&names, PureModule::Zlib, true).unwrap()
+            ),
             protected
         );
         for (placeholder, intrinsic) in PLACEHOLDERS {

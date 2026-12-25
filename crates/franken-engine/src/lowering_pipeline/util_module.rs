@@ -233,6 +233,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%BufferResolveObjectUrl" => Some("builtin:UrlResolveObjectUrl"),
         "%NativeStreamModule" => Some("builtin:NativeStreamModule"),
         "%NativeWebStreamsModule" => Some("builtin:NativeWebStreamsModule"),
+        "%NativeZlibModule" => Some("builtin:NativeZlibModule"),
         _ => fs_module::intrinsic_capability(name)
             .or_else(|| zlib_module::intrinsic_capability(name))
             .or_else(|| process_module::intrinsic_capability(name))
@@ -999,6 +1000,10 @@ fn native_runtime_wrapper(native: NativeBuiltinModule) -> Option<(&'static str, 
         NativeBuiltinModule::Punycode => Some((
             "module.exports = require('punycode');",
             PUNYCODE_SOURCE.len() + loader_bytes,
+        )),
+        NativeBuiltinModule::Zlib => Some((
+            "module.exports = require('zlib');",
+            zlib_module::SOURCE.len() + loader_bytes,
         )),
         NativeBuiltinModule::Process => Some((
             "module.exports = require('process');",
@@ -2032,18 +2037,22 @@ fn module_source_with_runtime_sources(
     module: PureModule,
     retain_runtime_sources: bool,
 ) -> Result<Expression, LoweringPipelineError> {
-    if matches!(module, PureModule::WebStreams | PureModule::Buffer) && !retain_runtime_sources {
+    let shared = match module {
+        PureModule::Buffer => Some("%NativeBufferModule"),
+        PureModule::WebStreams => Some("%NativeWebStreamsModule"),
+        PureModule::Zlib => Some("%NativeZlibModule"),
+        _ => None,
+    };
+    if let Some(provider) = shared
+        && !retain_runtime_sources
+    {
         // Every public and bridge-private load must share the retained
         // factory. Its native publication captures the private stream brand
         // before exports escape and checks module authority on each load.
         // The authenticated factory itself retains source below, so this
         // forwarding path cannot recursively initialize the same provider.
         return Ok(Expression::Call {
-            callee: Box::new(Expression::Identifier(if module == PureModule::Buffer {
-                "%NativeBufferModule".into()
-            } else {
-                "%NativeWebStreamsModule".into()
-            })),
+            callee: Box::new(Expression::Identifier(provider.into())),
             arguments: Vec::new(),
             span: None,
             diagnostic_site: Default::default(),
@@ -2480,6 +2489,8 @@ mod tests {
         for constant in ["undefined", "NaN", "Infinity"] {
             walker.free.remove(constant);
         }
+        // `object.#name` parses its private name as an identifier.
+        walker.free.retain(|name| !name.starts_with('#'));
         walker.free
     }
 

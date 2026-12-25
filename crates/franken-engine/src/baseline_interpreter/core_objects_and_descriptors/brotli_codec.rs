@@ -1,4 +1,4 @@
-//! Bounded output storage for Brotli, gzip and HTTP content decoding.
+//! Bounded decoding of HTTP content codings.
 use super::ZlibOperationFailure;
 use crate::baseline_interpreter::InterpreterError;
 use std::io::{self, Read, Write};
@@ -10,39 +10,20 @@ pub(super) struct Output {
 }
 
 impl Output {
-    fn new(limit: usize) -> Self {
-        Self {
+    fn for_http(limit: usize) -> Result<Self, ZlibOperationFailure> {
+        let mut output = Self {
             bytes: Vec::new(),
             limit,
             exceeded: false,
-        }
-    }
-
-    fn for_http(limit: usize) -> Result<Self, ZlibOperationFailure> {
-        Self::reserved(limit, "failed to allocate admitted HTTP decoded body")
-    }
-
-    pub(super) fn reserved(
-        limit: usize,
-        allocation_error: &'static str,
-    ) -> Result<Self, ZlibOperationFailure> {
-        let mut output = Self::new(limit);
+        };
         // Reserve once after the caller admits the entire output. Growing this
         // Vec alongside the previous stacked layer could retain three buffers.
         output.bytes.try_reserve_exact(limit).map_err(|_| {
             ZlibOperationFailure::Resource(InterpreterError::InternalError {
-                details: allocation_error.to_string(),
+                details: "failed to allocate admitted HTTP decoded body".to_string(),
             })
         })?;
         Ok(output)
-    }
-
-    pub(super) fn into_bytes(self) -> Result<Vec<u8>, ZlibOperationFailure> {
-        if self.exceeded {
-            Err(ZlibOperationFailure::OutputLimit)
-        } else {
-            Ok(self.bytes)
-        }
     }
 }
 
@@ -67,45 +48,6 @@ impl Write for Output {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-pub(super) fn compress(
-    input: &[u8],
-    quality: u32,
-    lgwin: u32,
-    limit: usize,
-) -> Result<Vec<u8>, ZlibOperationFailure> {
-    let params = brotli::enc::backward_references::BrotliEncoderParams {
-        quality: quality as i32,
-        lgwin: lgwin as i32,
-        ..Default::default()
-    };
-    let mut output = Output::new(limit);
-    {
-        let mut writer = brotli::CompressorWriter::with_params(&mut output, 4096, &params);
-        writer
-            .write_all(input)
-            .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-        writer
-            .flush()
-            .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-    }
-    // CompressorWriter emits final bytes from Drop, which cannot return errors.
-    output.into_bytes()
-}
-
-pub(super) fn decompress(input: &[u8], limit: usize) -> Result<Vec<u8>, ZlibOperationFailure> {
-    if input.is_empty() {
-        return Err(ZlibOperationFailure::data("unexpected end of brotli input"));
-    }
-    let mut reader = brotli::Decompressor::new(input, 4096);
-    let mut output = Output::new(limit);
-    let result = io::copy(&mut reader, &mut output);
-    if output.exceeded {
-        return Err(ZlibOperationFailure::OutputLimit);
-    }
-    result.map_err(|error| ZlibOperationFailure::data(error.to_string()))?;
-    Ok(output.bytes)
 }
 
 const HTTP_IO_CHUNK_BYTES: usize = 8192;
@@ -350,35 +292,6 @@ fn decode_http_brotli(
 mod tests {
     use super::*;
 
-    #[test]
-    fn both_codecs_accept_exact_limits_and_reject_one_byte_less() {
-        let input = b"a bounded Brotli round trip".repeat(600);
-        let encoded = compress(&input, 4, 16, 4096).expect("compress");
-        assert_eq!(
-            compress(&input, 4, 16, encoded.len()).ok(),
-            Some(encoded.clone())
-        );
-        assert!(matches!(
-            compress(&input, 4, 16, encoded.len() - 1),
-            Err(ZlibOperationFailure::OutputLimit)
-        ));
-        assert!(matches!(
-            decompress(&encoded, input.len() - 1),
-            Err(ZlibOperationFailure::OutputLimit)
-        ));
-        assert_eq!(decompress(&encoded, input.len()).ok(), Some(input));
-    }
-
-    #[test]
-    fn empty_output_and_invalid_input_remain_distinct() {
-        let encoded = compress(&[], 4, 16, 64).expect("encode empty");
-        assert_eq!(decompress(&encoded, 0).ok(), Some(Vec::new()));
-        assert!(matches!(
-            decompress(&[], 64),
-            Err(ZlibOperationFailure::Data { .. })
-        ));
-    }
-
     fn encode_http(coding: &str, input: &[u8]) -> Vec<u8> {
         match coding {
             "gzip" => {
@@ -393,7 +306,13 @@ mod tests {
                 writer.write_all(input).expect("deflate fixture");
                 writer.finish().expect("finish deflate fixture")
             }
-            "br" => compress(input, 4, 16, input.len() + 4096).expect("Brotli fixture"),
+            "br" => {
+                let mut encoded = Vec::new();
+                brotli::CompressorWriter::new(&mut encoded, 4096, 4, 16)
+                    .write_all(input)
+                    .expect("Brotli fixture");
+                encoded
+            }
             _ => panic!("unsupported fixture coding"),
         }
     }
@@ -596,8 +515,12 @@ mod tests {
                 .write_all(&input)
                 .expect("large-window Brotli fixture");
         }
-        // The existing node:zlib decoder deliberately keeps its wider format.
-        assert_eq!(decompress(&encoded, input.len()).ok(), Some(input.clone()));
+        // A decoder that allows such windows reads the fixture.
+        let mut decoded = Vec::new();
+        brotli::Decompressor::new(&encoded[..], 4096)
+            .read_to_end(&mut decoded)
+            .expect("large-window decoder");
+        assert_eq!(decoded, input);
         assert!(matches!(
             decode_http_unmetered("br", &encoded, input.len()),
             Err(ZlibOperationFailure::Data { .. })

@@ -7038,6 +7038,7 @@ impl InterpreterCore {
             .saturating_add(self.url_search_params_memory_bytes())
             .saturating_add(self.cluster_facades_memory_bytes())
             .saturating_add(self.crypto_objects_memory_bytes())
+            .saturating_add(self.zlib_streams_memory_bytes())
             .saturating_add(self.stream_pipelines_memory_bytes())
             .saturating_add(self.readable_from_streams_memory_bytes())
             .saturating_add(self.readable_terminal_states_memory_bytes())

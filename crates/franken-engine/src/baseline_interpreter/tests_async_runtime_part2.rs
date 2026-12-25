@@ -15337,14 +15337,14 @@ fn zlib_crc32_releases_rope_scratch_on_refusal_and_never_joins_the_input() {
     let args = RegRange { start: 0, count: 1 };
     core.config.instruction_budget = core.instructions_executed + 260;
     assert!(matches!(
-        core.dispatch_zlib_hostcall("builtin:ZlibCrc32", args),
+        core.dispatch_zlib_hostcall(None, "builtin:ZlibCrc32", args),
         Err(InterpreterError::BudgetExhausted { .. })
     ));
     assert_eq!(core.json_parse_temporary_bytes, 17);
     assert!(core.pending_hostcall_result_label.is_none());
     core.config.instruction_budget = u64::MAX;
     assert_eq!(
-        core.dispatch_zlib_hostcall("builtin:ZlibCrc32", args)
+        core.dispatch_zlib_hostcall(None, "builtin:ZlibCrc32", args)
             .unwrap(),
         Value::Int(2_241_285_434)
     );
@@ -15361,7 +15361,7 @@ fn zlib_crc32_never_publishes_on_cancellation_or_counter_overflow() {
     core.config.instruction_budget = u64::MAX;
     core.instructions_executed = u64::MAX;
     assert!(matches!(
-        core.dispatch_zlib_hostcall("builtin:ZlibCrc32", args),
+        core.dispatch_zlib_hostcall(None, "builtin:ZlibCrc32", args),
         Err(InterpreterError::BudgetExhausted { .. })
     ));
     assert_eq!(core.instructions_executed, u64::MAX);
@@ -15370,7 +15370,7 @@ fn zlib_crc32_never_publishes_on_cancellation_or_counter_overflow() {
     token.cancel();
     core.config.cancellation_token = Some(token);
     assert!(matches!(
-        core.dispatch_zlib_hostcall("builtin:ZlibCrc32", args),
+        core.dispatch_zlib_hostcall(None, "builtin:ZlibCrc32", args),
         Err(InterpreterError::Cancelled)
     ));
     assert_eq!(core.instructions_executed, 0);
@@ -15389,7 +15389,11 @@ fn zlib_buffer_and_dictionary_backing_labels_reach_output_bd_fdqd4() {
         .expect("source register");
 
     let Value::Object(compressed) = core
-        .dispatch_zlib_hostcall("builtin:ZlibGzipSync", RegRange { start: 0, count: 1 })
+        .dispatch_zlib_hostcall(
+            None,
+            "builtin:ZlibGzipSync",
+            RegRange { start: 0, count: 1 },
+        )
         .expect("classified gzip")
     else {
         panic!("gzip must return a Buffer");
@@ -15416,102 +15420,17 @@ fn zlib_buffer_and_dictionary_backing_labels_reach_output_bd_fdqd4() {
         .expect("public options label");
 
     let Value::Object(compressed) = core
-        .dispatch_zlib_hostcall("builtin:ZlibDeflateSync", RegRange { start: 0, count: 2 })
+        .dispatch_zlib_hostcall(
+            None,
+            "builtin:ZlibDeflateSync",
+            RegRange { start: 0, count: 2 },
+        )
         .expect("dictionary deflate")
     else {
         panic!("deflate must return a Buffer");
     };
     assert_eq!(core.binary_storage_label(compressed), Label::Secret);
     assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
-}
-
-#[test]
-fn zlib_windowed_output_preserves_wire_bytes_dictionaries_and_capacity() {
-    let core = test_interpreter();
-    let limit = MAX_ARRAY_BUFFER_BYTE_LENGTH as usize;
-    let dictionary = b"known response prefixes and request identifiers".as_slice();
-    // Seeded, poorly compressible bytes force multiple output windows at
-    // nonzero compression levels. Level zero also covers stored blocks.
-    let mut state = 0x92e4_71b3_u32;
-    let bytes: Vec<u8> = (0..ZLIB_IO_CHUNK_BYTES * 3 + 17)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
-    for (input, level) in [
-        (&bytes[..0], 6),
-        (&bytes[..13], 6),
-        (&bytes[..ZLIB_IO_CHUNK_BYTES - 1], 0),
-        (&bytes[..ZLIB_IO_CHUNK_BYTES], 1),
-        (&bytes[..ZLIB_IO_CHUNK_BYTES + 1], 9),
-        (bytes.as_slice(), 6),
-    ] {
-        for (format, header) in [(ZlibFormat::Zlib, true), (ZlibFormat::Raw, false)] {
-            for preset in [None, Some(dictionary)] {
-                let mut reference = zlib_rs::Deflate::new(level, header, 15);
-                if let Some(dict) = preset {
-                    reference.set_dictionary(dict).unwrap();
-                }
-                // The independent wire reference uses the original full-capacity slice.
-                let mut expected = vec![0; limit];
-                assert_eq!(
-                    reference
-                        .compress(input, &mut expected, zlib_rs::DeflateFlush::Finish)
-                        .unwrap(),
-                    zlib_rs::Status::StreamEnd,
-                );
-                expected.truncate(reference.total_out() as usize);
-                let encoded = core
-                    .zlib_deflate_bytes(format, input, preset, level)
-                    .unwrap();
-                assert_eq!(encoded.capacity(), limit);
-                assert_eq!(encoded, expected, "{format:?}, length {}", input.len());
-                let decoded = core.zlib_inflate_bytes(format, &encoded, preset).unwrap();
-                assert_eq!(decoded.capacity(), limit);
-                assert_eq!(decoded, input);
-            }
-        }
-        let mut writer = GzBuilder::new()
-            .mtime(0)
-            .write(Vec::new(), Compression::new(level as u32));
-        writer.write_all(input).unwrap();
-        let expected = writer.finish().unwrap();
-        let gzip = core
-            .zlib_deflate_bytes(ZlibFormat::Gzip, input, None, level)
-            .unwrap();
-        assert_eq!(gzip.capacity(), limit);
-        assert_eq!(gzip, expected);
-        assert_eq!(core.zlib_gunzip_bytes(&gzip).unwrap(), input);
-    }
-}
-
-#[test]
-fn zlib_windowed_gunzip_checks_trailer_and_combined_member_limit() {
-    let core = test_interpreter();
-    let member = |bytes: &[u8]| {
-        let mut writer = flate2::write::GzEncoder::new(Vec::new(), Compression::fast());
-        writer.write_all(bytes).unwrap();
-        writer.finish().unwrap()
-    };
-    let limit = MAX_ARRAY_BUFFER_BYTE_LENGTH as usize;
-    let original = vec![0x61; limit];
-    let mut stream = member(&original[..limit - 1]);
-    stream.extend(member(b"a"));
-    let decoded = core.zlib_gunzip_bytes(&stream).unwrap();
-    assert_eq!(decoded.capacity(), limit);
-    assert_eq!(decoded, original);
-    assert!(matches!(
-        core.zlib_gunzip_bytes(&stream[..stream.len() - 1]),
-        Err(ZlibOperationFailure::Data { .. })
-    ));
-    stream.extend(member(b"b"));
-    assert!(matches!(
-        core.zlib_gunzip_bytes(&stream),
-        Err(ZlibOperationFailure::OutputLimit)
-    ));
 }
 
 #[test]
@@ -15533,7 +15452,11 @@ fn zlib_decompression_limit_refuses_without_heap_publication_bd_fdqd4() {
     let memory_before = core.estimated_memory_bytes();
 
     assert!(matches!(
-        core.dispatch_zlib_hostcall("builtin:ZlibInflateSync", RegRange { start: 0, count: 1 },),
+        core.dispatch_zlib_hostcall(
+            None,
+            "builtin:ZlibInflateSync",
+            RegRange { start: 0, count: 1 },
+        ),
         Err(InterpreterError::RangeError { .. })
     ));
     assert_eq!(core.heap.len(), heap_before);
@@ -15549,14 +15472,19 @@ fn zlib_codec_preflight_and_labeled_io_scheduling_are_atomic_bd_fdqd4() {
     let baseline = core.sync_estimated_memory_bytes().expect("memory baseline");
     let heap_before = core.heap.len();
     core.config.max_total_memory_bytes = baseline
-        .saturating_add(ZLIB_CODEC_WORKSPACE_BYTES)
+        // What the codec takes while it runs.
+        .saturating_add(512 * 1024)
         .saturating_add(MAX_ARRAY_BUFFER_BYTE_LENGTH.saturating_mul(2))
         .saturating_add(ZLIB_IO_CHUNK_BYTES as u64)
         .saturating_add(ZLIB_PUBLICATION_METADATA_BYTES)
         .saturating_sub(1);
 
     assert!(matches!(
-        core.dispatch_zlib_hostcall("builtin:ZlibGzipSync", RegRange { start: 0, count: 1 },),
+        core.dispatch_zlib_hostcall(
+            None,
+            "builtin:ZlibGzipSync",
+            RegRange { start: 0, count: 1 },
+        ),
         Err(InterpreterError::MemoryBudgetExceeded { .. })
     ));
     assert_eq!(core.heap.len(), heap_before);
@@ -15595,23 +15523,36 @@ fn zlib_composite_clone_peak_and_codec_work_refuse_before_mutation_bd_fdqd4() {
     // combined clone+codec+publication peak does not.
     core.config.max_total_memory_bytes = baseline.saturating_add(128 * 1024);
     assert!(matches!(
-        core.dispatch_zlib_hostcall("builtin:ZlibDeflateSync", RegRange { start: 0, count: 2 },),
+        core.dispatch_zlib_hostcall(
+            None,
+            "builtin:ZlibDeflateSync",
+            RegRange { start: 0, count: 2 },
+        ),
         Err(InterpreterError::MemoryBudgetExceeded { .. })
     ));
     assert_eq!(core.heap.len(), heap_before);
     assert_eq!(core.estimated_memory_bytes(), baseline);
-    assert_eq!(core.instructions_executed, instructions_before);
+    // Reading the options counts, even though the codec never ran.
+    let reading = core.instructions_executed - instructions_before;
+    let cost = InterpreterCore::zlib_work_cost(64 * 1024, 64 * 1024, true, 6);
+    assert!(reading < 64 && reading < cost, "{reading} {cost}");
 
     core.config.max_total_memory_bytes = DEFAULT_QUICKJS_MAX_TOTAL_MEMORY_BYTES;
-    let cost = InterpreterCore::zlib_work_cost(64 * 1024, 64 * 1024, true, 6);
-    core.config.instruction_budget = instructions_before.saturating_add(cost).saturating_sub(1);
+    core.config.instruction_budget = instructions_before + 2 * reading + cost - 1;
     assert!(matches!(
-        core.dispatch_zlib_hostcall("builtin:ZlibDeflateSync", RegRange { start: 0, count: 2 },),
+        core.dispatch_zlib_hostcall(
+            None,
+            "builtin:ZlibDeflateSync",
+            RegRange { start: 0, count: 2 },
+        ),
         Err(InterpreterError::BudgetExhausted { .. })
     ));
     assert_eq!(core.heap.len(), heap_before);
     assert_eq!(core.estimated_memory_bytes(), baseline);
-    assert_eq!(core.instructions_executed, instructions_before);
+    assert_eq!(
+        core.instructions_executed,
+        instructions_before + 2 * reading
+    );
 }
 
 #[test]
@@ -15625,24 +15566,16 @@ fn zlib_error_transactions_preserve_prototype_and_pending_state_bd_fdqd4() {
 
     // Measure the exact retained error-object delta, then leave precisely
     // enough room for construction but not callback scheduling.
-    core.construct_buffer_node_error(
-        "Error",
-        "Z_DATA_ERROR",
-        "transactional zlib error".to_string(),
-    )
-    .expect("probe error");
+    let error = |message: &str| zlib::codec::NodeError::new(-3, "Z_DATA_ERROR", message);
+    core.zlib_error_object(&error("transactional zlib error"))
+        .expect("probe error");
     let error_delta = core.estimated_memory_bytes().saturating_sub(baseline);
     core.rollback_heap_to_len(heap_before);
     core.estimated_memory_bytes = baseline;
     core.config.max_total_memory_bytes = baseline.saturating_add(error_delta);
 
     assert!(matches!(
-        core.schedule_zlib_data_error_callback(
-            77,
-            "Z_DATA_ERROR",
-            "transactional zlib error".to_string(),
-            Label::Public,
-        ),
+        core.schedule_zlib_error_callback(77, &error("transactional zlib error"), Label::Public,),
         Err(InterpreterError::MemoryBudgetExceeded { .. })
     ));
     assert_eq!(core.heap.len(), heap_before);
@@ -15657,11 +15590,7 @@ fn zlib_error_transactions_preserve_prototype_and_pending_state_bd_fdqd4() {
         level: 9,
     };
     core.config.max_total_memory_bytes = baseline;
-    let sync_error = core.zlib_sync_data_error(
-        "Z_DATA_ERROR",
-        "sync label refusal".to_string(),
-        &custom_label,
-    );
+    let sync_error = core.zlib_sync_error(&error("sync label refusal"), &custom_label);
     assert!(matches!(
         sync_error,
         InterpreterError::MemoryBudgetExceeded { .. }
@@ -15674,12 +15603,7 @@ fn zlib_error_transactions_preserve_prototype_and_pending_state_bd_fdqd4() {
 
     let mut callback_core = test_interpreter();
     callback_core
-        .schedule_zlib_data_error_callback(
-            91,
-            "Z_DATA_ERROR",
-            "one callback argument".to_string(),
-            Label::Public,
-        )
+        .schedule_zlib_error_callback(91, &error("one callback argument"), Label::Public)
         .expect("schedule zlib error callback");
     let callback_args = callback_core
         .pending_io_callbacks
@@ -15807,6 +15731,7 @@ fn zlib_brotli_round_trip_through_direct_hostcall_bd_zlib_residual() {
 
     let Value::Object(compressed) = core
         .dispatch_zlib_hostcall(
+            None,
             "builtin:ZlibBrotliCompressSync",
             RegRange { start: 0, count: 1 },
         )
@@ -15819,6 +15744,7 @@ fn zlib_brotli_round_trip_through_direct_hostcall_bd_zlib_residual() {
 
     let Value::Object(decompressed) = core
         .dispatch_zlib_hostcall(
+            None,
             "builtin:ZlibBrotliDecompressSync",
             RegRange { start: 0, count: 1 },
         )
@@ -15835,10 +15761,10 @@ fn zlib_brotli_round_trip_through_direct_hostcall_bd_zlib_residual() {
 #[test]
 fn zlib_brotli_params_option_selects_quality_bd_zlib_residual() {
     // Fixture 0016 shape: { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }
-    // — the computed numeric constant (4) becomes the property name "4".
+    // — the computed numeric constant (1) becomes the property name "1".
     let mut core = test_interpreter();
     let params = core
-        .alloc_object_with_properties(&[("4", Value::Int(5))])
+        .alloc_object_with_properties(&[("1", Value::Int(5))])
         .expect("params object");
     let options = core
         .alloc_object_with_properties(&[("params", Value::Object(params))])
@@ -15850,6 +15776,7 @@ fn zlib_brotli_params_option_selects_quality_bd_zlib_residual() {
 
     let Value::Object(compressed) = core
         .dispatch_zlib_hostcall(
+            None,
             "builtin:ZlibBrotliCompressSync",
             RegRange { start: 0, count: 2 },
         )
@@ -15862,6 +15789,7 @@ fn zlib_brotli_params_option_selects_quality_bd_zlib_residual() {
 
     let Value::Object(decompressed) = core
         .dispatch_zlib_hostcall(
+            None,
             "builtin:ZlibBrotliDecompressSync",
             RegRange { start: 0, count: 1 },
         )
@@ -15878,49 +15806,76 @@ fn zlib_brotli_params_option_selects_quality_bd_zlib_residual() {
 #[test]
 fn zlib_brotli_invalid_input_throws_data_error_bd_zlib_residual() {
     // Fixture 0009 semantics: brotliDecompressSync on invalid brotli bytes
-    // throws an Error rather than returning data or failing silently.
-    let mut core = test_interpreter();
-    let input = core
-        .alloc_buffer_from_bytes(&[1, 2, 3, 4, 5])
-        .expect("invalid payload Buffer");
-    core.write_reg(0, Value::Object(input))
-        .expect("input register");
+    // throws an Error rather than returning data or failing silently. The
+    // first input asks for more bytes, as Node says too.
+    for (bytes, message) in [
+        (&[1, 2, 3, 4, 5][..], "unexpected end of file"),
+        (&[0xff, 0xff, 0xff][..], "Decompression failed"),
+    ] {
+        let mut core = test_interpreter();
+        let input = core
+            .alloc_buffer_from_bytes(bytes)
+            .expect("invalid payload Buffer");
+        core.write_reg(0, Value::Object(input))
+            .expect("input register");
 
-    match core.dispatch_zlib_hostcall(
-        "builtin:ZlibBrotliDecompressSync",
-        RegRange { start: 0, count: 1 },
-    ) {
-        Err(InterpreterError::UncaughtException { value }) => {
-            assert!(
-                value.contains("Invalid Data"),
-                "corrupt brotli input must raise the brotli data error, got {value:?}"
-            );
+        match core.dispatch_zlib_hostcall(
+            None,
+            "builtin:ZlibBrotliDecompressSync",
+            RegRange { start: 0, count: 1 },
+        ) {
+            Err(InterpreterError::UncaughtException { value }) => {
+                assert!(
+                    value.contains(message),
+                    "corrupt brotli input must raise the brotli data error, got {value:?}"
+                );
+            }
+            other => panic!("corrupt brotli input must throw a guest Error, got {other:?}"),
         }
-        other => panic!("corrupt brotli input must throw a guest Error, got {other:?}"),
     }
 }
 
 #[test]
-fn zlib_brotli_quality_outside_range_rejected_bd_zlib_residual() {
+fn zlib_brotli_parameters_are_checked_as_in_node_bd_bogmv() {
     let mut core = test_interpreter();
-    let params = core
-        .alloc_object_with_properties(&[("4", Value::Int(12))])
-        .expect("params object");
-    let options = core
-        .alloc_object_with_properties(&[("params", Value::Object(params))])
-        .expect("options object");
     core.write_reg(0, Value::str("payload"))
         .expect("input register");
-    core.write_reg(1, Value::Object(options))
-        .expect("options register");
-
-    assert!(matches!(
-        core.dispatch_zlib_hostcall(
+    // The codec bounds a quality that is too high; Node throws for a parameter
+    // that does not exist and for a value that is no number.
+    for (key, value, code) in [
+        ("1", Value::Int(12), None),
+        ("9", Value::Int(1), Some("ERR_BROTLI_INVALID_PARAM")),
+        ("1", Value::str("5"), Some("ERR_INVALID_ARG_TYPE")),
+    ] {
+        let params = core
+            .alloc_object_with_properties(&[(key, value)])
+            .expect("params object");
+        let options = core
+            .alloc_object_with_properties(&[("params", Value::Object(params))])
+            .expect("options object");
+        core.write_reg(1, Value::Object(options))
+            .expect("options register");
+        let outcome = core.dispatch_zlib_hostcall(
+            None,
             "builtin:ZlibBrotliCompressSync",
             RegRange { start: 0, count: 2 },
-        ),
-        Err(InterpreterError::RangeError { .. })
-    ));
+        );
+        let Some(code) = code else {
+            assert!(outcome.is_ok(), "{outcome:?}");
+            continue;
+        };
+        assert!(
+            matches!(outcome, Err(InterpreterError::UncaughtException { .. })),
+            "{outcome:?}"
+        );
+        let Some(Value::Object(error)) = core.pending_exception.take() else {
+            panic!("a guest error for parameter {key}");
+        };
+        assert_eq!(
+            core.heap[error.0 as usize].properties.get("code"),
+            Some(&Value::str(code))
+        );
+    }
 }
 
 #[test]

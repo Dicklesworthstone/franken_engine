@@ -197,7 +197,7 @@ impl InterpreterCore {
             HostKind::AbortSignal | HostKind::Blob | HostKind::TextDecoder if past_depth => {
                 let constructor = self.shown_constructor_name(state.module, id)?;
                 let tag = self.inspect_tag(state, id)?;
-                let prefix = inspect_prefix(constructor.as_deref(), &tag, "Object", "");
+                let prefix = self.inspect_prefix(constructor.as_deref(), &tag, "Object", "");
                 state.stylize("special", format!("[{}]", prefix.trim_end()))
             }
             HostKind::Event | HostKind::EventTarget if past_depth => name,
@@ -338,11 +338,10 @@ impl InterpreterCore {
         let text = if entries.is_empty() {
             format!("{opening}}}")
         } else {
-            Self::reduce_to_single_string(
+            self.reduce_to_single_string(
                 &state,
                 entries,
-                "",
-                (opening.to_string(), "}"),
+                ["", opening, "}"],
                 EntryKind::Object,
                 1,
                 &[],

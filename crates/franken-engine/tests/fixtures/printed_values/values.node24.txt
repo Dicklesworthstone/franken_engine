@@ -1,0 +1,5 @@
+38	hidden function => <ref *1> [Function: f] {\n  [length]: 2,\n  [name]: 'f',\n  [arguments]: null,\n  [caller]: null,\n  [prototype]: { [constructor]: [Circular *1] }\n}
+47	proxy => { a: 1 }
+49	proxy function => [Function: f]
+53	proxy of proxy => [ 1 ]
+79	colors => {\n  a: [33m1[39m,\n  b: [32m'x'[39m,\n  c: [1mnull[22m,\n  d: [90mundefined[39m,\n  e: [32mSymbol(s)[39m,\n  f: [33m1n[39m,\n  g: [33mtrue[39m,\n  h: [35m1970-01-01T00:00:00.000Z[39m,\n  i: [31m/x/[39m,\n  j: [36m[Function: j][39m\n}

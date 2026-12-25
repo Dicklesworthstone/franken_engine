@@ -1,0 +1,9 @@
+56	proxies => ["{ a: 1 }","[Function (anonymous)]","[ 1 ]","Map(1) { 1 => 2 }","1970-01-01T00:00:00.000Z"]
+57	proxies, inside => "{ p: { a: 1 }, q: [ {} ] }[ [ [ [Array] ] ] ]"
+59	proxies, colors => "[ \u001b[33m1\u001b[39m ][ [ \u001b[36m[Array]\u001b[39m ] ]"
+60	proxies, revoked => "THROWS TypeError: Cannot perform 'get' on a proxy that has been revoked"
+61	proxy, circle => "<ref *1> { a: 1, p: [Circular *1] }<ref *1> { a: 1, p: [Circular *1] }"
+63	proxy, error => "[Error: e]"
+64	proxy, promise => "Promise { 1 }"
+65	%o => "{\n  a: [ 1, { b: 2 }, [length]: 2 ],\n  f: <ref *1> [Function: f] {\n    [length]: 0,\n    [name]: 'f',\n    [arguments]: null,\n    [caller]: null,\n    [prototype]: { [constructor]: [Circular *1] }\n  }\n}"
+66	%o of a proxy => "Proxy [ { a: 1 }, {} ] { a: 1 }"

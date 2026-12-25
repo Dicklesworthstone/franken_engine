@@ -71,8 +71,8 @@ console.log([new ArrayBuffer(1)]);"#;
             r#"SharedArrayBuffer true 2 1 false"#,
             r#"true 2 true"#,
             r#"byteLength,constructor,grow,growable,maxByteLength,slice"#,
-            r#"SharedArrayBuffer { [Uint8Contents]: <00 00>, byteLength: 2 }"#,
-            r#"[ ArrayBuffer { [Uint8Contents]: <00>, byteLength: 1 } ]"#,
+            r#"SharedArrayBuffer { [Uint8Contents]: <00 00>, [byteLength]: 2 }"#,
+            r#"[ ArrayBuffer { [Uint8Contents]: <00>, [byteLength]: 1 } ]"#,
         ]
     );
 }

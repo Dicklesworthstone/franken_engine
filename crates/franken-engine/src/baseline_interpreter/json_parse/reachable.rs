@@ -565,9 +565,9 @@ impl InterpreterCore {
                 // chain_data_property, even after its prototype is replaced.
                 // Follow the same links and stop when all fields are shadowed.
                 // Keep the immediate explicit prototype for the constructor
-                // prefix, including objects inheriting an Error prototype
-                // without the internal brand checked by Error.isError.
-                if self.inspect_is_error(object) {
+                // prefix. What only inherits from Error.prototype, without
+                // the internal brand checked by Error.isError, prints alike.
+                if self.prints_as_error(object) {
                     let mut fields = [Some("name"), Some("message"), Some("stack")];
                     let mut current = object;
                     for depth in 1..MAX_PROTOTYPE_CHAIN_DEPTH {
@@ -593,10 +593,6 @@ impl InterpreterCore {
                         visit(ReachableNode::Object(prototype))?;
                         current = prototype;
                     }
-                } else if let Some(prototype) = heap_object.prototype
-                    && self.chain_has_error_prototype(prototype)
-                {
-                    visit(ReachableNode::Object(prototype))?;
                 }
             }
         }
@@ -731,7 +727,7 @@ impl InterpreterCore {
             return Ok(());
         }
         // An error also shows the name, the message and the stack it inherits.
-        let inherits = self.inspect_is_error(object);
+        let inherits = self.prints_as_error(object);
         let mut current = Some(object);
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
             let Some(id) = current else { break };
@@ -862,9 +858,10 @@ impl InterpreterCore {
                     };
                     self.check_temporary_memory_budget(Self::estimate_label_bytes(&record.label))?;
                     let label = record.label.clone();
-                    // Inspect prints only the settlement, never reaction
-                    // closures or pending jobs. Read carrier identity without
-                    // cloning a potentially large settled string or function.
+                    // Inspect prints the settlement and what the program
+                    // added to the promise, never reaction closures or pending
+                    // jobs. Read carrier identity without cloning a potentially
+                    // large settled string or function.
                     let child = match &record.state {
                         crate::promise_model::PromiseState::Fulfilled(value)
                         | crate::promise_model::PromiseState::Rejected(value) => match value {
@@ -882,7 +879,10 @@ impl InterpreterCore {
                     if label != Label::Public {
                         self.json_observe_label(label)?;
                     }
-                    if let Some(child) = child {
+                    let added = Self::exotic_own_property_key(&Value::Promise(promise))
+                        .and_then(|key| self.function_prototypes.get(&key).copied())
+                        .map(ReachableNode::Object);
+                    for child in [child, added].into_iter().flatten() {
                         let frontier = match child {
                             ReachableNode::Object(object) => (&mut pending, object),
                             ReachableNode::Promise(promise) => {

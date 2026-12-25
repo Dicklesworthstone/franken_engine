@@ -8,10 +8,11 @@
 //!
 //! Expected output is what Node v22.2.0 prints for the same program (console
 //! lines joined with `\n`). From `a_value_prints_through_its_own_method` on it
-//! was taken from Node v26.15.1, with the two changes since Node 22 undone: a
-//! symbol key in brackets, and `byteLength` without them. Not covered here, and
-//! still different from Node: error stacks carry the engine's own frames and
-//! messages.
+//! was taken from Node v26.15.1, with one change since Node 22 undone: a symbol
+//! key in brackets. (`byteLength` has brackets in Node 22.24, 24.24 and 26.15;
+//! 22.2 had none.) The three `..._three_releases_of_node` tests compare with live
+//! answers of those three. Not covered here, and still different from Node:
+//! error stacks carry the engine's own frames and messages.
 //!
 //! No mocks: real source through the public `HybridRouter::eval` path.
 
@@ -21,6 +22,10 @@ use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt as _,
     OrchestratorConfig,
 };
+
+#[path = "support/as_node.rs"]
+mod as_node;
+use as_node::Different;
 
 fn console_of(source: &str) -> String {
     let outcome = HybridRouter::default()
@@ -320,7 +325,7 @@ Int16Array(2) [ 4464, -1 ]"#,
     );
     check(
         r#"console.log(new ArrayBuffer(4))"#,
-        r#"ArrayBuffer { [Uint8Contents]: <00 00 00 00>, byteLength: 4 }"#,
+        r#"ArrayBuffer { [Uint8Contents]: <00 00 00 00>, [byteLength]: 4 }"#,
     );
 }
 
@@ -549,9 +554,9 @@ Blob { size: 2, type: 'text/x' } { encoding: 'utf-8' } TextDecoder { encoding: '
 Headers { b: '1, 3', a: '2' } { h: Headers {} }
 [ [ 'x', [ EventTarget ] ] ]
 DataView {
-  byteLength: 2,
-  byteOffset: 1,
-  buffer: ArrayBuffer { [Uint8Contents]: <00 00 00 00>, byteLength: 4 }
+  [byteLength]: 2,
+  [byteOffset]: 1,
+  [buffer]: ArrayBuffer { [Uint8Contents]: <00 00 00 00>, [byteLength]: 4 }
 }
 [ [ [ [DataView] ] ] ]"##,
     );
@@ -898,4 +903,106 @@ console.log(money, { a: 1 }, util.format(1));
             "2 true { a: 1 } replaced",
         ]
     );
+}
+
+/// Rows of `fixtures/printed_values` where the engine differs from Node.
+const DIFFERENT: &[Different] = &[
+    Different {
+        program: "values",
+        releases: &[],
+        rows: &["null prototype tagged =>"],
+        why: "V8 names an object without a prototype after its tag.",
+    },
+    Different {
+        program: "values",
+        releases: &[],
+        rows: &["hidden weak set =>"],
+        why: "The engine never lists what a WeakSet holds.",
+    },
+    Different {
+        program: "values",
+        releases: &[],
+        rows: &["globalThis type =>", "event =>"],
+        why: "`globalThis` has no tag and `Event` is not a class here. Neither is \
+              about printing.",
+    },
+    Different {
+        program: "values",
+        releases: &["node26"],
+        rows: &["colors =>"],
+        why: "Node 26 colors the parts of a regular expression one by one.",
+    },
+    Different {
+        program: "names_and_keys",
+        releases: &["node22"],
+        rows: &["getters that answer =>"],
+        why: "Node 22 mixes up the indentation and calls a print method of \
+              `Symbol.prototype` on what is no symbol.",
+    },
+    Different {
+        program: "names_and_keys",
+        releases: &["node22", "node24"],
+        rows: &["proxies, revoked =>"],
+        why: "The older releases throw for a revoked proxy. The engine prints it as \
+              Node 26 does.",
+    },
+    Different {
+        program: "names_and_keys",
+        releases: &[],
+        rows: &["classes =>"],
+        why: "`class E extends f() {}` prints as a function in Node, whose test for a \
+              class gives up at a parenthesis before the first brace.",
+    },
+    Different {
+        program: "layout",
+        releases: &[],
+        rows: &[
+            "generator, no prototype =>",
+            "buffer, no prototype =>",
+            "plain prototypes =>",
+            "no prototypes =>",
+        ],
+        why: "Lists and buffers whose prototype a program replaced: Node loses their \
+              kind or size, and the engine still prints it.",
+    },
+    Different {
+        program: "layout",
+        releases: &["node22"],
+        rows: &["numbers with separators =>"],
+        why: "Node 22 writes separators into the exponent: `1e-.1e-_7`.",
+    },
+    Different {
+        program: "layout",
+        releases: &["node22", "node24"],
+        rows: &["arguments =>"],
+        why: "While a sloppy function runs, its own `arguments` is the live list in \
+              the older releases. The engine has null there.",
+    },
+    Different {
+        program: "layout",
+        releases: &["node26"],
+        rows: &["regular expressions =>"],
+        why: "Node 26 colors the parts of a regular expression one by one.",
+    },
+];
+
+/// Classes, functions, collections, errors, limits, colors and `util.format`.
+#[test]
+fn values_print_as_in_three_releases_of_node() {
+    as_node::matches_node("printed_values", "values", DIFFERENT);
+}
+
+/// Tags, classes that inherit from `Error`, hidden parts, the keys of symbols,
+/// promises with properties, proxies, `%o` and the parents of classes.
+#[test]
+fn names_and_keys_print_as_in_three_releases_of_node() {
+    as_node::matches_node("printed_values", "names_and_keys", DIFFERENT);
+    as_node::matches_node("printed_values", "promises", DIFFERENT);
+}
+
+/// Columns, line breaks, `compact` and `breakLength`, and the values that keep
+/// what a program adds to them apart from what they are.
+#[test]
+fn layouts_are_those_of_three_releases_of_node() {
+    as_node::matches_node("printed_values", "layout", DIFFERENT);
 }

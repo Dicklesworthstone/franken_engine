@@ -4300,6 +4300,64 @@ fn an_object_stored_while_printing_is_checked_when_it_is_printed() {
     check(&rows, false);
 }
 
+/// Printing also reads what a program adds to promises, generators and buffers, the
+/// classes above a class, and the prototypes that decide how a value is shown
+/// (bd-ltxwg).
+#[test]
+fn what_a_program_adds_to_a_printed_value_keeps_its_label() {
+    assert_still_sends(&[
+        "const util = require('util'); class A {} class B extends A {} const o = { s: S }; if (util.inspect(new B()) === 'B {}')",
+    ]);
+    let copied = [
+        ("message on a prototype", "send((() => { const e = Object.create({ __proto__: Error.prototype, message: String(S) }); return util.inspect(e); })());"),
+        ("own message, inherits Error", "send((() => { function E() { this.message = String(S); } util.inherits(E, Error); return util.inspect(new E()); })());"),
+        ("cause, inherits Error", "send((() => { const e = Object.create(Error.prototype); e.cause = String(S); return util.inspect(e); })());"),
+        ("promise property", "send((() => { const p = Promise.resolve(1); p.a = String(S); return util.inspect(p); })());"),
+        ("promise property, nested", "send((() => { const p = Promise.resolve(1); p.a = { b: [String(S)] }; return util.inspect({ x: [p] }, { depth: 9 }); })());"),
+        ("promise hidden property", "send((() => { const p = Promise.resolve(1); Object.defineProperty(p, 'a', { value: String(S) }); return util.inspect(p, { showHidden: true }); })());"),
+        ("promise tag", "send((() => { const p = Promise.resolve(1); Object.defineProperty(p, Symbol.toStringTag, { value: String(S) }); return util.inspect(p); })());"),
+        ("promise getter", "send((() => { const p = Promise.resolve(1); Object.defineProperty(p, 'a', { get() { return String(S); }, enumerable: true }); return util.inspect(p, { getters: true }); })());"),
+        ("generator property", "send((() => { const g = (function* () {})(); g.a = String(S); return util.inspect(g); })());"),
+        ("iterator property", "send((() => { const g = [1][Symbol.iterator](); g.a = String(S); return util.inspect(g); })());"),
+        ("class name of a parent", "send((() => { class A {} Object.defineProperty(A, 'name', { value: String(S) }); class B extends A {} return util.inspect(B); })());"),
+        ("class tag", "send((() => { class A {} Object.defineProperty(A, Symbol.toStringTag, { value: String(S) }); return util.inspect(A); })());"),
+        ("function tag", "send((() => { function f() {} Object.defineProperty(f, Symbol.toStringTag, { value: String(S) }); return util.inspect(f); })());"),
+        ("buffer property", "send((() => { const f = Buffer.from([1]); f.a = String(S); return util.inspect(f); })());"),
+        ("array buffer property", "send((() => { const f = new ArrayBuffer(1); f.a = String(S); return util.inspect(f); })());"),
+        ("built-in function property", "send((() => { const f = Math.max.bind(null); f.a = String(S); return util.inspect(f); })());"),
+        ("%o, hidden", "send((() => { const o = {}; Object.defineProperty(o, 'a', { value: String(S) }); return util.format('%o', o); })());"),
+        ("%o, handler", "send(util.format('%o', new Proxy({}, { a: String(S) })));"),
+        ("symbol key text", "send((() => { return util.inspect({ [Symbol(String(S))]: 1 }); })());"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} const util = require('util'); {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("object link", "class X {} class Y {} const o = {}; Object.setPrototypeOf(o, b ? X.prototype : Y.prototype); if (util.inspect(o) === 'X {}') emit(i);"),
+        ("link of the prototype", "class X {} class Y {} const p = {}; const o = Object.create(p); Object.setPrototypeOf(p, b ? X.prototype : Y.prototype); if (util.inspect(o) === 'X {}') emit(i);"),
+        ("made with a chosen prototype", "class X {} class Y {} const p = Object.create(b ? X.prototype : Y.prototype); const o = Object.create(p); if (util.inspect(o) === 'X {}') emit(i);"),
+        ("constructor of the prototype", "class X {} class Y {} const p = { constructor: X }; const o = Object.create(p); p.constructor = b ? X : Y; if (util.inspect(o).startsWith('X')) emit(i);"),
+        ("error prototype", "const p = {}; const o = Object.create(p); Object.setPrototypeOf(p, b ? Error.prototype : {}); if (util.inspect(o).startsWith('[Error')) emit(i);"),
+        ("function link", "function X() {} function f() {} Object.setPrototypeOf(f, b ? null : Function.prototype); if (util.inspect(f) !== '[Function: f]') emit(i);"),
+        ("class link", "class X {} class Y {} class C {} Object.setPrototypeOf(C, b ? X : Y); if (util.inspect(C).includes('X')) emit(i);"),
+        ("promise link", "class X extends Promise {} class Y extends Promise {} const p = Promise.resolve(1); Object.setPrototypeOf(p, b ? X.prototype : Y.prototype); if (util.inspect(p).startsWith('X')) emit(i);"),
+        ("promise link of the prototype", "const q = {}; const p = Promise.resolve(1); Object.setPrototypeOf(p, q); Object.setPrototypeOf(q, b ? Promise.prototype : null); if (util.inspect(p).startsWith('Promise {')) emit(i);"),
+        ("buffer key", "const f = Buffer.from([1]); if (b) f.a = 1; if (util.inspect(f).includes('a')) emit(i);"),
+        ("promise key", "const f = Promise.resolve(1); if (b) f.a = 1; if (util.inspect(f).includes('a')) emit(i);"),
+        ("deleted name", "const f = function abc() {}; if (b) delete f.name; if (!util.inspect(f).includes('abc')) emit(i);"),
+        ("enumerable symbol", "const o = {}; Object.defineProperty(o, Symbol('q'), { value: 1, enumerable: b }); if (util.inspect(o, { showHidden: true }) === '{ Symbol(q): 1 }' || util.inspect(o) !== '{}') emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} const util = require('util'); {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// `latin1Write` and `latin1Slice` do what `write` and `toString` do, so the
 /// label goes with the bytes. Their names do not start with `write` or `read`
 /// (bd-yniu8).

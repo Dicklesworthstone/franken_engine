@@ -1,0 +1,16 @@
+sub => F [Promise] { 1 }
+sub sub => G [Promise] { <pending>, tag: 1 }
+own property => Promise { 1, cancel: 'x' }
+no prototype => [Promise: null prototype] { 2 }
+rejected with one => Promise { <rejected> F [Promise] { <pending> } }
+deep => [ [ [ [F [Promise]] ] ] ]
+deep plain => [ [ [ [Promise] ] ] ]
+hidden => Promise { 3, [hid]: 1 }
+tag => Promise [Mine] { 4 }
+circle => <ref *1> Promise { 5, me: [Circular *1] }
+async function => Promise { 7 }
+colors => Promise { [32m'a'[39m }
+pending colors => Promise { [36m<pending>[39m }
+rejected colors => Promise { [36m<rejected>[39m F [Promise] { [36m<pending>[39m } }
+held => F [Promise] { { a: { b: [Object] } } }
+F [Promise] { 1 } Promise { 1, cancel: 'x' }

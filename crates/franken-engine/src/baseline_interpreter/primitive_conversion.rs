@@ -1020,6 +1020,9 @@ mod console_confidentiality_tests {
             for shadowed in [false, true] {
                 let mut c = core();
                 let base = object(&mut c, None);
+                // An error that inherits the constructor of plain objects
+                // prints as one, so this chain ends in null.
+                c.store_prototype_link(base, None);
                 c.set_object_property(base, "message".to_owned(), Value::str("inherited text"))
                     .unwrap();
                 if private {

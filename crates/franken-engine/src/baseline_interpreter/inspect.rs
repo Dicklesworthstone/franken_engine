@@ -15,13 +15,15 @@
 //! label only rises. `util.inspect` returns the label with the text; the
 //! console checked its arguments before, and checks the scope's label before
 //! it prints. Ordinary accessors still print as `[Getter]`/`[Setter]`. A Proxy
-//! prints its target, as Node does without `showProxy`. `constructor` names
-//! are read off the prototype chain without `Symbol.hasInstance`. Rendered
+//! prints its target, for the Node 26 target within `Proxy(...)`. `constructor`
+//! names are read off the prototype chain without `Symbol.hasInstance`. Rendered
 //! containers are charged as native work. What a URL, a Headers and other host
 //! objects print is in `inspect/host.rs`.
 //!
+//! Where Node 22, 24 and 26 print differently, the configured target decides.
+//!
 //! Known differences from Node:
-//! - `%o` renders like `%O` at depth 4, without hidden properties;
+//! - the columns of a list count a wide character as one column;
 //! - without the `builtin` grant no print method is called, because it is
 //!   handed `util.inspect`, which needs that grant;
 //! - a custom hook's direct string result preserves exact UTF-16, but raw
@@ -162,6 +164,8 @@ const INSPECT_MIN_LINE_WIDTH: usize = 16;
 /// Output produced at one indentation level after which Node stops
 /// descending into containers.
 const INSPECT_LEVEL_BUDGET: usize = 1 << 27;
+/// `compact: true`, which has a layout of its own.
+const INSPECT_COMPACT_TRUE: i64 = i64::MAX;
 /// Buffers print at most this many bytes.
 const INSPECT_MAX_BUFFER_BYTES: usize = 50;
 /// The private carrier of the realm's `util` module in `builtin_prototypes`.
@@ -183,6 +187,27 @@ enum InspectIdentity {
     Closure(u32),
     Promise(u32),
     Iterator(u32),
+    Generator(u32),
+    AsyncGenerator(u32),
+}
+
+impl InspectIdentity {
+    /// `None` for a value that is never open while something else prints.
+    fn of(value: &Value) -> Option<Self> {
+        Some(match value {
+            Value::Object(id) => Self::Object(id.0),
+            Value::Function(index) => Self::Function(*index),
+            Value::Closure(id)
+            | Value::GeneratorFunction(id)
+            | Value::AsyncFunction(id)
+            | Value::AsyncGeneratorFunction(id) => Self::Closure(*id),
+            Value::Promise(id) => Self::Promise(*id),
+            Value::Iterator(id) => Self::Iterator(*id),
+            Value::Generator(id) => Self::Generator(*id),
+            Value::AsyncGeneratorObject(id) => Self::AsyncGenerator(*id),
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -285,6 +310,9 @@ struct InspectState<'m> {
     /// Custom hooks can return another custom-inspectable value without
     /// descending an ordinary object edge. Bound that native recursion too.
     custom_depth: usize,
+    /// The next ArrayBuffer is the one of a typed array that has just listed
+    /// its elements, so its bytes are left out.
+    bare_buffer: bool,
 }
 
 #[derive(Clone)]
@@ -326,6 +354,7 @@ impl<'m> InspectState<'m> {
             custom_inspect: true,
             custom: None,
             custom_depth: 0,
+            bare_buffer: false,
         }
     }
 
@@ -366,6 +395,31 @@ impl<'m> InspectState<'m> {
         }
     }
 
+    /// `base` and the opening brace of a value, with `<ref *n>` in front when
+    /// something inside refers back to it.
+    fn with_reference(
+        &self,
+        identity: Option<InspectIdentity>,
+        base: String,
+        opening: String,
+    ) -> (String, String) {
+        let index = identity.and_then(|identity| {
+            let mut circular = self.circular.iter();
+            circular.position(|seen| *seen == identity)
+        });
+        let Some(index) = index else {
+            return (base, opening);
+        };
+        let reference = self.stylize("special", format!("<ref *{}>", index + 1));
+        if self.compact == INSPECT_COMPACT_TRUE {
+            (base, format!("{reference} {opening}"))
+        } else if base.is_empty() {
+            (reference, opening)
+        } else {
+            (format!("{reference} {base}"), opening)
+        }
+    }
+
     fn circular_index(&mut self, identity: InspectIdentity) -> usize {
         match self.circular.iter().position(|seen| *seen == identity) {
             Some(index) => index + 1,
@@ -387,7 +441,8 @@ fn inspect_depth_value(depth: i64) -> Value {
 }
 
 /// An own property key: string keys print as names, symbol keys as their
-/// rendered `[Symbol(description)]`.
+/// `Symbol(description)`.
+#[derive(Clone, PartialEq, Eq)]
 enum InspectKey {
     String(JsString),
     Symbol(SymbolId, String),
@@ -399,6 +454,10 @@ impl InspectKey {
             Self::String(key) => key.as_str(),
             Self::Symbol(_, _) => None,
         }
+    }
+
+    fn is(&self, name: &str) -> bool {
+        self.text() == Some(name)
     }
 }
 
@@ -430,8 +489,43 @@ fn js_length(text: &str) -> usize {
     len
 }
 
+/// The columns a character takes: two for a full-width one, none for a mark
+/// that joins the character before it. The ranges are Node's.
+fn character_width(ch: char) -> usize {
+    match u32::from(ch) {
+        0..=0x1f
+        | 0x7f..=0x9f
+        | 0x300..=0x36f
+        | 0x200b..=0x200f
+        | 0x20d0..=0x20ff
+        | 0xfe00..=0xfe0f
+        | 0xfe20..=0xfe2f
+        | 0xe0100..=0xe01ef => 0,
+        0x1100..=0x115f
+        | 0x2329
+        | 0x232a
+        | 0x2e80..=0x303e
+        | 0x3040..=0x3247
+        | 0x3250..=0x4dbf
+        | 0x4e00..=0xa4c6
+        | 0xa960..=0xa97c
+        | 0xac00..=0xd7a3
+        | 0xf900..=0xfaff
+        | 0xfe10..=0xfe19
+        | 0xfe30..=0xfe6b
+        | 0xff01..=0xff60
+        | 0xffe0..=0xffe6
+        | 0x1b000
+        | 0x1b001
+        | 0x1f200..=0x1f251
+        | 0x1f300..=0x1f64f
+        | 0x20000..=0x3fffd => 2,
+        _ => 1,
+    }
+}
+
 /// Display width used for column alignment (Node's `getStringWidth`,
-/// ignoring ANSI CSI SGR escape sequences, without its East Asian table).
+/// ignoring ANSI CSI SGR escape sequences).
 fn display_width(text: &str) -> usize {
     let mut width = 0usize;
     let mut chars = text.chars().peekable();
@@ -445,7 +539,7 @@ fn display_width(text: &str) -> usize {
             }
             continue;
         }
-        width += 1;
+        width += character_width(ch);
     }
     width
 }
@@ -533,6 +627,14 @@ pub(super) fn inspect_quote(units: &[u16]) -> String {
     };
     let mut out = String::with_capacity(units.len() + 2);
     out.push(quote);
+    inspect_escape(units, escape_single, &mut out);
+    out.push(quote);
+    out
+}
+
+/// Text without control characters and unpaired surrogates, as it stands
+/// between quotes and in the names of symbols.
+fn inspect_escape(units: &[u16], escape_single: bool, out: &mut String) {
     let mut index = 0;
     while index < units.len() {
         let unit = units[index];
@@ -562,8 +664,6 @@ pub(super) fn inspect_quote(units: &[u16]) -> String {
         }
         index += 1;
     }
-    out.push(quote);
-    out
 }
 
 /// Node's `formatNumber`: `-0` keeps its sign.
@@ -625,34 +725,37 @@ fn add_numeric_separator(text: &str) -> String {
     out
 }
 
+/// A property name that prints bare, because it looks like an identifier.
+fn inspect_bare_key(key: &JsString) -> Option<&str> {
+    let text = key.as_str()?;
+    if text == "__proto__" {
+        return Some("['__proto__']");
+    }
+    let mut chars = text.chars();
+    (chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|rest| rest.is_ascii_alphanumeric() || rest == '_'))
+    .then_some(text)
+}
+
 /// Property names print bare when they look like identifiers, else quoted.
 fn inspect_key_name(key: &JsString) -> String {
-    let text = key.as_str();
-    if let Some(text) = text {
-        if text == "__proto__" {
-            return "['__proto__']".to_string();
-        }
-        let mut chars = text.chars();
-        if chars
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-            && chars.all(|rest| rest.is_ascii_alphanumeric() || rest == '_')
-        {
-            return text.to_string();
-        }
+    match inspect_bare_key(key) {
+        Some(name) => name.to_string(),
+        None => inspect_quote(&key.code_units_vec()),
     }
-    inspect_quote(&key.code_units_vec())
 }
 
 /// Node's `groupArrayElements`: lay out more than six short array entries
 /// in aligned columns.
 fn group_array_elements(
+    state: &InspectState<'_>,
     output: Vec<String>,
-    has_more: bool,
     numeric: &[bool],
-    break_length: usize,
-    compact: i64,
 ) -> Vec<String> {
+    // The last entry stands apart when there are more than the list may show.
+    let has_more = state.max_array_length < output.len();
     let mut total_length = 0usize;
     let mut max_length = 0usize;
     let output_length = if has_more {
@@ -670,7 +773,7 @@ fn group_array_elements(
         max_length = max_length.max(len);
     }
     let actual_max = max_length + SEPARATOR_SPACE;
-    if actual_max * 3 < break_length
+    if (actual_max * 3).saturating_add(state.indentation) < state.break_length
         && (total_length as f64 / actual_max as f64 > 5.0 || max_length <= 6)
     {
         let approx_char_heights = 2.5_f64;
@@ -679,8 +782,8 @@ fn group_array_elements(
         let columns = ((approx_char_heights * biased_max * output_length as f64).sqrt()
             / biased_max)
             .round()
-            .min((break_length / actual_max) as f64)
-            .min((compact.min(15) * 4) as f64)
+            .min((state.break_length.saturating_sub(state.indentation) / actual_max) as f64)
+            .min((state.compact.min(15) * 4) as f64)
             .min(15.0) as usize;
         if columns <= 1 {
             return output;
@@ -743,6 +846,23 @@ fn empty_items(count: usize) -> String {
     format!("<{count} empty item{}>", if count > 1 { "s" } else { "" })
 }
 
+/// `00 01 ... 3 more bytes`.
+fn push_hex_bytes(out: &mut String, bytes: &[u8], limit: usize) {
+    for (index, byte) in bytes.iter().take(limit).enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{byte:02x}"));
+    }
+    if bytes.len() > limit {
+        let remaining = bytes.len() - limit;
+        out.push_str(&format!(
+            " ... {remaining} more byte{}",
+            if remaining > 1 { "s" } else { "" }
+        ));
+    }
+}
+
 /// The first run of more than three lines of `own` that `other` has too:
 /// its length and where it starts in `own`.
 fn identical_sequence_range(own: &[&str], other: &[&str]) -> Option<(usize, usize)> {
@@ -762,21 +882,50 @@ fn identical_sequence_range(own: &[&str], other: &[&str]) -> Option<(usize, usiz
     None
 }
 
-/// Node's `getPrefix`.
-fn inspect_prefix(constructor: Option<&str>, tag: &str, fallback: &str, size: &str) -> String {
-    match constructor {
-        None if !tag.is_empty() && tag != fallback => {
-            format!("[{fallback}{size}: null prototype] [{tag}] ")
+impl InterpreterCore {
+    /// Node's `getPrefix`: the class, its size, and the tag when it says more.
+    fn inspect_prefix(
+        &self,
+        constructor: Option<&str>,
+        tag: &str,
+        fallback: &str,
+        size: &str,
+    ) -> String {
+        let Some(constructor) = constructor else {
+            return if !tag.is_empty() && tag != fallback {
+                format!("[{fallback}{size}: null prototype] [{tag}] ")
+            } else {
+                format!("[{fallback}{size}: null prototype] ")
+            };
+        };
+        if tag.is_empty() {
+            return format!("{constructor}{size} ");
         }
-        None => format!("[{fallback}{size}: null prototype] "),
-        Some(constructor) if !tag.is_empty() && tag != constructor => {
+        if self.config.node_builtins.major() < 24 {
+            // `MyMap` says it, `Mapper` does not: the tag must be a word of
+            // the name.
+            let named = constructor.find(tag).is_some_and(|position| {
+                let next = constructor[position + tag.len()..].chars().next();
+                next.is_none_or(|next| !next.to_lowercase().eq([next]))
+            });
+            return if named {
+                format!("{constructor}{size} ")
+            } else {
+                format!("{constructor}{size} [{tag}] ")
+            };
+        }
+        // The tag may name the namespace of the class: `WebAssembly.Module`.
+        let class = match tag.rfind('.') {
+            Some(dot) if dot > 0 => &tag[dot + 1..],
+            _ => tag,
+        };
+        if constructor == class {
+            format!("{tag}{size} ")
+        } else {
             format!("{constructor}{size} [{tag}] ")
         }
-        Some(constructor) => format!("{constructor}{size} "),
     }
-}
 
-impl InterpreterCore {
     /// `util.formatWithOptions` for one console call.
     pub(super) fn console_format_arguments(
         &mut self,
@@ -1004,7 +1153,11 @@ impl InterpreterCore {
                             &values[next],
                             &options,
                             &inspect,
-                            |state| state.set_depth(INSPECT_PERCENT_O_DEPTH),
+                            |state| {
+                                state.set_depth(INSPECT_PERCENT_O_DEPTH);
+                                state.show_hidden = true;
+                                state.show_proxy = true;
+                            },
                         )?)
                     }
                     'c' => {
@@ -2057,11 +2210,15 @@ impl InterpreterCore {
                 Ok(state.stylize("number", text))
             }
             Value::Float(number) => {
-                let text = inspect_number(number.inner());
-                let text = if state.numeric_separator {
-                    add_numeric_separator(&text)
-                } else {
+                let number = number.inner();
+                let text = inspect_number(number);
+                let text = if !state.numeric_separator {
                     text
+                } else if number == 0.0 && self.config.node_builtins.major() < 24 {
+                    // Node 22 loses the sign of -0 here.
+                    "0".to_string()
+                } else {
+                    add_numeric_separator(&text)
                 };
                 Ok(state.stylize("number", text))
             }
@@ -2088,15 +2245,19 @@ impl InterpreterCore {
                 }
                 .to_string(),
             )),
-            Value::Promise(handle) => self.inspect_promise(state, *handle, recurse_times),
-            Value::Generator(_) => Ok("Object [Generator] {}".to_string()),
-            Value::AsyncGeneratorObject(_) => Ok("Object [AsyncGenerator] {}".to_string()),
+            Value::Promise(_) => self.inspect_exotic(state, value, "Promise", recurse_times),
+            Value::Generator(_) => self.inspect_exotic(state, value, "Generator", recurse_times),
+            Value::AsyncGeneratorObject(_) => {
+                self.inspect_exotic(state, value, "AsyncGenerator", recurse_times)
+            }
             Value::Iterator(handle) => match self.iterator_intrinsic_prototype_name(*handle) {
                 MAP_ITERATOR_PROTOTYPE | SET_ITERATOR_PROTOTYPE => {
                     self.inspect_collection_iterator(state, *handle, recurse_times)
                 }
-                STRING_ITERATOR_PROTOTYPE => Ok("Object [String Iterator] {}".to_string()),
-                _ => Ok("Object [Array Iterator] {}".to_string()),
+                STRING_ITERATOR_PROTOTYPE => {
+                    self.inspect_exotic(state, value, "String Iterator", recurse_times)
+                }
+                _ => self.inspect_exotic(state, value, "Array Iterator", recurse_times),
             },
             Value::AsyncFunctionObject(_) => Ok(format!(
                 "Promise {{ {} }}",
@@ -2176,6 +2337,18 @@ impl InterpreterCore {
         if recurse_times > state.depth {
             return Ok(state.stylize("special", format!("[Object [{owner} Iterator]]")));
         }
+        let value = Value::Iterator(handle);
+        let backing = Self::exotic_own_property_key(&value)
+            .and_then(|key| self.function_prototypes.get(&key).copied());
+        let properties = match backing {
+            Some(backing) => {
+                self.console_observe_shown_object(backing)?;
+                self.inspect_own_properties(backing, state.show_hidden)
+            }
+            None => Vec::new(),
+        };
+        let inherited =
+            self.inspect_prototype_properties(state, &value, &properties, recurse_times)?;
         let recurse_times = recurse_times + 1;
         state.seen.push(identity);
         state.current_depth = recurse_times;
@@ -2214,11 +2387,10 @@ impl InterpreterCore {
                             self.inspect_value(state, &key, recurse_times)?,
                             self.inspect_value(state, &value, recurse_times)?,
                         ];
-                        Self::reduce_to_single_string(
+                        self.reduce_to_single_string(
                             state,
                             pair,
-                            "",
-                            ("[".to_string(), "]"),
+                            ["", "[", "]"],
                             EntryKind::Array,
                             recurse_times,
                             &[],
@@ -2233,6 +2405,17 @@ impl InterpreterCore {
         if size > shown {
             output.push(more_items(size - shown));
         }
+        for (key, property, enumerable) in properties {
+            output.push(self.inspect_property(
+                state,
+                value.clone(),
+                &key,
+                property,
+                enumerable,
+                (EntryKind::Object, recurse_times),
+            )?);
+        }
+        output.extend(inherited);
         self.sort_inspect_entries(state, &mut output)?;
         state.seen.pop();
         let base = match state.circular.iter().position(|seen| *seen == identity) {
@@ -2240,75 +2423,145 @@ impl InterpreterCore {
             None => String::new(),
         };
         let kind = if is_pairs { "Entries" } else { "Iterator" };
-        Ok(Self::reduce_to_single_string(
+        Ok(self.reduce_to_single_string(
             state,
             output,
-            &base,
-            (format!("[{owner} {kind}] {{"), "}"),
+            [&base, &format!("[{owner} {kind}] {{"), "}"],
             EntryKind::Object,
             recurse_times,
             &[],
         ))
     }
 
-    fn inspect_promise(
+    /// A promise, a generator or an iterator. What a program adds to one, and
+    /// a prototype other than the one of its kind, are on a backing object.
+    fn inspect_exotic(
+        &mut self,
+        state: &mut InspectState<'_>,
+        value: &Value,
+        kind: &str,
+        recurse_times: i64,
+    ) -> Result<String, InterpreterError> {
+        let identity = InspectIdentity::of(value);
+        if let Some(identity) = identity
+            && state.seen.contains(&identity)
+        {
+            let index = state.circular_index(identity);
+            return Ok(state.stylize("special", format!("[Circular *{index}]")));
+        }
+        let named = if matches!(value, Value::Promise(_)) {
+            "Promise"
+        } else {
+            "Object"
+        };
+        let backing = Self::exotic_own_property_key(value)
+            .and_then(|key| self.function_prototypes.get(&key).copied());
+        let (constructor, tag, properties) = match backing {
+            None => (Some(named.to_string()), kind.to_string(), Vec::new()),
+            Some(backing) => {
+                self.console_observe_shown_object(backing)?;
+                let constructor = match self.shown_constructor_name(state.module, backing)? {
+                    None => self.nameless_prototype(state, backing, named, recurse_times)?,
+                    name => name,
+                };
+                (
+                    constructor,
+                    self.inspect_tag_of(state, backing, value)?,
+                    self.inspect_own_properties(backing, state.show_hidden),
+                )
+            }
+        };
+        let inherited =
+            self.inspect_prototype_properties(state, value, &properties, recurse_times)?;
+        // Node looks at the constructor before it looks at the kind.
+        let settlement = match value {
+            Value::Promise(handle) if constructor.as_deref() != Some("Object") => Some(*handle),
+            _ => None,
+        };
+        let name = self.inspect_prefix(constructor.as_deref(), &tag, named, "");
+        let opening = if constructor.as_deref() == Some("Object") && tag.is_empty() {
+            "{".to_string()
+        } else {
+            format!("{name}{{")
+        };
+        if settlement.is_none() && properties.is_empty() && inherited.is_empty() {
+            return Ok(format!("{opening}}}"));
+        }
+        if recurse_times > state.depth {
+            let name = name.trim_end();
+            return Ok(state.stylize(
+                "special",
+                if constructor.is_some() {
+                    format!("[{name}]")
+                } else {
+                    name.to_string()
+                },
+            ));
+        }
+        let recurse_times = recurse_times + 1;
+        state.seen.extend(identity);
+        state.current_depth = recurse_times;
+        let mut entries = Vec::with_capacity(properties.len() + 1);
+        if let Some(handle) = settlement {
+            entries.push(self.inspect_settlement(state, handle, recurse_times)?);
+        }
+        for (key, property, enumerable) in properties {
+            entries.push(self.inspect_property(
+                state,
+                value.clone(),
+                &key,
+                property,
+                enumerable,
+                (EntryKind::Object, recurse_times),
+            )?);
+        }
+        entries.extend(inherited);
+        self.sort_inspect_entries(state, &mut entries)?;
+        state.seen.pop();
+        let (base, opening) = state.with_reference(identity, String::new(), opening);
+        Ok(self.reduce_to_single_string(
+            state,
+            entries,
+            [&base, &opening, "}"],
+            EntryKind::Object,
+            recurse_times,
+            &[],
+        ))
+    }
+
+    /// What became of a promise.
+    fn inspect_settlement(
         &mut self,
         state: &mut InspectState<'_>,
         handle: u32,
         recurse_times: i64,
     ) -> Result<String, InterpreterError> {
-        let identity = InspectIdentity::Promise(handle);
-        if state.seen.contains(&identity) {
-            let index = state.circular_index(identity);
-            return Ok(format!("[Circular *{index}]"));
-        }
-        if recurse_times > state.depth {
-            return Ok("[Promise]".to_string());
-        }
         // An earlier hook can settle a promise after the formatter's initial
         // reachable walk. Observe the value again at the point it is shown.
         if self.active_inline_callback_context_label.is_some() {
             self.console_observe_reachable_value_in_module(state.module, &Value::Promise(handle))?;
         }
-        let recurse_times = recurse_times + 1;
-        state.seen.push(identity);
-        state.current_depth = recurse_times;
         let settled = self
             .promise_store
             .get(crate::promise_model::PromiseHandle(handle))
             .ok()
             .map(|record| record.state.clone());
-        let entry = match settled {
-            Some(crate::promise_model::PromiseState::Fulfilled(value)) => {
-                let value = self.js_value_to_value(&value);
-                state.indentation += 2;
-                let rendered = self.inspect_value(state, &value, recurse_times);
-                state.indentation -= 2;
-                rendered?
-            }
-            Some(crate::promise_model::PromiseState::Rejected(reason)) => {
-                let reason = self.js_value_to_value(&reason);
-                state.indentation += 2;
-                let rendered = self.inspect_value(state, &reason, recurse_times);
-                state.indentation -= 2;
-                format!("<rejected> {}", rendered?)
-            }
-            _ => "<pending>".to_string(),
+        let (value, rejected) = match settled {
+            Some(crate::promise_model::PromiseState::Fulfilled(value)) => (value, false),
+            Some(crate::promise_model::PromiseState::Rejected(reason)) => (reason, true),
+            _ => return Ok(state.stylize("special", "<pending>".to_string())),
         };
-        state.seen.pop();
-        let base = match state.circular.iter().position(|seen| *seen == identity) {
-            Some(index) => format!("<ref *{}>", index + 1),
-            None => String::new(),
-        };
-        Ok(Self::reduce_to_single_string(
-            state,
-            vec![entry],
-            &base,
-            ("Promise {".to_string(), "}"),
-            EntryKind::Object,
-            recurse_times,
-            &[],
-        ))
+        let value = self.js_value_to_value(&value);
+        state.indentation += 2;
+        let rendered = self.inspect_value(state, &value, recurse_times);
+        state.indentation -= 2;
+        let rendered = rendered?;
+        Ok(if rejected {
+            let rejected = state.stylize("special", "<rejected>".to_string());
+            format!("{rejected} {rendered}")
+        } else {
+            rendered
+        })
     }
 
     fn inspect_proxy(
@@ -2322,19 +2575,13 @@ impl InterpreterCore {
             return Ok("[Proxy]".to_string());
         };
         if revoked {
-            return Ok("<Revoked Proxy>".to_string());
+            return Ok(state.stylize("special", "<Revoked Proxy>".to_string()));
         }
-        let identity = InspectIdentity::Object(proxy_id.0);
-        if state.seen.contains(&identity) {
-            let index = state.circular_index(identity);
-            return Ok(format!("[Circular *{index}]"));
-        }
+        // A circle through a proxy closes at its target or its handler.
         if recurse_times > state.depth {
-            return Ok("Proxy [Array]".to_string());
+            return Ok(state.stylize("special", "Proxy [Array]".to_string()));
         }
         let recurse_times = recurse_times + 1;
-        state.seen.push(identity);
-        state.current_depth = recurse_times;
         let target = callable_target.unwrap_or(Value::Object(target_id));
         state.indentation += 2;
         let rendered_pair =
@@ -2344,21 +2591,48 @@ impl InterpreterCore {
                         .map(|rendered_handler| vec![rendered_target, rendered_handler])
                 });
         state.indentation -= 2;
-        state.seen.pop();
-        let entries = rendered_pair?;
-        let base = match state.circular.iter().position(|seen| *seen == identity) {
-            Some(index) => format!("<ref *{}>", index + 1),
-            None => String::new(),
-        };
-        Ok(Self::reduce_to_single_string(
+        Ok(self.reduce_to_single_string(
             state,
-            entries,
-            &base,
-            ("Proxy [".to_string(), "]"),
+            rendered_pair?,
+            ["", "Proxy [", "]"],
             EntryKind::Array,
             recurse_times,
             &[],
         ))
+    }
+
+    /// Node 26 says through how many proxies it looked at a value.
+    fn inside_proxies(&self, state: &InspectState<'_>, text: String, proxies: usize) -> String {
+        if self.config.node_builtins.major() < 26 {
+            return text;
+        }
+        (0..proxies).fold(text, |text, _| {
+            format!(
+                "{}{text}{}",
+                state.stylize("special", "Proxy(".to_string()),
+                state.stylize("special", ")".to_string())
+            )
+        })
+    }
+
+    /// The target of a proxy that is no object of the heap: a function, a
+    /// promise and the like.
+    fn inspect_proxied(
+        &mut self,
+        state: &mut InspectState<'_>,
+        target: &Value,
+        recurse_times: i64,
+        proxies: usize,
+    ) -> Result<String, InterpreterError> {
+        // A reference back to a value that is still open stands alone.
+        let open =
+            InspectIdentity::of(target).is_some_and(|identity| state.seen.contains(&identity));
+        let text = self.inspect_ordinary_value(state, target, recurse_times)?;
+        Ok(if open {
+            text
+        } else {
+            self.inside_proxies(state, text, proxies)
+        })
     }
 
     fn sort_inspect_entries(
@@ -2482,10 +2756,10 @@ impl InterpreterCore {
                 return self.inspect_proxy(state, proxy, target, recurse_times);
             }
             if matches!(self.proxy_record(proxy)?, Some((_, _, true))) {
-                return Ok("<Revoked Proxy>".to_string());
+                return Ok(state.stylize("special", "<Revoked Proxy>".to_string()));
             }
             if let Some(target) = self.proxy_call_target(proxy) {
-                return self.inspect_function(state, &target, recurse_times);
+                return self.inspect_proxied(state, &target, recurse_times, 1);
             }
         }
         let kind = match value {
@@ -2501,81 +2775,116 @@ impl InterpreterCore {
         let is_class = self
             .function_source_text(state.module, value)
             .is_some_and(|text| text.starts_with("class") && text.ends_with('}'));
-        let base = if is_class {
-            let mut base = if name.is_empty() {
-                "class (anonymous)".to_string()
-            } else {
-                format!("class {name}")
-            };
-            if let Some(module) = state.module
-                && let Some(parent) = self.derived_constructor_parent(module, value)
-            {
-                let parent_name = self.shown_function_name(state.module, &parent)?;
-                if !parent_name.is_empty() {
-                    base.push_str(" extends ");
-                    base.push_str(&parent_name);
-                }
+        let backing = match value {
+            Value::BuiltinFunction(builtin) => Self::builtin_function_property_object(builtin),
+            _ => None,
+        };
+        let backing = match backing {
+            Some(backing) => Some(backing),
+            None => self
+                .function_own_property_key_optional_module(state.module, value)?
+                .and_then(|key| self.function_prototypes.get(&key).copied()),
+        };
+        let mut constructor = Some(kind.to_string());
+        let mut tag = String::new();
+        if let Some(backing) = backing
+            && let Some(object) = self.heap.get(backing.0 as usize)
+        {
+            let (link, detached) = (object.prototype, object.is_null_prototype);
+            if link.is_some() || detached {
+                self.observe_shown(
+                    self.object_mutation_labels
+                        .get(&backing)
+                        .cloned()
+                        .unwrap_or(Label::Public),
+                )?;
+                constructor = match link {
+                    Some(_) => self
+                        .shown_constructor_name(state.module, backing)?
+                        .or(constructor),
+                    None => None,
+                };
+                tag = self.inspect_tag_of(state, backing, value)?;
             }
-            state.stylize("special", format!("[{base}]"))
-        } else if name.is_empty() {
-            state.stylize("special", format!("[{kind} (anonymous)]"))
+        }
+        let shown_tag = if tag.is_empty() || constructor.as_deref() == Some(tag.as_str()) {
+            String::new()
         } else {
-            state.stylize("special", format!("[{kind}: {name}]"))
+            format!(" [{tag}]")
         };
-        let identity = match value {
-            Value::Function(index) => InspectIdentity::Function(*index),
-            Value::Closure(id)
-            | Value::GeneratorFunction(id)
-            | Value::AsyncFunction(id)
-            | Value::AsyncGeneratorFunction(id) => InspectIdentity::Closure(*id),
-            _ => return Ok(base),
+        let base = if is_class {
+            let name = if name.is_empty() {
+                "(anonymous)"
+            } else {
+                name.as_str()
+            };
+            let class = match constructor.as_deref() {
+                None | Some("Function") => String::new(),
+                Some(constructor) => format!(" [{constructor}]"),
+            };
+            let parent = if constructor.is_some() {
+                self.inspect_parent_name(state.module, value)?
+            } else {
+                "[null prototype]".to_string()
+            };
+            let extends = if parent.is_empty() { "" } else { " extends " };
+            format!("[class {name}{class}{shown_tag}{extends}{parent}]")
+        } else {
+            let detached = if constructor.is_none() {
+                " (null prototype)"
+            } else {
+                ""
+            };
+            let name = if name.is_empty() {
+                " (anonymous)".to_string()
+            } else {
+                format!(": {name}")
+            };
+            let class = match constructor.as_deref() {
+                Some(constructor) if constructor != kind => format!(" {constructor}"),
+                _ => String::new(),
+            };
+            format!("[{kind}{detached}{name}]{class}{shown_tag}")
         };
-        let Some(module) = state.module else {
-            return Ok(base);
-        };
-        let backing = self
-            .function_own_property_key(module, value)?
-            .and_then(|key| self.function_prototypes.get(&key).copied());
         let Some(backing) = backing else {
-            return Ok(base);
+            return Ok(state.stylize("special", base));
         };
+        let identity = InspectIdentity::of(value).unwrap_or(InspectIdentity::Object(backing.0));
+        // V8 has moved `arguments` and `caller` to the prototype since.
+        let moved = self.config.node_builtins.major() >= 26;
         let properties: Vec<_> = self
             .inspect_own_properties(backing, state.show_hidden)
             .into_iter()
-            .filter(|(key, _, _)| state.show_hidden || key.text() != Some("prototype"))
+            .filter(|(key, property, enumerable)| match key.text() {
+                Some("prototype") => state.show_hidden,
+                Some("arguments" | "caller") if moved && !enumerable => {
+                    !matches!(property, InspectProperty::Data(Value::Null))
+                }
+                _ => true,
+            })
             .collect();
-        if properties.is_empty() {
-            return Ok(base);
+        let inherited =
+            self.inspect_prototype_properties(state, value, &properties, recurse_times)?;
+        // Node colors only a function without properties.
+        if properties.is_empty() && inherited.is_empty() {
+            return Ok(state.stylize("special", base));
         }
-        if self.active_inline_callback_context_label.is_some() {
-            if let Some(mutation_label) = self.object_mutation_labels.get(&backing).cloned() {
-                self.json_observe_label(mutation_label)?;
-            }
-            for (key, property, _) in &properties {
-                let prop_label = match key {
-                    InspectKey::String(name) => self.own_stored_runtime_property_label(
-                        backing,
-                        &RuntimePropertyKey::String(name.clone()),
-                    ),
-                    InspectKey::Symbol(symbol, _) => self.own_stored_runtime_property_label(
-                        backing,
-                        &RuntimePropertyKey::Symbol(*symbol),
-                    ),
-                };
-                if prop_label != Label::Public {
-                    self.json_observe_label(prop_label)?;
-                }
-                if let InspectProperty::Data(val) = property {
-                    self.console_observe_reachable_value_in_module(state.module, val)?;
-                }
-            }
-        }
+        self.observe_shown_properties(state.module, backing, &properties)?;
         if state.seen.contains(&identity) {
             let index = state.circular_index(identity);
             return Ok(state.stylize("special", format!("[Circular *{index}]")));
         }
         if recurse_times > state.depth {
-            return Ok(state.stylize("special", "[Function]".to_string()));
+            let name = self.inspect_prefix(constructor.as_deref(), &tag, "Function", "");
+            let name = name.trim_end();
+            return Ok(state.stylize(
+                "special",
+                if constructor.is_some() {
+                    format!("[{name}]")
+                } else {
+                    name.to_string()
+                },
+            ));
         }
         let recurse_times = recurse_times + 1;
         state.seen.push(identity);
@@ -2588,27 +2897,172 @@ impl InterpreterCore {
                 &key,
                 property,
                 enumerable,
-                recurse_times,
+                (EntryKind::Object, recurse_times),
             )?);
         }
+        output.extend(inherited);
         self.sort_inspect_entries(state, &mut output)?;
         state.seen.pop();
-        let base = match state.circular.iter().position(|seen| *seen == identity) {
-            Some(index) => format!(
-                "{} {base}",
-                state.stylize("special", format!("<ref *{}>", index + 1))
-            ),
-            None => base,
-        };
-        Ok(Self::reduce_to_single_string(
+        let (base, opening) = state.with_reference(Some(identity), base, "{".to_string());
+        Ok(self.reduce_to_single_string(
             state,
             output,
-            &base,
-            ("{".to_string(), "}"),
+            [&base, &opening, "}"],
             EntryKind::Object,
             recurse_times,
             &[],
         ))
+    }
+
+    /// Labels of properties that are about to be shown. The walk before the
+    /// formatter does not see those of functions and prototypes.
+    fn observe_shown_properties(
+        &mut self,
+        module: Option<&Ir3Module>,
+        owner: ObjectId,
+        properties: &[(InspectKey, InspectProperty, bool)],
+    ) -> Result<(), InterpreterError> {
+        if self.active_inline_callback_context_label.is_none() {
+            return Ok(());
+        }
+        if let Some(label) = self.object_mutation_labels.get(&owner).cloned() {
+            self.json_observe_label(label)?;
+        }
+        for (key, property, _) in properties {
+            let key = match key {
+                InspectKey::String(name) => RuntimePropertyKey::String(name.clone()),
+                InspectKey::Symbol(symbol, _) => RuntimePropertyKey::Symbol(*symbol),
+            };
+            self.observe_shown(self.own_stored_runtime_property_label(owner, &key))?;
+            if let InspectProperty::Data(value) = property {
+                self.console_observe_reachable_value_in_module(module, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Node's `addPrototypeProperties`: with the hidden parts, a value also
+    /// lists what classes of the program keep on its next three prototypes,
+    /// down to the first that belongs to a global class. Methods are left out.
+    fn inspect_prototype_properties(
+        &mut self,
+        state: &mut InspectState<'_>,
+        value: &Value,
+        own: &[(InspectKey, InspectProperty, bool)],
+        recurse_times: i64,
+    ) -> Result<Vec<String>, InterpreterError> {
+        let mut entries = Vec::new();
+        if !state.show_hidden || recurse_times > state.depth {
+            return Ok(entries);
+        }
+        let module = state.module;
+        let mut above: Vec<InspectKey> = own.iter().map(|(key, _, _)| key.clone()).collect();
+        let mut current = value.clone();
+        for _ in 0..3 {
+            current = match &current {
+                Value::Object(id) => {
+                    let link = self.observable_prototype_of(*id);
+                    self.prototype_value_for_link(module, link)
+                }
+                function if function.is_callable() => {
+                    self.function_value_prototype(module, function)?
+                }
+                other => {
+                    let link = self.exotic_prototype_link(module, other)?;
+                    self.prototype_value_for_link(module, link)
+                }
+            };
+            let backing = match &current {
+                Value::Null => break,
+                Value::BuiltinFunction(builtin)
+                    if builtin.kind == BuiltinFunctionKind::FunctionPrototype =>
+                {
+                    break;
+                }
+                Value::Object(id) => Some(*id),
+                other => self.own_property_holder(module, other, false)?,
+            };
+            let Some(backing) = backing else {
+                continue;
+            };
+            let class = match self.builtin_prototype_name(backing) {
+                Some(name) => name.to_string(),
+                None => match self.heap.get(backing.0 as usize) {
+                    Some(object) => match object.properties.get("constructor").cloned() {
+                        Some(constructor) if constructor.is_callable() => {
+                            self.shown_function_name(module, &constructor)?
+                        }
+                        _ => String::new(),
+                    },
+                    None => break,
+                },
+            };
+            if matches!(class.as_str(), "Function" | "Promise" | "Date")
+                || STANDARD_CONSTRUCTOR_GLOBALS.contains(&class.as_str())
+            {
+                break;
+            }
+            let mut properties = self.inspect_own_properties(backing, true);
+            properties.retain(|(key, property, _)| {
+                !key.is("constructor")
+                    && !above.contains(key)
+                    && !matches!(property, InspectProperty::Data(value) if value.is_callable())
+            });
+            self.observe_shown_properties(module, backing, &properties)?;
+            let identity = InspectIdentity::of(value);
+            state.seen.extend(identity);
+            for (key, property, enumerable) in properties {
+                let entry = self.inspect_property(
+                    state,
+                    value.clone(),
+                    &key,
+                    property,
+                    enumerable,
+                    (EntryKind::Object, recurse_times),
+                )?;
+                entries.push(if state.color_styles.is_some() {
+                    format!("\u{1b}[2m{entry}\u{1b}[22m")
+                } else {
+                    entry
+                });
+                above.push(key);
+            }
+            if identity.is_some() {
+                state.seen.pop();
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The name of what a class inherits from: `Object.getPrototypeOf(C).name`.
+    fn inspect_parent_name(
+        &mut self,
+        module: Option<&Ir3Module>,
+        class: &Value,
+    ) -> Result<String, InterpreterError> {
+        let foreign = match module {
+            Some(module) => self.foreign_closure_module(class, module)?,
+            None => None,
+        };
+        let owner = foreign.as_deref().or(module);
+        // The label counts too: protected data may have chosen the parent.
+        let parent = self.function_value_prototype(owner, class)?;
+        match parent {
+            Value::BuiltinFunction(builtin)
+                if builtin.kind == BuiltinFunctionKind::FunctionPrototype =>
+            {
+                Ok(String::new())
+            }
+            Value::Object(id) => {
+                self.console_observe_shown_object(id)?;
+                Ok(match self.chain_data_property(id, "name") {
+                    Some(Value::Str(name)) => name.to_string(),
+                    _ => String::new(),
+                })
+            }
+            parent if parent.is_callable() => self.shown_function_name(module, &parent),
+            _ => Ok(String::new()),
+        }
     }
 
     /// `Function.prototype.toString` (ES2024 20.2.3.5): a user function,
@@ -2756,6 +3210,11 @@ impl InterpreterCore {
                 _ => String::new(),
             });
         }
+        // The storage of a program's function starts with its name, so this
+        // one was deleted.
+        if backing.is_some() && !matches!(function, Value::BuiltinFunction(_)) {
+            return Ok(String::new());
+        }
         Ok(self.inspect_function_name(module, function))
     }
 
@@ -2765,6 +3224,16 @@ impl InterpreterCore {
         &mut self,
         state: &InspectState<'_>,
         id: ObjectId,
+    ) -> Result<String, InterpreterError> {
+        self.inspect_tag_of(state, id, &Value::Object(id))
+    }
+
+    /// The same for a value whose own properties are on the object `id`.
+    fn inspect_tag_of(
+        &mut self,
+        state: &InspectState<'_>,
+        id: ObjectId,
+        value: &Value,
     ) -> Result<String, InterpreterError> {
         let key = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
         let mut current = Some(id);
@@ -2793,7 +3262,7 @@ impl InterpreterCore {
             return match property {
                 BaselineSymbolProperty::Data(Value::Str(tag)) => Ok(tag.to_string()),
                 BaselineSymbolProperty::Accessor { get: Some(_), .. } => {
-                    self.inspect_computed_tag(state, id, &key)
+                    self.inspect_computed_tag(state, id, value, &key)
                 }
                 _ => Ok(String::new()),
             };
@@ -2806,12 +3275,13 @@ impl InterpreterCore {
         &mut self,
         state: &InspectState<'_>,
         id: ObjectId,
+        value: &Value,
         key: &RuntimePropertyKey,
     ) -> Result<String, InterpreterError> {
         if state.module.is_none() || self.active_inline_callback_context_label.is_none() {
             return Ok(String::new());
         }
-        match self.iterator_protocol_property(state.module, id, key, Value::Object(id)) {
+        match self.iterator_protocol_property(state.module, id, key, value.clone()) {
             Ok(tag) => {
                 self.observe_scoped_callback_result()?;
                 Ok(match tag {
@@ -2887,7 +3357,12 @@ impl InterpreterCore {
                 None => continue,
             };
             let symbol_id = engine_symbol_id(symbol);
-            let name = format!("[{}]", self.symbol_display_string(symbol_id));
+            let units: Vec<u16> = self
+                .symbol_display_string(symbol_id)
+                .encode_utf16()
+                .collect();
+            let mut name = String::with_capacity(units.len());
+            inspect_escape(&units, true, &mut name);
             properties.push((InspectKey::Symbol(symbol_id, name), property, enumerable));
         }
         properties
@@ -2913,10 +3388,19 @@ impl InterpreterCore {
             Some("RegExp") => &["lastIndex"],
             _ => &[],
         };
+        // A buffer keeps its size as a property; it prints with the bytes. A
+        // DataView prints its three before its properties.
+        let is_buffer = object.array_buffer.is_some();
+        let is_view = object.brand() == Some("DataView");
         object
             .properties
             .exact_keys()
             .into_iter()
+            .filter(|key| match key.as_str() {
+                Some("byteLength") => !is_buffer && !is_view,
+                Some("byteOffset" | "buffer") => !is_view,
+                _ => true,
+            })
             .filter(|key| {
                 // Date stores its value privately; even the former storage
                 // key is now an ordinary guest property that inspection shows.
@@ -3079,17 +3563,14 @@ impl InterpreterCore {
         &mut self,
         state: &InspectState<'_>,
         id: ObjectId,
+        kind: &str,
         recurse_times: i64,
     ) -> Result<Option<String>, InterpreterError> {
         const MAX_SHOWN: i64 = 16;
         let Some(mut owner) = self.observable_prototype_of(id) else {
             return Ok(None);
         };
-        let is_array = self
-            .heap
-            .get(id.0 as usize)
-            .is_some_and(|object| object.is_array);
-        let mut name = format!("{} <", if is_array { "Array" } else { "Object" });
+        let mut name = format!("{kind} <");
         let mut opened = 1;
         loop {
             let level = i64::try_from(opened).unwrap_or(i64::MAX) - 1;
@@ -3117,6 +3598,17 @@ impl InterpreterCore {
             .is_some_and(|object| object.error_data().is_some())
     }
 
+    /// Whether an object prints as an error: one made by an error constructor,
+    /// or anything else that inherits from `Error.prototype`.
+    pub(super) fn prints_as_error(&self, id: ObjectId) -> bool {
+        self.inspect_is_error(id)
+            || self
+                .heap
+                .get(id.0 as usize)
+                .and_then(|object| object.prototype)
+                .is_some_and(|prototype| self.chain_has_error_prototype(prototype))
+    }
+
     fn inspect_object(
         &mut self,
         state: &mut InspectState<'_>,
@@ -3127,12 +3619,17 @@ impl InterpreterCore {
             return self.inspect_proxy(state, id, None, recurse_times);
         }
         let mut id = id;
+        let mut proxies = 0;
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
             match self.proxy_record(id) {
-                Ok(Some((_, _, true))) => return Ok("<Revoked Proxy>".to_string()),
+                Ok(Some((_, _, true))) => {
+                    let text = state.stylize("special", "<Revoked Proxy>".to_string());
+                    return Ok(self.inside_proxies(state, text, proxies));
+                }
                 Ok(Some((target, _, false))) => {
+                    proxies += 1;
                     if let Some(original) = self.proxy_original_target(id) {
-                        return self.inspect_ordinary_value(state, &original, recurse_times);
+                        return self.inspect_proxied(state, &original, recurse_times, proxies);
                     }
                     id = target;
                 }
@@ -3148,27 +3645,61 @@ impl InterpreterCore {
             let index = state.circular_index(identity);
             return Ok(state.stylize("special", format!("[Circular *{index}]")));
         }
+        let text = self.inspect_own_object(state, id, recurse_times)?;
+        Ok(self.inside_proxies(state, text, proxies))
+    }
+
+    /// Node's `formatRaw` for an object that is neither a proxy nor open.
+    fn inspect_own_object(
+        &mut self,
+        state: &mut InspectState<'_>,
+        id: ObjectId,
+        recurse_times: i64,
+    ) -> Result<String, InterpreterError> {
+        let identity = InspectIdentity::Object(id.0);
+        let bare_buffer = std::mem::take(&mut state.bare_buffer);
         let Some(object) = self.heap.get(id.0 as usize) else {
             return Ok("[Object]".to_string());
         };
         let is_array = object.is_array;
         let typed_array = object.typed_array.as_deref().cloned();
         let array_buffer = object.array_buffer.is_some();
+        let is_shared = object.brand() == Some("SharedArrayBuffer");
         let data_view = object.data_view.is_some();
         let is_arguments = object.brand() == Some("Arguments");
+        let has_prototype = object.prototype.is_some();
+        let error_kind = object
+            .error_data()
+            .and_then(NativeErrorKind::intrinsic_name);
         if let Some(view) = typed_array.as_ref().filter(|view| view.is_buffer) {
-            return self.inspect_buffer(view);
+            return self.inspect_buffer(state, id, view);
         }
         let constructor = match self.shown_constructor_name(state.module, id)? {
-            None => self.nameless_prototype(state, id, recurse_times)?,
+            None => {
+                let kind = if is_array {
+                    "Array"
+                } else {
+                    error_kind.unwrap_or("Object")
+                };
+                self.nameless_prototype(state, id, kind, recurse_times)?
+            }
             name => name,
         };
+        // Node looks at the constructor before it looks at the kind: an error
+        // or a promise that got the prototype of plain objects prints as one.
+        let plain = has_prototype && constructor.as_deref() == Some("Object");
         let tag = match &typed_array {
             Some(view) => view.kind.type_name().to_string(),
             None => self.inspect_tag(state, id)?,
         };
         let internal = self.inspect_internal_type(id);
         let mut properties = self.inspect_own_properties(id, state.show_hidden);
+        let inherited = self.inspect_prototype_properties(
+            state,
+            &Value::Object(id),
+            &properties,
+            recurse_times,
+        )?;
 
         let mut base = String::new();
         let mut entries: Vec<String> = Vec::new();
@@ -3182,6 +3713,7 @@ impl InterpreterCore {
             Map,
             Set,
             Weak,
+            ArrayBuffer,
             DataView,
             Plain,
         }
@@ -3202,7 +3734,7 @@ impl InterpreterCore {
             });
             fallback = "Array";
             let prefix = if constructor.as_deref() != Some("Array") || !tag.is_empty() {
-                inspect_prefix(
+                self.inspect_prefix(
                     constructor.as_deref(),
                     &tag,
                     "Array",
@@ -3211,7 +3743,7 @@ impl InterpreterCore {
             } else {
                 String::new()
             };
-            if length == 0 && properties.is_empty() {
+            if length == 0 && properties.is_empty() && inherited.is_empty() {
                 return Ok(format!("{prefix}[]"));
             }
             braces = (format!("{prefix}["), "]");
@@ -3231,16 +3763,28 @@ impl InterpreterCore {
                 None | Some("Object") => name,
                 Some(other) => other,
             };
-            let prefix = inspect_prefix(Some(constructor), &tag, name, &format!("({length})"));
-            if length == 0 && properties.is_empty() {
+            let prefix = self.inspect_prefix(Some(constructor), &tag, name, &format!("({length})"));
+            if length == 0 && properties.is_empty() && inherited.is_empty() && !state.show_hidden {
                 return Ok(format!("{prefix}[]"));
             }
             braces = (format!("{prefix}["), "]");
             entry_kind = EntryKind::Array;
             body = Body::Typed(view);
-        } else if array_buffer {
-            return self.inspect_array_buffer(state, id, recurse_times);
-        } else if matches!(internal.as_deref(), Some("Map" | "Set")) {
+        } else if array_buffer && !plain {
+            // A SharedArrayBuffer prints under its own name (bd-9vouw.244).
+            fallback = if is_shared {
+                "SharedArrayBuffer"
+            } else {
+                "ArrayBuffer"
+            };
+            let prefix = self.inspect_prefix(constructor.as_deref(), &tag, fallback, "");
+            if bare_buffer && properties.is_empty() && inherited.is_empty() {
+                let length = state.stylize("number", self.array_buffer_size(id).to_string());
+                return Ok(format!("{prefix}{{ [byteLength]: {length} }}"));
+            }
+            braces = (format!("{prefix}{{"), "}");
+            body = Body::ArrayBuffer;
+        } else if !plain && matches!(internal.as_deref(), Some("Map" | "Set")) {
             let is_map = internal.as_deref() == Some("Map");
             let size = if is_map {
                 self.collection_storage_id(id, "Map")
@@ -3251,13 +3795,13 @@ impl InterpreterCore {
             .map_or(0, |storage| storage.properties.len());
             fallback = if is_map { "Map" } else { "Set" };
             let shown_size = format!("({size})");
-            let prefix = inspect_prefix(constructor.as_deref(), &tag, fallback, &shown_size);
-            if size == 0 && properties.is_empty() {
+            let prefix = self.inspect_prefix(constructor.as_deref(), &tag, fallback, &shown_size);
+            if size == 0 && properties.is_empty() && inherited.is_empty() {
                 return Ok(format!("{prefix}{{}}"));
             }
             braces = (format!("{prefix}{{"), "}");
             body = if is_map { Body::Map } else { Body::Set };
-        } else if matches!(internal.as_deref(), Some("WeakMap" | "WeakSet")) {
+        } else if !plain && matches!(internal.as_deref(), Some("WeakMap" | "WeakSet")) {
             fallback = if internal.as_deref() == Some("WeakSet") {
                 "WeakSet"
             } else {
@@ -3266,39 +3810,39 @@ impl InterpreterCore {
             braces = (
                 format!(
                     "{}{{",
-                    inspect_prefix(constructor.as_deref(), &tag, fallback, "")
+                    self.inspect_prefix(constructor.as_deref(), &tag, fallback, "")
                 ),
                 "}",
             );
             body = Body::Weak;
-        } else if data_view {
+        } else if data_view && !plain {
             fallback = "DataView";
             braces = (
                 format!(
                     "{}{{",
-                    inspect_prefix(constructor.as_deref(), &tag, fallback, "")
+                    self.inspect_prefix(constructor.as_deref(), &tag, fallback, "")
                 ),
                 "}",
             );
             body = Body::DataView;
-        } else if let Some(time) = self.inspect_date_time(id) {
+        } else if !plain && let Some(time) = self.inspect_date_time(id) {
             let mut text = if time.is_finite() {
                 Self::inspect_iso_date(time)
             } else {
                 "Invalid Date".to_string()
             };
-            let prefix = inspect_prefix(constructor.as_deref(), &tag, "Date", "");
+            let prefix = self.inspect_prefix(constructor.as_deref(), &tag, "Date", "");
             if prefix != "Date " {
                 text.insert_str(0, &prefix);
             }
             // Node colors only a date without properties.
-            if properties.is_empty() {
+            if properties.is_empty() && inherited.is_empty() {
                 return Ok(state.stylize("date", text));
             }
             base = text;
             braces = ("{".to_string(), "}");
             body = Body::Plain;
-        } else if let Some(primitive) = self.primitive_wrapper_value(id).cloned() {
+        } else if !plain && let Some(primitive) = self.primitive_wrapper_value(id).cloned() {
             // Node: `[Number: 3]`, `[String: 'ab']`, `[Boolean: false]`,
             // `[BigInt: 1n]`, `[Symbol: Symbol(q)]` (bd-9vouw.73).
             let type_name = match &primitive {
@@ -3308,11 +3852,11 @@ impl InterpreterCore {
                 Value::BigInt(_) => "BigInt",
                 _ => "Symbol",
             };
-            let shown = match &primitive {
-                Value::Str(text) => Self::inspect_string(state, text),
-                Value::BigInt(digits) => format!("{digits}n"),
-                other => self.value_to_string(other),
-            };
+            // The text has one color as a whole, so the value has none.
+            let styles = state.color_styles.take();
+            let shown = self.inspect_ordinary_value(state, &primitive, recurse_times);
+            state.color_styles = styles;
+            let shown = shown?;
             let mut text = match constructor.as_deref() {
                 Some(name) if name == type_name => format!("[{type_name}: {shown}]"),
                 Some(name) => format!("[{type_name} ({name}): {shown}]"),
@@ -3321,38 +3865,47 @@ impl InterpreterCore {
             if !tag.is_empty() && constructor.as_deref() != Some(tag.as_str()) {
                 text.push_str(&format!(" [{tag}]"));
             }
-            if matches!(primitive, Value::Str(_)) {
+            if let Value::Str(value) = &primitive {
                 properties.retain(|(key, _, _)| {
                     !key.text()
                         .is_some_and(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
                 });
+                if state.show_hidden && !properties.iter().any(|(key, _, _)| key.is("length")) {
+                    let length = i64::try_from(value.utf16_len()).unwrap_or(i64::MAX);
+                    let length = InspectProperty::Data(Value::Int(length));
+                    properties.insert(0, (InspectKey::String("length".into()), length, false));
+                }
             }
-            if properties.is_empty() {
-                return Ok(text);
+            if properties.is_empty() && inherited.is_empty() {
+                return Ok(state.stylize(&type_name.to_ascii_lowercase(), text));
             }
             base = text;
             braces = ("{".to_string(), "}");
             body = Body::Plain;
-        } else if internal.as_deref() == Some("RegExp") {
+        } else if !plain && internal.as_deref() == Some("RegExp") {
             let mut text = self.inspect_regexp_source(id);
-            let prefix = inspect_prefix(constructor.as_deref(), &tag, "RegExp", "");
+            let prefix = self.inspect_prefix(constructor.as_deref(), &tag, "RegExp", "");
             if prefix != "RegExp " {
                 text.insert_str(0, &prefix);
             }
-            let text = state.stylize("regexp", text);
-            if properties.is_empty() || recurse_times > state.depth {
+            let alone =
+                (properties.is_empty() && inherited.is_empty()) || recurse_times > state.depth;
+            if alone || self.config.node_builtins.major() >= 26 {
+                text = state.stylize("regexp", text);
+            }
+            if alone {
                 return Ok(text);
             }
             base = text;
             braces = ("{".to_string(), "}");
             body = Body::Plain;
-        } else if self.inspect_is_error(id) {
+        } else if !plain && self.prints_as_error(id) {
             let thrown = self.run_shown_stack_hook(state.module, id)?;
             let stack = self.shown_stack(id);
             let shown = stack.map_or(Label::Public, |(_, label)| label);
             self.observe_shown(thrown.join(&shown))?;
             let text = self.inspect_error(state, id, constructor.as_deref(), &tag, &mut properties);
-            if properties.is_empty() {
+            if properties.is_empty() && inherited.is_empty() {
                 return Ok(text);
             }
             base = text;
@@ -3365,9 +3918,9 @@ impl InterpreterCore {
             let prefix = match constructor.as_deref() {
                 Some("Object") if is_arguments => "[Arguments] ".to_string(),
                 Some("Object") if tag.is_empty() => String::new(),
-                other => inspect_prefix(other, &tag, fallback, ""),
+                other => self.inspect_prefix(other, &tag, fallback, ""),
             };
-            if properties.is_empty() {
+            if properties.is_empty() && inherited.is_empty() {
                 return Ok(format!("{prefix}{{}}"));
             }
             braces = (format!("{prefix}{{"), "}");
@@ -3375,7 +3928,7 @@ impl InterpreterCore {
         }
 
         if recurse_times > state.depth {
-            let name = inspect_prefix(constructor.as_deref(), &tag, fallback, "");
+            let name = self.inspect_prefix(constructor.as_deref(), &tag, fallback, "");
             let name = name.trim_end();
             return Ok(state.stylize(
                 "special",
@@ -3468,6 +4021,22 @@ impl InterpreterCore {
                     entries.push(more_items(length - shown));
                     numeric.push(true);
                 }
+                if state.show_hidden {
+                    for (key, size) in [
+                        ("BYTES_PER_ELEMENT", view.kind.element_size()),
+                        ("length", view.length),
+                        ("byteLength", view.byte_length),
+                        ("byteOffset", view.byte_offset),
+                    ] {
+                        let size = Value::Int(i64::try_from(size).unwrap_or(i64::MAX));
+                        entries.push(self.inspect_part(state, key, &size, recurse_times)?);
+                    }
+                    state.bare_buffer = true;
+                    let buffer = Value::Object(view.buffer);
+                    let buffer = self.inspect_part(state, "buffer", &buffer, recurse_times);
+                    state.bare_buffer = false;
+                    entries.push(buffer?);
+                }
             }
             Body::Map => {
                 let storage = self.collection_storage_id(id, "Map");
@@ -3529,15 +4098,20 @@ impl InterpreterCore {
                 }
             }
             Body::Weak => entries.push(state.stylize("special", "<items unknown>".to_string())),
+            Body::ArrayBuffer => {
+                if !bare_buffer {
+                    entries.push(self.inspect_buffer_contents(state, id));
+                }
+                let size = i64::try_from(self.array_buffer_size(id)).unwrap_or(i64::MAX);
+                let size = Value::Int(size);
+                entries.push(self.inspect_part(state, "byteLength", &size, recurse_times)?);
+            }
             Body::DataView => {
                 for key in ["byteLength", "byteOffset", "buffer"] {
                     let value = self
                         .view_internal_slot(id, "DataView", key)
                         .unwrap_or(Value::Undefined);
-                    state.indentation += 2;
-                    let rendered = self.inspect_value(state, &value, recurse_times);
-                    state.indentation -= 2;
-                    entries.push(format!("{key}: {}", rendered?));
+                    entries.push(self.inspect_part(state, key, &value, recurse_times)?);
                 }
             }
             Body::Plain => {}
@@ -3550,25 +4124,18 @@ impl InterpreterCore {
                 &key,
                 property,
                 enumerable,
-                recurse_times,
+                (entry_kind, recurse_times),
             )?;
             entries.push(entry);
         }
+        entries.extend(inherited);
         self.sort_inspect_entries(state, &mut entries[property_start..])?;
         state.seen.pop();
-        if let Some(index) = state.circular.iter().position(|seen| *seen == identity) {
-            let reference = state.stylize("special", format!("<ref *{}>", index + 1));
-            base = if base.is_empty() {
-                reference
-            } else {
-                format!("{reference} {base}")
-            };
-        }
-        let rendered = Self::reduce_to_single_string(
+        let (base, opening) = state.with_reference(Some(identity), base, braces.0);
+        let rendered = self.reduce_to_single_string(
             state,
             entries,
-            &base,
-            braces,
+            [&base, &opening, braces.1],
             entry_kind,
             recurse_times,
             &numeric,
@@ -3581,6 +4148,51 @@ impl InterpreterCore {
         Ok(rendered)
     }
 
+    /// Node's `formatExtraProperties`: a part of a buffer or a view that its
+    /// class has a getter for.
+    fn inspect_part(
+        &mut self,
+        state: &mut InspectState<'_>,
+        key: &str,
+        value: &Value,
+        recurse_times: i64,
+    ) -> Result<String, InterpreterError> {
+        state.indentation += 2;
+        let rendered = self.inspect_value(state, value, recurse_times);
+        state.indentation -= 2;
+        let name = state.stylize("string", format!("[{key}]"));
+        Ok(format!("{name}: {}", rendered?))
+    }
+
+    /// How a key prints. Since Node 24 brackets stand for "not enumerable";
+    /// before, symbols had them always and hidden names had no quotes.
+    fn inspect_shown_key(
+        &self,
+        state: &InspectState<'_>,
+        key: &InspectKey,
+        enumerable: bool,
+    ) -> String {
+        let older = self.config.node_builtins.major() < 24;
+        let is_proto = key.is("__proto__");
+        let name = match key {
+            InspectKey::Symbol(_, name) => state.stylize("symbol", name.clone()),
+            InspectKey::String(key) if older && !enumerable && !is_proto => {
+                let mut name = String::new();
+                inspect_escape(&key.code_units_vec(), true, &mut name);
+                name
+            }
+            InspectKey::String(key) => match inspect_bare_key(key) {
+                Some(name) => name.to_string(),
+                None => state.stylize("string", inspect_quote(&key.code_units_vec())),
+            },
+        };
+        let bracketed = match key {
+            InspectKey::Symbol(_, _) => older || !enumerable,
+            InspectKey::String(_) => !enumerable && !(older && is_proto),
+        };
+        if bracketed { format!("[{name}]") } else { name }
+    }
+
     fn inspect_property(
         &mut self,
         state: &mut InspectState<'_>,
@@ -3588,15 +4200,25 @@ impl InterpreterCore {
         key: &InspectKey,
         property: InspectProperty,
         enumerable: bool,
-        recurse_times: i64,
+        (entry_kind, recurse_times): (EntryKind, i64),
     ) -> Result<String, InterpreterError> {
+        let mut separator = " ".to_string();
         let rendered = match property {
             InspectProperty::Data(value) => {
-                state.indentation += 2;
+                let wide = state.compact == INSPECT_COMPACT_TRUE && entry_kind == EntryKind::Object;
+                let step = if wide { 3 } else { 2 };
+                state.indentation += step;
                 let rendered = self.inspect_value(state, &value, recurse_times);
-                state.indentation -= 2;
+                if wide
+                    && let Ok(rendered) = &rendered
+                    && state.break_length < display_width(rendered)
+                {
+                    separator = format!("\n{}", " ".repeat(state.indentation));
+                }
+                state.indentation -= step;
                 rendered?
             }
+            InspectProperty::Getter(None) => state.stylize("undefined", "undefined".to_string()),
             InspectProperty::Getter(getter) => {
                 if matches!(state.getters, InspectGetters::All | InspectGetters::GetOnly)
                     && let Some(getter) = getter
@@ -3625,20 +4247,8 @@ impl InterpreterCore {
                 }
             }
         };
-        let name = match key {
-            InspectKey::Symbol(_, name) => name.clone(),
-            InspectKey::String(key) => {
-                let rendered_key = inspect_key_name(key);
-                if enumerable {
-                    rendered_key
-                } else if rendered_key.starts_with('[') && rendered_key.ends_with(']') {
-                    rendered_key
-                } else {
-                    format!("[{rendered_key}]")
-                }
-            }
-        };
-        Ok(format!("{name}: {rendered}"))
+        let name = self.inspect_shown_key(state, key, enumerable);
+        Ok(format!("{name}:{separator}{rendered}"))
     }
 
     fn inspect_getter_value(
@@ -3678,6 +4288,8 @@ impl InterpreterCore {
                     return Err(err);
                 }
                 let is_obj = val.is_object_like();
+                let open = state.stylize("special", format!("[{label_name}:"));
+                let close = state.stylize("special", "]".to_string());
                 state.indentation += 2;
                 let rendered = self.inspect_value(state, &val, recurse_times);
                 state.indentation -= 2;
@@ -3688,14 +4300,8 @@ impl InterpreterCore {
                         "{} {rendered}",
                         state.stylize("special", format!("[{label_name}]"))
                     ))
-                } else if state.color_styles.is_some() {
-                    Ok(format!(
-                        "{}{rendered}{}",
-                        state.stylize("special", format!("[{label_name}: ")),
-                        state.stylize("special", "]".to_string())
-                    ))
                 } else {
-                    Ok(format!("[{label_name}: {rendered}]"))
+                    Ok(format!("{open} {rendered}{close}"))
                 }
             }
             Err(InterpreterError::UncaughtException { value: err_text }) => {
@@ -3706,12 +4312,24 @@ impl InterpreterCore {
                     state.custom_depth -= 1;
                     return Err(err);
                 }
-                state.indentation += 2;
-                let rendered = self.inspect_value(state, &err_val, recurse_times);
-                state.indentation -= 2;
+                let rendered = if self.config.node_builtins.major() < 24 {
+                    // Node 22 shows `error.message`, whatever was thrown.
+                    let message = match &err_val {
+                        Value::Object(id) => self.chain_data_property(*id, "message").cloned(),
+                        _ => None,
+                    };
+                    Ok(self.value_to_string(&message.unwrap_or(Value::Undefined)))
+                } else {
+                    state.indentation += 2;
+                    let rendered = self.inspect_value(state, &err_val, recurse_times);
+                    state.indentation -= 2;
+                    rendered
+                };
                 state.custom_depth -= 1;
                 let rendered = rendered?;
-                Ok(format!("[{label_name}: <Inspection threw ({rendered})>]"))
+                let open = state.stylize("special", format!("[{label_name}:"));
+                let close = state.stylize("special", "]".to_string());
+                Ok(format!("{open} <Inspection threw ({rendered})>{close}"))
             }
             Err(error) if Self::js_catchable_error_name(&error).is_some() => {
                 state.custom_depth -= 1;
@@ -3755,6 +4373,7 @@ impl InterpreterCore {
         let mut stack = match self.shown_stack(id) {
             Some((Value::Str(stack), _)) if !stack.is_empty() => stack.to_string(),
             _ if message.is_empty() => name.clone(),
+            _ if name.is_empty() => message.clone(),
             _ => format!("{name}: {message}"),
         };
         // Keys whose value the stack already shows are not repeated.
@@ -3765,14 +4384,23 @@ impl InterpreterCore {
             let Some(text) = key.text() else {
                 return true;
             };
-            if !matches!(text, "name" | "message" | "stack") {
-                return true;
+            if !matches!(text, "name" | "message") {
+                return text != "stack";
             }
             match property {
-                InspectProperty::Data(value) => !stack.contains(&self.value_to_string(value)),
+                InspectProperty::Data(Value::Str(value)) => !stack.contains(&value.to_string()),
+                InspectProperty::Data(_) => false,
                 _ => true,
             }
         });
+        // V8 has a pair of accessors for the stack of an error.
+        if state.show_hidden && self.inspect_is_error(id) {
+            for (key, property, enumerable) in properties.iter_mut() {
+                if key.is("stack") && !*enumerable {
+                    *property = InspectProperty::GetterSetter(None);
+                }
+            }
+        }
         for (key, property, enumerable) in self.inspect_own_string_properties_filtered(id, true) {
             let wrapped = match key.as_str() {
                 Some("cause" | "error" | "suppressed") => true,
@@ -3797,7 +4425,7 @@ impl InterpreterCore {
                 || stack[name_len..].starts_with(':')
                 || stack[name_len..].starts_with('\n'));
         if looks_normal {
-            let prefix = inspect_prefix(constructor, tag, "Error", "");
+            let prefix = self.inspect_prefix(constructor, tag, "Error", "");
             let prefix = prefix.trim_end();
             if name != prefix {
                 stack = if prefix.contains(name.as_str()) {
@@ -3821,7 +4449,7 @@ impl InterpreterCore {
                 // Frames that the cause prints as well are left out here.
                 let frames_at = search_from + offset + 1;
                 let cause_stack = match read("cause") {
-                    Some(Value::Object(cause)) if self.inspect_is_error(cause) => {
+                    Some(Value::Object(cause)) if self.prints_as_error(cause) => {
                         match self.shown_stack(cause) {
                             Some((Value::Str(text), _)) => Some(text.to_string()),
                             _ => None,
@@ -3857,93 +4485,143 @@ impl InterpreterCore {
         stack
     }
 
-    fn inspect_buffer(&self, view: &TypedArrayView) -> Result<String, InterpreterError> {
-        let bytes = self.typed_array_view_bytes(view)?;
+    /// The print method of `Buffer`: the first bytes, then what a program
+    /// added to it.
+    fn inspect_buffer(
+        &mut self,
+        state: &InspectState<'_>,
+        id: ObjectId,
+        view: &TypedArrayView,
+    ) -> Result<String, InterpreterError> {
         // An empty one keeps the space: `<Buffer >`.
         let mut out = String::from("<Buffer ");
-        for (index, byte) in bytes.iter().take(INSPECT_MAX_BUFFER_BYTES).enumerate() {
-            if index > 0 {
-                out.push(' ');
+        push_hex_bytes(
+            &mut out,
+            self.typed_array_view_bytes(view)?,
+            INSPECT_MAX_BUFFER_BYTES,
+        );
+        let mut properties = self.inspect_own_properties(id, state.show_hidden);
+        properties.retain(|(key, _, _)| {
+            !key.text()
+                .and_then(|text| text.parse::<usize>().ok())
+                .is_some_and(|index| index < view.length)
+        });
+        if !properties.is_empty() {
+            // They print as an object of their own, on one line.
+            let mut inner = state.nested(state.depth);
+            inner.break_length = usize::MAX;
+            inner.compact = INSPECT_COMPACT_TRUE;
+            let max = self.config.max_call_depth.min(NATIVE_STACK_WINDOW_DEPTH);
+            if inner.custom_depth >= max {
+                return Err(InterpreterError::StackOverflow {
+                    depth: inner.custom_depth.saturating_add(1),
+                    max,
+                });
             }
-            out.push_str(&format!("{byte:02x}"));
-        }
-        if bytes.len() > INSPECT_MAX_BUFFER_BYTES {
-            let remaining = bytes.len() - INSPECT_MAX_BUFFER_BYTES;
-            out.push_str(&format!(
-                " ... {remaining} more byte{}",
-                if remaining > 1 { "s" } else { "" }
-            ));
+            inner.custom_depth += 1;
+            let mut entries = Vec::with_capacity(properties.len());
+            for (key, property, _) in properties {
+                entries.push(self.inspect_property(
+                    &mut inner,
+                    Value::Object(id),
+                    &key,
+                    property,
+                    true,
+                    (EntryKind::Object, 1),
+                )?);
+            }
+            self.sort_inspect_entries(&inner, &mut entries)?;
+            if view.length != 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&entries.join(", "));
         }
         out.push('>');
         Ok(out)
     }
 
-    fn inspect_array_buffer(
-        &mut self,
-        state: &mut InspectState<'_>,
-        id: ObjectId,
-        recurse_times: i64,
-    ) -> Result<String, InterpreterError> {
-        let bytes = self
-            .heap
+    fn array_buffer_size(&self, id: ObjectId) -> usize {
+        self.heap
             .get(id.0 as usize)
             .and_then(|object| object.array_buffer.as_ref())
-            .map(|backing| backing.bytes.clone())
-            .unwrap_or_default();
-        // A SharedArrayBuffer prints under its own name (bd-9vouw.244).
-        let name = match self.heap.get(id.0 as usize).and_then(HeapObject::brand) {
-            Some("SharedArrayBuffer") => "SharedArrayBuffer",
-            _ => "ArrayBuffer",
-        };
-        if recurse_times > state.depth {
-            return Ok(format!("[{name}]"));
-        }
-        let mut contents = String::from("<");
-        for (index, byte) in bytes.iter().take(INSPECT_MAX_BUFFER_BYTES).enumerate() {
-            if index > 0 {
-                contents.push(' ');
-            }
-            contents.push_str(&format!("{byte:02x}"));
-        }
-        if bytes.len() > INSPECT_MAX_BUFFER_BYTES {
-            let remaining = bytes.len() - INSPECT_MAX_BUFFER_BYTES;
-            contents.push_str(&format!(
-                " ... {remaining} more byte{}",
-                if remaining > 1 { "s" } else { "" }
-            ));
-        }
-        contents.push('>');
-        let entries = vec![
-            format!("[Uint8Contents]: {contents}"),
-            format!("byteLength: {}", bytes.len()),
-        ];
-        Ok(Self::reduce_to_single_string(
-            state,
-            entries,
-            "",
-            (format!("{name} {{"), "}"),
-            EntryKind::Object,
-            recurse_times + 1,
-            &[],
-        ))
+            .map_or(0, |backing| backing.bytes.len())
     }
 
-    /// Node's `reduceToSingleString` for `compact`.
+    /// `[Uint8Contents]: <00 01>`.
+    fn inspect_buffer_contents(&self, state: &InspectState<'_>, id: ObjectId) -> String {
+        let backing = self
+            .heap
+            .get(id.0 as usize)
+            .and_then(|object| object.array_buffer.as_ref());
+        let Some(backing) = backing.filter(|backing| !backing.detached) else {
+            return state.stylize("special", "(detached)".to_string());
+        };
+        let mut out = state.stylize("special", "[Uint8Contents]".to_string());
+        out.push_str(": <");
+        push_hex_bytes(&mut out, &backing.bytes, state.max_array_length);
+        out.push('>');
+        out
+    }
+
+    /// Node's `isBelowBreakLength`: whether the entries fit on one line that
+    /// `start` characters of are taken.
+    fn fits_on_one_line(
+        &self,
+        state: &InspectState<'_>,
+        output: &[String],
+        start: usize,
+        base: &str,
+    ) -> bool {
+        if state.break_length == usize::MAX && self.config.node_builtins.major() >= 24 {
+            return !base.contains('\n') && !output.iter().any(|entry| entry.contains('\n'));
+        }
+        let mut total = output.len() + start;
+        if total + output.len() > state.break_length {
+            return false;
+        }
+        for entry in output {
+            total += js_length(entry);
+            if total > state.break_length {
+                return false;
+            }
+        }
+        !base.contains('\n')
+    }
+
+    /// Node's `reduceToSingleString`: how the entries are laid out.
     fn reduce_to_single_string(
+        &self,
         state: &InspectState<'_>,
         output: Vec<String>,
-        base: &str,
-        braces: (String, &str),
+        [base, open, close]: [&str; 3],
         entry_kind: EntryKind,
         recurse_times: i64,
         numeric: &[bool],
     ) -> String {
+        if state.compact == INSPECT_COMPACT_TRUE {
+            let base = if base.is_empty() {
+                String::new()
+            } else {
+                format!(" {base}")
+            };
+            if self.fits_on_one_line(state, &output, 0, &base) {
+                return format!("{open}{base} {} {close}", output.join(", "));
+            }
+            let indentation = " ".repeat(state.indentation);
+            // The first entry stays on the line of a brace that is alone.
+            let start = if base.is_empty() && open.len() == 1 {
+                " ".to_string()
+            } else {
+                format!("{base}\n{indentation}  ")
+            };
+            return format!(
+                "{open}{start}{} {close}",
+                output.join(&format!(",\n{indentation}  "))
+            );
+        }
         let entries = output.len();
-        let has_more = output
-            .last()
-            .is_some_and(|last| last.starts_with("... ") && last.contains(" more item"));
         let output = if entry_kind == EntryKind::Array && entries > 6 && state.compact > 0 {
-            group_array_elements(output, has_more, numeric, state.break_length, state.compact)
+            group_array_elements(state, output, numeric)
         } else {
             output
         };
@@ -3956,32 +4634,23 @@ impl InterpreterCore {
             && state.current_depth - recurse_times < state.compact
             && entries == output.len()
         {
-            let start =
-                output.len() + state.indentation + js_length(&braces.0) + js_length(base) + 10;
-            let mut total = output.len() + start;
-            let mut fits = total + output.len() <= state.break_length;
-            if fits {
-                for entry in &output {
-                    total += js_length(entry);
-                    if total > state.break_length {
-                        fits = false;
-                        break;
-                    }
-                }
-            }
-            if fits && !base.contains('\n') {
+            // Node counts the escape sequences of colors in these two.
+            let start = output.len()
+                + state.indentation
+                + open.encode_utf16().count()
+                + base.encode_utf16().count()
+                + 10;
+            if self.fits_on_one_line(state, &output, start, base) {
                 let joined = output.join(", ");
                 if !joined.contains('\n') {
-                    return format!("{base_prefix}{} {joined} {}", braces.0, braces.1);
+                    return format!("{base_prefix}{open} {joined} {close}");
                 }
             }
         }
         let indentation = format!("\n{}", " ".repeat(state.indentation));
         format!(
-            "{base_prefix}{}{indentation}  {}{indentation}{}",
-            braces.0,
-            output.join(&format!(",{indentation}  ")),
-            braces.1
+            "{base_prefix}{open}{indentation}  {}{indentation}{close}",
+            output.join(&format!(",{indentation}  "))
         )
     }
 }

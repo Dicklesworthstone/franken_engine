@@ -46,6 +46,7 @@ use frankenengine_engine::ir_contract::{
 };
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+use frankenengine_engine::runtime_config::NodeBuiltinTarget;
 
 const PROGRAM: &str = r#"const util = require('util');
 console.log(util.format('%s=%d %j', 'a', 42, { x: 1 }), util.format('a', 'b', 3), util.format('%i%%', 7.9));
@@ -148,8 +149,13 @@ fn lower(source: &str) -> Result<Ir3Module, String> {
 }
 
 fn console_output(source: &str) -> Result<String, String> {
+    console_output_as(NodeBuiltinTarget::default(), source)
+}
+
+fn console_output_as(target: NodeBuiltinTarget, source: &str) -> Result<String, String> {
     let module = lower(source)?;
     let mut config = InterpreterConfig::quickjs_defaults();
+    config.node_builtins = target;
     config.granted_capabilities = [
         RuntimeCapability::VmDispatch,
         RuntimeCapability::HeapAllocate,
@@ -961,6 +967,14 @@ fn inspected_promises_detect_self_mutual_and_object_cycles_at_unlimited_depth() 
 /// Inject only the input label into otherwise production-lowered source, so
 /// success, return values and caught errors exercise the real callback path.
 fn custom_inspect_seeded_value(source: &str, label: Label) -> (Value, Label) {
+    custom_inspect_seeded_value_as(NodeBuiltinTarget::default(), source, label)
+}
+
+fn custom_inspect_seeded_value_as(
+    target: NodeBuiltinTarget,
+    source: &str,
+    label: Label,
+) -> (Value, Label) {
     let mut module = lower(source).expect("custom inspector lowers");
     let mut patched = 0;
     for instruction in &mut module.instructions {
@@ -974,6 +988,7 @@ fn custom_inspect_seeded_value(source: &str, label: Label) -> (Value, Label) {
     }
     assert_eq!(patched, 1, "seed the input, not the hook result");
     let mut config = InterpreterConfig::quickjs_defaults();
+    config.node_builtins = target;
     config.granted_capabilities = [
         RuntimeCapability::VmDispatch,
         RuntimeCapability::HeapAllocate,
@@ -1243,7 +1258,9 @@ fn util_inspect_options_and_format_with_options_match_node() {
         "{ a: 1, b: { c: [Object] } } { a: 1, b: { c: { d: 1 } } }\n",
         "80"
     );
-    let actual = console_output(source).expect("util.inspect options program runs");
+    // Node 22 does not quote the hidden key `a-b`.
+    let actual = console_output_as(NodeBuiltinTarget::Node26, source)
+        .expect("util.inspect options program runs");
     for (index, (got, want)) in actual.lines().zip(expected.lines()).enumerate() {
         assert_eq!(got, want, "line {}", index + 1);
     }
@@ -1324,7 +1341,9 @@ fn util_inspect_colors_and_getters_match_node_and_preserve_ifc_labels() {
         "\"\\u001b[36m[Function: foo]\\u001b[39m\"\n",
         "\"\\u001b[31m7\\u001b[39m\""
     );
-    let actual = console_output(source).expect("util.inspect colors/getters program runs");
+    // Node 22 prints the `message` of what a getter threw, whatever that is.
+    let actual = console_output_as(NodeBuiltinTarget::Node26, source)
+        .expect("util.inspect colors/getters program runs");
     for (index, (got, want)) in actual.lines().zip(expected.lines()).enumerate() {
         assert_eq!(got, want, "line {}", index + 1);
     }
@@ -1351,7 +1370,11 @@ fn util_inspect_colors_and_getters_match_node_and_preserve_ifc_labels() {
         );
         for label in [Label::Public, Label::Secret] {
             assert_eq!(
-                custom_inspect_seeded_value(&ifc_source, label.clone()),
+                custom_inspect_seeded_value_as(
+                    NodeBuiltinTarget::Node26,
+                    &ifc_source,
+                    label.clone()
+                ),
                 (Value::str(expected_str), label)
             );
         }

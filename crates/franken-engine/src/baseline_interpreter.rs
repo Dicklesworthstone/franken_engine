@@ -14107,6 +14107,16 @@ enum CjsCallableExportState {
     Failed,
 }
 
+/// `module.exports = require('…')` in a CommonJS file: a callable handed on
+/// like this keeps the export names recognized in the file it came from.
+#[derive(Debug, Clone, Default)]
+struct CjsReexports {
+    /// The requests found in the source.
+    requests: BTreeSet<JsString>,
+    /// The module that the last of them to run has loaded.
+    loaded: Option<String>,
+}
+
 /// Node's require(ESM) can expose a different value from import(). Keep
 /// that value on the authenticated module record for the life of the realm.
 #[derive(Debug, Clone)]
@@ -14192,6 +14202,7 @@ struct ModuleRuntimeRecord {
     /// Source-recognized candidates, retained independently of mutable function
     /// properties. Ordinary object exports retain their existing projection.
     cjs_export_names: Vec<JsString>,
+    cjs_reexports: CjsReexports,
     cjs_callable_exports: CjsCallableExportState,
     /// A guest failure during CommonJS loading invalidates its wrapper cache,
     /// but retained code must survive for closures that escaped before the

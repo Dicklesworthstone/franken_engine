@@ -515,6 +515,7 @@ pub(super) struct CjsExportScanSummary {
     pub(super) work_charges: u64,
     pub(super) peak_temp_bytes: u64,
     pub(super) export_names: Vec<JsString>,
+    pub(super) reexport_requests: Vec<JsString>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1423,7 +1424,10 @@ fn estimate_entry_bytes(program: &CompiledNativeProgram) -> u64 {
                 .sum::<u64>(),
         )
         .saturating_add((map_entries as u64).saturating_mul(128))
-        .saturating_add((program.cjs_scan_summary.export_names.len() as u64).saturating_mul(64));
+        .saturating_add((program.cjs_scan_summary.export_names.len() as u64).saturating_mul(64))
+        .saturating_add(
+            (program.cjs_scan_summary.reexport_requests.len() as u64).saturating_mul(64),
+        );
     InterpreterCore::retained_module_program_bytes(module, "")
         .saturating_add(metadata_bytes)
         .saturating_add(InterpreterCore::estimate_label_bytes(&program.flow_ceiling))
@@ -2483,6 +2487,7 @@ mod tests {
                 work_charges: 3,
                 peak_temp_bytes: 512,
                 export_names: vec![JsString::from("readFileSync"), JsString::from("promises")],
+                reexport_requests: vec![JsString::from("./graceful")],
             },
         };
         let key = NativeProgramKey::for_authenticated_factory(

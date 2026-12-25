@@ -13863,6 +13863,7 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
                 star_reexporters: BTreeSet::new(),
                 cjs_module_object: None,
                 cjs_export_names: Vec::new(),
+                cjs_reexports: CjsReexports::default(),
                 cjs_callable_exports: CjsCallableExportState::Pending,
                 retryable_cjs_failure: false,
                 compiled_module: None,

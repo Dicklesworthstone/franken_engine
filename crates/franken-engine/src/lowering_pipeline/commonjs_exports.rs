@@ -4,8 +4,11 @@
 //! and literal data-descriptor forms before execution, including nested and
 //! unreachable statements. Runtime own-key enumeration would both invent
 //! exports from computed writes and expose a function's intrinsic properties.
+//! `module.exports = require('…')` is recognized too: the callable it hands on
+//! has the names found in the required file.
 //! This is deliberately not a complete implementation of Node's source lexer:
-//! alias/re-export helpers and getter-only transpiler patterns are not inferred.
+//! aliases, `__exportStar` helpers and getter-only transpiler patterns are not
+//! inferred.
 
 use super::with_statement::{
     FunctionParts, Outcome, Walk, walk_expression, walk_function, walk_pattern, walk_statement,
@@ -17,6 +20,8 @@ use crate::ast::{AssignmentOperator, BindingPattern, Expression, ObjectPropertyK
 pub(crate) enum CommonJsExportScan<'a> {
     Step,
     Name(&'a Expression),
+    /// The request of a `module.exports = require('…')`.
+    Reexport(&'a Expression),
     ReserveScratch(u64),
     ReleaseScratch(u64),
     AllocationFailure,
@@ -31,13 +36,36 @@ fn literal_key(expression: &Expression, expected: &str) -> bool {
         || matches!(expression, Expression::StringLiteral(name) if name.as_str() == Some(expected))
 }
 
+fn module_exports(expression: &Expression) -> bool {
+    matches!(
+        expression,
+        Expression::Member { object, property, computed: false, .. }
+            if identifier(object, "module") && identifier(property, "exports")
+    )
+}
+
 fn exports_object(expression: &Expression) -> bool {
-    identifier(expression, "exports")
-        || matches!(
-            expression,
-            Expression::Member { object, property, computed: false, .. }
-                if identifier(object, "module") && identifier(property, "exports")
-        )
+    identifier(expression, "exports") || module_exports(expression)
+}
+
+/// The request in `require('…')`, also when calls or member reads of the
+/// result follow, as in Node's lexer.
+fn required_request(mut expression: &Expression) -> Option<&Expression> {
+    loop {
+        expression = match expression {
+            Expression::Member { object, .. } => object,
+            Expression::Call {
+                callee, arguments, ..
+            } if identifier(callee, "require") => {
+                return match arguments.as_slice() {
+                    [request @ Expression::StringLiteral(_)] => Some(request),
+                    _ => None,
+                };
+            }
+            Expression::Call { callee, .. } => callee,
+            _ => return None,
+        };
+    }
 }
 
 fn static_member_name(expression: &Expression) -> Option<&Expression> {
@@ -215,6 +243,17 @@ pub(crate) fn visit_commonjs_export_names(
                     return Ok(());
                 }
                 _ => {}
+            }
+            if let Expression::Assignment {
+                operator: AssignmentOperator::Assign,
+                left,
+                right,
+                ..
+            } = &*expression
+                && module_exports(left)
+                && let Some(request) = required_request(right)
+            {
+                self.event(CommonJsExportScan::Reexport(request))?;
             }
             let name = match &*expression {
                 Expression::Assignment {

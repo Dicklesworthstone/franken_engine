@@ -86,5 +86,29 @@
     "expected": [
       "true 1 2 true 1"
     ]
+  },
+  {
+    "name": "a_callable_keeps_the_names_of_the_file_it_was_required_from",
+    "files": {
+      "entry.mjs": "import app, { Router, json, missing } from './index.cjs';\nimport * as ns from './index.cjs';\nimport * as debug from './debug.cjs';\nimport * as cycle from './cycle-a.cjs';\nimport * as chosen from './chosen.cjs';\nimport { createRequire } from 'node:module';\nexport { Router as again } from './index.cjs';\nconst require = createRequire(import.meta.url);\nconst names = (space) => Object.keys(space).filter((k) => k !== 'module.exports').join(',');\nconsole.log(app(), Router.kind, json, missing, app === require('./lib/app.cjs'));\nconsole.log(names(ns), ns.default === app);\nconsole.log(names(debug), debug.log, debug.colors);\nconsole.log(names(cycle), cycle.fromA, cycle.fromB);\nconsole.log(names(chosen), chosen.second);\n",
+      "index.cjs": "module.exports = require('./lib/app.cjs');\nmodule.exports.own = 1;\n",
+      "lib/app.cjs": "exports = module.exports = function createApplication() { return 'app'; };\nfunction Router() {}\nRouter.kind = 'router';\nexports.Router = Router;\nexports.json = 'json';\nif (false) exports.missing = 1;\n",
+      "debug.cjs": "if (globalThis.neverSet) {\n    module.exports = require('./debug-browser.cjs');\n} else {\n    module.exports = require('./debug-node.cjs');\n}\n",
+      "debug-browser.cjs": "exports.storage = 1;\nmodule.exports = require('./debug-common.cjs')(exports);\n",
+      "debug-node.cjs": "exports.log = 'log';\nexports.colors = 6;\nmodule.exports = require('./debug-common.cjs')(exports);\n",
+      "debug-common.cjs": "module.exports = (env) => Object.assign(() => 'debug', env);\n",
+      "cycle-a.cjs": "module.exports = () => 'a';\nmodule.exports.fromA = 1;\nmodule.exports = require('./cycle-b.cjs');\n",
+      "cycle-b.cjs": "const a = require('./cycle-a.cjs');\na.fromB = 2;\nif (false) module.exports.fromB = 0;\nmodule.exports = a;\nif (false) module.exports = require('./cycle-a.cjs');\n",
+      "chosen.cjs": "try {\n    module.exports = require('./broken.cjs');\n} catch {\n    module.exports = require('./second.cjs').made;\n}\n",
+      "broken.cjs": "exports.never = 1;\nthrow new Error('broken');\n",
+      "second.cjs": "exports.made = () => 'made';\nexports.second = 0;\nexports.made.second = 2;\n"
+    },
+    "expected": [
+      "app router json undefined true",
+      "Router,default,json,missing,own true",
+      "colors,default,log log 6",
+      "default,fromA,fromB 1 2",
+      "default,made,second 2"
+    ]
   }
 ]

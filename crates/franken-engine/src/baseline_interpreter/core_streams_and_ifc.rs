@@ -14177,6 +14177,7 @@ impl InterpreterCore {
                 star_reexporters: BTreeSet::new(),
                 cjs_module_object: None,
                 cjs_export_names: Vec::new(),
+                cjs_reexports: CjsReexports::default(),
                 cjs_callable_exports: CjsCallableExportState::Pending,
                 retryable_cjs_failure: false,
                 compiled_module,
@@ -16691,6 +16692,7 @@ impl InterpreterCore {
         loaded_from: &mut LoadedFrom,
     ) -> Result<Value, InterpreterError> {
         *loaded_from = LoadedFrom::Host;
+        let request = specifier;
         let specifier = Self::utf8_module_specifier(specifier)?;
         self.run_pre_import_hook(module, specifier)?;
         if self.module_resolver.is_none()
@@ -16735,6 +16737,7 @@ impl InterpreterCore {
             None,
             delivered.map(|source| source.module),
         )?;
+        self.note_cjs_reexport(request, &resolved)?;
         if let Some(record) = self.module_state.modules.get(&resolved)
             && let Some(module_object) = record.cjs_module_object
         {

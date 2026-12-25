@@ -4888,8 +4888,16 @@ impl InterpreterCore {
                     record
                         .cjs_export_names
                         .iter()
+                        .chain(&record.cjs_reexports.requests)
                         .map(Self::module_local_binding_export_bytes),
                 ))
+                .saturating_add(
+                    record
+                        .cjs_reexports
+                        .loaded
+                        .as_deref()
+                        .map_or(0, Self::module_star_source_bytes),
+                )
                 .saturating_add(
                     record
                         .evaluation_exception

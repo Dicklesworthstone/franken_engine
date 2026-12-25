@@ -12195,6 +12195,7 @@ fn commonjs_finalization_keeps_exact_named_exports_bd_b12xs_6() {
             star_reexporters: BTreeSet::new(),
             cjs_module_object: Some(module_object),
             cjs_export_names: Vec::new(),
+            cjs_reexports: CjsReexports::default(),
             cjs_callable_exports: CjsCallableExportState::Pending,
             retryable_cjs_failure: false,
             compiled_module: None,

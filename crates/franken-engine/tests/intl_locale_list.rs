@@ -411,14 +411,14 @@ fn supported_locales_use_service_provider_data_and_constructor_negotiation() {
     "#;
     assert_eq!(
         output(source),
-        "NumberFormat en|de|ja|zh|ko true de en en-US 0\n\
+        "NumberFormat en|de|fr|ja|zh|ko|it|nl|pt true fr en-CH en-US 0\n\
          DateTimeFormat en|de|fr|ja true fr en en-US 0\n\
          Collator en|de|fr|it|nl|pt true fr en en-US 0\n\
          PluralRules en|de|fr|ja|zh|ko true ja en en-US 0\n\
          RelativeTimeFormat en|de|ja|zh|ko true de en en-US 0\n\
          ListFormat en|de|ja|zh|ko true de en en-US 0\n\
          Segmenter en true en en en-US 0\n\
-         1,234.5\n1.234,5"
+         1'234.5\n1'234.5"
     );
 }
 

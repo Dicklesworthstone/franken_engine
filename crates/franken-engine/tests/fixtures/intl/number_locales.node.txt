@@ -1,0 +1,867 @@
+en-US decimal 1,234,567.891 | -1,234.5 | 0.256
+en-US percent 123,456,789% | -123,450% | 26%
+en-US USD $1,234,567.89 | -$1,234.50 | $0.26
+en-US EUR €1,234,567.89 | -€1,234.50 | €0.26
+en-US JPY ¥1,234,568 | -¥1,235 | ¥0
+en-US CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+en-US INR ₹1,234,567.89 | -₹1,234.50 | ₹0.26
+en-US KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+en-US BRL R$1,234,567.89 | -R$1,234.50 | R$0.26
+en-US code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+en-US narrow $1,234,567.89 | -$1,234.50 | $0.26
+en-US accounting $1,234,567.89 | ($1,234.50) | $0.26
+en-US scientific 1.235E6 | -1.235E3 | 2.56E-1
+en-US engineering 1.235E6 | -1.235E3 | 256E-3
+en-GB decimal 1,234,567.891 | -1,234.5 | 0.256
+en-GB percent 123,456,789% | -123,450% | 26%
+en-GB USD US$1,234,567.89 | -US$1,234.50 | US$0.26
+en-GB EUR €1,234,567.89 | -€1,234.50 | €0.26
+en-GB JPY JP¥1,234,568 | -JP¥1,235 | JP¥0
+en-GB CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+en-GB INR ₹1,234,567.89 | -₹1,234.50 | ₹0.26
+en-GB KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+en-GB BRL R$1,234,567.89 | -R$1,234.50 | R$0.26
+en-GB code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+en-GB narrow $1,234,567.89 | -$1,234.50 | $0.26
+en-GB accounting US$1,234,567.89 | (US$1,234.50) | US$0.26
+en-GB scientific 1.235E6 | -1.235E3 | 2.56E-1
+en-GB engineering 1.235E6 | -1.235E3 | 256E-3
+en-AU decimal 1,234,567.891 | -1,234.5 | 0.256
+en-AU percent 123,456,789% | -123,450% | 26%
+en-AU USD USD\u00a01,234,567.89 | -USD\u00a01,234.50 | USD\u00a00.26
+en-AU EUR EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+en-AU JPY JPY\u00a01,234,568 | -JPY\u00a01,235 | JPY\u00a00
+en-AU CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+en-AU INR INR\u00a01,234,567.89 | -INR\u00a01,234.50 | INR\u00a00.26
+en-AU KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+en-AU BRL BRL\u00a01,234,567.89 | -BRL\u00a01,234.50 | BRL\u00a00.26
+en-AU code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+en-AU narrow $1,234,567.89 | -$1,234.50 | $0.26
+en-AU accounting USD\u00a01,234,567.89 | (USD\u00a01,234.50) | USD\u00a00.26
+en-AU scientific 1.235e6 | -1.235e3 | 2.56e-1
+en-AU engineering 1.235e6 | -1.235e3 | 256e-3
+en-CA decimal 1,234,567.891 | -1,234.5 | 0.256
+en-CA percent 123,456,789% | -123,450% | 26%
+en-CA USD US$1,234,567.89 | -US$1,234.50 | US$0.26
+en-CA EUR €1,234,567.89 | -€1,234.50 | €0.26
+en-CA JPY JP¥1,234,568 | -JP¥1,235 | JP¥0
+en-CA CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+en-CA INR ₹1,234,567.89 | -₹1,234.50 | ₹0.26
+en-CA KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+en-CA BRL R$1,234,567.89 | -R$1,234.50 | R$0.26
+en-CA code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+en-CA narrow $1,234,567.89 | -$1,234.50 | $0.26
+en-CA accounting US$1,234,567.89 | (US$1,234.50) | US$0.26
+en-CA scientific 1.235E6 | -1.235E3 | 2.56E-1
+en-CA engineering 1.235E6 | -1.235E3 | 256E-3
+en-IN decimal 12,34,567.891 | -1,234.5 | 0.256
+en-IN percent 12,34,56,789% | -1,23,450% | 26%
+en-IN USD $12,34,567.89 | -$1,234.50 | $0.26
+en-IN EUR €12,34,567.89 | -€1,234.50 | €0.26
+en-IN JPY JP¥12,34,568 | -JP¥1,235 | JP¥0
+en-IN CHF CHF\u00a012,34,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+en-IN INR ₹12,34,567.89 | -₹1,234.50 | ₹0.26
+en-IN KWD KWD\u00a012,34,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+en-IN BRL R$12,34,567.89 | -R$1,234.50 | R$0.26
+en-IN code EUR\u00a012,34,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+en-IN narrow $12,34,567.89 | -$1,234.50 | $0.26
+en-IN accounting $1,234,567.89 | ($1,234.50) | $0.26
+en-IN scientific 1.235E6 | -1.235E3 | 2.56E-1
+en-IN engineering 1.235E6 | -1.235E3 | 256E-3
+en-ZA decimal 1\u00a0234\u00a0567,891 | -1\u00a0234,5 | 0,256
+en-ZA percent 123\u00a0456\u00a0789% | -123\u00a0450% | 26%
+en-ZA USD US$1\u00a0234\u00a0567,89 | -US$1\u00a0234,50 | US$0,26
+en-ZA EUR €1\u00a0234\u00a0567,89 | -€1\u00a0234,50 | €0,26
+en-ZA JPY JP¥1\u00a0234\u00a0568 | -JP¥1\u00a0235 | JP¥0
+en-ZA CHF CHF\u00a01\u00a0234\u00a0567,89 | -CHF\u00a01\u00a0234,50 | CHF\u00a00,26
+en-ZA INR ₹1\u00a0234\u00a0567,89 | -₹1\u00a0234,50 | ₹0,26
+en-ZA KWD KWD\u00a01\u00a0234\u00a0567,891 | -KWD\u00a01\u00a0234,500 | KWD\u00a00,256
+en-ZA BRL R$1\u00a0234\u00a0567,89 | -R$1\u00a0234,50 | R$0,26
+en-ZA code EUR\u00a01\u00a0234\u00a0567,89 | -EUR\u00a01\u00a0234,50 | EUR\u00a00,26
+en-ZA narrow $1\u00a0234\u00a0567,89 | -$1\u00a0234,50 | $0,26
+en-ZA accounting US$1\u00a0234\u00a0567,89 | (US$1\u00a0234,50) | US$0,26
+en-ZA scientific 1,235E6 | -1,235E3 | 2,56E-1
+en-ZA engineering 1,235E6 | -1,235E3 | 256E-3
+en-150 decimal 1,234,567.891 | -1,234.5 | 0.256
+en-150 percent 123,456,789% | -123,450% | 26%
+en-150 USD 1,234,567.89\u00a0US$ | -1,234.50\u00a0US$ | 0.26\u00a0US$
+en-150 EUR €1,234,567.89 | -€1,234.50 | €0.26
+en-150 JPY 1,234,568\u00a0JP¥ | -1,235\u00a0JP¥ | 0\u00a0JP¥
+en-150 CHF 1,234,567.89\u00a0CHF | -1,234.50\u00a0CHF | 0.26\u00a0CHF
+en-150 INR 1,234,567.89\u00a0₹ | -1,234.50\u00a0₹ | 0.26\u00a0₹
+en-150 KWD 1,234,567.891\u00a0KWD | -1,234.500\u00a0KWD | 0.256\u00a0KWD
+en-150 BRL 1,234,567.89\u00a0R$ | -1,234.50\u00a0R$ | 0.26\u00a0R$
+en-150 code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+en-150 narrow 1,234,567.89\u00a0$ | -1,234.50\u00a0$ | 0.26\u00a0$
+en-150 accounting 1,234,567.89\u00a0US$ | -1,234.50\u00a0US$ | 0.26\u00a0US$
+en-150 scientific 1.235E6 | -1.235E3 | 2.56E-1
+en-150 engineering 1.235E6 | -1.235E3 | 256E-3
+en-DE decimal 1.234.567,891 | -1.234,5 | 0,256
+en-DE percent 123.456.789\u00a0% | -123.450\u00a0% | 26\u00a0%
+en-DE USD US$1,234,567.89 | -US$1,234.50 | US$0.26
+en-DE EUR €1,234,567.89 | -€1,234.50 | €0.26
+en-DE JPY JP¥1,234,568 | -JP¥1,235 | JP¥0
+en-DE CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+en-DE INR ₹1,234,567.89 | -₹1,234.50 | ₹0.26
+en-DE KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+en-DE BRL R$1,234,567.89 | -R$1,234.50 | R$0.26
+en-DE code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+en-DE narrow $1,234,567.89 | -$1,234.50 | $0.26
+en-DE accounting US$1,234,567.89 | -US$1,234.50 | US$0.26
+en-DE scientific 1,235E6 | -1,235E3 | 2,56E-1
+en-DE engineering 1,235E6 | -1,235E3 | 256E-3
+de-DE decimal 1.234.567,891 | -1.234,5 | 0,256
+de-DE percent 123.456.789\u00a0% | -123.450\u00a0% | 26\u00a0%
+de-DE USD 1.234.567,89\u00a0$ | -1.234,50\u00a0$ | 0,26\u00a0$
+de-DE EUR 1.234.567,89\u00a0€ | -1.234,50\u00a0€ | 0,26\u00a0€
+de-DE JPY 1.234.568\u00a0¥ | -1.235\u00a0¥ | 0\u00a0¥
+de-DE CHF 1.234.567,89\u00a0CHF | -1.234,50\u00a0CHF | 0,26\u00a0CHF
+de-DE INR 1.234.567,89\u00a0₹ | -1.234,50\u00a0₹ | 0,26\u00a0₹
+de-DE KWD 1.234.567,891\u00a0KWD | -1.234,500\u00a0KWD | 0,256\u00a0KWD
+de-DE BRL 1.234.567,89\u00a0R$ | -1.234,50\u00a0R$ | 0,26\u00a0R$
+de-DE code 1.234.567,89\u00a0EUR | -1.234,50\u00a0EUR | 0,26\u00a0EUR
+de-DE narrow 1.234.567,89\u00a0$ | -1.234,50\u00a0$ | 0,26\u00a0$
+de-DE accounting 1.234.567,89\u00a0$ | -1.234,50\u00a0$ | 0,26\u00a0$
+de-DE scientific 1,235E6 | -1,235E3 | 2,56E-1
+de-DE engineering 1,235E6 | -1,235E3 | 256E-3
+de-AT decimal 1\u00a0234\u00a0567,891 | -1\u00a0234,5 | 0,256
+de-AT percent 123\u00a0456\u00a0789\u00a0% | -123\u00a0450\u00a0% | 26\u00a0%
+de-AT USD $\u00a01.234.567,89 | -$\u00a01.234,50 | $\u00a00,26
+de-AT EUR €\u00a01.234.567,89 | -€\u00a01.234,50 | €\u00a00,26
+de-AT JPY ¥\u00a01.234.568 | -¥\u00a01.235 | ¥\u00a00
+de-AT CHF CHF\u00a01.234.567,89 | -CHF\u00a01.234,50 | CHF\u00a00,26
+de-AT INR ₹\u00a01.234.567,89 | -₹\u00a01.234,50 | ₹\u00a00,26
+de-AT KWD KWD\u00a01.234.567,891 | -KWD\u00a01.234,500 | KWD\u00a00,256
+de-AT BRL R$\u00a01.234.567,89 | -R$\u00a01.234,50 | R$\u00a00,26
+de-AT code EUR\u00a01.234.567,89 | -EUR\u00a01.234,50 | EUR\u00a00,26
+de-AT narrow $\u00a01.234.567,89 | -$\u00a01.234,50 | $\u00a00,26
+de-AT accounting $\u00a01.234.567,89 | -$\u00a01.234,50 | $\u00a00,26
+de-AT scientific 1,235E6 | -1,235E3 | 2,56E-1
+de-AT engineering 1,235E6 | -1,235E3 | 256E-3
+de-CH decimal 1'234'567.891 | -1'234.5 | 0.256
+de-CH percent 123'456'789% | -123'450% | 26%
+de-CH USD $\u00a01'234'567.89 | $-1'234.50 | $\u00a00.26
+de-CH EUR EUR\u00a01'234'567.89 | EUR-1'234.50 | EUR\u00a00.26
+de-CH JPY ¥\u00a01'234'568 | ¥-1'235 | ¥\u00a00
+de-CH CHF CHF\u00a01'234'567.89 | CHF-1'234.50 | CHF\u00a00.26
+de-CH INR ₹\u00a01'234'567.89 | ₹-1'234.50 | ₹\u00a00.26
+de-CH KWD KWD\u00a01'234'567.891 | KWD-1'234.500 | KWD\u00a00.256
+de-CH BRL R$\u00a01'234'567.89 | R$-1'234.50 | R$\u00a00.26
+de-CH code EUR\u00a01'234'567.89 | EUR-1'234.50 | EUR\u00a00.26
+de-CH narrow $\u00a01'234'567.89 | $-1'234.50 | $\u00a00.26
+de-CH accounting $\u00a01'234'567.89 | $-1'234.50 | $\u00a00.26
+de-CH scientific 1.235E6 | -1.235E3 | 2.56E-1
+de-CH engineering 1.235E6 | -1.235E3 | 256E-3
+fr-FR decimal 1\u202f234\u202f567,891 | -1\u202f234,5 | 0,256
+fr-FR percent 123\u202f456\u202f789\u00a0% | -123\u202f450\u00a0% | 26\u00a0%
+fr-FR USD 1\u202f234\u202f567,89\u00a0$US | -1\u202f234,50\u00a0$US | 0,26\u00a0$US
+fr-FR EUR 1\u202f234\u202f567,89\u00a0€ | -1\u202f234,50\u00a0€ | 0,26\u00a0€
+fr-FR JPY 1\u202f234\u202f568\u00a0JPY | -1\u202f235\u00a0JPY | 0\u00a0JPY
+fr-FR CHF 1\u202f234\u202f567,89\u00a0CHF | -1\u202f234,50\u00a0CHF | 0,26\u00a0CHF
+fr-FR INR 1\u202f234\u202f567,89\u00a0₹ | -1\u202f234,50\u00a0₹ | 0,26\u00a0₹
+fr-FR KWD 1\u202f234\u202f567,891\u00a0KWD | -1\u202f234,500\u00a0KWD | 0,256\u00a0KWD
+fr-FR BRL 1\u202f234\u202f567,89\u00a0R$ | -1\u202f234,50\u00a0R$ | 0,26\u00a0R$
+fr-FR code 1\u202f234\u202f567,89\u00a0EUR | -1\u202f234,50\u00a0EUR | 0,26\u00a0EUR
+fr-FR narrow 1\u202f234\u202f567,89\u00a0$ | -1\u202f234,50\u00a0$ | 0,26\u00a0$
+fr-FR accounting 1\u202f234\u202f567,89\u00a0$US | (1\u202f234,50\u00a0$US) | 0,26\u00a0$US
+fr-FR scientific 1,235E6 | -1,235E3 | 2,56E-1
+fr-FR engineering 1,235E6 | -1,235E3 | 256E-3
+fr-CA decimal 1\u00a0234\u00a0567,891 | -1\u00a0234,5 | 0,256
+fr-CA percent 123\u00a0456\u00a0789\u00a0% | -123\u00a0450\u00a0% | 26\u00a0%
+fr-CA USD 1\u00a0234\u00a0567,89\u00a0$\u00a0US | -1\u00a0234,50\u00a0$\u00a0US | 0,26\u00a0$\u00a0US
+fr-CA EUR 1\u00a0234\u00a0567,89\u00a0€ | -1\u00a0234,50\u00a0€ | 0,26\u00a0€
+fr-CA JPY 1\u00a0234\u00a0568\u00a0¥ | -1\u00a0235\u00a0¥ | 0\u00a0¥
+fr-CA CHF 1\u00a0234\u00a0567,89\u00a0CHF | -1\u00a0234,50\u00a0CHF | 0,26\u00a0CHF
+fr-CA INR 1\u00a0234\u00a0567,89\u00a0INR | -1\u00a0234,50\u00a0INR | 0,26\u00a0INR
+fr-CA KWD 1\u00a0234\u00a0567,891\u00a0KWD | -1\u00a0234,500\u00a0KWD | 0,256\u00a0KWD
+fr-CA BRL 1\u00a0234\u00a0567,89\u00a0R$ | -1\u00a0234,50\u00a0R$ | 0,26\u00a0R$
+fr-CA code 1\u00a0234\u00a0567,89\u00a0EUR | -1\u00a0234,50\u00a0EUR | 0,26\u00a0EUR
+fr-CA narrow 1\u00a0234\u00a0567,89\u00a0$ | -1\u00a0234,50\u00a0$ | 0,26\u00a0$
+fr-CA accounting 1\u00a0234\u00a0567,89\u00a0$\u00a0US | (1\u00a0234,50\u00a0$\u00a0US) | 0,26\u00a0$\u00a0US
+fr-CA scientific 1,235E6 | -1,235E3 | 2,56E-1
+fr-CA engineering 1,235E6 | -1,235E3 | 256E-3
+fr-CH decimal 1'234'567,891 | -1'234,5 | 0,256
+fr-CH percent 123'456'789% | -123'450% | 26%
+fr-CH USD 1'234'567.89\u00a0$US | -1'234.50\u00a0$US | 0.26\u00a0$US
+fr-CH EUR 1'234'567.89\u00a0€ | -1'234.50\u00a0€ | 0.26\u00a0€
+fr-CH JPY 1'234'568\u00a0JPY | -1'235\u00a0JPY | 0\u00a0JPY
+fr-CH CHF 1'234'567.89\u00a0CHF | -1'234.50\u00a0CHF | 0.26\u00a0CHF
+fr-CH INR 1'234'567.89\u00a0₹ | -1'234.50\u00a0₹ | 0.26\u00a0₹
+fr-CH KWD 1'234'567.891\u00a0KWD | -1'234.500\u00a0KWD | 0.256\u00a0KWD
+fr-CH BRL 1'234'567.89\u00a0R$ | -1'234.50\u00a0R$ | 0.26\u00a0R$
+fr-CH code 1'234'567.89\u00a0EUR | -1'234.50\u00a0EUR | 0.26\u00a0EUR
+fr-CH narrow 1'234'567.89\u00a0$ | -1'234.50\u00a0$ | 0.26\u00a0$
+fr-CH accounting 1'234'567.89\u00a0$US | (1'234.50\u00a0$US) | 0.26\u00a0$US
+fr-CH scientific 1,235E6 | -1,235E3 | 2,56E-1
+fr-CH engineering 1,235E6 | -1,235E3 | 256E-3
+es-ES decimal 1.234.567,891 | -1234,5 | 0,256
+es-ES percent 123.456.789\u00a0% | -123.450\u00a0% | 26\u00a0%
+es-ES USD 1.234.567,89\u00a0US$ | -1234,50\u00a0US$ | 0,26\u00a0US$
+es-ES EUR 1.234.567,89\u00a0€ | -1234,50\u00a0€ | 0,26\u00a0€
+es-ES JPY 1.234.568\u00a0JPY | -1235\u00a0JPY | 0\u00a0JPY
+es-ES CHF 1.234.567,89\u00a0CHF | -1234,50\u00a0CHF | 0,26\u00a0CHF
+es-ES INR 1.234.567,89\u00a0INR | -1234,50\u00a0INR | 0,26\u00a0INR
+es-ES KWD 1.234.567,891\u00a0KWD | -1234,500\u00a0KWD | 0,256\u00a0KWD
+es-ES BRL 1.234.567,89\u00a0BRL | -1234,50\u00a0BRL | 0,26\u00a0BRL
+es-ES code 1.234.567,89\u00a0EUR | -1234,50\u00a0EUR | 0,26\u00a0EUR
+es-ES narrow 1.234.567,89\u00a0$ | -1234,50\u00a0$ | 0,26\u00a0$
+es-ES accounting 1.234.567,89\u00a0US$ | -1234,50\u00a0US$ | 0,26\u00a0US$
+es-ES scientific 1,235E6 | -1,235E3 | 2,56E-1
+es-ES engineering 1,235E6 | -1,235E3 | 256E-3
+es-MX decimal 1,234,567.891 | -1,234.5 | 0.256
+es-MX percent 123,456,789% | -123,450% | 26%
+es-MX USD USD\u00a01,234,567.89 | -USD\u00a01,234.50 | USD\u00a00.26
+es-MX EUR EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+es-MX JPY JPY\u00a01,234,568 | -JPY\u00a01,235 | JPY\u00a00
+es-MX CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+es-MX INR INR\u00a01,234,567.89 | -INR\u00a01,234.50 | INR\u00a00.26
+es-MX KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+es-MX BRL BRL\u00a01,234,567.89 | -BRL\u00a01,234.50 | BRL\u00a00.26
+es-MX code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+es-MX narrow $1,234,567.89 | -$1,234.50 | $0.26
+es-MX accounting USD\u00a01,234,567.89 | -USD\u00a01,234.50 | USD\u00a00.26
+es-MX scientific 1.235E6 | -1.235E3 | 2.56E-1
+es-MX engineering 1.235E6 | -1.235E3 | 256E-3
+es-419 decimal 1,234,567.891 | -1,234.5 | 0.256
+es-419 percent 123,456,789% | -123,450% | 26%
+es-419 USD USD\u00a01,234,567.89 | -USD\u00a01,234.50 | USD\u00a00.26
+es-419 EUR EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+es-419 JPY JPY\u00a01,234,568 | -JPY\u00a01,235 | JPY\u00a00
+es-419 CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+es-419 INR INR\u00a01,234,567.89 | -INR\u00a01,234.50 | INR\u00a00.26
+es-419 KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+es-419 BRL BRL\u00a01,234,567.89 | -BRL\u00a01,234.50 | BRL\u00a00.26
+es-419 code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+es-419 narrow $1,234,567.89 | -$1,234.50 | $0.26
+es-419 accounting USD\u00a01,234,567.89 | -USD\u00a01,234.50 | USD\u00a00.26
+es-419 scientific 1.235E6 | -1.235E3 | 2.56E-1
+es-419 engineering 1.235E6 | -1.235E3 | 256E-3
+it-IT decimal 1.234.567,891 | -1234,5 | 0,256
+it-IT percent 123.456.789% | -123.450% | 26%
+it-IT USD 1.234.567,89\u00a0USD | -1234,50\u00a0USD | 0,26\u00a0USD
+it-IT EUR 1.234.567,89\u00a0€ | -1234,50\u00a0€ | 0,26\u00a0€
+it-IT JPY 1.234.568\u00a0JPY | -1235\u00a0JPY | 0\u00a0JPY
+it-IT CHF 1.234.567,89\u00a0CHF | -1234,50\u00a0CHF | 0,26\u00a0CHF
+it-IT INR 1.234.567,89\u00a0INR | -1234,50\u00a0INR | 0,26\u00a0INR
+it-IT KWD 1.234.567,891\u00a0KWD | -1234,500\u00a0KWD | 0,256\u00a0KWD
+it-IT BRL 1.234.567,89\u00a0BRL | -1234,50\u00a0BRL | 0,26\u00a0BRL
+it-IT code 1.234.567,89\u00a0EUR | -1234,50\u00a0EUR | 0,26\u00a0EUR
+it-IT narrow 1.234.567,89\u00a0$ | -1234,50\u00a0$ | 0,26\u00a0$
+it-IT accounting 1.234.567,89\u00a0USD | -1234,50\u00a0USD | 0,26\u00a0USD
+it-IT scientific 1,235E6 | -1,235E3 | 2,56E-1
+it-IT engineering 1,235E6 | -1,235E3 | 256E-3
+pt-BR decimal 1.234.567,891 | -1.234,5 | 0,256
+pt-BR percent 123.456.789% | -123.450% | 26%
+pt-BR USD US$\u00a01.234.567,89 | -US$\u00a01.234,50 | US$\u00a00,26
+pt-BR EUR €\u00a01.234.567,89 | -€\u00a01.234,50 | €\u00a00,26
+pt-BR JPY JP¥\u00a01.234.568 | -JP¥\u00a01.235 | JP¥\u00a00
+pt-BR CHF CHF\u00a01.234.567,89 | -CHF\u00a01.234,50 | CHF\u00a00,26
+pt-BR INR ₹\u00a01.234.567,89 | -₹\u00a01.234,50 | ₹\u00a00,26
+pt-BR KWD KWD\u00a01.234.567,891 | -KWD\u00a01.234,500 | KWD\u00a00,256
+pt-BR BRL R$\u00a01.234.567,89 | -R$\u00a01.234,50 | R$\u00a00,26
+pt-BR code EUR\u00a01.234.567,89 | -EUR\u00a01.234,50 | EUR\u00a00,26
+pt-BR narrow $\u00a01.234.567,89 | -$\u00a01.234,50 | $\u00a00,26
+pt-BR accounting US$\u00a01.234.567,89 | -US$\u00a01.234,50 | US$\u00a00,26
+pt-BR scientific 1,235E6 | -1,235E3 | 2,56E-1
+pt-BR engineering 1,235E6 | -1,235E3 | 256E-3
+pt-PT decimal 1\u00a0234\u00a0567,891 | -1234,5 | 0,256
+pt-PT percent 123\u00a0456\u00a0789% | -123\u00a0450% | 26%
+pt-PT USD 1\u00a0234\u00a0567,89\u00a0US$ | -1234,50\u00a0US$ | 0,26\u00a0US$
+pt-PT EUR 1\u00a0234\u00a0567,89\u00a0€ | -1234,50\u00a0€ | 0,26\u00a0€
+pt-PT JPY 1\u00a0234\u00a0568\u00a0JP¥ | -1235\u00a0JP¥ | 0\u00a0JP¥
+pt-PT CHF 1\u00a0234\u00a0567,89\u00a0CHF | -1234,50\u00a0CHF | 0,26\u00a0CHF
+pt-PT INR 1\u00a0234\u00a0567,89\u00a0₹ | -1234,50\u00a0₹ | 0,26\u00a0₹
+pt-PT KWD 1\u00a0234\u00a0567,891\u00a0KWD | -1234,500\u00a0KWD | 0,256\u00a0KWD
+pt-PT BRL 1\u00a0234\u00a0567,89\u00a0R$ | -1234,50\u00a0R$ | 0,26\u00a0R$
+pt-PT code 1\u00a0234\u00a0567,89\u00a0EUR | -1234,50\u00a0EUR | 0,26\u00a0EUR
+pt-PT narrow 1\u00a0234\u00a0567,89\u00a0$ | -1234,50\u00a0$ | 0,26\u00a0$
+pt-PT accounting 1\u00a0234\u00a0567,89\u00a0US$ | (1234,50\u00a0US$) | 0,26\u00a0US$
+pt-PT scientific 1,235E6 | -1,235E3 | 2,56E-1
+pt-PT engineering 1,235E6 | -1,235E3 | 256E-3
+nl-NL decimal 1.234.567,891 | -1.234,5 | 0,256
+nl-NL percent 123.456.789% | -123.450% | 26%
+nl-NL USD US$\u00a01.234.567,89 | US$\u00a0-1.234,50 | US$\u00a00,26
+nl-NL EUR €\u00a01.234.567,89 | €\u00a0-1.234,50 | €\u00a00,26
+nl-NL JPY JP¥\u00a01.234.568 | JP¥\u00a0-1.235 | JP¥\u00a00
+nl-NL CHF CHF\u00a01.234.567,89 | CHF\u00a0-1.234,50 | CHF\u00a00,26
+nl-NL INR ₹\u00a01.234.567,89 | ₹\u00a0-1.234,50 | ₹\u00a00,26
+nl-NL KWD KWD\u00a01.234.567,891 | KWD\u00a0-1.234,500 | KWD\u00a00,256
+nl-NL BRL R$\u00a01.234.567,89 | R$\u00a0-1.234,50 | R$\u00a00,26
+nl-NL code EUR\u00a01.234.567,89 | EUR\u00a0-1.234,50 | EUR\u00a00,26
+nl-NL narrow $\u00a01.234.567,89 | $\u00a0-1.234,50 | $\u00a00,26
+nl-NL accounting US$\u00a01.234.567,89 | (US$\u00a01.234,50) | US$\u00a00,26
+nl-NL scientific 1,235E6 | -1,235E3 | 2,56E-1
+nl-NL engineering 1,235E6 | -1,235E3 | 256E-3
+sv-SE decimal 1\u00a0234\u00a0567,891 | −1\u00a0234,5 | 0,256
+sv-SE percent 123\u00a0456\u00a0789\u00a0% | −123\u00a0450\u00a0% | 26\u00a0%
+sv-SE USD 1\u00a0234\u00a0567,89\u00a0US$ | −1\u00a0234,50\u00a0US$ | 0,26\u00a0US$
+sv-SE EUR 1\u00a0234\u00a0567,89\u00a0€ | −1\u00a0234,50\u00a0€ | 0,26\u00a0€
+sv-SE JPY 1\u00a0234\u00a0568\u00a0JPY | −1\u00a0235\u00a0JPY | 0\u00a0JPY
+sv-SE CHF 1\u00a0234\u00a0567,89\u00a0CHF | −1\u00a0234,50\u00a0CHF | 0,26\u00a0CHF
+sv-SE INR 1\u00a0234\u00a0567,89\u00a0INR | −1\u00a0234,50\u00a0INR | 0,26\u00a0INR
+sv-SE KWD 1\u00a0234\u00a0567,891\u00a0KWD | −1\u00a0234,500\u00a0KWD | 0,256\u00a0KWD
+sv-SE BRL 1\u00a0234\u00a0567,89\u00a0BR$ | −1\u00a0234,50\u00a0BR$ | 0,26\u00a0BR$
+sv-SE code 1\u00a0234\u00a0567,89\u00a0EUR | −1\u00a0234,50\u00a0EUR | 0,26\u00a0EUR
+sv-SE narrow 1\u00a0234\u00a0567,89\u00a0$ | −1\u00a0234,50\u00a0$ | 0,26\u00a0$
+sv-SE accounting 1\u00a0234\u00a0567,89\u00a0US$ | −1\u00a0234,50\u00a0US$ | 0,26\u00a0US$
+sv-SE scientific 1,235×10^6 | −1,235×10^3 | 2,56×10^−1
+sv-SE engineering 1,235×10^6 | −1,235×10^3 | 256×10^−3
+da-DK decimal 1.234.567,891 | -1.234,5 | 0,256
+da-DK percent 123.456.789\u00a0% | -123.450\u00a0% | 26\u00a0%
+da-DK USD 1.234.567,89\u00a0US$ | -1.234,50\u00a0US$ | 0,26\u00a0US$
+da-DK EUR 1.234.567,89\u00a0€ | -1.234,50\u00a0€ | 0,26\u00a0€
+da-DK JPY 1.234.568\u00a0JP¥ | -1.235\u00a0JP¥ | 0\u00a0JP¥
+da-DK CHF 1.234.567,89\u00a0CHF | -1.234,50\u00a0CHF | 0,26\u00a0CHF
+da-DK INR 1.234.567,89\u00a0₹ | -1.234,50\u00a0₹ | 0,26\u00a0₹
+da-DK KWD 1.234.567,891\u00a0KWD | -1.234,500\u00a0KWD | 0,256\u00a0KWD
+da-DK BRL 1.234.567,89\u00a0R$ | -1.234,50\u00a0R$ | 0,26\u00a0R$
+da-DK code 1.234.567,89\u00a0EUR | -1.234,50\u00a0EUR | 0,26\u00a0EUR
+da-DK narrow 1.234.567,89\u00a0$ | -1.234,50\u00a0$ | 0,26\u00a0$
+da-DK accounting 1.234.567,89\u00a0US$ | -1.234,50\u00a0US$ | 0,26\u00a0US$
+da-DK scientific 1,235E6 | -1,235E3 | 2,56E-1
+da-DK engineering 1,235E6 | -1,235E3 | 256E-3
+nb-NO decimal 1\u00a0234\u00a0567,891 | −1\u00a0234,5 | 0,256
+nb-NO percent 123\u00a0456\u00a0789\u00a0% | −123\u00a0450\u00a0% | 26\u00a0%
+nb-NO USD 1\u00a0234\u00a0567,89\u00a0USD | −1\u00a0234,50\u00a0USD | 0,26\u00a0USD
+nb-NO EUR 1\u00a0234\u00a0567,89\u00a0€ | −1\u00a0234,50\u00a0€ | 0,26\u00a0€
+nb-NO JPY 1\u00a0234\u00a0568\u00a0JPY | −1\u00a0235\u00a0JPY | 0\u00a0JPY
+nb-NO CHF 1\u00a0234\u00a0567,89\u00a0CHF | −1\u00a0234,50\u00a0CHF | 0,26\u00a0CHF
+nb-NO INR 1\u00a0234\u00a0567,89\u00a0INR | −1\u00a0234,50\u00a0INR | 0,26\u00a0INR
+nb-NO KWD 1\u00a0234\u00a0567,891\u00a0KWD | −1\u00a0234,500\u00a0KWD | 0,256\u00a0KWD
+nb-NO BRL 1\u00a0234\u00a0567,89\u00a0BRL | −1\u00a0234,50\u00a0BRL | 0,26\u00a0BRL
+nb-NO code 1\u00a0234\u00a0567,89\u00a0EUR | −1\u00a0234,50\u00a0EUR | 0,26\u00a0EUR
+nb-NO narrow 1\u00a0234\u00a0567,89\u00a0$ | −1\u00a0234,50\u00a0$ | 0,26\u00a0$
+nb-NO accounting USD\u00a01\u00a0234\u00a0567,89 | (USD\u00a01\u00a0234,50) | USD\u00a00,26
+nb-NO scientific 1,235E6 | −1,235E3 | 2,56E−1
+nb-NO engineering 1,235E6 | −1,235E3 | 256E−3
+fi-FI decimal 1\u00a0234\u00a0567,891 | −1\u00a0234,5 | 0,256
+fi-FI percent 123\u00a0456\u00a0789\u00a0% | −123\u00a0450\u00a0% | 26\u00a0%
+fi-FI USD 1\u00a0234\u00a0567,89\u00a0$ | −1\u00a0234,50\u00a0$ | 0,26\u00a0$
+fi-FI EUR 1\u00a0234\u00a0567,89\u00a0€ | −1\u00a0234,50\u00a0€ | 0,26\u00a0€
+fi-FI JPY 1\u00a0234\u00a0568\u00a0¥ | −1\u00a0235\u00a0¥ | 0\u00a0¥
+fi-FI CHF 1\u00a0234\u00a0567,89\u00a0CHF | −1\u00a0234,50\u00a0CHF | 0,26\u00a0CHF
+fi-FI INR 1\u00a0234\u00a0567,89\u00a0INR | −1\u00a0234,50\u00a0INR | 0,26\u00a0INR
+fi-FI KWD 1\u00a0234\u00a0567,891\u00a0KWD | −1\u00a0234,500\u00a0KWD | 0,256\u00a0KWD
+fi-FI BRL 1\u00a0234\u00a0567,89\u00a0BRL | −1\u00a0234,50\u00a0BRL | 0,26\u00a0BRL
+fi-FI code 1\u00a0234\u00a0567,89\u00a0EUR | −1\u00a0234,50\u00a0EUR | 0,26\u00a0EUR
+fi-FI narrow 1\u00a0234\u00a0567,89\u00a0CAD | −1\u00a0234,50\u00a0CAD | 0,26\u00a0CAD
+fi-FI accounting 1\u00a0234\u00a0567,89\u00a0$ | −1\u00a0234,50\u00a0$ | 0,26\u00a0$
+fi-FI scientific 1,235E6 | −1,235E3 | 2,56E−1
+fi-FI engineering 1,235E6 | −1,235E3 | 256E−3
+pl-PL decimal 1\u00a0234\u00a0567,891 | -1234,5 | 0,256
+pl-PL percent 123\u00a0456\u00a0789% | -123\u00a0450% | 26%
+pl-PL USD 1\u00a0234\u00a0567,89\u00a0USD | -1234,50\u00a0USD | 0,26\u00a0USD
+pl-PL EUR 1\u00a0234\u00a0567,89\u00a0€ | -1234,50\u00a0€ | 0,26\u00a0€
+pl-PL JPY 1\u00a0234\u00a0568\u00a0JPY | -1235\u00a0JPY | 0\u00a0JPY
+pl-PL CHF 1\u00a0234\u00a0567,89\u00a0CHF | -1234,50\u00a0CHF | 0,26\u00a0CHF
+pl-PL INR 1\u00a0234\u00a0567,89\u00a0INR | -1234,50\u00a0INR | 0,26\u00a0INR
+pl-PL KWD 1\u00a0234\u00a0567,891\u00a0KWD | -1234,500\u00a0KWD | 0,256\u00a0KWD
+pl-PL BRL 1\u00a0234\u00a0567,89\u00a0R$ | -1234,50\u00a0R$ | 0,26\u00a0R$
+pl-PL code 1\u00a0234\u00a0567,89\u00a0EUR | -1234,50\u00a0EUR | 0,26\u00a0EUR
+pl-PL narrow 1\u00a0234\u00a0567,89\u00a0$ | -1234,50\u00a0$ | 0,26\u00a0$
+pl-PL accounting 1\u00a0234\u00a0567,89\u00a0USD | (1234,50\u00a0USD) | 0,26\u00a0USD
+pl-PL scientific 1,235E6 | -1,235E3 | 2,56E-1
+pl-PL engineering 1,235E6 | -1,235E3 | 256E-3
+cs-CZ decimal 1\u00a0234\u00a0567,891 | -1\u00a0234,5 | 0,256
+cs-CZ percent 123\u00a0456\u00a0789\u00a0% | -123\u00a0450\u00a0% | 26\u00a0%
+cs-CZ USD 1\u00a0234\u00a0567,89\u00a0US$ | -1\u00a0234,50\u00a0US$ | 0,26\u00a0US$
+cs-CZ EUR 1\u00a0234\u00a0567,89\u00a0€ | -1\u00a0234,50\u00a0€ | 0,26\u00a0€
+cs-CZ JPY 1\u00a0234\u00a0568\u00a0JP¥ | -1\u00a0235\u00a0JP¥ | 0\u00a0JP¥
+cs-CZ CHF 1\u00a0234\u00a0567,89\u00a0CHF | -1\u00a0234,50\u00a0CHF | 0,26\u00a0CHF
+cs-CZ INR 1\u00a0234\u00a0567,89\u00a0INR | -1\u00a0234,50\u00a0INR | 0,26\u00a0INR
+cs-CZ KWD 1\u00a0234\u00a0567,891\u00a0KWD | -1\u00a0234,500\u00a0KWD | 0,256\u00a0KWD
+cs-CZ BRL 1\u00a0234\u00a0567,89\u00a0R$ | -1\u00a0234,50\u00a0R$ | 0,26\u00a0R$
+cs-CZ code 1\u00a0234\u00a0567,89\u00a0EUR | -1\u00a0234,50\u00a0EUR | 0,26\u00a0EUR
+cs-CZ narrow 1\u00a0234\u00a0567,89\u00a0$ | -1\u00a0234,50\u00a0$ | 0,26\u00a0$
+cs-CZ accounting 1\u00a0234\u00a0567,89\u00a0US$ | -1\u00a0234,50\u00a0US$ | 0,26\u00a0US$
+cs-CZ scientific 1,235E6 | -1,235E3 | 2,56E-1
+cs-CZ engineering 1,235E6 | -1,235E3 | 256E-3
+lt-LT decimal 1\u00a0234\u00a0567,891 | −1\u00a0234,5 | 0,256
+lt-LT percent 123\u00a0456\u00a0789\u00a0% | −123\u00a0450\u00a0% | 26\u00a0%
+lt-LT USD 1\u00a0234\u00a0567,89\u00a0USD | −1\u00a0234,50\u00a0USD | 0,26\u00a0USD
+lt-LT EUR 1\u00a0234\u00a0567,89\u00a0€ | −1\u00a0234,50\u00a0€ | 0,26\u00a0€
+lt-LT JPY 1\u00a0234\u00a0568\u00a0JPY | −1\u00a0235\u00a0JPY | 0\u00a0JPY
+lt-LT CHF 1\u00a0234\u00a0567,89\u00a0CHF | −1\u00a0234,50\u00a0CHF | 0,26\u00a0CHF
+lt-LT INR 1\u00a0234\u00a0567,89\u00a0INR | −1\u00a0234,50\u00a0INR | 0,26\u00a0INR
+lt-LT KWD 1\u00a0234\u00a0567,891\u00a0KWD | −1\u00a0234,500\u00a0KWD | 0,256\u00a0KWD
+lt-LT BRL 1\u00a0234\u00a0567,89\u00a0BRL | −1\u00a0234,50\u00a0BRL | 0,26\u00a0BRL
+lt-LT code 1\u00a0234\u00a0567,89\u00a0EUR | −1\u00a0234,50\u00a0EUR | 0,26\u00a0EUR
+lt-LT narrow 1\u00a0234\u00a0567,89\u00a0$ | −1\u00a0234,50\u00a0$ | 0,26\u00a0$
+lt-LT accounting 1\u00a0234\u00a0567,89\u00a0USD | −1\u00a0234,50\u00a0USD | 0,26\u00a0USD
+lt-LT scientific 1,235×10^6 | −1,235×10^3 | 2,56×10^−1
+lt-LT engineering 1,235×10^6 | −1,235×10^3 | 256×10^−3
+ru-RU decimal 1\u00a0234\u00a0567,891 | -1\u00a0234,5 | 0,256
+ru-RU percent 123\u00a0456\u00a0789\u00a0% | -123\u00a0450\u00a0% | 26\u00a0%
+ru-RU USD 1\u00a0234\u00a0567,89\u00a0$ | -1\u00a0234,50\u00a0$ | 0,26\u00a0$
+ru-RU EUR 1\u00a0234\u00a0567,89\u00a0€ | -1\u00a0234,50\u00a0€ | 0,26\u00a0€
+ru-RU JPY 1\u00a0234\u00a0568\u00a0¥ | -1\u00a0235\u00a0¥ | 0\u00a0¥
+ru-RU CHF 1\u00a0234\u00a0567,89\u00a0CHF | -1\u00a0234,50\u00a0CHF | 0,26\u00a0CHF
+ru-RU INR 1\u00a0234\u00a0567,89\u00a0₹ | -1\u00a0234,50\u00a0₹ | 0,26\u00a0₹
+ru-RU KWD 1\u00a0234\u00a0567,891\u00a0KWD | -1\u00a0234,500\u00a0KWD | 0,256\u00a0KWD
+ru-RU BRL 1\u00a0234\u00a0567,89\u00a0R$ | -1\u00a0234,50\u00a0R$ | 0,26\u00a0R$
+ru-RU code 1\u00a0234\u00a0567,89\u00a0EUR | -1\u00a0234,50\u00a0EUR | 0,26\u00a0EUR
+ru-RU narrow 1\u00a0234\u00a0567,89\u00a0$ | -1\u00a0234,50\u00a0$ | 0,26\u00a0$
+ru-RU accounting 1\u00a0234\u00a0567,89\u00a0$ | -1\u00a0234,50\u00a0$ | 0,26\u00a0$
+ru-RU scientific 1,235E6 | -1,235E3 | 2,56E-1
+ru-RU engineering 1,235E6 | -1,235E3 | 256E-3
+uk-UA decimal 1\u00a0234\u00a0567,891 | -1\u00a0234,5 | 0,256
+uk-UA percent 123\u00a0456\u00a0789% | -123\u00a0450% | 26%
+uk-UA USD 1\u00a0234\u00a0567,89\u00a0USD | -1\u00a0234,50\u00a0USD | 0,26\u00a0USD
+uk-UA EUR 1\u00a0234\u00a0567,89\u00a0EUR | -1\u00a0234,50\u00a0EUR | 0,26\u00a0EUR
+uk-UA JPY 1\u00a0234\u00a0568\u00a0¥ | -1\u00a0235\u00a0¥ | 0\u00a0¥
+uk-UA CHF 1\u00a0234\u00a0567,89\u00a0CHF | -1\u00a0234,50\u00a0CHF | 0,26\u00a0CHF
+uk-UA INR 1\u00a0234\u00a0567,89\u00a0INR | -1\u00a0234,50\u00a0INR | 0,26\u00a0INR
+uk-UA KWD 1\u00a0234\u00a0567,891\u00a0KWD | -1\u00a0234,500\u00a0KWD | 0,256\u00a0KWD
+uk-UA BRL 1\u00a0234\u00a0567,89\u00a0BRL | -1\u00a0234,50\u00a0BRL | 0,26\u00a0BRL
+uk-UA code 1\u00a0234\u00a0567,89\u00a0EUR | -1\u00a0234,50\u00a0EUR | 0,26\u00a0EUR
+uk-UA narrow 1\u00a0234\u00a0567,89\u00a0$ | -1\u00a0234,50\u00a0$ | 0,26\u00a0$
+uk-UA accounting 1\u00a0234\u00a0567,89\u00a0USD | -1\u00a0234,50\u00a0USD | 0,26\u00a0USD
+uk-UA scientific 1,235Е6 | -1,235Е3 | 2,56Е-1
+uk-UA engineering 1,235Е6 | -1,235Е3 | 256Е-3
+tr-TR decimal 1.234.567,891 | -1.234,5 | 0,256
+tr-TR percent %123.456.789 | -%123.450 | %26
+tr-TR USD $1.234.567,89 | -$1.234,50 | $0,26
+tr-TR EUR €1.234.567,89 | -€1.234,50 | €0,26
+tr-TR JPY ¥1.234.568 | -¥1.235 | ¥0
+tr-TR CHF CHF\u00a01.234.567,89 | -CHF\u00a01.234,50 | CHF\u00a00,26
+tr-TR INR ₹1.234.567,89 | -₹1.234,50 | ₹0,26
+tr-TR KWD KWD\u00a01.234.567,891 | -KWD\u00a01.234,500 | KWD\u00a00,256
+tr-TR BRL R$1.234.567,89 | -R$1.234,50 | R$0,26
+tr-TR code EUR\u00a01.234.567,89 | -EUR\u00a01.234,50 | EUR\u00a00,26
+tr-TR narrow $1.234.567,89 | -$1.234,50 | $0,26
+tr-TR accounting $1.234.567,89 | -$1.234,50 | $0,26
+tr-TR scientific 1,235E6 | -1,235E3 | 2,56E-1
+tr-TR engineering 1,235E6 | -1,235E3 | 256E-3
+ja-JP decimal 1,234,567.891 | -1,234.5 | 0.256
+ja-JP percent 123,456,789% | -123,450% | 26%
+ja-JP USD $1,234,567.89 | -$1,234.50 | $0.26
+ja-JP EUR €1,234,567.89 | -€1,234.50 | €0.26
+ja-JP JPY ￥1,234,568 | -￥1,235 | ￥0
+ja-JP CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+ja-JP INR ₹1,234,567.89 | -₹1,234.50 | ₹0.26
+ja-JP KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+ja-JP BRL R$1,234,567.89 | -R$1,234.50 | R$0.26
+ja-JP code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+ja-JP narrow $1,234,567.89 | -$1,234.50 | $0.26
+ja-JP accounting $1,234,567.89 | ($1,234.50) | $0.26
+ja-JP scientific 1.235E6 | -1.235E3 | 2.56E-1
+ja-JP engineering 1.235E6 | -1.235E3 | 256E-3
+zh-CN decimal 1,234,567.891 | -1,234.5 | 0.256
+zh-CN percent 123,456,789% | -123,450% | 26%
+zh-CN USD US$1,234,567.89 | -US$1,234.50 | US$0.26
+zh-CN EUR €1,234,567.89 | -€1,234.50 | €0.26
+zh-CN JPY JP¥1,234,568 | -JP¥1,235 | JP¥0
+zh-CN CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+zh-CN INR ₹1,234,567.89 | -₹1,234.50 | ₹0.26
+zh-CN KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+zh-CN BRL R$1,234,567.89 | -R$1,234.50 | R$0.26
+zh-CN code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+zh-CN narrow $1,234,567.89 | -$1,234.50 | $0.26
+zh-CN accounting US$1,234,567.89 | (US$1,234.50) | US$0.26
+zh-CN scientific 1.235E6 | -1.235E3 | 2.56E-1
+zh-CN engineering 1.235E6 | -1.235E3 | 256E-3
+zh-TW decimal 1,234,567.891 | -1,234.5 | 0.256
+zh-TW percent 123,456,789% | -123,450% | 26%
+zh-TW USD US$1,234,567.89 | -US$1,234.50 | US$0.26
+zh-TW EUR €1,234,567.89 | -€1,234.50 | €0.26
+zh-TW JPY ¥1,234,568 | -¥1,235 | ¥0
+zh-TW CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+zh-TW INR ₹1,234,567.89 | -₹1,234.50 | ₹0.26
+zh-TW KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+zh-TW BRL R$1,234,567.89 | -R$1,234.50 | R$0.26
+zh-TW code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+zh-TW narrow $1,234,567.89 | -$1,234.50 | $0.26
+zh-TW accounting US$1,234,567.89 | (US$1,234.50) | US$0.26
+zh-TW scientific 1.235E6 | -1.235E3 | 2.56E-1
+zh-TW engineering 1.235E6 | -1.235E3 | 256E-3
+ko-KR decimal 1,234,567.891 | -1,234.5 | 0.256
+ko-KR percent 123,456,789% | -123,450% | 26%
+ko-KR USD US$1,234,567.89 | -US$1,234.50 | US$0.26
+ko-KR EUR €1,234,567.89 | -€1,234.50 | €0.26
+ko-KR JPY JP¥1,234,568 | -JP¥1,235 | JP¥0
+ko-KR CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+ko-KR INR ₹1,234,567.89 | -₹1,234.50 | ₹0.26
+ko-KR KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+ko-KR BRL R$1,234,567.89 | -R$1,234.50 | R$0.26
+ko-KR code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+ko-KR narrow $1,234,567.89 | -$1,234.50 | $0.26
+ko-KR accounting US$1,234,567.89 | (US$1,234.50) | US$0.26
+ko-KR scientific 1.235E6 | -1.235E3 | 2.56E-1
+ko-KR engineering 1.235E6 | -1.235E3 | 256E-3
+id-ID decimal 1.234.567,891 | -1.234,5 | 0,256
+id-ID percent 123.456.789% | -123.450% | 26%
+id-ID USD US$1.234.567,89 | -US$1.234,50 | US$0,26
+id-ID EUR €1.234.567,89 | -€1.234,50 | €0,26
+id-ID JPY JP¥1.234.568 | -JP¥1.235 | JP¥0
+id-ID CHF CHF\u00a01.234.567,89 | -CHF\u00a01.234,50 | CHF\u00a00,26
+id-ID INR Rs\u00a01.234.567,89 | -Rs\u00a01.234,50 | Rs\u00a00,26
+id-ID KWD KWD\u00a01.234.567,891 | -KWD\u00a01.234,500 | KWD\u00a00,256
+id-ID BRL R$1.234.567,89 | -R$1.234,50 | R$0,26
+id-ID code EUR\u00a01.234.567,89 | -EUR\u00a01.234,50 | EUR\u00a00,26
+id-ID narrow $1.234.567,89 | -$1.234,50 | $0,26
+id-ID accounting US$1.234.567,89 | -US$1.234,50 | US$0,26
+id-ID scientific 1,235E6 | -1,235E3 | 2,56E-1
+id-ID engineering 1,235E6 | -1,235E3 | 256E-3
+vi-VN decimal 1.234.567,891 | -1.234,5 | 0,256
+vi-VN percent 123.456.789% | -123.450% | 26%
+vi-VN USD 1.234.567,89\u00a0US$ | -1.234,50\u00a0US$ | 0,26\u00a0US$
+vi-VN EUR 1.234.567,89\u00a0€ | -1.234,50\u00a0€ | 0,26\u00a0€
+vi-VN JPY 1.234.568\u00a0¥ | -1.235\u00a0¥ | 0\u00a0¥
+vi-VN CHF 1.234.567,89\u00a0CHF | -1.234,50\u00a0CHF | 0,26\u00a0CHF
+vi-VN INR 1.234.567,89\u00a0₹ | -1.234,50\u00a0₹ | 0,26\u00a0₹
+vi-VN KWD 1.234.567,891\u00a0KWD | -1.234,500\u00a0KWD | 0,256\u00a0KWD
+vi-VN BRL 1.234.567,89\u00a0R$ | -1.234,50\u00a0R$ | 0,26\u00a0R$
+vi-VN code 1.234.567,89\u00a0EUR | -1.234,50\u00a0EUR | 0,26\u00a0EUR
+vi-VN narrow 1.234.567,89\u00a0$ | -1.234,50\u00a0$ | 0,26\u00a0$
+vi-VN accounting 1.234.567,89\u00a0US$ | -1.234,50\u00a0US$ | 0,26\u00a0US$
+vi-VN scientific 1,235E6 | -1,235E3 | 2,56E-1
+vi-VN engineering 1,235E6 | -1,235E3 | 256E-3
+hu-HU decimal 1\u00a0234\u00a0567,891 | -1234,5 | 0,256
+hu-HU percent 123\u00a0456\u00a0789% | -123\u00a0450% | 26%
+hu-HU USD 1\u00a0234\u00a0567,89\u00a0USD | -1234,50\u00a0USD | 0,26\u00a0USD
+hu-HU EUR 1\u00a0234\u00a0567,89\u00a0EUR | -1234,50\u00a0EUR | 0,26\u00a0EUR
+hu-HU JPY 1\u00a0234\u00a0568\u00a0¥ | -1235\u00a0¥ | 0\u00a0¥
+hu-HU CHF 1\u00a0234\u00a0567,89\u00a0CHF | -1234,50\u00a0CHF | 0,26\u00a0CHF
+hu-HU INR 1\u00a0234\u00a0567,89\u00a0INR | -1234,50\u00a0INR | 0,26\u00a0INR
+hu-HU KWD 1\u00a0234\u00a0567,891\u00a0KWD | -1234,500\u00a0KWD | 0,256\u00a0KWD
+hu-HU BRL 1\u00a0234\u00a0567,89\u00a0BRL | -1234,50\u00a0BRL | 0,26\u00a0BRL
+hu-HU code 1\u00a0234\u00a0567,89\u00a0EUR | -1234,50\u00a0EUR | 0,26\u00a0EUR
+hu-HU narrow 1\u00a0234\u00a0567,89\u00a0$ | -1234,50\u00a0$ | 0,26\u00a0$
+hu-HU accounting 1\u00a0234\u00a0567,89\u00a0USD | -1234,50\u00a0USD | 0,26\u00a0USD
+hu-HU scientific 1,235E6 | -1,235E3 | 2,56E-1
+hu-HU engineering 1,235E6 | -1,235E3 | 256E-3
+ro-RO decimal 1.234.567,891 | -1.234,5 | 0,256
+ro-RO percent 123.456.789\u00a0% | -123.450\u00a0% | 26\u00a0%
+ro-RO USD 1.234.567,89\u00a0USD | -1.234,50\u00a0USD | 0,26\u00a0USD
+ro-RO EUR 1.234.567,89\u00a0EUR | -1.234,50\u00a0EUR | 0,26\u00a0EUR
+ro-RO JPY 1.234.568\u00a0JPY | -1.235\u00a0JPY | 0\u00a0JPY
+ro-RO CHF 1.234.567,89\u00a0CHF | -1.234,50\u00a0CHF | 0,26\u00a0CHF
+ro-RO INR 1.234.567,89\u00a0INR | -1.234,50\u00a0INR | 0,26\u00a0INR
+ro-RO KWD 1.234.567,891\u00a0KWD | -1.234,500\u00a0KWD | 0,256\u00a0KWD
+ro-RO BRL 1.234.567,89\u00a0BRL | -1.234,50\u00a0BRL | 0,26\u00a0BRL
+ro-RO code 1.234.567,89\u00a0EUR | -1.234,50\u00a0EUR | 0,26\u00a0EUR
+ro-RO narrow 1.234.567,89\u00a0$ | -1.234,50\u00a0$ | 0,26\u00a0$
+ro-RO accounting 1.234.567,89\u00a0USD | (1.234,50\u00a0USD) | 0,26\u00a0USD
+ro-RO scientific 1,235E6 | -1,235E3 | 2,56E-1
+ro-RO engineering 1,235E6 | -1,235E3 | 256E-3
+el-GR decimal 1.234.567,891 | -1.234,5 | 0,256
+el-GR percent 123.456.789% | -123.450% | 26%
+el-GR USD 1.234.567,89\u00a0$ | -1.234,50\u00a0$ | 0,26\u00a0$
+el-GR EUR 1.234.567,89\u00a0€ | -1.234,50\u00a0€ | 0,26\u00a0€
+el-GR JPY 1.234.568\u00a0JP¥ | -1.235\u00a0JP¥ | 0\u00a0JP¥
+el-GR CHF 1.234.567,89\u00a0CHF | -1.234,50\u00a0CHF | 0,26\u00a0CHF
+el-GR INR 1.234.567,89\u00a0₹ | -1.234,50\u00a0₹ | 0,26\u00a0₹
+el-GR KWD 1.234.567,891\u00a0KWD | -1.234,500\u00a0KWD | 0,256\u00a0KWD
+el-GR BRL 1.234.567,89\u00a0R$ | -1.234,50\u00a0R$ | 0,26\u00a0R$
+el-GR code 1.234.567,89\u00a0EUR | -1.234,50\u00a0EUR | 0,26\u00a0EUR
+el-GR narrow 1.234.567,89\u00a0$ | -1.234,50\u00a0$ | 0,26\u00a0$
+el-GR accounting 1.234.567,89\u00a0$ | -1.234,50\u00a0$ | 0,26\u00a0$
+el-GR scientific 1,235e6 | -1,235e3 | 2,56e-1
+el-GR engineering 1,235e6 | -1,235e3 | 256e-3
+he-IL decimal 1,234,567.891 | \u200e-1,234.5 | 0.256
+he-IL percent 123,456,789% | \u200e-123,450% | 26%
+he-IL USD \u200f1,234,567.89\u00a0\u200f$ | \u200f\u200e-1,234.50\u00a0\u200f$ | \u200f0.26\u00a0\u200f$
+he-IL EUR \u200f1,234,567.89\u00a0\u200f€ | \u200f\u200e-1,234.50\u00a0\u200f€ | \u200f0.26\u00a0\u200f€
+he-IL JPY \u200f1,234,568\u00a0\u200f¥ | \u200f\u200e-1,235\u00a0\u200f¥ | \u200f0\u00a0\u200f¥
+he-IL CHF \u200f1,234,567.89\u00a0\u200fCHF | \u200f\u200e-1,234.50\u00a0\u200fCHF | \u200f0.26\u00a0\u200fCHF
+he-IL INR \u200f1,234,567.89\u00a0\u200f₹ | \u200f\u200e-1,234.50\u00a0\u200f₹ | \u200f0.26\u00a0\u200f₹
+he-IL KWD \u200f1,234,567.891\u00a0\u200fKWD | \u200f\u200e-1,234.500\u00a0\u200fKWD | \u200f0.256\u00a0\u200fKWD
+he-IL BRL \u200f1,234,567.89\u00a0\u200fR$ | \u200f\u200e-1,234.50\u00a0\u200fR$ | \u200f0.26\u00a0\u200fR$
+he-IL code \u200f1,234,567.89\u00a0\u200fEUR | \u200f\u200e-1,234.50\u00a0\u200fEUR | \u200f0.26\u00a0\u200fEUR
+he-IL narrow \u200f1,234,567.89\u00a0\u200f$ | \u200f\u200e-1,234.50\u00a0\u200f$ | \u200f0.26\u00a0\u200f$
+he-IL accounting \u200f1,234,567.89\u00a0\u200f$ | \u200f\u200e-1,234.50\u00a0\u200f$ | \u200f0.26\u00a0\u200f$
+he-IL scientific 1.235E6 | \u200e-1.235E3 | 2.56E\u200e-1
+he-IL engineering 1.235E6 | \u200e-1.235E3 | 256E\u200e-3
+hi-IN decimal 12,34,567.891 | -1,234.5 | 0.256
+hi-IN percent 12,34,56,789% | -1,23,450% | 26%
+hi-IN USD $12,34,567.89 | -$1,234.50 | $0.26
+hi-IN EUR €12,34,567.89 | -€1,234.50 | €0.26
+hi-IN JPY JP¥12,34,568 | -JP¥1,235 | JP¥0
+hi-IN CHF CHF\u00a012,34,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+hi-IN INR ₹12,34,567.89 | -₹1,234.50 | ₹0.26
+hi-IN KWD KWD\u00a012,34,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+hi-IN BRL R$12,34,567.89 | -R$1,234.50 | R$0.26
+hi-IN code EUR\u00a012,34,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+hi-IN narrow $12,34,567.89 | -$1,234.50 | $0.26
+hi-IN accounting $12,34,567.89 | -$1,234.50 | $0.26
+hi-IN scientific 1.235E6 | -1.235E3 | 2.56E-1
+hi-IN engineering 1.235E6 | -1.235E3 | 256E-3
+bn-BD decimal ১২,৩৪,৫৬৭.৮৯১ | -১,২৩৪.৫ | ০.২৫৬
+bn-BD percent ১২৩,৪৫৬,৭৮৯% | -১২৩,৪৫০% | ২৬%
+bn-BD USD ১২,৩৪,৫৬৭.৮৯\u00a0US$ | -১,২৩৪.৫০\u00a0US$ | ০.২৬\u00a0US$
+bn-BD EUR ১২,৩৪,৫৬৭.৮৯€ | -১,২৩৪.৫০€ | ০.২৬€
+bn-BD JPY ১২,৩৪,৫৬৮\u00a0JP¥ | -১,২৩৫\u00a0JP¥ | ০\u00a0JP¥
+bn-BD CHF ১২,৩৪,৫৬৭.৮৯\u00a0CHF | -১,২৩৪.৫০\u00a0CHF | ০.২৬\u00a0CHF
+bn-BD INR ১২,৩৪,৫৬৭.৮৯₹ | -১,২৩৪.৫০₹ | ০.২৬₹
+bn-BD KWD ১২,৩৪,৫৬৭.৮৯১\u00a0KWD | -১,২৩৪.৫০০\u00a0KWD | ০.২৫৬\u00a0KWD
+bn-BD BRL ১২,৩৪,৫৬৭.৮৯\u00a0R$ | -১,২৩৪.৫০\u00a0R$ | ০.২৬\u00a0R$
+bn-BD code ১২,৩৪,৫৬৭.৮৯\u00a0EUR | -১,২৩৪.৫০\u00a0EUR | ০.২৬\u00a0EUR
+bn-BD narrow ১২,৩৪,৫৬৭.৮৯$ | -১,২৩৪.৫০$ | ০.২৬$
+bn-BD accounting ১২,৩৪,৫৬৭.৮৯\u00a0US$ | (১,২৩৪.৫০\u00a0US$) | ০.২৬\u00a0US$
+bn-BD scientific ১.২৩৫E৬ | -১.২৩৫E৩ | ২.৫৬E-১
+bn-BD engineering ১.২৩৫E৬ | -১.২৩৫E৩ | ২৫৬E-৩
+mr-IN decimal १२,३४,५६७.८९१ | -१,२३४.५ | ०.२५६
+mr-IN percent १२३,४५६,७८९% | -१२३,४५०% | २६%
+mr-IN USD $१,२३४,५६७.८९ | -$१,२३४.५० | $०.२६
+mr-IN EUR €१,२३४,५६७.८९ | -€१,२३४.५० | €०.२६
+mr-IN JPY JP¥१,२३४,५६८ | -JP¥१,२३५ | JP¥०
+mr-IN CHF CHF\u00a0१,२३४,५६७.८९ | -CHF\u00a0१,२३४.५० | CHF\u00a0०.२६
+mr-IN INR ₹१,२३४,५६७.८९ | -₹१,२३४.५० | ₹०.२६
+mr-IN KWD KWD\u00a0१,२३४,५६७.८९१ | -KWD\u00a0१,२३४.५०० | KWD\u00a0०.२५६
+mr-IN BRL R$१,२३४,५६७.८९ | -R$१,२३४.५० | R$०.२६
+mr-IN code EUR\u00a0१,२३४,५६७.८९ | -EUR\u00a0१,२३४.५० | EUR\u00a0०.२६
+mr-IN narrow $१,२३४,५६७.८९ | -$१,२३४.५० | $०.२६
+mr-IN accounting $१,२३४,५६७.८९ | ($१,२३४.५०) | $०.२६
+mr-IN scientific १.२३५E६ | -१.२३५E३ | २.५६E-१
+mr-IN engineering १.२३५E६ | -१.२३५E३ | २५६E-३
+th-TH decimal 1,234,567.891 | -1,234.5 | 0.256
+th-TH percent 123,456,789% | -123,450% | 26%
+th-TH USD US$1,234,567.89 | -US$1,234.50 | US$0.26
+th-TH EUR €1,234,567.89 | -€1,234.50 | €0.26
+th-TH JPY ¥1,234,568 | -¥1,235 | ¥0
+th-TH CHF CHF\u00a01,234,567.89 | -CHF\u00a01,234.50 | CHF\u00a00.26
+th-TH INR ₹1,234,567.89 | -₹1,234.50 | ₹0.26
+th-TH KWD KWD\u00a01,234,567.891 | -KWD\u00a01,234.500 | KWD\u00a00.256
+th-TH BRL R$1,234,567.89 | -R$1,234.50 | R$0.26
+th-TH code EUR\u00a01,234,567.89 | -EUR\u00a01,234.50 | EUR\u00a00.26
+th-TH narrow $1,234,567.89 | -$1,234.50 | $0.26
+th-TH accounting US$1,234,567.89 | (US$1,234.50) | US$0.26
+th-TH scientific 1.235E6 | -1.235E3 | 2.56E-1
+th-TH engineering 1.235E6 | -1.235E3 | 256E-3
+fa-IR decimal ۱٬۲۳۴٬۵۶۷٫۸۹۱ | \u200e−۱٬۲۳۴٫۵ | ۰٫۲۵۶
+fa-IR percent ۱۲۳٬۴۵۶٬۷۸۹٪ | \u200e−۱۲۳٬۴۵۰٪ | ۲۶٪
+fa-IR USD \u200e$۱٬۲۳۴٬۵۶۷٫۸۹ | \u200e−\u200e$۱٬۲۳۴٫۵۰ | \u200e$۰٫۲۶
+fa-IR EUR \u200e€۱٬۲۳۴٬۵۶۷٫۸۹ | \u200e−\u200e€۱٬۲۳۴٫۵۰ | \u200e€۰٫۲۶
+fa-IR JPY \u200e¥۱٬۲۳۴٬۵۶۸ | \u200e−\u200e¥۱٬۲۳۵ | \u200e¥۰
+fa-IR CHF \u200eCHF\u00a0۱٬۲۳۴٬۵۶۷٫۸۹ | \u200e−\u200eCHF\u00a0۱٬۲۳۴٫۵۰ | \u200eCHF\u00a0۰٫۲۶
+fa-IR INR \u200e₹۱٬۲۳۴٬۵۶۷٫۸۹ | \u200e−\u200e₹۱٬۲۳۴٫۵۰ | \u200e₹۰٫۲۶
+fa-IR KWD \u200eKWD\u00a0۱٬۲۳۴٬۵۶۷٫۸۹۱ | \u200e−\u200eKWD\u00a0۱٬۲۳۴٫۵۰۰ | \u200eKWD\u00a0۰٫۲۵۶
+fa-IR BRL \u200eR$۱٬۲۳۴٬۵۶۷٫۸۹ | \u200e−\u200eR$۱٬۲۳۴٫۵۰ | \u200eR$۰٫۲۶
+fa-IR code \u200eEUR\u00a0۱٬۲۳۴٬۵۶۷٫۸۹ | \u200e−\u200eEUR\u00a0۱٬۲۳۴٫۵۰ | \u200eEUR\u00a0۰٫۲۶
+fa-IR narrow \u200e$۱٬۲۳۴٬۵۶۷٫۸۹ | \u200e−\u200e$۱٬۲۳۴٫۵۰ | \u200e$۰٫۲۶
+fa-IR accounting \u200e$\u00a0۱٬۲۳۴٬۵۶۷٫۸۹ | \u200e($\u00a0۱٬۲۳۴٫۵۰) | \u200e$\u00a0۰٫۲۶
+fa-IR scientific ۱٫۲۳۵×۱۰^۶ | \u200e−۱٫۲۳۵×۱۰^۳ | ۲٫۵۶×۱۰^\u200e−۱
+fa-IR engineering ۱٫۲۳۵×۱۰^۶ | \u200e−۱٫۲۳۵×۱۰^۳ | ۲۵۶×۱۰^\u200e−۳
+ar-EG decimal ١٬٢٣٤٬٥٦٧٫٨٩١ | \u061c-١٬٢٣٤٫٥ | ٠٫٢٥٦
+ar-EG percent ١٢٣٬٤٥٦٬٧٨٩٪\u061c | \u061c-١٢٣٬٤٥٠٪\u061c | ٢٦٪\u061c
+ar-EG USD \u200f١٬٢٣٤٬٥٦٧٫٨٩\u00a0US$ | \u061c-\u200f١٬٢٣٤٫٥٠\u00a0US$ | \u200f٠٫٢٦\u00a0US$
+ar-EG EUR \u200f١٬٢٣٤٬٥٦٧٫٨٩\u00a0€ | \u061c-\u200f١٬٢٣٤٫٥٠\u00a0€ | \u200f٠٫٢٦\u00a0€
+ar-EG JPY \u200f١٬٢٣٤٬٥٦٨\u00a0JP¥ | \u061c-\u200f١٬٢٣٥\u00a0JP¥ | \u200f٠\u00a0JP¥
+ar-EG CHF \u200f١٬٢٣٤٬٥٦٧٫٨٩\u00a0CHF | \u061c-\u200f١٬٢٣٤٫٥٠\u00a0CHF | \u200f٠٫٢٦\u00a0CHF
+ar-EG INR \u200f١٬٢٣٤٬٥٦٧٫٨٩\u00a0₹ | \u061c-\u200f١٬٢٣٤٫٥٠\u00a0₹ | \u200f٠٫٢٦\u00a0₹
+ar-EG KWD \u200f١٬٢٣٤٬٥٦٧٫٨٩١\u00a0د.ك.\u200f | \u061c-\u200f١٬٢٣٤٫٥٠٠\u00a0د.ك.\u200f | \u200f٠٫٢٥٦\u00a0د.ك.\u200f
+ar-EG BRL \u200f١٬٢٣٤٬٥٦٧٫٨٩\u00a0R$ | \u061c-\u200f١٬٢٣٤٫٥٠\u00a0R$ | \u200f٠٫٢٦\u00a0R$
+ar-EG code \u200f١٬٢٣٤٬٥٦٧٫٨٩\u00a0EUR | \u061c-\u200f١٬٢٣٤٫٥٠\u00a0EUR | \u200f٠٫٢٦\u00a0EUR
+ar-EG narrow \u200f١٬٢٣٤٬٥٦٧٫٨٩\u00a0CA$ | \u061c-\u200f١٬٢٣٤٫٥٠\u00a0CA$ | \u200f٠٫٢٦\u00a0CA$
+ar-EG accounting \u200f١٬٢٣٤٬٥٦٧٫٨٩\u00a0US$ | \u061c-\u200f١٬٢٣٤٫٥٠\u00a0US$ | \u200f٠٫٢٦\u00a0US$
+ar-EG scientific ١٫٢٣٥أس٦ | \u061c-١٫٢٣٥أس٣ | ٢٫٥٦أس\u061c-١
+ar-EG engineering ١٫٢٣٥أس٦ | \u061c-١٫٢٣٥أس٣ | ٢٥٦أس\u061c-٣
+ar-AE decimal 1,234,567.891 | \u200e-1,234.5 | 0.256
+ar-AE percent 123,456,789\u200e%\u200e | \u200e-123,450\u200e%\u200e | 26\u200e%\u200e
+ar-AE USD \u200f1,234,567.89\u00a0US$ | \u200f\u200e-1,234.50\u00a0US$ | \u200f0.26\u00a0US$
+ar-AE EUR \u200f1,234,567.89\u00a0€ | \u200f\u200e-1,234.50\u00a0€ | \u200f0.26\u00a0€
+ar-AE JPY \u200f1,234,568\u00a0JP¥ | \u200f\u200e-1,235\u00a0JP¥ | \u200f0\u00a0JP¥
+ar-AE CHF \u200f1,234,567.89\u00a0CHF | \u200f\u200e-1,234.50\u00a0CHF | \u200f0.26\u00a0CHF
+ar-AE INR \u200f1,234,567.89\u00a0₹ | \u200f\u200e-1,234.50\u00a0₹ | \u200f0.26\u00a0₹
+ar-AE KWD \u200f1,234,567.891\u00a0د.ك.\u200f | \u200f\u200e-1,234.500\u00a0د.ك.\u200f | \u200f0.256\u00a0د.ك.\u200f
+ar-AE BRL \u200f1,234,567.89\u00a0R$ | \u200f\u200e-1,234.50\u00a0R$ | \u200f0.26\u00a0R$
+ar-AE code \u200f1,234,567.89\u00a0EUR | \u200f\u200e-1,234.50\u00a0EUR | \u200f0.26\u00a0EUR
+ar-AE narrow \u200f1,234,567.89\u00a0CA$ | \u200f\u200e-1,234.50\u00a0CA$ | \u200f0.26\u00a0CA$
+ar-AE accounting \u061c1,234,567.89\u00a0US$ | (\u061c1,234.50\u00a0US$) | \u061c0.26\u00a0US$
+ar-AE scientific 1.235E6 | \u200e-1.235E3 | 2.56E\u200e-1
+ar-AE engineering 1.235E6 | \u200e-1.235E3 | 256E\u200e-3
+en-US compact 1.2M | -1.2K | 0.26 €1.2M | -€1.2K | €0.26
+en-GB compact 1.2m | -1.2k | 0.26 €1.2m | -€1.2k | €0.26
+en-AU compact 1.2M | -1.2K | 0.26 EUR\u00a01.2M | -EUR\u00a01.2K | EUR\u00a00.26
+en-CA compact 1.2M | -1.2K | 0.26 €1.2M | -€1.2K | €0.26
+en-IN compact 12L | -1.2K | 0.26 €12L | -€1.2K | €0.26
+en-ZA compact 1,2M | -1,2K | 0,26 €1,2M | -€1,2K | €0,26
+en-150 compact 1.2M | -1.2K | 0.26 €1.2M | -€1.2K | €0.26
+en-DE compact 1,2M | -1,2K | 0,26 €1.2M | -€1.2K | €0.26
+de-DE compact 1,2\u00a0Mio. | -1235 | 0,26 1,2\u00a0Mio.\u00a0€ | -1235\u00a0€ | 0,26\u00a0€
+de-AT compact 1,2\u00a0Mio. | -1235 | 0,26 1,2\u00a0Mio.\u00a0€ | -€\u00a01235 | €\u00a00,26
+de-CH compact 1.2\u00a0Mio. | -1235 | 0.26 EUR\u00a01.2\u00a0Mio. | EUR-1235 | EUR\u00a00.26
+fr-FR compact 1,2\u00a0M | -1,2\u00a0k | 0,26 1,2\u00a0M\u00a0€ | -1,2\u00a0k\u00a0€ | 0,26\u00a0€
+fr-CA compact 1,2\u00a0M | -1,2\u00a0k | 0,26 1,2\u00a0M\u00a0€ | -1,2\u00a0k\u00a0€ | 0,26\u00a0€
+fr-CH compact 1,2\u00a0M | -1,2\u00a0k | 0,26 1.2\u00a0M\u00a0€ | -1.2\u00a0k\u00a0€ | 0.26\u00a0€
+es-ES compact 1,2\u00a0M | -1,2\u00a0mil | 0,26 1,2\u00a0M\u00a0€ | -1,2\u00a0mil\u00a0€ | 0,26\u00a0€
+es-MX compact 1.2\u00a0M | -1.2\u00a0k | 0.26 EUR\u00a01.2\u00a0M | -EUR\u00a01.2\u00a0k | EUR\u00a00.26
+es-419 compact 1.2\u00a0M | -1.2\u00a0K | 0.26 EUR\u00a01.2\u00a0M | -EUR\u00a01.2\u00a0K | EUR\u00a00.26
+it-IT compact 1,2\u00a0Mln | -1,2K | 0,26 1,2\u00a0Mln\u00a0€ | -1,2K\u00a0€ | 0,26\u00a0€
+pt-BR compact 1,2\u00a0mi | -1,2\u00a0mil | 0,26 €\u00a01,2\u00a0mi | -€\u00a01,2\u00a0mil | €\u00a00,26
+pt-PT compact 1,2\u00a0M | -1,2\u00a0mil | 0,26 1,2\u00a0M\u00a0€ | -1,2\u00a0mil\u00a0€ | 0,26\u00a0€
+nl-NL compact 1,2\u00a0mln. | -1,2K | 0,26 €\u00a01,2\u00a0mln. | -€\u00a01,2K | €\u00a00,26
+sv-SE compact 1,2\u00a0mn | −1,2\u00a0tn | 0,26 1,2\u00a0mn\u00a0€ | −1,2\u00a0tn\u00a0€ | 0,26\u00a0€
+da-DK compact 1,2\u00a0mio. | -1,2\u00a0t | 0,26 1,2\u00a0mio.\u00a0€ | -1,2\u00a0t\u00a0€ | 0,26\u00a0€
+nb-NO compact 1,2\u00a0mill. | −1,2k | 0,26 1,2\u00a0mill.\u00a0€ | −1,2k\u00a0€ | 0,26\u00a0€
+fi-FI compact 1,2\u00a0milj. | −1,2\u00a0t. | 0,26 1,2\u00a0milj.\u00a0€ | −1,2\u00a0t.\u00a0€ | 0,26\u00a0€
+pl-PL compact 1,2\u00a0mln | -1,2\u00a0tys. | 0,26 1,2\u00a0mln\u00a0€ | -1,2\u00a0tys.\u00a0€ | 0,26\u00a0€
+cs-CZ compact 1,2\u00a0mil. | -1,2\u00a0tis. | 0,26 1,2\u00a0mil.\u00a0€ | -1,2\u00a0tis.\u00a0€ | 0,26\u00a0€
+lt-LT compact 1,2\u00a0mln. | −1,2\u00a0tūkst. | 0,26 1,2\u00a0mln.\u00a0€ | −1,2\u00a0tūkst.\u00a0€ | 0,26\u00a0€
+ru-RU compact 1,2\u00a0млн | -1,2\u00a0тыс. | 0,26 1,2\u00a0млн\u00a0€ | -1,2\u00a0тыс.\u00a0€ | 0,26\u00a0€
+uk-UA compact 1,2\u00a0млн | -1,2\u00a0тис. | 0,26 1,2\u00a0млн\u00a0EUR | -1,2\u00a0тис.\u00a0EUR | 0,26\u00a0EUR
+tr-TR compact 1,2\u00a0Mn | -1,2\u00a0B | 0,26 €1,2\u00a0Mn | -€1,2\u00a0B | €0,26
+ja-JP compact 123万 | -1235 | 0.26 €123万 | -€1235 | €0.26
+zh-CN compact 123万 | -1235 | 0.26 €123万 | -€1235 | €0.26
+zh-TW compact 123萬 | -1235 | 0.26 €123萬 | -€1235 | €0.26
+ko-KR compact 123만 | -1.2천 | 0.26 €123만 | -€1.2천 | €0.26
+id-ID compact 1,2\u00a0jt | -1,2\u00a0rb | 0,26 €1,2\u00a0jt | -€1,2\u00a0rb | €0,26
+vi-VN compact 1,2\u00a0Tr | -1,2\u00a0N | 0,26 1,2\u00a0Tr\u00a0€ | -1,2\u00a0N\u00a0€ | 0,26\u00a0€
+hu-HU compact 1,2\u00a0M | -1,2\u00a0E | 0,26 1,2\u00a0M\u00a0EUR | -1,2\u00a0E\u00a0EUR | 0,26\u00a0EUR
+ro-RO compact 1,2\u00a0mil. | -1,2\u00a0K | 0,26 1,2\u00a0mil.\u00a0EUR | -1,2\u00a0K\u00a0EUR | 0,26\u00a0EUR
+el-GR compact 1,2\u00a0εκ. | -1,2\u00a0χιλ. | 0,26 1,2\u00a0εκ.\u00a0€ | -1,2\u00a0χιλ.\u00a0€ | 0,26\u00a0€
+he-IL compact 1.2M\u200f | \u200e-1.2K\u200f | 0.26 \u200f1.2M\u200f\u00a0\u200f€ | \u200e-\u200f1.2K\u200f\u00a0\u200f€ | \u200f0.26\u00a0\u200f€
+hi-IN compact 12\u00a0लाख | -1.2\u00a0हज़ार | 0.26 €12\u00a0लाख | -€1.2\u00a0हज़ार | €0.26
+bn-BD compact ১২\u00a0লা | -১.২\u00a0হা | ০.২৬ ১২\u00a0লা€ | -১.২\u00a0হা€ | ০.২৬€
+mr-IN compact १२\u00a0लाख | -१.२\u00a0ह | ०.२६ €१२\u00a0लाख | -€१.२\u00a0ह | €०.२६
+th-TH compact 1.2M | -1.2K | 0.26 €1.2M | -€1.2K | €0.26
+fa-IR compact ۱٫۲\u00a0میلیون | \u200e−۱٫۲\u00a0هزار | ۰٫۲۶ \u200e€\u00a0۱٫۲\u00a0میلیون | \u200e−\u200e€\u00a0۱٫۲\u00a0هزار | \u200e€۰٫۲۶
+en-US long 999 | 1 thousand | 1.5 thousand | 1 million | 1 million | 1.5 million | -2 million | 1 billion | 1 trillion | 1000 trillion | 12,345,679 trillion
+en-IN long 999 | 1 thousand | 1.5 thousand | 10\u202flakh | 10\u202flakh | 15\u202flakh | -20\u202flakh | 100\u202fcrore | 1\u202flakh\u202fcrore | 1000\u202flakh\u202fcrore | 1,23,45,679\u202flakh\u202fcrore
+de-DE long 999 | 1 Tausend | 1,5 Tausend | 1 Million | 1 Million | 1,5 Millionen | -2 Millionen | 1 Milliarde | 1 Billion | 1000 Billionen | 12.345.679 Billionen
+fr-FR long 999 | mille | 1,5 millier | 1 million | 1 million | 1,5 million | -2 millions | 1 milliard | 1 billion | 1000 billions | 12\u202f345\u202f679 billions
+es-ES long 999 | 1 mil | 1,5 mil | 1 millón | 1 millón | 1,5 millones | -2 millones | 1 mil millones | 1 billón | 1000 billones | 12.345.679 billones
+it-IT long 999 | mille | 1,5 mila | 1 milione | 1 milione | 1,5 milioni | -2 milioni | 1 miliardo | 1 mille miliardi | 1000 mila miliardi | 12.345.679 mila miliardi
+pt-BR long 999 | 1 mil | 1,5 mil | 1 milhão | 1 milhão | 1,5 milhão | -2 milhões | 1 bilhão | 1 trilhão | 1000 trilhões | 12.345.679 trilhões
+nl-NL long 999 | 1 duizend | 1,5 duizend | 1 miljoen | 1 miljoen | 1,5 miljoen | -2 miljoen | 1 miljard | 1 biljoen | 1000 biljoen | 12.345.679 biljoen
+sv-SE long 999 | 1 tusen | 1,5 tusen | 1 miljon | 1 miljon | 1,5 miljoner | −2 miljoner | 1 miljard | 1 biljon | 1000 biljoner | 12\u00a0345\u00a0679 biljoner
+tr-TR long 999 | 1 bin | 1,5 bin | 1 milyon | 1 milyon | 1,5 milyon | -2 milyon | 1 milyar | 1 trilyon | 1000 trilyon | 12.345.679 trilyon
+ja-JP long 999 | 1000 | 1500 | 100万 | 100万 | 150万 | -200万 | 10億 | 1兆 | 1000兆 | 1235京
+zh-CN long 999 | 1000 | 1500 | 100万 | 100万 | 150万 | -200万 | 10亿 | 1万亿 | 1000万亿 | 12,345,679万亿
+ko-KR long 999 | 1천 | 1.5천 | 100만 | 100만 | 150만 | -200만 | 10억 | 1조 | 1000조 | 12,345,679조
+hi-IN long 999 | 1 हज़ार | 1.5 हज़ार | 10 लाख | 10 लाख | 15 लाख | -20 लाख | 1 अरब | 10 खरब | 10,000 खरब | 12,34,56,789 खरब
+id-ID long 999 | 1 ribu | 1,5 ribu | 1 juta | 1 juta | 1,5 juta | -2 juta | 1 miliar | 1 triliun | 1000 triliun | 12.345.679 triliun
+0 | 0.012 | 1.6 | 100 | 999 | 1K | 1K | 1.1K | 10K | 100K | 999K | 1M | 1,000,000T | NaN | -∞
+de-DE {"style":"currency","currency":"EUR"} minusSign=-|integer=1|group=.|integer=234|decimal=,|fraction=50|literal=\u00a0|currency=€ true
+de-CH {"style":"currency","currency":"CHF"} currency=CHF|minusSign=-|integer=1|group='|integer=234|decimal=.|fraction=50 true
+he-IL {"style":"currency","currency":"ILS"} literal=\u200f\u200e|minusSign=-|integer=1|group=,|integer=234|decimal=.|fraction=50|literal=\u00a0\u200f|currency=₪ true
+ar-AE {"style":"percent"} literal=\u200e|minusSign=-|integer=26|literal=\u200e|percentSign=%|literal=\u200e true
+fa-IR {} literal=\u200e|minusSign=−|integer=۱|group=٬|integer=۲۳۴|decimal=٫|fraction=۵ true
+nl-NL {"style":"currency","currency":"EUR"} currency=€|literal=\u00a0|minusSign=-|integer=1|group=.|integer=234|decimal=,|fraction=50 true
+en-US {"style":"currency","currency":"USD","currencySign":"accounting"} literal=(|currency=$|integer=1|group=,|integer=234|decimal=.|fraction=50|literal=) true
+en-US {"notation":"compact"} integer=1|decimal=.|fraction=5|compact=K true
+fr-FR {"notation":"compact","compactDisplay":"long"} compact=mille true
+ja-JP {"style":"currency","currency":"JPY","notation":"compact"} currency=￥|integer=1235|compact=万 true
+sv-SE {"notation":"scientific"} integer=1|decimal=,|fraction=23|exponentSeparator=×10^|exponentMinusSign=−|exponentInteger=4 true
+he-IL {"notation":"engineering"} integer=123|exponentSeparator=E|literal=\u200e|exponentMinusSign=-|exponentInteger=6 true
+en-US {"style":"unit","unit":"kilometer","notation":"compact"} integer=1|decimal=.|fraction=2|compact=K|literal= |unit=km true
+tr-TR {"style":"percent","signDisplay":"always"} plusSign=+|percentSign=%|integer=50 true
+de-DE {"style":"currency","currency":"EUR"} 1000 2000 1.000,00–2.000,00\u00a0€ startRange:integer=1|startRange:group=.|startRange:integer=000|startRange:decimal=,|startRange:fraction=00|shared:literal=–|endRange:integer=2|endRange:group=.|endRange:integer=000|endRange:decimal=,|endRange:fraction=00|shared:literal=\u00a0|shared:currency=€
+de-DE {"style":"currency","currency":"EUR"} -3 -2 -3,00–2,00\u00a0€ shared:minusSign=-|startRange:integer=3|startRange:decimal=,|startRange:fraction=00|shared:literal=–|endRange:integer=2|endRange:decimal=,|endRange:fraction=00|shared:literal=\u00a0|shared:currency=€
+de-DE {"style":"currency","currency":"EUR"} -2 1000000 -2,00\u00a0€ – 1.000.000,00\u00a0€ startRange:minusSign=-|startRange:integer=2|startRange:decimal=,|startRange:fraction=00|startRange:literal=\u00a0|startRange:currency=€|shared:literal= – |endRange:integer=1|endRange:group=.|endRange:integer=000|endRange:group=.|endRange:integer=000|endRange:decimal=,|endRange:fraction=00|endRange:literal=\u00a0|endRange:currency=€
+de-DE {"style":"currency","currency":"EUR"} 1000 1000 ≈1.000,00\u00a0€ shared:approximatelySign=≈|shared:integer=1|shared:group=.|shared:integer=000|shared:decimal=,|shared:fraction=00|shared:literal=\u00a0|shared:currency=€
+de-DE {"style":"currency","currency":"EUR"} -2000 -2000 ≈-2.000,00\u00a0€ shared:approximatelySign=≈|shared:minusSign=-|shared:integer=2|shared:group=.|shared:integer=000|shared:decimal=,|shared:fraction=00|shared:literal=\u00a0|shared:currency=€
+nl-NL {"style":"currency","currency":"EUR"} 1000 2000 €\u00a01.000,00-2.000,00 shared:currency=€|shared:literal=\u00a0|startRange:integer=1|startRange:group=.|startRange:integer=000|startRange:decimal=,|startRange:fraction=00|shared:literal=-|endRange:integer=2|endRange:group=.|endRange:integer=000|endRange:decimal=,|endRange:fraction=00
+nl-NL {"style":"currency","currency":"EUR"} -3 -2 €\u00a0-3,00-2,00 shared:currency=€|shared:literal=\u00a0|shared:minusSign=-|startRange:integer=3|startRange:decimal=,|startRange:fraction=00|shared:literal=-|endRange:integer=2|endRange:decimal=,|endRange:fraction=00
+nl-NL {"style":"currency","currency":"EUR"} -2 1000000 €\u00a0-2,00 - €\u00a01.000.000,00 startRange:currency=€|startRange:literal=\u00a0|startRange:minusSign=-|startRange:integer=2|startRange:decimal=,|startRange:fraction=00|shared:literal= - |endRange:currency=€|endRange:literal=\u00a0|endRange:integer=1|endRange:group=.|endRange:integer=000|endRange:group=.|endRange:integer=000|endRange:decimal=,|endRange:fraction=00
+nl-NL {"style":"currency","currency":"EUR"} 1000 1000 €\u00a0~1.000,00 shared:currency=€|shared:literal=\u00a0|shared:approximatelySign=~|shared:integer=1|shared:group=.|shared:integer=000|shared:decimal=,|shared:fraction=00
+nl-NL {"style":"currency","currency":"EUR"} -2000 -2000 €\u00a0~-2.000,00 shared:currency=€|shared:literal=\u00a0|shared:approximatelySign=~|shared:minusSign=-|shared:integer=2|shared:group=.|shared:integer=000|shared:decimal=,|shared:fraction=00
+he-IL {"style":"currency","currency":"ILS"} 1000 2000 \u200f1,000.00–2,000.00\u00a0\u200f₪ shared:literal=\u200f|startRange:integer=1|startRange:group=,|startRange:integer=000|startRange:decimal=.|startRange:fraction=00|shared:literal=–|endRange:integer=2|endRange:group=,|endRange:integer=000|endRange:decimal=.|endRange:fraction=00|shared:literal=\u00a0\u200f|shared:currency=₪
+he-IL {"style":"currency","currency":"ILS"} -3 -2 \u200f\u200e-3.00–2.00\u00a0\u200f₪ shared:literal=\u200f\u200e|shared:minusSign=-|startRange:integer=3|startRange:decimal=.|startRange:fraction=00|shared:literal=–|endRange:integer=2|endRange:decimal=.|endRange:fraction=00|shared:literal=\u00a0\u200f|shared:currency=₪
+he-IL {"style":"currency","currency":"ILS"} -2 1000000 \u200f\u200e-2.00\u00a0\u200f₪ – \u200f1,000,000.00\u00a0\u200f₪ startRange:literal=\u200f\u200e|startRange:minusSign=-|startRange:integer=2|startRange:decimal=.|startRange:fraction=00|startRange:literal=\u00a0\u200f|startRange:currency=₪|shared:literal= – \u200f|endRange:integer=1|endRange:group=,|endRange:integer=000|endRange:group=,|endRange:integer=000|endRange:decimal=.|endRange:fraction=00|endRange:literal=\u00a0\u200f|endRange:currency=₪
+he-IL {"style":"currency","currency":"ILS"} 1000 1000 \u200f~1,000.00\u00a0\u200f₪ shared:literal=\u200f|shared:approximatelySign=~|shared:integer=1|shared:group=,|shared:integer=000|shared:decimal=.|shared:fraction=00|shared:literal=\u00a0\u200f|shared:currency=₪
+he-IL {"style":"currency","currency":"ILS"} -2000 -2000 \u200f~\u200e-2,000.00\u00a0\u200f₪ shared:literal=\u200f|shared:approximatelySign=~|shared:literal=\u200e|shared:minusSign=-|shared:integer=2|shared:group=,|shared:integer=000|shared:decimal=.|shared:fraction=00|shared:literal=\u00a0\u200f|shared:currency=₪
+fr-FR {"style":"percent"} 1000 2000 100\u202f000–200\u202f000\u00a0% startRange:integer=100|startRange:group=\u202f|startRange:integer=000|shared:literal=–|endRange:integer=200|endRange:group=\u202f|endRange:integer=000|shared:literal=\u00a0|shared:percentSign=%
+fr-FR {"style":"percent"} -3 -2 -300–200\u00a0% shared:minusSign=-|startRange:integer=300|shared:literal=–|endRange:integer=200|shared:literal=\u00a0|shared:percentSign=%
+fr-FR {"style":"percent"} -2 1000000 -200\u00a0% – 100\u202f000\u202f000\u00a0% startRange:minusSign=-|startRange:integer=200|startRange:literal=\u00a0|startRange:percentSign=%|shared:literal= – |endRange:integer=100|endRange:group=\u202f|endRange:integer=000|endRange:group=\u202f|endRange:integer=000|endRange:literal=\u00a0|endRange:percentSign=%
+fr-FR {"style":"percent"} 1000 1000 ≃100\u202f000\u00a0% shared:approximatelySign=≃|shared:integer=100|shared:group=\u202f|shared:integer=000|shared:literal=\u00a0|shared:percentSign=%
+fr-FR {"style":"percent"} -2000 -2000 ≃-200\u202f000\u00a0% shared:approximatelySign=≃|shared:minusSign=-|shared:integer=200|shared:group=\u202f|shared:integer=000|shared:literal=\u00a0|shared:percentSign=%
+ar-AE {"style":"percent"} 1000 2000 100,000–200,000\u200e%\u200e startRange:integer=100|startRange:group=,|startRange:integer=000|shared:literal=–|endRange:integer=200|endRange:group=,|endRange:integer=000|shared:literal=\u200e|shared:percentSign=%|shared:literal=\u200e
+ar-AE {"style":"percent"} -3 -2 \u200e-300–200\u200e%\u200e shared:literal=\u200e|shared:minusSign=-|startRange:integer=300|shared:literal=–|endRange:integer=200|shared:literal=\u200e|shared:percentSign=%|shared:literal=\u200e
+ar-AE {"style":"percent"} -2 1000000 \u200e-200\u200e%\u200e – 100,000,000\u200e%\u200e startRange:literal=\u200e|startRange:minusSign=-|startRange:integer=200|startRange:literal=\u200e|startRange:percentSign=%|shared:literal=\u200e – |endRange:integer=100|endRange:group=,|endRange:integer=000|endRange:group=,|endRange:integer=000|endRange:literal=\u200e|endRange:percentSign=%|endRange:literal=\u200e
+ar-AE {"style":"percent"} 1000 1000 ~100,000\u200e%\u200e shared:approximatelySign=~|shared:integer=100|shared:group=,|shared:integer=000|shared:literal=\u200e|shared:percentSign=%|shared:literal=\u200e
+ar-AE {"style":"percent"} -2000 -2000 ~\u200e-200,000\u200e%\u200e shared:approximatelySign=~|shared:literal=\u200e|shared:minusSign=-|shared:integer=200|shared:group=,|shared:integer=000|shared:literal=\u200e|shared:percentSign=%|shared:literal=\u200e
+es-ES {} 1000 2000 1000-2000 startRange:integer=1000|shared:literal=-|endRange:integer=2000
+es-ES {} -3 -2 -3 - -2 startRange:minusSign=-|startRange:integer=3|shared:literal= - |endRange:minusSign=-|endRange:integer=2
+es-ES {} -2 1000000 -2 - 1.000.000 startRange:minusSign=-|startRange:integer=2|shared:literal= - |endRange:integer=1|endRange:group=.|endRange:integer=000|endRange:group=.|endRange:integer=000
+es-ES {} 1000 1000 ~1000 shared:approximatelySign=~|shared:integer=1000
+es-ES {} -2000 -2000 ~-2000 shared:approximatelySign=~|shared:minusSign=-|shared:integer=2000
+fr-FR {"notation":"compact","compactDisplay":"long"} 1000 2000 mille – 2 mille startRange:compact=mille|shared:literal= – |endRange:integer=2|endRange:literal= |endRange:compact=mille
+fr-FR {"notation":"compact","compactDisplay":"long"} -3 -2 -3 – -2 startRange:minusSign=-|startRange:integer=3|shared:literal= – |endRange:minusSign=-|endRange:integer=2
+fr-FR {"notation":"compact","compactDisplay":"long"} -2 1000000 -2 – 1 million startRange:minusSign=-|startRange:integer=2|shared:literal= – |endRange:integer=1|endRange:literal= |endRange:compact=million
+fr-FR {"notation":"compact","compactDisplay":"long"} 1000 1000 ≃mille shared:approximatelySign=≃|shared:compact=mille
+fr-FR {"notation":"compact","compactDisplay":"long"} -2000 -2000 ≃-2 mille shared:approximatelySign=≃|shared:minusSign=-|shared:integer=2|shared:literal= |shared:compact=mille
+nl-NL {"style":"currency","currency":"USD","notation":"compact"} 1000 2000 US$\u00a01-2K shared:currency=US$|shared:literal=\u00a0|startRange:integer=1|shared:literal=-|endRange:integer=2|shared:compact=K
+nl-NL {"style":"currency","currency":"USD","notation":"compact"} -3 -2 US$\u00a0-3-2 shared:currency=US$|shared:literal=\u00a0|shared:minusSign=-|startRange:integer=3|shared:literal=-|endRange:integer=2
+nl-NL {"style":"currency","currency":"USD","notation":"compact"} -2 1000000 US$\u00a0-2 - US$\u00a01\u00a0mln. startRange:currency=US$|startRange:literal=\u00a0|startRange:minusSign=-|startRange:integer=2|shared:literal= - |endRange:currency=US$|endRange:literal=\u00a0|endRange:integer=1|endRange:literal=\u00a0|endRange:compact=mln.
+nl-NL {"style":"currency","currency":"USD","notation":"compact"} 1000 1000 ~US$\u00a01K shared:approximatelySign=~|shared:currency=US$|shared:literal=\u00a0|shared:integer=1|shared:compact=K
+nl-NL {"style":"currency","currency":"USD","notation":"compact"} -2000 -2000 ~-US$\u00a02K shared:approximatelySign=~|shared:minusSign=-|shared:currency=US$|shared:literal=\u00a0|shared:integer=2|shared:compact=K
+de-DE {"notation":"scientific"} 1000 2000 1E3 – 2E3 startRange:integer=1|startRange:exponentSeparator=E|startRange:exponentInteger=3|shared:literal= – |endRange:integer=2|endRange:exponentSeparator=E|endRange:exponentInteger=3
+de-DE {"notation":"scientific"} -3 -2 -3E0 – -2E0 startRange:minusSign=-|startRange:integer=3|startRange:exponentSeparator=E|startRange:exponentInteger=0|shared:literal= – |endRange:minusSign=-|endRange:integer=2|endRange:exponentSeparator=E|endRange:exponentInteger=0
+de-DE {"notation":"scientific"} -2 1000000 -2E0 – 1E6 startRange:minusSign=-|startRange:integer=2|startRange:exponentSeparator=E|startRange:exponentInteger=0|shared:literal= – |endRange:integer=1|endRange:exponentSeparator=E|endRange:exponentInteger=6
+de-DE {"notation":"scientific"} 1000 1000 ≈1E3 shared:approximatelySign=≈|shared:integer=1|shared:exponentSeparator=E|shared:exponentInteger=3
+de-DE {"notation":"scientific"} -2000 -2000 ≈-2E3 shared:approximatelySign=≈|shared:minusSign=-|shared:integer=2|shared:exponentSeparator=E|shared:exponentInteger=3
+ja-JP {"style":"currency","currency":"JPY"} 1000 2000 ￥1,000 ～ ￥2,000 startRange:currency=￥|startRange:integer=1|startRange:group=,|startRange:integer=000|shared:literal= ～ |endRange:currency=￥|endRange:integer=2|endRange:group=,|endRange:integer=000
+ja-JP {"style":"currency","currency":"JPY"} -3 -2 -￥3～2 shared:minusSign=-|shared:currency=￥|startRange:integer=3|shared:literal=～|endRange:integer=2
+ja-JP {"style":"currency","currency":"JPY"} -2 1000000 -￥2 ～ ￥1,000,000 startRange:minusSign=-|startRange:currency=￥|startRange:integer=2|shared:literal= ～ |endRange:currency=￥|endRange:integer=1|endRange:group=,|endRange:integer=000|endRange:group=,|endRange:integer=000
+ja-JP {"style":"currency","currency":"JPY"} 1000 1000 約￥1,000 shared:approximatelySign=約|shared:currency=￥|shared:integer=1|shared:group=,|shared:integer=000
+ja-JP {"style":"currency","currency":"JPY"} -2000 -2000 約-￥2,000 shared:approximatelySign=約|shared:minusSign=-|shared:currency=￥|shared:integer=2|shared:group=,|shared:integer=000
+hi-IN {"notation":"compact"} 1000 2000 1–2\u00a0हज़ार startRange:integer=1|shared:literal=–|endRange:integer=2|shared:literal=\u00a0|shared:compact=हज़ार
+hi-IN {"notation":"compact"} -3 -2 -3 – -2 startRange:minusSign=-|startRange:integer=3|shared:literal= – |endRange:minusSign=-|endRange:integer=2
+hi-IN {"notation":"compact"} -2 1000000 -2 – 10\u00a0लाख startRange:minusSign=-|startRange:integer=2|shared:literal= – |endRange:integer=10|endRange:literal=\u00a0|endRange:compact=लाख
+hi-IN {"notation":"compact"} 1000 1000 ~1\u00a0हज़ार shared:approximatelySign=~|shared:integer=1|shared:literal=\u00a0|shared:compact=हज़ार
+hi-IN {"notation":"compact"} -2000 -2000 ~-2\u00a0हज़ार shared:approximatelySign=~|shared:minusSign=-|shared:integer=2|shared:literal=\u00a0|shared:compact=हज़ार
+en {"notation":"compact"} 1.2K {"locale":"en","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":0,"minimumSignificantDigits":1,"maximumSignificantDigits":2,"useGrouping":"min2","notation":"compact","compactDisplay":"short","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"morePrecision","trailingZeroDisplay":"auto"}
+en {"notation":"compact","maximumFractionDigits":1} 1.2K {"locale":"en","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":1,"useGrouping":"min2","notation":"compact","compactDisplay":"short","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+en {"notation":"compact","useGrouping":"false"} 1.2K {"locale":"en","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":0,"minimumSignificantDigits":1,"maximumSignificantDigits":2,"useGrouping":"min2","notation":"compact","compactDisplay":"short","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"morePrecision","trailingZeroDisplay":"auto"}
+de {"style":"currency","currency":"EUR","notation":"compact","compactDisplay":"long","currencyDisplay":"code","currencySign":"accounting"} 1235\u00a0EUR {"locale":"de","numberingSystem":"latn","style":"currency","currency":"EUR","currencyDisplay":"code","currencySign":"accounting","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":0,"minimumSignificantDigits":1,"maximumSignificantDigits":2,"useGrouping":"min2","notation":"compact","compactDisplay":"long","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"morePrecision","trailingZeroDisplay":"auto"}
+en {"notation":"scientific"} 1.235E3 {"locale":"en","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"scientific","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+en {"useGrouping":"min2"} 1234.568 {"locale":"en","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"min2","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+en {"useGrouping":true} 1,234.568 {"locale":"en","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"always","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+en {"roundingPriority":"morePrecision"} 1,234.5678 {"locale":"en","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"minimumSignificantDigits":1,"maximumSignificantDigits":21,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"morePrecision","trailingZeroDisplay":"auto"}
+en {"roundingPriority":"lessPrecision","maximumFractionDigits":1,"minimumSignificantDigits":2} 1,234.6 {"locale":"en","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":1,"minimumSignificantDigits":2,"maximumSignificantDigits":21,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"lessPrecision","trailingZeroDisplay":"auto"}
+ar-EG {} ١٬٢٣٤٫٥٦٨ {"locale":"ar-EG","numberingSystem":"arab","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+fa {"style":"percent","numberingSystem":"arabext"} ۱۲۳٬۴۵۷٪ {"locale":"fa","numberingSystem":"arabext","style":"percent","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":0,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+en {"numberingSystem":"nope"} 1,234.568 {"locale":"en","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+en {"style":"currency","currency":"JPY","maximumFractionDigits":1} ¥1,234.6 {"locale":"en","numberingSystem":"latn","style":"currency","currency":"JPY","currencyDisplay":"symbol","currencySign":"standard","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":1,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+zh-HK {} 1,234.568 {"locale":"zh-HK","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+de-DE-u-nu-latn {} 1.234,568 {"locale":"de-DE-u-nu-latn","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+tlh {} 1,234.568 {"locale":"en-US","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+ar-EG-u-nu-latn {"style":"currency","currency":"EGP"} \u200f1,234.57\u00a0ج.م.\u200f {"locale":"ar-EG-u-nu-latn","numberingSystem":"latn","style":"currency","currency":"EGP","currencyDisplay":"symbol","currencySign":"standard","minimumIntegerDigits":1,"minimumFractionDigits":2,"maximumFractionDigits":2,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+ar-EG {"numberingSystem":"latn"} 1,234.568 {"locale":"ar-EG","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+ar-EG-u-nu-latn {"numberingSystem":"arab"} ١٬٢٣٤٫٥٦٨ {"locale":"ar-EG","numberingSystem":"arab","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+ar-EG-u-nu-arab {} ١٬٢٣٤٫٥٦٨ {"locale":"ar-EG-u-nu-arab","numberingSystem":"arab","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+ar-EG-u-nu-nope {} ١٬٢٣٤٫٥٦٨ {"locale":"ar-EG","numberingSystem":"arab","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+fa-IR-u-nu-latn {"style":"percent","numberingSystem":"latn"} 123,457% {"locale":"fa-IR-u-nu-latn","numberingSystem":"latn","style":"percent","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":0,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+bn-u-nu-latn {"notation":"compact"} 1.2\u00a0হা {"locale":"bn-u-nu-latn","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":0,"minimumSignificantDigits":1,"maximumSignificantDigits":2,"useGrouping":"min2","notation":"compact","compactDisplay":"short","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"morePrecision","trailingZeroDisplay":"auto"}
+de-u-co-phonebk-nu-latn {} 1.234,568 {"locale":"de-u-nu-latn","numberingSystem":"latn","style":"decimal","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+auto {"maximumFractionDigits":2,"maximumSignificantDigits":3} 0 1 1.2 1.23 12.3 10 100 1,000 1,230 0.00123 123,000
+auto {"minimumFractionDigits":2,"maximumFractionDigits":2,"minimumSignificantDigits":2,"maximumSignificantDigits":2} 0.0 1.0 1.2 1.2 12 10 100 1,000 1,200 0.0012 120,000
+auto {"minimumFractionDigits":2,"maximumSignificantDigits":3} 0 1 1.2 1.23 12.3 10 100 1,000 1,230 0.00123 123,000
+auto {"maximumFractionDigits":1,"minimumSignificantDigits":4} 0.000 1.000 1.200 1.23456 12.3456 9.996 99.95 999.95 1,234.5678 0.00123456 123,456
+auto {"minimumSignificantDigits":3} 0.00 1.00 1.20 1.23456 12.3456 9.996 99.95 999.95 1,234.5678 0.00123456 123,456
+auto {"maximumFractionDigits":1} 0 1 1.2 1.2 12.3 10 100 1,000 1,234.6 0 123,456
+morePrecision {"maximumFractionDigits":2,"maximumSignificantDigits":3} 0 1 1.2 1.23 12.35 10 99.95 999.95 1,234.57 0.00123 123,456
+morePrecision {"minimumFractionDigits":2,"maximumFractionDigits":2,"minimumSignificantDigits":2,"maximumSignificantDigits":2} 0.00 1.00 1.20 1.23 12.35 10.00 99.95 999.95 1,234.57 0.0012 123,456.00
+morePrecision {"minimumFractionDigits":2,"maximumSignificantDigits":3} 0.00 1.00 1.20 1.235 12.346 9.996 99.95 999.95 1,234.568 0.00123 123,456.00
+morePrecision {"maximumFractionDigits":1,"minimumSignificantDigits":4} 0.000 1.000 1.200 1.23456 12.3456 9.996 99.95 999.95 1,234.5678 0.00123456 123,456
+morePrecision {"minimumSignificantDigits":3} 0.00 1.00 1.20 1.23456 12.3456 9.996 99.95 999.95 1,234.5678 0.00123456 123,456
+morePrecision {"maximumFractionDigits":1} 0 1 1.2 1.23456 12.3456 9.996 99.95 999.95 1,234.5678 0.00123456 123,456
+lessPrecision {"maximumFractionDigits":2,"maximumSignificantDigits":3} 0 1 1.2 1.23 12.3 10 100 1,000 1,230 0 123,000
+lessPrecision {"minimumFractionDigits":2,"maximumFractionDigits":2,"minimumSignificantDigits":2,"maximumSignificantDigits":2} 0.0 1.0 1.2 1.2 12 10 100 1,000 1,200 0.00 120,000
+lessPrecision {"minimumFractionDigits":2,"maximumSignificantDigits":3} 0 1 1.2 1.23 12.3 10 100 1,000 1,230 0.001 123,000
+lessPrecision {"maximumFractionDigits":1,"minimumSignificantDigits":4} 0 1 1.2 1.2 12.3 10 100 1,000 1,234.6 0 123,456
+lessPrecision {"minimumSignificantDigits":3} 0 1 1.2 1.235 12.346 9.996 99.95 999.95 1,234.568 0.001 123,456
+lessPrecision {"maximumFractionDigits":1} 0 1 1.2 1.2 12.3 10 100 1,000 1,234.6 0 123,456
+{"style":"currency","currency":"us1"} RangeError: Invalid currency code : us1
+{"style":"currency","currency":""} RangeError: Invalid currency code : 
+{"style":"currency","currency":"USDX"} RangeError: Invalid currency code : USDX
+{"style":"currency"} TypeError: Currency code is required with currency style.
+{"currency":"x"} RangeError: Invalid currency code : x
+{"style":"currency","currency":"USD","currencyDisplay":"nope"} RangeError: Value nope out of range for Intl.NumberFormat options property currencyDisplay
+{"style":"currency","currency":"USD","currencySign":"nope"} RangeError: Value nope out of range for Intl.NumberFormat options property currencySign
+{"notation":"nope"} RangeError: Value nope out of range for Intl.NumberFormat options property notation
+{"notation":"compact","compactDisplay":"nope"} RangeError: Value nope out of range for Intl.NumberFormat options property compactDisplay
+{"useGrouping":"nope"} RangeError: Value nope out of range for Intl.NumberFormat options property useGrouping
+{"numberingSystem":"x"} RangeError: Invalid numberingSystem : x
+{"numberingSystem":""} RangeError: Invalid numberingSystem : 
+{"roundingPriority":"nope"} RangeError: Value nope out of range for Intl.NumberFormat options property roundingPriority
+{"signDisplay":"nope"} RangeError: Value nope out of range for Intl.NumberFormat options property signDisplay
+{"style":"nope"} RangeError: Value nope out of range for Intl.NumberFormat options property style
+{"roundingIncrement":5,"maximumSignificantDigits":2} TypeError: RoundingType is not fractionDigits
+{"notation":"compact","roundingIncrement":5} TypeError: RoundingType is not fractionDigits
+{"minimumFractionDigits":3,"maximumFractionDigits":1} RangeError: maximumFractionDigits value is out of range.
+{"minimumSignificantDigits":3,"maximumSignificantDigits":2} RangeError: maximumSignificantDigits value is out of range.
+{"roundingIncrement":3} RangeError: roundingIncrement value is out of range.
+{"maximumFractionDigits":101} RangeError: maximumFractionDigits value is out of range.
+fr,en-CH,zh-Hant-HK,ar-EG-u-nu-latn,sr-Latn-RS,es-419

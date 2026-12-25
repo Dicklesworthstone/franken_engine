@@ -50,12 +50,7 @@ const DIFFERENT: &[(&str, &[&str])] = &[
     ("operands", &["extends null call"]),
     (
         "objects",
-        &[
-            "Intl",
-            "atomics",
-            "extends string",
-            "proto of closed function",
-        ],
+        &["atomics", "extends string", "proto of closed function"],
     ),
     ("limits", &["extends str"]),
     (

@@ -113,9 +113,52 @@ fn bound_service_method(service: &str, method: &str) -> bool {
     )
 }
 
-/// The languages RelativeTimeFormat and ListFormat have patterns for (and
-/// whose numbers number_locale formats).
+/// The languages RelativeTimeFormat and ListFormat have patterns for.
 const PATTERN_LANGUAGES: [&str; 5] = ["en", "de", "ja", "zh", "ko"];
+
+/// The locales that say relative times as their language does.
+const RELATIVE_TIME_LOCALES: &[&str] = &[
+    "de",
+    "de-BE",
+    "de-DE",
+    "de-IT",
+    "de-LU",
+    "en",
+    "en-001",
+    "en-150",
+    "en-AU",
+    "en-CA",
+    "en-GB",
+    "en-HK",
+    "en-IE",
+    "en-IN",
+    "en-JM",
+    "en-KE",
+    "en-MY",
+    "en-NG",
+    "en-NZ",
+    "en-PH",
+    "en-PK",
+    "en-SG",
+    "en-US",
+    "en-ZA",
+    "ja",
+    "ja-JP",
+    "ko",
+    "ko-KP",
+    "ko-KR",
+    "zh",
+    "zh-CN",
+    "zh-HK",
+    "zh-Hans",
+    "zh-Hans-CN",
+    "zh-Hans-SG",
+    "zh-Hant",
+    "zh-Hant-HK",
+    "zh-Hant-TW",
+    "zh-SG",
+    "zh-TW",
+];
 
 /// Languages whose collation uses the root order implemented by collation.
 const COLLATION_LANGUAGES: [&str; 6] = ["en", "de", "fr", "it", "nl", "pt"];
@@ -126,17 +169,14 @@ const COLLATION_LANGUAGES: [&str; 6] = ["en", "de", "fr", "it", "nl", "pt"];
 /// echoing regions or extensions for which they have no separate data.
 fn intl_has_locale(service: &str, locale: &str) -> bool {
     match service {
-        "NumberFormat" => number_locale::AVAILABLE_LOCALES.contains(&locale),
+        "NumberFormat" => number_locale::has_locale(locale),
         "DateTimeFormat" => date_locale::AVAILABLE_LOCALES.contains(&locale),
         "Collator" => locale == "en-US" || COLLATION_LANGUAGES.contains(&locale),
         "PluralRules" => {
             locale == "en-US"
                 || (!locale.contains('-') && intl_plural_categories(locale, false).is_some())
         }
-        "RelativeTimeFormat" => {
-            intl_pattern_language(locale).is_some()
-                && number_locale::AVAILABLE_LOCALES.contains(&locale)
-        }
+        "RelativeTimeFormat" => RELATIVE_TIME_LOCALES.contains(&locale),
         "ListFormat" => locale == "en-US" || PATTERN_LANGUAGES.contains(&locale),
         "Segmenter" => matches!(locale, "en" | "en-US"),
         _ => false,
@@ -756,7 +796,9 @@ impl InterpreterCore {
             self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
         }
         let resolved = match service {
-            "NumberFormat" => self.intl_number_format_options(module, requested, &options)?,
+            "NumberFormat" => {
+                self.intl_number_format_options(module, selected.as_ref(), &options)?
+            }
             "DateTimeFormat" => self.intl_date_time_format_options(
                 module,
                 selected.as_ref(),
@@ -1462,6 +1504,9 @@ impl InterpreterCore {
             number_locale::NumberLocaleError::Range(message) => {
                 InterpreterError::RangeError { message }
             }
+            number_locale::NumberLocaleError::Type(message) => {
+                InterpreterError::type_error(message)
+            }
             number_locale::NumberLocaleError::Unsupported(what) => {
                 Self::intl_refusal("NumberFormat", what)
             }
@@ -1491,9 +1536,9 @@ impl InterpreterCore {
         Ok(Some(number.floor() as u32))
     }
 
-    /// SetNumberFormatDigitOptions for standard notation and roundingPriority
-    /// "auto". Acquire the four precision values before reading rounding
-    /// policy, then convert only the precision family that will be applied.
+    /// What SetNumberFormatDigitOptions reads; `digit_limits` has the rest.
+    /// Acquire the four precision values before reading rounding policy,
+    /// then convert only the precision families that will be applied.
     /// Getter and valueOf ordering is observable even for ignored bounds.
     fn intl_number_format_digit_options(
         &mut self,
@@ -1541,18 +1586,21 @@ impl InterpreterCore {
                     module,
                     options,
                     "roundingMode",
-                    &number_locale::RoundingMode::NAMES,
+                    number_locale::RoundingMode::NAMES,
                     SERVICE,
                 )?
                 .and_then(|name| number_locale::RoundingMode::from_name(&name))
                 .unwrap_or_default();
-            let priority = self.intl_string_option(
-                module,
-                options,
-                "roundingPriority",
-                &["auto", "morePrecision", "lessPrecision"],
-                SERVICE,
-            )?;
+            parsed.rounding_priority = self
+                .intl_string_option(
+                    module,
+                    options,
+                    "roundingPriority",
+                    number_locale::RoundingPriority::NAMES,
+                    SERVICE,
+                )?
+                .and_then(|name| number_locale::RoundingPriority::from_name(&name))
+                .unwrap_or_default();
             parsed.strip_trailing_zeros_if_integer = self
                 .intl_string_option(
                     module,
@@ -1562,12 +1610,6 @@ impl InterpreterCore {
                     SERVICE,
                 )?
                 .is_some_and(|name| name == "stripIfInteger");
-            if priority.is_some_and(|priority| priority != "auto") {
-                return Err(Self::intl_refusal(
-                    SERVICE,
-                    "roundingPriority other than auto".to_string(),
-                ));
-            }
             let [
                 minimum_fraction,
                 maximum_fraction,
@@ -1596,13 +1638,10 @@ impl InterpreterCore {
                     )?
                     .unwrap_or(21);
                 parsed.significant_digits = Some((minimum, maximum));
-                if parsed.rounding_increment != 1 {
-                    return Err(InterpreterError::TypeError {
-                        expected: "fraction-digit rounding with roundingIncrement".to_string(),
-                        got: "significant-digit rounding".to_string(),
-                    });
-                }
-            } else {
+            }
+            if parsed.significant_digits.is_none()
+                || parsed.rounding_priority != number_locale::RoundingPriority::Auto
+            {
                 parsed.minimum_fraction_digits = self.intl_number_option_value(
                     module,
                     minimum_fraction,
@@ -1627,9 +1666,13 @@ impl InterpreterCore {
     fn intl_number_format_options(
         &mut self,
         module: &Ir3Module,
-        requested: Option<String>,
+        selected: Option<&IntlLocaleSelection>,
         options: &Value,
     ) -> Result<Vec<(&'static str, Value)>, InterpreterError> {
+        use number_locale::{
+            CurrencyDisplay, Grouping, Notation, NumberLocaleOptions, NumberLocaleStyle,
+            SignDisplay, Unit, UnitDisplay,
+        };
         const SERVICE: &str = "NumberFormat";
         self.intl_string_option(
             module,
@@ -1638,14 +1681,18 @@ impl InterpreterCore {
             &["lookup", "best fit"],
             SERVICE,
         )?;
-        let numbering = self.intl_option(module, options, "numberingSystem")?;
-        if !matches!(numbering, Value::Undefined)
-            && self.intl_to_string(module, numbering)? != "latn"
+        let numbering = match self.intl_option(module, options, "numberingSystem")? {
+            Value::Undefined => None,
+            other => Some(self.intl_to_string(module, other)?),
+        };
+        if let Some(name) = &numbering
+            && !name.split('-').all(|part| {
+                (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
         {
-            return Err(Self::intl_refusal(
-                SERVICE,
-                "a numberingSystem other than latn".to_string(),
-            ));
+            return Err(InterpreterError::RangeError {
+                message: format!("Invalid numberingSystem : {name}"),
+            });
         }
         let style = self
             .intl_string_option(
@@ -1656,39 +1703,42 @@ impl InterpreterCore {
                 SERVICE,
             )?
             .unwrap_or_else(|| "decimal".to_string());
-        let currency = self.intl_option(module, options, "currency")?;
-        let currency = match currency {
+        let currency = match self.intl_option(module, options, "currency")? {
             Value::Undefined => None,
-            other => Some(self.intl_to_string(module, other)?.to_ascii_uppercase()),
-        };
-        if let Some(code) = &currency
-            && (code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()))
-        {
-            return Err(InterpreterError::RangeError {
-                message: format!("Invalid currency code: {code}"),
-            });
-        }
-        if style == "currency" && currency.is_none() {
-            return Err(InterpreterError::TypeError {
-                expected: "a currency code with style \"currency\"".to_string(),
-                got: "undefined".to_string(),
-            });
-        }
-        for (key, allowed, default) in [
-            (
-                "currencyDisplay",
-                &["code", "symbol", "narrowSymbol", "name"][..],
-                "symbol",
-            ),
-            ("currencySign", &["standard", "accounting"][..], "standard"),
-        ] {
-            if self
-                .intl_string_option(module, options, key, allowed, SERVICE)?
-                .is_some_and(|value| value != default)
-            {
-                return Err(Self::intl_refusal(SERVICE, format!("option {key}")));
+            other => {
+                let code = self.intl_to_string(module, other)?;
+                if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+                    return Err(InterpreterError::RangeError {
+                        message: format!("Invalid currency code : {code}"),
+                    });
+                }
+                Some(code.to_ascii_uppercase())
             }
+        };
+        if style == "currency" && currency.is_none() {
+            return Err(InterpreterError::type_error(
+                "Currency code is required with currency style.",
+            ));
         }
+        let currency_display = self
+            .intl_string_option(
+                module,
+                options,
+                "currencyDisplay",
+                CurrencyDisplay::NAMES,
+                SERVICE,
+            )?
+            .and_then(|name| CurrencyDisplay::from_name(&name))
+            .unwrap_or_default();
+        let accounting = self
+            .intl_string_option(
+                module,
+                options,
+                "currencySign",
+                &["standard", "accounting"],
+                SERVICE,
+            )?
+            .is_some_and(|sign| sign == "accounting");
         let unit = match self.intl_option(module, options, "unit")? {
             Value::Undefined => None,
             other => Some(self.intl_to_string(module, other)?),
@@ -1700,119 +1750,107 @@ impl InterpreterCore {
                 return Err(InterpreterError::type_error(invalid_unit("")));
             }
             None => None,
-            Some(name) => Some(
-                number_locale::Unit::from_identifier(name, Default::default()).ok_or_else(
-                    || InterpreterError::RangeError {
-                        message: invalid_unit(name),
-                    },
-                )?,
-            ),
+            Some(name) => Some(Unit::from_identifier(name, Default::default()).ok_or_else(
+                || InterpreterError::RangeError {
+                    message: invalid_unit(name),
+                },
+            )?),
         };
         let unit_display = self
-            .intl_string_option(
-                module,
-                options,
-                "unitDisplay",
-                &["short", "narrow", "long"],
-                SERVICE,
-            )?
-            .and_then(|name| number_locale::UnitDisplay::from_name(&name))
+            .intl_string_option(module, options, "unitDisplay", UnitDisplay::NAMES, SERVICE)?
+            .and_then(|name| UnitDisplay::from_name(&name))
             .unwrap_or_default();
-        let locale_style = match style.as_str() {
-            "decimal" => number_locale::NumberLocaleStyle::Decimal,
-            "percent" => number_locale::NumberLocaleStyle::Percent,
-            "currency" => match &currency {
-                Some(code) => number_locale::NumberLocaleStyle::Currency(code.clone()),
-                None => {
-                    return Err(InterpreterError::TypeError {
-                        expected: "a currency code with style \"currency\"".to_string(),
-                        got: "undefined".to_string(),
-                    });
-                }
-            },
-            _ => match unit {
-                Some(unit) => number_locale::NumberLocaleStyle::Unit(unit.shown(unit_display)),
-                None => return Err(InterpreterError::type_error(invalid_unit(""))),
-            },
+        let locale_style = match (style.as_str(), currency, unit) {
+            ("percent", ..) => NumberLocaleStyle::Percent,
+            ("currency", Some(code), _) => NumberLocaleStyle::Currency(code),
+            ("unit", _, Some(unit)) => NumberLocaleStyle::Unit(unit.shown(unit_display)),
+            _ => NumberLocaleStyle::Decimal,
         };
-        if self
-            .intl_string_option(
-                module,
-                options,
-                "notation",
-                &["standard", "scientific", "engineering", "compact"],
-                SERVICE,
-            )?
-            .is_some_and(|notation| notation != "standard")
-        {
-            return Err(Self::intl_refusal(
-                SERVICE,
-                "non-standard notation".to_string(),
-            ));
-        }
-        let mut parsed = number_locale::NumberLocaleOptions {
+        let notation = self
+            .intl_string_option(module, options, "notation", Notation::NAMES, SERVICE)?
+            .and_then(|name| Notation::from_name(&name))
+            .unwrap_or_default();
+        let mut parsed = NumberLocaleOptions {
             style: locale_style,
+            notation,
+            currency_display,
+            accounting,
             ..Default::default()
         };
         self.intl_number_format_digit_options(module, options, &mut parsed)?;
-        let locale = requested.unwrap_or_else(|| "en-US".to_string());
-        let (minimum, maximum) = number_locale::resolved_fraction_digits(Some(&locale), &parsed)
-            .map_err(Self::intl_number_error)?;
-        self.intl_string_option(
-            module,
-            options,
-            "compactDisplay",
-            &["short", "long"],
-            SERVICE,
-        )?;
+        let limits = parsed.digit_limits().map_err(Self::intl_number_error)?;
+        parsed.long_compact = self
+            .intl_string_option(
+                module,
+                options,
+                "compactDisplay",
+                &["short", "long"],
+                SERVICE,
+            )?
+            .is_some_and(|name| name == "long");
         let grouping = self.intl_option(module, options, "useGrouping")?;
         // ES2023 GetBooleanOrStringNumberFormatOption: true is "always", any
         // falsy value (0, "", null, NaN) false, the strings "true" and
         // "false" the default; temporal-polyfill passes `useGrouping: 0`.
-        let use_grouping = match &grouping {
-            Value::Undefined => Value::str("auto"),
-            Value::Bool(true) => Value::str("always"),
-            falsy if !falsy.is_truthy() => Value::Bool(false),
-            other => {
-                let text = self.intl_to_string(module, other.clone())?;
-                match text.as_str() {
-                    "always" | "auto" => Value::str(text),
-                    "true" | "false" => Value::str("auto"),
-                    "min2" => {
-                        return Err(Self::intl_refusal(SERVICE, "useGrouping min2".to_string()));
-                    }
-                    _ => {
-                        return Err(InterpreterError::RangeError {
-                            message: format!(
-                                "Value {text} out of range for Intl.NumberFormat options property useGrouping"
-                            ),
-                        });
-                    }
-                }
-            }
+        let default_grouping = if notation == Notation::Compact {
+            Grouping::Min2
+        } else {
+            Grouping::Auto
         };
-        parsed.use_grouping = !matches!(use_grouping, Value::Bool(false));
+        parsed.use_grouping = match &grouping {
+            Value::Undefined => default_grouping,
+            Value::Bool(true) => Grouping::Always,
+            falsy if !falsy.is_truthy() => Grouping::Never,
+            other => match self.intl_to_string(module, other.clone())?.as_str() {
+                "true" | "false" => default_grouping,
+                text => Grouping::from_name(text).ok_or_else(|| InterpreterError::RangeError {
+                    message: format!(
+                        "Value {text} out of range for Intl.NumberFormat options property useGrouping"
+                    ),
+                })?,
+            },
+        };
         parsed.sign_display = self
-            .intl_string_option(
-                module,
-                options,
-                "signDisplay",
-                &["auto", "never", "always", "exceptZero", "negative"],
-                SERVICE,
-            )?
-            .and_then(|name| number_locale::SignDisplay::from_name(&name))
+            .intl_string_option(module, options, "signDisplay", SignDisplay::NAMES, SERVICE)?
+            .and_then(|name| SignDisplay::from_name(&name))
             .unwrap_or_default();
+        // ResolveLocale: the extension stays in the locale if it says what is
+        // used. A numbering system that nobody knows is ignored.
+        let mut locale =
+            selected.map_or_else(|| "en-US".to_string(), |selected| selected.locale.clone());
+        let requested = selected.and_then(|selected| {
+            let (_, name) = selected.keywords.iter().find(|(key, _)| *key == "nu")?;
+            *name
+        });
+        let numbering_system = numbering
+            .and_then(|name| number_locale::known_numbering_system(&name.to_ascii_lowercase()))
+            .or(requested)
+            .unwrap_or_else(|| number_locale::numbering_system(&locale));
+        if requested == Some(numbering_system) {
+            locale.push_str("-u-nu-");
+            locale.push_str(numbering_system);
+        }
+        parsed.numbering_system = Some(numbering_system);
+        number_locale::check_options(&locale, &parsed).map_err(Self::intl_number_error)?;
         let mut resolved = vec![
             ("locale", Value::str(locale)),
-            ("numberingSystem", Value::str("latn")),
+            ("numberingSystem", Value::str(numbering_system)),
             ("style", Value::str(style)),
         ];
-        if let number_locale::NumberLocaleStyle::Currency(code) = &parsed.style {
-            resolved.push(("currency", Value::str(code.clone())));
-            resolved.push(("currencyDisplay", Value::str("symbol")));
-            resolved.push(("currencySign", Value::str("standard")));
+        if let NumberLocaleStyle::Currency(code) = &parsed.style {
+            resolved.extend([
+                ("currency", Value::str(code.clone())),
+                (
+                    "currencyDisplay",
+                    Value::str(parsed.currency_display.name()),
+                ),
+                (
+                    "currencySign",
+                    Value::str(if accounting { "accounting" } else { "standard" }),
+                ),
+            ]);
         }
-        if let number_locale::NumberLocaleStyle::Unit(unit) = &parsed.style {
+        if let NumberLocaleStyle::Unit(unit) = &parsed.style {
             resolved.push(("unit", Value::str(unit.identifier())));
             resolved.push(("unitDisplay", Value::str(unit.display().name())));
         }
@@ -1820,32 +1858,45 @@ impl InterpreterCore {
             "minimumIntegerDigits",
             Value::Int(i64::from(parsed.minimum_integer_digits)),
         ));
-        match parsed.significant_digits {
-            Some((minimum_significant, maximum_significant)) => resolved.extend([
-                (
-                    "minimumSignificantDigits",
-                    Value::Int(i64::from(minimum_significant)),
-                ),
-                (
-                    "maximumSignificantDigits",
-                    Value::Int(i64::from(maximum_significant)),
-                ),
-            ]),
-            None => resolved.extend([
-                ("minimumFractionDigits", Value::Int(i64::from(minimum))),
-                ("maximumFractionDigits", Value::Int(i64::from(maximum))),
-            ]),
+        for (range, names) in [
+            (
+                limits.fraction,
+                ["minimumFractionDigits", "maximumFractionDigits"],
+            ),
+            (
+                limits.significant,
+                ["minimumSignificantDigits", "maximumSignificantDigits"],
+            ),
+        ] {
+            if let Some((minimum, maximum)) = range {
+                resolved.push((names[0], Value::Int(i64::from(minimum))));
+                resolved.push((names[1], Value::Int(i64::from(maximum))));
+            }
         }
         resolved.extend([
-            ("useGrouping", use_grouping),
-            ("notation", Value::str("standard")),
+            (
+                "useGrouping",
+                match parsed.use_grouping.name() {
+                    Some(name) => Value::str(name),
+                    None => Value::Bool(false),
+                },
+            ),
+            ("notation", Value::str(notation.name())),
+        ]);
+        if notation == Notation::Compact {
+            resolved.push((
+                "compactDisplay",
+                Value::str(if parsed.long_compact { "long" } else { "short" }),
+            ));
+        }
+        resolved.extend([
             ("signDisplay", Value::str(parsed.sign_display.name())),
             (
                 "roundingIncrement",
                 Value::Int(i64::from(parsed.rounding_increment)),
             ),
             ("roundingMode", Value::str(parsed.rounding_mode.name())),
-            ("roundingPriority", Value::str("auto")),
+            ("roundingPriority", Value::str(limits.priority.name())),
             (
                 "trailingZeroDisplay",
                 Value::str(if parsed.strip_trailing_zeros_if_integer {
@@ -1878,7 +1929,6 @@ impl InterpreterCore {
         options: &Value,
     ) -> Result<Value, InterpreterError> {
         let selected = self.intl_resolved_locale(module, "NumberFormat", locales)?;
-        let requested = selected.as_ref().map(|selection| selection.locale.clone());
         if matches!(options, Value::Null) {
             return Err(InterpreterError::TypeError {
                 expected: "an options object for toLocaleString".to_string(),
@@ -1900,7 +1950,7 @@ impl InterpreterCore {
         if observed != Label::Public {
             self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
         }
-        let resolved = self.intl_number_format_options(module, requested, options)?;
+        let resolved = self.intl_number_format_options(module, selected.as_ref(), options)?;
         if let Some(pending) = self.take_pending_hostcall_result_label() {
             observed = observed.join(&pending);
         }
@@ -1994,14 +2044,7 @@ impl InterpreterCore {
                     self.check_string_limit(text.len())?;
                 }
             }
-            self.intl_parts_result_with_label(
-                method,
-                parts
-                    .into_iter()
-                    .map(|(kind, text, source)| (kind, text, Some(source)))
-                    .collect(),
-                observed,
-            )
+            self.intl_parts_result_with_label(method, parts, observed)
         })();
         self.json_release_temporary(bytes);
         outcome
@@ -2018,10 +2061,11 @@ impl InterpreterCore {
         if digits == 0 {
             return 0;
         }
-        // Sixteen bytes per digit cover rounding, grouping, final string
-        // copies and their geometric capacity. Up to 100 fraction digits,
-        // a percent shift, carry, sign and currency fit the fixed margin.
-        let mut bytes_per_digit = 16u64;
+        // Thirty-two bytes per digit cover rounding, grouping, final string
+        // copies and their geometric capacity, with digits and separators of
+        // up to four bytes. Up to 100 fraction digits, a percent shift,
+        // carry, sign and currency fit the fixed margin.
+        let mut bytes_per_digit = 32u64;
         if parts {
             // Indian grouping yields at most one part per integer digit.
             // Both Rust parts vectors and the guest-value vector may be
@@ -2064,17 +2108,10 @@ impl InterpreterCore {
                 .map_err(Self::intl_number_error)?;
             // Parts allocate separate strings; their concatenation is not a
             // guest string and must not acquire an artificial size limit.
-            for (_, text) in &parts {
+            for (_, text, _) in &parts {
                 self.check_string_limit(text.len())?;
             }
-            self.intl_parts_result_with_label(
-                method,
-                parts
-                    .into_iter()
-                    .map(|(kind, text)| (kind, text, None))
-                    .collect(),
-                &Label::Public,
-            )
+            self.intl_parts_result_with_label(method, parts, &Label::Public)
         })();
         self.json_release_temporary(temporary_bytes);
         outcome
@@ -2857,29 +2894,25 @@ impl InterpreterCore {
             }
         }
         let past = value < 0.0 || (value == 0.0 && value.is_sign_negative());
-        let formatted = number_locale::format_number_locale(
+        let number = number_locale::format_number_locale_parts(
             value.abs(),
             Some(&locale),
             &number_locale::NumberLocaleOptions::default(),
         )
         .map_err(Self::intl_number_error)?;
         // ResolvePlural sees the number as formatted (1.0001 is "1").
-        let one = formatted == "1" && intl_plural_category(&locale, false, 1.0) == "one";
+        let one = matches!(number.as_slice(), [(_, text, _)] if text == "1")
+            && intl_plural_category(&locale, false, 1.0) == "one";
         let pattern = patterns[usize::from(past) * 2 + usize::from(!one)];
         let (prefix, suffix) = pattern.split_once("{0}").unwrap_or((pattern, ""));
-        let (group, decimal) = if language == "de" {
-            ('.', ',')
-        } else {
-            (',', '.')
-        };
         let mut parts = Vec::new();
         if !prefix.is_empty() {
             parts.push(("literal", prefix.to_string(), None));
         }
         parts.extend(
-            intl_number_parts(&formatted, group, decimal)
+            number
                 .into_iter()
-                .map(|(kind, text)| (kind, text, Some(unit))),
+                .map(|(kind, text, _)| (kind, text, Some(unit))),
         );
         if !suffix.is_empty() {
             parts.push(("literal", suffix.to_string(), None));
@@ -3290,11 +3323,19 @@ fn intl_locale_extension_requests(
             } else {
                 value
             };
-            let known = [
-                "latn", "gregory", "h11", "h12", "h23", "h24", "true", "false", "default",
-            ]
-            .into_iter()
-            .find(|known| *known == value);
+            let known = if key == "nu" {
+                match number_locale::known_numbering_system(value) {
+                    // A system that nobody knows is ignored.
+                    None => continue,
+                    known => known,
+                }
+            } else {
+                [
+                    "gregory", "h11", "h12", "h23", "h24", "true", "false", "default",
+                ]
+                .into_iter()
+                .find(|known| *known == value)
+            };
             requests.push((key, known));
         }
     }
@@ -3310,11 +3351,13 @@ fn intl_check_locale_extensions(
     resolved: &[(&'static str, Value)],
 ) -> Result<(), InterpreterError> {
     for &(key, requested) in &selected.keywords {
-        // DateTimeFormat negotiates all four supported hour cycles itself.
-        // A user-supplied hour12/hourCycle may override a locale request.
-        if service == "DateTimeFormat"
+        // DateTimeFormat negotiates all four supported hour cycles itself,
+        // and NumberFormat the numbering system. A user-supplied
+        // hour12/hourCycle or numberingSystem may override a locale request.
+        if (service == "DateTimeFormat"
             && key == "hc"
-            && requested.and_then(HourCycle::from_name).is_some()
+            && requested.and_then(HourCycle::from_name).is_some())
+            || (service == "NumberFormat" && key == "nu")
         {
             continue;
         }
@@ -3354,44 +3397,50 @@ fn intl_check_locale_extensions(
 fn intl_number_options_from_lookup(
     lookup: impl Fn(&str) -> Option<Value>,
 ) -> (String, number_locale::NumberLocaleOptions) {
+    use number_locale::{
+        CurrencyDisplay, Grouping, Notation, NumberLocaleOptions, NumberLocaleStyle, RoundingMode,
+        RoundingPriority, SignDisplay, Unit, UnitDisplay,
+    };
     let string = |key: &str| match lookup(key) {
         Some(Value::Str(text)) => text.to_string(),
         _ => String::new(),
     };
     let style = match string("style").as_str() {
-        "percent" => number_locale::NumberLocaleStyle::Percent,
-        "currency" => number_locale::NumberLocaleStyle::Currency(string("currency")),
-        "unit" => number_locale::Unit::from_identifier(
+        "percent" => NumberLocaleStyle::Percent,
+        "currency" => NumberLocaleStyle::Currency(string("currency")),
+        "unit" => Unit::from_identifier(
             &string("unit"),
-            number_locale::UnitDisplay::from_name(&string("unitDisplay")).unwrap_or_default(),
+            UnitDisplay::from_name(&string("unitDisplay")).unwrap_or_default(),
         )
-        .map_or(
-            number_locale::NumberLocaleStyle::Decimal,
-            number_locale::NumberLocaleStyle::Unit,
-        ),
-        _ => number_locale::NumberLocaleStyle::Decimal,
+        .map_or(NumberLocaleStyle::Decimal, NumberLocaleStyle::Unit),
+        _ => NumberLocaleStyle::Decimal,
     };
     let digits = |key: &str| match lookup(key) {
         Some(Value::Int(value)) => u32::try_from(value).ok(),
         _ => None,
     };
-    let significant_digits =
-        digits("minimumSignificantDigits").zip(digits("maximumSignificantDigits"));
     (
         string("locale"),
-        number_locale::NumberLocaleOptions {
+        NumberLocaleOptions {
             style,
+            numbering_system: number_locale::known_numbering_system(&string("numberingSystem")),
+            notation: Notation::from_name(&string("notation")).unwrap_or_default(),
+            long_compact: string("compactDisplay") == "long",
+            currency_display: CurrencyDisplay::from_name(&string("currencyDisplay"))
+                .unwrap_or_default(),
+            accounting: string("currencySign") == "accounting",
             minimum_integer_digits: digits("minimumIntegerDigits").unwrap_or(1),
             minimum_fraction_digits: digits("minimumFractionDigits"),
             maximum_fraction_digits: digits("maximumFractionDigits"),
-            significant_digits,
-            rounding_mode: number_locale::RoundingMode::from_name(&string("roundingMode"))
+            significant_digits: digits("minimumSignificantDigits")
+                .zip(digits("maximumSignificantDigits")),
+            rounding_priority: RoundingPriority::from_name(&string("roundingPriority"))
                 .unwrap_or_default(),
+            rounding_mode: RoundingMode::from_name(&string("roundingMode")).unwrap_or_default(),
             rounding_increment: digits("roundingIncrement").unwrap_or(1),
             strip_trailing_zeros_if_integer: string("trailingZeroDisplay") == "stripIfInteger",
-            sign_display: number_locale::SignDisplay::from_name(&string("signDisplay"))
-                .unwrap_or_default(),
-            use_grouping: !matches!(lookup("useGrouping"), Some(Value::Bool(false))),
+            sign_display: SignDisplay::from_name(&string("signDisplay")).unwrap_or_default(),
+            use_grouping: Grouping::from_name(&string("useGrouping")).unwrap_or(Grouping::Never),
         },
     )
 }
@@ -3975,8 +4024,9 @@ mod locale_identifier_tests {
         );
         assert_eq!(
             intl_locale_extension_requests("NumberFormat", "en-u-nu-arab"),
-            vec![("nu", None)]
+            vec![("nu", Some("arab"))]
         );
+        assert!(intl_locale_extension_requests("NumberFormat", "en-u-nu-roman").is_empty());
         assert_eq!(
             intl_locale_extension_requests("NumberFormat", "en-u-nu-latn-nu-arab"),
             vec![("nu", Some("latn"))]
@@ -3993,35 +4043,6 @@ fn intl_pattern_language(locale: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|candidate| *candidate == language)
-}
-
-/// A formatted number as NumberFormat parts: integer digits, group
-/// separators, the decimal separator and fraction digits.
-fn intl_number_parts(formatted: &str, group: char, decimal: char) -> Vec<(&'static str, String)> {
-    let mut parts = Vec::new();
-    let mut digits = String::new();
-    let mut fraction = false;
-    for ch in formatted.chars() {
-        if ch == group || ch == decimal {
-            if !digits.is_empty() {
-                let kind = if fraction { "fraction" } else { "integer" };
-                parts.push((kind, std::mem::take(&mut digits)));
-            }
-            if ch == decimal {
-                fraction = true;
-                parts.push(("decimal", ch.to_string()));
-            } else {
-                parts.push(("group", ch.to_string()));
-            }
-        } else {
-            digits.push(ch);
-        }
-    }
-    if !digits.is_empty() {
-        let kind = if fraction { "fraction" } else { "integer" };
-        parts.push((kind, digits));
-    }
-    parts
 }
 
 fn intl_plural_language(locale: &str) -> String {

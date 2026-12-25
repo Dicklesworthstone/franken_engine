@@ -1,16 +1,19 @@
 //! Number and BigInt locale formatting (ECMA-402 subset).
 //!
-//! The engine has no ICU. It formats the locales whose number symbols it
-//! knows (English, Japanese, Chinese and Korean: `1,234.5`; German:
-//! `1.234,5`) in decimal style, and percent and a few currencies in the
-//! English-like locales, with the fraction-digit and grouping options, and
-//! units in English.
-//! Everything else is a typed refusal, never a silently different string.
+//! The engine has no ICU. `number_locales.txt` holds what Node 26 (ICU 78)
+//! writes in each of its 941 number locales: digits, separators, group
+//! sizes, the patterns of percentages, currencies and accounting, compact
+//! names and currency symbols. Units are named in English only.
+//! What the table does not hold is a typed refusal, never a silently
+//! different string.
 //! Rounding uses decimal digits, including exact BigInts, with the nine
 //! ECMA-402 rounding modes and permitted rounding increments. The default
 //! half-expand rounds a Number's shortest round-trip decimal form as ICU
 //! does, so `(1.0005).toLocaleString()` is "1.001" while
 //! `(1.0005).toFixed(3)` is "1.000".
+
+use std::borrow::Cow;
+use std::sync::OnceLock;
 
 /// Keep mathematical integers in decimal form through formatting. Converting
 /// a BigInt to f64 would silently round its low digits or turn it into infinity.
@@ -47,6 +50,36 @@ impl From<f64> for NumberLocaleValue<'_> {
     }
 }
 
+/// An option whose values are names.
+macro_rules! named_option {
+    ($(#[$meta:meta])* $name:ident {
+        $($(#[$variant_meta:meta])* $variant:ident = $text:literal),+ $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub(super) enum $name {
+            $($(#[$variant_meta])* $variant),+
+        }
+
+        impl $name {
+            pub(super) const NAMES: &'static [&'static str] = &[$($text),+];
+
+            pub(super) fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($text => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            pub(super) fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),+
+                }
+            }
+        }
+    };
+}
+
 /// A formatting style (`style` option).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NumberLocaleStyle {
@@ -57,31 +90,78 @@ pub(super) enum NumberLocaleStyle {
     Unit(Unit),
 }
 
-/// `unitDisplay` (ECMA-402 15.1.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum UnitDisplay {
-    #[default]
-    Short,
-    Narrow,
-    Long,
+named_option! {
+    /// `notation`.
+    Notation {
+        #[default]
+        Standard = "standard",
+        Scientific = "scientific",
+        Engineering = "engineering",
+        Compact = "compact",
+    }
 }
 
-impl UnitDisplay {
+named_option! {
+    /// `currencyDisplay`.
+    CurrencyDisplay {
+        #[default]
+        Symbol = "symbol",
+        NarrowSymbol = "narrowSymbol",
+        Code = "code",
+        /// "1.00 US dollars", which the table does not hold.
+        Name = "name",
+    }
+}
+
+/// `useGrouping`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Grouping {
+    #[default]
+    Auto,
+    Always,
+    /// Only if two digits precede the last group.
+    Min2,
+    /// The value false.
+    Never,
+}
+
+impl Grouping {
     pub(super) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
-            "short" => Self::Short,
-            "narrow" => Self::Narrow,
-            "long" => Self::Long,
+            "auto" => Self::Auto,
+            "always" => Self::Always,
+            "min2" => Self::Min2,
             _ => return None,
         })
     }
 
-    pub(super) fn name(self) -> &'static str {
+    pub(super) fn name(self) -> Option<&'static str> {
         match self {
-            Self::Short => "short",
-            Self::Narrow => "narrow",
-            Self::Long => "long",
+            Self::Auto => Some("auto"),
+            Self::Always => Some("always"),
+            Self::Min2 => Some("min2"),
+            Self::Never => None,
         }
+    }
+}
+
+named_option! {
+    /// `roundingPriority`: which limit counts if there are two.
+    RoundingPriority {
+        #[default]
+        Auto = "auto",
+        MorePrecision = "morePrecision",
+        LessPrecision = "lessPrecision",
+    }
+}
+
+named_option! {
+    /// `unitDisplay` (ECMA-402 15.1.1).
+    UnitDisplay {
+        #[default]
+        Short = "short",
+        Narrow = "narrow",
+        Long = "long",
     }
 }
 
@@ -196,102 +276,40 @@ impl Unit {
     }
 }
 
-/// When a sign is written (`signDisplay`, ECMA-402 15.5.11); "zero" is the
-/// rounded value, so `-0.0004` is a negative zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum SignDisplay {
-    /// `-` for negative numbers and negative zero.
-    #[default]
-    Auto,
-    Never,
-    /// `+` or `-` on every number, zero included.
-    Always,
-    /// `+` or `-`, but none on zero or NaN.
-    ExceptZero,
-    /// `-` for negative numbers other than zero.
-    Negative,
-}
-
-impl SignDisplay {
-    pub(super) fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "auto" => Self::Auto,
-            "never" => Self::Never,
-            "always" => Self::Always,
-            "exceptZero" => Self::ExceptZero,
-            "negative" => Self::Negative,
-            _ => return None,
-        })
-    }
-
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Never => "never",
-            Self::Always => "always",
-            Self::ExceptZero => "exceptZero",
-            Self::Negative => "negative",
-        }
+named_option! {
+    /// When a sign is written (`signDisplay`, ECMA-402 15.5.11); "zero" is
+    /// the rounded value, so `-0.0004` is a negative zero.
+    SignDisplay {
+        /// `-` for negative numbers and negative zero.
+        #[default]
+        Auto = "auto",
+        Never = "never",
+        /// `+` or `-` on every number, zero included.
+        Always = "always",
+        /// `+` or `-`, but none on zero or NaN.
+        ExceptZero = "exceptZero",
+        /// `-` for negative numbers other than zero.
+        Negative = "negative",
     }
 }
 
-/// The signed rounding policy shared by ToRawFixed and ToRawPrecision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum RoundingMode {
-    Ceil,
-    Floor,
-    Expand,
-    Trunc,
-    HalfCeil,
-    HalfFloor,
-    #[default]
-    HalfExpand,
-    HalfTrunc,
-    HalfEven,
+named_option! {
+    /// The signed rounding policy shared by ToRawFixed and ToRawPrecision.
+    RoundingMode {
+        Ceil = "ceil",
+        Floor = "floor",
+        Expand = "expand",
+        Trunc = "trunc",
+        HalfCeil = "halfCeil",
+        HalfFloor = "halfFloor",
+        #[default]
+        HalfExpand = "halfExpand",
+        HalfTrunc = "halfTrunc",
+        HalfEven = "halfEven",
+    }
 }
 
 impl RoundingMode {
-    pub(super) const NAMES: [&'static str; 9] = [
-        "ceil",
-        "floor",
-        "expand",
-        "trunc",
-        "halfCeil",
-        "halfFloor",
-        "halfExpand",
-        "halfTrunc",
-        "halfEven",
-    ];
-
-    pub(super) fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "ceil" => Self::Ceil,
-            "floor" => Self::Floor,
-            "expand" => Self::Expand,
-            "trunc" => Self::Trunc,
-            "halfCeil" => Self::HalfCeil,
-            "halfFloor" => Self::HalfFloor,
-            "halfExpand" => Self::HalfExpand,
-            "halfTrunc" => Self::HalfTrunc,
-            "halfEven" => Self::HalfEven,
-            _ => return None,
-        })
-    }
-
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Ceil => "ceil",
-            Self::Floor => "floor",
-            Self::Expand => "expand",
-            Self::Trunc => "trunc",
-            Self::HalfCeil => "halfCeil",
-            Self::HalfFloor => "halfFloor",
-            Self::HalfExpand => "halfExpand",
-            Self::HalfTrunc => "halfTrunc",
-            Self::HalfEven => "halfEven",
-        }
-    }
-
     /// Select the greater magnitude after GetUnsignedRoundingMode. `half`
     /// compares the discarded remainder with half an increment, and parity
     /// belongs to the lower increment multiple, not its final decimal digit.
@@ -324,39 +342,137 @@ pub(super) const ROUNDING_INCREMENTS: [u32; 15] = [
     1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000,
 ];
 
-/// The options toLocaleString honors; `None` fraction digits take the
-/// style's defaults (ECMA-402 SetNumberFormatDigitOptions).
+/// The options NumberFormat and toLocaleString honor; digits that are `None`
+/// take the defaults of the style and notation ([`Self::digit_limits`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct NumberLocaleOptions {
     pub(super) style: NumberLocaleStyle,
+    /// Another numbering system than the locale's own.
+    pub(super) numbering_system: Option<&'static str>,
+    pub(super) notation: Notation,
+    /// `compactDisplay: 'long'`.
+    pub(super) long_compact: bool,
+    pub(super) currency_display: CurrencyDisplay,
+    /// `currencySign: 'accounting'`.
+    pub(super) accounting: bool,
     pub(super) minimum_integer_digits: u32,
     pub(super) minimum_fraction_digits: Option<u32>,
     pub(super) maximum_fraction_digits: Option<u32>,
-    /// Minimum and maximum significant digits (1..=21). When present they
-    /// decide the rounding and the fraction digits are not used
-    /// (roundingPriority "auto"), as in ICU.
+    /// Minimum and maximum significant digits (1..=21).
     pub(super) significant_digits: Option<(u32, u32)>,
+    pub(super) rounding_priority: RoundingPriority,
     pub(super) rounding_mode: RoundingMode,
     pub(super) rounding_increment: u32,
     pub(super) strip_trailing_zeros_if_integer: bool,
     pub(super) sign_display: SignDisplay,
-    pub(super) use_grouping: bool,
+    pub(super) use_grouping: Grouping,
 }
 
 impl Default for NumberLocaleOptions {
     fn default() -> Self {
         Self {
             style: NumberLocaleStyle::Decimal,
+            numbering_system: None,
+            notation: Notation::Standard,
+            long_compact: false,
+            currency_display: CurrencyDisplay::Symbol,
+            accounting: false,
             minimum_integer_digits: 1,
             minimum_fraction_digits: None,
             maximum_fraction_digits: None,
             significant_digits: None,
+            rounding_priority: RoundingPriority::Auto,
             rounding_mode: RoundingMode::HalfExpand,
             rounding_increment: 1,
             strip_trailing_zeros_if_integer: false,
             sign_display: SignDisplay::Auto,
-            use_grouping: true,
+            use_grouping: Grouping::Auto,
         }
+    }
+}
+
+/// The least and the most digits to show, as resolvedOptions tells them.
+/// Where both limits are given, the priority decides number by number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DigitLimits {
+    pub(super) fraction: Option<(u32, u32)>,
+    pub(super) significant: Option<(u32, u32)>,
+    pub(super) priority: RoundingPriority,
+}
+
+impl NumberLocaleOptions {
+    /// ECMA-402 SetNumberFormatDigitOptions, once the options are read.
+    /// Limits that came from here give the same limits again.
+    pub(super) fn digit_limits(&self) -> Result<DigitLimits, NumberLocaleError> {
+        let out_of_range = |option: &str| {
+            Err(NumberLocaleError::Range(format!(
+                "{option} value is out of range."
+            )))
+        };
+        if !(1..=21).contains(&self.minimum_integer_digits) {
+            return out_of_range("minimumIntegerDigits");
+        }
+        if !ROUNDING_INCREMENTS.contains(&self.rounding_increment) {
+            return out_of_range("roundingIncrement");
+        }
+        let (default_low, default_high) = match &self.style {
+            NumberLocaleStyle::Currency(code) if self.notation == Notation::Standard => {
+                let digits = currency_digits(code);
+                (digits, digits)
+            }
+            NumberLocaleStyle::Percent => (0, 0),
+            _ => (0, 3),
+        };
+        let default_high = if self.rounding_increment == 1 {
+            default_high
+        } else {
+            default_low
+        };
+        let asked = (self.minimum_fraction_digits, self.maximum_fraction_digits);
+        let fraction = match asked {
+            (Some(low), Some(high)) => (low, high),
+            (Some(low), None) => (low, default_high.max(low)),
+            (None, Some(high)) => (default_low.min(high), high),
+            (None, None) => (default_low, default_high),
+        };
+        let mut limits = DigitLimits {
+            fraction: Some(fraction),
+            significant: self.significant_digits,
+            priority: self.rounding_priority,
+        };
+        if self.rounding_priority != RoundingPriority::Auto {
+            limits.significant.get_or_insert((1, 21));
+        } else if self.significant_digits.is_some() {
+            limits.fraction = None;
+        } else if self.notation == Notation::Compact && asked == (None, None) {
+            // `1.2K` and `12K`.
+            limits = DigitLimits {
+                fraction: Some((0, 0)),
+                significant: Some((1, 2)),
+                priority: RoundingPriority::MorePrecision,
+            };
+        }
+        if let Some((low, high)) = limits.significant
+            && (low < 1 || low > high || high > 21)
+        {
+            return out_of_range("maximumSignificantDigits");
+        }
+        if let Some((low, high)) = limits.fraction
+            && (low > high || high > 100)
+        {
+            return out_of_range("maximumFractionDigits");
+        }
+        if self.rounding_increment != 1 {
+            if limits.significant.is_some() {
+                return Err(NumberLocaleError::Type(
+                    "RoundingType is not fractionDigits".to_string(),
+                ));
+            }
+            if fraction.0 != fraction.1 {
+                return out_of_range("maximumFractionDigits");
+            }
+        }
+        Ok(limits)
     }
 }
 
@@ -365,326 +481,249 @@ impl Default for NumberLocaleOptions {
 pub(super) enum NumberLocaleError {
     /// An option value ECMA-402 rejects (a RangeError in JavaScript).
     Range(String),
+    /// Options ECMA-402 does not combine (a TypeError).
+    Type(String),
     /// A locale or option the engine does not format (typed refusal).
     Unsupported(String),
 }
 
-struct LocaleSymbols {
-    group: char,
-    decimal: char,
-    /// Whether the percent layout (`26%`) is known for the locale.
-    english_layout: bool,
-    /// `12,34,567`: three digits, then pairs (en-IN).
-    indian_grouping: bool,
-    /// How the locale writes the currencies the engine formats, if its
-    /// currency layout (`-$1,234.50`) is known.
-    currencies: Option<CurrencySymbols>,
+/// The numbering systems of Node 26. The table holds the one each locale
+/// uses by itself and, as `ar-EG-u-nu-latn`, Western digits for the others.
+const NUMBERING_SYSTEMS: &str = "adlm ahom arab arabext bali beng bhks brah cakm cham \
+    deva diak fullwide gara gong gonm gujr gukh guru hanidec hmng hmnp java kali kawi khmr knda \
+    krai lana lanatham laoo latn lepc limb mathbold mathdbl mathmono mathsanb mathsans mlym modi \
+    mong mroo mtei mymr mymrepka mymrpao mymrshan mymrtlng nagm newa nkoo olck onao orya osma \
+    outlined rohg saur segment shrd sind sinh sora sund sunu takr talu tamldec telu thai tibt \
+    tirh tnsa tols vaii wara wcho";
+
+pub(super) fn known_numbering_system(name: &str) -> Option<&'static str> {
+    NUMBERING_SYSTEMS.split(' ').find(|known| *known == name)
 }
 
-/// The symbols CLDR (Node v22.2.0's ICU) gives USD, EUR, GBP and JPY in a
-/// locale group whose currency layout is `<sign><symbol><number>`.
-#[derive(Clone, Copy)]
-enum CurrencySymbols {
-    /// en, en-US, en-PH: `$ € £ ¥`.
-    UnitedStates,
-    /// en-GB and most English regions, zh, zh-CN, zh-SG, ko: `US$ € £ JP¥`.
-    International,
-    /// en-IN: `$ € £ JP¥`.
-    India,
-    /// ja: `$ € £ ￥`.
-    Japan,
-    /// zh-TW, zh-HK, zh-Hant: `US$ € £ ¥`.
-    TraditionalChinese,
+/// Four blocks with an empty line between them, written from Node 26.15.1:
+/// currencies without two decimal digits; layouts; compact names; locales.
+/// In patterns `#` is the number, `-` its sign, `%` the percent sign, `¤` the
+/// currency and `<…>` a compact name; the rest stands for itself.
+const DATA: &str = include_str!("number_locales.txt");
+
+/// Without a sign, with a minus and with a plus; `-` is either sign.
+type SignPatterns = [&'static str; 3];
+
+/// How a group of locales writes numbers.
+struct Layout {
+    numbering_system: &'static str,
+    zero: char,
+    /// The group and the decimal separator.
+    separators: (&'static str, &'static str),
+    currency_separators: (&'static str, &'static str),
+    /// Digits of the last group and of those before it (`12,34,567`).
+    group_sizes: (usize, usize),
+    percent_group_sizes: (usize, usize),
+    currency_group_sizes: (usize, usize),
+    accounting_group_sizes: (usize, usize),
+    /// How many digits have to precede the last group for it to be one.
+    minimum_grouping: usize,
+    nan: &'static str,
+    infinity: &'static str,
+    minus: &'static str,
+    percent_sign: &'static str,
+    /// A number with a minus.
+    negative: &'static str,
+    percent: SignPatterns,
+    currency: SignPatterns,
+    /// For currencies with a letter beside the number.
+    currency_letters: SignPatterns,
+    accounting: SignPatterns,
+    accounting_letters: SignPatterns,
+    range: &'static str,
+    approximately: &'static str,
+    exponent: &'static str,
+    exponent_minus: &'static str,
 }
 
-impl CurrencySymbols {
-    fn symbol(self, code: &str) -> Option<&'static str> {
-        use CurrencySymbols::{India, International, Japan, TraditionalChinese, UnitedStates};
-        Some(match (code, self) {
-            ("USD", UnitedStates | India | Japan) => "$",
-            ("USD", International | TraditionalChinese) => "US$",
-            ("EUR", _) => "€",
-            ("GBP", _) => "£",
-            ("JPY", UnitedStates | TraditionalChinese) => "¥",
-            ("JPY", International | India) => "JP¥",
-            ("JPY", Japan) => "￥",
-            _ => return None,
+impl Layout {
+    fn parse(line: &'static str) -> Self {
+        fn sizes(text: &str) -> (usize, usize) {
+            let mut digits = text.bytes().map(|digit| usize::from(digit - b'0'));
+            (digits.next().unwrap_or(3), digits.next().unwrap_or(3))
+        }
+        fn both(plain: &'static str, signed: &'static str) -> SignPatterns {
+            [plain, signed, signed]
+        }
+        let mut fields = line.split('\t');
+        let mut next = || fields.next().unwrap_or_default();
+        // In the order of the fields.
+        Self {
+            numbering_system: next(),
+            zero: next().chars().next().unwrap_or('0'),
+            separators: (next(), next()),
+            currency_separators: (next(), next()),
+            group_sizes: sizes(next()),
+            percent_group_sizes: sizes(next()),
+            currency_group_sizes: sizes(next()),
+            accounting_group_sizes: sizes(next()),
+            minimum_grouping: next().parse().unwrap_or(1),
+            nan: next(),
+            infinity: next(),
+            minus: next(),
+            percent_sign: next(),
+            negative: next(),
+            percent: both(next(), next()),
+            currency: both(next(), next()),
+            currency_letters: both(next(), next()),
+            accounting: [next(), next(), next()],
+            accounting_letters: [next(), next(), next()],
+            range: next(),
+            approximately: next(),
+            exponent: next(),
+            exponent_minus: next(),
+        }
+    }
+}
+
+/// `3,3,#<K>`: from the power of ten `from` on, numbers are written as
+/// multiples of the power `unit` in one of the patterns: the only one, or
+/// those of 1, of 1.0, of 1.5 and of others.
+struct CompactRow {
+    from: isize,
+    unit: isize,
+    patterns: Vec<&'static str>,
+}
+
+struct LocaleRow {
+    tag: &'static str,
+    /// Where to look for currencies that are not in the row.
+    parent: &'static str,
+    layout: usize,
+    /// The compact names, short and long, if the table has them.
+    compact: [Option<usize>; 2],
+    /// How compact prices are written: `p`, a compact number in the price
+    /// pattern; `m`, the same with the minus first; `A|B`, patterns of their
+    /// own, the second for letters, with the minus first; `-`, unknown.
+    price: &'static str,
+    /// `USD=$;…`, and the same for narrow symbols. `!` is unknown, and `^`
+    /// a currency written as in English.
+    symbols: [&'static str; 2],
+}
+
+struct Tables {
+    /// How many digits the currencies in the text have.
+    currency_digits: Vec<(u32, &'static str)>,
+    layouts: Vec<Layout>,
+    compact: Vec<Vec<CompactRow>>,
+    /// In the order of the tags.
+    locales: Vec<LocaleRow>,
+}
+
+fn tables() -> &'static Tables {
+    static TABLES: OnceLock<Tables> = OnceLock::new();
+    fn compact_row(text: &'static str) -> Option<CompactRow> {
+        let mut fields = text.splitn(3, ',');
+        Some(CompactRow {
+            from: fields.next()?.parse().ok()?,
+            unit: fields.next()?.parse().ok()?,
+            patterns: fields.next()?.split('|').collect(),
         })
     }
-}
-
-/// The language, script and region subtags of a BCP 47 tag (`zh-Hant-TW`),
-/// and whether it carries a Unicode `nu` (numbering system) keyword.
-fn locale_subtags(tag: &str) -> (String, Option<String>, Option<String>, bool) {
-    let mut subtags = tag.split(['-', '_']);
-    let language = subtags.next().unwrap_or_default().to_ascii_lowercase();
-    let (mut script, mut region) = (None, None);
-    let mut numbering = false;
-    let mut in_extension = false;
-    for subtag in subtags {
-        if subtag.len() == 1 {
-            in_extension = true;
-            continue;
-        }
-        if in_extension {
-            numbering |= subtag.eq_ignore_ascii_case("nu");
-        } else if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
-            script.get_or_insert_with(|| subtag.to_ascii_lowercase());
-        } else if (subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
-            || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
-        {
-            region.get_or_insert_with(|| subtag.to_ascii_uppercase());
-        }
+    fn locale_row(line: &'static str) -> Option<LocaleRow> {
+        let mut fields = line.split('\t');
+        Some(LocaleRow {
+            tag: fields.next()?,
+            parent: fields.next()?,
+            layout: fields.next()?.parse().ok()?,
+            compact: [fields.next()?.parse().ok(), fields.next()?.parse().ok()],
+            price: fields.next()?,
+            symbols: [fields.next()?, fields.next()?],
+        })
     }
-    (language, script, region, numbering)
-}
-
-/// The locales whose number symbols the engine knows, region by region:
-/// a region of a known language that writes numbers differently (en-CH
-/// `1’234’567.891`, en-DE and de-AT, de-CH) is refused rather than
-/// formatted as the language's default (bd-9vouw.462). Values are Node
-/// v22.2.0's (ICU).
-pub(super) const AVAILABLE_LOCALES: &[&str] = &[
-    "de",
-    "de-BE",
-    "de-DE",
-    "de-IT",
-    "de-LU",
-    "en",
-    "en-001",
-    "en-150",
-    "en-AU",
-    "en-CA",
-    "en-GB",
-    "en-HK",
-    "en-IE",
-    "en-IN",
-    "en-JM",
-    "en-KE",
-    "en-MY",
-    "en-NG",
-    "en-NZ",
-    "en-PH",
-    "en-PK",
-    "en-SG",
-    "en-US",
-    "en-ZA",
-    "ja",
-    "ja-JP",
-    "ko",
-    "ko-KP",
-    "ko-KR",
-    "zh",
-    "zh-CN",
-    "zh-HK",
-    "zh-Hans",
-    "zh-Hans-CN",
-    "zh-Hans-SG",
-    "zh-Hant",
-    "zh-Hant-HK",
-    "zh-Hant-TW",
-    "zh-SG",
-    "zh-TW",
-];
-
-fn locale_symbols(locale: Option<&str>) -> Result<LocaleSymbols, NumberLocaleError> {
-    let tag = locale.unwrap_or("en-US");
-    let (language, script, region, numbering) = locale_subtags(tag);
-    let unsupported = || {
-        NumberLocaleError::Unsupported(format!(
-            "locale {tag:?} (formatted: en and its regions US GB AU CA NZ IE SG HK PH NG KE \
-             ZA IN 150 MY PK JM 001; ja; zh; ko; de, de-DE, de-LU, de-BE, de-IT)"
-        ))
-    };
-    if numbering {
-        return Err(unsupported());
-    }
-    let english_like = |currencies| LocaleSymbols {
-        group: ',',
-        decimal: '.',
-        english_layout: true,
-        indian_grouping: false,
-        currencies,
-    };
-    use CurrencySymbols::{India, International, Japan, TraditionalChinese, UnitedStates};
-    match (language.as_str(), region.as_deref()) {
-        ("en", None | Some("US" | "PH")) => Ok(english_like(Some(UnitedStates))),
-        (
-            "en",
-            Some(
-                "GB" | "CA" | "NZ" | "IE" | "SG" | "HK" | "NG" | "KE" | "ZA" | "MY" | "PK" | "JM"
-                | "001",
-            ),
-        ) => Ok(english_like(Some(International))),
-        // en-AU writes `USD 1,234.50` and en-150 `1,234.50 US$`: numbers
-        // and percent as in English, currency refused.
-        ("en", Some("AU" | "150")) => Ok(english_like(None)),
-        ("en", Some("IN")) => Ok(LocaleSymbols {
-            indian_grouping: true,
-            ..english_like(Some(India))
-        }),
-        ("ja", None | Some("JP")) => Ok(english_like(Some(Japan))),
-        ("zh", Some("TW" | "HK")) => Ok(english_like(Some(TraditionalChinese))),
-        ("zh", None) if script.as_deref() == Some("hant") => {
-            Ok(english_like(Some(TraditionalChinese)))
+    TABLES.get_or_init(|| {
+        let mut blocks = DATA.split("\n\n").map(str::lines);
+        let mut lines = || blocks.next().into_iter().flatten();
+        Tables {
+            currency_digits: lines()
+                .filter_map(|line| {
+                    let (digits, codes) = line.split_once(' ')?;
+                    Some((digits.parse().ok()?, codes))
+                })
+                .collect(),
+            layouts: lines().map(Layout::parse).collect(),
+            compact: lines()
+                .map(|line| line.split(';').filter_map(compact_row).collect())
+                .collect(),
+            locales: lines().filter_map(locale_row).collect(),
         }
-        ("zh", None | Some("CN" | "SG")) => Ok(english_like(Some(International))),
-        ("ko", None | Some("KR" | "KP")) => Ok(english_like(Some(International))),
-        ("de", None | Some("DE" | "LU" | "BE" | "IT")) => Ok(LocaleSymbols {
-            group: '.',
-            decimal: ',',
-            english_layout: false,
-            indian_grouping: false,
-            currencies: None,
-        }),
-        _ => Err(unsupported()),
-    }
-}
-
-/// Fraction digits of the currencies the engine formats.
-fn currency_digits(code: &str) -> Option<u32> {
-    match code {
-        "USD" | "EUR" | "GBP" => Some(2),
-        "JPY" => Some(0),
-        _ => None,
-    }
-}
-
-/// The fraction digits `options` resolve to for `locale` (ECMA-402
-/// SetNumberFormatDigitOptions), after checking that the engine formats the
-/// locale, style and currency.
-pub(super) fn resolved_fraction_digits(
-    locale: Option<&str>,
-    options: &NumberLocaleOptions,
-) -> Result<(u32, u32), NumberLocaleError> {
-    let layout = layout_and_digits(locale, options)?;
-    Ok((layout.minimum, layout.maximum))
-}
-
-/// The locale's symbols, the style's prefix and suffix, and the resolved
-/// fraction digits.
-struct NumberLayout {
-    symbols: LocaleSymbols,
-    prefix: &'static str,
-    suffix: &'static str,
-    minimum: u32,
-    maximum: u32,
-}
-
-fn layout_and_digits(
-    locale: Option<&str>,
-    options: &NumberLocaleOptions,
-) -> Result<NumberLayout, NumberLocaleError> {
-    if !(1..=21).contains(&options.minimum_integer_digits) {
-        return Err(NumberLocaleError::Range(
-            "minimumIntegerDigits value is out of range".to_string(),
-        ));
-    }
-    if !ROUNDING_INCREMENTS.contains(&options.rounding_increment) {
-        return Err(NumberLocaleError::Range(
-            "roundingIncrement value is out of range".to_string(),
-        ));
-    }
-    if let Some((minimum, maximum)) = options.significant_digits {
-        if !(1..=21).contains(&minimum) || !(minimum..=21).contains(&maximum) {
-            return Err(NumberLocaleError::Range(
-                "significant digits value is out of range".to_string(),
-            ));
-        }
-        if options.rounding_increment != 1 {
-            return Err(NumberLocaleError::Unsupported(
-                "roundingIncrement cannot be combined with significant digits".to_string(),
-            ));
-        }
-    }
-    let symbols = locale_symbols(locale)?;
-    let unsupported_style = || {
-        NumberLocaleError::Unsupported(format!(
-            "style {:?} for locale {:?}",
-            options.style,
-            locale.unwrap_or("en-US")
-        ))
-    };
-    let (prefix, suffix, default_min, default_max) = match &options.style {
-        NumberLocaleStyle::Decimal => ("", "", 0, 3),
-        // The names are those of en. Other regions spell them differently.
-        NumberLocaleStyle::Unit(_)
-            if !matches!(symbols.currencies, Some(CurrencySymbols::UnitedStates)) =>
-        {
-            return Err(NumberLocaleError::Unsupported(format!(
-                "unit names for locale {:?} (known: en, en-US, en-PH)",
-                locale.unwrap_or("en-US")
-            )));
-        }
-        NumberLocaleStyle::Unit(_) => ("", "", 0, 3),
-        NumberLocaleStyle::Percent if !symbols.english_layout => {
-            return Err(unsupported_style());
-        }
-        NumberLocaleStyle::Percent => ("", "%", 0, 0),
-        NumberLocaleStyle::Currency(code) => {
-            let digits = currency_digits(code).ok_or_else(|| {
-                NumberLocaleError::Unsupported(format!(
-                    "currency {code:?} (formatted currencies: USD, EUR, GBP, JPY)"
-                ))
-            })?;
-            let symbol = symbols
-                .currencies
-                .and_then(|currencies| currencies.symbol(code))
-                .ok_or_else(unsupported_style)?;
-            (symbol, "", digits, digits)
-        }
-    };
-    if options.significant_digits.is_none() {
-        for digits in [
-            options.minimum_fraction_digits,
-            options.maximum_fraction_digits,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if digits > 100 {
-                return Err(NumberLocaleError::Range(format!(
-                    "fraction digits value is out of range: {digits}"
-                )));
-            }
-        }
-    }
-    let default_max = if options.rounding_increment == 1 {
-        default_max
-    } else {
-        default_min
-    };
-    let (minimum, maximum) = if options.significant_digits.is_some() {
-        (default_min, default_max)
-    } else {
-        match (
-            options.minimum_fraction_digits,
-            options.maximum_fraction_digits,
-        ) {
-            (Some(min), Some(max)) if min > max => {
-                return Err(NumberLocaleError::Range(format!(
-                    "maximumFractionDigits value is out of range: {max} < {min}"
-                )));
-            }
-            (Some(min), Some(max)) => (min, max),
-            (Some(min), None) => (min, default_max.max(min)),
-            (None, Some(max)) => (default_min.min(max), max),
-            (None, None) => (default_min, default_max),
-        }
-    };
-    if options.rounding_increment != 1 && minimum != maximum {
-        return Err(NumberLocaleError::Range(
-            "roundingIncrement requires equal minimumFractionDigits and maximumFractionDigits"
-                .to_string(),
-        ));
-    }
-    Ok(NumberLayout {
-        symbols,
-        prefix,
-        suffix,
-        minimum,
-        maximum,
     })
+}
+
+fn locale_row(tag: &str) -> Option<&'static LocaleRow> {
+    let locales = &tables().locales;
+    let at = locales.binary_search_by(|row| row.tag.cmp(tag)).ok()?;
+    locales.get(at)
+}
+
+/// Whether numbers are formatted for exactly this tag, which has no extension.
+pub(super) fn has_locale(tag: &str) -> bool {
+    !tag.contains("-u-") && locale_row(tag).is_some()
+}
+
+/// The numbering system in which the locale's numbers are written.
+pub(super) fn numbering_system(tag: &str) -> &'static str {
+    locale_row(tag).map_or("latn", |row| tables().layouts[row.layout].numbering_system)
+}
+
+fn currency_digits(code: &str) -> u32 {
+    tables()
+        .currency_digits
+        .iter()
+        .find(|(_, codes)| codes.split(' ').any(|other| other == code))
+        .map_or(2, |(digits, _)| *digits)
+}
+
+/// The currency as the locale writes it, or its nearest relative that says
+/// so, or the code.
+fn currency_symbol<'a>(tag: &str, code: &'a str, narrow: bool) -> &'a str {
+    let mut next = locale_row(tag);
+    while let Some(row) = next {
+        let mut symbols = row.symbols[usize::from(narrow)].split(';');
+        let symbol = symbols.find_map(|entry| entry.strip_prefix(code)?.strip_prefix('='));
+        if let Some(symbol) = symbol {
+            return symbol;
+        }
+        next = locale_row(row.parent);
+    }
+    code
+}
+
+/// What a formatted number consists of: type, text and, in ranges, source.
+pub(super) type NumberPart = (&'static str, String, Option<&'static str>);
+
+/// Takes the parts of a number as they are written.
+type Sink<'a> = &'a mut dyn FnMut(&'static str, &str);
+
+/// Text beside text is one part, which the numbers of a range share.
+fn push_part(
+    parts: &mut Vec<NumberPart>,
+    kind: &'static str,
+    text: &str,
+    source: Option<&'static str>,
+) {
+    match parts.last_mut() {
+        Some((last, before, from)) if kind == "literal" && *last == kind => {
+            before.push_str(text);
+            if *from != source {
+                *from = Some("shared");
+            }
+        }
+        _ => parts.push((kind, text.to_string(), source)),
+    }
+}
+
+/// Refuse a locale and options that cannot be formatted.
+pub(super) fn check_options(
+    locale: &str,
+    options: &NumberLocaleOptions,
+) -> Result<(), NumberLocaleError> {
+    Formatter::new(Some(locale), options).map(|_| ())
 }
 
 /// Format `value` as `Number.prototype.toLocaleString(locale, options)`.
@@ -693,302 +732,644 @@ pub(super) fn format_number_locale<'a>(
     locale: Option<&str>,
     options: &NumberLocaleOptions,
 ) -> Result<String, NumberLocaleError> {
-    let formatted = format_number(value.into(), locale, options)?;
-    let singular = formatted.is_one();
-    Ok(format!(
-        "{}{}{}{}{}",
-        formatted.sign,
-        formatted.prefix,
-        formatted.body,
-        formatted.suffix,
-        formatted
-            .unit
-            .map_or_else(String::new, |unit| unit.text(singular)),
-    ))
+    let formatter = Formatter::new(locale, options)?;
+    let mut text = String::new();
+    formatter.write(&formatter.round(value.into()), &mut |_, part| {
+        text.push_str(part);
+    });
+    Ok(text)
 }
 
-/// The same rounded number as `format_number_locale`, with ECMA-402
-/// PartitionNumberPattern types. Keep signs, currency and percent outside
-/// the numeric body so neither currency text nor special values can be
-/// mistaken for digits or separators.
+/// The same number with ECMA-402 PartitionNumberPattern types.
 pub(super) fn format_number_locale_parts<'a>(
     value: impl Into<NumberLocaleValue<'a>>,
     locale: Option<&str>,
     options: &NumberLocaleOptions,
-) -> Result<Vec<(&'static str, String)>, NumberLocaleError> {
-    Ok(number_parts(format_number(value.into(), locale, options)?))
-}
-
-fn unit_parts(text: &str) -> impl Iterator<Item = (&'static str, String)> {
-    let name = text.trim_start_matches(' ');
-    (name.len() < text.len())
-        .then(|| ("literal", " ".to_string()))
-        .into_iter()
-        .chain([("unit", name.to_string())])
-}
-
-fn number_parts(formatted: FormattedNumber) -> Vec<(&'static str, String)> {
+) -> Result<Vec<NumberPart>, NumberLocaleError> {
+    let formatter = Formatter::new(locale, options)?;
     let mut parts = Vec::new();
-    let unit = formatted.unit.map(|unit| unit.text(formatted.is_one()));
-    if !formatted.sign.is_empty() {
-        let kind = if formatted.sign == "-" {
-            "minusSign"
-        } else {
-            "plusSign"
-        };
-        parts.push((kind, formatted.sign.to_string()));
-    }
-    if !formatted.prefix.is_empty() {
-        parts.push(("currency", formatted.prefix.to_string()));
-    }
-    if let Some(kind) = formatted.special {
-        parts.push((kind, formatted.body));
-    } else {
-        let (integer, fraction) = formatted
-            .body
-            .split_once(formatted.decimal)
-            .map_or((formatted.body.as_str(), None), |(integer, fraction)| {
-                (integer, Some(fraction))
-            });
-        for (index, digits) in integer.split(formatted.group).enumerate() {
-            if index != 0 {
-                parts.push(("group", formatted.group.to_string()));
-            }
-            parts.push(("integer", digits.to_string()));
-        }
-        if let Some(fraction) = fraction {
-            parts.push(("decimal", formatted.decimal.to_string()));
-            parts.push(("fraction", fraction.to_string()));
-        }
-    }
-    if !formatted.suffix.is_empty() {
-        parts.push(("percentSign", formatted.suffix.to_string()));
-    }
-    parts.extend(unit.iter().flat_map(|text| unit_parts(text)));
-    parts
+    formatter.write(&formatter.round(value.into()), &mut |kind, text| {
+        push_part(&mut parts, kind, text, None);
+    });
+    Ok(parts)
 }
 
-type RangePart = (&'static str, String, &'static str);
-
-/// ECMA-402 PartitionNumberRangePattern for the same provider layouts
-/// used by format(). Preserve endpoint order even for decreasing ranges.
+/// ECMA-402 PartitionNumberRangePattern. Preserve endpoint order even for
+/// decreasing ranges.
 pub(super) fn format_range_parts(
     start: NumberLocaleValue<'_>,
     end: NumberLocaleValue<'_>,
     locale: &str,
     options: &NumberLocaleOptions,
-) -> Result<Vec<RangePart>, NumberLocaleError> {
-    let mut first = format_number(start, Some(locale), options)?;
-    let mut last = format_number(end, Some(locale), options)?;
-    // CLDR 46 range and approximation symbols (Node 22.13.1, ICU 76.1).
-    let (separator, approximate) = match locale.split('-').next() {
-        Some("de") => ("–", "≈"),
-        Some("ja") => ("～", "約"),
-        Some("ko") => ("~", "~"),
-        Some("zh") => ("-", "~"),
-        _ => ("–", "~"),
+) -> Result<Vec<NumberPart>, NumberLocaleError> {
+    let formatter = Formatter::new(Some(locale), options)?;
+    let (first, last) = (formatter.round(start), formatter.round(end));
+    let mut parts = Vec::new();
+    let mut from = |source: &'static str, write: &dyn Fn(Sink<'_>)| {
+        write(&mut |kind, text| push_part(&mut parts, kind, text, Some(source)));
     };
-    let mut result = Vec::new();
     // Hidden signs must not collapse opposite nonzero endpoints. Two
     // exact zeroes collapse only if their displayed signs agree.
     let (start_negative, start_zero) = start.sign_and_zero();
     let (end_negative, end_zero) = end.sign_and_zero();
-    if first.sign == last.sign
-        && first.body == last.body
-        && (start_negative == end_negative || (start_zero && end_zero))
-    {
-        result.push(("approximatelySign", approximate.to_owned(), "shared"));
-        result.extend(
-            number_parts(first)
-                .into_iter()
-                .map(|(k, v)| (k, v, "shared")),
-        );
-        return Ok(result);
+    if first == last && (start_negative == end_negative || (start_zero && end_zero)) {
+        let around = formatter.around(&first, true);
+        from("shared", &|sink| {
+            formatter.write_between(&around, &first, sink);
+            formatter.write_unit(first.is_one(), sink);
+        });
+        return Ok(parts);
     }
-
-    // The two numbers share a unit. In English a range is never singular.
-    last.unit = None;
-    let shared_unit = first.unit.take().map(|unit| unit.text(false));
-    // A multi-character unit modifier (e.g. US$ or -$) is shared if
-    // both endpoints have it. A single currency or percent sign repeats.
-    let unit = !first.prefix.is_empty() || !first.suffix.is_empty();
-    let collapse = unit
-        && first.sign == last.sign
-        && (!first.sign.is_empty() || first.prefix.chars().count() > 1);
-    let spaced = !collapse && (unit || !first.sign.is_empty());
-    let mut left = number_parts(first);
-    let mut right = number_parts(last);
-    let mut suffix = None;
-    if collapse {
-        let prefix = left
-            .iter()
-            .take_while(|(kind, _)| matches!(*kind, "plusSign" | "minusSign" | "currency"))
-            .count();
-        result.extend(left.drain(..prefix).map(|(k, v)| (k, v, "shared")));
-        right.drain(..prefix);
-        if left.last().is_some_and(|(kind, _)| *kind == "percentSign") {
-            suffix = left.pop();
-            right.pop();
-        }
+    let (around_first, around_last) = (
+        formatter.around(&first, false),
+        formatter.around(&last, false),
+    );
+    let mut width = 0;
+    for text in [&around_first.0, &around_first.1] {
+        formatter.write_text(text, first.sign, &mut |_, text| {
+            width += text.chars().count();
+        });
     }
-    result.extend(left.into_iter().map(|(k, v)| (k, v, "startRange")));
-    result.push((
-        "literal",
-        if spaced {
-            format!(" {separator} ")
+    // What is around both numbers is written once if it is longer than a
+    // character: `-$3 – 2`, but `$3 – $2`.
+    let once = width > 1 && first.sign == last.sign && around_first == around_last;
+    let spaced = first.exponent.is_some() || (width > 0 && !once);
+    let range = formatter.layout.range;
+    let separator = [
+        if spaced && !range.starts_with(' ') {
+            " "
         } else {
-            separator.to_owned()
+            ""
         },
-        "shared",
-    ));
-    result.extend(right.into_iter().map(|(k, v)| (k, v, "endRange")));
-    if let Some((kind, text)) = suffix {
-        result.push((kind, text, "shared"));
-    }
-    if let Some(text) = &shared_unit {
-        result.extend(unit_parts(text).map(|(kind, text)| (kind, text, "shared")));
-    }
-    Ok(result)
-}
-
-/// Preserve a direct string assembly path for `format` while sharing every
-/// rounding, grouping and sign decision with `formatToParts`.
-struct FormattedNumber {
-    sign: &'static str,
-    prefix: &'static str,
-    body: String,
-    suffix: &'static str,
-    group: char,
-    decimal: char,
-    special: Option<&'static str>,
-    unit: Option<Unit>,
-}
-
-impl FormattedNumber {
-    /// Whether the digits shown are those of one. `1.0` is a plural.
-    fn is_one(&self) -> bool {
-        self.body.trim_start_matches('0') == "1"
-    }
-}
-
-fn format_number(
-    value: NumberLocaleValue<'_>,
-    locale: Option<&str>,
-    options: &NumberLocaleOptions,
-) -> Result<FormattedNumber, NumberLocaleError> {
-    let NumberLayout {
-        symbols,
-        prefix,
-        suffix,
-        minimum,
-        maximum,
-    } = layout_and_digits(locale, options)?;
-    let (negative, magnitude, special) = match value {
-        NumberLocaleValue::Number(number) => (
-            number.is_sign_negative() && !number.is_nan(),
-            std::borrow::Cow::Owned(number.abs().to_string()),
-            if number.is_nan() {
-                Some("nan")
-            } else if number.is_infinite() {
-                Some("infinity")
-            } else {
-                None
-            },
-        ),
-        NumberLocaleValue::Decimal(text) => (
-            text.starts_with('-'),
-            std::borrow::Cow::Borrowed(text.strip_prefix('-').unwrap_or(text)),
-            None,
-        ),
-        NumberLocaleValue::BigInt(digits) => {
-            let magnitude = digits.strip_prefix('-').unwrap_or(digits);
-            debug_assert!(
-                !magnitude.is_empty() && magnitude.bytes().all(|byte| byte.is_ascii_digit())
-            );
-            (
-                digits.starts_with('-') && magnitude.bytes().any(|byte| byte != b'0'),
-                std::borrow::Cow::Borrowed(magnitude),
-                None,
-            )
-        }
-    };
-    let mut rounded_zero = false;
-    let body = if special == Some("nan") {
-        "NaN".to_string()
-    } else if special == Some("infinity") {
-        "∞".to_string()
-    } else {
-        let shift = if options.style == NumberLocaleStyle::Percent {
-            2
+        range,
+        if spaced && !range.ends_with(' ') {
+            " "
         } else {
-            0
+            ""
+        },
+    ]
+    .concat();
+    if once {
+        from("shared", &|sink| {
+            formatter.write_text(&around_first.0, first.sign, sink);
+        });
+        from("startRange", &|sink| formatter.write_digits(&first, sink));
+        from("shared", &|sink| sink("literal", &separator));
+        from("endRange", &|sink| formatter.write_digits(&last, sink));
+        from("shared", &|sink| {
+            formatter.write_text(&around_first.1, first.sign, sink);
+        });
+    } else {
+        from("startRange", &|sink| {
+            formatter.write_between(&around_first, &first, sink);
+        });
+        from("shared", &|sink| sink("literal", &separator));
+        from("endRange", &|sink| {
+            formatter.write_between(&around_last, &last, sink);
+        });
+    }
+    // The two numbers share a unit. In English a range is never singular.
+    from("shared", &|sink| formatter.write_unit(false, sink));
+    Ok(parts)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sign {
+    None = 0,
+    Minus = 1,
+    Plus = 2,
+}
+
+/// A number with the digits to show.
+#[derive(PartialEq, Eq)]
+struct Rounded {
+    sign: Sign,
+    integer: String,
+    fraction: String,
+    /// NaN and infinity: the type and the text.
+    special: Option<(&'static str, &'static str)>,
+    /// The power of ten after the digits, in scientific notations.
+    exponent: Option<isize>,
+    /// Whether the digits count something larger than ones.
+    scaled: bool,
+    /// The number in its compact pattern; `#` if it has no name.
+    pattern: &'static str,
+}
+
+impl Rounded {
+    /// Whether one of a unit is shown. `1.0` is a plural, as is `1K`.
+    fn is_one(&self) -> bool {
+        self.integer.trim_start_matches('0') == "1" && self.fraction.is_empty() && !self.scaled
+    }
+}
+
+/// A locale and options, ready for numbers.
+struct Formatter<'a> {
+    options: &'a NumberLocaleOptions,
+    limits: DigitLimits,
+    layout: &'static Layout,
+    compact: &'static [CompactRow],
+    separators: (&'static str, &'static str),
+    group_sizes: (usize, usize),
+    /// How many digits have to precede the last group.
+    minimum_grouping: usize,
+    currency: &'a str,
+    patterns: SignPatterns,
+    /// For NaN and infinity, which have no digit beside the currency.
+    special_patterns: SignPatterns,
+    /// The pattern of a price with a compact name if the minus precedes all.
+    compact_price: Option<&'static str>,
+}
+
+/// Whether the currency has a letter where the number is.
+fn letter_beside(pattern: &str, currency: &str) -> bool {
+    let beside = if pattern.find('¤') < pattern.find('#') {
+        currency.chars().next_back()
+    } else {
+        currency.chars().next()
+    };
+    beside.is_some_and(|c| c.is_alphanumeric() || c == '.')
+}
+
+impl<'a> Formatter<'a> {
+    fn new(
+        locale: Option<&str>,
+        options: &'a NumberLocaleOptions,
+    ) -> Result<Self, NumberLocaleError> {
+        let limits = options.digit_limits()?;
+        let tag = locale.unwrap_or("en-US");
+        let refused =
+            |what: &str| NumberLocaleError::Unsupported(format!("{what} for locale {tag:?}"));
+        let own = tag.split("-u-").next().unwrap_or(tag);
+        let row = match options.numbering_system {
+            None => locale_row(tag),
+            Some(system) if system == numbering_system(own) => locale_row(own),
+            Some(system) => locale_row(&format!("{own}-u-nu-{system}")),
         };
-        let (mut integer, mut fraction) = match options.significant_digits {
-            Some((minimum_significant, maximum_significant)) => round_significant(
-                &magnitude,
-                shift,
-                minimum_significant,
-                maximum_significant,
-                options.rounding_mode,
-                negative,
+        let mut row = row.ok_or_else(|| {
+            refused(match options.numbering_system {
+                Some(_) => "numbers in another numbering system",
+                None => "numbers",
+            })
+        })?;
+        // The rows of currencies and units.
+        let tag = row.tag;
+        let mut currency = "";
+        match &options.style {
+            NumberLocaleStyle::Decimal | NumberLocaleStyle::Percent => {}
+            // Other regions of English spell some units differently.
+            NumberLocaleStyle::Unit(_) if matches!(own, "en" | "en-US" | "en-PH") => {}
+            NumberLocaleStyle::Unit(_) => {
+                return Err(refused("unit names (known: en, en-US, en-PH)"));
+            }
+            NumberLocaleStyle::Currency(code) => {
+                let usual = currency_symbol(tag, code, false);
+                currency = match options.currency_display {
+                    CurrencyDisplay::Symbol => usual,
+                    CurrencyDisplay::NarrowSymbol => currency_symbol(tag, code, true),
+                    CurrencyDisplay::Code => code,
+                    CurrencyDisplay::Name => return Err(refused("currency names")),
+                };
+                if usual == "!" || currency == "!" {
+                    return Err(refused(&format!("currency {code}")));
+                }
+                currency = currency.trim_start_matches('^');
+                if usual.starts_with('^') {
+                    row = locale_row("en").unwrap_or(row);
+                }
+            }
+        }
+        let Tables {
+            layouts, compact, ..
+        } = tables();
+        let layout = &layouts[row.layout];
+        let is_currency = matches!(options.style, NumberLocaleStyle::Currency(_));
+        let is_percent = options.style == NumberLocaleStyle::Percent;
+        let mut names: &'static [CompactRow] = &[];
+        let mut compact_price = None;
+        if options.notation == Notation::Compact {
+            let known = row.compact[usize::from(options.long_compact && !is_currency)];
+            let Some(known) = known.filter(|_| !is_percent && !(is_currency && row.price == "-"))
+            else {
+                return Err(refused(if is_currency {
+                    "compact prices"
+                } else if is_percent {
+                    "compact percentages"
+                } else {
+                    "compact numbers of this length"
+                }));
+            };
+            names = &compact[known];
+        }
+        let (patterns, special_patterns) = if is_currency {
+            let (symbols, letters) = if options.accounting {
+                (layout.accounting, layout.accounting_letters)
+            } else {
+                (layout.currency, layout.currency_letters)
+            };
+            let used = if letter_beside(symbols[0], currency) {
+                letters
+            } else {
+                symbols
+            };
+            if options.notation == Notation::Compact {
+                compact_price = match row.price.split_once('|') {
+                    Some((own, letters)) if letter_beside(own, currency) => Some(letters),
+                    Some((own, _)) => Some(own),
+                    None => (row.price == "m").then_some(used[0]),
+                };
+            }
+            (used, symbols)
+        } else if is_percent {
+            (layout.percent, layout.percent)
+        } else {
+            let numbers = ["#", layout.negative, layout.negative];
+            (numbers, numbers)
+        };
+        Ok(Self {
+            options,
+            limits,
+            layout,
+            compact: names,
+            separators: if is_currency {
+                layout.currency_separators
+            } else {
+                layout.separators
+            },
+            group_sizes: if is_percent {
+                layout.percent_group_sizes
+            } else if !is_currency {
+                layout.group_sizes
+            } else if options.accounting {
+                layout.accounting_group_sizes
+            } else {
+                layout.currency_group_sizes
+            },
+            minimum_grouping: match options.use_grouping {
+                Grouping::Auto => layout.minimum_grouping,
+                Grouping::Always => 1,
+                Grouping::Min2 => layout.minimum_grouping.max(2),
+                Grouping::Never => usize::MAX,
+            },
+            currency,
+            patterns,
+            special_patterns,
+            compact_price,
+        })
+    }
+
+    fn compact_row(&self, magnitude: isize) -> Option<&'static CompactRow> {
+        self.compact.iter().rfind(|row| row.from <= magnitude)
+    }
+
+    /// The power of ten that a number of this magnitude is written in.
+    fn unit(&self, magnitude: isize) -> isize {
+        match self.options.notation {
+            Notation::Standard => 0,
+            Notation::Scientific => magnitude,
+            Notation::Engineering => magnitude - magnitude.rem_euclid(3),
+            Notation::Compact => self.compact_row(magnitude).map_or(0, |row| row.unit),
+        }
+    }
+
+    fn round(&self, value: NumberLocaleValue<'_>) -> Rounded {
+        let (negative, magnitude) = match value {
+            NumberLocaleValue::Number(number) => (
+                number.is_sign_negative() && !number.is_nan(),
+                Cow::Owned(number.abs().to_string()),
             ),
-            None => round_fixed(
-                &magnitude,
+            NumberLocaleValue::Decimal(text) => (
+                text.starts_with('-'),
+                Cow::Borrowed(text.strip_prefix('-').unwrap_or(text)),
+            ),
+            NumberLocaleValue::BigInt(digits) => {
+                let magnitude = digits.strip_prefix('-').unwrap_or(digits);
+                debug_assert!(
+                    !magnitude.is_empty() && magnitude.bytes().all(|byte| byte.is_ascii_digit())
+                );
+                (
+                    digits.starts_with('-') && magnitude.bytes().any(|byte| byte != b'0'),
+                    Cow::Borrowed(magnitude),
+                )
+            }
+        };
+        let mut rounded = Rounded {
+            sign: Sign::None,
+            integer: String::new(),
+            fraction: String::new(),
+            special: None,
+            exponent: None,
+            scaled: false,
+            pattern: "#",
+        };
+        let (mut zero, mut nan) = (false, false);
+        if let NumberLocaleValue::Number(number) = value
+            && !number.is_finite()
+        {
+            nan = number.is_nan();
+            rounded.special = Some(if nan {
+                ("nan", self.layout.nan)
+            } else {
+                ("infinity", self.layout.infinity)
+            });
+        } else {
+            let hundredfold = if self.options.style == NumberLocaleStyle::Percent {
+                2
+            } else {
+                0
+            };
+            let mut unit = 0;
+            let first = leading_digit(&magnitude).map(|first| first + hundredfold as isize);
+            let (mut integer, mut fraction) = match first {
+                Some(first) if self.options.notation != Notation::Standard => {
+                    unit = self.unit(first);
+                    let text = scaled(&magnitude, hundredfold as isize - unit);
+                    let digits = self.limit_digits(&text, 0, negative);
+                    // 999,999 is rounded to 1000K, and then to 1M.
+                    let text = format!("{}.{}", digits.0, digits.1);
+                    let next = self.unit(first + 1);
+                    if next != unit
+                        && leading_digit(&text).is_some_and(|carried| carried != first - unit)
+                    {
+                        let text = scaled(&text, unit - next);
+                        unit = next;
+                        self.limit_digits(&text, 0, negative)
+                    } else {
+                        digits
+                    }
+                }
+                _ => self.limit_digits(&magnitude, hundredfold, negative),
+            };
+            zero = integer.bytes().chain(fraction.bytes()).all(|b| b == b'0');
+            if self.options.strip_trailing_zeros_if_integer && fraction.bytes().all(|b| b == b'0') {
+                fraction.clear();
+            }
+            if !zero {
+                let magnitude = leading_digit(&format!("{integer}.{fraction}")).unwrap_or(0);
+                let form = if integer != "1" {
+                    3
+                } else if fraction.is_empty() {
+                    0
+                } else if fraction.bytes().all(|b| b == b'0') {
+                    1
+                } else {
+                    2
+                };
+                rounded.pattern = self
+                    .compact_row(magnitude + unit)
+                    .and_then(|row| row.patterns.get(form).or(row.patterns.last()))
+                    .copied()
+                    .unwrap_or("#");
+            }
+            if matches!(
+                self.options.notation,
+                Notation::Scientific | Notation::Engineering
+            ) {
+                rounded.exponent = Some(unit);
+            }
+            rounded.scaled = unit != 0;
+            let width = self.options.minimum_integer_digits as usize;
+            if integer.len() < width {
+                integer.insert_str(0, &"0".repeat(width - integer.len()));
+            }
+            rounded.integer = integer;
+            rounded.fraction = fraction;
+        }
+        rounded.sign = match self.options.sign_display {
+            SignDisplay::Never => Sign::None,
+            SignDisplay::ExceptZero | SignDisplay::Negative if zero => Sign::None,
+            _ if negative => Sign::Minus,
+            SignDisplay::Always => Sign::Plus,
+            SignDisplay::ExceptZero if !nan => Sign::Plus,
+            _ => Sign::None,
+        };
+        rounded
+    }
+
+    /// The integer and fraction digits of `magnitude` times 10^`shift` that
+    /// the limits leave.
+    fn limit_digits(&self, magnitude: &str, shift: usize, negative: bool) -> (String, String) {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let fixed = |(minimum, maximum)| {
+            round_fixed(
+                magnitude,
                 shift,
                 minimum,
                 maximum,
-                options.rounding_increment,
-                options.rounding_mode,
+                self.options.rounding_increment,
+                self.options.rounding_mode,
                 negative,
-            ),
+            )
         };
-        rounded_zero = integer.bytes().chain(fraction.bytes()).all(|b| b == b'0');
-        if options.strip_trailing_zeros_if_integer && fraction.bytes().all(|b| b == b'0') {
-            fraction.clear();
-        }
-        if integer.len() < options.minimum_integer_digits as usize {
-            integer = format!(
-                "{}{integer}",
-                "0".repeat(options.minimum_integer_digits as usize - integer.len())
-            );
-        }
-        let integer = if !options.use_grouping {
-            integer
-        } else if symbols.indian_grouping {
-            group_digits_indian(&integer, symbols.group)
-        } else {
-            group_digits(&integer, symbols.group)
+        let precise = |(minimum, maximum)| {
+            round_significant(
+                magnitude,
+                shift,
+                minimum,
+                maximum,
+                self.options.rounding_mode,
+                negative,
+            )
         };
-        if fraction.is_empty() {
-            integer
-        } else {
-            format!("{integer}{}{fraction}", symbols.decimal)
+        let (fraction, significant) = match (self.limits.fraction, self.limits.significant) {
+            (Some(fraction), Some(significant)) => (fraction, significant),
+            (fraction, None) => return fixed(fraction.unwrap_or((0, 3))),
+            (None, Some(significant)) => return precise(significant),
+        };
+        // Which limit rounds at the smaller place, that is, less?
+        let more = self.limits.priority == RoundingPriority::MorePrecision;
+        let first = leading_digit(magnitude).map_or(0, |first| first + shift as isize);
+        let place = first - significant.1 as isize + 1;
+        match place.cmp(&-(fraction.1 as isize)) {
+            Less if more => precise(significant),
+            Greater if !more => precise(significant),
+            Less | Greater => fixed(fraction),
+            Equal => {
+                // Both round alike. If that made a digit more, the limit of
+                // significant digits would have rounded at a larger place.
+                let digits = fixed(fraction);
+                let text = format!("{}.{}", digits.0, digits.1);
+                let carried = leading_digit(&text).unwrap_or(0) != first;
+                if carried == more {
+                    digits
+                } else {
+                    precise(significant)
+                }
+            }
         }
-    };
-    let sign = match options.sign_display {
-        SignDisplay::Auto if negative => "-",
-        SignDisplay::Auto | SignDisplay::Never => "",
-        SignDisplay::Always if negative => "-",
-        SignDisplay::Always => "+",
-        SignDisplay::ExceptZero if special == Some("nan") || rounded_zero => "",
-        SignDisplay::ExceptZero if negative => "-",
-        SignDisplay::ExceptZero => "+",
-        SignDisplay::Negative if negative && !rounded_zero => "-",
-        SignDisplay::Negative => "",
-    };
-    Ok(FormattedNumber {
-        sign,
-        prefix,
-        body,
-        suffix,
-        group: symbols.group,
-        decimal: symbols.decimal,
-        special,
-        unit: match options.style {
-            NumberLocaleStyle::Unit(unit) => Some(unit),
-            _ => None,
-        },
+    }
+
+    /// The patterns before and after the digits, with `~` for "about".
+    fn around(&self, number: &Rounded, about: bool) -> (String, String) {
+        let patterns = if number.special.is_some() {
+            self.special_patterns
+        } else {
+            self.patterns
+        };
+        // The sign with its direction marks; `~` stands before it.
+        let sign = self.layout.negative.trim_end_matches('#');
+        let shown = match (about, number.sign) {
+            (false, Sign::None) => String::new(),
+            (false, _) => sign.to_string(),
+            (true, Sign::None) => "~".to_string(),
+            (true, _) => format!("~{sign}"),
+        };
+        let pattern = match (self.compact_price, number.sign) {
+            (Some(price), _) if number.pattern != "#" => format!("{shown}{price}"),
+            // Without a sign, "about" stands where a plus would.
+            (_, Sign::None) if about => patterns[Sign::Plus as usize].replace(sign, &shown),
+            (_, at) => patterns[at as usize].replace(sign, &shown),
+        };
+        let pattern = pattern.replace('#', number.pattern);
+        match pattern.split_once('#') {
+            Some((before, after)) => (before.to_string(), after.to_string()),
+            None => (pattern, String::new()),
+        }
+    }
+
+    fn write(&self, number: &Rounded, sink: Sink<'_>) {
+        self.write_between(&self.around(number, false), number, sink);
+        self.write_unit(number.is_one(), sink);
+    }
+
+    fn write_between(&self, around: &(String, String), number: &Rounded, sink: Sink<'_>) {
+        self.write_text(&around.0, number.sign, sink);
+        self.write_digits(number, sink);
+        self.write_text(&around.1, number.sign, sink);
+    }
+
+    /// A part of a pattern without the number.
+    fn write_text(&self, text: &str, sign: Sign, sink: Sink<'_>) {
+        let mut rest = text;
+        while let Some(symbol) = rest.chars().next() {
+            let literal = rest.find(['-', '~', '%', '¤', '<']).unwrap_or(rest.len());
+            if literal > 0 {
+                sink("literal", &rest[..literal]);
+                rest = &rest[literal..];
+                continue;
+            }
+            rest = &rest[symbol.len_utf8()..];
+            match symbol {
+                '-' if sign == Sign::Plus => sink("plusSign", "+"),
+                '-' => sink("minusSign", self.layout.minus),
+                '~' => sink("approximatelySign", self.layout.approximately),
+                '%' => sink("percentSign", self.layout.percent_sign),
+                '¤' => {
+                    let name = self.currency.trim_end_matches(['\u{200e}', '\u{200f}']);
+                    sink("currency", name);
+                    if name.len() < self.currency.len() {
+                        sink("literal", &self.currency[name.len()..]);
+                    }
+                }
+                _ => {
+                    let (name, after) = rest.split_once('>').unwrap_or((rest, ""));
+                    sink("compact", name);
+                    rest = after;
+                }
+            }
+        }
+    }
+
+    fn write_digits(&self, number: &Rounded, sink: Sink<'_>) {
+        if let Some((kind, text)) = number.special {
+            return sink(kind, text);
+        }
+        // French "mille" is a thousand without a digit.
+        if !number.pattern.contains('#') {
+            return;
+        }
+        let (group, decimal) = self.separators;
+        let (last, others) = self.group_sizes;
+        let integer = number.integer.as_str();
+        let mut start = 0;
+        let grouped = integer.len().saturating_sub(last);
+        if grouped >= self.minimum_grouping {
+            while start < grouped {
+                let size = match (grouped - start) % others {
+                    0 => others,
+                    fewer => fewer,
+                };
+                self.write_run("integer", &integer[start..start + size], sink);
+                sink("group", group);
+                start += size;
+            }
+        }
+        self.write_run("integer", &integer[start..], sink);
+        if !number.fraction.is_empty() {
+            sink("decimal", decimal);
+            self.write_run("fraction", &number.fraction, sink);
+        }
+        if let Some(exponent) = number.exponent {
+            sink("exponentSeparator", self.layout.exponent);
+            if exponent < 0 {
+                let minus = self.layout.exponent_minus;
+                let (before, after) = minus.split_once('-').unwrap_or((minus, ""));
+                for (kind, text) in [
+                    ("literal", before),
+                    ("exponentMinusSign", self.layout.minus),
+                    ("literal", after),
+                ] {
+                    if !text.is_empty() {
+                        sink(kind, text);
+                    }
+                }
+            }
+            let digits = exponent.unsigned_abs().to_string();
+            self.write_run("exponentInteger", &digits, sink);
+        }
+    }
+
+    /// Digits of one kind, as the numbering system writes them.
+    fn write_run(&self, kind: &'static str, digits: &str, sink: Sink<'_>) {
+        let zero = self.layout.zero;
+        if zero == '0' {
+            return sink(kind, digits);
+        }
+        let digits: String = digits
+            .bytes()
+            .filter_map(|digit| char::from_u32(zero as u32 + u32::from(digit - b'0')))
+            .collect();
+        sink(kind, &digits);
+    }
+
+    fn write_unit(&self, singular: bool, sink: Sink<'_>) {
+        if let NumberLocaleStyle::Unit(unit) = &self.options.style {
+            let text = unit.text(singular);
+            let name = text.trim_start_matches(' ');
+            if name.len() < text.len() {
+                sink("literal", " ");
+            }
+            sink("unit", name);
+        }
+    }
+}
+
+/// The power of ten of the first digit of decimal text that is not a zero.
+fn leading_digit(text: &str) -> Option<isize> {
+    let point = text.find('.').unwrap_or(text.len()) as isize;
+    let first = text.find(|digit: char| matches!(digit, '1'..='9'))? as isize;
+    Some(if first < point {
+        point - 1 - first
+    } else {
+        point - first
     })
+}
+
+/// Decimal text times 10^`power`.
+fn scaled(text: &str, power: isize) -> String {
+    let (integer, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let mut digits = [integer, fraction].concat();
+    let point = integer.len() as isize + power;
+    if point <= 0 {
+        return format!("0.{}{digits}", "0".repeat(point.unsigned_abs()));
+    }
+    let point = point.unsigned_abs();
+    if digits.len() <= point {
+        digits.push_str(&"0".repeat(point - digits.len()));
+    } else {
+        digits.insert(point, '.');
+    }
+    digits
 }
 
 /// The integer and fraction digits of `magnitude` times 10^`shift`, rounded
@@ -1177,37 +1558,6 @@ fn round_decimal_digits(
     }
 }
 
-/// `1234567` → `1,234,567` with `separator`.
-fn group_digits(integer: &str, separator: char) -> String {
-    let mut out = String::with_capacity(integer.len() + integer.len() / 3);
-    for (index, digit) in integer.chars().enumerate() {
-        if index > 0 && (integer.len() - index).is_multiple_of(3) {
-            out.push(separator);
-        }
-        out.push(digit);
-    }
-    out
-}
-
-/// `1234567` → `12,34,567`: the last three digits, then groups of two
-/// (Indian grouping, en-IN).
-fn group_digits_indian(integer: &str, separator: char) -> String {
-    if integer.len() <= 3 {
-        return integer.to_string();
-    }
-    let (head, tail) = integer.split_at(integer.len() - 3);
-    let mut out = String::with_capacity(integer.len() + integer.len() / 2);
-    for (index, digit) in head.chars().enumerate() {
-        if index > 0 && (head.len() - index).is_multiple_of(2) {
-            out.push(separator);
-        }
-        out.push(digit);
-    }
-    out.push(separator);
-    out.push_str(tail);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,7 +1633,7 @@ mod tests {
                 NumberLocaleValue::BigInt(&digits),
                 None,
                 &NumberLocaleOptions {
-                    use_grouping: false,
+                    use_grouping: Grouping::Never,
                     ..NumberLocaleOptions::default()
                 },
             )
@@ -1306,7 +1656,7 @@ mod tests {
         assert_eq!(
             parts
                 .iter()
-                .map(|(kind, value)| format!("{kind}={value}"))
+                .map(|(kind, value, _)| format!("{kind}={value}"))
                 .collect::<Vec<_>>()
                 .join("|"),
             "minusSign=-|currency=$|integer=9|group=,|integer=007|group=,|integer=199|group=,|integer=254|group=,|integer=740|group=,|integer=993|decimal=.|fraction=00"
@@ -1314,21 +1664,65 @@ mod tests {
     }
 
     #[test]
-    fn available_locales_have_real_default_number_data() {
-        for locale in AVAILABLE_LOCALES {
-            assert!(
-                format_number_locale(1234.5, Some(locale), &NumberLocaleOptions::default()).is_ok(),
-                "advertised locale {locale} must have formatter data"
-            );
+    fn every_row_of_the_table_is_read_and_leads_somewhere() {
+        let blocks: Vec<&str> = DATA.split("\n\n").collect();
+        let lines: Vec<usize> = blocks.iter().map(|block| block.lines().count()).collect();
+        let tables = tables();
+        assert_eq!(
+            lines,
+            [
+                tables.currency_digits.len(),
+                tables.layouts.len(),
+                tables.compact.len(),
+                tables.locales.len()
+            ]
+        );
+        for (layout, line) in tables.layouts.iter().zip(blocks[1].lines()) {
+            assert_eq!(line.split('\t').count(), 32, "{line}");
+            assert!(known_numbering_system(layout.numbering_system).is_some());
+            assert!(layout.negative.ends_with("-#") || layout.negative.contains('-'));
+            for (_, before) in [
+                layout.group_sizes,
+                layout.percent_group_sizes,
+                layout.currency_group_sizes,
+                layout.accounting_group_sizes,
+            ] {
+                assert!(before > 0, "{line}");
+            }
+            for patterns in [
+                layout.currency,
+                layout.currency_letters,
+                layout.accounting,
+                layout.accounting_letters,
+            ] {
+                for pattern in patterns {
+                    assert!(pattern.contains('#') && pattern.contains('¤'), "{line}");
+                }
+            }
         }
-        for locale in ["en-CH", "de-CH", "fr", "en-u-nu-arab"] {
-            assert!(!AVAILABLE_LOCALES.contains(&locale));
-            assert!(
-                format_number_locale(1234.5, Some(locale), &NumberLocaleOptions::default())
-                    .is_err(),
-                "raw provider refusal for {locale} must remain intact"
-            );
+        for (rows, line) in tables.compact.iter().zip(blocks[2].lines()) {
+            assert_eq!(rows.len(), line.split(';').count(), "{line}");
+            assert!(rows.is_sorted_by(|a, b| a.from < b.from), "{line}");
+            assert!(rows.iter().all(|row| matches!(row.patterns.len(), 1 | 4)));
         }
+        assert!(tables.locales.is_sorted_by(|a, b| a.tag < b.tag));
+        for row in &tables.locales {
+            assert!(row.layout < tables.layouts.len(), "{}", row.tag);
+            let known = |at: &usize| *at < tables.compact.len();
+            assert!(row.compact.iter().flatten().all(known), "{}", row.tag);
+            let mut ancestors = 0;
+            let mut next = row.parent;
+            while !next.is_empty() {
+                next = locale_row(next).expect("a parent in the table").parent;
+                ancestors += 1;
+                assert!(ancestors < 20, "{} has no root", row.tag);
+            }
+            let text = format_number_locale(1.0, Some(row.tag), &NumberLocaleOptions::default());
+            assert_eq!(text.unwrap().chars().count(), 1, "{}", row.tag);
+        }
+        assert!(has_locale("ar-EG") && !has_locale("ar-EG-u-nu-latn"));
+        assert_eq!(numbering_system("ar-EG"), "arab");
+        assert_eq!(numbering_system("ar-AE"), "latn");
     }
 
     fn en(value: f64) -> String {
@@ -1372,7 +1766,7 @@ mod tests {
             "1.234,5"
         );
         let ungrouped = NumberLocaleOptions {
-            use_grouping: false,
+            use_grouping: Grouping::Never,
             ..NumberLocaleOptions::default()
         };
         assert_eq!(with(1234567.0, "en-US", ungrouped), "1234567");
@@ -1398,7 +1792,7 @@ mod tests {
             format_number_locale_parts(value, Some(locale), &options)
                 .expect("supported number parts")
                 .into_iter()
-                .map(|(kind, text)| format!("{kind}={text}"))
+                .map(|(kind, text, _)| format!("{kind}={text}"))
                 .collect::<Vec<_>>()
                 .join("|")
         };
@@ -1485,7 +1879,7 @@ mod tests {
                     SignDisplay::ExceptZero,
                     SignDisplay::Negative,
                 ] {
-                    for use_grouping in [true, false] {
+                    for use_grouping in [Grouping::Auto, Grouping::Min2, Grouping::Never] {
                         for significant_digits in [None, Some((2, 4))] {
                             let options = NumberLocaleOptions {
                                 style: style.clone(),
@@ -1512,11 +1906,13 @@ mod tests {
                                 let text = format_number_locale(value, Some(locale), &options);
                                 match (parts, text) {
                                     (Ok(parts), Ok(text)) => {
-                                        assert!(parts.iter().all(|(_, value)| !value.is_empty()));
+                                        assert!(
+                                            parts.iter().all(|(_, value, _)| !value.is_empty())
+                                        );
                                         assert_eq!(
                                             parts
                                                 .into_iter()
-                                                .map(|(_, value)| value)
+                                                .map(|(_, value, _)| value)
                                                 .collect::<String>(),
                                             text,
                                             "{locale} {value} {options:?}"
@@ -1544,52 +1940,40 @@ mod tests {
             format_number_locale(1.0, None, &bad_range),
             Err(NumberLocaleError::Range(_))
         ));
-        assert!(matches!(
-            format_number_locale(1.0, Some("fr-FR"), &NumberLocaleOptions::default()),
-            Err(NumberLocaleError::Unsupported(_))
-        ));
-        let percent = NumberLocaleOptions {
-            style: NumberLocaleStyle::Percent,
+        let unit =
+            NumberLocaleStyle::Unit(Unit::from_identifier("day", UnitDisplay::Short).unwrap());
+        let compact = NumberLocaleOptions {
+            notation: Notation::Compact,
             ..NumberLocaleOptions::default()
         };
-        assert!(matches!(
-            format_number_locale(1.0, Some("de-DE"), &percent),
-            Err(NumberLocaleError::Unsupported(_))
-        ));
-    }
-
-    #[test]
-    fn regions_and_currencies_follow_icu_or_are_refused() {
-        // Node v22.2.0 (ICU) values (bd-9vouw.462).
-        let default = NumberLocaleOptions::default;
-        let currency = |code: &str| NumberLocaleOptions {
-            style: NumberLocaleStyle::Currency(code.to_string()),
-            ..NumberLocaleOptions::default()
-        };
-        assert_eq!(with(1234567.891, "en-IN", default()), "12,34,567.891");
-        assert_eq!(with(-123.0, "en-IN", default()), "-123");
-        assert_eq!(with(1234567.891, "en-GB", default()), "1,234,567.891");
-        assert_eq!(with(1234567.891, "de-LU", default()), "1.234.567,891");
-        assert_eq!(with(1234567.891, "zh-Hant-TW", default()), "1,234,567.891");
-        assert_eq!(with(-1234.5, "en-GB", currency("USD")), "-US$1,234.50");
-        assert_eq!(with(-1234.5, "en-GB", currency("JPY")), "-JP¥1,235");
-        assert_eq!(with(-1234.5, "en-PH", currency("USD")), "-$1,234.50");
-        assert_eq!(with(-1234.5, "en-IN", currency("JPY")), "-JP¥1,235");
-        assert_eq!(with(-1234.5, "ja-JP", currency("JPY")), "-￥1,235");
-        assert_eq!(with(-1234.5, "zh-CN", currency("USD")), "-US$1,234.50");
-        assert_eq!(with(-1234.5, "zh-TW", currency("JPY")), "-¥1,235");
-        assert_eq!(with(-1234.5, "zh-Hant", currency("JPY")), "-¥1,235");
-        assert_eq!(with(-1234.5, "ko-KR", currency("GBP")), "-£1,234.50");
+        let with_style =
+            |style: NumberLocaleStyle, options: &NumberLocaleOptions| NumberLocaleOptions {
+                style,
+                ..options.clone()
+            };
+        // A few currencies and names have texts of their own that the table
+        // does not hold.
         for (locale, options) in [
-            ("en-CH", default()),
-            ("en-DE", default()),
-            ("en-SE", default()),
-            ("de-AT", default()),
-            ("de-CH", default()),
-            ("en-US-u-nu-arab", default()),
-            ("en-AU", currency("USD")),
-            ("en-150", currency("EUR")),
-            ("de-DE", currency("EUR")),
+            ("en-US-u-nu-arab", NumberLocaleOptions::default()),
+            ("tlh", NumberLocaleOptions::default()),
+            ("en-GB", with_style(unit, &NumberLocaleOptions::default())),
+            (
+                "it-CH",
+                with_style(NumberLocaleStyle::Currency("ITL".to_string()), &compact),
+            ),
+            ("en-US", with_style(NumberLocaleStyle::Percent, &compact)),
+            ("ar-EG", compact.clone()),
+            (
+                "pl",
+                NumberLocaleOptions {
+                    long_compact: true,
+                    ..compact.clone()
+                },
+            ),
+            (
+                "es-PE",
+                with_style(NumberLocaleStyle::Currency("PEN".to_string()), &compact),
+            ),
         ] {
             assert!(
                 matches!(
@@ -1598,6 +1982,205 @@ mod tests {
                 ),
                 "{locale} must be refused"
             );
+        }
+    }
+
+    #[test]
+    fn regions_and_currencies_follow_icu() {
+        // Node v26.15.1; the first fourteen are the same in v22.2.0
+        // (bd-9vouw.462).
+        let default = NumberLocaleOptions::default;
+        let currency = |code: &str| NumberLocaleOptions {
+            style: NumberLocaleStyle::Currency(code.to_string()),
+            ..NumberLocaleOptions::default()
+        };
+        for (value, locale, options, expected) in [
+            (1234567.891, "en-IN", default(), "12,34,567.891"),
+            (-123.0, "en-IN", default(), "-123"),
+            (1234567.891, "en-GB", default(), "1,234,567.891"),
+            (1234567.891, "de-LU", default(), "1.234.567,891"),
+            (1234567.891, "zh-Hant-TW", default(), "1,234,567.891"),
+            (-1234.5, "en-GB", currency("USD"), "-US$1,234.50"),
+            (-1234.5, "en-GB", currency("JPY"), "-JP¥1,235"),
+            (-1234.5, "en-PH", currency("USD"), "-$1,234.50"),
+            (-1234.5, "en-IN", currency("JPY"), "-JP¥1,235"),
+            (-1234.5, "ja-JP", currency("JPY"), "-￥1,235"),
+            (-1234.5, "zh-CN", currency("USD"), "-US$1,234.50"),
+            (-1234.5, "zh-TW", currency("JPY"), "-¥1,235"),
+            (-1234.5, "zh-Hant", currency("JPY"), "-¥1,235"),
+            (-1234.5, "ko-KR", currency("GBP"), "-£1,234.50"),
+            (1234567.891, "en-CH", default(), "1'234'567.891"),
+            (1234567.891, "en-DE", default(), "1.234.567,891"),
+            (1234567.891, "en-SE", default(), "1\u{a0}234\u{a0}567,891"),
+            (1234567.891, "de-AT", default(), "1\u{a0}234\u{a0}567,891"),
+            (1234567.891, "de-CH", default(), "1'234'567.891"),
+            (
+                1234567.891,
+                "fr-FR",
+                default(),
+                "1\u{202f}234\u{202f}567,891",
+            ),
+            (1234.5, "es-ES", default(), "1234,5"),
+            (12345.5, "es-ES", default(), "12.345,5"),
+            (1234567.891, "ar-EG", default(), "١٬٢٣٤٬٥٦٧٫٨٩١"),
+            (-1234.5, "fa-IR", default(), "\u{200e}−۱٬۲۳۴٫۵"),
+            (-1234.5, "en-AU", currency("USD"), "-USD\u{a0}1,234.50"),
+            (-1234.5, "en-150", currency("EUR"), "-€1,234.50"),
+            (-1234.5, "de-DE", currency("EUR"), "-1.234,50\u{a0}€"),
+            (-1234.5, "de-CH", currency("CHF"), "CHF-1'234.50"),
+            (
+                -1234.5,
+                "he-IL",
+                currency("ILS"),
+                "\u{200f}\u{200e}-1,234.50\u{a0}\u{200f}₪",
+            ),
+            (
+                -1234.5,
+                "ar-AE",
+                currency("AED"),
+                "\u{200f}\u{200e}-1,234.50\u{a0}د.إ.\u{200f}",
+            ),
+            (1234.5, "en-US", currency("KWD"), "KWD\u{a0}1,234.500"),
+            (1234.5, "en-US", currency("ZZZ"), "ZZZ\u{a0}1,234.50"),
+            (f64::NAN, "en-US", currency("CHF"), "CHFNaN"),
+        ] {
+            assert_eq!(with(value, locale, options), expected, "{locale} {value}");
+        }
+    }
+
+    #[test]
+    fn western_digits_may_be_asked_for() {
+        // Node v26.15.1.
+        let latin = NumberLocaleOptions {
+            numbering_system: Some("latn"),
+            ..NumberLocaleOptions::default()
+        };
+        for (locale, expected) in [
+            ("ar-EG", "\u{200e}-1,234.5"),
+            ("ar-EG-u-nu-latn", "\u{200e}-1,234.5"),
+            ("de-DE-u-nu-latn", "-1.234,5"),
+        ] {
+            assert_eq!(with(-1234.5, locale, latin.clone()), expected, "{locale}");
+        }
+        let arabic = NumberLocaleOptions {
+            numbering_system: Some("arab"),
+            ..NumberLocaleOptions::default()
+        };
+        assert_eq!(with(1.0, "ar-EG-u-nu-latn", arabic.clone()), "١");
+        assert!(matches!(
+            format_number_locale(1.0, Some("en"), &arabic),
+            Err(NumberLocaleError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn notations_round_and_name_as_icu() {
+        // Node v26.15.1.
+        let notation = |notation: Notation| NumberLocaleOptions {
+            notation,
+            ..NumberLocaleOptions::default()
+        };
+        // The default grouping of `Intl.NumberFormat` for this notation.
+        let compact = NumberLocaleOptions {
+            use_grouping: Grouping::Min2,
+            ..notation(Notation::Compact)
+        };
+        for (value, expected) in [
+            (0.0, "0"),
+            (999.0, "999"),
+            (999.95, "1K"),
+            (1234.0, "1.2K"),
+            (9999.0, "10K"),
+            (12345.0, "12K"),
+            (999_999.0, "1M"),
+            (-1.5e9, "-1.5B"),
+            (1e15, "1000T"),
+            (1e18, "1,000,000T"),
+        ] {
+            assert_eq!(with(value, "en-US", compact.clone()), expected);
+        }
+        let long = NumberLocaleOptions {
+            long_compact: true,
+            ..compact.clone()
+        };
+        for (locale, expected) in [
+            ("fr", "mille|1 million|1,5 million|2 millions"),
+            ("de", "1 Tausend|1 Million|1,5 Millionen|2 Millionen"),
+            ("es", "1 mil|1 millón|1,5 millones|2 millones"),
+            ("ja", "1000|100万|150万|200万"),
+            ("hi", "1 हज़ार|10 लाख|15 लाख|20 लाख"),
+        ] {
+            let texts = [1e3, 1e6, 1.5e6, 2e6].map(|value| with(value, locale, long.clone()));
+            assert_eq!(texts.join("|"), expected, "{locale}");
+        }
+        let price = |code: &str| NumberLocaleOptions {
+            style: NumberLocaleStyle::Currency(code.to_string()),
+            ..compact.clone()
+        };
+        assert_eq!(with(1_234_567.0, "en-US", price("EUR")), "€1.2M");
+        assert_eq!(
+            with(-1_234_567.0, "de-DE", price("EUR")),
+            "-1,2\u{a0}Mio.\u{a0}€"
+        );
+        assert_eq!(
+            with(-1_234_567.0, "nl", price("USD")),
+            "-US$\u{a0}1,2\u{a0}mln."
+        );
+        for (value, scientific, engineering, swedish) in [
+            (0.0, "0E0", "0E0", "0×10^0"),
+            (0.000123, "1.23E-4", "123E-6", "1,23×10^−4"),
+            (999_999.0, "1E6", "999.999E3", "1×10^6"),
+            (-1234.5, "-1.235E3", "-1.235E3", "−1,235×10^3"),
+        ] {
+            let texts = [
+                with(value, "en-US", notation(Notation::Scientific)),
+                with(value, "en-US", notation(Notation::Engineering)),
+                with(value, "sv", notation(Notation::Scientific)),
+            ];
+            assert_eq!(texts, [scientific, engineering, swedish]);
+        }
+    }
+
+    #[test]
+    fn two_digit_limits_are_weighed_number_by_number() {
+        // Node v26.15.1: `morePrecision`, then `lessPrecision`.
+        let values = [
+            0.0, 1.0, 1.2, 1.23456, 12.3456, 9.996, 99.95, 999.95, 1234.5678, 0.00123456, 123456.0,
+        ];
+        for (fraction, significant, more, less) in [
+            (
+                (None, Some(2)),
+                (1, 3),
+                "0 1 1.2 1.23 12.35 10 99.95 999.95 1,234.57 0.00123 123,456",
+                "0 1 1.2 1.23 12.3 10 100 1,000 1,230 0 123,000",
+            ),
+            (
+                (Some(2), Some(2)),
+                (2, 2),
+                "0.00 1.00 1.20 1.23 12.35 10.00 99.95 999.95 1,234.57 0.0012 123,456.00",
+                "0.0 1.0 1.2 1.2 12 10 100 1,000 1,200 0.00 120,000",
+            ),
+            (
+                (Some(2), None),
+                (1, 3),
+                "0.00 1.00 1.20 1.235 12.346 9.996 99.95 999.95 1,234.568 0.00123 123,456.00",
+                "0 1 1.2 1.23 12.3 10 100 1,000 1,230 0.001 123,000",
+            ),
+        ] {
+            for (rounding_priority, expected) in [
+                (RoundingPriority::MorePrecision, more),
+                (RoundingPriority::LessPrecision, less),
+            ] {
+                let options = NumberLocaleOptions {
+                    minimum_fraction_digits: fraction.0,
+                    maximum_fraction_digits: fraction.1,
+                    significant_digits: Some(significant),
+                    rounding_priority,
+                    ..NumberLocaleOptions::default()
+                };
+                let texts = values.map(|value| with(value, "en", options.clone()));
+                assert_eq!(texts.join(" "), expected, "{options:?}");
+            }
         }
     }
 
@@ -1757,7 +2340,7 @@ mod tests {
             let options = NumberLocaleOptions {
                 significant_digits: Some((2, 2)),
                 rounding_mode: RoundingMode::from_name(mode).unwrap(),
-                use_grouping: false,
+                use_grouping: Grouping::Never,
                 ..NumberLocaleOptions::default()
             };
             let actual = values
@@ -1806,7 +2389,10 @@ mod tests {
             for value in values {
                 let parts = format_number_locale_parts(value, Some("en-US"), &options).unwrap();
                 assert_eq!(
-                    parts.into_iter().map(|(_, text)| text).collect::<String>(),
+                    parts
+                        .into_iter()
+                        .map(|(_, text, _)| text)
+                        .collect::<String>(),
                     with(value, "en-US", options.clone())
                 );
             }
@@ -1865,7 +2451,7 @@ mod tests {
                 maximum_fraction_digits: Some(0),
                 rounding_increment: 2,
                 rounding_mode: RoundingMode::from_name(mode).unwrap(),
-                use_grouping: false,
+                use_grouping: Grouping::Never,
                 ..NumberLocaleOptions::default()
             };
             for (index, (input, ending)) in inputs.iter().zip(endings).enumerate() {
@@ -1882,7 +2468,7 @@ mod tests {
             maximum_fraction_digits: Some(0),
             rounding_increment: 2,
             rounding_mode: RoundingMode::HalfEven,
-            use_grouping: false,
+            use_grouping: Grouping::Never,
             ..NumberLocaleOptions::default()
         };
         // Clause-derived: ECMA-402 2025 16.5.16 uses Number::toString,
@@ -1961,10 +2547,7 @@ mod tests {
             rounding_increment: 5,
             ..NumberLocaleOptions::default()
         };
-        assert_eq!(
-            resolved_fraction_digits(Some("en"), &options).unwrap(),
-            (0, 0)
-        );
+        assert_eq!(options.digit_limits().unwrap().fraction, Some((0, 0)));
         assert_eq!(with(23.0, "en", options), "25");
         for options in [
             NumberLocaleOptions {

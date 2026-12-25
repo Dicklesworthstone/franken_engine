@@ -334,12 +334,44 @@ fn numbers_with_units_match_node() {
     assert_eq!(engine.lines().count(), node.lines().count());
 }
 
+/// bd-1qq72: every language but English, German, Japanese, Chinese and
+/// Korean was written in US English without a word, and most currencies,
+/// compact and scientific notation and accounting were refused.
+#[test]
+fn numbers_in_many_languages_match_node() {
+    let node = include_str!("fixtures/intl/number_locales.node.txt");
+    let engine = HybridRouter::default()
+        .eval_with_instruction_budget(include_str!("fixtures/intl/number_locales.js"), 10_000_000)
+        .expect("program")
+        .console_output
+        .iter()
+        .map(|entry| entry.message.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let different: Vec<_> = node
+        .lines()
+        .zip(engine.lines())
+        .filter(|(node, engine)| node != engine)
+        .collect();
+    assert!(
+        different.is_empty(),
+        "{} lines: {different:#?}",
+        different.len()
+    );
+    assert_eq!(engine.lines().count(), node.lines().count());
+}
+
 /// Locale negotiation does not make unsupported formatting options usable.
 /// The bounded providers must still refuse patterns and zone names they lack.
 #[test]
 fn unsupported_formatting_options_are_refused() {
     for source in [
-        "new Intl.NumberFormat('en', { notation: 'compact' });",
+        "new Intl.NumberFormat('en', { notation: 'compact', style: 'percent' });",
+        "new Intl.NumberFormat('ar-EG', { notation: 'compact' });",
+        "new Intl.NumberFormat('ru', { notation: 'compact', compactDisplay: 'long' });",
+        "new Intl.NumberFormat('en', { style: 'currency', currency: 'USD', currencyDisplay: 'name' });",
+        "new Intl.NumberFormat('en', { numberingSystem: 'arab' });",
+        "new Intl.NumberFormat('en-u-nu-deva');",
         "new Intl.NumberFormat('en-GB', { style: 'unit', unit: 'meter' });",
         "new Intl.NumberFormat('de', { style: 'unit', unit: 'meter' });",
         "new Intl.DateTimeFormat('de', { month: 'long' });",
@@ -365,8 +397,8 @@ fn unsupported_formatting_options_are_refused() {
 #[test]
 fn unsupported_requested_locales_use_reported_default_locale() {
     let source = r#"
-        const number = new Intl.NumberFormat('es-ES');
-        console.log(Intl.NumberFormat.supportedLocalesOf('es-ES').length,
+        const number = new Intl.NumberFormat('tlh');
+        console.log(Intl.NumberFormat.supportedLocalesOf('tlh').length,
             number.resolvedOptions().locale, number.format(1234.5));
         const collator = new Intl.Collator('sv');
         console.log(Intl.Collator.supportedLocalesOf('sv').length,
@@ -806,15 +838,12 @@ fn bigint_to_locale_string_uses_internal_brand_and_shared_option_getters() {
         try { (1n).toLocaleString('en', {get style() { throw marker; }}); }
         catch (error) { console.log(error === marker); }
         try { (1n).toLocaleString('en', null); } catch (error) { console.log(error.name); }
-        try { (1n).toLocaleString('en', {notation: 'compact'}); }
-        catch (error) { console.log(error.name); }
+        console.log((1234n).toLocaleString('en', {notation: 'compact'}));
         console.log((255n).toString(16), (1234567n).toLocaleString('en'), (1234567n).toLocaleString('de'));
     "#;
-    // Compact notation remains a typed refusal in this bounded provider. The
-    // other observations match Node; the refusal preserves the existing scope.
     assert_numeric_locale_output(
         source,
-        "toLocaleString 0 false true false true false\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\n$9,007,199,254,740,993.00 locales,style,currency,fraction\ntrue\nTypeError\nTypeError\nff 1,234,567 1.234.567",
+        "toLocaleString 0 false true false true false\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\n$9,007,199,254,740,993.00 locales,style,currency,fraction\ntrue\nTypeError\n1.2K\nff 1,234,567 1.234.567",
     );
 }
 

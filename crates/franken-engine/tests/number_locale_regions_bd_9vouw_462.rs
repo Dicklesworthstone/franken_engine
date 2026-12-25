@@ -2,9 +2,9 @@
 //! chose number symbols by language alone, so every English region got
 //! US separators and US currency symbols: en-IN `1,234,567.891` (ICU
 //! `12,34,567.891`), en-GB `-$1,234.50` for USD (ICU `-US$1,234.50`),
-//! zh/ko `$`, ja `¥` for JPY (ICU fullwidth `￥`). Regions whose layout the
-//! engine does not produce are now refused (unit tests); these lines are
-//! the supported ones, as Node v22.2.0 prints them.
+//! zh/ko `$`, ja `¥` for JPY (ICU fullwidth `￥`). Expected lines are those
+//! of Node v22.2.0, which v26.15.1 prints too. `intl_services.rs` compares
+//! more languages (bd-1qq72).
 
 use std::process::Command;
 

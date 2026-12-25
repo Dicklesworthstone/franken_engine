@@ -457,6 +457,9 @@ impl InterpreterCore {
         {
             chosen_by = chosen_by.join(operands);
         }
+        if let Some(found) = &self.builtin_chosen_by {
+            chosen_by = chosen_by.join(found);
+        }
         let mut hook = None;
         if self.has_call_sites(holder) {
             // The hook runs now or never, so what chose the error counts for

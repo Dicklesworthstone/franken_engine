@@ -281,12 +281,13 @@ impl InterpreterCore {
                 if let Some(lbl) = self.object_mutation_labels.get(&wrapper) {
                     wrapper_label = wrapper_label.join(lbl);
                 }
-                let (result, next_label) = self.invoke_inline_method_call_with_argument_label(
+                let (result, next_label) = self.invoke_callback(
                     Some(module),
                     slots.next.clone(),
                     slots.iterated.clone(),
                     Vec::new(),
                     (wrapper_label != Label::Public).then(|| wrapper_label.clone()),
+                    CallbackResult::Steps,
                 )?;
                 let combined = wrapper_label.join(&next_label);
                 if combined != Label::Public {
@@ -615,12 +616,13 @@ impl InterpreterCore {
         {
             iter_label = iter_label.join(lbl);
         }
-        let (result, next_label) = self.invoke_inline_method_call_with_argument_label(
+        let (result, next_label) = self.invoke_callback(
             Some(module),
             next.clone(),
             iterator.clone(),
             Vec::new(),
             (iter_label != Label::Public).then(|| iter_label.clone()),
+            CallbackResult::Steps,
         )?;
         let base_label = iter_label.join(&next_label);
         if !result.is_object_like() {

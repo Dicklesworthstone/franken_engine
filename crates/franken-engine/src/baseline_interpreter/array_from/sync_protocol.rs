@@ -76,17 +76,19 @@ impl InterpreterCore {
         module: &Ir3Module,
         method: Value,
         iterator: Value,
+        result: CallbackResult,
     ) -> Result<Value, InterpreterError> {
         // What the iterator reads is not an observation of this step: it
         // labels what the iterator returns.
         let label = self.json_parse_context_label()?;
         let (value, observed) = self.with_array_from_async_control_context(&label, |core| {
-            core.invoke_inline_method_call_with_argument_label(
+            core.invoke_callback(
                 Some(module),
                 method,
                 iterator,
                 Vec::new(),
                 (label != Label::Public).then(|| label.clone()),
+                result,
             )
         })?;
         self.json_observe_label(observed)?;
@@ -107,7 +109,8 @@ impl InterpreterCore {
             let step = (|| {
                 let iterator = core.array_from_async_slot(holder, "__iterator")?;
                 let next = core.array_from_async_slot(holder, "__next")?;
-                let result = core.async_from_sync_call(module, next, iterator)?;
+                let result =
+                    core.async_from_sync_call(module, next, iterator, CallbackResult::Steps)?;
                 if !result.is_object_like() {
                     return Err(core.not_an_iterator_result(Some(module), &result));
                 }
@@ -171,7 +174,7 @@ impl InterpreterCore {
         if matches!(method, Value::Undefined | Value::Null) {
             return Ok(None);
         }
-        self.async_from_sync_call(module, method, iterator)
+        self.async_from_sync_call(module, method, iterator, CallbackResult::ByInstruction)
             .map(Some)
     }
 

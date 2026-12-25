@@ -583,6 +583,8 @@ impl InterpreterCore {
     ) -> Result<InterpreterError, InterpreterError> {
         let thrown = self.native_error_to_thrown_value(error)?;
         let label = self.json_parse_context_label()?;
+        // That it failed can depend on whatever it observed.
+        self.raise_run_label(&label)?;
         self.replace_pending_abrupt_slots(Some((thrown.clone(), label)), None)?;
         Ok(InterpreterError::UncaughtException {
             value: self.uncaught_exception_description(&thrown),

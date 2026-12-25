@@ -336,6 +336,7 @@ impl InterpreterCore {
                 record.has.clone(),
                 record.object.clone(),
                 vec![value.clone()],
+                CallbackResult::ByInstruction,
             )?
             .is_truthy())
     }
@@ -352,6 +353,7 @@ impl InterpreterCore {
             record.keys.clone(),
             record.object.clone(),
             Vec::new(),
+            CallbackResult::ByInstruction,
         )?;
         if !iterator.is_object_like() {
             return Err(InterpreterError::TypeError {
@@ -383,6 +385,7 @@ impl InterpreterCore {
                 keys.next.clone(),
                 keys.iterator.clone(),
                 Vec::new(),
+                CallbackResult::Steps,
             )?;
             if !step.is_object_like() {
                 return Err(self.not_an_iterator_result(Some(module), &step));
@@ -418,7 +421,13 @@ impl InterpreterCore {
         if !return_method.is_callable() {
             return Err(InterpreterError::not_a_function(&return_method));
         }
-        let result = self.set_algebra_call(module, return_method, iterator, Vec::new())?;
+        let result = self.set_algebra_call(
+            module,
+            return_method,
+            iterator,
+            Vec::new(),
+            CallbackResult::ByInstruction,
+        )?;
         if !result.is_object_like() {
             return Err(InterpreterError::TypeError {
                 expected: "iterator return result object".to_string(),
@@ -455,14 +464,16 @@ impl InterpreterCore {
         callable: Value,
         receiver: Value,
         arguments: Vec<Value>,
+        result: CallbackResult,
     ) -> Result<Value, InterpreterError> {
         let context = self.json_parse_context_label()?;
-        let (value, label) = self.invoke_inline_method_call_with_argument_label(
+        let (value, label) = self.invoke_callback(
             Some(module),
             callable,
             receiver,
             arguments,
             Some(context),
+            result,
         )?;
         self.json_observe_label(label)?;
         self.observe_scoped_callback_result()?;

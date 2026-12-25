@@ -1696,12 +1696,13 @@ impl InterpreterCore {
             FromAsyncSource::AsyncIterator => {
                 let next = self.array_from_async_slot(holder, "__next")?;
                 let arg_label = (control_label != Label::Public).then_some(control_label.clone());
-                let (result, next_label) = self.invoke_inline_method_call_with_argument_label(
+                let (result, next_label) = self.invoke_callback(
                     Some(module),
                     next,
                     iterator,
                     Vec::new(),
                     arg_label,
+                    CallbackResult::Steps,
                 )?;
                 let step_label = control_label.join(&next_label);
                 self.array_from_async_await(

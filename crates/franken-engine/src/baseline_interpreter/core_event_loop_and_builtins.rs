@@ -17871,17 +17871,20 @@ impl InterpreterCore {
         call_labels: Option<IsolatedCallLabels>,
         result: CallbackResult,
     ) -> Result<(Value, Label), InterpreterError> {
-        if let Some(module) = module {
-            self.raise_for_guest_entry(module, &callee, result)?;
-        }
-        let (value, label) = self.run_inline_method_call(
-            module,
-            callee,
-            receiver,
-            arguments,
-            argument_label,
-            call_labels,
-        )?;
+        let chosen_by = match module {
+            Some(module) => self.raise_for_guest_entry(module, &callee, result)?,
+            None => None,
+        };
+        let (value, label) = self.while_chosen_by(chosen_by, |core| {
+            core.run_inline_method_call(
+                module,
+                callee,
+                receiver,
+                arguments,
+                argument_label,
+                call_labels,
+            )
+        })?;
         if let Some(module) = module {
             self.raise_for_callback_result(module, &value, &label, result)?;
         }
@@ -18657,16 +18660,21 @@ impl InterpreterCore {
         call_labels: Option<IsolatedCallLabels>,
         explicit_new_target: Option<(Value, Label)>,
     ) -> Result<(Value, Label), InterpreterError> {
-        if let Some(module) = module {
-            self.raise_for_guest_entry(module, &constructor, CallbackResult::ByInstruction)?;
-        }
-        let (value, label) = self.run_inline_construct(
-            module,
-            constructor,
-            arguments,
-            call_labels,
-            explicit_new_target,
-        )?;
+        let chosen_by = match module {
+            Some(module) => {
+                self.raise_for_guest_entry(module, &constructor, CallbackResult::ByInstruction)?
+            }
+            None => None,
+        };
+        let (value, label) = self.while_chosen_by(chosen_by, |core| {
+            core.run_inline_construct(
+                module,
+                constructor,
+                arguments,
+                call_labels,
+                explicit_new_target,
+            )
+        })?;
         if let Some(module) = module {
             self.raise_for_callback_result(module, &value, &label, CallbackResult::ByInstruction)?;
         }

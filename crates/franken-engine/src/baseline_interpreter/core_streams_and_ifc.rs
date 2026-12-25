@@ -5924,12 +5924,13 @@ impl InterpreterCore {
                 )?;
                 let call_label = core.json_parse_context_label()?;
                 core.gc_nested_request = None;
-                let (result, result_label) = core.invoke_inline_method_call_with_argument_label(
+                let (result, result_label) = core.invoke_callback(
                     Some(module),
                     next,
                     iterator,
                     Vec::new(),
                     Some(call_label),
+                    CallbackResult::Steps,
                 )?;
                 let result_label = core.join_owned_label_with_temporary_budget(
                     result_label,

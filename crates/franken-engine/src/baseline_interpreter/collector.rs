@@ -2356,6 +2356,7 @@ impl InterpreterCore {
             prototype_owner_ids: _,
             builtin_function_backings: _,
             stack_hook_running: _,
+            builtin_chosen_by: _,
             virtual_property_deletions: _,
             builtin_prototypes,
             // Membership bits derived from the registry above hold no references.

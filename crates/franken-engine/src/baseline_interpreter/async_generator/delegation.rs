@@ -364,12 +364,17 @@ impl InterpreterCore {
                 .take_pending_hostcall_result_label()
                 .unwrap_or(Label::Public),
         );
-        let (result, callback_label) = self.invoke_inline_method_call_with_argument_label(
+        let (result, callback_label) = self.invoke_callback(
             Some(module),
             method,
             receiver,
             arguments,
             Some(label.clone()),
+            if kind == GeneratorResumeKind::Next {
+                CallbackResult::Steps
+            } else {
+                CallbackResult::ByInstruction
+            },
         )?;
         label = label.join(&callback_label);
         self.replace_generator_delegation(GeneratorDelegation {

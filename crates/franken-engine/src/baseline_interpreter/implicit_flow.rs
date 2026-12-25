@@ -872,6 +872,13 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::EmitterPrependOnceListener
         | K::EmitterOff
         | K::EmitterRemoveAllListeners => BuiltinUse::Stores(2),
+        K::EmitterSetMaxListeners => BuiltinUse::Stores(1),
+        // The listeners alone answer these.
+        K::EmitterGetMaxListeners
+        | K::EmitterListenerCount
+        | K::EmitterEventNames
+        | K::EmitterListeners
+        | K::EmitterRawListeners => BuiltinUse::Derives,
         K::IteratorSelf
         | K::GeneratorIteratorSelf
         | K::StringSearch
@@ -1113,6 +1120,9 @@ pub(super) enum CallbackResult {
     ByInstruction,
     /// Nothing, or it hands the value on with its label.
     Unused,
+    /// It is the next result of an iterator that is being stepped. Otherwise
+    /// like `ByInstruction`.
+    Steps,
     /// It settles a promise, which keeps the label. Only another promise or a
     /// thenable changes when that happens.
     Settles,
@@ -1850,9 +1860,25 @@ impl InterpreterCore {
         module: &Ir3Module,
         contents: bool,
     ) -> Result<(), InterpreterError> {
+        match self.operands_above_run(module, contents)? {
+            Some(label) => self.raise_run_label(&label),
+            None => Ok(()),
+        }
+    }
+
+    /// What the operands, and what native code has read of them, would add to
+    /// the run label.
+    fn operands_above_run(
+        &self,
+        module: &Ir3Module,
+        contents: bool,
+    ) -> Result<Option<Label>, InterpreterError> {
         let mut label = self.active_operand_label(module)?;
-        if let Some(pending) = &self.pending_hostcall_result_label {
-            label = higher(label, pending);
+        for found in [&self.pending_hostcall_result_label, &self.builtin_chosen_by]
+            .into_iter()
+            .flatten()
+        {
+            label = higher(label, found);
         }
         if contents
             && self.dynamic_labels_may_exceed(&self.run_label)
@@ -1860,10 +1886,32 @@ impl InterpreterCore {
         {
             label = higher(label, inside);
         }
-        match label.cloned() {
-            Some(label) => self.raise_run_label(&label),
-            None => Ok(()),
-        }
+        Ok(label.filter(|label| **label > self.run_label).cloned())
+    }
+
+    /// False only when nothing that native code works on can carry a label.
+    fn may_work_on_labels(&self) -> bool {
+        self.pending_hostcall_result_label.is_some()
+            || self.builtin_chosen_by.is_some()
+            || self.may_have_labeled_operands()
+    }
+
+    /// Run a built-in that `label` chose. `None` leaves what is known.
+    pub(super) fn while_chosen_by<T>(
+        &mut self,
+        label: Option<Label>,
+        run: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
+    ) -> Result<T, InterpreterError> {
+        let Some(label) = label else {
+            return run(self);
+        };
+        let bytes = Self::estimate_label_bytes(&label);
+        self.json_reserve_temporary(bytes)?;
+        let before = self.builtin_chosen_by.replace(label);
+        let outcome = run(self);
+        self.builtin_chosen_by = before;
+        self.json_release_temporary(bytes);
+        outcome
     }
 
     /// Native code is about to change something the program keeps, such as the
@@ -1876,9 +1924,7 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         self.raise_run_label(observed)?;
         match module {
-            Some(module) if self.may_have_labeled_operands() => {
-                self.raise_for_operands(module, true)
-            }
+            Some(module) if self.may_work_on_labels() => self.raise_for_operands(module, true),
             _ => Ok(()),
         }
     }
@@ -1891,9 +1937,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
     ) -> Result<(), InterpreterError> {
         match module {
-            Some(module) if self.may_have_labeled_operands() => {
-                self.raise_for_operands(module, false)
-            }
+            Some(module) if self.may_work_on_labels() => self.raise_for_operands(module, false),
             _ => Ok(()),
         }
     }
@@ -1905,7 +1949,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         error: &InterpreterError,
     ) -> Result<(), InterpreterError> {
-        if self.pending_hostcall_result_label.is_none() && !self.may_have_labeled_operands() {
+        if !self.may_work_on_labels() {
             return Ok(());
         }
         if matches!(error, InterpreterError::UncaughtException { .. }) {
@@ -1935,16 +1979,17 @@ impl InterpreterCore {
     /// Native code is about to run a function while it works on labelled
     /// operands. That it got this far depends on them. A direct call of a
     /// guest function is not such a case: `steering_label` covers its callee.
+    ///
+    /// A built-in is not the program's code. What chose it is handed back for
+    /// `while_chosen_by`, in case it enters some itself, or fails.
     pub(super) fn raise_for_guest_entry(
         &mut self,
         module: &Ir3Module,
         entered: &Value,
         result: CallbackResult,
-    ) -> Result<(), InterpreterError> {
-        if result == CallbackResult::Forwarded
-            || (self.pending_hostcall_result_label.is_none() && !self.may_have_labeled_operands())
-        {
-            return Ok(());
+    ) -> Result<Option<Label>, InterpreterError> {
+        if result == CallbackResult::Forwarded || !self.may_work_on_labels() {
+            return Ok(None);
         }
         // The first read of an error's `stack` runs the program's hook for this
         // error, if one was set, and a later read shows that it ran.
@@ -1952,29 +1997,32 @@ impl InterpreterCore {
             && builtin.kind == BuiltinFunctionKind::ErrorStackGetter
             && self.error_stack_waits_for_hook(builtin)
         {
-            return self.raise_for_operands(module, false);
+            self.raise_for_operands(module, false)?;
+            return Ok(None);
         }
-        // Neither is guest code. A native iterator moves on, which only shows
-        // when the program had it before: then it returned itself first.
-        if let Value::BuiltinFunction(builtin) = entered
-            && (builtin.kind == BuiltinFunctionKind::IteratorNext
-                || (builtin.kind != BuiltinFunctionKind::IteratorSelf
-                    && builtin.kind != BuiltinFunctionKind::GeneratorIteratorSelf
-                    && builtin_use(builtin) == BuiltinUse::Derives))
-        {
-            return Ok(());
-        }
+        // A native iterator that is stepped moves on, which only shows when the
+        // program had it before: then it returned itself first.
+        let steps = matches!(entered, Value::BuiltinFunction(builtin)
+            if builtin.kind == BuiltinFunctionKind::IteratorNext
+                && matches!(result, CallbackResult::Steps | CallbackResult::Unused));
+        let derives = matches!(entered, Value::BuiltinFunction(builtin)
+            if !matches!(
+                builtin.kind,
+                BuiltinFunctionKind::IteratorNext
+                    | BuiltinFunctionKind::IteratorSelf
+                    | BuiltinFunctionKind::GeneratorIteratorSelf
+            ) && builtin_use(builtin) == BuiltinUse::Derives);
         // A callback the program handed over runs whatever the operands hold.
         // A `toJSON`, conversion or iterator method was found inside them. An
         // emitter's listeners were counted when they were added, and the
         // emitter and event name when `emit` was called.
         let found_inside = match self.running(module)? {
-            Running::Guest => return Ok(()),
+            Running::Guest => return Ok(None),
             Running::Builtin(builtin) if builtin.kind == BuiltinFunctionKind::EmitterEmit => {
-                return match self.pending_hostcall_result_label.clone() {
-                    Some(observed) => self.raise_run_label(&observed),
-                    None => Ok(()),
-                };
+                if let Some(observed) = self.pending_hostcall_result_label.clone() {
+                    self.raise_run_label(&observed)?;
+                }
+                return Ok(None);
             }
             _ if result == CallbackResult::Copied => false,
             Running::Unknown => false,
@@ -1990,7 +2038,20 @@ impl InterpreterCore {
             Running::HostCall(_) => !self.is_direct_argument(module, entered)?,
             Running::Operator(instruction) => self.operator_enters_inside(instruction)?,
         };
-        self.raise_for_operands(module, found_inside)
+        if !steps && !derives {
+            self.raise_for_operands(module, found_inside)?;
+            return Ok(None);
+        }
+        // An operation that notes what it reads has noted what led it here.
+        // One that does not says nothing better than all that is inside.
+        let noted = self.active_inline_callback_context_label.is_some();
+        let label = self.operands_above_run(module, found_inside && !steps && !noted)?;
+        if !noted {
+            return Ok(label);
+        }
+        let read = self.json_parse_context_label()?;
+        let known = label.as_ref().unwrap_or(&self.run_label);
+        Ok(if read > *known { Some(read) } else { label })
     }
 
     /// Whether the guest code that an operator enters comes from what its

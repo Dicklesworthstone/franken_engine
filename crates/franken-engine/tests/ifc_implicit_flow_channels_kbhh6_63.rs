@@ -5109,9 +5109,120 @@ fn a_getter_that_a_built_in_runs_labels_the_copy() {
     );
 }
 
+/// A built-in that native code runs for the program, as a getter, a `toString`
+/// or a Proxy trap, is not the program's code. What chose it counts once it
+/// runs some, or fails, and at once if it moves an iterator on.
+#[test]
+fn what_chose_a_built_in_counts_when_it_runs_the_programs_code() {
+    assert_still_sends(&[
+        "const p = [new Error('m'), new Error('n')]; p[S.length % 2].stack;",
+        "const o = Object.defineProperty({ name: S }, 't', { get: Error.prototype.toString }); o.t;",
+        "const o = Object.defineProperty([S], 't', { get: Array.prototype.join }); o.t;",
+        "[S, 'a'].map(String);",
+        "[['a', 'b'][S.length % 2]].map(String);",
+        "Array.from([S], String);",
+        "const r = [/a/g, /b/i]; r[S.length % 2].flags;",
+        "const m = [new Map(), new Map([[1, 2]])]; m[S.length % 2].size;",
+        "let n = 0; for (const x of [S, 1].values()) n++; if (n !== 2) throw 1;",
+        "if ([...[S, 7].values().drop(1)][0] !== 7) throw 1;",
+        "const w = Iterator.from({ next: ((it) => () => it.next())([S, 7].values()) }); w.next(); if (w.next().value !== 7) throw 1;",
+    ]);
+    let copied = [
+        ("getter over a protected name", "send((() => { const o = Object.defineProperty({ name: S }, 't', { get: Error.prototype.toString }); return o.t; })());"),
+        ("getter of a list", "send((() => { const o = Object.defineProperty([S], 't', { get: Array.prototype.join }); return o.t; })());"),
+        ("toString is a built-in", "send(`${{ name: S, toString: Error.prototype.toString }}`);"),
+        ("map String", "send([S].map(String)[0]);"),
+        ("next as a getter", "send(Object.defineProperty([S].values(), 't', { get: [].values().next }).t.value);"),
+        ("helper", "send([S].values().map((x) => x).next().value);"),
+        ("Set of steps", "send([...new Set([S].values()).union(new Set())][0]);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("getter, no text", "const o = Object.defineProperty({ name: ['x', Symbol('s')][b] }, 't', { get: Error.prototype.toString }); try { o.t; emit(i); } catch { }"),
+        ("getter, inherited, no text", "const o = Object.create(Object.defineProperty({ name: ['x', Symbol('s')][b] }, 't', { get: Error.prototype.toString })); try { o.t; emit(i); } catch { }"),
+        ("getter, guest name", "let n = 0; const o = [0, 1].map((k) => Object.defineProperty({ get name() { n += k; return 'N'; } }, 't', { get: Error.prototype.toString })); o[b].t; if (n) emit(i);"),
+        ("getter, guest name, destructured", "let n = 0; const o = [0, 1].map((k) => Object.defineProperty({ get name() { n += k; return 'N'; } }, 't', { get: Error.prototype.toString })); const { t } = o[b]; if (n) emit(i);"),
+        ("getter, guest name, in a callback", "let n = 0; const o = [0, 1].map((k) => Object.defineProperty({ get name() { n += k; return 'N'; } }, 't', { get: Error.prototype.toString })); [o[b]].forEach((x) => x.t); if (n) emit(i);"),
+        ("getter, guest name, in a loop", "let n = 0; const o = [0, 1].map((k) => Object.defineProperty({ get name() { n += k; return 'N'; } }, 't', { get: Error.prototype.toString })); for (const x of [o[b]]) x.t; if (n) emit(i);"),
+        ("getter, guest name, Reflect.get", "let n = 0; const o = [0, 1].map((k) => Object.defineProperty({ get name() { n += k; return 'N'; } }, 't', { get: Error.prototype.toString })); Reflect.get(o[b], 't'); if (n) emit(i);"),
+        ("getter, guest name, a Proxy of it", "let n = 0; const o = [0, 1].map((k) => Object.defineProperty({ get name() { n += k; return 'N'; } }, 't', { get: Error.prototype.toString })); new Proxy(o[b], {}).t; if (n) emit(i);"),
+        ("getter, guest name, an heir", "let n = 0; const o = [0, 1].map((k) => Object.defineProperty({ get name() { n += k; return 'N'; } }, 't', { get: Error.prototype.toString })); Object.create(o[b]).t; if (n) emit(i);"),
+        ("getter, guest name throws", "const o = Object.defineProperty({ get name() { if (b) throw 1; return 'N'; } }, 't', { get: Error.prototype.toString }); try { o.t; emit(i); } catch { }"),
+        ("stack, guest name", "let n = 0; const o = [0, 1].map((k) => Object.defineProperty(new Error('m'), 'name', { get() { n += k; return 'N'; } })); o[b].stack; if (n) emit(i);"),
+        ("stack, no text", "const e = new Error('m'); e.name = ['x', Symbol('s')][b]; try { e.stack; emit(i); } catch { }"),
+        ("flags of a pattern", "let n = 0; const r = [0, 1].map((k) => Object.defineProperty(/a/, 'global', { get() { n += k; return false; } })); r[b].flags; if (n) emit(i);"),
+        ("toString", "let n = 0; const o = [0, 1].map((k) => ({ toString: Error.prototype.toString, get name() { n += k; return 'N'; } })); `${o[b]}`; if (n) emit(i);"),
+        ("valueOf", "let n = 0; const o = [0, 1].map((k) => ({ valueOf: Error.prototype.toString, get name() { n += k; return 'N'; } })); o[b] + ''; if (n) emit(i);"),
+        ("toString as a key", "let n = 0; const o = [0, 1].map((k) => ({ toString: Error.prototype.toString, get name() { n += k; return 'N'; } })); ({})[o[b]]; if (n) emit(i);"),
+        ("toString in String", "let n = 0; const o = [0, 1].map((k) => ({ toString: Error.prototype.toString, get name() { n += k; return 'N'; } })); String(o[b]); if (n) emit(i);"),
+        ("toJSON", "let n = 0; const o = [0, 1].map((k) => ({ toJSON: Error.prototype.toString, get name() { n += k; return 'N'; } })); JSON.stringify([o[b]]); if (n) emit(i);"),
+        ("get trap", "let n = 0; const o = [0, 1].map((k) => new Proxy({ get name() { n += k; return 'N'; } }, { get: Reflect.get })); o[b].name; if (n) emit(i);"),
+        ("has trap", "let n = 0; const o = [0, 1].map((k) => new Proxy(new Proxy({}, { has() { n += k; return true; } }), { has: Reflect.has })); 'a' in o[b]; if (n) emit(i);"),
+        ("next as a getter", "const next = [].values().next; const l = [[7], [7]].map((x) => x.values()); Object.defineProperty(Object.getPrototypeOf(l[0]), 't', { get: next, configurable: true }); l[b].t; delete Object.getPrototypeOf(l[0]).t; if (l[1].next().done) emit(i);"),
+        ("next as an own getter", "const next = [].values().next; const l = [[7], [7]].map((x) => x.values()); l.forEach((x) => Object.defineProperty(x, 't', { get: next })); l[b].t; if (l[1].next().done) emit(i);"),
+        ("next as an own getter, Reflect.get", "const next = [].values().next; const l = [[7], [7]].map((x) => x.values()); l.forEach((x) => Object.defineProperty(x, 't', { get: next })); Reflect.get(l[b], 't'); if (l[1].next().done) emit(i);"),
+        ("next as toString", "const next = [].values().next; const l = [[7], [7]].map((x) => x.values()); l.forEach((x) => { x.toString = next; }); try { `${l[b]}`; } catch { } if (l[1].next().done) emit(i);"),
+        ("next as toJSON", "const next = [].values().next; const l = [[7], [7]].map((x) => x.values()); l.forEach((x) => { x.toJSON = next; }); JSON.stringify(l[b]); if (l[1].next().done) emit(i);"),
+        ("next as an iterator's return", "const next = [].values().next; const l = [[7], [7]].map((x) => x.values()); const it = { [Symbol.iterator]: () => ({ next: () => ({ done: false }), get return() { return next.bind(l[b]); } }) }; for (const x of it) break; if (l[1].next().done) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// The console runs guest code itself: the print method of a value, its
 /// `toString` for `%s`, the getters of a table. It prints what that returns, so
 /// that is checked too.
+#[test]
+fn what_an_emitter_says_about_its_listeners_carries_only_their_labels() {
+    const EMITTERS: &str = "const E = require('events'); const e = new E(), f = new E(); let n = 0; const count = () => { n += 1; };";
+    let harmless = [
+        "e.s = S; e.setMaxListeners(4); if (e.getMaxListeners() === 4)",
+        "e.s = S; e.on('x', count); if (e.listenerCount('x') === 1)",
+        "e.s = S; e.on('x', count); if (e.eventNames()[0] === 'x')",
+        "e.s = S; e.on('x', count); if (e.listeners('x')[0] === count)",
+        "e.s = S; e.once('x', count); if (e.rawListeners('x').length === 1)",
+        "const p = new (class extends E { constructor() { super(); this.token = S; } })(); if (p.listenerCount('x') === 0)",
+    ]
+    .map(|row| format!("{EMITTERS} {row}"));
+    assert_still_sends(&harmless.each_ref().map(String::as_str));
+    let steered = [
+        ("listenerCount, emitter", "e.on('x', count); if ([f, e][b].listenerCount('x')) emit(i);"),
+        ("listenerCount, event", "e.on('x', count); if (e.listenerCount(['y', 'x'][b])) emit(i);"),
+        ("listenerCount, listener", "e.on('x', count); if (e.listenerCount('x', [() => {}, count][b])) emit(i);"),
+        ("eventNames, emitter", "e.on('x', count); if ([f, e][b].eventNames().length) emit(i);"),
+        ("listeners, emitter", "e.on('x', count); if ([f, e][b].listeners('x').length) emit(i);"),
+        ("listeners, called", "e.on('x', count); f.on('x', () => {}); [f, e][b].listeners('x')[0](); if (n) emit(i);"),
+        ("rawListeners, event", "e.on('x', count); if (e.rawListeners(['y', 'x'][b]).length) emit(i);"),
+        ("rawListeners, called", "e.once('x', count); f.once('x', () => {}); [f, e][b].rawListeners('x')[0](); if (!e.listenerCount('x')) emit(i);"),
+        ("getMaxListeners, emitter", "e.setMaxListeners(4); if ([f, e][b].getMaxListeners() === 4) emit(i);"),
+        ("getMaxListeners, default is a getter", "f.setMaxListeners(4); Object.defineProperty(E, 'defaultMaxListeners', { get() { n += 1; return 1; } }); [f, e][b].getMaxListeners(); if (n) emit(i);"),
+        ("getMaxListeners, no emitter", "try { E.prototype.getMaxListeners.call([e, 5][b]); } catch (x) { n = 1; } if (n) emit(i);"),
+        ("listenerCount, no emitter", "try { E.prototype.listenerCount.call([e, 5][b], 'x'); } catch (x) { n = 1; } if (n) emit(i);"),
+        ("setMaxListeners, emitter", "[f, e][b].setMaxListeners(4); if (e.getMaxListeners() === 4) emit(i);"),
+        ("setMaxListeners, number", "e.setMaxListeners([5, 4][b]); if (e.getMaxListeners() === 4) emit(i);"),
+        ("setMaxListeners, refused", "try { e.setMaxListeners([4, -1][b]); } catch (x) { n = 1; } if (n) emit(i);"),
+        ("a listener that may be there", "if (b) e.on('x', count); if (e.listenerCount('x')) emit(i);"),
+        ("a listener for a chosen event", "e.on(['y', 'x'][b], count); if (e.listenerCount('x')) emit(i);"),
+        ("a chosen listener", "e.on('x', [() => {}, count][b]); if (e.listeners('x')[0] === count) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {EMITTERS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 #[test]
 fn what_a_console_method_reads_itself_is_checked() {
     let rows = [

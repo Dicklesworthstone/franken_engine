@@ -21095,6 +21095,10 @@ pub struct InterpreterCore {
     /// `Error.prepareStackTrace` is running. Errors that it makes or reads
     /// have the ordinary text.
     stack_hook_running: bool,
+    /// What chose the built-in that native code is running. Its own frame does
+    /// not show that. It counts for the run once the built-in enters the
+    /// program's code or fails.
+    builtin_chosen_by: Option<Label>,
     /// Set once `delete` removed a virtual own property of a canonical
     /// prototype ([`HeapObject::deleted_virtual_keys`]); never cleared.
     /// Until then the virtual lookups skip the tombstone check

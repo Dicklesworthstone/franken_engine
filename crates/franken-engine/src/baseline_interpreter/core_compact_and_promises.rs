@@ -3477,12 +3477,13 @@ impl InterpreterCore {
             got: "missing module context".to_string(),
         })?;
         let lookup_label = self.lookup_context();
-        let (result, callback_label) = self.invoke_inline_method_call_with_argument_label(
+        let (result, callback_label) = self.invoke_callback(
             Some(module),
             next_method,
             receiver,
             Vec::new(),
             lookup_label,
+            CallbackResult::Steps,
         )?;
         let label = self
             .pending_hostcall_result_label

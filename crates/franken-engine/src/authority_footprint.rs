@@ -44,7 +44,7 @@ use crate::ast::{ImportClause, ParseGoal, SourceSpan, Statement, SyntaxTree};
 use crate::capability::RuntimeCapability;
 use crate::effect_set::EffectKind;
 use crate::ifc_artifacts::Label;
-use crate::ir_contract::{Ir0Module, Ir1Op, Ir1PropertyKey, Ir2Module};
+use crate::ir_contract::{Ir0Module, Ir1Literal, Ir1Op, Ir1PropertyKey, Ir2Module};
 use crate::js_string::JsString;
 use crate::jsx_tsx_parser::JsxRuntimeMode;
 use crate::lowering_pipeline::{
@@ -1164,6 +1164,12 @@ struct ReadNames<'a> {
     /// Free names used as values; `typeof name` is not such a use.
     values: Vec<(&'a str, Option<SourceSpan>)>,
     properties: Vec<(&'a str, Option<SourceSpan>)>,
+    /// Every string literal. In a program that computes the name of some
+    /// property it reads, each can be such a name.
+    texts: Vec<(&'a str, Option<SourceSpan>)>,
+    computes_names: bool,
+    /// The literal that the operation just visited loads.
+    last_text: Option<&'a str>,
     /// The program may hold the module object of `crypto`.
     crypto_module: bool,
 }
@@ -1183,7 +1189,14 @@ impl<'a> ReadNames<'a> {
     /// Operations inside a function have no span of their own here and take
     /// that of the function.
     fn visit(&mut self, op: &'a Ir1Op, span: Option<SourceSpan>) {
+        let last_text = self.last_text.take();
         match op {
+            Ir1Op::LoadLiteral {
+                value: Ir1Literal::String(text),
+            } => {
+                self.last_text = text.as_str();
+                self.texts.extend(self.last_text.map(|text| (text, span)));
+            }
             Ir1Op::LoadName {
                 name,
                 allow_missing,
@@ -1200,10 +1213,18 @@ impl<'a> ReadNames<'a> {
                     self.properties.push((key, span));
                 }
             }
+            // `const { key } = object` loads the key and then reads by it.
+            Ir1Op::GetProperty {
+                key: Ir1PropertyKey::Dynamic,
+            } => match last_text {
+                Some(key) => self.properties.push((key, span)),
+                None => self.computes_names = true,
+            },
             Ir1Op::DeclareFunction { body_ops, .. } | Ir1Op::CreateFunction { body_ops, .. } => {
                 for op in body_ops {
                     self.visit(op, span);
                 }
+                self.last_text = None;
             }
             _ => {}
         }
@@ -1217,19 +1238,26 @@ impl<'a> ReadNames<'a> {
     /// A property counts wherever the program also names the object it belongs
     /// to, because the receiver may be an alias. `cache.fetch()` in a program
     /// that never names the global object stays clean.
+    ///
+    /// `object[name]` counts for each string literal of the program. A name
+    /// that the program puts together from parts is not seen.
     fn calls_checked_at_runtime(&self) -> Vec<(&'static str, Option<SourceSpan>)> {
+        let properties = || {
+            let computed = self.computes_names.then_some(&self.texts);
+            self.properties.iter().chain(computed.into_iter().flatten())
+        };
         let names_global = ["globalThis", "global"]
             .iter()
             .any(|name| self.globals.contains(name));
         let names_crypto = self.crypto_module
             || self.globals.contains("crypto")
-            || names_global && self.properties.iter().any(|(key, _)| *key == "crypto");
+            || names_global && properties().any(|(key, _)| *key == "crypto");
         let values = self
             .values
             .iter()
             .filter(|(name, _)| *name == "fetch")
             .map(|(_, span)| ("net:request", *span));
-        let properties = self.properties.iter().filter_map(|(key, span)| {
+        let properties = properties().filter_map(|(key, span)| {
             if self.crypto_module
                 && let Some(tag) = crypto_method_capability(key)
                 && capability_for_tag(tag) == Some(RuntimeCapability::RandomRead)
@@ -1803,6 +1831,39 @@ mod tests {
                 true,
             ),
             ("const c = await import('crypto'); c.randomInt(9);", true),
+            (
+                "import { randomBytes } from 'crypto'; [4].map(randomBytes);",
+                true,
+            ),
+            (
+                "import { randomUUID as id } from 'crypto'; const o = { id }; o.id();",
+                true,
+            ),
+            (
+                "import c from 'crypto'; const names = ['randomInt']; c[names[0]](9);",
+                true,
+            ),
+            (
+                "import c from 'crypto'; const read = (o, k) => o[k]; read(c, 'randomBytes')(4);",
+                true,
+            ),
+            (
+                "import { createHash } from 'crypto'; ['md5'].map(createHash);",
+                false,
+            ),
+            (
+                "import c from 'crypto'; const names = ['createHash']; c[names[0]]('md5');",
+                false,
+            ),
+            // Neither is a name that the program looks up.
+            (
+                "import { createHash } from 'crypto'; createHash('md5').update('randomBytes');",
+                false,
+            ),
+            (
+                "const o = { randomUUID: 1 }; const { randomUUID } = o; randomUUID;",
+                false,
+            ),
             (
                 "import c from 'crypto'; const f = c.createHash; f('sha256');",
                 false,

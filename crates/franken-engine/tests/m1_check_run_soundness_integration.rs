@@ -547,6 +547,48 @@ fn vector_corpus() -> Vec<CorpusVector> {
             expect_error_code: None,
         },
         CorpusVector {
+            id: "crypto_import_passed_on",
+            goal: ParseGoal::Module,
+            source: r#"import { randomBytes } from "crypto"; [4].map(randomBytes);"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "crypto_member_by_computed_name",
+            goal: ParseGoal::Module,
+            source: r#"import c from "crypto"; const names = ["randomUUID"]; c[names[0]]();"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "global_crypto_taken_apart",
+            goal: ParseGoal::Script,
+            source: r#"const { crypto: c } = globalThis; const { randomUUID } = c; randomUUID.call(c);"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "global_fetch_by_computed_name",
+            goal: ParseGoal::Script,
+            source: r#"const names = ["fetch"]; globalThis[names[0]]("http://127.0.0.1:9/");"#,
+            expect_check_outcome: CheckOutcome::FindingsPresent,
+            expect_error_code: Some("FE-CAP-0004"),
+        },
+        CorpusVector {
+            id: "crypto_hash_by_computed_name_benign",
+            goal: ParseGoal::Module,
+            source: r#"import c from "crypto"; const names = ["createHash"]; c[names[0]]("md5");"#,
+            expect_check_outcome: CheckOutcome::Clean,
+            expect_error_code: None,
+        },
+        CorpusVector {
+            id: "event_named_fetch_benign",
+            goal: ParseGoal::Script,
+            source: r#"const g = globalThis; const seen = []; seen.push("fetch"); console.log(typeof g, seen.length);"#,
+            expect_check_outcome: CheckOutcome::Clean,
+            expect_error_code: None,
+        },
+        CorpusVector {
             id: "array_constructor_call_benign",
             goal: ParseGoal::Script,
             source: r#"console.log([].constructor(3).length);"#,
@@ -566,7 +608,7 @@ fn vector_corpus() -> Vec<CorpusVector> {
 #[test]
 fn m1_vector_static_runtime_soundness_and_precision_invariant() {
     let corpus = vector_corpus();
-    assert_eq!(corpus.len(), 72, "corpus must maintain its vectors");
+    assert_eq!(corpus.len(), 78, "corpus must maintain its vectors");
 
     let default_caps = default_run_capabilities();
 

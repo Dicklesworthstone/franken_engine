@@ -64,7 +64,7 @@ pub(super) const EXPORTS: [&str; 47] = [
     "codes",
 ];
 
-/// The largest output of one call, and so the largest useful window.
+/// The largest window of a stream.
 const MAX_OUTPUT: usize = MAX_WHOLE_TRANSFORM_BYTES as usize;
 /// Node's default and least `chunkSize`.
 const DEFAULT_CHUNK: usize = 16 * 1024;
@@ -427,23 +427,23 @@ impl InterpreterCore {
 
     // -- The functions that work on a whole input ------------------------------
 
+    /// What a call costs before it starts. The output of a decompression is
+    /// charged when it is there, as nothing says how much it will be.
     pub(super) fn zlib_work_cost(
         input_len: usize,
         dictionary_len: usize,
         compress: bool,
         level: i32,
     ) -> u64 {
-        let output_bound = if compress {
-            zlib_rs::compress_bound(input_len)
-                .saturating_add(32)
-                .min(MAX_OUTPUT)
-        } else {
-            MAX_OUTPUT
-        };
-        let level_multiplier = if compress { level.max(1) as u64 } else { 1 };
-        work_units(input_len.saturating_add(dictionary_len))
-            .saturating_mul(level_multiplier)
-            .saturating_add(work_units(output_bound))
+        let input = work_units(input_len.saturating_add(dictionary_len));
+        if !compress {
+            return input;
+        }
+        input
+            .saturating_mul(level.max(1) as u64)
+            .saturating_add(work_units(
+                zlib_rs::compress_bound(input_len).saturating_add(32),
+            ))
     }
 
     pub(super) fn charge_zlib_work(&mut self, work_cost: u64) -> ResultOf<()> {
@@ -537,9 +537,6 @@ impl InterpreterCore {
             Some(dictionary) => self.crypto_binary_view_range(dictionary, true)?.2,
             None => 0,
         };
-        if input_len.max(dictionary_len) > MAX_OUTPUT {
-            return Err(self.zlib_output_limit_error());
-        }
         let head = match &input {
             Value::Object(_) if input_len > 0 => {
                 let (buffer, start, _) = self.crypto_binary_view_range(&input, true)?;
@@ -548,20 +545,29 @@ impl InterpreterCore {
             Value::Str(text) => text.as_bytes().first().copied(),
             _ => None,
         };
-        let limit = call.max_output.min(MAX_OUTPUT as f64) as usize;
         // Prove the worst physical peak before the first copy of anything the
         // program can size, and before any work: input and dictionary copies,
-        // the codec, the bounded output and the published Buffer, its metadata,
-        // and all retained and temporary label clones.
-        self.check_temporary_memory_budget(
-            (input_len as u64)
-                .saturating_add(dictionary_len as u64)
-                .saturating_add(call.settings.state_bytes(input_len as u64, head))
-                .saturating_add((limit as u64).saturating_mul(2))
-                .saturating_add(ZLIB_IO_CHUNK_BYTES as u64)
-                .saturating_add(ZLIB_PUBLICATION_METADATA_BYTES)
-                .saturating_add(Self::estimate_label_bytes(&call.label).saturating_mul(3)),
-        )?;
+        // the codec, the metadata of the published Buffer, and all retained and
+        // temporary label clones. The output gets half of what is left, as it
+        // is copied when it grows and when its Buffer is made.
+        let beside_output = (input_len as u64)
+            .saturating_add(dictionary_len as u64)
+            .saturating_add(call.settings.state_bytes(input_len as u64, head))
+            .saturating_add(ZLIB_IO_CHUNK_BYTES as u64)
+            .saturating_add(ZLIB_PUBLICATION_METADATA_BYTES)
+            .saturating_add(Self::estimate_label_bytes(&call.label).saturating_mul(3));
+        self.check_temporary_memory_budget(beside_output)?;
+        let budget = self.config.max_total_memory_bytes;
+        let left = budget
+            .saturating_sub(self.estimated_memory_bytes)
+            .saturating_sub(beside_output)
+            / 2;
+        // The program can catch the error of a larger output, so this limit
+        // depends on the budget alone. What is left of the memory can depend
+        // on protected data, so using that up ends the run, as it does anywhere.
+        let most = (budget / 4).min(MAX_BUFFER_BYTES);
+        let wanted = call.max_output.min(most as f64) as u64;
+        let limit = wanted.min(left) as usize;
         self.charge_zlib_work(Self::zlib_work_cost(
             input_len,
             dictionary_len,
@@ -585,6 +591,20 @@ impl InterpreterCore {
             call.finish_flush,
             limit,
             ZLIB_IO_CHUNK_BYTES,
+            &mut |produced| {
+                if mode.compresses() {
+                    return Ok(());
+                }
+                if self
+                    .config
+                    .cancellation_token
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(InterpreterError::Cancelled);
+                }
+                self.charge_zlib_work(work_units(produced))
+            },
         );
         let input_len = input.len();
         // The codec is gone. Release the copies before the output is published,
@@ -601,9 +621,16 @@ impl InterpreterCore {
             },
             Ok((bytes, _)) => return self.publish_zlib_output(bytes, callback, call.label),
             Err(Failure::Data(error)) => error,
+            Err(Failure::OutputLimit) if (limit as u64) < wanted => {
+                let requested = self
+                    .estimated_memory_bytes
+                    .saturating_add(beside_output)
+                    .saturating_add((limit as u64).saturating_add(1).saturating_mul(2));
+                return Err(self.memory_budget_error(requested, self.heap_object_count_u32()));
+            }
             // Beyond the engine's own cap this is a limit of the engine.
-            Err(Failure::OutputLimit) if callback.is_none() && call.max_output > limit as f64 => {
-                return Err(self.zlib_output_limit_error());
+            Err(Failure::OutputLimit) if callback.is_none() && call.max_output > wanted as f64 => {
+                return Err(self.zlib_output_limit_error(limit));
             }
             Err(Failure::OutputLimit) => NodeError {
                 name: "RangeError",
@@ -680,11 +707,9 @@ impl InterpreterCore {
 
     // -- Errors ----------------------------------------------------------------
 
-    pub(super) fn zlib_output_limit_error(&self) -> InterpreterError {
+    pub(super) fn zlib_output_limit_error(&self, limit: usize) -> InterpreterError {
         InterpreterError::RangeError {
-            message: format!(
-                "zlib output exceeds the engine limit of {MAX_OUTPUT} bytes for one call"
-            ),
+            message: format!("zlib output exceeds the engine limit of {limit} bytes for one call"),
         }
     }
 
@@ -967,7 +992,7 @@ impl InterpreterCore {
             Ok(bytes) => self.alloc_zlib_buffer(&bytes, bytes.capacity(), &label, true),
             Err(Failure::Data(error)) => Err(self.zlib_sync_error(&error, &label)),
             Err(Failure::Resource(error)) => Err(error),
-            Err(Failure::OutputLimit) => Err(self.zlib_output_limit_error()),
+            Err(Failure::OutputLimit) => Err(self.zlib_output_limit_error(room)),
         }
     }
 

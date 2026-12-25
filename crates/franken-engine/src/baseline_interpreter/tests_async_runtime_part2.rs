@@ -15435,14 +15435,13 @@ fn zlib_buffer_and_dictionary_backing_labels_reach_output_bd_fdqd4() {
 
 #[test]
 fn zlib_decompression_limit_refuses_without_heap_publication_bd_fdqd4() {
-    let oversized = vec![b'x'; MAX_WHOLE_TRANSFORM_BYTES as usize + 1];
+    let mut core = test_interpreter();
+    let oversized = vec![b'x'; core.config.max_total_memory_bytes as usize / 4 + 1];
     let mut storage = vec![0u8; zlib_rs::compress_bound(oversized.len())];
     let compressed = {
         let (written, _) = zlib_rs::compress_slice(&mut storage, &oversized, Default::default());
         written.to_vec()
     };
-
-    let mut core = test_interpreter();
     let input = core
         .alloc_buffer_from_bytes(&compressed)
         .expect("compressed bomb Buffer");
@@ -15462,6 +15461,26 @@ fn zlib_decompression_limit_refuses_without_heap_publication_bd_fdqd4() {
     assert_eq!(core.heap.len(), heap_before);
     assert_eq!(core.estimated_memory_bytes(), memory_before);
     assert!(core.pending_hostcall_result_label.is_none());
+
+    // The program can catch that one, so it must not say how much memory other
+    // values have left. When they leave less than the limit, the run ends.
+    for _ in 0..2 {
+        core.alloc_buffer_from_bytes(&vec![
+            0;
+            core.config.max_total_memory_bytes as usize * 5 / 16
+        ])
+        .expect("Buffers that leave less than the limit");
+    }
+    let memory_before = core.sync_estimated_memory_bytes().expect("memory");
+    assert!(matches!(
+        core.dispatch_zlib_hostcall(
+            None,
+            "builtin:ZlibInflateSync",
+            RegRange { start: 0, count: 1 },
+        ),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(core.estimated_memory_bytes(), memory_before);
 }
 
 #[test]
@@ -15474,7 +15493,6 @@ fn zlib_codec_preflight_and_labeled_io_scheduling_are_atomic_bd_fdqd4() {
     core.config.max_total_memory_bytes = baseline
         // What the codec takes while it runs.
         .saturating_add(512 * 1024)
-        .saturating_add(MAX_WHOLE_TRANSFORM_BYTES.saturating_mul(2))
         .saturating_add(ZLIB_IO_CHUNK_BYTES as u64)
         .saturating_add(ZLIB_PUBLICATION_METADATA_BYTES)
         .saturating_sub(1);

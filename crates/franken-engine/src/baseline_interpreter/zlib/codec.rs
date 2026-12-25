@@ -653,34 +653,48 @@ impl BrotliDecoder {
     }
 }
 
+/// Make `output` `length` bytes long, which is at most `limit`. Its room
+/// doubles, so that with the old copy it takes less than twice `limit`.
+fn enlarge(output: &mut Vec<u8>, length: usize, limit: usize) -> Result<(), Failure> {
+    if length > output.capacity() {
+        let room = length.max(output.capacity().saturating_mul(2)).min(limit);
+        output.try_reserve_exact(room - output.len()).map_err(|_| {
+            InterpreterError::InternalError {
+                details: "failed to allocate admitted zlib output".to_string(),
+            }
+        })?;
+    }
+    output.resize(length, 0);
+    Ok(())
+}
+
 /// Send the whole of `input` through a new codec. An output of more than
 /// `limit` bytes is refused; `flush` other than the finishing one accepts an
 /// input that stops short. The answer says how much of the input was used.
+/// `charge` is told of every piece of output, and can stop the codec.
 pub(super) fn run_to_end(
     settings: &Settings,
     input: &[u8],
     flush: u8,
     limit: usize,
     window: usize,
+    charge: &mut dyn FnMut(usize) -> Result<(), InterpreterError>,
 ) -> Result<(Vec<u8>, usize), Failure> {
     let mut codec = Codec::open(settings)?;
     let mut output = Vec::new();
-    // Reserved once, as the caller has admitted it: growing step by step
-    // would hold the old and the new copy at the same time.
-    output.try_reserve_exact(limit).map_err(|_| {
-        Failure::Resource(InterpreterError::InternalError {
-            details: "failed to allocate admitted zlib output".to_string(),
-        })
-    })?;
     if matches!(settings.mode, Mode::Deflate | Mode::Gzip | Mode::DeflateRaw) {
         // The size of the first window can move the borders of stored blocks.
         let bound = zlib_rs::compress_bound(input.len()).saturating_add(32);
-        output.resize(bound.min(limit), 0);
+        enlarge(&mut output, bound.min(limit), limit)?;
     }
     let (mut used, mut made) = (0, 0);
     loop {
         if made == output.len() {
-            output.resize(made.saturating_add(window.max(1)).min(limit), 0);
+            enlarge(
+                &mut output,
+                made.saturating_add(window.max(1)).min(limit),
+                limit,
+            )?;
         }
         let mut beyond = [0u8; 1];
         let full = made == limit;
@@ -690,7 +704,15 @@ pub(super) fn run_to_end(
             &mut output[made..]
         };
         let size = room.len();
-        let step = codec.step(input.get(used..).unwrap_or_default(), room, flush)?;
+        let step = match codec.step(input.get(used..).unwrap_or_default(), room, flush) {
+            Ok(step) => step,
+            Err(error) => {
+                // How much came before the bad data is not known.
+                charge(size)?;
+                return Err(error.into());
+            }
+        };
+        charge(step.produced)?;
         if full && step.produced > 0 {
             return Err(Failure::OutputLimit);
         }
@@ -726,8 +748,17 @@ mod tests {
         (Mode::BrotliEncode, Mode::BrotliDecode),
     ];
 
+    fn to_end(
+        settings: &Settings,
+        input: &[u8],
+        flush: u8,
+        limit: usize,
+    ) -> Result<(Vec<u8>, usize), Failure> {
+        run_to_end(settings, input, flush, limit, WINDOW, &mut |_| Ok(()))
+    }
+
     fn whole(settings: &Settings, input: &[u8]) -> Result<Vec<u8>, Failure> {
-        run_to_end(settings, input, settings.mode.finish(), LIMIT, WINDOW).map(|(bytes, _)| bytes)
+        to_end(settings, input, settings.mode.finish(), LIMIT).map(|(bytes, _)| bytes)
     }
 
     fn data_error(outcome: Result<Vec<u8>, Failure>) -> (i32, String, String) {
@@ -879,14 +910,14 @@ mod tests {
                         ..Settings::new(compress)
                     };
                     let encoded = whole(&encode, input).unwrap();
-                    assert_eq!(encoded.capacity(), LIMIT);
+                    assert!(encoded.capacity() <= LIMIT);
                     assert_eq!(encoded, expected, "{compress:?} {length}");
                     let decode = Settings {
                         mode: decompress,
                         ..encode
                     };
                     let decoded = whole(&decode, &encoded).unwrap();
-                    assert_eq!(decoded.capacity(), LIMIT);
+                    assert!(decoded.capacity() <= LIMIT);
                     assert_eq!(decoded, input);
                 }
             }
@@ -905,7 +936,7 @@ mod tests {
         let mut stream = member(&original[..LIMIT - 1]);
         stream.extend(member(b"a"));
         let decoded = whole(&gunzip, &stream).unwrap();
-        assert_eq!(decoded.capacity(), LIMIT);
+        assert!(decoded.capacity() <= LIMIT);
         assert_eq!(decoded, original);
         assert!(matches!(
             whole(&gunzip, &stream[..stream.len() - 1]),
@@ -976,7 +1007,7 @@ mod tests {
                 );
             }
             // Without the finishing operation the part that is there counts.
-            assert!(run_to_end(&decode, &bytes[..bytes.len() - 1], 0, LIMIT, WINDOW).is_ok());
+            assert!(to_end(&decode, &bytes[..bytes.len() - 1], 0, LIMIT).is_ok());
         }
         let bad = |message: &str| (-3, "Z_DATA_ERROR".to_string(), message.to_string());
         for (mode, bytes, message) in [
@@ -1030,7 +1061,7 @@ mod tests {
                 data_error(whole(&decode, &garbage)).2,
                 "incorrect header check"
             );
-            let (_, used) = run_to_end(&decode, &padded, 4, LIMIT, WINDOW).unwrap();
+            let (_, used) = to_end(&decode, &padded, 4, LIMIT).unwrap();
             assert_eq!(used, both.len());
         }
         // The other formats have one end; what follows it does not matter.
@@ -1126,7 +1157,7 @@ mod tests {
         let input = b"a bounded round trip".repeat(600);
         for (compress, decompress) in MODES {
             let limited = |mode: Mode, input: &[u8], limit| {
-                run_to_end(&Settings::new(mode), input, mode.finish(), limit, WINDOW)
+                to_end(&Settings::new(mode), input, mode.finish(), limit)
             };
             let encoded = whole(&Settings::new(compress), &input).unwrap();
             assert_eq!(
@@ -1147,6 +1178,55 @@ mod tests {
             ));
             let empty = whole(&Settings::new(compress), &[]).unwrap();
             assert_eq!(limited(decompress, &empty, 0).unwrap().0, b"");
+        }
+    }
+
+    #[test]
+    fn every_piece_of_output_is_charged_and_the_charge_can_stop_the_codec() {
+        let input = vec![b'a'; 10 * WINDOW + 5];
+        for (compress, decompress) in MODES {
+            let mut encoded = whole(&Settings::new(compress), &input).unwrap();
+            let decode = Settings::new(decompress);
+            let mut charged: Vec<usize> = Vec::new();
+            let mut run = |bytes: &[u8], most: usize| {
+                charged.clear();
+                let mut charge = |piece: usize| {
+                    charged.push(piece);
+                    if charged.iter().sum::<usize>() > most {
+                        return Err(InterpreterError::Cancelled);
+                    }
+                    Ok(())
+                };
+                let result = run_to_end(
+                    &decode,
+                    bytes,
+                    decompress.finish(),
+                    LIMIT,
+                    WINDOW,
+                    &mut charge,
+                );
+                (result, charged.iter().sum::<usize>())
+            };
+            let (result, total) = run(&encoded, usize::MAX);
+            assert_eq!(result.unwrap().0, input);
+            assert_eq!(total, input.len());
+
+            let (result, total) = run(&encoded, 3 * WINDOW);
+            assert!(matches!(
+                result,
+                Err(Failure::Resource(InterpreterError::Cancelled))
+            ));
+            assert!(total <= 4 * WINDOW, "{compress:?} {total}");
+
+            // The output in front of an end that is missing counts too.
+            encoded.truncate(encoded.len() - 1);
+            let (result, total) = run(&encoded, usize::MAX);
+            assert!(matches!(result, Err(Failure::Data(_))));
+            // Brotli may hold back the part whose end it has not read.
+            assert!(
+                total >= 9 * WINDOW || compress == Mode::BrotliEncode,
+                "{compress:?} {total}"
+            );
         }
     }
 

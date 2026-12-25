@@ -60,6 +60,23 @@ fn zlib_and_raw_sync_roundtrip_and_unzip_autodetects_wrappers() {
     );
 }
 
+/// Small calls cost little and a large one is not limited to 8 MiB (bd-3i12h).
+#[test]
+fn a_call_costs_what_its_data_costs() {
+    let output = eval_console(
+        r#"
+        const zlib = require('zlib');
+        const small = zlib.gzipSync('hello');
+        let same = 0;
+        for (let i = 0; i < 40; i++) if (zlib.gunzipSync(small).toString() === 'hello') same++;
+        const large = Buffer.alloc(12 * 1024 * 1024, 'large ');
+        const back = zlib.gunzipSync(zlib.gzipSync(large, { level: 1 }));
+        console.log(same, back.length, back.equals(large));
+        "#,
+    );
+    assert_eq!(output, "40 12582912 true");
+}
+
 #[test]
 fn levels_constants_large_input_and_all_byte_values_match_node_shapes() {
     let output = eval_console(

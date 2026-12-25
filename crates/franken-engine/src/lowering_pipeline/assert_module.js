@@ -530,9 +530,11 @@
         !looseDeep(a.cause, b.cause, seen) || !looseDeep(a.errors, b.errors, seen))) {
       return false;
     }
-    if ((tag === 'ArrayBuffer' || tag === 'DataView') && !looseBytes(a, b, tag === 'DataView')) {
+    if ((tag === 'ArrayBuffer' || tag === 'SharedArrayBuffer' || tag === 'DataView') &&
+        !looseBytes(a, b, tag === 'DataView')) {
       return false;
     }
+    if (tag === 'CryptoKey' || tag === 'KeyObject' && !a.equals(b)) { return false; }
     if (tag === 'Float16Array' || tag === 'Float32Array' || tag === 'Float64Array') {
       if (a.length !== b.length) { return false; }
       for (var index = 0; index < a.length; index++) {
@@ -662,11 +664,12 @@
     } else if (tag === 'RegExp') {
       if (other !== tag || a.source !== b.source || a.flags !== b.flags ||
           a.lastIndex !== b.lastIndex || !sameTag(a, b)) { return false; }
-    } else if (tag === 'ArrayBuffer') {
+    } else if (tag === 'ArrayBuffer' || tag === 'SharedArrayBuffer') {
       if (other !== tag || !sameTag(a, b) ||
           !partialBytes(new Uint8Array(a), new Uint8Array(b))) { return false; }
     } else if (!sameText(a, b) || Array.isArray(b) || isArrayBufferView(b) || other === 'Set' ||
-               other === 'Map' || other === 'Date' || other === 'RegExp' || other === 'ArrayBuffer') {
+               other === 'Map' || other === 'Date' || other === 'RegExp' ||
+               other === 'ArrayBuffer' || other === 'SharedArrayBuffer') {
       return false;
     } else if (isError(a)) {
       if (!isError(b) || !partialField(a, b, 'message', state) || !partialField(a, b, 'name', state) ||

@@ -3826,6 +3826,62 @@ fn a_failed_assertion_keeps_the_label_of_what_it_compared() {
     );
 }
 
+/// The path of a circle that `JSON.stringify` names, an `error` event no one hears,
+/// listener limits, and comparisons of keys and shared buffers (bd-ltxwg).
+#[test]
+fn an_error_that_names_protected_data_keeps_its_label() {
+    assert_still_sends(&[
+        "const o = { s: S }; const c = {}; c.a = c; let m; try { JSON.stringify(c); } catch (e) { m = e.message; } if (m.includes('closes the circle'))",
+        "const v = { s: S }; let c; try { new (require('events'))().emit('error', 'plain'); } catch (e) { c = e.context; } if (c === 'plain')",
+        "const o = require('util')._extend({}, { a: S, b: 1 }); if (o.b === 1)",
+    ]);
+    let copied = [
+        ("circle, name of the property", "send((() => { const o = {}; o[S] = o; try { JSON.stringify(o); } catch (e) { return e.message; } })());"),
+        ("circle, name of the class", "send((() => { const C = {[S]: class { constructor() { this.a = this; } }}[S]; try { JSON.stringify(new C()); } catch (e) { return e.message; } })());"),
+        ("circle, stack", "send((() => { const o = {}; o[S] = o; try { JSON.stringify(o); } catch (e) { return e.stack; } })());"),
+        ("%j of what cannot be written", "send((() => { try { return require('util').format('%j', { toJSON() { throw new Error(S); } }); } catch (e) { return e.message; } })());"),
+        ("error event, e.message", "send((() => { try { new (require('events'))().emit('error', S); } catch (e) { return e.message; } })());"),
+        ("error event, e.stack", "send((() => { try { new (require('events'))().emit('error', S); } catch (e) { return e.stack; } })());"),
+        ("error event, inside, e.message", "send((() => { try { new (require('events'))().emit('error', {a: S}); } catch (e) { return e.message; } })());"),
+        ("error event, own print, e.message", "send((() => { try { new (require('events'))().emit('error', {[Symbol.for('nodejs.util.inspect.custom')]() { return S; }}); } catch (e) { return e.message; } })());"),
+        ("error event, context", "send((() => { try { new (require('events'))().emit('error', S); } catch (e) { return e.context; } })());"),
+        ("_extend", "send(require('util')._extend({}, {a: S}).a);"),
+        ("_extend, name", "send(Object.keys(require('util')._extend({}, {[S]: 1}))[0]);"),
+        ("max listeners, refused", "send((() => { try { new (require('events'))().setMaxListeners(S); } catch (e) { return e.message; } })());"),
+        ("system error, refused", "send((() => { try { require('util').getSystemErrorName(S); } catch (e) { return e.message; } })());"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("circle or not", "const o = {}; if (b) o.a = o; let n = 0; try { JSON.stringify(o); } catch (e) { n = 1; } if (n) emit(i);"),
+        ("circle chosen by index", "const o = {}; o.a = [o, 1][b]; let n = 0; try { JSON.stringify(o); } catch (e) { n = 1; } if (n) emit(i);"),
+        ("length of the circle's text", "const o = {}; o['x'.repeat(b + 1)] = o; let n = 0; try { JSON.stringify(o); } catch (e) { n = e.message.length; } if (n % 2) emit(i);"),
+        ("class chosen for the circle", "class A {} class BB {} const o = new [A, BB][b](); o.a = o; let t = ''; try { JSON.stringify(o); } catch (e) { t = e.message; } if (t.includes('BB')) emit(i);"),
+        ("error event, Error or not", "const v = [new Error('x'), 'x'][b]; let t; try { new (require('events'))().emit('error', v); } catch (e) { t = e.code; } if (t) emit(i);"),
+        ("error event, prototype chosen", "const v = Object.create([Error.prototype, Object.prototype][b]); let t; try { new (require('events'))().emit('error', v); } catch (e) { t = e.code; } if (t) emit(i);"),
+        ("max listeners refused or not", "const e = new (require('events'))(); try { e.setMaxListeners([-1, 1][b]); emit(i); } catch (x) {}"),
+        ("default max listeners", "const E = require('events'); E.defaultMaxListeners = b; if (new E().getMaxListeners()) emit(i);"),
+        ("types of a chosen value", "if (require('util').types.isArgumentsObject([{}, (function () { return arguments; })()][b])) emit(i);"),
+        ("keys that hold it", "const crypto = require('crypto'); const k = (s) => crypto.createSecretKey(Buffer.from(String(s))); if (require('util').isDeepStrictEqual(k(b), k(1))) emit(i);"),
+        ("keys that hold it, assert", "const crypto = require('crypto'); const k = (s) => crypto.createSecretKey(Buffer.from(String(s))); try { require('assert').deepStrictEqual(k(b), k(1)); emit(i); } catch (e) {}"),
+        ("keys that hold it, loose", "const crypto = require('crypto'); const k = (s) => crypto.createSecretKey(Buffer.from(String(s))); try { require('assert').deepEqual({a: k(b)}, {a: k(1)}); emit(i); } catch (e) {}"),
+        ("shared buffers that hold it", "const f = (n) => { const s = new SharedArrayBuffer(1); new Uint8Array(s)[0] = n; return s; }; if (require('util').isDeepStrictEqual(f(b), f(1))) emit(i);"),
+        ("system error known or not", "if (require('util').getSystemErrorName(-1 - b * 9999) === 'EPERM') emit(i);"),
+        ("promisify a chosen function", "const f = require('util').promisify([setTimeout, () => {}][b]); if (f === require('util').promisify(setTimeout)) emit(i);"),
+        ("_extend from a chosen object", "if ('a' in require('util')._extend({}, [{}, {a: 1}][b])) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// The fields of a class run whatever its constructor was given, on whatever
 /// object the parent returned. Each keeps the label of its own value. What an
 /// initializer reads through `this`, and which object a class stamps, keep

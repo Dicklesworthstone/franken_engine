@@ -4489,28 +4489,42 @@ impl InterpreterCore {
             BuiltinFunctionKind::EmitterGetMaxListeners => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let target_id = self.emitter_key(module, &receiver, "getMaxListeners")?;
-                Ok(self
-                    .event_max_listeners
-                    .get(&target_id)
-                    .cloned()
-                    .unwrap_or(Value::Int(10)))
+                if let Some(own) = self.event_max_listeners.get(&target_id) {
+                    return Ok(own.clone());
+                }
+                // `EventEmitter.defaultMaxListeners`, which a program can set.
+                // It is not there before the program has loaded `events`.
+                self.gc_nested_request = None;
+                let constructor = Value::BuiltinFunction(BuiltinFunction::new_kind(
+                    BuiltinFunctionKind::EventEmitterConstructor,
+                ));
+                let key = RuntimePropertyKey::from("defaultMaxListeners");
+                Ok(match self.get_v(module, &constructor, &key)? {
+                    Value::Undefined => Value::Int(10),
+                    set => set,
+                })
             }
             BuiltinFunctionKind::EmitterSetMaxListeners => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let target_id = self.emitter_key(module, &receiver, "setMaxListeners")?;
                 let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-                let valid = match &value {
-                    Value::Int(number) => *number >= 0,
-                    Value::Float(number) => {
-                        let number = number.inner();
-                        number >= 0.0 && (number.is_infinite() || number.fract() == 0.0)
+                let number = match &value {
+                    Value::Int(number) => *number as f64,
+                    Value::Float(number) => number.inner(),
+                    _ => {
+                        let received = self.node_received_description_in(Some(module), &value);
+                        return Err(self.throw_buffer_node_error(
+                            "TypeError",
+                            "ERR_INVALID_ARG_TYPE",
+                            format!(
+                                "The \"setMaxListeners\" argument must be of type number. \
+                                 Received {received}"
+                            ),
+                        ));
                     }
-                    _ => false,
                 };
-                if !valid {
-                    return Err(InterpreterError::RangeError {
-                        message: "max listeners must be a non-negative number".to_string(),
-                    });
+                if number.is_nan() || number < 0.0 {
+                    return Err(self.number_out_of_range("setMaxListeners", ">= 0", number));
                 }
                 let previous_bytes = self
                     .event_max_listeners

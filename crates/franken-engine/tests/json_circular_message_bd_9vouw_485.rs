@@ -1,10 +1,10 @@
 //! bd-9vouw.485: JSON.stringify of a cycle throws Node's TypeError message,
 //! "Converting circular structure to JSON" (it was the host diagnostic "type
-//! error: expected acyclic JSON value, got circular structure"). Node goes on to
-//! name the property path that closes the circle; that path can carry labeled
-//! keys, so the engine keeps only the first line. This pins Node v22.2.0's first
-//! lines for object, array and indented-replacer cycles, a shared acyclic value,
-//! and a safe-stringify helper that matches on the text.
+//! error: expected acyclic JSON value, got circular structure"). This pins Node
+//! v22.2.0's first lines for object, array and indented-replacer cycles, a shared
+//! acyclic value, and a safe-stringify helper that matches on the text. The path
+//! that closes the circle follows on the next lines; `core_modules_bd_c7uks.rs`
+//! compares it with Node (`json_cycles`).
 
 use std::process::Command;
 

@@ -19482,6 +19482,13 @@ pub(super) fn try_lower_arrow_expression_to_ir1(
         ArrowBody::Block(block) => Some(block.body.as_slice()),
         ArrowBody::Expression(_) => None,
     };
+    separate_body_vars_from_parameters(
+        &parameter_prologue,
+        body_statements,
+        &mut body_lookup,
+        &mut body_binding_index,
+        &mut body_ops,
+    );
     let pre_lower_names = prepare_function_body_bindings(
         body_statements,
         None,

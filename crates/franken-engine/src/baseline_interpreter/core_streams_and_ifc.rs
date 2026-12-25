@@ -17052,6 +17052,12 @@ impl InterpreterCore {
         match (native, name) {
             (NativeBuiltinModule::UtilTypes, "isFloat16Array") => release.has_binary16(),
             (NativeBuiltinModule::StreamConsumers, "bytes") => release.major() >= 24,
+            (
+                NativeBuiltinModule::Util,
+                "isBoolean" | "isBuffer" | "isNull" | "isNullOrUndefined" | "isNumber" | "isString"
+                | "isSymbol" | "isUndefined" | "isRegExp" | "isObject" | "isDate" | "isError"
+                | "isFunction" | "isPrimitive",
+            ) => release.major() < 23,
             _ => true,
         }
     }
@@ -17287,6 +17293,24 @@ impl InterpreterCore {
                 "deprecate",
                 "debuglog",
                 "debug",
+                "_extend",
+                "getSystemErrorMap",
+                "getSystemErrorName",
+                "getSystemErrorMessage",
+                "isBoolean",
+                "isBuffer",
+                "isNull",
+                "isNullOrUndefined",
+                "isNumber",
+                "isString",
+                "isSymbol",
+                "isUndefined",
+                "isRegExp",
+                "isObject",
+                "isDate",
+                "isError",
+                "isFunction",
+                "isPrimitive",
                 "isDeepStrictEqual",
                 "parseArgs",
                 "parseEnv",
@@ -17336,6 +17360,14 @@ impl InterpreterCore {
                 "isFloat64Array",
                 "isBigInt64Array",
                 "isBigUint64Array",
+                "isArgumentsObject",
+                "isCryptoKey",
+                "isExternal",
+                "isKeyObject",
+                "isMapIterator",
+                "isModuleNamespaceObject",
+                "isSetIterator",
+                "isSharedArrayBuffer",
             ],
             NativeBuiltinModule::Assert | NativeBuiltinModule::AssertStrict => vec![
                 "AssertionError",

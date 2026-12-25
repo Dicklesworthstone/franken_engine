@@ -1,0 +1,60 @@
+'use strict';
+const show = (name, run) => {
+  let text;
+  try { text = `ok ${String(run())}`; } catch (e) { text = `${e.name}: ${e.message}`; }
+  console.log(`${name} => ${JSON.stringify(text)}`);
+};
+const chain = (n) => {
+  const first = {}; let at = first;
+  for (let i = 0; i < n; i++) { at[`k${i}`] = {}; at = at[`k${i}`]; }
+  at.back = first;
+  return first;
+};
+for (let n = 0; n < 8; n++) show(`chain ${n}`, () => JSON.stringify(chain(n)));
+class Node1 { constructor() { this.me = this; } }
+show('class', () => JSON.stringify(new Node1()));
+show('null prototype', () => { const o = Object.create(null); o.a = o; return JSON.stringify(o); });
+show('array', () => { const a = [1]; a.push(a); return JSON.stringify(a); });
+show('array deep', () => { const a = [1]; a.push({ x: [a] }); return JSON.stringify(a); });
+show('starts inside', () => { const o = { a: { b: {} } }; o.a.b.c = o.a; return JSON.stringify(o); });
+show('starts inside array', () => { const o = { list: [0, { up: null }] }; o.list[1].up = o.list; return JSON.stringify(o); });
+show('empty key', () => { const o = {}; o[''] = o; return JSON.stringify(o); });
+show('index key of an object', () => { const o = {}; o[5] = o; return JSON.stringify(o); });
+show('number like key', () => { const o = {}; o['-1'] = o; return JSON.stringify(o); });
+show('large index key', () => { const o = {}; o[4294967295] = o; return JSON.stringify(o); });
+show('index 2^30 key', () => { const o = {}; o[1073741824] = o; return JSON.stringify(o); });
+show('index 2^31 key', () => { const o = {}; o[2147483648] = o; return JSON.stringify(o); });
+show('quote key', () => { const o = {}; o["it's"] = o; return JSON.stringify(o); });
+show('newline key', () => { const o = {}; o['a\nb'] = o; return JSON.stringify(o); });
+show('middle empty key', () => { const o = { '': {} }; o[''].x = o; return JSON.stringify(o); });
+show('middle index key', () => { const o = { 3: {} }; o[3].x = o; return JSON.stringify(o); });
+show('map with own', () => { const m = new Map(); m.me = m; return JSON.stringify(m); });
+show('tag', () => { const o = { [Symbol.toStringTag]: 'Tagged' }; o.a = o; return JSON.stringify(o); });
+show('class with tag', () => { class A { get [Symbol.toStringTag]() { return 'T'; } } const o = new A(); o.a = o; return JSON.stringify(o); });
+show('own constructor', () => { const o = { constructor: 'text' }; o.a = o; return JSON.stringify(o); });
+show('own constructor function', () => { const o = { constructor: function Fake() {} }; o.a = o; return JSON.stringify(o); });
+show('own constructor class', () => { const o = {}; Object.defineProperty(o, 'constructor', { value: class Hidden {}, enumerable: false }); o.a = o; return JSON.stringify(o); });
+show('constructor getter', () => { let n = 0; const o = {}; Object.defineProperty(o, 'constructor', { get() { n++; return Map; }, enumerable: false }); o.a = o; try { JSON.stringify(o); } catch (e) { return n + e.message; } });
+show('created', () => { const p = { p: 1 }; const o = Object.create(p); o.a = o; return JSON.stringify(o); });
+show('created from class', () => { const o = Object.create(Node1.prototype); o.a = o; return JSON.stringify(o); });
+show('anonymous class', () => { const o = new (class {})(); o.a = o; return JSON.stringify(o); });
+show('subclass', () => { class B extends Node1 {} return JSON.stringify(new B()); });
+show('subclass of Array', () => { class L extends Array {} const l = new L(); l.push(l); return JSON.stringify(l); });
+show('function constructor', () => { function Old() { this.a = this; } return JSON.stringify(new Old()); });
+show('toJSON', () => { const o = { toJSON() { return { again: o2 }; } }; const o2 = { o }; return JSON.stringify(o2); });
+show('toJSON of a link', () => { const root = { a: { toJSON() { return root; } } }; return JSON.stringify(root); });
+show('replacer', () => { const o = { a: 1 }; return JSON.stringify(o, (k, v) => (k === 'a' ? o : v)); });
+show('list', () => { const o = { a: {}, b: 1 }; o.a.a = o; return JSON.stringify(o, ['a']); });
+show('indent', () => { const o = { a: { b: 1 } }; o.a.c = o; return JSON.stringify(o, null, 2); });
+show('proxy', () => { const t = {}; const p = new Proxy(t, {}); t.a = p; return JSON.stringify(p); });
+show('proxy target', () => { const t = {}; const p = new Proxy(t, {}); t.a = p; return JSON.stringify(t); });
+show('proxy array', () => { const t = []; const p = new Proxy(t, {}); t.push(p); return JSON.stringify(p); });
+show('proxy of a class', () => { const t = new Node1(); const p = new Proxy(t, {}); t.me = p; return JSON.stringify(p); });
+show('date with own', () => { const d = new Date(0); d.toJSON = undefined; d.a = d; return JSON.stringify(d); });
+show('error', () => { const e = new Error('x'); e.cause2 = e; return JSON.stringify(e); });
+show('boxed number inside', () => { const o = { n: Object(1) }; o.n.x = o; o.z = o; return JSON.stringify(o); });
+show('long key', () => { const o = {}; o['k'.repeat(300)] = o; return JSON.stringify(o); });
+show('shared', () => { const s = { s: 1 }; return JSON.stringify({ a: s, b: [s, s] }); });
+show('arguments', () => (function () { arguments[0] = arguments; return JSON.stringify(arguments); })(1));
+show('module global', () => { const o = { globalThis: null }; o.globalThis = o; return JSON.stringify(o); });
+show('first lines', () => { try { JSON.stringify(chain(0)); } catch (e) { return e.stack.split('\n').slice(0, 3).join('|'); } });

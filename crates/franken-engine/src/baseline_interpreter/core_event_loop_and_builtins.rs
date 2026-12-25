@@ -6897,7 +6897,7 @@ impl InterpreterCore {
         };
         if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&number) {
             let wanted = format!(">= 0 && <= {MAX_SAFE_INTEGER}");
-            return Err(self.buffer_number_out_of_range("size", &wanted, number));
+            return Err(self.number_out_of_range("size", &wanted, number));
         }
         self.buffer_numeric_length(&value, "size", false)
     }
@@ -6912,8 +6912,55 @@ impl InterpreterCore {
         )
     }
 
+    /// What `util` says of the system's errors: `('name' | 'message', err)`
+    /// for one of them, and all of them as lines of number, name and text.
+    pub(super) fn util_system_error(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let wanted = self.arg_or_undefined(args, 0)?;
+        let wanted = match &wanted {
+            Value::Str(text) => text.as_str().unwrap_or_default(),
+            _ => "",
+        };
+        if wanted == "all" {
+            let rows: Vec<String> = fs_error::SYSTEM_ERRORS
+                .iter()
+                .map(|(name, number, text)| format!("-{number}\t{name}\t{text}"))
+                .collect();
+            return Ok(Value::str(rows.join("\n")));
+        }
+        let value = self.arg_or_undefined(args, 1)?;
+        let number = match &value {
+            Value::Int(number) => *number as f64,
+            Value::Float(number) => number.inner(),
+            _ => {
+                let received = self.node_received_description_in(module, &value);
+                return Err(self.throw_buffer_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    format!("The \"err\" argument must be of type number. Received {received}"),
+                ));
+            }
+        };
+        // Also not for NaN, which is not below zero either.
+        let error = number < 0.0 && number.fract() == 0.0 && number >= -(MAX_SAFE_INTEGER as f64);
+        if !error {
+            return Err(self.number_out_of_range("err", "a negative integer", number));
+        }
+        let known = fs_error::SYSTEM_ERRORS
+            .iter()
+            .find(|(_, known, _)| -(*known as f64) == number);
+        Ok(match known {
+            Some((name, _, _)) if wanted == "name" => Value::str(*name),
+            Some((_, _, text)) => Value::str(*text),
+            None => Value::str(format!("Unknown system error {number}")),
+        })
+    }
+
     /// Node's complaint about a number that is not what `wanted` says.
-    fn buffer_number_out_of_range(
+    pub(super) fn number_out_of_range(
         &mut self,
         name: &str,
         wanted: &str,
@@ -7601,7 +7648,7 @@ impl InterpreterCore {
         } else {
             return self.admit_buffer_length(number as u64);
         };
-        Err(self.buffer_number_out_of_range("length", &wanted, number))
+        Err(self.number_out_of_range("length", &wanted, number))
     }
 
     pub(super) fn compare_buffer_bytes(left: &[u8], right: &[u8]) -> i64 {
@@ -9094,7 +9141,7 @@ impl InterpreterCore {
         } else {
             return Ok(number as usize);
         };
-        Err(self.buffer_number_out_of_range(name, &wanted, number))
+        Err(self.number_out_of_range(name, &wanted, number))
     }
 
     pub(super) fn buffer_copy(

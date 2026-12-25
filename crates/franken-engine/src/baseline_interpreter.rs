@@ -18141,13 +18141,12 @@ impl InterpreterError {
             return Some(message);
         }
         match (expected.as_str(), got.as_str()) {
-            // JSON.stringify of a cycle: Node's first line, which code
-            // matching on "circular structure" reads. Node goes on to name
-            // the property path that closes the circle; that path can carry
-            // labeled keys, so it stays out of the message.
-            ("acyclic JSON value", "circular structure") => {
-                Some("Converting circular structure to JSON".to_string())
-            }
+            // JSON.stringify of a cycle. `got` goes on with the path that
+            // closes the circle; the error carries the label of everything
+            // the serializer has read.
+            ("acyclic JSON value", circle) => circle
+                .strip_prefix("circular structure")
+                .map(|path| format!("Converting circular structure to JSON{path}")),
             ("number or string", operands)
                 if operands.contains("bigint") && !operands.contains("symbol") =>
             {

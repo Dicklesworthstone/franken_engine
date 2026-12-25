@@ -6602,6 +6602,54 @@ fn lower_function_parameter_prologue(
     })
 }
 
+/// ES2020 9.2.10 step 28: where parameters have initializers, the body's
+/// `var`s live in an environment of their own. A `var` with the name of a
+/// parameter starts with its value, and a closure made by an initializer goes
+/// on seeing the parameter.
+///
+/// Only such a closure can tell the two apart, so any other function keeps
+/// one binding for both.
+fn separate_body_vars_from_parameters(
+    state: &ParameterPrologueState,
+    statements: Option<&[Statement]>,
+    body_lookup: &mut BTreeMap<String, BindingId>,
+    body_binding_index: &mut BindingId,
+    body_ops: &mut Vec<Ir1Op>,
+) {
+    let (Some(statements), false) = (statements, state.child_capture_entries.is_empty()) else {
+        return;
+    };
+    let mut names = reserve_hoisted_var_bindings(statements, &mut BTreeMap::new(), &mut 0);
+    names.extend(statements.iter().filter_map(|statement| {
+        match statement_without_labels(statement) {
+            Statement::FunctionDeclaration(function) => function.name.clone(),
+            _ => None,
+        }
+    }));
+    for name in names {
+        let Some(binding) = body_lookup.get_mut(&name) else {
+            continue;
+        };
+        let parameter = *binding;
+        if !state
+            .child_capture_entries
+            .iter()
+            .any(|(_, captured)| *captured == parameter)
+        {
+            continue;
+        }
+        *binding = *body_binding_index;
+        *body_binding_index = body_binding_index.saturating_add(1);
+        body_ops.push(Ir1Op::LoadBinding {
+            binding_id: parameter,
+        });
+        body_ops.push(Ir1Op::StoreBinding {
+            binding_id: *binding,
+        });
+        body_ops.push(Ir1Op::Discard);
+    }
+}
+
 fn merge_parameter_prologue_state(
     state: &ParameterPrologueState,
     body_lookup: &mut BTreeMap<String, BindingId>,
@@ -9066,6 +9114,13 @@ fn lower_statement_to_ir1_with_flow(
                 &mut body_label_counter,
                 &mut body_spans,
             )?;
+            separate_body_vars_from_parameters(
+                &parameter_prologue,
+                Some(&func.body.body),
+                &mut body_lookup,
+                &mut body_binding_index,
+                &mut body_ops,
+            );
             let pre_lower_names = prepare_function_body_bindings(
                 Some(&func.body.body),
                 None,
@@ -9296,6 +9351,13 @@ fn lower_statement_to_ir1_with_flow(
                 &mut body_spans,
             )?;
             let ctor_statements = constructor.map(|ctor| ctor.body.body.as_slice());
+            separate_body_vars_from_parameters(
+                &parameter_prologue,
+                ctor_statements,
+                &mut body_lookup,
+                &mut body_binding_index,
+                &mut body_ops,
+            );
             let ctor_pre_lower_names = prepare_function_body_bindings(
                 ctor_statements,
                 Some(&class_name),
@@ -9558,6 +9620,13 @@ fn lower_statement_to_ir1_with_flow(
                     cls.name.as_deref(),
                     cls.super_class.as_deref(),
                     std::slice::from_ref(method),
+                );
+                separate_body_vars_from_parameters(
+                    &parameter_prologue,
+                    Some(&method.body.body),
+                    &mut m_lookup,
+                    &mut m_binding_index,
+                    &mut m_body_ops,
                 );
                 let method_pre_lower_names = prepare_function_body_bindings(
                     Some(&method.body.body),
@@ -24643,6 +24712,13 @@ fn lower_expression_to_ir1_inner(
                 &mut body_label_counter,
                 &mut body_spans,
             )?;
+            separate_body_vars_from_parameters(
+                &parameter_prologue,
+                Some(&body.body),
+                &mut body_lookup,
+                &mut body_binding_index,
+                &mut body_ops,
+            );
             let pre_lower_names = prepare_function_body_bindings(
                 Some(&body.body),
                 name.as_deref(),
@@ -25049,6 +25125,13 @@ fn lower_expression_to_ir1_inner(
                 &mut body_spans,
             )?;
             let ctor_statements = constructor.map(|ctor| ctor.body.body.as_slice());
+            separate_body_vars_from_parameters(
+                &parameter_prologue,
+                ctor_statements,
+                &mut body_lookup,
+                &mut body_binding_index,
+                &mut body_ops,
+            );
             let ctor_pre_lower_names = prepare_function_body_bindings(
                 ctor_statements,
                 name.as_deref(),
@@ -25302,6 +25385,13 @@ fn lower_expression_to_ir1_inner(
                     name.as_deref(),
                     super_class.as_deref(),
                     std::slice::from_ref(method),
+                );
+                separate_body_vars_from_parameters(
+                    &parameter_prologue,
+                    Some(&method.body.body),
+                    &mut m_lookup,
+                    &mut m_binding_index,
+                    &mut m_body_ops,
                 );
                 let method_pre_lower_names = prepare_function_body_bindings(
                     Some(&method.body.body),

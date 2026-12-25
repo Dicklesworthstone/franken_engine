@@ -9233,6 +9233,27 @@ impl InterpreterCore {
                 Some(module) => self.assert_call_expression(module, args),
                 None => Ok(Value::Undefined),
             },
+            // The `timers/promises` function that `util.promisify` returns
+            // for the realm's own setTimeout and setImmediate. It schedules
+            // nothing: the timer's authority is checked when it is called.
+            "builtin:UtilTimerPromise" => {
+                let name = match self.arg_or_undefined(args, 0)? {
+                    Value::BuiltinFunction(timer) => match timer.kind {
+                        BuiltinFunctionKind::SetTimeout => "setTimeout",
+                        BuiltinFunctionKind::SetImmediate => "setImmediate",
+                        _ => return Ok(Value::Undefined),
+                    },
+                    _ => return Ok(Value::Undefined),
+                };
+                let module = module.ok_or_else(|| InterpreterError::InternalError {
+                    details: "a promisified timer requires an executing module".into(),
+                })?;
+                self.gc_nested_request = None;
+                let promises =
+                    self.source_builtin_module(module, NativeBuiltinModule::TimersPromises, None)?;
+                self.get_v(module, &promises, &RuntimePropertyKey::from(name))
+            }
+            "builtin:UtilSystemError" => self.util_system_error(module, args),
             "builtin:UtilTypeTag" => {
                 let value = self.arg_or_undefined(args, 0)?;
                 Ok(Value::str(self.util_type_tag(&value)?))

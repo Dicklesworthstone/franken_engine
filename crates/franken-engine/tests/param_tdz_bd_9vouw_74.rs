@@ -6,6 +6,11 @@
 //! engine read such a parameter as undefined (46 Node-passing Test262
 //! dflt-params-ref-later / dflt-params-ref-self tests in the rc-next33
 //! merged-tree census).
+//!
+//! bd-ltxwg: such parameters also have an environment of their own beside the
+//! one of the body's `var`s (step 28).
+
+use std::process::Command;
 
 use frankenengine_engine::HybridRouter;
 
@@ -15,11 +20,6 @@ use frankenengine_engine::HybridRouter;
 /// is initialized, a default reading an earlier parameter, a body `var`
 /// redeclaring a parameter, an unmapped `arguments`, and `length`. Expected
 /// lines are Node v22.2.0's output, captured programmatically.
-///
-/// No-claim: the separate parameter and body variable environments of a
-/// function whose parameters have expressions (ES2020 9.2.10 step 28) are
-/// not modelled; a closure in a default still sees a body `var` of the same
-/// name.
 #[test]
 fn parameter_defaults_see_later_parameters_in_their_temporal_dead_zone() {
     let source = r#"function k(f) { try { f(); return 'ok'; } catch (e) { return e.constructor.name; } }
@@ -61,4 +61,38 @@ console.log(later(1, 2), self(3), arrow(4, 5), obj.m(6), C.s(7, 8), new C().i(9)
             "async rejected ReferenceError",
         ]
     );
+}
+
+/// A closure made by a parameter's initializer goes on seeing the parameter
+/// when the body declares a `var` or a function with its name.
+/// `body_vars.node.txt` is what Node v26.15.1 prints for `body_vars.cjs`.
+#[test]
+fn a_body_var_leaves_the_parameter_of_its_name_to_the_initializers() {
+    let folder = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/parameter_scopes"
+    );
+    let node = std::fs::read_to_string(format!("{folder}/body_vars.node.txt")).expect("answers");
+    for mode in [&[][..], &["--safe-mode"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["run", "--extension-id", "parameter-scopes", "--input"])
+            .arg(format!("{folder}/body_vars.cjs"))
+            .args(mode)
+            .output()
+            .expect("frankenctl starts");
+        assert!(
+            output.status.success(),
+            "{mode:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("the report is JSON");
+        let printed: Vec<&str> = report["console_output"]
+            .as_array()
+            .expect("console output")
+            .iter()
+            .map(|entry| entry["message"].as_str().expect("a message"))
+            .collect();
+        assert_eq!(printed, node.lines().collect::<Vec<_>>(), "{mode:?}");
+    }
 }

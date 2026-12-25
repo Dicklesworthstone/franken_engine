@@ -1,8 +1,9 @@
 //! `constants`, `dns`, `http2`, `v8`, `worker_threads`, `cluster` and `vm` as
 //! modules that a program can load (bd-c7uks), all of `module` (bd-9qapu), the classes
 //! of `http` (bd-m7mgf), those of `zlib` (bd-bogmv), the ciphers of `crypto`
-//! (bd-vmf1q) and its classes as streams (bd-mrxny), and the globals that come
-//! with `worker_threads` (bd-zf91j). Packages such as `graceful-fs`, `koa`,
+//! (bd-vmf1q) and its classes as streams (bd-mrxny), the globals that come
+//! with `worker_threads` (bd-zf91j), and what everyday programs use of `util`
+//! and `events` (bd-ltxwg). Packages such as `graceful-fs`, `koa`,
 //! `axios`, `pino`, `@babel/core` and `express` load them on their way and used
 //! to stop there.
 //!
@@ -101,6 +102,75 @@ fn prints_as_node(name: &str, output: &Output) {
         node.len(),
         different.join("\n")
     );
+}
+
+/// An `error` event nobody listens to, and the limits of listeners.
+#[test]
+fn emitter_errors_and_limits_are_those_of_node() {
+    matches_node("event_errors");
+}
+
+/// `JSON.stringify` names the path that closes a circle.
+#[test]
+fn json_names_the_circle() {
+    matches_node("json_cycles");
+}
+
+/// `util.types`, and keys, shared buffers and `arguments` in deep equality.
+#[test]
+fn util_tells_kinds_of_values_apart() {
+    matches_node("util_types");
+}
+
+/// The system's errors by number, `util._extend`, and `util.promisify` of the
+/// global timers before and after `timers` is loaded.
+#[test]
+fn util_knows_system_errors_and_promisified_timers() {
+    matches_node("util_errors");
+}
+
+/// Node 22 still has the checks that later releases removed.
+#[test]
+fn removed_util_checks_depend_on_the_release() {
+    let program = "const util = require('util');\n\
+         const names = ['isBoolean', 'isBuffer', 'isNull', 'isNullOrUndefined', 'isNumber',\n\
+           'isString', 'isSymbol', 'isUndefined', 'isRegExp', 'isObject', 'isDate', 'isError',\n\
+           'isFunction', 'isPrimitive'];\n\
+         const values = { true: true, null: null, undefined: undefined, 1: 1, s: 's',\n\
+           symbol: Symbol('s'), regexp: /a/, object: {}, date: new Date(0), error: new Error('e'),\n\
+           tagged: { [Symbol.toStringTag]: 'Error' }, function: () => {}, buffer: Buffer.alloc(1) };\n\
+         console.log(names.filter((name) => name in util).length);\n\
+         for (const [name, value] of Object.entries(values)) {\n\
+           console.log(name, names.filter((check) => util[check]?.(value)).join());\n\
+         }\n";
+    let checks = "\
+        true isBoolean,isPrimitive\n\
+        null isNull,isNullOrUndefined,isPrimitive\n\
+        undefined isNullOrUndefined,isUndefined,isPrimitive\n\
+        s isString,isPrimitive\n\
+        symbol isSymbol,isPrimitive\n\
+        regexp isRegExp,isObject\n\
+        object isObject\n\
+        date isObject,isDate\n\
+        error isObject,isError\n\
+        tagged isObject,isError\n\
+        function isFunction\n\
+        buffer isBuffer,isObject";
+    let input = temp_dir("fe_removed_util_checks").join("main.cjs");
+    std::fs::write(&input, program).expect("program file");
+    let answer = |release| {
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["run", "--extension-id", "core-modules", "--input"])
+            .arg(&input)
+            .args(["--node-builtins", release])
+            .output()
+            .expect("frankenctl starts");
+        printed(&output, release)
+    };
+    let node22 = answer("node22");
+    assert_eq!(node22, format!("14\n1 isNumber,isPrimitive\n{checks}"));
+    let node26 = answer("node26");
+    assert_eq!(node26.lines().next(), Some("0"), "{node26}");
 }
 
 #[test]

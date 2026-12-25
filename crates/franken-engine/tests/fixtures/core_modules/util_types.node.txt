@@ -1,0 +1,129 @@
+isAnyArrayBuffer,isArgumentsObject,isArrayBuffer,isArrayBufferView,isAsyncFunction,isBigInt64Array,isBigIntObject,isBigUint64Array,isBooleanObject,isBoxedPrimitive,isCryptoKey,isDataView,isDate,isExternal,isFloat16Array,isFloat32Array,isFloat64Array,isGeneratorFunction,isGeneratorObject,isInt16Array,isInt32Array,isInt8Array,isKeyObject,isMap,isMapIterator,isModuleNamespaceObject,isNativeError,isNumberObject,isPromise,isProxy,isRegExp,isSet,isSetIterator,isSharedArrayBuffer,isStringObject,isSymbolObject,isTypedArray,isUint16Array,isUint32Array,isUint8Array,isUint8ClampedArray,isWeakMap,isWeakSet
+undefined: 
+null: 
+number: 
+text: 
+bigint: 
+symbol: 
+object: 
+array: 
+arguments: isArgumentsObject
+proxy of arguments: isProxy
+named Arguments: 
+map entries: isMapIterator
+map keys: isMapIterator
+map values: isMapIterator
+set values: isSetIterator
+set entries: isSetIterator
+array iterator: 
+text iterator: 
+child of a map iterator: 
+map: isMap
+set: isSet
+weakmap: isWeakMap
+weakset: isWeakSet
+buffer: isAnyArrayBuffer,isArrayBuffer
+shared buffer: isAnyArrayBuffer,isSharedArrayBuffer
+view: isArrayBufferView,isDataView
+bytes: isArrayBufferView,isTypedArray,isUint8Array
+floats: isArrayBufferView,isFloat64Array,isTypedArray
+Buffer: isArrayBufferView,isTypedArray,isUint8Array
+secret key: isKeyObject
+public key: isKeyObject
+hash: 
+named KeyObject: 
+date: isDate
+regexp: isRegExp
+error: isNativeError
+aggregate error: isNativeError
+promise: isPromise
+generator: isGeneratorObject
+generator function: isGeneratorFunction
+async function: isAsyncFunction
+async generator function: isAsyncFunction,isGeneratorFunction
+Object(1): isBoxedPrimitive,isNumberObject
+Object("s"): isBoxedPrimitive,isStringObject
+Object(true): isBooleanObject,isBoxedPrimitive
+Object(1n): isBigIntObject,isBoxedPrimitive
+Object(Symbol()): isBoxedPrimitive,isSymbolObject
+function: 
+class: 
+
+one key  true equal equal equal
+one key in an object true equal equal equal
+one key in an array true equal equal equal
+one key in a map true equal equal equal
+one key in a set true equal equal equal
+same bytes  true equal equal equal
+same bytes in an object true equal equal equal
+same bytes in an array true equal equal equal
+same bytes in a map true equal equal equal
+same bytes in a set true equal equal equal
+other bytes  false different different different
+other bytes in an object false different different different
+other bytes in an array false different different different
+other bytes in a map false different different different
+other bytes in a set false different different different
+secret and public  false different different different
+secret and public in an object false different different different
+secret and public in an array false different different different
+secret and public in a map false different different different
+secret and public in a set false different different different
+public twice  true equal equal equal
+public twice in an object true equal equal equal
+public twice in an array true equal equal equal
+public twice in a map true equal equal equal
+public twice in a set true equal equal equal
+key and object  false different different different
+key and object in an object false different different different
+key and object in an array false different different different
+key and object in a map false different different different
+key and object in a set false different different different
+shared buffers  true equal equal equal
+shared buffers in an object true equal equal equal
+shared buffers in an array true equal equal equal
+shared buffers in a map true equal equal equal
+shared buffers in a set true equal equal equal
+other shared contents  false different different different
+other shared contents in an object false different different different
+other shared contents in an array false different different different
+other shared contents in a map false different different different
+other shared contents in a set false different different different
+shared and not  false different different different
+shared and not in an object false different different different
+shared and not in an array false different different different
+shared and not in a map false different different different
+shared and not in a set false different different different
+arguments  true equal equal equal
+arguments in an object true equal equal equal
+arguments in an array true equal equal equal
+arguments in a map true equal equal equal
+arguments in a set true equal equal equal
+other arguments  false different different different
+other arguments in an object false different different different
+other arguments in an array false different different different
+other arguments in a map false different different different
+other arguments in a set false different different different
+arguments and object  false different different different
+arguments and object in an object false different different different
+arguments and object in an array false different different different
+arguments and object in a map false different different different
+arguments and object in a set false different different different
+arguments and array  false different different different
+arguments and array in an object false different different different
+arguments and array in an array false different different different
+arguments and array in a map false different different different
+arguments and array in a set false different different different
+map iterators  true equal equal equal
+map iterators in an object true equal equal equal
+map iterators in an array true equal equal equal
+map iterators in a map true equal equal equal
+map iterators in a set true equal equal equal
+map and set iterator  false different different different
+map and set iterator in an object false different different different
+map and set iterator in an array false different different different
+map and set iterator in a map false different different different
+map and set iterator in a set false different different different
+CryptoKey: isCryptoKey
+true false
+namespace: isModuleNamespaceObject

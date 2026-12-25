@@ -8891,27 +8891,53 @@ fn event_emitter_listener_records_and_unhandled_error_bd_2dmnn() {
         }
     );
 
+    let thrown_for = |core: &mut InterpreterCore, event_value: ObjectId| -> ObjectId {
+        core.mutate_registers(|registers| {
+            registers[0] = Value::str("error");
+            registers[1] = Value::Object(event_value);
+        });
+        core.set_register_label(1, Label::Secret)
+            .expect("error argument label");
+        let err = core
+            .dispatch_builtin_function(
+                &module,
+                &BuiltinFunction::new_kind(BuiltinFunctionKind::EmitterEmit),
+                RegRange { start: 0, count: 2 },
+                Some(Value::Object(target_id)),
+                None,
+            )
+            .expect_err("an unhandled error event must throw");
+        assert!(matches!(err, InterpreterError::UncaughtException { .. }));
+        assert_eq!(core.pending_exception_label, Label::Secret);
+        match core.pending_exception {
+            Some(Value::Object(thrown)) => thrown,
+            ref other => panic!("an error must be pending, got {other:?}"),
+        }
+    };
+
+    // An Error is thrown as it is.
+    let errors = core
+        .ensure_builtin_prototype("Error")
+        .expect("Error.prototype");
     let error_id = core
-        .alloc_object_with_properties(&[("message", Value::str("boom"))])
+        .alloc_object_with_prototype(Some(errors))
         .expect("error object");
-    core.mutate_registers(|registers| {
-        registers[0] = Value::str("error");
-        registers[1] = Value::Object(error_id);
-    });
-    core.set_register_label(1, Label::Secret)
-        .expect("error argument label");
-    let err = core
-        .dispatch_builtin_function(
-            &module,
-            &BuiltinFunction::new_kind(BuiltinFunctionKind::EmitterEmit),
-            RegRange { start: 0, count: 2 },
-            Some(Value::Object(target_id)),
-            None,
-        )
-        .expect_err("an unhandled error event must throw");
-    assert!(matches!(err, InterpreterError::UncaughtException { .. }));
-    assert_eq!(core.pending_exception, Some(Value::Object(error_id)));
-    assert_eq!(core.pending_exception_label, Label::Secret);
+    assert_eq!(thrown_for(&mut core, error_id), error_id);
+
+    // Anything else is the `context` of a new one, as in Node.
+    let plain_id = core
+        .alloc_object_with_properties(&[("message", Value::str("boom"))])
+        .expect("plain object");
+    let thrown = thrown_for(&mut core, plain_id);
+    assert_ne!(thrown, plain_id);
+    assert_eq!(
+        core.chain_data_property(thrown, "code"),
+        Some(&Value::str("ERR_UNHANDLED_ERROR"))
+    );
+    assert_eq!(
+        core.chain_data_property(thrown, "context"),
+        Some(&Value::Object(plain_id))
+    );
 }
 
 /// bd-fw7zd: stream chunks retain their IFC label through ordinary

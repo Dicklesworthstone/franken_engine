@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=523
-unique=506
+total=525
+unique=508
 shared=17
 
 builtin:AggregateError
@@ -470,6 +470,8 @@ builtin:UtilFormat
 builtin:UtilInspect
 builtin:UtilProcessArgv
 builtin:UtilProcessExecArgv
+builtin:UtilSystemError
+builtin:UtilTimerPromise
 builtin:UtilTypeTag
 builtin:WeakMap
 builtin:WeakMapPrototypeGet

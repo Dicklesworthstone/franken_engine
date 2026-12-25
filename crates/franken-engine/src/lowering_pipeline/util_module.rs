@@ -182,7 +182,7 @@ impl PureModule {
 
 /// UTIL_SOURCE spells the intrinsics with these names, which the parser
 /// accepts, and the rewrite renames them to their `%` forms.
-const PLACEHOLDERS: [(&str, &str); 6] = [
+const PLACEHOLDERS: [(&str, &str); 8] = [
     ("__franken_util_inspect", INSPECT_INTRINSIC),
     ("__franken_util_format", FORMAT_INTRINSIC),
     ("__franken_util_type_tag", TYPE_TAG_INTRINSIC),
@@ -195,6 +195,8 @@ const PLACEHOLDERS: [(&str, &str); 6] = [
         "__franken_util_callbackify_next_tick",
         CALLBACKIFY_NEXT_TICK_INTRINSIC,
     ),
+    ("__franken_util_timer_promise", "%UtilTimerPromise"),
+    ("__franken_util_system_error", "%UtilSystemError"),
 ];
 
 pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
@@ -205,6 +207,8 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         PROCESS_ARGV_INTRINSIC => Some(crate::capability::UTIL_PROCESS_ARGV_CAPABILITY),
         PROCESS_EXEC_ARGV_INTRINSIC => Some(crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY),
         CALLBACKIFY_NEXT_TICK_INTRINSIC => Some("builtin:UtilCallbackifyNextTick"),
+        "%UtilTimerPromise" => Some("builtin:UtilTimerPromise"),
+        "%UtilSystemError" => Some("builtin:UtilSystemError"),
         "%AssertCallExpression" => Some("builtin:AssertCallExpression"),
         "%AssertLineDiff" => Some("builtin:AssertLineDiff"),
         "%AsyncFrame" => Some("builtin:AsyncFrame"),

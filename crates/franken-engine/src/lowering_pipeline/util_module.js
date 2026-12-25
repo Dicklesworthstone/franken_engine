@@ -675,8 +675,10 @@
   }
   function promisify(original) {
     validateFunction(original, 'original');
-    if (original[promisifyCustom]) {
-      var custom = original[promisifyCustom];
+    // The timers module gives setTimeout and setImmediate their custom form
+    // when it is loaded; the engine finds it for them before that.
+    var custom = original[promisifyCustom] || __franken_util_timer_promise(original);
+    if (custom) {
       validateFunction(custom, 'util.promisify.custom');
       return Object.defineProperty(custom, promisifyCustom, { value: custom, enumerable: false,
         writable: false, configurable: true });
@@ -738,6 +740,8 @@
       }
       return Reflect.apply(fn, this, args);
     }
+    Object.defineProperty(deprecated, 'length',
+      Object.assign({}, Object.getOwnPropertyDescriptor(fn, 'length')));
     Object.setPrototypeOf(deprecated, fn);
     if (fn.prototype) {
       deprecated.prototype = fn.prototype;
@@ -1018,8 +1022,13 @@
         return false;
       }
     }
-    if (tag === 'ArrayBuffer' &&
-        !equalByteRanges(a, 0, a.byteLength, b, 0, b.byteLength, true)) {
+    if ((tag === 'ArrayBuffer' || tag === 'SharedArrayBuffer') &&
+        !equalByteRanges(a, 0, a.byteLength, b, 0, b.byteLength, tag === 'ArrayBuffer')) {
+      return false;
+    }
+    // What a Web Crypto key holds cannot be read here, so two of them never
+    // count as equal.
+    if (tag === 'CryptoKey' || (tag === 'KeyObject' && !a.equals(b))) {
       return false;
     }
     if (tag === 'DataView' &&
@@ -1342,47 +1351,75 @@
     };
   }
   var types = {
-    isDate: tagIs('Date'),
-    isRegExp: tagIs('RegExp'),
-    isMap: tagIs('Map'),
-    isSet: tagIs('Set'),
-    isWeakMap: tagIs('WeakMap'),
-    isWeakSet: tagIs('WeakSet'),
-    isPromise: tagIs('Promise'),
+    isArgumentsObject: tagIs('Arguments'),
     isArrayBuffer: tagIs('ArrayBuffer'),
-    isAnyArrayBuffer: tagIs('ArrayBuffer'),
-    isDataView: tagIs('DataView'),
-    isNativeError: tagIs('Error'),
-    isProxy: tagIs('Proxy'),
-    isGeneratorFunction: function (value) {
-      var tag = typeTag(value);
-      return tag === 'GeneratorFunction' || tag === 'AsyncGeneratorFunction';
-    },
     isAsyncFunction: function (value) {
       var tag = typeTag(value);
       return tag === 'AsyncFunction' || tag === 'AsyncGeneratorFunction';
     },
-    isGeneratorObject: tagIs('Generator'),
-    isNumberObject: tagIs('BoxedNumber'),
-    isStringObject: tagIs('BoxedString'),
-    isBooleanObject: tagIs('BoxedBoolean'),
     isBigIntObject: tagIs('BoxedBigInt'),
+    isBooleanObject: tagIs('BoxedBoolean'),
+    isDate: tagIs('Date'),
+    // No value here wraps a pointer of a native addon.
+    isExternal: function () { return false; },
+    isGeneratorFunction: function (value) {
+      var tag = typeTag(value);
+      return tag === 'GeneratorFunction' || tag === 'AsyncGeneratorFunction';
+    },
+    isGeneratorObject: tagIs('Generator'),
+    isMap: tagIs('Map'),
+    isMapIterator: tagIs('Map Iterator'),
+    isModuleNamespaceObject: tagIs('Module'),
+    isNativeError: tagIs('Error'),
+    isNumberObject: tagIs('BoxedNumber'),
+    isPromise: tagIs('Promise'),
+    isProxy: tagIs('Proxy'),
+    isRegExp: tagIs('RegExp'),
+    isSet: tagIs('Set'),
+    isSetIterator: tagIs('Set Iterator'),
+    isSharedArrayBuffer: tagIs('SharedArrayBuffer'),
+    isStringObject: tagIs('BoxedString'),
     isSymbolObject: tagIs('BoxedSymbol'),
+    isWeakMap: tagIs('WeakMap'),
+    isWeakSet: tagIs('WeakSet'),
+    isAnyArrayBuffer: function (value) {
+      var tag = typeTag(value);
+      return tag === 'ArrayBuffer' || tag === 'SharedArrayBuffer';
+    },
     isBoxedPrimitive: function (value) {
       return typeTag(value).indexOf('Boxed') === 0;
-    },
-    isTypedArray: function (value) {
-      return typedArrayNames.indexOf(typeTag(value)) !== -1;
     },
     isArrayBufferView: function (value) {
       var tag = typeTag(value);
       return tag === 'DataView' || typedArrayNames.indexOf(tag) !== -1;
+    },
+    isDataView: tagIs('DataView'),
+    isTypedArray: function (value) {
+      return typedArrayNames.indexOf(typeTag(value)) !== -1;
     }
   };
   typedArrayNames.forEach(function (name) {
     types['is' + name] = tagIs(name);
   });
-  return {
+  types.isKeyObject = tagIs('KeyObject');
+  types.isCryptoKey = tagIs('CryptoKey');
+  function getSystemErrorName(err) { return __franken_util_system_error('name', err); }
+  function getSystemErrorMessage(err) { return __franken_util_system_error('message', err); }
+  function getSystemErrorMap() {
+    var errors = new Map();
+    __franken_util_system_error('all').split('\n').forEach(function (row) {
+      var parts = row.split('\t');
+      errors.set(+parts[0], [parts[1], parts[2]]);
+    });
+    return errors;
+  }
+  var util = {
+    _extend: deprecate(function _extend(target, source) {
+      if (source === null || typeof source !== 'object') { return target; }
+      var keys = Object.keys(source);
+      for (var i = keys.length; i-- > 0;) { target[keys[i]] = source[keys[i]]; }
+      return target;
+    }),
     format: format,
     formatWithOptions: formatWithOptions,
     inspect: inspect,
@@ -1392,6 +1429,9 @@
     deprecate: deprecate,
     debuglog: debuglog,
     debug: debuglog,
+    getSystemErrorMap: getSystemErrorMap,
+    getSystemErrorName: getSystemErrorName,
+    getSystemErrorMessage: getSystemErrorMessage,
     isDeepStrictEqual: compare,
     parseArgs: parseArgs,
     parseEnv: parseEnv,
@@ -1403,4 +1443,31 @@
     TextEncoder: TextEncoder,
     TextDecoder: TextDecoder
   };
+  // Node 23 removed these.
+  if (nodeMajor < 23) {
+    var removed = {
+      isBoolean: function isBoolean(arg) { return typeof arg === 'boolean'; },
+      isBuffer: typeof Buffer === 'undefined' ? undefined : Buffer.isBuffer,
+      isNull: function isNull(arg) { return arg === null; },
+      isNullOrUndefined: function isNullOrUndefined(arg) { return arg === null || arg === undefined; },
+      isNumber: function isNumber(arg) { return typeof arg === 'number'; },
+      isString: function isString(arg) { return typeof arg === 'string'; },
+      isSymbol: function isSymbol(arg) { return typeof arg === 'symbol'; },
+      isUndefined: function isUndefined(arg) { return arg === undefined; },
+      isRegExp: types.isRegExp,
+      isObject: function isObject(arg) { return arg !== null && typeof arg === 'object'; },
+      isDate: types.isDate,
+      isError: function isError(e) {
+        return Object.prototype.toString.call(e) === '[object Error]' || e instanceof Error;
+      },
+      isFunction: function isFunction(arg) { return typeof arg === 'function'; },
+      isPrimitive: function isPrimitive(arg) {
+        return arg === null || (typeof arg !== 'object' && typeof arg !== 'function');
+      }
+    };
+    Object.keys(removed).forEach(function (name) {
+      if (removed[name] !== undefined) { util[name] = deprecate(removed[name]); }
+    });
+  }
+  return util;
 })()

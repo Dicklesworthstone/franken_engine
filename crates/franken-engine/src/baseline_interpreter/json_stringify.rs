@@ -1229,6 +1229,72 @@ impl InterpreterCore {
         Ok((selected, retained))
     }
 
+    /// The lines V8 adds to the error about a circular structure: the object
+    /// the circle starts at, the links that lead back to it (the first two
+    /// and the last, with dots for the ones between) and the property that
+    /// closes it.
+    fn json_circular_path(
+        &mut self,
+        module: Option<&Ir3Module>,
+        state: &mut StringifyState,
+        object: ObjectId,
+    ) -> Result<String, InterpreterError> {
+        let links = state.frames.len();
+        let start = state
+            .frames
+            .iter()
+            .position(|frame| frame.object == object)
+            .unwrap_or(0);
+        let mut path = String::new();
+        for index in start..links {
+            let after = index - start;
+            if after > 2 && index + 1 < links {
+                if after == 3 {
+                    path.push_str("\n    |     ...");
+                }
+                continue;
+            }
+            let receiver = state.frames[index].receiver.clone();
+            let name = self.circular_class_name(module, &receiver, state.frames[index].object)?;
+            if after == 0 {
+                path.push_str("\n    --> starting at");
+            } else {
+                let link = self.json_link_text(state, index - 1)?;
+                path.push_str(&format!("\n    |     {link} ->"));
+            }
+            path.push_str(&format!(" object with constructor '{name}'"));
+        }
+        let closing = self.json_link_text(state, links.saturating_sub(1))?;
+        path.push_str(&format!("\n    --- {closing} closes the circle"));
+        Ok(path)
+    }
+
+    /// The property or index of `state.frames[parent]` that is being written.
+    fn json_link_text(
+        &mut self,
+        state: &mut StringifyState,
+        parent: usize,
+    ) -> Result<String, InterpreterError> {
+        let frame = &state.frames[parent];
+        let position = frame.next.saturating_sub(1);
+        let keys = match &frame.children {
+            StringifyChildren::Array(_) => return Ok(format!("index {position}")),
+            StringifyChildren::Object(keys) => Some(keys),
+            StringifyChildren::PropertyList => state.property_list.as_ref(),
+        };
+        let key = usize::try_from(position)
+            .ok()
+            .and_then(|position| keys.and_then(|keys| keys.get(position)))
+            .cloned()
+            .unwrap_or_else(|| JsString::from(""));
+        if key.is_empty() {
+            return Ok("<anonymous>".to_string());
+        }
+        // The text is written twice: here and into the message.
+        state.reserve(self, Self::estimate_js_string_bytes(&key).saturating_mul(2))?;
+        Ok(format!("property '{key}'"))
+    }
+
     /// Keep an Object.keys snapshot admitted while a serializer invokes
     /// getters. Values must be fetched in order, after the snapshot is made.
     pub(super) fn with_enumerable_string_keys<T>(
@@ -1334,9 +1400,11 @@ impl InterpreterCore {
                                     self.iterator_carrier_backing_id(&value, "JSON object")?;
                                 if let Some(object) = backing {
                                     if state.ancestors.contains(&object) {
+                                        let path =
+                                            self.json_circular_path(module, &mut state, object)?;
                                         return Err(InterpreterError::TypeError {
                                             expected: "acyclic JSON value".into(),
-                                            got: "circular structure".into(),
+                                            got: format!("circular structure{path}"),
                                         });
                                     }
                                     self.join_pending_hostcall_stream_label(object)?;

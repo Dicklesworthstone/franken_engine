@@ -66,8 +66,6 @@ const DIFFERENT: &[(&str, &[&str])] = &[
         "operands",
         &["structuredClone fn", "structuredClone symbol"],
     ),
-    // The path of the circle is missing.
-    ("objects", &["JSON cycle", "JSON cycle arr"]),
     // Accepted, where Node throws.
     ("objects", &["localeCompare"]),
     ("protocols", &["URL call"]),

@@ -12363,6 +12363,57 @@ impl InterpreterCore {
         emission
     }
 
+    /// What an `error` event throws that nobody listens to: an Error as it
+    /// is, and for anything else a new one that shows it and keeps it as its
+    /// `context` (Node's `ERR_UNHANDLED_ERROR`).
+    fn unhandled_error_event(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+        emission_label: Label,
+    ) -> Result<(Value, Label), InterpreterError> {
+        let saved = self.begin_property_observation([])?;
+        let shown = (|| {
+            self.json_observe_label(emission_label.clone())?;
+            let errors = Value::Object(self.ensure_builtin_prototype("Error")?);
+            if self.value_prototype_chain_contains(Some(module), &value, &errors)? {
+                return Ok(None);
+            }
+            match self.inspect_with_depth(Some(module), &value, 2) {
+                Err(InterpreterError::UncaughtException { value: text }) => {
+                    // Node shows the value itself when it cannot be inspected.
+                    let (_, thrown_label) = self.take_thrown_value(text);
+                    self.json_observe_label(thrown_label)?;
+                    Ok(Some(self.value_to_string(&value)))
+                }
+                shown => shown.map(Some),
+            }
+        })();
+        let shown = self.finish_property_read_observation(saved, shown)?;
+        let label = match self.take_pending_hostcall_result_label() {
+            Some(observed) => emission_label.join(&observed),
+            None => emission_label,
+        };
+        let Some(shown) = shown else {
+            return Ok((value, label));
+        };
+        let error = self.construct_buffer_node_error(
+            "Error",
+            "ERR_UNHANDLED_ERROR",
+            format!("Unhandled error. ({shown})"),
+        )?;
+        if let Value::Object(id) = &error {
+            self.set_object_property(*id, "context".to_string(), value)?;
+            if label != Label::Public {
+                for name in ["message", "stack", "context"] {
+                    let key = RuntimePropertyKey::String(JsString::from(name));
+                    self.set_own_runtime_property_label(*id, &key, &label)?;
+                }
+            }
+        }
+        Ok((error, label))
+    }
+
     pub(super) fn dispatch_event_listener_snapshot(
         &mut self,
         module: &Ir3Module,
@@ -12384,19 +12435,10 @@ impl InterpreterCore {
                     .get(&target_id)
                     .is_some_and(|child| child.hears_error);
             if event.as_str() == Some("error") && !heard {
-                let thrown = if let Some(value) = arguments.first() {
-                    value.clone()
-                } else {
-                    let prototype = self.ensure_builtin_prototype("Error")?;
-                    let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-                    self.initialize_error_like_object(
-                        error_id,
-                        "Error",
-                        "Unhandled error.".to_string(),
-                    )?;
-                    Value::Object(error_id)
-                };
-                self.replace_pending_abrupt_slots(Some((thrown.clone(), emission_label)), None)?;
+                let value = arguments.into_iter().next().unwrap_or(Value::Undefined);
+                let (thrown, thrown_label) =
+                    self.unhandled_error_event(module, value, emission_label)?;
+                self.replace_pending_abrupt_slots(Some((thrown.clone(), thrown_label)), None)?;
                 return Err(InterpreterError::UncaughtException {
                     value: self.uncaught_exception_description(&thrown),
                 });

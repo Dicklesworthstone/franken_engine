@@ -1978,6 +1978,13 @@ impl InterpreterCore {
             Value::Function(_) | Value::Closure(_) | Value::BuiltinFunction(_) => {
                 return Ok("Function".into());
             }
+            Value::Iterator(handle) => {
+                return Ok(match self.iterator_intrinsic_prototype_name(*handle) {
+                    MAP_ITERATOR_PROTOTYPE => "Map Iterator".into(),
+                    SET_ITERATOR_PROTOTYPE => "Set Iterator".into(),
+                    _ => "primitive".into(),
+                });
+            }
             _ => return Ok("primitive".into()),
         };
         if self.proxy_record(id)?.is_some() {
@@ -2002,8 +2009,23 @@ impl InterpreterCore {
             return Ok("DataView".into());
         }
         let is_array = object.is_array;
+        if object.brand() == Some("Arguments") {
+            return Ok("Arguments".into());
+        }
         if let Some(kind) = self.inspect_internal_type(id) {
             return Ok(kind);
+        }
+        if self.key_object_label_ref(id).is_some() {
+            return Ok("KeyObject".into());
+        }
+        if matches!(
+            self.crypto_objects.get(&id),
+            Some(CryptoObjectState::WebCryptoKey { .. })
+        ) {
+            return Ok("CryptoKey".into());
+        }
+        if self.is_module_namespace(id) {
+            return Ok("Module".into());
         }
         Ok(if self.inspect_is_error(id) {
             "Error".into()
@@ -2151,7 +2173,9 @@ impl InterpreterCore {
         ) {
             Ok(Value::Str(text)) => Ok(text.to_string()),
             Ok(_) => Ok("undefined".to_string()),
-            Err(InterpreterError::TypeError { got, .. }) if got == "circular structure" => {
+            Err(InterpreterError::TypeError { expected, .. })
+                if expected == "acyclic JSON value" =>
+            {
                 Ok("[Circular]".to_string())
             }
             Err(error) => Err(error),
@@ -3555,6 +3579,51 @@ impl InterpreterCore {
             }
         }
         Ok(None)
+    }
+
+    /// The name V8 gives an object in the error about a circular structure:
+    /// its constructor's, else its `Symbol.toStringTag`, else `Object`.
+    pub(super) fn circular_class_name(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+        id: ObjectId,
+    ) -> Result<String, InterpreterError> {
+        const PLAIN: &str = "Object";
+        if self.proxy_record(id)?.is_some() {
+            return Ok(PLAIN.to_string());
+        }
+        if self
+            .heap
+            .get(id.0 as usize)
+            .is_some_and(|object| object.brand() == Some("Arguments"))
+        {
+            return Ok("Arguments".to_string());
+        }
+        // The class of a native iterator is its tag, such as `Array Iterator`.
+        if !matches!(value, Value::Iterator(_))
+            && let Some(name) = self.shown_constructor_name(module, id)?
+            && name != PLAIN
+        {
+            return Ok(name);
+        }
+        let key = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
+        let mut current = Some(id);
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            let Some(owner) = current else { break };
+            let tag = self
+                .heap
+                .get(owner.0 as usize)
+                .and_then(|object| object.own_runtime_property_descriptor(&key));
+            if let Some(tag) = tag {
+                self.observe_shown(self.own_stored_runtime_property_label(owner, &key))?;
+                if let BaselineSymbolProperty::Data(Value::Str(tag)) = tag {
+                    return Ok(tag.to_string());
+                }
+            }
+            current = self.observable_prototype_of(owner);
+        }
+        Ok(PLAIN.to_string())
     }
 
     /// What Node calls an object whose prototype chain names no constructor:

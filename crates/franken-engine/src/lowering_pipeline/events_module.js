@@ -408,6 +408,8 @@
   // Keep the monitor key private as well as exported: replacing the public
   // property does not retarget already-registered monitors. Ordinary events
   // still dispatch directly through the native emitter and its IFC boundary.
+  // A data property, unlike Node's accessor: what a program stores here stays
+  // part of the state that a bounded import checks. So no value is refused.
   EventEmitter.defaultMaxListeners = 10;
   EventEmitter.captureRejections = false;
   var errorMonitor = EventEmitter.errorMonitor;

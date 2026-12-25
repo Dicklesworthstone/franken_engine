@@ -212,7 +212,23 @@
   optional('readdir', fs.readdirSync, valueResult, ['encoding', 'withFileTypes', 'recursive']);
   optional('mkdir', fs.mkdirSync, function (value) { return value === undefined ? [null] : [null, value]; }, ['mode', 'recursive']);
   optional('mkdtemp', fs.mkdtempSync, valueResult, ['encoding']);
-  optional('realpath', fs.realpathSync, valueResult, ['encoding']);
+  const realpathSync = fs.realpathSync;
+  optional('realpath', realpathSync, valueResult, ['encoding']);
+  // Node has a second form that hands the whole path to the system. Every path
+  // goes that way here, so both do the same. An error names `lstat` in both,
+  // where Node's second form names `realpath`.
+  const callbackRealpath = fs.realpath;
+  const native = [
+    [realpathSync, function (path, settings) { return realpathSync(path, settings); }],
+    [callbackRealpath, function (path, settings, cb) { callbackRealpath(path, settings, cb); }],
+  ];
+  for (let i = 0; i < native.length; i++) {
+    if (typeof native[i][0] !== 'function') continue;
+    const descriptor = create(null);
+    descriptor.value = native[i][1]; descriptor.enumerable = true;
+    descriptor.configurable = true; descriptor.writable = true;
+    define(native[i][0], 'native', descriptor);
+  }
   optional('readlink', fs.readlinkSync, valueResult, ['encoding']);
   optional('access', fs.accessSync, voidResult);
   optional('rmdir', fs.rmdirSync, voidResult, ['recursive', 'maxRetries', 'retryDelay']);

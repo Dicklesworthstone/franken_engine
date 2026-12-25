@@ -206,6 +206,36 @@ fn an_http_server_answers_as_under_node() {
     prints_as_node("http_server", &output);
 }
 
+/// `fs-extra`, `globby` and `path-scurry` take these from `fs` while they load.
+#[test]
+fn realpath_has_its_native_form() {
+    let root = temp_dir("fe_realpath_native");
+    std::fs::create_dir(root.join("real")).expect("folder");
+    std::fs::write(root.join("real/a.txt"), "a").expect("file");
+    std::os::unix::fs::symlink("real", root.join("link")).expect("link");
+    let program = root.join("main.js");
+    std::fs::write(
+        &program,
+        "const fs = require('fs');\n\
+         const same = (path) => fs.realpathSync.native(path) === fs.realpathSync(path) && path.endsWith('a.txt');\n\
+         console.log(same('link/a.txt'), fs.realpathSync.native('link/a.txt').endsWith('real/a.txt'));\n\
+         try { fs.realpathSync.native('missing'); } catch (error) { console.log(error.code); }\n\
+         fs.realpath.native('link/a.txt', (error, path) => console.log(error, path === fs.realpathSync('real/a.txt')));\n\
+         fs.realpath.native('missing', (error) => console.log(error.code));\n\
+         console.log(Object.keys(fs.realpath).join(), fs.realpathSync.native.length, fs.realpath.native.length);",
+    )
+    .expect("program");
+    let output = sandboxed(
+        &program,
+        &["builtin", "console", "module_load", "fs_read"],
+        serde_json::json!({"host_io_root": root}),
+    );
+    assert_eq!(
+        printed(&output, "realpath.native"),
+        "true true\nENOENT\nnative 2 3\nnull true\nENOENT"
+    );
+}
+
 /// Express takes its `app` function for an emitter this way.
 #[test]
 fn a_function_with_the_methods_of_an_emitter_is_one() {

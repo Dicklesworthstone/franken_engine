@@ -2915,7 +2915,8 @@ impl StackFrameInfo {
             self.file_name.clone()
         };
 
-        format!("    at {} ({})", self.function_name, location)
+        let new = if self.constructs { "new " } else { "" };
+        format!("    at {new}{} ({location})", self.function_name)
     }
 }
 
@@ -3078,7 +3079,14 @@ impl InterpreterCore {
     }
 
     fn append_stack_segment(&self, segment: &StackSegmentView<'_>, walk: &mut StackWalk<'_>) {
-        self.append_stack_frame(segment, segment.call_frames.last(), segment.active_ip, walk);
+        // Past the instructions of a program only the call site is running that
+        // the engine made for `f.call`, `Reflect.construct` or a callback.
+        if segment
+            .module
+            .is_none_or(|module| segment.active_ip < module.instructions.len())
+        {
+            self.append_stack_frame(segment, segment.call_frames.last(), segment.active_ip, walk);
+        }
         for (index, call_frame) in segment.call_frames.iter().enumerate().rev() {
             if walk.is_full() {
                 return;

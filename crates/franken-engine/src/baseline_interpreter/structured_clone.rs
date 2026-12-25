@@ -885,7 +885,12 @@ impl InterpreterCore {
             Value::Str(text) => text,
             other => JsString::from(self.value_to_string(&other)),
         });
-        let stack = own(self, "stack");
+        // Serializing an error reads its `stack`, which settles it, unless
+        // protected data chose the error: that would show later on.
+        if state.label == Label::Public {
+            self.settle_copied_stack(id)?;
+        }
+        let stack = self.shown_stack(id);
         let cause = own(self, "cause");
         let message_key = RuntimePropertyKey::String(JsString::from("message"));
         let stack_key = RuntimePropertyKey::String(JsString::from("stack"));
@@ -895,6 +900,7 @@ impl InterpreterCore {
             .join(context_label);
         let stack_label = self
             .runtime_property_label(id, &stack_key)
+            .join(stack.as_ref().map_or(&Label::Public, |(_, label)| label))
             .join(context_label);
         let cause_label = self
             .runtime_property_label(id, &cause_key)
@@ -909,15 +915,17 @@ impl InterpreterCore {
         let prototype = self.ensure_builtin_prototype(name)?;
         let clone = self.alloc_object_with_prototype(Some(prototype))?;
         state.memory.insert(id, clone);
-        self.initialize_error_object(clone, NativeErrorKind::from_intrinsic_name(name), message)?;
+        self.initialize_error_object(
+            clone,
+            NativeErrorKind::from_intrinsic_name(name),
+            message,
+            None,
+        )?;
         if message_label != Label::Public {
             self.set_own_runtime_property_label(clone, &message_key, &message_label)?;
         }
-        if let Some(stack @ Value::Str(_)) = stack {
-            self.set_object_property(clone, "stack".to_string(), stack)?;
-            if stack_label != Label::Public {
-                self.set_own_runtime_property_label(clone, &stack_key, &stack_label)?;
-            }
+        if let Some((stack @ Value::Str(_), _)) = stack {
+            self.settle_error_stack(clone, stack, &stack_label)?;
         }
         if error_label != Label::Public {
             self.join_object_mutation_label(clone, &error_label)?;

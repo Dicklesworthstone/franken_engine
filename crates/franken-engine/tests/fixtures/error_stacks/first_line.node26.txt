@@ -1,0 +1,80 @@
+class with own name | "OwnName: x"
+class with a prototype name | "ProtoName: x"
+class with a name getter | "GetName: x"
+class alone | "Error: x"
+name later | "Changed: m"
+message later | "Error: other"
+name empty | "m"
+message empty | "Error"
+both empty | ""
+name number | "5: m"
+name undefined | "Error: m"
+name null | "null: m"
+name symbol | "THROWS TypeError: Cannot convert a Symbol value to a string"
+name object | "obj: m"
+name getter throws | "THROWS TypeError: no name"
+name getter throws, second read | "late: m 2"
+name getter reads the stack | "outer(inner: m): m 2"
+read settles | "Error: m"
+inspect settles | "Error: m"
+String does not settle | "Error: other"
+hasOwn does not settle | "Error: other"
+descriptor | [
+  'get,set,enumerable,configurable',
+  'function',
+  'function',
+  'undefined',
+  false,
+  true
+]
+descriptor after a write | [ 'get,set,enumerable,configurable', 'mine' ]
+accessor names | [ '', 0, '', 1 ]
+accessors shared | [ true, true ]
+getter on another error | "Error: n"
+getter on a plain object | undefined
+getter on a number | undefined
+setter on a plain object | [ [], undefined ]
+own names | [ 'stack', 'message', 'cause' ]
+own names, no message | [ 'stack' ]
+inherited | [ 'Error: m', 'Error: m' ]
+inherited write | [ false, 'child', 'child' ]
+deleted | [ true, undefined, false ]
+frozen, write | "x"
+frozen, first read | "Error: m"
+defineProperty over it | [ 'v', false, false, true ]
+capture | "N: later"
+capture, plain | "Error"
+capture, plain, toString | "Error"
+capture, descriptor | [ 'get,set,enumerable,configurable', false, true ]
+capture over an error | "Error: later"
+capture, message getter | [ 0, 1, 'Error: g' ]
+capture, function | "f"
+capture, array | "Error"
+limit no number | [ true, undefined ]
+limit 0 | "Error: z"
+native error | "TypeError: changed"
+native error, name | "Renamed: Cannot read properties of undefined (reading 'f')"
+aggregate | "AggregateError: z"
+clone, unread | "Error: z"
+clone, read | [ 'z', 'Error: m' ]
+clone settles | "Error: m"
+clone, own name | "OwnName: x"
+DOMException | [ 'AbortError: m', true ]
+line breaks | "Error: c\nd"
+function as error | undefined
+old style with capture | "Old: x"
+inspect own name | "OwnName: x"
+inspect name later | "Changed: m"
+inspect message later | "Error: reading a.txt: m"
+inspect message after read | "Error: m <at>"
+inspect hidden | "Error: m <at>\n  [stack]: [Getter/Setter],\n  [message]: 'm'\n}"
+format %s | "OwnName: x"
+nested | "{/  e: OwnName: x"
+cause | "OwnName: e\n  cause: OwnName: c\n}"
+json | "{\"name\":\"OwnName\"}"
+keys | [ [ 'name' ], [] ]
+assign from | []
+Reflect.get receiver | "undefined"
+proxy | "undefined"
+own toString | "Error: m"
+code property | "Error: m"

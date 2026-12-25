@@ -4132,6 +4132,85 @@ fn a_callback_labels_only_what_it_passes_on() {
     );
 }
 
+/// The first line of `stack` is written at the first read from the `name` and
+/// `message` that the error has then, with their labels. A read of an error
+/// that protected data chose leaves no trace on that error.
+#[test]
+fn the_first_line_of_a_stack_keeps_the_labels_of_name_and_message() {
+    assert_still_sends(&[
+        "const e = new Error(S); e.stack;",
+        "const e = new Error('m'); e.message = S; e.stack;",
+        "const e = new Error('m'); e.name = S; require('util').inspect(e);",
+        "const p = [new Error('m'), new Error('n')]; p[S.length % 2].stack;",
+        "const e = new Error('m'); e.cause = S; if (e.stack.startsWith('Error: m'))",
+        "class V extends Error { constructor(m) { super(m); this.secret = S; this.name = 'V'; } } if (new V('m').stack.startsWith('V: m'))",
+    ]);
+    let copied = [
+        ("message given", "send(new Error(S).stack);"),
+        ("message later", "const e = new Error('m'); e.message = S; send(e.stack);"),
+        ("name later", "const e = new Error('m'); e.name = S; send(e.stack);"),
+        ("own name", "class V extends Error { constructor(m) { super(m); this.name = S; } } send(new V('m').stack);"),
+        ("prototype name", "class V extends Error {} V.prototype.name = S; send(new V('m').stack);"),
+        ("name getter", "class V extends Error { get name() { return S; } } send(new V('m').stack);"),
+        ("message getter", "class V extends Error { get message() { return S; } } send(new V().stack);"),
+        ("name object", "const e = new Error('m'); e.name = { toString() { return S; } }; send(e.stack);"),
+        ("settled", "const e = new Error('m'); e.message = S; e.stack; e.message = 'x'; send(e.stack);"),
+        ("settled by printing", "const e = new Error('m'); e.message = S; require('util').inspect(e); e.message = 'x'; send(e.stack);"),
+        ("captured", "const o = { message: S }; Error.captureStackTrace(o); send(o.stack);"),
+        ("captured, later", "const o = {}; Error.captureStackTrace(o); o.name = S; send(o.stack);"),
+        ("inherited", "const o = Object.create(new Error(S)); send(o.stack);"),
+        ("getter taken off", "const e = new Error('m'); e.message = S; send(Object.getOwnPropertyDescriptor(e, 'stack').get.call(e));"),
+        ("clone", "send(structuredClone(new Error(S)).stack);"),
+        ("clone, later", "const e = new Error('m'); e.message = S; send(structuredClone(e).stack);"),
+        ("printed", "const e = new Error('m'); e.message = S; send(require('util').inspect(e));"),
+        ("printed, name", "const e = new Error('m'); e.name = S; send(require('util').inspect(e));"),
+        ("printed, name getter", "class V extends Error { get name() { return S; } } send(require('util').inspect(new V('m')));"),
+        ("assigned", "const e = new Error('m'); e.stack = S; send(e.stack);"),
+        ("aggregate", "send(new AggregateError([], S).stack);"),
+        ("native error", "let t; try { null[S]; } catch (e) { t = e.stack; } send(t);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("chosen message", "const e = new Error('m'); e.message = ['x', 'y'][b]; if (e.stack.startsWith('Error: y')) emit(i);"),
+        ("chosen name", "const e = new Error('m'); e.name = ['x', 'y'][b]; if (e.stack.startsWith('y')) emit(i);"),
+        ("settled one", "const p = [new Error('m'), new Error('m')]; p[b].stack; p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("printed one", "const p = [new Error('m'), new Error('m')]; require('util').inspect(p[b]); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("logged one", "const p = [new Error('m'), new Error('m')]; console.log(p[b]); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("cloned one", "const p = [new Error('m'), new Error('m')]; structuredClone(p[b]); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("settled one by its getter", "const p = [new Error('m'), new Error('m')]; const { get } = Object.getOwnPropertyDescriptor(p[b], 'stack'); get.call(p[b]); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("settled one through Reflect.get", "const p = [new Error('m'), new Error('m')]; Reflect.get(p[b], 'stack'); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("settled one in a list", "const p = [new Error('m'), new Error('m')]; [p[b]].map((e) => e.stack); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("settled one by destructuring", "const p = [new Error('m'), new Error('m')]; const { stack } = p[b]; p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("printed one in a list", "const p = [new Error('m'), new Error('m')]; const l = [p[b]]; require('util').inspect(l); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("logged one in a list", "const p = [new Error('m'), new Error('m')]; console.log({ a: [p[b]] }); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("cloned one in a list", "const p = [new Error('m'), new Error('m')]; structuredClone([p[b]]); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("cloned one in a map", "const p = [new Error('m'), new Error('m')]; structuredClone(new Map([['k', p[b]]])); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("printed cause", "const p = [new Error('m'), new Error('m')]; require('util').inspect(new Error('o', { cause: p[b] })); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("formatted one", "const p = [new Error('m'), new Error('m')]; require('util').format('%s %o', p[b], p[b]); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("listed for JSON", "const p = [new Error('m'), new Error('m')]; JSON.stringify([p[b]], ['0', 'stack']); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("settled one in a loop", "const p = [new Error('m'), new Error('m')]; for (const e of [p[b]]) e.stack; p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("settled one by a comparison", "const p = [new Error('m'), new Error('m')]; [p[b], new Error('o')].sort((x, y) => (x.stack < y.stack ? -1 : 1)); p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("settled one through a Proxy", "const p = [new Error('m'), new Error('m')]; new Proxy(p[b], {}).stack; p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("settled heir of one", "const p = [new Error('m'), new Error('m')]; Object.create(p[b]).stack; p[1].message = 'z'; if (p[1].stack.startsWith('Error: m')) emit(i);"),
+        ("getter of one", "let n = 0; const p = [0, 1].map((k) => Object.defineProperty(new Error('m'), 'name', { get() { n += k; return 'N'; } })); p[b].stack; if (n) emit(i);"),
+        ("getter throws", "const e = Object.defineProperty(new Error('m'), 'name', { get() { if (b) throw 1; return 'N'; } }); try { e.stack; emit(i); } catch { }"),
+        ("name without a text", "const e = new Error('m'); e.name = ['x', Symbol('s')][b]; try { e.stack; emit(i); } catch { }"),
+        ("assigned one", "const p = [new Error('m'), new Error('m')]; p[b].stack = 'z'; if (p[1].stack === 'z') emit(i);"),
+        ("copied descriptor", "const p = [new Error('m'), new Error('n')]; const o = Object.defineProperty({}, 'stack', Object.getOwnPropertyDescriptor(p[b], 'stack')); if (o.stack.startsWith('Error: n')) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// `Error.prepareStackTrace` runs when `stack` is first read. What it returns
 /// keeps its label. What chose the hook, the number of frames, the place to
 /// start at or the error that is read counts for the run.

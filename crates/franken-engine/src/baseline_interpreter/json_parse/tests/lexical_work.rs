@@ -203,10 +203,16 @@ fn malformed_long_input_needs_work_before_its_catchable_syntax_error() {
             core.json_parse_document(&units),
             Err(InterpreterError::UncaughtException { .. })
         ));
-        assert_eq!(core.heap.len(), heap_before + 1);
+        // The error and what holds its stack.
+        assert_eq!(core.heap.len(), heap_before + 2);
         let Some(Value::Object(error)) = core.pending_exception.as_ref() else {
             panic!("invalid JSON must retain a JavaScript exception");
         };
+        assert_eq!(error.0 as usize, heap_before);
+        assert_eq!(
+            core.chain_data_property(ObjectId(error.0 + 1), "error"),
+            Some(&Value::Object(*error))
+        );
         assert_eq!(
             core.chain_data_property(*error, "name"),
             Some(&Value::str("SyntaxError"))

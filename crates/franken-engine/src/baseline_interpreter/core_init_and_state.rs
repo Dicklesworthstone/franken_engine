@@ -12405,7 +12405,7 @@ impl InterpreterCore {
         if let Value::Object(id) = &error {
             self.set_object_property(*id, "context".to_string(), value)?;
             if label != Label::Public {
-                for name in ["message", "stack", "context"] {
+                for name in ["message", "context"] {
                     let key = RuntimePropertyKey::String(JsString::from(name));
                     self.set_own_runtime_property_label(*id, &key, &label)?;
                 }

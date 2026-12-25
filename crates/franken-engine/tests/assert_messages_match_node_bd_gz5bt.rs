@@ -44,12 +44,6 @@ const DIFFERENT: &[Different] = &[
     Different {
         program: "errors",
         releases: &[],
-        rows: &["subclass =>"],
-        why: "The engine's stack says `at Sub`, V8's `at new Sub` (bd-s71sk).",
-    },
-    Different {
-        program: "errors",
-        releases: &[],
         rows: &["class =>"],
         why: "The engine does not show the source of its own modules, so their \
               classes print as functions.",

@@ -3743,10 +3743,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let prototype = self.ensure_builtin_prototype("AggregateError")?;
-        let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_aggregate_error(module, error_id, args, NativeErrorKind::AggregateError)?;
-        Ok(Value::Object(error_id))
+        self.construct_error_below(module, "AggregateError", args, None)
     }
 
     /// Steps 3-7: `message` and `cause` as for the other native errors (they
@@ -3759,13 +3756,14 @@ impl InterpreterCore {
         error_id: ObjectId,
         args: RegRange,
         kind: NativeErrorKind,
+        below: Option<StackFunction>,
     ) -> Result<(), InterpreterError> {
         let message_args = RegRange {
             start: args.start.saturating_add(1),
             count: args.count.saturating_sub(1),
         };
         let (message, msg_label) = self.error_message_with_label_from_args(module, message_args)?;
-        self.initialize_error_object_with_label(error_id, kind, message, &msg_label)?;
+        self.initialize_error_object_with_label(error_id, kind, message, &msg_label, below)?;
         self.install_error_cause(module, error_id, message_args)?;
         let prior_pending = self
             .take_pending_hostcall_result_label()
@@ -3805,6 +3803,24 @@ impl InterpreterCore {
         name: &str,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
+        self.construct_error_below(module, name, args, None)
+    }
+
+    /// A native error whose stack starts below the newest call of `below`.
+    pub(super) fn construct_error_below(
+        &mut self,
+        module: Option<&Ir3Module>,
+        name: &str,
+        args: RegRange,
+        below: Option<StackFunction>,
+    ) -> Result<Value, InterpreterError> {
+        if name == "AggregateError" {
+            let prototype = self.ensure_builtin_prototype(name)?;
+            let error_id = self.alloc_object_with_prototype(Some(prototype))?;
+            let kind = NativeErrorKind::AggregateError;
+            self.initialize_aggregate_error(module, error_id, args, kind, below)?;
+            return Ok(Value::Object(error_id));
+        }
         let (message, msg_label) = self.error_message_with_label_from_args(module, args)?;
         let prototype = self.ensure_builtin_prototype(name)?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;
@@ -3813,6 +3829,7 @@ impl InterpreterCore {
             NativeErrorKind::from_intrinsic_name(name),
             message,
             &msg_label,
+            below,
         )?;
         self.install_error_cause(module, error_id, args)?;
         if msg_label != Label::Public {
@@ -3992,23 +4009,17 @@ impl InterpreterCore {
         kind: NativeErrorKind,
         message: Option<JsString>,
         message_label: &Label,
+        below: Option<StackFunction>,
     ) -> Result<(), InterpreterError> {
         let has_message = message.is_some();
-        self.initialize_error_object(object_id, kind, message)?;
-        let name_label = self.runtime_property_label(
-            object_id,
-            &RuntimePropertyKey::String(JsString::from("name")),
-        );
+        self.initialize_error_object(object_id, kind, message, below)?;
         if has_message && message_label != &Label::Public {
             self.set_own_runtime_property_label(
                 object_id,
                 &RuntimePropertyKey::String(JsString::from("message")),
                 message_label,
             )?;
-        }
-        let stack_label = message_label.join(&name_label);
-        if stack_label != Label::Public {
-            self.label_error_stack(object_id, &stack_label)?;
+            self.join_object_mutation_label(object_id, message_label)?;
         }
         Ok(())
     }
@@ -4038,17 +4049,20 @@ impl InterpreterCore {
             object_id,
             NativeErrorKind::from_intrinsic_name(name),
             Some(message.into()),
+            None,
         )
     }
 
     /// ES2020 19.5.1.1 steps 3-4: an own non-enumerable `message` when one was
     /// given, plus V8's own non-enumerable `stack`. `name` stays inherited, so
     /// `JSON.stringify(err)` is `{}` and a subclass's prototype `name` shows.
+    /// The stack starts below the newest call of `below`.
     pub(super) fn initialize_error_object(
         &mut self,
         object_id: ObjectId,
         kind: NativeErrorKind,
         message: Option<JsString>,
+        below: Option<StackFunction>,
     ) -> Result<(), InterpreterError> {
         let index = object_id.0 as usize;
         if self.heap.get(index).is_none() {
@@ -4056,18 +4070,8 @@ impl InterpreterCore {
         }
         self.mutate_heap(|heap| heap[index].rare_mut().error_data = Some(kind));
         // V8 places the implementation-defined stack before the standard
-        // properties. Keep their order contiguous, and never project the
-        // name or message through UTF-8 (a lone surrogate is a valid unit).
-        let name = match self.chain_data_property(object_id, "name") {
-            Some(Value::Str(name)) => name.clone(),
-            _ => JsString::from("Error"),
-        };
-        let header = match &message {
-            Some(text) if name.is_empty() => text.clone(),
-            Some(text) if !text.is_empty() => name.concat(&JsString::from(": ")).concat(text),
-            _ => name,
-        };
-        self.set_error_stack(object_id, header, None)?;
+        // properties. Keep their order contiguous.
+        self.set_error_stack(object_id, below)?;
         if let Some(message) = message {
             self.set_object_property(object_id, "message".to_string(), Value::Str(message))?;
             self.set_own_property_attributes(
@@ -13943,6 +13947,7 @@ impl InterpreterCore {
             error_id,
             NativeErrorKind::AggregateError,
             Some("All promises were rejected".into()),
+            None,
         )?;
         self.set_object_property(error_id, "errors".to_string(), Value::Object(errors_array))?;
         self.set_own_property_attributes(

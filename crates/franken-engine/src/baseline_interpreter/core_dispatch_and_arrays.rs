@@ -3483,10 +3483,11 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::ErrorCaptureStackTrace => {
                 // V8 Error.captureStackTrace(target[, constructorOpt]): give
-                // `target` a non-enumerable `stack` whose first line is
+                // `target` a non-enumerable `stack` with the current frames,
+                // or those below the newest call of constructorOpt. Its first
+                // line, written at the first read, is
                 // Error.prototype.toString of the target ("Error" for a
-                // plain object, "Name: message" otherwise) above the current
-                // frames, or those below the newest call of constructorOpt.
+                // plain object, "Name: message" otherwise).
                 // A non-object target is a TypeError, as in V8.
                 let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let Value::Object(object_id) = target else {
@@ -3495,14 +3496,6 @@ impl InterpreterCore {
                         got: target.type_name().to_string(),
                     });
                 };
-                let header = match self.error_prototype_to_string(module, Value::Object(object_id))? {
-                    Value::Str(header) => header.to_string(),
-                    other => self.value_to_string(&other),
-                };
-                let header_label = self
-                    .pending_hostcall_result_label
-                    .clone()
-                    .unwrap_or(Label::Public);
                 let below = match self.builtin_arg(args, 1)? {
                     Some(function) => self.stack_start(module, &function)?,
                     None => None,
@@ -3521,8 +3514,7 @@ impl InterpreterCore {
                     object_id,
                     &RuntimePropertyKey::String(JsString::from("stack")),
                 )?;
-                self.set_error_stack(object_id, header.into(), below)?;
-                self.label_error_stack(object_id, &header_label)?;
+                self.set_error_stack(object_id, below)?;
                 Ok(Value::Undefined)
             }
             BuiltinFunctionKind::DateNow => {
@@ -10194,6 +10186,7 @@ impl InterpreterCore {
                     object_id,
                     &parent_name,
                     args,
+                    Some(&new_target_value),
                 )?;
                 if parent_name == "Array" {
                     self.initialize_array_subclass_instance(object_id, args)?;
@@ -10394,6 +10387,7 @@ impl InterpreterCore {
                     object_id,
                     parent_name,
                     args,
+                    None,
                 )?;
             }
             let this_value = Value::Object(object_id);
@@ -18687,6 +18681,7 @@ impl InterpreterCore {
                                     this_id,
                                     builtin_name,
                                     args,
+                                    None,
                                 )?;
                             }
                             let this_val = Value::Object(this_id);

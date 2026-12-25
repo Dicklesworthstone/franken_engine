@@ -114,12 +114,17 @@ fn malformed_deep_suffixes_roll_back_the_unpublished_heap() {
         ));
         assert_eq!(
             core.heap.len(),
-            heap_before + 1,
-            "only the error may escape"
+            heap_before + 2,
+            "only the error and what holds its stack may escape"
         );
         let Some(Value::Object(error)) = core.pending_exception.as_ref() else {
             panic!("invalid JSON must retain its language exception");
         };
+        assert_eq!(error.0 as usize, heap_before);
+        assert_eq!(
+            core.chain_data_property(ObjectId(error.0 + 1), "error"),
+            Some(&Value::Object(*error))
+        );
         assert_eq!(
             core.chain_data_property(*error, "name"),
             Some(&Value::str("SyntaxError"))

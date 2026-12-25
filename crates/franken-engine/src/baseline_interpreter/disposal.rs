@@ -564,7 +564,7 @@ impl InterpreterCore {
         );
         self.gc_unpin_network_values(pins);
         let (message, label) = converted?;
-        self.initialize_error_object_with_label(id, kind, message, &label)?;
+        self.initialize_error_object_with_label(id, kind, message, &label, None)?;
         self.install_suppressed_errors(id, operands)?;
         Ok(Value::Object(id))
     }
@@ -835,6 +835,7 @@ impl InterpreterCore {
             NativeErrorKind::SuppressedError,
             Some("An error was suppressed during disposal".into()),
             &label,
+            None,
         )?;
         self.install_suppressed_errors(id, [(error, label.clone()), (suppressed, label)])?;
         Ok(Value::Object(id))

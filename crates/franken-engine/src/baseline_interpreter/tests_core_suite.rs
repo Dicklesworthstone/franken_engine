@@ -10813,22 +10813,20 @@ fn error_message_and_stack_keep_utf16_and_guest_labels() {
         .unwrap();
     let prototype = core.ensure_builtin_prototype("TypeError").unwrap();
     let id = core.alloc_object_with_prototype(Some(prototype)).unwrap();
-    core.initialize_error_object_with_label(id, NativeErrorKind::TypeError, message, &label)
+    core.initialize_error_object_with_label(id, NativeErrorKind::TypeError, message, &label, None)
         .unwrap();
     assert_eq!(
         core.chain_data_property(id, "message"),
         Some(&Value::Str(text.clone()))
     );
     let header = JsString::from("TypeError: ").concat(&text);
-    assert!(
-        matches!(core.chain_data_property(id, "stack"), Some(Value::Str(stack)) if stack.utf16_index_of(&header, 0) == Some(0))
+    let (stack, label) = core.shown_stack(id).unwrap();
+    assert!(matches!(stack, Value::Str(stack) if stack.utf16_index_of(&header, 0) == Some(0)));
+    assert_eq!(label, Label::Secret);
+    assert_eq!(
+        core.runtime_property_label(id, &RuntimePropertyKey::from("message")),
+        Label::Secret
     );
-    for key in ["stack", "message"] {
-        assert_eq!(
-            core.runtime_property_label(id, &RuntimePropertyKey::from(key)),
-            Label::Secret
-        );
-    }
 }
 
 #[test]

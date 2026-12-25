@@ -32,6 +32,10 @@ use frankenengine_engine::ir_contract::{
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
 
+#[path = "support/as_node.rs"]
+mod as_node;
+use as_node::Different;
+
 fn config_with_caps(caps: &[RuntimeCapability]) -> InterpreterConfig {
     let mut config = InterpreterConfig::quickjs_defaults();
     config.granted_capabilities = BTreeSet::from([RuntimeCapability::VmDispatch]);
@@ -688,6 +692,59 @@ fn error_constructor_requires_heap_allocation_capability() {
         "expected heap allocation capability denial, got {err:?}"
     );
 }
+
+/// V8 takes the frames when an error is made and writes the text when `stack`
+/// is first read, so `this.name = 'ValidationError'` in a constructor shows.
+/// The answers are those of live Node 22.24, 24.24 and 26.15 (bd-s71sk).
+#[test]
+fn the_first_line_is_written_at_the_first_read_as_in_node() {
+    as_node::matches_node("error_stacks", "first_line", DIFFERENT);
+    as_node::matches_node("error_stacks", "printed", DIFFERENT);
+}
+
+/// The frames start where the program made the error: `new.target` and what it
+/// called are left out.
+#[test]
+fn a_stack_starts_where_the_error_was_made_as_in_node() {
+    as_node::matches_node("error_stacks", "frames", DIFFERENT);
+}
+
+const DIFFERENT: &[Different] = &[
+    Different {
+        program: "first_line",
+        releases: &[],
+        rows: &[
+            "accessors shared |",
+            "getter on another error |",
+            "getter on a plain object |",
+            "getter on a number |",
+            "Reflect.get receiver |",
+            "proxy |",
+        ],
+        why: "V8 has one pair of accessors for all errors, and they look at the \
+              receiver. Here every error has a pair of its own that keeps to it.",
+    },
+    Different {
+        program: "first_line",
+        releases: &[],
+        rows: &["capture, function |"],
+        why: "`Error.captureStackTrace` takes an object, not a function.",
+    },
+    Different {
+        program: "frames",
+        releases: &[],
+        rows: &["made by a static method:", "in a getter:"],
+        why: "V8 writes `at Factory.make` and `at get e`. The engine names the \
+              function alone: finding the class costs time for every error.",
+    },
+    Different {
+        program: "frames",
+        releases: &[],
+        rows: &["Reflect.construct, renamed:"],
+        why: "`new.target` never ran, so V8 leaves out every frame. The class \
+              has no constructor of its own, and the engine leaves out none.",
+    },
+];
 
 // The former `#[cfg(any())] mod legacy_private_api_tests` block was removed here
 // (bd-bg9l1.24). It never compiled — it referenced the removed `InterpreterCore` /

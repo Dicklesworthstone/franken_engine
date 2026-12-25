@@ -1731,7 +1731,10 @@ impl InterpreterCore {
     /// module's own code only a synthetic call site can be running, and its
     /// frame holds nothing but that call. A job that the event loop starts has
     /// no operands: the registers are what the last statement left in them.
-    fn active_operand_label(&self, module: &Ir3Module) -> Result<Option<&Label>, InterpreterError> {
+    pub(super) fn active_operand_label(
+        &self,
+        module: &Ir3Module,
+    ) -> Result<Option<&Label>, InterpreterError> {
         if self.gc_in_event_loop_phase() {
             return Ok(None);
         }
@@ -1943,11 +1946,11 @@ impl InterpreterCore {
         {
             return Ok(());
         }
-        // The first read of an error's `stack` settles whether the program's
-        // hook runs for this error, and a later read shows it.
+        // The first read of an error's `stack` runs the program's hook for this
+        // error, if one was set, and a later read shows that it ran.
         if let Value::BuiltinFunction(builtin) = entered
             && builtin.kind == BuiltinFunctionKind::ErrorStackGetter
-            && !self.error_stack_is_settled(builtin)
+            && self.error_stack_waits_for_hook(builtin)
         {
             return self.raise_for_operands(module, false);
         }

@@ -24,8 +24,6 @@ const DIFFERENT: &[(&str, &[&str])] = &[
             "destructure nested",
             "destructure object call",
             "for of iterator 5",
-            "yield* 5",
-            "yield* o",
         ],
     ),
     ("objects", &["Object.fromEntries null", "null sym"]),

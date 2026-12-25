@@ -10405,8 +10405,13 @@ fn json_parse_rolls_back_late_invalid_allocations() {
         .expect_err("invalid JSON must throw SyntaxError");
 
     assert!(matches!(error, InterpreterError::UncaughtException { .. }));
-    // Only the error object survives, not the partially parsed object/array.
-    assert_eq!(core.heap_size(), heap_before + 1);
+    // Only the error and what holds its stack survive, not the partially
+    // parsed object/array.
+    assert_eq!(core.heap_size(), heap_before + 2);
+    assert_eq!(
+        core.chain_data_property(ObjectId(heap_before as u32 + 1), "error"),
+        Some(&Value::Object(ObjectId(heap_before as u32)))
+    );
     assert_eq!(
         core.chain_data_property(ObjectId(heap_before as u32), "name"),
         Some(&Value::str("SyntaxError"))

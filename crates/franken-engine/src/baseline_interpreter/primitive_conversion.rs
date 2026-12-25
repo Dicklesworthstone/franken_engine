@@ -659,6 +659,11 @@ impl InterpreterCore {
             Value::Null => JsString::from("null"),
             Value::Undefined => JsString::from("undefined"),
             Value::Bool(value) => JsString::from(if value { "true" } else { "false" }),
+            Value::Symbol(_) => {
+                return Err(InterpreterError::type_error(
+                    "Cannot convert a Symbol value to a string",
+                ));
+            }
             other => {
                 return Err(InterpreterError::TypeError {
                     expected: "String-convertible primitive".into(),
@@ -1031,7 +1036,7 @@ mod console_confidentiality_tests {
                 }
                 let middle = object(&mut c, Some(base));
                 let error = object(&mut c, Some(middle));
-                c.initialize_error_object(error, NativeErrorKind::Error, None)
+                c.initialize_error_object(error, NativeErrorKind::Error, None, None)
                     .unwrap();
                 assert!(c.inspect_is_error(error));
                 c.set_object_property(error, "name".to_owned(), Value::str("Error"))

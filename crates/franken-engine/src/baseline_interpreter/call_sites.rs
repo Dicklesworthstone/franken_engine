@@ -3,10 +3,12 @@
 //! `Error.captureStackTrace(target, function)` starts, and
 //! `Error.prepareStackTrace(error, callSites)`, which makes the value itself.
 //!
-//! Packages use the hook to find out which file called them. V8 runs it when
-//! `stack` is first read, and so does this engine: an error made while a hook
-//! is set gets an accessor over an engine-owned holder. The holder has the
-//! ordinary text, the call sites and, from the first read on, the value.
+//! V8 takes the frames when an error is made and writes the text when `stack`
+//! is first read, so that a `name` or `message` set in between shows. Packages
+//! use the hook, which runs at that moment too, to find out which file called
+//! them. An error therefore gets a pair of accessors over an engine-owned
+//! holder, which has the frames, the call sites if a hook is set and, from the
+//! first read on, the value.
 //!
 //! Three differences from V8 remain. A hook that is set only after the error
 //! was made is not run. `getThis` and `getFunction` answer undefined, which V8
@@ -186,77 +188,74 @@ impl InterpreterCore {
         Ok(Self::format_captured_frames(&frames))
     }
 
-    /// Give `target` its own `stack`: `header` above the frames of the present
-    /// call stack, or above those that follow the newest call of `below`.
+    /// Give `target` its own `stack` with the frames of the present call stack,
+    /// or with those that follow the newest call of `below`.
     pub(super) fn set_error_stack(
         &mut self,
         target: ObjectId,
-        header: JsString,
         below: Option<StackFunction>,
     ) -> ResultOf<()> {
         let settings = self.stack_settings()?;
         let key = RuntimePropertyKey::from("stack");
-        let mut text = Value::Undefined;
-        if let Some(max_frames) = settings.limit {
-            let frames = self.capture_stack_frames(&StackTraceConfig {
-                with_receivers: settings.hook.is_some(),
-                below,
-                ..StackTraceConfig::first(max_frames)
-            });
-            let lines = Self::format_captured_frames(&frames);
-            text = Value::Str(if lines.is_empty() {
-                header
-            } else {
-                header.concat(&JsString::from(format!("\n{lines}")))
-            });
-            if settings.hook.is_some() {
-                let sites = frames
-                    .iter()
-                    .filter_map(|frame| frame.call_site())
-                    .collect();
-                let holder = self.alloc_object_with_prototype(None)?;
-                self.set_host_slots(holder, HostObjectSlots::CallSites(sites))?;
-                self.set_object_property(holder, "error".to_string(), Value::Object(target))?;
-                self.set_object_property(holder, "text".to_string(), text)?;
-                for (kind, accessor) in [
-                    (BuiltinFunctionKind::ErrorStackGetter, AccessorKind::Get),
-                    (BuiltinFunctionKind::ErrorStackSetter, AccessorKind::Set),
-                ] {
-                    let function = Value::BuiltinFunction(BuiltinFunction::bound_to(kind, holder));
-                    self.define_accessor_property(target, key.clone(), function, accessor)?;
-                }
-                // The labels are in the holder, which a getter taken off the
-                // error reads as well.
-                self.set_own_runtime_property_label(target, &key, &Label::Public)?;
-                let attributes = PropertyAttributes {
-                    writable: false,
-                    enumerable: false,
-                    configurable: true,
-                };
-                return self.set_own_property_attributes(target, &key, attributes);
-            }
+        let Some(max_frames) = settings.limit else {
+            self.set_object_property(target, "stack".to_string(), Value::Undefined)?;
+            return self.set_own_property_attributes(target, &key, NON_ENUMERABLE_DATA_ATTRIBUTES);
+        };
+        let frames = self.capture_stack_frames(&StackTraceConfig {
+            with_receivers: settings.hook.is_some(),
+            below,
+            ..StackTraceConfig::first(max_frames)
+        });
+        let holder = self.alloc_object_with_prototype(None)?;
+        if settings.hook.is_some() {
+            let sites = frames
+                .iter()
+                .filter_map(|frame| frame.call_site())
+                .collect();
+            self.set_host_slots(holder, HostObjectSlots::CallSites(sites))?;
         }
-        self.set_object_property(target, "stack".to_string(), text)?;
-        self.set_own_property_attributes(target, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)
+        let lines = Self::format_captured_frames(&frames);
+        self.set_object_property(holder, "error".to_string(), Value::Object(target))?;
+        self.set_object_property(holder, "frames".to_string(), Value::str(lines))?;
+        for (kind, accessor) in [
+            (BuiltinFunctionKind::ErrorStackGetter, AccessorKind::Get),
+            (BuiltinFunctionKind::ErrorStackSetter, AccessorKind::Set),
+        ] {
+            let function = Value::BuiltinFunction(BuiltinFunction::bound_to(kind, holder));
+            self.define_accessor_property(target, key.clone(), function, accessor)?;
+        }
+        // The labels are in the holder, which a getter taken off the error
+        // reads as well.
+        self.set_own_runtime_property_label(target, &key, &Label::Public)?;
+        let attributes = PropertyAttributes {
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        };
+        self.set_own_property_attributes(target, &key, attributes)
     }
 
-    /// Label the text that `set_error_stack` has just given `target`.
-    pub(super) fn label_error_stack(&mut self, target: ObjectId, label: &Label) -> ResultOf<()> {
+    /// Give an error that `set_error_stack` has just prepared a finished
+    /// `stack`: the one of the error that it is a copy of.
+    pub(super) fn settle_error_stack(
+        &mut self,
+        error: ObjectId,
+        stack: Value,
+        label: &Label,
+    ) -> ResultOf<()> {
         let own = self
             .heap
-            .get(target.0 as usize)
+            .get(error.0 as usize)
             .and_then(|object| object.own_runtime_property_value(&"stack".into()));
-        match own.as_ref().and_then(Self::error_stack_holder) {
-            Some(holder) => self.set_own_runtime_property_label(holder, &"text".into(), label)?,
-            None => self.set_own_runtime_property_label(target, &"stack".into(), label)?,
-        }
-        if *label != Label::Public {
-            self.join_object_mutation_label(target, label)?;
-        }
-        Ok(())
+        let (owner, name) = match own.as_ref().and_then(Self::error_stack_holder) {
+            Some(holder) => (holder, "value"),
+            None => (error, "stack"),
+        };
+        self.set_object_property(owner, name.to_string(), stack)?;
+        self.set_own_runtime_property_label(owner, &name.into(), label)
     }
 
-    /// The holder behind a `stack` that a hook makes.
+    /// The holder behind the `stack` of an error.
     fn error_stack_holder(stack: &Value) -> Option<ObjectId> {
         match stack {
             Value::Accessor { get: Some(get), .. } => match get.as_ref() {
@@ -280,16 +279,25 @@ impl InterpreterCore {
         ))
     }
 
-    /// Whether the `stack` behind this getter was read or assigned before.
-    pub(super) fn error_stack_is_settled(&self, getter: &BuiltinFunction) -> bool {
-        getter
-            .bound_object
-            .is_some_and(|holder| self.held_by_stack(ObjectId(holder), "value").is_some())
+    /// Whether reading the `stack` behind this getter runs a program's hook:
+    /// one was set when the error was made, and nothing read or assigned the
+    /// `stack` since.
+    pub(super) fn error_stack_waits_for_hook(&self, getter: &BuiltinFunction) -> bool {
+        getter.bound_object.map(ObjectId).is_some_and(|holder| {
+            self.has_call_sites(holder) && self.held_by_stack(holder, "value").is_none()
+        })
+    }
+
+    fn has_call_sites(&self, holder: ObjectId) -> bool {
+        self.heap
+            .get(holder.0 as usize)
+            .and_then(HeapObject::host_slots)
+            .is_some_and(|slots| matches!(slots, HostObjectSlots::CallSites(_)))
     }
 
     /// The own or inherited `stack` of `error` for engine code that prints it:
     /// text, or whatever a program put there. Runs nothing. The label is the
-    /// one of a text that a holder keeps; any other `stack` has its label
+    /// one of a text that a holder stands for; any other `stack` has its label
     /// where every property has it.
     pub(super) fn shown_stack(&self, error: ObjectId) -> Option<(Value, Label)> {
         let stack = self.chain_data_property(error, "stack")?;
@@ -298,35 +306,141 @@ impl InterpreterCore {
         };
         self.held_by_stack(holder, "value")
             .filter(|(value, _)| matches!(value, Value::Str(_)))
-            .or_else(|| self.held_by_stack(holder, "text"))
+            .or_else(|| {
+                let (line, label) = self.plain_first_line(self.error_of_stack(holder)?);
+                Some((self.stack_text(holder, line), label))
+            })
     }
 
-    /// Run the hook for a `stack` that is about to be printed, if nothing read
-    /// it before. Gives back the label of what the hook threw; the ordinary
-    /// text is printed then.
-    pub(super) fn run_shown_stack_hook(
-        &mut self,
-        module: Option<&Ir3Module>,
-        error: ObjectId,
-    ) -> ResultOf<Label> {
-        let holder = self
-            .chain_data_property(error, "stack")
-            .and_then(Self::error_stack_holder);
-        let Some(holder) = holder else {
-            return Ok(Label::Public);
-        };
-        match self.error_stack_value(module, holder) {
-            Ok(_) => Ok(Label::Public),
-            Err(InterpreterError::UncaughtException { value }) => {
-                Ok(self.take_thrown_value(value).1)
-            }
-            Err(error) => Err(error),
+    fn error_of_stack(&self, holder: ObjectId) -> Option<ObjectId> {
+        match self.held_by_stack(holder, "error")?.0 {
+            Value::Object(error) => Some(error),
+            _ => None,
         }
     }
 
-    /// The value of a `stack` and its label, made by the program's hook when
-    /// this is the first read. The hook in force then is the one that runs.
-    /// Errors that a hook makes, or reads, have the ordinary text.
+    /// The first line of a `stack` as `Error.prototype.toString` makes it, from
+    /// the `name` and `message` that the error has or inherits as data.
+    fn plain_first_line(&self, error: ObjectId) -> (JsString, Label) {
+        let read = |key: &str| match self.chain_data_property(error, key) {
+            None | Some(Value::Undefined | Value::Accessor { .. }) => None,
+            Some(Value::Str(text)) => Some(text.clone()),
+            Some(other) => Some(JsString::from(self.value_to_string(other))),
+        };
+        let name = read("name").unwrap_or_else(|| JsString::from("Error"));
+        let message = read("message").unwrap_or_else(|| JsString::from(""));
+        let label = self
+            .runtime_property_label(error, &"name".into())
+            .join(&self.runtime_property_label(error, &"message".into()));
+        let line = if name.is_empty() {
+            message
+        } else if message.is_empty() {
+            name
+        } else {
+            name.concat(&JsString::from(": ")).concat(&message)
+        };
+        (line, label)
+    }
+
+    /// The first line for a program that reads the `stack`: getters and
+    /// conversions run, and what they throw reaches the reader.
+    fn first_line(&mut self, module: &Ir3Module, error: ObjectId) -> ResultOf<(JsString, Label)> {
+        let earlier = self.take_pending_hostcall_result_label();
+        let line = self.error_prototype_to_string(module, Value::Object(error));
+        let label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        self.join_into_pending_hostcall_result_label(earlier)?;
+        match line {
+            Ok(Value::Str(line)) => Ok((line, label)),
+            Ok(other) => Ok((JsString::from(self.value_to_string(&other)), label)),
+            Err(error) => {
+                self.join_into_pending_hostcall_result_label(Some(label))?;
+                Err(error)
+            }
+        }
+    }
+
+    fn stack_text(&self, holder: ObjectId, first_line: JsString) -> Value {
+        Value::Str(match self.held_by_stack(holder, "frames") {
+            Some((Value::Str(frames), _)) if !frames.is_empty() => {
+                first_line.concat(&JsString::from("\n")).concat(&frames)
+            }
+            _ => first_line,
+        })
+    }
+
+    /// Settle the `stack` of an error that is about to be copied, if nothing
+    /// read it before. Runs nothing.
+    pub(super) fn settle_copied_stack(&mut self, error: ObjectId) -> ResultOf<()> {
+        let holder = self
+            .chain_data_property(error, "stack")
+            .and_then(Self::error_stack_holder);
+        if let Some(holder) = holder {
+            self.error_stack_value(None, holder)?;
+        }
+        Ok(())
+    }
+
+    /// The `stack` of an error that is about to be printed, read as a program
+    /// reads it, and the label of what that shows. `None` if the read throws.
+    pub(super) fn read_shown_stack(
+        &mut self,
+        module: Option<&Ir3Module>,
+        error: ObjectId,
+    ) -> ResultOf<(Option<Value>, Label)> {
+        let Some(stack) = self.chain_data_property(error, "stack").cloned() else {
+            return Ok((None, Label::Public));
+        };
+        let read = match (Self::error_stack_holder(&stack), &stack) {
+            (Some(holder), _) => self.error_stack_value(module, holder),
+            (None, Value::Accessor { .. }) => {
+                // A program's own getter runs only where its labels are kept.
+                if module.is_none() || self.active_inline_callback_context_label.is_none() {
+                    return Ok((None, Label::Public));
+                }
+                self.resolve_accessor_get(module, stack, Value::Object(error))
+                    .map(|value| (value, Label::Public))
+            }
+            // Its label is where every property has it.
+            (None, _) => return Ok((Some(stack), Label::Public)),
+        };
+        self.unless_thrown(read)
+    }
+
+    /// `Error.prototype.toString` of an error that is about to be printed.
+    /// `None` if that throws.
+    pub(super) fn shown_first_line(
+        &mut self,
+        module: Option<&Ir3Module>,
+        error: ObjectId,
+    ) -> ResultOf<(Option<JsString>, Label)> {
+        let line = match module {
+            Some(module) => self.first_line(module, error),
+            None => Ok(self.plain_first_line(error)),
+        };
+        self.unless_thrown(line)
+    }
+
+    /// What a program's code throws while its error is printed changes the
+    /// print and goes no further.
+    fn unless_thrown<T>(&mut self, read: ResultOf<(T, Label)>) -> ResultOf<(Option<T>, Label)> {
+        let shown = match read {
+            Ok((value, label)) => (Some(value), label),
+            Err(InterpreterError::UncaughtException { value }) => {
+                (None, self.take_thrown_value(value).1)
+            }
+            // A `name` or `message` without a text, such as a symbol.
+            Err(error) if Self::js_catchable_error_name(&error).is_some() => (None, Label::Public),
+            Err(error) => return Err(error),
+        };
+        self.observe_scoped_callback_result()?;
+        Ok(shown)
+    }
+
+    /// The value of a `stack` and its label, made when this is the first read,
+    /// by the program's hook if there is one. The hook in force then is the one
+    /// that runs. Errors that a hook makes, or reads, have the ordinary text.
     fn error_stack_value(
         &mut self,
         module: Option<&Ir3Module>,
@@ -335,24 +449,42 @@ impl InterpreterCore {
         if let Some(found) = self.held_by_stack(holder, "value") {
             return Ok(found);
         }
-        // This read settles the value: the hook runs now or never. Either way
-        // the program can find out later which error it was, as with an
-        // iterator that was used up, so what chose the error counts for the run.
-        let observed = self.json_parse_context_label()?;
-        self.raise_run_label(&observed)?;
-        self.raise_for_drained_iterator(module)?;
-        let hook = match module {
-            Some(_) if !self.stack_hook_running => self.stack_settings()?.hook,
-            _ => None,
-        };
+        // The first read settles the value, and the program can find out later
+        // which error it was, as with an iterator that was used up.
+        let mut chosen_by = self.json_parse_context_label()?;
+        if let Some(module) = module
+            && let Some(operands) = self.active_operand_label(module)?
+        {
+            chosen_by = chosen_by.join(operands);
+        }
+        let mut hook = None;
+        if self.has_call_sites(holder) {
+            // The hook runs now or never, so what chose the error counts for
+            // the run.
+            self.raise_run_label(&chosen_by)?;
+            if module.is_some() && !self.stack_hook_running {
+                hook = self.stack_settings()?.hook;
+            }
+        }
+        let error = self.error_of_stack(holder);
         let (value, label) = match hook {
-            None => self
-                .held_by_stack(holder, "text")
-                .unwrap_or((Value::Undefined, Label::Public)),
+            None => {
+                let (line, label) = match (module, error) {
+                    (Some(module), Some(error)) => self.first_line(module, error)?,
+                    (None, Some(error)) => self.plain_first_line(error),
+                    (_, None) => (JsString::from("Error"), Label::Public),
+                };
+                let text = self.stack_text(holder, line);
+                if chosen_by != Label::Public && !self.has_call_sites(holder) {
+                    // An error that protected data chose is read without
+                    // settling it, so nothing is left to find out. A `message`
+                    // that changes after this read shows, unlike in V8.
+                    return Ok((text, label));
+                }
+                (text, label)
+            }
             Some(hook) => {
-                let error = self
-                    .held_by_stack(holder, "error")
-                    .map_or(Value::Undefined, |(error, _)| error);
+                let error = error.map_or(Value::Undefined, Value::Object);
                 let sites = self.alloc_call_sites(holder)?;
                 let receiver =
                     Value::BuiltinFunction(BuiltinFunction::standard_constructor("Error"));

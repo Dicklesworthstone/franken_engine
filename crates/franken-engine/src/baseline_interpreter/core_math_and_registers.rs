@@ -10139,6 +10139,10 @@ impl InterpreterCore {
                 ) => {
                     self.dispatch_builtin_hostcall(&format!("builtin:{name}"), args, Some(module))?
                 }
+                Some(name) if ERROR_PROTOTYPE_NAMES.contains(&name) => {
+                    let below = self.stack_start(module, new_target)?;
+                    self.construct_error_below(Some(module), name, args, below)?
+                }
                 _ => self.dispatch_builtin_function(module, builtin, args, None, None)?,
             },
         };
@@ -12872,11 +12876,24 @@ impl InterpreterCore {
         object_id: ObjectId,
         builtin_name: &str,
         args: RegRange,
+        new_target: Option<&Value>,
     ) -> Result<(), InterpreterError> {
-        match builtin_name {
-            "AggregateError" => {
-                self.initialize_aggregate_error(module, object_id, args, NativeErrorKind::Other)?
+        // The stack of an error starts where the program made it: V8 leaves
+        // out new.target and what it called.
+        let below = match (module, new_target) {
+            (Some(module), Some(class)) if ERROR_PROTOTYPE_NAMES.contains(&builtin_name) => {
+                self.stack_start(module, class)?
             }
+            _ => None,
+        };
+        match builtin_name {
+            "AggregateError" => self.initialize_aggregate_error(
+                module,
+                object_id,
+                args,
+                NativeErrorKind::Other,
+                below,
+            )?,
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
             | "EvalError" | "URIError" => {
                 let (message, msg_label) = self.error_message_with_label_from_args(module, args)?;
@@ -12885,6 +12902,7 @@ impl InterpreterCore {
                     NativeErrorKind::Other,
                     message,
                     &msg_label,
+                    below,
                 )?;
                 self.install_error_cause(module, object_id, args)?;
                 if msg_label != Label::Public {

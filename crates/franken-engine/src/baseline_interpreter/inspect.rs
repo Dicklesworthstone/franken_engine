@@ -3972,11 +3972,10 @@ impl InterpreterCore {
             braces = ("{".to_string(), "}");
             body = Body::Plain;
         } else if !plain && self.prints_as_error(id) {
-            let thrown = self.run_shown_stack_hook(state.module, id)?;
-            let stack = self.shown_stack(id);
-            let shown = stack.map_or(Label::Public, |(_, label)| label);
-            self.observe_shown(thrown.join(&shown))?;
-            let text = self.inspect_error(state, id, constructor.as_deref(), &tag, &mut properties);
+            let (stack, label) = self.read_shown_stack(state.module, id)?;
+            self.observe_shown(label)?;
+            let kind = (constructor.as_deref(), tag.as_str());
+            let text = self.inspect_error(state, id, kind, stack, &mut properties)?;
             if properties.is_empty() && inherited.is_empty() {
                 return Ok(text);
             }
@@ -4429,28 +4428,48 @@ impl InterpreterCore {
     /// constructor name worked in and continuation lines indented. What the
     /// error wraps (`cause`, `errors`) is shown though it is not enumerable.
     fn inspect_error(
-        &self,
-        state: &InspectState<'_>,
+        &mut self,
+        state: &mut InspectState<'_>,
         id: ObjectId,
-        constructor: Option<&str>,
-        tag: &str,
+        (constructor, tag): (Option<&str>, &str),
+        stack: Option<Value>,
         properties: &mut Vec<(InspectKey, InspectProperty, bool)>,
-    ) -> String {
-        // Own or inherited data properties; accessors are not run.
-        let read = |key: &str| self.chain_data_property(id, key).cloned();
-        let name = match read("name") {
+    ) -> Result<String, InterpreterError> {
+        let mut stack = match stack {
+            Some(Value::Str(stack)) if !stack.is_empty() => stack.to_string(),
+            other => {
+                let (line, label) = self.shown_first_line(state.module, id)?;
+                self.observe_shown(label)?;
+                let Some(line) = line else {
+                    let kind = if tag.is_empty() { "Error" } else { tag };
+                    return Ok(format!("[object {kind}]"));
+                };
+                match other {
+                    Some(value) if value.is_truthy() => {
+                        let below = self.inspect_odd_stack(state, id, &value)?;
+                        format!("{line}\n    {below}")
+                    }
+                    _ => line.to_string(),
+                }
+            }
+        };
+        // Own or inherited data properties. The stack shows what an accessor
+        // said.
+        let name = self.chain_data_property(id, "name").cloned();
+        let odd_name = name.as_ref().is_some_and(|name| {
+            !matches!(
+                name,
+                Value::Undefined | Value::Null | Value::Str(_) | Value::Accessor { .. }
+            )
+        });
+        let name = match name {
             None | Some(Value::Undefined | Value::Null) => "Error".to_string(),
+            Some(Value::Accessor { .. }) => String::new(),
             Some(value) => self.value_to_string(&value),
         };
-        let message = match read("message") {
-            None | Some(Value::Undefined) => String::new(),
-            Some(value) => self.value_to_string(&value),
-        };
-        let mut stack = match self.shown_stack(id) {
-            Some((Value::Str(stack), _)) if !stack.is_empty() => stack.to_string(),
-            _ if message.is_empty() => name.clone(),
-            _ if name.is_empty() => message.clone(),
-            _ => format!("{name}: {message}"),
+        let message = match self.chain_data_property(id, "message") {
+            None | Some(Value::Undefined | Value::Accessor { .. }) => String::new(),
+            Some(value) => self.value_to_string(value),
         };
         // Keys whose value the stack already shows are not repeated.
         properties.retain(|(key, property, _)| {
@@ -4469,14 +4488,6 @@ impl InterpreterCore {
                 _ => true,
             }
         });
-        // V8 has a pair of accessors for the stack of an error.
-        if state.show_hidden && self.inspect_is_error(id) {
-            for (key, property, enumerable) in properties.iter_mut() {
-                if key.is("stack") && !*enumerable {
-                    *property = InspectProperty::GetterSetter(None);
-                }
-            }
-        }
         for (key, property, enumerable) in self.inspect_own_string_properties_filtered(id, true) {
             let wrapped = match key.as_str() {
                 Some("cause" | "error" | "suppressed") => true,
@@ -4491,6 +4502,10 @@ impl InterpreterCore {
             {
                 properties.push((InspectKey::String(key), property, enumerable));
             }
+        }
+        if odd_name {
+            let prefix = self.inspect_prefix(constructor, tag, "Error", "");
+            stack = stack.replacen(&name, &format!("{name} [{}]", prefix.trim_end()), 1);
         }
         // `improveStack`: name the constructor when a normal-looking stack
         // does not (`class MyError extends Error {}` prints `MyError: ...`).
@@ -4524,9 +4539,9 @@ impl InterpreterCore {
             Some(offset) => {
                 // Frames that the cause prints as well are left out here.
                 let frames_at = search_from + offset + 1;
-                let cause_stack = match read("cause") {
-                    Some(Value::Object(cause)) if self.prints_as_error(cause) => {
-                        match self.shown_stack(cause) {
+                let cause_stack = match self.chain_data_property(id, "cause") {
+                    Some(Value::Object(cause)) if self.prints_as_error(*cause) => {
+                        match self.shown_stack(*cause) {
                             Some((Value::Str(text), _)) => Some(text.to_string()),
                             _ => None,
                         }
@@ -4558,7 +4573,31 @@ impl InterpreterCore {
             let indentation = " ".repeat(state.indentation);
             stack = stack.replace('\n', &format!("\n{indentation}"));
         }
-        stack
+        Ok(stack)
+    }
+
+    /// A `stack` that a program replaced by something else than a text. Node
+    /// prints it without counting levels: nothing in it is too deep, and
+    /// nothing shares a line.
+    fn inspect_odd_stack(
+        &mut self,
+        state: &mut InspectState<'_>,
+        error: ObjectId,
+        stack: &Value,
+    ) -> Result<String, InterpreterError> {
+        let compact = state.compact;
+        let depth = state.current_depth;
+        if compact != INSPECT_COMPACT_TRUE {
+            state.compact = 0;
+        }
+        state.seen.push(InspectIdentity::Object(error.0));
+        state.indentation += 4;
+        let rendered = self.inspect_value(state, stack, i64::MIN / 2);
+        state.indentation -= 4;
+        state.seen.pop();
+        state.current_depth = depth;
+        state.compact = compact;
+        rendered
     }
 
     /// The print method of `Buffer`: the first bytes, then what a program

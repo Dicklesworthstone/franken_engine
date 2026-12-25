@@ -5496,11 +5496,9 @@ impl InterpreterCore {
         };
         // A literal's pattern and flags are strings already: no ToString.
         let pattern = match pattern_source {
-            Value::Undefined => String::new(),
-            Value::Str(text) => text.to_string(),
-            other => self
-                .scoped_conversion(|this| this.conversion_to_string(module, other))?
-                .to_string(),
+            Value::Undefined => JsString::from(""),
+            Value::Str(text) => text,
+            other => self.scoped_conversion(|this| this.conversion_to_string(module, other))?,
         };
         let flags = match flags_source {
             Value::Undefined => String::new(),
@@ -5509,6 +5507,7 @@ impl InterpreterCore {
                 .scoped_conversion(|this| this.conversion_to_string(module, other))?
                 .to_string(),
         };
+        let pattern = regexp_syntax::pattern_text(&pattern, &flags);
         // ES2020 21.2.3.2.2 RegExpInitialize: invalid flags or a pattern that
         // does not parse are a SyntaxError here, not at the first match (the
         // literal's early-error rule). A pattern in the compiled cache already
@@ -5929,6 +5928,7 @@ impl InterpreterCore {
     pub(super) fn regexp_create_source(&self, pattern: &Value) -> String {
         match pattern {
             Value::Undefined => String::new(),
+            Value::Str(text) => regexp_syntax::pattern_text(text, ""),
             other => self.value_to_string(other),
         }
     }
@@ -6051,10 +6051,10 @@ impl InterpreterCore {
             }
             None => {
                 let source = match pattern {
-                    Value::Undefined => String::new(),
+                    Value::Undefined => JsString::from(""),
                     _ => {
                         self.clear_pending_hostcall_result_label();
-                        let text = self.builtin_arg_text(Some(module), args, 0)?;
+                        let text = self.builtin_arg_js_text(Some(module), args, 0)?;
                         if let Some(pending) = self.take_pending_hostcall_result_label() {
                             observed = observed.join(&pending);
                         }
@@ -6072,7 +6072,7 @@ impl InterpreterCore {
                         text
                     }
                 };
-                (source, flags)
+                (regexp_syntax::pattern_text(&source, &flags), flags)
             }
         };
         if let Some(message) = regexp_literal_early_error(&source, &flags) {
@@ -6138,10 +6138,7 @@ impl InterpreterCore {
                 (source, flags, last_index)
             }
             None => {
-                let source = match pattern {
-                    Value::Undefined => String::new(),
-                    other => self.value_to_string(other),
-                };
+                let source = self.regexp_create_source(pattern);
                 (source, "g".to_string(), Value::Int(0))
             }
         };

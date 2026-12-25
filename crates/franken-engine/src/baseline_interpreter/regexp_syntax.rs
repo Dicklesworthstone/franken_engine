@@ -23,6 +23,8 @@
 //!   `regexp_input`, so a dot, class or escaped half consumes exactly one
 //!   unit. A quantifier after a literal supplementary character applies to
 //!   its low half. Unicode capture names remain Unicode identifiers.
+//! - An unpaired surrogate written into the pattern itself arrives as its
+//!   escape ([`pattern_text`]).
 //! - With `u`/`v`, a `\uHHHH` high/low pair is the supplementary character
 //!   it encodes. The existing scalar matcher cannot match a lone surrogate.
 //!
@@ -33,6 +35,7 @@
 
 use std::borrow::Cow;
 
+use super::JsString;
 use super::regexp_input::encode_code_unit;
 
 mod emoji_sequences;
@@ -51,6 +54,48 @@ const NEVER: &str = r"[^\s\S]";
 const ANY: &str = r"[\s\S]";
 const HIGH_SURROGATES: (u32, u32) = (0xD800, 0xDBFF);
 const LOW_SURROGATES: (u32, u32) = (0xDC00, 0xDFFF);
+
+/// The text a RegExp with `flags` keeps and compiles for `pattern`. Rust text
+/// holds no unpaired surrogate and the UTF-8 projection has U+FFFD in its
+/// place, which matches something else, so each becomes the escape for the
+/// same code unit: `[\ud800-\udbff]` built from characters instead of escapes
+/// is how XML name patterns are often written. `source` reads the escape back,
+/// as it does for a line terminator.
+pub(super) fn pattern_text(pattern: &JsString, flags: &str) -> String {
+    if let Some(text) = pattern.as_str() {
+        return text.to_string();
+    }
+    let unicode = flags.contains(['u', 'v']);
+    let mut text = String::with_capacity(pattern.len() + 16);
+    // After a backslash that escapes the next character.
+    let mut escaped = false;
+    for unit in char::decode_utf16(pattern.encode_utf16()) {
+        match unit {
+            Ok(character) => {
+                escaped = character == '\\' && !escaped;
+                text.push(character);
+                continue;
+            }
+            // `\` before it is a SyntaxError with `u`, which no escape of the
+            // surrogate would be.
+            Err(_) if unicode && escaped => text.push(char::REPLACEMENT_CHARACTER),
+            Err(lone) => {
+                if !escaped {
+                    text.push('\\');
+                }
+                let unit = lone.unpaired_surrogate();
+                // Braces keep it from pairing with an escape beside it.
+                text.push_str(&if unicode {
+                    format!("u{{{unit:x}}}")
+                } else {
+                    format!("u{unit:04x}")
+                });
+            }
+        }
+        escaped = false;
+    }
+    text
+}
 
 /// Rewrite a JavaScript pattern with `flags` into `regex` syntax. Patterns
 /// with nothing to rewrite are returned as they are.

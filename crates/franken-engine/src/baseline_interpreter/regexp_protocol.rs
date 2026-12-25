@@ -1151,10 +1151,10 @@ impl InterpreterCore {
         self.observe_pending_protocol_label(&mut observed);
         let source = match regexp {
             Value::Undefined => String::new(),
-            other => self
-                .protocol_to_string_observed(module, other, &mut observed)?
-                .as_utf8_projection()
-                .to_string(),
+            other => {
+                let text = self.protocol_to_string_observed(module, other, &mut observed)?;
+                regexp_syntax::pattern_text(&text, flags)
+            }
         };
         // Fast path: when %RegExp.prototype% is pristine, skip allocating a
         // transient RegExp object for `match`/`search` while preserving exact

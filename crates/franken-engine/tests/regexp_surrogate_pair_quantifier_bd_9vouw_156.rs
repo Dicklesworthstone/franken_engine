@@ -421,6 +421,74 @@ const longest = "©️x©️©😀".match(/[\p{Basic_Emoji}\q{©|©️x}]/gv);
     );
 }
 
+/// A half written into the pattern itself, not as an escape, was U+FFFD to the
+/// matcher: XML name patterns (domino, under turndown) were refused with "Range
+/// out of order", and a lone half matched nothing. The rows are Node v26.15.1's.
+#[test]
+fn unpaired_halves_in_a_pattern_match_themselves() {
+    let source = r##"
+const H = '\ud83d', L = '\ude00', E = H + L;
+const units = (s) => (s === undefined ? '-' : [...Array(s.length).keys()].map((i) => s.charCodeAt(i).toString(16)).join(' '));
+const show = (r) => (Array.isArray(r) ? r.map(units).join('|') : String(r));
+const rows = [
+  // Ranges written with the characters themselves, as in XML name patterns.
+  () => new RegExp('[\ud800-\udb7f\udc00-\udfff]').exec('a' + E),
+  () => ('x' + E + 'y').match(new RegExp('[\ud800-\udb7f\udc00-\udfff]', 'g')),
+  () => new RegExp('^[a\ud800-\udb7f\udc00-\udfff]+$').test('a' + E),
+  () => new RegExp('^[^' + H + ']$').test(H),
+  () => new RegExp('[\\ud83d' + L + ']', 'g')[Symbol.match](E + L),
+  () => new RegExp('[' + E + '-' + H + ']'),
+  // One half alone, in a group, an alternative, behind an anchor or a backslash.
+  () => new RegExp(H).exec('a' + E).index + ' ' + new RegExp(L).exec('a' + E).index,
+  () => new RegExp('(' + H + ')(' + L + ')').exec(E),
+  () => new RegExp(H + '|' + L, 'g')[Symbol.match](E),
+  () => new RegExp('(?<=' + H + ')' + L).exec(E),
+  () => new RegExp('\\' + H + '\\\\' + L).test(H + '\\' + L),
+  () => new RegExp('\ufffd').test(H) + ' ' + new RegExp(H).test('\ufffd'),
+  // The other ways to a RegExp.
+  () => RegExp(new RegExp(L), 'g')[Symbol.match](E + L),
+  () => new RegExp(new RegExp(L).source).test(E),
+  () => /x/.compile(L, 'g')[Symbol.match](E),
+  () => ('a' + E).match(L) + '' === L,
+  () => ('a' + E).search(L) + ' ' + ('a' + E).search({ toString: () => H }),
+  () => [...('a' + E).matchAll(L)].map((m) => m.index).join(),
+  () => ('a' + E + 'b').split(new RegExp(L)),
+  () => ('a' + E).replace(new RegExp(L), 'x').length,
+  // With `u` a half matches only when it stands alone, and never pairs.
+  () => new RegExp(H, 'u').test(E) + ' ' + new RegExp(H, 'u').test('a' + H),
+  () => new RegExp('[' + H + '-' + '\ud83f' + ']', 'u').exec('a\ud83e'),
+  () => new RegExp(H + '\\ude00', 'u').test(E),
+  () => new RegExp('\\' + H, 'u'),
+];
+rows.map((row) => { try { return show(row()); } catch (error) { return error.name; } }).join('\n');
+"##;
+    let expected = r##"d83d
+d83d|de00
+true
+false
+d83d|de00|de00
+SyntaxError
+1 2
+d83d de00|d83d|de00
+d83d|de00
+de00
+true
+false false
+de00|de00
+true
+de00
+true
+2 1
+2
+61 d83d|62
+3
+false true
+d83e
+false
+SyntaxError"##;
+    assert_eq!(eval(source), expected);
+}
+
 /// bd-ufeaw: running Unicode property-escape and full-string regexes over a
 /// 2,162,688-UTF-16-unit string containing unpaired surrogates (matching the
 /// size and representation of Test262 `property-escapes/generated` subjects)

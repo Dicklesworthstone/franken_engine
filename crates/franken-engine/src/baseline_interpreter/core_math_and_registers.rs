@@ -11578,6 +11578,7 @@ impl InterpreterCore {
                 self.name_anonymous_function_value(module, &value, &key)?;
             }
             self.run_pre_runtime_property_access_hook(module, target, &key)?;
+            self.run_pre_prototype_write_hook(Some(module), target, &key)?;
             self.set_own_runtime_property_label(target, &key, &label)?;
             self.set_object_runtime_property(target, key.clone(), value)?;
             self.set_own_property_attributes(target, &key, PropertyAttributes::DEFAULT)?;

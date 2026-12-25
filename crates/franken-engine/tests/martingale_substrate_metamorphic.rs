@@ -767,6 +767,7 @@ impl HistoricalCaseGenerator {
             operation: GuardplaneOperation::Call {
                 callee_name: Some("test_function".to_string()),
                 arg_count: 0,
+                compiles_text: false,
             },
             posterior: Posterior::default_prior(),
             risk_state: RiskState::Benign,
@@ -849,6 +850,7 @@ impl MartingaleDecisionAdapter {
             operation: GuardplaneOperation::Call {
                 callee_name: Some("test_function".to_string()),
                 arg_count: 0,
+                compiles_text: false,
             },
             posterior: Posterior::default_prior(),
             risk_state: RiskState::Benign,

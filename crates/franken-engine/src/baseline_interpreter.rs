@@ -17154,6 +17154,24 @@ pub trait InterpreterHook: Send + Sync {
         Ok(self.pre_property_access(ctx, target, &legacy_key))
     }
 
+    /// Called when a read of `__proto__` gave the program a built-in
+    /// prototype, with the name of its constructor.
+    fn prototype_read(&self, _prototype: &str) {}
+
+    /// Called before the program writes or defines a property of a built-in
+    /// prototype, or replaces the object it inherits from (key `__proto__`).
+    /// `prototype` is the name of its constructor. It comes after
+    /// [`InterpreterHook::pre_property_access_typed`] and does not depend on
+    /// how the program got hold of the object.
+    fn pre_prototype_write(
+        &self,
+        _ctx: &HookContext,
+        _prototype: &str,
+        _key: &HookPropertyKey,
+    ) -> HookAction {
+        HookAction::Allow
+    }
+
     fn pre_call(&self, ctx: &HookContext, callee: &FunctionRef, args: &[Value]) -> HookAction;
 
     fn pre_allocation(&self, ctx: &HookContext, kind: AllocKind, size_hint: usize) -> HookAction;

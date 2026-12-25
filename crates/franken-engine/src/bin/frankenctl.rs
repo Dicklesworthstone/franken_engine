@@ -11283,6 +11283,7 @@ fn guard_stop_notice(
             .and_then(|entry| entry.metadata.get(name))
             .map(String::as_str)
     };
+    let reached;
     let operation = match detail("guardplane_operation") {
         Some("call") => match detail("guardplane_callee_name") {
             Some("Function") => {
@@ -11295,6 +11296,16 @@ fn guard_stop_notice(
         },
         Some("import") => " at an import",
         Some("property_access") => " at a property access",
+        Some("prototype_write") => match detail("guardplane_prototype") {
+            Some(name) if name != "Object" => {
+                reached = format!(
+                    " at a write to `{name}.prototype`, which the program reached \
+                     through `__proto__`"
+                );
+                reached.as_str()
+            }
+            _ => " at a write to `Object.prototype`, which nearly every object inherits from",
+        },
         Some("allocation") => " at an allocation",
         Some("hostcall") => " at a host operation",
         _ => "",

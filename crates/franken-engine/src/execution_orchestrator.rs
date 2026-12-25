@@ -8946,6 +8946,10 @@ impl ExecutionOrchestrator {
             GuardplaneOperation::PropertyAccess { key } => {
                 builder = builder.meta("guardplane_property_key".to_string(), key.clone());
             }
+            GuardplaneOperation::PrototypeWrite { prototype, key } => {
+                builder = builder.meta("guardplane_prototype".to_string(), prototype.clone());
+                builder = builder.meta("guardplane_property_key".to_string(), key.clone());
+            }
             GuardplaneOperation::SymbolPropertyAccess { symbol_id } => {
                 builder = builder.meta(
                     "guardplane_property_symbol_id".to_string(),
@@ -8955,6 +8959,7 @@ impl ExecutionOrchestrator {
             GuardplaneOperation::Call {
                 callee_name,
                 arg_count,
+                ..
             } => {
                 if let Some(name) = callee_name {
                     builder = builder.meta("guardplane_callee_name".to_string(), name.clone());
@@ -10001,6 +10006,7 @@ pub fn guardplane_operation_label(operation: &GuardplaneOperation) -> &'static s
     match operation {
         GuardplaneOperation::PropertyAccess { .. }
         | GuardplaneOperation::SymbolPropertyAccess { .. } => "property_access",
+        GuardplaneOperation::PrototypeWrite { .. } => "prototype_write",
         GuardplaneOperation::Call { .. } => "call",
         GuardplaneOperation::Allocation { .. } => "allocation",
         GuardplaneOperation::Import { .. } => "import",
@@ -10016,9 +10022,13 @@ fn guardplane_operation_witness_value(operation: &GuardplaneOperation) -> String
         GuardplaneOperation::SymbolPropertyAccess { symbol_id } => {
             format!("property_access symbol={symbol_id}")
         }
+        GuardplaneOperation::PrototypeWrite { prototype, key } => {
+            format!("prototype_write prototype={prototype} key={key}")
+        }
         GuardplaneOperation::Call {
             callee_name,
             arg_count,
+            ..
         } => {
             let name = callee_name.as_deref().unwrap_or("<anonymous>");
             format!("call callee={name} args={arg_count}")

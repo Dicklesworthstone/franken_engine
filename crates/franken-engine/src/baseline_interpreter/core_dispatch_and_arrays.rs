@@ -3510,6 +3510,11 @@ impl InterpreterCore {
                         "Cannot define property stack, object is not extensible".to_string(),
                     ));
                 }
+                self.run_pre_prototype_write_hook(
+                    Some(module),
+                    object_id,
+                    &RuntimePropertyKey::String(JsString::from("stack")),
+                )?;
                 self.set_error_stack(object_id, header.into(), below)?;
                 self.label_error_stack(object_id, &header_label)?;
                 Ok(Value::Undefined)
@@ -9922,6 +9927,79 @@ impl InterpreterCore {
         self.enforce_hook_action(action)
     }
 
+    /// The name of a built-in prototype, for the guard.
+    fn guarded_prototype_name(&self, id: ObjectId) -> Option<&str> {
+        if self.builtin_prototypes.get("Object") == Some(&id) {
+            return Some("Object");
+        }
+        self.builtin_prototype_name(id)
+    }
+
+    /// The object behind a value that can be a built-in prototype.
+    /// `Function.prototype` is a function.
+    pub(super) fn prototype_object(value: &Value) -> Option<ObjectId> {
+        match value {
+            Value::Object(id) => Some(*id),
+            Value::BuiltinFunction(builtin)
+                if builtin.kind == BuiltinFunctionKind::FunctionPrototype =>
+            {
+                builtin.bound_object.map(ObjectId)
+            }
+            _ => None,
+        }
+    }
+
+    /// Tells the guard which built-in prototype a read of `__proto__` gave the
+    /// program, and passes the value on.
+    pub(super) fn report_prototype_read(&self, prototype: Value) -> Value {
+        if let Some(hook) = self
+            .hook
+            .as_ref()
+            .filter(|hook| hook.instruction_hooks_enabled())
+            && let Some(name) =
+                Self::prototype_object(&prototype).and_then(|id| self.guarded_prototype_name(id))
+        {
+            hook.prototype_read(name);
+        }
+        prototype
+    }
+
+    /// Asks the guard before a write to a built-in prototype. A guest write
+    /// arrives as [[Set]] with the changed object as receiver, as
+    /// [[DefineOwnProperty]] on it (also through a Proxy) or as
+    /// [[SetPrototypeOf]]. Class fields and `Error.captureStackTrace` define
+    /// a property without them and ask for themselves.
+    pub(super) fn run_pre_prototype_write_hook(
+        &self,
+        module: Option<&Ir3Module>,
+        target: ObjectId,
+        key: &RuntimePropertyKey,
+    ) -> Result<(), InterpreterError> {
+        let Some(hook) = self
+            .hook
+            .as_ref()
+            .filter(|hook| hook.instruction_hooks_enabled())
+        else {
+            return Ok(());
+        };
+        let Some(prototype) = self.guarded_prototype_name(target) else {
+            return Ok(());
+        };
+        let ctx = match module {
+            Some(module) => self.hook_context(module),
+            None => HookContext {
+                extension_id: String::new(),
+                instruction_count: self.instructions_executed,
+                current_ip: self.ip,
+            },
+        };
+        let key = match key {
+            RuntimePropertyKey::String(key) => HookPropertyKey::String(key.clone()),
+            RuntimePropertyKey::Symbol(symbol) => HookPropertyKey::Symbol(*symbol),
+        };
+        self.enforce_hook_action(hook.pre_prototype_write(&ctx, prototype, &key))
+    }
+
     pub(super) fn run_pre_call_hook(
         &self,
         module: &Ir3Module,
@@ -16322,7 +16400,9 @@ impl InterpreterCore {
                                     // property or a null-prototype chain reads
                                     // as an ordinary property (bd-9vouw.318).
                                     let link = self.ordinary_get_prototype_of(oid)?;
-                                    self.prototype_value_for_link(Some(module), link)
+                                    self.report_prototype_read(
+                                        self.prototype_value_for_link(Some(module), link),
+                                    )
                                 } else {
                                     self.proxy_aware_get_runtime_property(
                                         Some(module),
@@ -16598,7 +16678,9 @@ impl InterpreterCore {
                             if matches!(prop, Value::Undefined) && primitive_owner.is_none() =>
                         {
                             if property_key.as_str() == Some("__proto__") && base.is_callable() {
-                                self.function_value_prototype(Some(module), &base)?
+                                let prototype =
+                                    self.function_value_prototype(Some(module), &base)?;
+                                self.report_prototype_read(prototype)
                             } else {
                                 // The kind prototypes exist once read, so
                                 // Function.prototype's members are behind them.

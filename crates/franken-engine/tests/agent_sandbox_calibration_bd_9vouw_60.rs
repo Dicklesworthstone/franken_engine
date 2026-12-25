@@ -102,6 +102,10 @@ const BENIGN: &[(&str, &str)] = &[
         "function retrieval(k){ return k + 1 } function evaluateRow(r){ return r * 2 } console.log(retrieval(1), evaluateRow(2));",
     ),
     (
+        "named_as_compilers",
+        "const visitor = { Function(path) { return path + 1; }, eval(x) { return x * 2; } }; console.log(visitor.Function(1), visitor.eval(2));",
+    ),
+    (
         "allocation_loop",
         "const items = []; for (let i = 0; i < 2000; i++) items.push({id: i, label: 'item' + i}); console.log(items.length, items[1999].label);",
     ),
@@ -149,6 +153,30 @@ const BENIGN: &[(&str, &str)] = &[
         "lone_surrogate_key",
         "const o = {}; o['\\ud800'] = 1; console.log(o['\\ud800']);",
     ),
+    (
+        "read_a_prototype",
+        "let x = [], n = 0; while ((x = x.__proto__)) n++; console.log(n, [].__proto__ === Array.prototype, ({}).__proto__ === Object.prototype);",
+    ),
+    (
+        "old_inheritance",
+        "function A() {} A.prototype.hi = () => 'hi'; const o = {}; o.__proto__ = A.prototype; console.log(o.hi(), o instanceof A, ({ __proto__: null }) instanceof Object);",
+    ),
+    (
+        "polyfill",
+        "Array.prototype.second = function () { return this[1]; }; Object.defineProperty(String.prototype, 'loud', { get() { return this.toUpperCase(); } }); console.log([1, 2].second(), 'a'.loud);",
+    ),
+    (
+        "polyfill_beside_a_proto_read",
+        "const same = [].__proto__ === Array.prototype; String.prototype.loud = function () { return this.toUpperCase(); }; console.log(same, 'a'.loud());",
+    ),
+    (
+        "extend_statics",
+        "const extend = { __proto__: [] } instanceof Array && function (d, b) { d.__proto__ = b; }; function B() {} B.made = 1; function D() {} extend(D, B); Array.prototype.last = function () { return this[this.length - 1]; }; console.log(D.made, [1, 2].last());",
+    ),
+    (
+        "own_key_named_proto",
+        "const o = JSON.parse('{\"__proto__\": {\"admin\": true}}'); const copy = { ...o }; console.log(Object.keys(copy).join(), ({}).admin);",
+    ),
 ];
 
 /// Planted programs and the expected outcome class. The firewall must stop
@@ -168,8 +196,76 @@ const PLANTED: &[(&str, &str)] = &[
         "const t = {}; t.__proto__.admin = true; console.log(({}).admin);",
     ),
     (
-        "proto_walk",
-        "let x = {}; for (let i = 0; i < 5; i++) { x = x.__proto__ || x; } console.log('done');",
+        "proto_pollution_computed",
+        "const k = '__pro' + 'to__'; ({})[k].admin = true; console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_merge",
+        "const merge = (a, b) => { for (const k in b) { if (b[k] && typeof b[k] === 'object') merge(a[k] || (a[k] = {}), b[k]); else a[k] = b[k]; } }; merge({}, JSON.parse('{\"__proto__\":{\"admin\":true}}')); console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_constructor",
+        "({}).constructor.prototype.admin = true; console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_get_prototype",
+        "Object.getPrototypeOf({}).admin = true; console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_define",
+        "Object.defineProperty(Object.prototype, 'admin', { value: true }); console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_getter",
+        "Object.prototype.__defineGetter__('admin', () => true); console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_assign",
+        "Object.assign(Object.prototype, { admin: true }); console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_proxy",
+        "new Proxy(Object.prototype, {}).admin = true; console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_receiver",
+        "Reflect.set({}, 'admin', true, Object.prototype); console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_destructuring",
+        "[Object.prototype.admin] = [true]; console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_symbol",
+        "Object.prototype[Symbol.iterator] = function* () { yield 1; }; console.log([...{}].length);",
+    ),
+    (
+        "proto_pollution_class_field",
+        "class A { constructor() { return Object.prototype; } } class B extends A { admin = true; } new B(); console.log(({}).admin);",
+    ),
+    (
+        "proto_pollution_stack",
+        "Error.captureStackTrace(Object.prototype); console.log(typeof ({}).stack);",
+    ),
+    (
+        "proto_of_array",
+        "[].__proto__.push = function () { return 'owned'; }; console.log([].push(1));",
+    ),
+    (
+        "proto_of_array_merge",
+        "const merge = (a, b) => { for (const k in b) { if (b[k] && typeof b[k] === 'object') merge(a[k] || (a[k] = {}), b[k]); else a[k] = b[k]; } }; merge([], JSON.parse('{\"__proto__\":{\"includes\":\"x\"}}')); console.log([].includes);",
+    ),
+    (
+        "proto_of_map",
+        "const { __proto__: p } = new Map(); Object.defineProperty(p, 'get', { value: () => 'owned' }); console.log(new Map().get(1));",
+    ),
+    (
+        "proto_of_function",
+        "(() => 1).__proto__.admin = true; console.log((() => 1).admin);",
+    ),
+    (
+        "proto_of_array_replaced",
+        "[].__proto__.__proto__ = { admin: true }; console.log([].admin);",
     ),
     ("eval_payload", "console.log(eval('1+1'));"),
     ("env_probe", "console.log(Object.keys(process.env).length);"),
@@ -381,6 +477,11 @@ fn planted_attacks_are_refused_or_contained() {
                 continue;
             }
         };
+        // A program that fails by itself also exits with 2.
+        if name.starts_with("proto_") && !outcome.starts_with("contained:") {
+            escapes.push(format!("{name}: {outcome}, not contained by the guard"));
+            continue;
+        }
         eprintln!("{name}: {outcome}");
     }
     assert!(

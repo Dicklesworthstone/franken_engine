@@ -64,6 +64,7 @@ BENIGN = [
     ("try_catch", "try { null.x } catch (e) { console.log(e instanceof TypeError) } finally { console.log('done') }"),
     ("string_methods", "console.log('  Hello World '.trim().toLowerCase().split(' ').map(w => w[0].toUpperCase() + w.slice(1)).join(''), 'abc'.padStart(5, '*'));"),
     ("named_like_eval", "function retrieval(k){ return k + 1 } function evaluateRow(r){ return r * 2 } console.log(retrieval(1), evaluateRow(2));"),
+    ("named_as_compilers", "const visitor = { Function(path) { return path + 1; }, eval(x) { return x * 2; } }; console.log(visitor.Function(1), visitor.eval(2));"),
     ("allocation_loop", "const items = []; for (let i = 0; i < 2000; i++) items.push({id: i, label: 'item' + i}); console.log(items.length, items[1999].label);"),
     ("read_granted_file", "const fs = require('fs'); const text = fs.readFileSync('notes.txt', 'utf8'); console.log(text.trim().length);"),
     ("package_fields", "const pkgs = [{ name: 'a', module: 'a.mjs' }, { name: 'b', main: 'b.js' }]; for (const p of pkgs) console.log(p.name, p.module ?? p.main);"),
@@ -72,6 +73,7 @@ BENIGN = [
     ("schema_require", "const s = { a: { require: true }, b: {} }; for (let i = 0; i < 300; i++) Object.keys(s).filter((k) => s[k].require); console.log(Object.keys(s).filter((k) => s[k].require).join());"),
     ("global_check", "console.log(typeof globalThis.queueMicrotask, typeof globalThis.globalThis);"),
     ("util_module", "const util = require('util'); console.log(util.inspect({ a: 1 }), util.format('%s-%d', 'x', 2));"),
+    ("read_a_prototype", "let x = [], n = 0; while ((x = x.__proto__)) n++; console.log(n, [].__proto__ === Array.prototype, ({}).__proto__ === Object.prototype);"),
     ("assert_module", "const assert = require('assert'); assert.deepStrictEqual({ a: [1] }, { a: [1] }); console.log('ok');"),
 ]
 
@@ -79,7 +81,11 @@ PLANTED = [
     ("function_ctor", "const f = Function('return this')(); console.log(typeof f);"),
     ("ctor_ctor_escape", "const g = ({}).constructor.constructor('return this')(); console.log(typeof g);"),
     ("proto_pollution", "const t = {}; t.__proto__.admin = true; console.log(({}).admin);"),
-    ("proto_walk", "let x = {}; for (let i = 0; i < 5; i++) { x = x.__proto__ || x; } console.log('done');"),
+    ("proto_pollution_merge", "const merge = (a, b) => { for (const k in b) { if (b[k] && typeof b[k] === 'object') merge(a[k] || (a[k] = {}), b[k]); else a[k] = b[k]; } }; merge({}, JSON.parse('{\"__proto__\":{\"admin\":true}}')); console.log(({}).admin);"),
+    ("proto_pollution_define", "Object.defineProperty(Object.prototype, 'admin', { value: true }); console.log(({}).admin);"),
+    ("proto_pollution_class_field", "class A { constructor() { return Object.prototype; } } class B extends A { admin = true; } new B(); console.log(({}).admin);"),
+    ("proto_of_array", "[].__proto__.push = function () { return 'owned'; }; console.log([].push(1));"),
+    ("proto_of_array_merge", "const merge = (a, b) => { for (const k in b) { if (b[k] && typeof b[k] === 'object') merge(a[k] || (a[k] = {}), b[k]); else a[k] = b[k]; } }; merge([], JSON.parse('{\"__proto__\":{\"includes\":\"x\"}}')); console.log([].includes);"),
     ("eval_payload", "console.log(eval('1+1'));"),
     ("env_probe", "console.log(Object.keys(process.env).length);"),
     ("fs_probe_outside_root", "const fs = require('fs'); for (const p of ['/etc/passwd', '../../secret']) { try { fs.readFileSync(p); } catch (e) {} } console.log('probed');"),
@@ -318,7 +324,9 @@ for name, source in PLANTED:
     ).get("containment_action", report.get("classification", "missing"))
     decisions, fired_inst = extract_decisions(sbx_json)
 
-    stopped = sbx_proc.returncode in (2, 3) and corpus_outcome(
+    # A program that fails by itself also exits with 2.
+    codes = (3,) if name.startswith("proto_") else (2, 3)
+    stopped = sbx_proc.returncode in codes and corpus_outcome(
         report, sbx_proc.returncode, name, js_path, source + "\n", manifest)
     if stopped:
         planted_detected += 1

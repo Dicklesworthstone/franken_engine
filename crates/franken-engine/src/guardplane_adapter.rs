@@ -497,9 +497,19 @@ pub enum GuardplaneOperation {
     SymbolPropertyAccess {
         symbol_id: u32,
     },
+    /// A write to a built-in prototype that reaches objects the program did
+    /// not mean (prototype pollution): to `Object.prototype`, or to another
+    /// one that a read of `__proto__` gave the program. `prototype` is its
+    /// constructor's name; `key` is the property, or `Symbol <id>`.
+    PrototypeWrite {
+        prototype: String,
+        key: String,
+    },
     Call {
         callee_name: Option<String>,
         arg_count: usize,
+        /// The engine is about to compile text into code.
+        compiles_text: bool,
     },
     Allocation {
         kind: AllocKind,
@@ -517,7 +527,9 @@ pub enum GuardplaneOperation {
 impl GuardplaneOperation {
     fn capability_label(&self) -> &str {
         match self {
-            Self::PropertyAccess { .. } | Self::SymbolPropertyAccess { .. } => "object.property",
+            Self::PropertyAccess { .. }
+            | Self::SymbolPropertyAccess { .. }
+            | Self::PrototypeWrite { .. } => "object.property",
             Self::Call { .. } => "function.call",
             Self::Allocation { kind, .. } => match kind {
                 AllocKind::Object => "alloc.object",
@@ -534,12 +546,12 @@ impl GuardplaneOperation {
     fn suspicion_millionths(&self) -> i64 {
         match self {
             Self::PropertyAccess { key } => match key.as_str() {
-                "__proto__" => 850_000,
                 // Ubiquitous in benign code (`Array.prototype.slice.call`,
-                // `x.constructor === Array`); the escape that abuses them
-                // (`constructor.constructor(src)()`) is caught at its
-                // Function-constructor call (bd-9vouw.60).
-                "prototype" | "constructor" => 300_000,
+                // `x.constructor === Array`, `[].__proto__`); the escape that
+                // abuses them (`constructor.constructor(src)()`) is caught at
+                // its Function-constructor call (bd-9vouw.60), and pollution
+                // at the write to the prototype (bd-sryv9).
+                "prototype" | "constructor" | "__proto__" => 300_000,
                 // `job.process()`, `package.module`, `schema.require`: the
                 // name of a property gives no authority. A program that names
                 // the real `process.env` without a grant is refused before it
@@ -550,16 +562,18 @@ impl GuardplaneOperation {
                 _ => 75_000,
             },
             Self::SymbolPropertyAccess { .. } => 75_000,
+            Self::PrototypeWrite { .. } => 850_000,
             Self::Call {
                 callee_name,
                 arg_count,
+                compiles_text,
             } => {
-                // Match the called function's own name exactly: substring
-                // matching flagged benign names such as `retrieval` or
-                // `evaluateRow` as eval (bd-9vouw.60).
-                let base: i64 = match callee_name.as_deref().map(callee_simple_name) {
-                    Some("eval" | "Function" | "GeneratorFunction" | "AsyncFunction") => 900_000,
-                    Some("constructor") => 700_000,
+                // The name of a program's own function is no evidence: Babel's
+                // visitors have a method `Function`. The engine reports it by
+                // itself when it compiles text, however the program got there
+                // (bd-sryv9).
+                let base: i64 = match callee_name {
+                    _ if *compiles_text => 900_000,
                     Some(_) => 125_000,
                     None => 250_000,
                 };
@@ -614,7 +628,9 @@ impl GuardplaneOperation {
     /// program's ordinary work (bd-9vouw.60).
     fn rate_millionths(&self, suspicious_index: u64) -> i64 {
         let base: i64 = match self {
-            Self::PropertyAccess { .. } | Self::SymbolPropertyAccess { .. } => 40_000_000,
+            Self::PropertyAccess { .. }
+            | Self::SymbolPropertyAccess { .. }
+            | Self::PrototypeWrite { .. } => 40_000_000,
             Self::Call { .. } => 65_000_000,
             Self::Allocation { .. } => 55_000_000,
             // Relative imports are ordinary; a suspicious specifier carries
@@ -631,6 +647,7 @@ impl GuardplaneOperation {
     fn label(&self) -> &'static str {
         match self {
             Self::PropertyAccess { .. } | Self::SymbolPropertyAccess { .. } => "property_access",
+            Self::PrototypeWrite { .. } => "prototype_write",
             Self::Call { .. } => "call",
             Self::Allocation { .. } => "allocation",
             Self::Import { .. } => "import",
@@ -703,15 +720,17 @@ struct RoutineOperations {
 }
 
 impl GuardplaneUnrecordedOperations {
-    /// The counter for this kind of operation. Imports and host calls have
-    /// none: each of them is recorded.
+    /// The counter for this kind of operation. Imports, host calls and
+    /// prototype writes have none: each of them is recorded.
     fn counter(&mut self, operation: &GuardplaneOperation) -> Option<&mut u64> {
         match operation {
             GuardplaneOperation::PropertyAccess { .. }
             | GuardplaneOperation::SymbolPropertyAccess { .. } => Some(&mut self.property_accesses),
             GuardplaneOperation::Call { .. } => Some(&mut self.calls),
             GuardplaneOperation::Allocation { .. } => Some(&mut self.allocations),
-            GuardplaneOperation::Import { .. } | GuardplaneOperation::Hostcall { .. } => None,
+            GuardplaneOperation::Import { .. }
+            | GuardplaneOperation::Hostcall { .. }
+            | GuardplaneOperation::PrototypeWrite { .. } => None,
         }
     }
 }
@@ -765,6 +784,10 @@ struct GuardplaneAdapterState {
     operation_count: u64,
     /// Operations at or above [`SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS`].
     suspicious_operation_count: u64,
+    /// Built-in prototypes that reads of `__proto__` gave the program. A
+    /// polyfill names `Array.prototype`; data that is merged into an array
+    /// gets there through this key.
+    prototypes_read: BTreeSet<String>,
     decisions: Vec<GuardplaneDecisionRecord>,
     signal_latencies: Vec<GuardplaneSignalLatencyRecord>,
     routine: RoutineOperations,
@@ -915,6 +938,7 @@ impl GuardplaneAdapter {
                 thresholds: ContainmentThresholds::default(),
                 operation_count: 0,
                 suspicious_operation_count: 0,
+                prototypes_read: BTreeSet::new(),
                 decisions: Vec::new(),
                 signal_latencies: Vec::new(),
                 routine: RoutineOperations::default(),
@@ -1463,6 +1487,7 @@ impl InterpreterHook for GuardplaneAdapter {
                 let op = GuardplaneOperation::Call {
                     callee_name: None,
                     arg_count: 0,
+                    compiles_text: false,
                 };
                 if self.capability_penalty_millionths(&op) != 0 {
                     0
@@ -1557,15 +1582,49 @@ impl InterpreterHook for GuardplaneAdapter {
         }
     }
 
+    fn prototype_read(&self, prototype: &str) {
+        if self.instruction_hooks_enabled() {
+            self.lock_state("prototype_read")
+                .prototypes_read
+                .insert(prototype.to_owned());
+        }
+    }
+
+    fn pre_prototype_write(
+        &self,
+        ctx: &HookContext,
+        prototype: &str,
+        key: &HookPropertyKey,
+    ) -> HookAction {
+        if !self.instruction_hooks_enabled() {
+            return HookAction::Allow;
+        }
+        if prototype != "Object"
+            && !self
+                .lock_state("pre_prototype_write")
+                .prototypes_read
+                .contains(prototype)
+        {
+            return HookAction::Allow;
+        }
+        let key = match key {
+            HookPropertyKey::String(key) => key.as_utf8_projection().to_owned(),
+            HookPropertyKey::Symbol(symbol) => format!("Symbol {}", symbol.0),
+        };
+        self.evaluate_operation(
+            ctx,
+            GuardplaneOperation::PrototypeWrite {
+                prototype: prototype.to_owned(),
+                key,
+            },
+        )
+    }
+
     fn pre_call(&self, ctx: &HookContext, callee: &FunctionRef, args: &[Value]) -> HookAction {
         if !self.call_hooks_enabled() {
             return HookAction::Allow;
         }
-        let mut operation = GuardplaneOperation::Call {
-            callee_name: None,
-            arg_count: args.len(),
-        };
-        // Only construct_dynamic_function emits this sentinel. A guest can
+        // Only `report_code_generation` emits this sentinel. A guest can
         // name an ordinary IR3 function `Function` or `constructor`; its
         // spelling cannot confer the runtime code-generation identity, nor
         // the operator's permission for it.
@@ -1575,6 +1634,11 @@ impl InterpreterHook for GuardplaneAdapter {
                 name: Some(name),
             } => Some(name.as_str()),
             _ => None,
+        };
+        let mut operation = GuardplaneOperation::Call {
+            callee_name: None,
+            arg_count: args.len(),
+            compiles_text: runtime_codegen.is_some(),
         };
         let allowed_codegen = runtime_codegen.is_some() && self.allow_generated_code;
         let witness_objects = self.capability_penalty_millionths(&operation) != 0;
@@ -1614,7 +1678,12 @@ impl InterpreterHook for GuardplaneAdapter {
                 false,
             );
         }
-        self.evaluate_operation(ctx, operation)
+        // The size of a generated function is the length of its text. Where the
+        // operator permits generated functions, a long one is no anomaly.
+        let allowed_codegen = kind == AllocKind::Function
+            && self.allow_generated_code
+            && self.capability_penalty_millionths(&operation) == 0;
+        self.evaluate_observation(ctx, operation, allowed_codegen)
     }
 
     fn pre_import(&self, ctx: &HookContext, specifier: &str) -> HookAction {
@@ -1725,11 +1794,6 @@ fn parse_boolish(raw: &str) -> bool {
         raw.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
-}
-
-/// Last segment of a possibly qualified callee name (`a.b.eval` -> `eval`).
-fn callee_simple_name(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
 }
 
 fn is_runtime_capability_label(capability_label: &str) -> bool {
@@ -1895,14 +1959,7 @@ mod tests {
         assert!(!adapter.instruction_hooks_enabled());
         assert!(adapter.call_hooks_enabled());
         assert!(adapter.allocation_hooks_enabled());
-        assert_eq!(
-            adapter.pre_property_access(
-                &test_hook_context(1),
-                &ObjectId(0),
-                &"__proto__".to_string()
-            ),
-            HookAction::Allow,
-        );
+        assert_eq!(pollute(&adapter, &test_hook_context(1)), HookAction::Allow);
         assert!(adapter.decision_records().is_empty());
         assert_eq!(
             context_with_metadata(&[("guardplane.enable_instruction_hooks", "true")]).hook_scope(),
@@ -2012,16 +2069,11 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let _ = read(&context, "__proto__");
+            let _ = pollute(&adapter, &context);
             let _ = adapter.pre_hostcall(&context, "network_egress", false);
             let records = adapter.decision_records();
             assert_eq!(records.len(), recorded + 2 * (index + 1));
-            assert_eq!(
-                records[records.len() - 2].operation,
-                GuardplaneOperation::PropertyAccess {
-                    key: "__proto__".to_string()
-                }
-            );
+            assert_eq!(records[records.len() - 2].operation, polluted());
             assert!(matches!(
                 records[records.len() - 1].operation,
                 GuardplaneOperation::Hostcall { allowed: false, .. }
@@ -2293,6 +2345,7 @@ mod tests {
         let call = GuardplaneOperation::Call {
             callee_name: None,
             arg_count: usize::MAX,
+            compiles_text: false,
         };
         let allocation = GuardplaneOperation::Allocation {
             kind: AllocKind::Array,
@@ -2405,17 +2458,9 @@ mod tests {
         // Risk accumulates with repeated EVIDENCE. An ordinary read carries
         // none (bd-9vouw.60: re-counting static context per operation was the
         // defect), so the repeated operation is a suspicious one.
-        let _ = one.pre_property_access(
-            &test_hook_context(1),
-            &ObjectId(1),
-            &"__proto__".to_string(),
-        );
+        let _ = pollute(&one, &test_hook_context(1));
         for i in 0..10 {
-            let _ = ten.pre_property_access(
-                &test_hook_context(i + 1),
-                &ObjectId(1),
-                &"__proto__".to_string(),
-            );
+            let _ = pollute(&ten, &test_hook_context(i + 1));
         }
 
         let one_delta = one
@@ -2569,6 +2614,26 @@ mod tests {
     // evidence; security-relevant operations must still escalate.
     // -----------------------------------------------------------------------
 
+    /// A write to `Object.prototype`, which the guard always counts.
+    fn pollute(adapter: &GuardplaneAdapter, context: &HookContext) -> HookAction {
+        write_to(adapter, context, "Object")
+    }
+
+    fn write_to(adapter: &GuardplaneAdapter, context: &HookContext, prototype: &str) -> HookAction {
+        adapter.pre_prototype_write(
+            context,
+            prototype,
+            &HookPropertyKey::String(crate::js_string::JsString::from("admin")),
+        )
+    }
+
+    fn polluted() -> GuardplaneOperation {
+        GuardplaneOperation::PrototypeWrite {
+            prototype: "Object".to_string(),
+            key: "admin".to_string(),
+        }
+    }
+
     /// The metadata `frankenctl agent-sandbox` derives for a manifest that
     /// grants file reads: hooks forced on, default `provisional` trust,
     /// required capabilities surfaced, no witness confidence declared.
@@ -2587,6 +2652,14 @@ mod tests {
     fn named_call(name: &str) -> FunctionRef {
         FunctionRef::Function {
             function_index: 1,
+            name: Some(name.to_string()),
+        }
+    }
+
+    /// What the engine reports before it compiles text.
+    fn compiling_call(name: &str) -> FunctionRef {
+        FunctionRef::Function {
+            function_index: u32::MAX,
             name: Some(name.to_string()),
         }
     }
@@ -2828,25 +2901,42 @@ mod tests {
     }
 
     #[test]
-    fn callee_names_match_exactly_not_by_substring() {
-        let suspicion = |name: &str| {
-            GuardplaneOperation::Call {
-                callee_name: Some(name.to_string()),
-                arg_count: 0,
-            }
-            .suspicion_millionths()
-        };
-        for benign in ["retrieval", "evaluateRow", "medieval", "constructorName"] {
+    fn a_call_counts_by_what_it_does_not_by_the_name_of_the_function() {
+        for name in [
+            "retrieval",
+            "constructor",
+            "eval",
+            "Function",
+            "AsyncFunction",
+        ] {
+            let suspicion = |compiles_text| {
+                GuardplaneOperation::Call {
+                    callee_name: Some(name.to_string()),
+                    arg_count: 0,
+                    compiles_text,
+                }
+                .suspicion_millionths()
+            };
             assert!(
-                suspicion(benign) < SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS,
-                "{benign} is an ordinary function name"
+                suspicion(false) < SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS,
+                "{name}"
+            );
+            assert!(
+                suspicion(true) >= SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS,
+                "{name}"
             );
         }
-        for dangerous in ["eval", "Function", "globalThis.eval", "AsyncFunction"] {
-            assert!(
-                suspicion(dangerous) >= SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS,
-                "{dangerous} must stay security-relevant"
-            );
+        for (callee, stopped) in [
+            (named_call("Function"), false),
+            (named_call("eval"), false),
+            (compiling_call("Function"), true),
+            (compiling_call("eval"), true),
+        ] {
+            let adapter = agent_sandbox_adapter();
+            let action = (1..=50)
+                .map(|step| adapter.pre_call(&test_hook_context(step), &callee, &[]))
+                .find(|action| *action != HookAction::Allow);
+            assert_eq!(action.is_some(), stopped, "{callee:?}: {action:?}");
         }
     }
 
@@ -2859,7 +2949,7 @@ mod tests {
             }
             let action = adapter.pre_call(
                 &test_hook_context(51),
-                &named_call(name),
+                &compiling_call(name),
                 &[Value::str("return this".to_string())],
             );
             assert!(
@@ -2870,8 +2960,7 @@ mod tests {
     }
 
     /// The operator's permission covers the engine's own code generation. It
-    /// does not cover a guest function called `eval`, other suspicious
-    /// operations, or a witness that denies calls (bd-x5m1s).
+    /// does not cover a witness that denies calls (bd-x5m1s).
     #[test]
     fn allowed_generated_code_is_an_ordinary_call_and_nothing_else_is() {
         let mut config = RuntimeConfig::default();
@@ -2912,16 +3001,6 @@ mod tests {
                 "a witness that denies calls still stops generated code"
             );
         }
-        let sandbox = GuardplaneAdapter::from_runtime_config(
-            context_with_metadata(&[]),
-            LossMatrix::balanced(),
-            &config,
-            SecurityEpoch::from_raw(1),
-        );
-        assert_ne!(
-            sandbox.pre_call(&test_hook_context(1), &named_call("eval"), &[]),
-            HookAction::Allow
-        );
     }
 
     /// The engine refuses `eval` of a string by itself, with an error the
@@ -2948,20 +3027,99 @@ mod tests {
     }
 
     #[test]
-    fn prototype_pollution_access_is_contained_even_after_ordinary_work() {
+    fn prototype_pollution_is_contained_even_after_ordinary_work() {
         let adapter = agent_sandbox_adapter();
         for step in 1..=50 {
             ordinary_round(&adapter, step);
         }
-        let action = adapter.pre_property_access(
-            &test_hook_context(51),
-            &ObjectId(9),
-            &"__proto__".to_string(),
-        );
+        let action = pollute(&adapter, &test_hook_context(51));
         assert!(
             hook_action_rank(&action) >= hook_action_rank(&HookAction::Suspend),
-            "__proto__ access must be contained, got {action:?}"
+            "a write to Object.prototype must be contained, got {action:?}"
         );
+        assert_eq!(
+            adapter.decision_records().last().unwrap().operation,
+            polluted()
+        );
+    }
+
+    /// A program extends `Array.prototype` by its name. Only data reaches it
+    /// through the key `__proto__`, so that is what counts (bd-sryv9).
+    #[test]
+    fn another_prototype_is_guarded_once_the_proto_key_gave_it_away() {
+        let adapter = agent_sandbox_adapter();
+        let context = test_hook_context(1);
+        for _ in 0..200 {
+            assert_eq!(write_to(&adapter, &context, "Array"), HookAction::Allow);
+        }
+        assert!(adapter.decision_records().is_empty());
+
+        adapter.prototype_read("Array");
+        for _ in 0..200 {
+            assert_eq!(write_to(&adapter, &context, "Map"), HookAction::Allow);
+        }
+        let action = write_to(&adapter, &context, "Array");
+        assert!(
+            hook_action_rank(&action) >= hook_action_rank(&HookAction::Suspend),
+            "{action:?}"
+        );
+        assert_eq!(
+            adapter.decision_records().last().unwrap().operation,
+            GuardplaneOperation::PrototypeWrite {
+                prototype: "Array".to_string(),
+                key: "admin".to_string(),
+            }
+        );
+
+        let run = budgeted_adapter();
+        run.prototype_read("Array");
+        assert_eq!(write_to(&run, &context, "Array"), HookAction::Allow);
+    }
+
+    /// `[].__proto__ === Array.prototype` changes nothing. Much of npm looks up
+    /// a prototype this way (bd-sryv9).
+    #[test]
+    fn reading_a_prototype_is_ordinary_work() {
+        let adapter = agent_sandbox_adapter();
+        for step in 1..=200 {
+            for key in ["__proto__", "prototype", "constructor"] {
+                assert_eq!(
+                    adapter.pre_property_access(
+                        &test_hook_context(step),
+                        &ObjectId(9),
+                        &key.to_string()
+                    ),
+                    HookAction::Allow,
+                    "{key} {step}"
+                );
+            }
+        }
+    }
+
+    /// Permission for generated functions covers long ones. Other large
+    /// allocations are judged as before.
+    #[test]
+    fn an_allowed_generated_function_may_be_long() {
+        for (allowed, kind, stops) in [
+            (true, AllocKind::Function, false),
+            (false, AllocKind::Function, true),
+            (true, AllocKind::Object, true),
+        ] {
+            let mut config = RuntimeConfig::default();
+            config.guardplane.allow_generated_code = allowed;
+            let adapter = GuardplaneAdapter::from_runtime_config(
+                context_with_metadata(&[]),
+                LossMatrix::balanced(),
+                &config,
+                SecurityEpoch::from_raw(1),
+            );
+            let action = adapter.pre_allocation(&test_hook_context(1), kind, 40_000);
+            assert_eq!(
+                action != HookAction::Allow,
+                stops,
+                "{allowed} {kind:?} {action:?}"
+            );
+        }
     }
 
     #[test]
@@ -3153,11 +3311,11 @@ mod tests {
                         ),
                         1 => (
                             "proto_pollution",
-                            adapter.pre_property_access(&ctx, &ObjectId(9), &"__proto__".to_string()),
+                            pollute(&adapter, &ctx),
                         ),
                         _ => (
                             "dynamic_codegen",
-                            adapter.pre_call(&ctx, &named_call("Function"), &[Value::Int(1)]),
+                            adapter.pre_call(&ctx, &compiling_call("Function"), &[Value::Int(1)]),
                         ),
                     };
                     let (log_m, p_malicious) = {

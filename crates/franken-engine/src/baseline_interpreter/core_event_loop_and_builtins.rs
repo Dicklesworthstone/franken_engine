@@ -16674,7 +16674,8 @@ impl InterpreterCore {
             Value::Object(object_id) => {
                 if key.as_str() == Some("__proto__") && self.proto_key_reaches_accessor(object_id) {
                     let link = self.ordinary_get_prototype_of(object_id)?;
-                    return Ok(self.prototype_value_for_link(module, link));
+                    let prototype = self.prototype_value_for_link(module, link);
+                    return Ok(self.report_prototype_read(prototype));
                 }
                 self.iterator_protocol_property(module, object_id, &key, Value::Object(object_id))
             }

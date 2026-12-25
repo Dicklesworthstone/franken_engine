@@ -863,6 +863,11 @@ impl InterpreterCore {
             current = self.observable_prototype_of(candidate);
             walked += 1;
         }
+        self.run_pre_prototype_write_hook(
+            module,
+            id,
+            &RuntimePropertyKey::String(JsString::from("__proto__")),
+        )?;
         if self.active_inline_callback_context_label.is_some() {
             self.reflect_admit_mutation_label(id)?;
         } else if let Some(exec_ctx) = self.active_execution_context_label().cloned()
@@ -1501,6 +1506,7 @@ impl InterpreterCore {
     ) -> Result<bool, InterpreterError> {
         self.integrity_step(object_id, depth)?;
         let Some((target, handler)) = self.active_proxy_record(object_id, "defineProperty")? else {
+            self.run_pre_prototype_write_hook(module, object_id, &key)?;
             if let Some(defined) = self.typed_array_define_own_property_with_label(
                 module, object_id, &key, &fields, label,
             )? {

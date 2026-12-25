@@ -11053,6 +11053,9 @@ impl InterpreterCore {
         if self.is_module_namespace(object_id) {
             return Ok(false);
         }
+        if let Some(receiver) = Self::prototype_object(&receiver) {
+            self.run_pre_prototype_write_hook(module, receiver, key)?;
+        }
         // bd-9vouw.504: the ordinary store with nothing to observe. Its
         // effects other than the write: without a context, none; in a Public
         // one, a budget check of the unchanged state (first made by

@@ -454,12 +454,12 @@ fn explicit_instruction_policy_retains_its_scope_and_containment() {
 
 #[test]
 fn full_instruction_monitoring_keeps_the_evidence_of_a_loop_short_bd_vn1bd() {
-    // The last read is a name that the guard scores. It must still stop the
-    // program and be on record after thousands of routine operations.
+    // The guard scores the last write. It must still stop the program and be
+    // on record after thousands of routine operations.
     let source = "const o = { a: 1 }; const add = (x, y) => x + y; let n = 0; \
          for (let i = 0; i < 2000; i++) { n = add(n, o.a); } \
          const list = []; for (let i = 0; i < 500; i++) { list.push({ i }); } \
-         console.log(n, list.length); o.__proto__; console.log('not reached');";
+         console.log(n, list.length); o.__proto__.admin = 1; console.log('not reached');";
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let mut orchestrator = ExecutionOrchestrator::new_lab(OrchestratorConfig {
             force_lane: Some(lane),
@@ -491,9 +491,10 @@ fn full_instruction_monitoring_keeps_the_evidence_of_a_loop_short_bd_vn1bd() {
                 .parse::<usize>()
                 .expect("a count")
         };
-        // 64 of each kind, and the one read of `__proto__`.
+        // 64 of each kind, and the one write to `Object.prototype`.
+        assert_eq!(of_kind("prototype_write"), 1, "{lane:?}");
         for (label, kind, at_least, recorded) in [
-            ("property_access", "property_accesses", 2_000, 65),
+            ("property_access", "property_accesses", 2_000, 64),
             ("call", "calls", 2_000, 64),
             ("allocation", "allocations", 500, 64),
         ] {
@@ -511,8 +512,9 @@ fn full_instruction_monitoring_keeps_the_evidence_of_a_loop_short_bd_vn1bd() {
         let last = result.guardplane_signal_latencies.last().unwrap();
         assert_eq!(
             last.operation,
-            GuardplaneOperation::PropertyAccess {
-                key: "__proto__".to_string(),
+            GuardplaneOperation::PrototypeWrite {
+                prototype: "Object".to_string(),
+                key: "admin".to_string(),
             }
         );
         assert_ne!(last.action, HookAction::Allow);
@@ -1579,7 +1581,7 @@ fn cli_strict_replay_reproduces_mid_execution_containment_and_latency_export() {
     std::fs::write(
         &malicious_js,
         "const probe = {};\n\
-         for (let i = 0; i < 40; i++) { probe.__proto__; }\n\
+         for (let i = 0; i < 40; i++) { probe.__proto__.admin = i; }\n\
          console.log('must-be-contained-before-this-effect');\n",
     )
     .expect("write malicious_js");

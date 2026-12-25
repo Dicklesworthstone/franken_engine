@@ -282,7 +282,8 @@ impl InterpreterCore {
             return Ok(receiver);
         }
         if owner == "Object" {
-            return self.object_proto_getter(module, receiver);
+            let prototype = self.object_proto_getter(module, receiver)?;
+            return Ok(self.report_prototype_read(prototype));
         }
         // Node's borrowed getter returns false for non-events. Never consult
         // a public property of the receiver to decide native event origin.

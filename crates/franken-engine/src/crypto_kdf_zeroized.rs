@@ -195,6 +195,73 @@ impl HmacPrfZeroized {
 }
 
 // ---------------------------------------------------------------------------
+// The state of `createHash` and `createHmac`.
+// ---------------------------------------------------------------------------
+
+/// A hash, or an HMAC when it has an outer state, that takes its message in
+/// pieces and keeps none of it beyond the unfinished block of the hash.
+#[derive(Clone)]
+pub(crate) struct StreamingDigest {
+    kind: PrfHash,
+    inner: H,
+    outer: Option<H>,
+}
+
+impl StreamingDigest {
+    pub(crate) fn hash(kind: PrfHash) -> Self {
+        Self {
+            kind,
+            inner: H::new(kind),
+            outer: None,
+        }
+    }
+
+    pub(crate) fn hmac(kind: PrfHash, key: &[u8]) -> Self {
+        let keyed = HmacPrfZeroized::new(kind, key);
+        Self {
+            kind,
+            inner: keyed.inner_base,
+            outer: Some(keyed.opad_base),
+        }
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub(crate) fn finalize(self) -> Zeroizing<Vec<u8>> {
+        let mut digest = Zeroizing::new(vec![0; H::output_len(self.kind)]);
+        self.inner.finalize_into(&mut digest);
+        if let Some(mut outer) = self.outer {
+            outer.update(&digest);
+            outer.finalize_into(&mut digest);
+        }
+        digest
+    }
+}
+
+/// The state depends on the message and the key, so it is not shown.
+impl std::fmt::Debug for StreamingDigest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamingDigest")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two states are equal when they give the same digest for what follows.
+impl PartialEq for StreamingDigest {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.outer.is_some() == other.outer.is_some()
+            && self.clone().finalize() == other.clone().finalize()
+    }
+}
+
+impl Eq for StreamingDigest {}
+
+// ---------------------------------------------------------------------------
 // Zeroized PBKDF2 (RFC 8018) over the zeroized HMAC PRF.
 // ---------------------------------------------------------------------------
 
@@ -713,6 +780,44 @@ mod tests {
             assert_eq!(result, Err(KdfError::Interrupted("cancelled")));
             assert_eq!(checkpoints, refuse_at);
             assert_eq!(output, [0u8; 80], "partial HKDF output survived refusal");
+        }
+    }
+
+    #[test]
+    fn a_message_in_pieces_has_the_digest_of_the_whole() {
+        use hmac::Mac;
+        let message: Vec<u8> = (0..1_000_u32).map(|byte| (byte * 7) as u8).collect();
+        for piece in [1, 63, 64, 65, 128, 999, 1_000] {
+            macro_rules! agrees {
+                ($kind:ident, $hash:ty) => {{
+                    let mut state = StreamingDigest::hash(PrfHash::$kind);
+                    let mut keyed = StreamingDigest::hmac(PrfHash::$kind, &message[..150]);
+                    let untouched = state.clone();
+                    for part in message.chunks(piece) {
+                        state.update(part);
+                        keyed.update(part);
+                    }
+                    assert_ne!(state, untouched);
+                    assert_ne!(state, keyed);
+                    assert_eq!(
+                        state.finalize().as_slice(),
+                        <$hash>::digest(&message).as_slice()
+                    );
+                    let mut mac = <hmac::Hmac<$hash> as Mac>::new_from_slice(&message[..150])
+                        .expect("valid key");
+                    mac.update(&message);
+                    assert_eq!(
+                        keyed.finalize().as_slice(),
+                        mac.finalize().into_bytes().as_slice()
+                    );
+                }};
+            }
+            agrees!(Md5, Md5);
+            agrees!(Sha1, Sha1);
+            agrees!(Sha224, Sha224);
+            agrees!(Sha256, Sha256);
+            agrees!(Sha384, Sha384);
+            agrees!(Sha512, Sha512);
         }
     }
 

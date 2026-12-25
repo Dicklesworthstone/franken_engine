@@ -4076,47 +4076,6 @@ impl InterpreterCore {
         (combined, remainder)
     }
 
-    pub(super) fn crypto_digest_bytes(
-        algorithm: CryptoHashAlgorithm,
-        input: &[u8],
-    ) -> Zeroizing<Vec<u8>> {
-        match algorithm {
-            CryptoHashAlgorithm::Md5 => Zeroizing::new(Md5::digest(input).to_vec()),
-            CryptoHashAlgorithm::Sha1 => Zeroizing::new(Sha1::digest(input).to_vec()),
-            CryptoHashAlgorithm::Sha224 => Zeroizing::new(Sha224::digest(input).to_vec()),
-            CryptoHashAlgorithm::Sha256 => Zeroizing::new(Sha256::digest(input).to_vec()),
-            CryptoHashAlgorithm::Sha384 => Zeroizing::new(Sha384::digest(input).to_vec()),
-            CryptoHashAlgorithm::Sha512 => Zeroizing::new(Sha512::digest(input).to_vec()),
-        }
-    }
-
-    pub(super) fn crypto_hmac_bytes(
-        algorithm: CryptoHashAlgorithm,
-        key: &[u8],
-        input: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>, InterpreterError> {
-        macro_rules! finish_hmac {
-            ($digest:ty) => {{
-                let mut mac = <Hmac<$digest> as Mac>::new_from_slice(key).map_err(|_| {
-                    InterpreterError::TypeError {
-                        expected: "valid HMAC key".to_string(),
-                        got: "rejected key".to_string(),
-                    }
-                })?;
-                mac.update(input);
-                Ok(Zeroizing::new(mac.finalize().into_bytes().to_vec()))
-            }};
-        }
-        match algorithm {
-            CryptoHashAlgorithm::Md5 => finish_hmac!(Md5),
-            CryptoHashAlgorithm::Sha1 => finish_hmac!(Sha1),
-            CryptoHashAlgorithm::Sha224 => finish_hmac!(Sha224),
-            CryptoHashAlgorithm::Sha256 => finish_hmac!(Sha256),
-            CryptoHashAlgorithm::Sha384 => finish_hmac!(Sha384),
-            CryptoHashAlgorithm::Sha512 => finish_hmac!(Sha512),
-        }
-    }
-
     pub(super) fn crypto_create_hash(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
         let algorithm_name = self.crypto_required_string_arg(args, 0, "crypto hash algorithm")?;
@@ -4133,7 +4092,7 @@ impl InterpreterCore {
         };
         self.crypto_alloc_object(CryptoObjectState::HashActive {
             algorithm,
-            input: Zeroizing::new(Vec::new()),
+            state: Box::new(StreamingDigest::hash(Self::crypto_prf_hash(algorithm))),
             lifecycle_label: invocation_label,
         })
     }
@@ -4155,10 +4114,13 @@ impl InterpreterCore {
         };
         let key_value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let key = self.crypto_symmetric_key_argument(&key_value, &invocation_label)?;
+        self.charge_crypto_work(Self::crypto_byte_work(key.len()))?;
         self.crypto_alloc_object(CryptoObjectState::HmacActive {
             algorithm,
-            key,
-            input: Zeroizing::new(Vec::new()),
+            state: Box::new(StreamingDigest::hmac(
+                Self::crypto_prf_hash(algorithm),
+                &key,
+            )),
             lifecycle_label: invocation_label,
         })
     }
@@ -4322,12 +4284,13 @@ impl InterpreterCore {
             ));
         }
         let bytes = Zeroizing::new(self.crypto_update_input_bytes(&value, encoding.as_ref())?);
-        let previous_input_len = match &previous {
-            CryptoObjectState::HashActive { input, .. }
-            | CryptoObjectState::HmacActive { input, .. }
-            | CryptoObjectState::SignActive { input, .. }
+        // A hash or HMAC only advances its state. The others keep the message,
+        // so they have a limit.
+        let (previous_input_len, added_len) = match &previous {
+            CryptoObjectState::HashActive { .. } | CryptoObjectState::HmacActive { .. } => (0, 0),
+            CryptoObjectState::SignActive { input, .. }
             | CryptoObjectState::VerifyActive { input, .. }
-            | CryptoObjectState::SignatureActive { input, .. } => input.len(),
+            | CryptoObjectState::SignatureActive { input, .. } => (input.len(), bytes.len()),
             _ => {
                 return Err(InterpreterError::TypeError {
                     expected: "hash, HMAC, sign, verify, or signature receiver".to_string(),
@@ -4335,7 +4298,7 @@ impl InterpreterCore {
                 });
             }
         };
-        let next_input_len = previous_input_len.checked_add(bytes.len()).ok_or_else(|| {
+        let next_input_len = previous_input_len.checked_add(added_len).ok_or_else(|| {
             InterpreterError::RangeError {
                 message: "crypto update input length overflow".to_string(),
             }
@@ -4380,30 +4343,24 @@ impl InterpreterCore {
         )?;
         let next = match &previous {
             CryptoObjectState::HashActive {
-                algorithm, input, ..
+                algorithm, state, ..
             } => {
-                let mut next_input = Zeroizing::new(Vec::with_capacity(next_input_len));
-                next_input.extend_from_slice(input);
-                next_input.extend_from_slice(&bytes);
+                let mut state = state.clone();
+                state.update(&bytes);
                 CryptoObjectState::HashActive {
                     algorithm: *algorithm,
-                    input: next_input,
+                    state,
                     lifecycle_label: next_lifecycle_label,
                 }
             }
             CryptoObjectState::HmacActive {
-                algorithm,
-                key,
-                input,
-                ..
+                algorithm, state, ..
             } => {
-                let mut next_input = Zeroizing::new(Vec::with_capacity(next_input_len));
-                next_input.extend_from_slice(input);
-                next_input.extend_from_slice(&bytes);
+                let mut state = state.clone();
+                state.update(&bytes);
                 CryptoObjectState::HmacActive {
                     algorithm: *algorithm,
-                    key: key.clone(),
-                    input: next_input,
+                    state,
                     lifecycle_label: next_lifecycle_label,
                 }
             }
@@ -4521,28 +4478,19 @@ impl InterpreterCore {
                 )),
         )?;
         let (output, next) = match &previous {
-            CryptoObjectState::HashActive {
-                algorithm, input, ..
-            } => {
-                self.charge_crypto_work(Self::crypto_byte_work(input.len()))?;
+            CryptoObjectState::HashActive { state, .. } => {
+                self.charge_crypto_work(1)?;
                 (
-                    Self::crypto_digest_bytes(*algorithm, input),
+                    state.as_ref().clone().finalize(),
                     CryptoObjectState::HashFinalized {
                         lifecycle_label: lifecycle_label.clone(),
                     },
                 )
             }
-            CryptoObjectState::HmacActive {
-                algorithm,
-                key,
-                input,
-                ..
-            } => {
-                self.charge_crypto_work(Self::crypto_byte_work(
-                    key.len().saturating_add(input.len()),
-                ))?;
+            CryptoObjectState::HmacActive { state, .. } => {
+                self.charge_crypto_work(1)?;
                 (
-                    Self::crypto_hmac_bytes(*algorithm, key, input)?,
+                    state.as_ref().clone().finalize(),
                     CryptoObjectState::HmacFinalized {
                         lifecycle_label: lifecycle_label.clone(),
                     },
@@ -4656,13 +4604,13 @@ impl InterpreterCore {
         )?;
         match previous {
             CryptoObjectState::HashActive {
-                algorithm, input, ..
+                algorithm, state, ..
             } => {
-                self.charge_crypto_work(Self::crypto_byte_work(input.len()))?;
+                self.charge_crypto_work(1)?;
                 self.crypto_alloc_object_with_temporary_budget(
                     CryptoObjectState::HashActive {
                         algorithm,
-                        input,
+                        state,
                         lifecycle_label: joined_lifecycle_label,
                     },
                     invocation_label_bytes,

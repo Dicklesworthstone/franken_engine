@@ -6638,13 +6638,12 @@ impl InterpreterCore {
 
     pub(super) fn estimate_crypto_object_state_bytes(state: &CryptoObjectState) -> u64 {
         let dynamic_bytes = match state {
-            CryptoObjectState::HashActive { input, .. }
-            | CryptoObjectState::SignActive { input, .. }
+            CryptoObjectState::HashActive { .. } | CryptoObjectState::HmacActive { .. } => {
+                std::mem::size_of::<StreamingDigest>()
+            }
+            CryptoObjectState::SignActive { input, .. }
             | CryptoObjectState::VerifyActive { input, .. }
             | CryptoObjectState::SignatureActive { input, .. } => input.capacity(),
-            CryptoObjectState::HmacActive { key, input, .. } => {
-                key.capacity().saturating_add(input.capacity())
-            }
             CryptoObjectState::CipherActive {
                 key,
                 iv,

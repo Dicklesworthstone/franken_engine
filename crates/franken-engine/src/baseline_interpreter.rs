@@ -60,7 +60,6 @@ use ed25519_dalek::{
     VerifyingKey,
 };
 use hmac::{Hmac, Mac};
-use md5::Md5;
 use regex::RegexBuilder;
 use regexp_backtrack::{
     BacktrackRegExp, CaptureRetention, Captures, CompiledRegExp, GlobalMatchError, MAX_PATTERN_LEN,
@@ -69,7 +68,7 @@ use regexp_backtrack::{
 use regexp_input::{RegExpInput, RegExpOutput};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha1::Sha1;
-use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use url::{Url, form_urlencoded};
 use zeroize::Zeroizing;
@@ -183,6 +182,7 @@ use crate::capability::{
 use crate::checkpoint::{
     CancellationToken, CheckpointAction, CheckpointGuard, DensityConfig, LoopSite,
 };
+use crate::crypto_kdf_zeroized::StreamingDigest;
 use crate::deterministic_replay::{NondeterminismSource, NondeterminismTrace};
 use crate::engine_object_id::{EngineObjectId, ObjectDomain, SchemaId, derive_id};
 use crate::hash_tiers::ContentHash;
@@ -1334,7 +1334,7 @@ type CryptoCipherOutput = (Zeroizing<Vec<u8>>, Option<Zeroizing<Vec<u8>>>);
 enum CryptoObjectState {
     HashActive {
         algorithm: CryptoHashAlgorithm,
-        input: Zeroizing<Vec<u8>>,
+        state: Box<StreamingDigest>,
         lifecycle_label: Label,
     },
     HashFinalized {
@@ -1342,8 +1342,7 @@ enum CryptoObjectState {
     },
     HmacActive {
         algorithm: CryptoHashAlgorithm,
-        key: Zeroizing<Vec<u8>>,
-        input: Zeroizing<Vec<u8>>,
+        state: Box<StreamingDigest>,
         lifecycle_label: Label,
     },
     HmacFinalized {

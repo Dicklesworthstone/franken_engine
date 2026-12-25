@@ -325,6 +325,34 @@ fn hmac_algorithms_chaining_and_encodings_match_node() {
     );
 }
 
+/// 12 MiB in pieces: a hash keeps its state, not its input (bd-3i12h). Node
+/// v26.15.1 printed the digests.
+#[test]
+fn a_hash_and_an_hmac_take_more_than_one_buffer_of_input() {
+    let output = eval_console(
+        r#"
+        const crypto = require('crypto');
+        const piece = Buffer.alloc(1048576, 'ab');
+        const hash = crypto.createHash('sha256');
+        const mac = crypto.createHmac('sha512', 'key');
+        for (let i = 0; i < 12; i++) { hash.update(piece); mac.update(piece); }
+        const early = hash.copy();
+        hash.update('end');
+        console.log(early.digest('hex'));
+        console.log(hash.digest('hex'));
+        console.log(mac.digest('hex'));
+        "#,
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "a08fe8170ef8a97728605e45b74c2512201355e934fff4ff56ae5fae3dc1f528\n",
+            "2ace044036a84e961263f9385f5e9498ba52c451b57e28dcc9674447313b3b7c\n",
+            "46dd797d46925f3914df5403b3ff2b1c92c9a220336ee2303893753fc5696828db31186ab1a23f6e6fb42bf26ff5ec0412ffab87221e529a158f8eb04abb774b"
+        )
+    );
+}
+
 #[test]
 fn bound_hash_and_hmac_aliases_support_fluent_identity_chains() {
     let output = eval_console(

@@ -7006,7 +7006,7 @@ fn crypto_scrypt_raw_output_length_and_full_workspace_preflight_bd_2z157() {
 fn crypto_retained_memory_uses_vector_capacity_bd_2z157() {
     let mut input = Vec::with_capacity(128);
     input.push(1);
-    let state = CryptoObjectState::HashActive {
+    let state = CryptoObjectState::SignActive {
         algorithm: CryptoHashAlgorithm::Sha256,
         input: Zeroizing::new(input),
         lifecycle_label: Label::Public,

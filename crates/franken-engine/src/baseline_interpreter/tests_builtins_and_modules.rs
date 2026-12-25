@@ -1573,11 +1573,12 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
 
         assert_eq!(fast_result.value, Value::Object(fast_array));
         assert_eq!(fallback_result.value, Value::Object(fallback_array));
-        assert_eq!(fast_result.completion_label, Label::Secret);
+        assert_eq!(fast_result.value_label, Label::Secret);
         assert_eq!(
             fallback_result.completion_label,
             fast_result.completion_label
         );
+        assert_eq!(fallback_result.value_label, fast_result.value_label);
         assert_eq!(
             fallback_result.instructions_executed,
             fast_result.instructions_executed

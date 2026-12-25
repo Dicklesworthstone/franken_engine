@@ -553,7 +553,7 @@ fn format_nested(capability: &str, text: &str, label: Label) -> (Value, Label) {
     instructions.push(Ir3Instruction::Return { value: 5 });
     module.instructions = instructions;
     let result = core.execute(&module).expect("formats");
-    (result.value, result.completion_label)
+    (result.value, result.value_label)
 }
 
 /// util.inspect and util.format return text showing a nested Secret: the
@@ -990,7 +990,7 @@ fn custom_inspect_seeded_value(source: &str, label: Label) -> (Value, Label) {
         core.estimated_memory_bytes(),
         core.recompute_estimated_memory_bytes()
     );
-    (outcome.value, outcome.completion_label)
+    (outcome.value, outcome.value_label)
 }
 
 #[test]
@@ -1130,7 +1130,7 @@ fn native_error_ifc_labels_survive_nested_callbacks_iterators_events_buffers_and
                 label
             };
             assert_eq!(
-                (outcome.value, outcome.completion_label),
+                (outcome.value, outcome.value_label),
                 (Value::str(expected), label),
                 "{name}: caught native error lost IFC label"
             );

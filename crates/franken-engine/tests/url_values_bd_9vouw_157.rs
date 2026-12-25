@@ -602,7 +602,7 @@ fn url_conversions_retain_secret_observations_across_hooks_setters_and_catch() {
                 core.set_gc_stress_interval(stress);
                 let execution = core.execute(&module).expect("URL label execution");
                 assert_eq!(&execution.value, expected, "{source}");
-                assert_eq!(execution.completion_label, Label::Secret, "{source}");
+                assert_eq!(execution.value_label, Label::Secret, "{source}");
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes()
@@ -836,7 +836,7 @@ fn url_object_urls_preserve_ifc_labels_against_guessed_url_laundering_bd_cskfd()
                     .unwrap();
                 core.set_gc_stress_interval(stress);
                 let execution = core.execute(&module).expect("object URL IFC execution");
-                assert_eq!(execution.completion_label, *expected_label, "{source}");
+                assert_eq!(execution.value_label, *expected_label, "{source}");
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes()

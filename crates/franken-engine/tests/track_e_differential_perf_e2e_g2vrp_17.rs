@@ -508,7 +508,7 @@ fn track_e_ac1_multi_tier_differential_lockstep_parity() {
         core.set_register_label(255, Label::Secret).expect("label");
         let res = core.execute(&taint_mod).expect("taint exec");
         assert_eq!(res.value, Value::str("classified:suffix"));
-        labels.push(res.completion_label);
+        labels.push(res.value_label);
     }
     assert_eq!(labels, vec![Label::Secret, Label::Secret]);
     logs.push(TrackEPerfLogRecord {

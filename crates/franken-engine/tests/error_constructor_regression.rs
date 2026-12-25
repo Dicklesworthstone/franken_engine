@@ -656,7 +656,7 @@ fn error_cause_preserves_stored_property_labels_through_public_options_aliases()
             ];
             let result = core.execute(&module).expect("labeled error cause executes");
             assert_eq!(result.value, Value::Int(42));
-            assert_eq!(result.completion_label, Label::Secret);
+            assert_eq!(result.value_label, Label::Secret);
             assert_eq!(core.get_register_label(1).unwrap(), &Label::Public);
             assert_eq!(
                 core.estimated_memory_bytes(),
@@ -801,7 +801,7 @@ fn error_cause_observes_inherited_callable_and_generator_labels_without_own_stor
                     Label::Secret
                 };
                 assert_eq!(
-                    result.completion_label, expected_label,
+                    result.value_label, expected_label,
                     "generator={generator}, source={source}"
                 );
                 assert_eq!(core.get_register_label(7).unwrap(), &Label::Public);
@@ -918,7 +918,7 @@ fn error_cause_observes_proxy_prototype_shape_when_has_hides_the_property() {
             .execute(&module)
             .expect("Proxy prototype cause executes");
         assert!(matches!(result.value, Value::Object(_)));
-        assert_eq!(result.completion_label, Label::Public);
+        assert_eq!(result.value_label, Label::Public);
         assert_eq!(core.get_register_label(7).unwrap(), &Label::Public);
         assert_eq!(
             core.estimated_memory_bytes(),
@@ -1186,7 +1186,7 @@ fn error_to_string_retains_property_labels_through_public_receiver_aliases() {
                     };
                     assert_eq!(result.value, Value::str(expected));
                     assert_eq!(
-                        result.completion_label,
+                        result.value_label,
                         Label::Secret,
                         "inherited={inherited}, property={property}, GC stress={stress:?}"
                     );

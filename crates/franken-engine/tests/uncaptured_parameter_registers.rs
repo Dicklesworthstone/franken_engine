@@ -318,7 +318,7 @@ fn register_parameters_keep_return_throw_and_array_labels() {
                 .execute(&module)
                 .unwrap_or_else(|error| panic!("{source}: {error}"));
             assert_eq!(result.value, Value::Int(INPUT + 1), "{source}");
-            assert_eq!(result.completion_label, label, "{source}");
+            assert_eq!(result.value_label, label, "{source}");
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes(),

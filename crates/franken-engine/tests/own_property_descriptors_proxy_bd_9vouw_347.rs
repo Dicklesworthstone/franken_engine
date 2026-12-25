@@ -677,7 +677,7 @@ fn assert_descriptor_invariant_labels(callable_target: bool) {
                     Value::str("x")
                 };
                 assert_eq!(result.value, expected, "guess={guess}");
-                assert_eq!(result.completion_label, property_label, "guess={guess}");
+                assert_eq!(result.value_label, property_label, "guess={guess}");
                 assert_eq!(core.get_register_label(5).unwrap(), &Label::Public);
                 assert_eq!(
                     core.estimated_memory_bytes(),
@@ -892,7 +892,7 @@ fn define_property_invariant_checks_preserve_labels_and_memory_accounting() {
                         Label::Public
                     };
                     assert_eq!(
-                        result.completion_label, expected_label,
+                        result.value_label, expected_label,
                         "reflect={reflect}, guess={guess}"
                     );
                     assert_eq!(core.get_register_label(5).unwrap(), &Label::Public);
@@ -1059,7 +1059,7 @@ fn is_frozen_proxy_invariant_checks_preserve_labels_and_memory_accounting() {
                     Value::Bool(true)
                 };
                 assert_eq!(result.value, expected, "guess={guess}");
-                assert_eq!(result.completion_label, property_label, "guess={guess}");
+                assert_eq!(result.value_label, property_label, "guess={guess}");
                 assert_eq!(core.get_register_label(5).unwrap(), &Label::Public);
                 assert_eq!(
                     core.estimated_memory_bytes(),
@@ -1152,7 +1152,7 @@ fn execute_js_with_labeled_marker(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
-        outcomes.push((result.value, result.completion_label));
+        outcomes.push((result.value, result.value_label));
     }
     outcomes
 }

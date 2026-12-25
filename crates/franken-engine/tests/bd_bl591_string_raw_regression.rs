@@ -353,7 +353,7 @@ fn string_raw_preserves_an_early_segment_label_after_later_public_reads() {
                 result.value,
                 Value::Str(JsString::from_code_units(&[0xd800, 0x62]))
             );
-            assert_eq!(result.completion_label, label);
+            assert_eq!(result.value_label, label);
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()

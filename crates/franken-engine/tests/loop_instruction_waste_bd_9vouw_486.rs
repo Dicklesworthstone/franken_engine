@@ -678,7 +678,7 @@ fn short_circuit_control_flow_and_bound_builtin_unwrap_preserve_ifc_labels() {
                     .unwrap_or_else(|error| panic!("{name} label={label:?} failed: {error}"));
                 assert_eq!(result.value, *expected_value, "{name}");
                 assert_eq!(
-                    result.completion_label, label,
+                    result.value_label, label,
                     "{name}: label must survive short-circuit / bound unwrap"
                 );
                 assert_eq!(
@@ -954,7 +954,7 @@ fn new_opcodes_preserve_exact_ifc_labels_and_tainted_branches() {
         let res = core.execute(&module).expect("static prop IFC run");
         assert_eq!(res.value, Value::Int(77));
         assert_eq!(
-            res.completion_label,
+            res.value_label,
             Label::Secret,
             "strict={strict} static property write/read must preserve Secret label"
         );
@@ -1014,7 +1014,7 @@ fn new_opcodes_preserve_exact_ifc_labels_and_tainted_branches() {
             .expect("JumpIfNot + ReturnUndefined IFC");
         assert_eq!(res.value, Value::Undefined);
         assert_eq!(
-            res.completion_label,
+            res.value_label,
             Label::Secret,
             "cond={cond_value}: JumpIfNot on Secret condition + ReturnUndefined must return Secret-labeled undefined"
         );

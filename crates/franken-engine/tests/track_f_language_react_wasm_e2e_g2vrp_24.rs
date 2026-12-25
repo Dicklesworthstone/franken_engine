@@ -1190,7 +1190,7 @@ fn run_wasm_with_secret_sentinel(
         .iter()
         .map(|e| e.message.clone())
         .collect();
-    Ok((result.value, result.completion_label, console))
+    Ok((result.value, result.value_label, console))
 }
 
 #[test]

@@ -590,9 +590,9 @@ Function.prototype.bind.call(target);
                     // The branch on the input marks the run, which every
                     // sink checks beside the label of the value.
                     let (observed, wanted) = if retains_input_label {
-                        (outcome.completion_label.join(core.run_label()), label)
+                        (outcome.completion_label, label)
                     } else {
-                        (outcome.completion_label, Label::Public)
+                        (outcome.value_label, Label::Public)
                     };
                     assert_eq!(observed, wanted, "{name}: profile={v8}, GC={stress:?}");
                     assert_eq!(

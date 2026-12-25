@@ -320,7 +320,7 @@ fn fatal_streaming_decode_error_and_stream_getter_keep_secret_labels() {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
-        (outcome.value, outcome.completion_label)
+        (outcome.value, outcome.value_label)
     };
 
     // 1. A fatal TypeError triggered on a Public suffix after a Secret buffered

@@ -875,11 +875,72 @@ fn formatting_public_promise_aliases_retains_settlement_labels() {
                     result.value
                 );
                 assert_eq!(
-                    result.completion_label, label,
+                    result.value_label, label,
                     "{consumer}, rejected={rejected}: the pre-settlement alias cannot launder data"
                 );
             }
         }
+    }
+}
+
+/// The last value of `body`, in which `name` holds `label`-ed text.
+fn run_with_protected_name(body: &str, label: Label) -> ExecutionResult {
+    let mut module = lower(&format!("var name = '__protected_name__'; {body}"));
+    let mut patched = 0;
+    for instruction in &mut module.instructions {
+        if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+            && module.constant_pool[pool_index as usize].as_str() == Some("__protected_name__")
+        {
+            *instruction = Ir3Instruction::Move { dst, src: 255 };
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 1, "only `name` is protected: {body}");
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = [
+        RuntimeCapability::VmDispatch,
+        RuntimeCapability::HeapAllocate,
+        RuntimeCapability::Builtin,
+    ]
+    .into_iter()
+    .collect();
+    let mut core = InterpreterCore::new(config, "completion-value-is-a-sink");
+    core.seed_register(255, Value::str("classified")).unwrap();
+    core.set_register_label(255, label).unwrap();
+    core.execute(&module)
+        .unwrap_or_else(|error| panic!("{body}: {error:?}"))
+}
+
+/// A report shows the value a program ends with. The names of an object's
+/// properties are public text to the program, and what chose them has steered
+/// the run, so that value needs both labels like any other output.
+#[test]
+fn the_value_a_program_ends_with_counts_what_steered_the_run() {
+    let named = "var object = {}; object[name] = 1;";
+    for observation in [
+        "Object.keys(object)[0];",
+        "Object.keys(object).join();",
+        "Object.getOwnPropertyNames(object)[0];",
+        "Reflect.ownKeys(object)[0];",
+        "Object.entries(object)[0][0];",
+        "var last; for (var key in object) last = key; last;",
+        "'classified' in object;",
+        "Object.keys(object).length;",
+    ] {
+        let body = format!("{named} {observation}");
+        for label in [Label::Public, Label::Internal, Label::Secret] {
+            let result = run_with_protected_name(&body, label.clone());
+            assert_eq!(result.completion_label, label, "{body}");
+        }
+    }
+    for harmless in [
+        "var object = {}; object.kept = name; Object.keys(object)[0];",
+        "var object = { count: 1 }; object.kept = name; object.count;",
+        "var list = [name]; list.length;",
+        "var text = name + '!'; 'done';",
+    ] {
+        let result = run_with_protected_name(harmless, Label::Secret);
+        assert_eq!(result.completion_label, Label::Public, "{harmless}");
     }
 }
 

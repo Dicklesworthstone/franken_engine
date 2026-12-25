@@ -546,7 +546,7 @@ fn locale_string_retains_observed_labels_across_later_callbacks_and_catch() {
                 core.set_gc_stress_interval(stress);
                 let execution = core.execute(&module).expect("locale label execution");
                 assert_eq!(execution.value, Value::str(*expected), "{source}");
-                assert_eq!(execution.completion_label, Label::Secret, "{source}");
+                assert_eq!(execution.value_label, Label::Secret, "{source}");
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes(),
@@ -668,7 +668,7 @@ fn array_to_string_preserves_getter_labels_through_call_fallback_and_catch() {
                     .execute(&module)
                     .expect("array conversion label execution");
                 assert_eq!(execution.value, Value::str(*expected), "{source}");
-                assert_eq!(execution.completion_label, Label::Secret, "{source}");
+                assert_eq!(execution.value_label, Label::Secret, "{source}");
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes(),

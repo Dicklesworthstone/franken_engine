@@ -18254,9 +18254,15 @@ pub struct ExecutionResult {
     pub value: Value,
     /// IFC label of the final completion value (bd-5ilh1): the provenance the
     /// top-level completion carried at its dispatch exit (direct return,
-    /// finally-return, halt, or fallthrough). `Public` for engine-synthesised
-    /// placeholder completions (e.g. containment-hook interruptions).
+    /// finally-return, halt, or fallthrough), joined with every label that has
+    /// steered the run (`run_label`), as at any other sink. An
+    /// engine-synthesised placeholder completion (e.g. a containment-hook
+    /// interruption) has no provenance of its own.
     pub completion_label: Label,
+    /// What the final value itself was made from: `completion_label` without
+    /// what else has steered the run. It says why a value is protected, not
+    /// whether it may be shown.
+    pub value_label: Label,
     /// Number of instructions executed.
     pub instructions_executed: u64,
     /// Number of source IR3 instructions dispatched through the compact

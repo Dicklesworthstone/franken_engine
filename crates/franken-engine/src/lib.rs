@@ -3369,6 +3369,7 @@ fn execute_prepared_eval(
         let baseline_interpreter::ExecutionResult {
             value,
             completion_label,
+            value_label,
             instructions_executed,
             tier_i_instructions_executed: _,
             tier_i_specialized_instructions_executed: _,
@@ -3387,6 +3388,7 @@ fn execute_prepared_eval(
         let mut artifact_bytes = serde_json::to_vec(&(
             value,
             completion_label,
+            value_label,
             instructions_executed,
             requested_hook_action,
             witness_events,

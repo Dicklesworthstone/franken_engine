@@ -1723,7 +1723,7 @@ fn buffer_from_hook_observations_follow_bytes_and_original_exceptions() {
                     .expect("runtime Buffer.from case must execute");
                 assert_eq!(result.value, expected);
                 assert_eq!(
-                    result.completion_label,
+                    result.value_label,
                     if carries_observation {
                         label.clone()
                     } else {

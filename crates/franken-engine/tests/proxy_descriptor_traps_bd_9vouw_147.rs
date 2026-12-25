@@ -743,7 +743,7 @@ fn proxy_get_invariant_observations_label_success_and_caught_errors() {
                     };
                     assert_eq!(result.value, expected, "reflect={reflect}, guess={guess}");
                     assert_eq!(
-                        result.completion_label,
+                        result.value_label,
                         property_label.join(&key_label),
                         "reflect={reflect}, guess={guess}, property_label={property_label:?}, key_label={key_label:?}"
                     );

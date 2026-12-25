@@ -556,7 +556,7 @@ fn serialization_keeps_secret_shape_even_when_a_property_list_omits_the_value() 
                 })
             );
             assert_eq!(core.get_register_label(0).unwrap(), &Label::Public);
-            assert_eq!(result.completion_label, Label::Secret);
+            assert_eq!(result.value_label, Label::Secret);
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()

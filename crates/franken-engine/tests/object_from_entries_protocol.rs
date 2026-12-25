@@ -147,7 +147,7 @@ Object.fromEntries([first, second]);
             core.set_register_label(input_register, Label::Secret)
                 .unwrap();
             let execution = core.execute(&module).expect("entries execute");
-            assert_eq!(execution.completion_label, Label::Secret, "gc={stress:?}");
+            assert_eq!(execution.value_label, Label::Secret, "gc={stress:?}");
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()

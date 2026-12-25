@@ -657,7 +657,7 @@ fn request_construction_preserves_input_labels_without_introducing_a_network_sou
                     .expect("request construction does not contact the endpoint");
                 assert!(matches!(result.result.value, Value::Object(_)));
                 assert_eq!(
-                    result.result.completion_label,
+                    result.result.value_label,
                     if secret { Label::Secret } else { Label::Public },
                     "{lane:?}, {capability}, secret={secret}: a local handle preserves its inputs"
                 );
@@ -762,7 +762,7 @@ fn environment_hook_preserves_exact_denials_and_canonical_authority_bd_9vouw_7()
             } else {
                 assert_eq!(result.result.requested_hook_action, None);
                 assert_eq!(result.result.value, Value::str("snapshot-value"));
-                assert_eq!(result.result.completion_label, Label::Secret);
+                assert_eq!(result.result.value_label, Label::Secret);
                 let entries = transcript.entries();
                 assert_eq!(entries.len(), 1);
                 assert!(matches!(

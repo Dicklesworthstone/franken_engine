@@ -919,7 +919,7 @@ write(run({ prefix: 'shadow:', log(value) { return this.prefix + value; } }));
                 core.seed_register(1, Value::str(tag)).unwrap();
                 let result = core.execute(&module).expect("pure identity metadata");
                 assert_eq!(result.value, Value::Bool(expected), "{source}: {tag}");
-                assert_eq!(result.completion_label, Label::Secret);
+                assert_eq!(result.value_label, Label::Secret);
                 assert!(core.console_output().is_empty());
             }
         }

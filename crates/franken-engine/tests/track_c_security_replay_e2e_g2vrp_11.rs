@@ -207,7 +207,7 @@ fn execute_with_secret_sentinel(
             .iter()
             .map(|entry| entry.message.clone())
             .collect();
-        (res.value, res.completion_label, console)
+        (res.value, res.value_label, console)
     });
     (outcome, core)
 }

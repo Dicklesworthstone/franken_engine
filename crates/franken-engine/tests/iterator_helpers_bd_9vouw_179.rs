@@ -561,7 +561,7 @@ result;
                         panic!("iterator provenance execution failed: {error}\n{source}")
                     });
                     assert_eq!(&result.value, expected, "{source}");
-                    assert_eq!(result.completion_label, label, "{source}");
+                    assert_eq!(result.value_label, label, "{source}");
                     assert_eq!(
                         core.estimated_memory_bytes(),
                         core.recompute_estimated_memory_bytes(),

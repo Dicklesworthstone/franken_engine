@@ -237,7 +237,7 @@ fn assert_confidential_failure(
         "expected the caught Error object"
     );
     assert_eq!(
-        &result.completion_label, label,
+        &result.value_label, label,
         "native fault laundered its scoped observations"
     );
     assert_eq!(core.get_register_label(alias).unwrap(), &Label::Public);
@@ -407,7 +407,7 @@ fn implicit_prototype_reflect_set_retains_descriptor_confidentiality_bd_9vouw_28
                     .expect("a refused ordinary write returns false without throwing");
                 assert_eq!(result.value, Value::Bool(null_prototype));
                 assert_eq!(
-                    result.completion_label, expected_label,
+                    result.value_label, expected_label,
                     "the selected implicit prototype descriptor controls the Set result"
                 );
                 for register in [0, 1, 2] {
@@ -515,7 +515,7 @@ fn implicit_prototype_strict_set_retains_caught_type_error_confidentiality_bd_9v
                     }
                 );
                 assert_eq!(
-                    result.completion_label, expected_label,
+                    result.value_label, expected_label,
                     "a caught TypeError must retain the descriptor that refused the write"
                 );
                 for register in [0, 1, 2, 9] {
@@ -641,7 +641,7 @@ fn nested_setter_native_type_error_keeps_implicit_descriptor_confidentiality_bd_
                     }
                 );
                 assert_eq!(
-                    result.completion_label, expected_label,
+                    result.value_label, expected_label,
                     "isolated callback restoration must retain the inner descriptor observation"
                 );
                 for register in [0, 1, 2, 9, 10, 11] {

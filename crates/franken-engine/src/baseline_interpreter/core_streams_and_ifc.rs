@@ -10057,7 +10057,10 @@ impl InterpreterCore {
         self.recorded_effect_free_grants.clear();
         ExecutionResult {
             value: completion.value,
-            completion_label: completion.label,
+            // The value leaves the program like any other output, so what has
+            // steered the run counts for it.
+            completion_label: completion.label.join(&self.run_label),
+            value_label: completion.label,
             instructions_executed: self.instructions_executed,
             tier_i_instructions_executed: self.tier_i_instructions_executed,
             tier_i_specialized_instructions_executed: self.tier_i_specialized_instructions_executed,

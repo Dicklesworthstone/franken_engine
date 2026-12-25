@@ -7041,6 +7041,7 @@ mod ifc_taint_closures_rc_c1 {
                     reference.instructions_executed
                 );
                 assert_eq!(result.completion_label, reference.completion_label);
+                assert_eq!(result.value_label, reference.value_label);
             }
             assert_eq!(*hook.seen.lock().expect("hook lock"), [pooled, host, host]);
             let mut config = InterpreterConfig::quickjs_defaults();
@@ -7455,7 +7456,8 @@ mod ifc_taint_closures_rc_c1 {
                     result
                 };
                 let result = run(&quiet, &quiet_compact).expect("no output, no refusal");
-                assert_eq!(result.completion_label, label, "{value}");
+                assert_eq!(result.value_label, label, "{value}");
+                assert_eq!(result.completion_label, Label::Secret, "{value}");
                 if let Some(expected) = expected {
                     assert_eq!(result.value, Value::Int(expected));
                 }
@@ -7737,7 +7739,8 @@ mod ifc_taint_closures_rc_c1 {
                     core.execute(&branch)
                 }
                 .expect("a branch without output completes");
-                assert_eq!(result.completion_label, Label::Public);
+                assert_eq!(result.value_label, Label::Public);
+                assert_eq!(result.completion_label, Label::Secret);
                 assert_eq!(core.run_label, Label::Secret);
 
                 // The message is public, but that it is printed here, and

@@ -390,16 +390,21 @@ fn replace_constructor_marker(module: &mut Ir3Module, marker: &str, input_regist
 
 #[test]
 fn collection_callbacks_preserve_earlier_entry_provenance() {
-    for subclass in [false, true] {
+    for (subclass, read_back) in [(false, false), (true, false), (false, true), (true, true)] {
+        let constructor = if subclass { "CustomMap" } else { "Map" };
+        let last = if read_back {
+            format!("[...new {constructor}([first, second]).keys()][0];")
+        } else {
+            format!("new {constructor}([first, second]);")
+        };
         let source = format!(
             r#"
 const sensitive = 'label-marker';
 class CustomMap extends Map {{ set(key, value) {{ return super.set(key, value); }} }}
 const first = {{ get 0() {{ return sensitive; }}, get 1() {{ return Math.abs(-7); }} }};
 const second = {{ get 0() {{ return String('public'); }}, get 1() {{ return Math.abs(-9); }} }};
-[...new {}([first, second]).keys()][0];
-"#,
-            if subclass { "CustomMap" } else { "Map" }
+{last}
+"#
         );
         for config in constructor_configurations() {
             let input_register = config.max_registers - 1;
@@ -412,7 +417,11 @@ const second = {{ get 0() {{ return String('public'); }}, get 1() {{ return Math
                 core.set_register_label(input_register, Label::Secret)
                     .unwrap();
                 let result = core.execute(&module).expect("collection seed executes");
-                assert_eq!(result.completion_label, Label::Secret);
+                assert_eq!(result.completion_label, Label::Secret, "{last}");
+                if read_back {
+                    assert_eq!(result.value, Value::str("private-key"));
+                    assert_eq!(result.value_label, Label::Secret, "{last}");
+                }
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes()
@@ -540,7 +549,7 @@ read.call(exposed, key);
                     Value::Bool(true)
                 };
                 assert_eq!(result.value, expected, "{constructor}.{method}");
-                assert_eq!(result.completion_label, label, "{constructor}.{method}");
+                assert_eq!(result.value_label, label, "{constructor}.{method}");
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes(),
@@ -595,8 +604,9 @@ fn failed_generators_and_sorted_texts_leave_an_exact_memory_estimate() {
 fn empty_collection_iteration_retains_the_constructor_done_observation() {
     for constructor in ["Map", "Set"] {
         let adder = if constructor == "Map" { "set" } else { "add" };
-        let source = format!(
-            r#"
+        let program = |print: &str| {
+            format!(
+                r#"
 const done = 'label-marker';
 const original = {constructor}.prototype.{adder};
 const values = {constructor}.prototype.values;
@@ -606,21 +616,29 @@ Object.defineProperty({constructor}.prototype, '{adder}', {{
 }});
 const source = {{ [Symbol.iterator]() {{ return {{ next() {{ return {{ done }}; }} }}; }} }};
 new {constructor}(source);
-console.log('public-control');
+{print}
 values.call(exposed).next().done;
 "#
-        );
+            )
+        };
+        let silent = program("");
+        let printing = program("console.log('public-control');");
         for config in constructor_configurations() {
             let alias_register = config.max_registers - 1;
-            let construct = labelled_constructor_module(&source, alias_register);
-            for label in [Label::Public, Label::Secret] {
+            for (label, prints) in [
+                (Label::Public, true),
+                (Label::Secret, true),
+                (Label::Secret, false),
+            ] {
+                let source = if prints { &printing } else { &silent };
+                let construct = labelled_constructor_module(source, alias_register);
                 let mut core = InterpreterCore::new(config.clone(), "empty-collection-observation");
                 core.seed_register(alias_register, Value::Bool(true))
                     .unwrap();
                 core.set_register_label(alias_register, label.clone())
                     .unwrap();
                 let result = core.execute(&construct);
-                if label == Label::Secret {
+                if prints && label == Label::Secret {
                     // How long the iteration went on depended on the secret,
                     // so nothing after it may be printed.
                     assert!(
@@ -631,10 +649,15 @@ values.call(exposed).next().done;
                     continue;
                 }
                 let result = result.expect("empty iteration succeeds");
-                assert_eq!(result.console_output.len(), 1);
-                assert_eq!(result.console_output[0].message, "public-control");
+                assert_eq!(result.console_output.len(), usize::from(prints));
+                assert!(
+                    result
+                        .console_output
+                        .iter()
+                        .all(|entry| entry.message == "public-control")
+                );
                 assert_eq!(result.value, Value::Bool(true), "{constructor}");
-                assert_eq!(result.completion_label, label, "{constructor}");
+                assert_eq!(result.value_label, label, "{constructor}");
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes()
@@ -660,18 +683,27 @@ fn direct_and_borrowed_collection_writes_label_preexisting_aliases() {
             } else {
                 format!("collection.{adder}({arguments});")
             };
-            let completion = "console.log('public-control'); read.call(alias, key);";
-            let source = format!(
-                "const sensitive = 'label-marker'; const key = 'key-marker'; \
-                 const collection = new {constructor}(); const alias = collection; \
-                 const read = {constructor}.prototype.{method}; {write} {completion}"
-            );
+            let program = |print: &str| {
+                format!(
+                    "const sensitive = 'label-marker'; const key = 'key-marker'; \
+                     const collection = new {constructor}(); const alias = collection; \
+                     const read = {constructor}.prototype.{method}; {write} {print} \
+                     read.call(alias, key);"
+                )
+            };
+            let silent = program("");
+            let printing = program("console.log('public-control');");
             for config in constructor_configurations() {
                 let alias_register = config.max_registers - 1;
                 let key_register = alias_register - 1;
-                let mut write = labelled_constructor_module(&source, alias_register);
-                replace_constructor_marker(&mut write, "key-marker", key_register);
-                for label in [Label::Public, Label::Secret] {
+                for (label, prints) in [
+                    (Label::Public, true),
+                    (Label::Secret, true),
+                    (Label::Secret, false),
+                ] {
+                    let source = if prints { &printing } else { &silent };
+                    let mut write = labelled_constructor_module(source, alias_register);
+                    replace_constructor_marker(&mut write, "key-marker", key_register);
                     let mut core = InterpreterCore::new(config.clone(), "collection-alias-write");
                     let key = core.alloc_object_with_prototype(None).unwrap();
                     core.seed_register(key_register, Value::Object(key))
@@ -685,7 +717,7 @@ fn direct_and_borrowed_collection_writes_label_preexisting_aliases() {
                     core.set_register_label(alias_register, label.clone())
                         .unwrap();
                     let result = core.execute(&write);
-                    if label == Label::Secret && (borrowed || constructor == "Set") {
+                    if prints && label == Label::Secret && (borrowed || constructor == "Set") {
                         // `call` and a protected element count for the whole
                         // run, so there is no output after them.
                         assert!(
@@ -696,8 +728,13 @@ fn direct_and_borrowed_collection_writes_label_preexisting_aliases() {
                         continue;
                     }
                     let result = result.expect("collection write succeeds");
-                    assert_eq!(result.console_output.len(), 1);
-                    assert_eq!(result.console_output[0].message, "public-control");
+                    assert_eq!(result.console_output.len(), usize::from(prints));
+                    assert!(
+                        result
+                            .console_output
+                            .iter()
+                            .all(|entry| entry.message == "public-control")
+                    );
                     assert_eq!(
                         result.value,
                         if pairs {
@@ -708,7 +745,7 @@ fn direct_and_borrowed_collection_writes_label_preexisting_aliases() {
                         "{constructor}, borrowed={borrowed}"
                     );
                     assert_eq!(
-                        result.completion_label, label,
+                        result.value_label, label,
                         "{constructor}, borrowed={borrowed}"
                     );
                     assert_eq!(

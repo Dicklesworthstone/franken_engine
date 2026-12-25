@@ -13828,6 +13828,7 @@ mod tests {
         let exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Null,
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: Vec::new(),
             folded_hostcall_decisions: 0,
             instructions_executed: u64::MAX,
@@ -17055,6 +17056,7 @@ mod tests {
         let exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Null,
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: Vec::new(),
             folded_hostcall_decisions: 0,
             instructions_executed: 0,
@@ -17496,6 +17498,7 @@ mod tests {
         let mut exec = ExecutionResult {
             value: Value::Undefined,
             completion_label: Label::Public,
+            value_label: Label::Public,
             instructions_executed: 1,
             tier_i_instructions_executed: 0,
             tier_i_specialized_instructions_executed: 0,
@@ -17684,6 +17687,7 @@ mod tests {
         let exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Int(42_000_000),
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: Vec::new(),
             folded_hostcall_decisions: 0,
             instructions_executed: 10,
@@ -17756,6 +17760,7 @@ mod tests {
         let exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Null,
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: Vec::new(),
             folded_hostcall_decisions: 0,
             instructions_executed: 5,
@@ -17816,6 +17821,7 @@ mod tests {
         let exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Null,
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: Vec::new(),
             folded_hostcall_decisions: 0,
             instructions_executed: 1,
@@ -18008,6 +18014,7 @@ mod tests {
         let exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Null,
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: Vec::new(),
             folded_hostcall_decisions: 0,
             instructions_executed: 0,
@@ -18044,6 +18051,7 @@ mod tests {
         let exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Null,
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: vec![
                 HostcallDecisionRecord {
                     seq: 0,
@@ -18093,6 +18101,7 @@ mod tests {
         let exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Null,
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: many_hostcalls,
             folded_hostcall_decisions: 0,
             instructions_executed: 0,
@@ -18130,6 +18139,7 @@ mod tests {
         let exec = |hostcall_decisions: Vec<HostcallDecisionRecord>, folded: u64| ExecutionResult {
             value: crate::baseline_interpreter::Value::Null,
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions,
             folded_hostcall_decisions: folded,
             instructions_executed: 400,
@@ -18325,6 +18335,7 @@ mod tests {
         let exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Int(1_000_000),
             completion_label: crate::ifc_artifacts::Label::Public,
+            value_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: Vec::new(),
             folded_hostcall_decisions: 0,
             instructions_executed: 5,

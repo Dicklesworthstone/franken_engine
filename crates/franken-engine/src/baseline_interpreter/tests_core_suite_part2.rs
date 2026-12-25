@@ -1720,7 +1720,7 @@ fn bd_5ilh1_fallthrough_and_halt_completions_read_r0_label() {
         .finish_execution_result(Err(InterpreterError::Halted))
         .expect("halt is normal termination");
     assert_eq!(result.value, Value::Int(7));
-    assert_eq!(result.completion_label, Label::Secret);
+    assert_eq!(result.value_label, Label::Secret);
 }
 
 #[test]

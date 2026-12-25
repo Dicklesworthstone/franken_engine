@@ -122,7 +122,7 @@ fn data_view_constructors_retain_each_argument_conversion_result_label() {
                             execute(&source, input, label.clone(), config.clone(), interval);
                         assert!(matches!(result.value, Value::Object(_)));
                         assert_eq!(
-                            result.completion_label, label,
+                            result.value_label, label,
                             "{construction} must retain {state}'s conversion under GC {interval:?}"
                         );
                     }
@@ -157,7 +157,7 @@ fn data_view_explicit_new_target_retains_prototype_getter_result_label() {
             for label in [Label::Public, Label::Secret] {
                 let result = execute(&source, 2, label.clone(), config.clone(), interval);
                 assert!(matches!(result.value, Value::Object(_)));
-                assert_eq!(result.completion_label, label);
+                assert_eq!(result.value_label, label);
             }
         }
     }
@@ -184,7 +184,7 @@ fn data_view_conversion_failure_keeps_its_label_and_releases_the_scope() {
                 );
                 let result = execute(&failing, -1, label.clone(), config.clone(), Some(1));
                 assert_eq!(result.value, Value::str("RangeError"));
-                assert_eq!(result.completion_label, label, "{construction}");
+                assert_eq!(result.value_label, label, "{construction}");
 
                 let recovering = callback_source(
                     &format!("offsetState.value = '{PAYLOAD}';"),
@@ -196,7 +196,7 @@ fn data_view_conversion_failure_keeps_its_label_and_releases_the_scope() {
                 let result = execute(&recovering, -1, label, config.clone(), Some(1));
                 assert!(matches!(result.value, Value::Object(_)));
                 assert_eq!(
-                    result.completion_label,
+                    result.value_label,
                     Label::Public,
                     "a failed {construction} must not taint the next public construction"
                 );

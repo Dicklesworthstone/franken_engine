@@ -167,7 +167,7 @@ resolveSecond(11);
                 &Label::Public,
                 "an untouched public property and control arithmetic stay Public"
             );
-            assert_eq!(observed.completion_label, label, "own_then={own_then}");
+            assert_eq!(observed.value_label, label, "own_then={own_then}");
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()
@@ -764,7 +764,7 @@ fn species_capability_hooks_preserve_settlement_return_and_throw_provenance() {
             }
             let result = core.execute(&observation).unwrap();
             assert_eq!(result.value, Value::Int(expected));
-            assert_eq!(result.completion_label, label, "{settle}, {handler}");
+            assert_eq!(result.value_label, label, "{settle}, {handler}");
         }
     }
 }

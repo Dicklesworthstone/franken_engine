@@ -369,7 +369,7 @@ fn primitive_results_preserve_secret_argument_provenance() {
             ];
             let result = core.execute(&module).unwrap();
             assert_eq!(result.value, expected, "{name}");
-            assert_eq!(result.completion_label, Label::Secret, "{name}");
+            assert_eq!(result.value_label, Label::Secret, "{name}");
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()
@@ -503,7 +503,7 @@ fn scoped_conversions_retain_hook_observations_on_success_and_abrupt_completion(
                     Label::Public
                 };
                 assert_eq!(
-                    result.completion_label, expected_label,
+                    result.value_label, expected_label,
                     "{name}: conversion observation did not follow its completion"
                 );
                 assert_eq!(

@@ -98,7 +98,7 @@ fn repeated_var_keeps_the_captured_cell_and_its_label() {
         .expect("seed label");
     let result = core.execute(&module).expect("captured var remains live");
     assert_eq!(result.value, Value::Int(9));
-    assert_eq!(result.completion_label, Label::Secret);
+    assert_eq!(result.value_label, Label::Secret);
     assert_eq!(
         core.estimated_memory_bytes(),
         core.recompute_estimated_memory_bytes()

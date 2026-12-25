@@ -354,7 +354,7 @@ fn webassembly_adversarial_ifc_prevents_secret_taint_laundering() {
             core.recompute_estimated_memory_bytes(),
             "WebAssembly runtime state must maintain exact memory accounting"
         );
-        (result.value, result.completion_label)
+        (result.value, result.value_label)
     };
 
     let (pub_val, pub_label) = run_with_operand_label(Label::Public);
@@ -572,7 +572,7 @@ fn webassembly_memory_grow_preserves_secret_ifc_taint_without_laundering() {
         let result = core.execute(&module).expect("execution should succeed");
         assert_eq!(result.value, Value::Int(77), "{name}: value preserved");
         assert_eq!(
-            result.completion_label,
+            result.value_label,
             Label::Secret,
             "{name}: Memory.prototype.grow must not launder Secret taint"
         );
@@ -762,7 +762,7 @@ fn webassembly_table_standalone_and_instance_backed_dispatch_and_ifc() {
     let exec = core.execute(&module).expect("execution should succeed");
     assert_eq!(exec.value, Value::Int(1337));
     assert_eq!(
-        exec.completion_label,
+        exec.value_label,
         Label::Secret,
         "WebAssembly.Table.get must preserve Secret IFC taint"
     );
@@ -931,7 +931,7 @@ fn webassembly_ifc_preserves_taint_across_funcref_table_and_descriptor_getters()
         core.seed_register(255, secret_val).unwrap();
         core.set_register_label(255, Label::Secret).unwrap();
         let exec = core.execute(&module).expect("execution should succeed");
-        (exec.value, exec.completion_label)
+        (exec.value, exec.value_label)
     }
 
     // A. Funcref extracted BEFORE an instance becomes Secret (so the JS register

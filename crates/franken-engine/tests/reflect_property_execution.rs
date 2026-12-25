@@ -113,7 +113,7 @@ fn property_key_intrinsic_preserves_high_input_and_enforces_real_sink() {
             ];
             let result = core.execute(&module).unwrap();
             assert_eq!(result.value, Value::str("42"));
-            assert_eq!(result.completion_label, label);
+            assert_eq!(result.value_label, label);
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()
@@ -328,7 +328,7 @@ fn internal_key_canonicalization_retains_secret_result_labels() {
         ];
         let result = core.execute(&module).unwrap();
         assert_eq!(result.value, Value::str("selected"));
-        assert_eq!(result.completion_label, Label::Secret);
+        assert_eq!(result.value_label, Label::Secret);
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
@@ -694,7 +694,7 @@ fn reflected_property_results_retain_secret_key_selection() {
             ];
             let result = core.execute(&module).unwrap();
             assert_eq!(result.value, expected, "{name}");
-            assert_eq!(result.completion_label, Label::Secret, "{name}");
+            assert_eq!(result.value_label, Label::Secret, "{name}");
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()
@@ -735,7 +735,7 @@ fn reflected_set_taints_distinct_receiver_before_alias_reads() {
         ];
         let result = core.execute(&module).unwrap();
         assert_eq!(result.value, Value::Int(17));
-        assert_eq!(result.completion_label, Label::Secret);
+        assert_eq!(result.value_label, Label::Secret);
         assert_eq!(core.get_register_label(4).unwrap(), &Label::Public);
         assert_eq!(
             core.estimated_memory_bytes(),
@@ -781,7 +781,7 @@ fn deleting_with_secret_selection_taints_later_public_alias_membership() {
         ];
         let result = core.execute(&module).unwrap();
         assert_eq!(result.value, Value::Bool(false));
-        assert_eq!(result.completion_label, Label::Secret);
+        assert_eq!(result.value_label, Label::Secret);
         assert_eq!(core.get_register_label(6).unwrap(), &Label::Public);
         assert_eq!(
             core.estimated_memory_bytes(),
@@ -923,7 +923,7 @@ fn late_inherited_proxy_trap_getter_labels_reach_actual_mutation_and_alias_reads
             }];
             let result = core.execute(&module).unwrap();
             assert_eq!(result.value, expected, "{trap}");
-            assert_eq!(result.completion_label, Label::Secret, "{trap}");
+            assert_eq!(result.value_label, Label::Secret, "{trap}");
             assert_eq!(core.get_register_label(5).unwrap(), &Label::Public);
             assert_eq!(
                 core.estimated_memory_bytes(),
@@ -1047,7 +1047,7 @@ fn inherited_property_shape_is_not_laundered_by_a_public_child_reference() {
             ];
             let result = core.execute(&module).unwrap();
             assert_eq!(result.value, expected);
-            assert_eq!(result.completion_label, Label::Secret);
+            assert_eq!(result.value_label, Label::Secret);
             assert_eq!(core.get_register_label(0).unwrap(), &Label::Public);
             assert_eq!(
                 core.estimated_memory_bytes(),
@@ -1287,7 +1287,7 @@ fn proxy_factory_labels_remain_on_results_and_block_console_egress() {
                 } else {
                     let result = outcome.unwrap();
                     assert!(matches!(result.value, Value::Object(_)));
-                    assert_eq!(result.completion_label, Label::Secret);
+                    assert_eq!(result.value_label, Label::Secret);
                 }
                 assert_eq!(
                     core.estimated_memory_bytes(),
@@ -1728,7 +1728,7 @@ fn nonextensibility_preserves_secret_mutation_through_public_alias() {
         ];
         let result = core.execute(&module).unwrap();
         assert_eq!(result.value, Value::Bool(false));
-        assert_eq!(result.completion_label, Label::Secret);
+        assert_eq!(result.value_label, Label::Secret);
         assert_eq!(core.get_register_label(1).unwrap(), &Label::Public);
         assert_eq!(
             core.estimated_memory_bytes(),

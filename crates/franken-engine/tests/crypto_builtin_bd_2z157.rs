@@ -3358,7 +3358,7 @@ fn asymmetric_crypto_error_paths_preserve_ifc_exception_labels_bd_53l89() {
             "{case_name}: unexpected caught error tag"
         );
         assert_eq!(
-            result.completion_label, expected_label,
+            result.value_label, expected_label,
             "{case_name}: caught error completion label mismatch"
         );
     }

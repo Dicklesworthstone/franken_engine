@@ -45,6 +45,7 @@ fn test_module_with_pool(instructions: Vec<Ir3Instruction>, pool: Vec<String>) -
 fn assert_execution_semantics_equal(compact: &ExecutionResult, baseline: &ExecutionResult) {
     assert_eq!(compact.value, baseline.value);
     assert_eq!(compact.completion_label, baseline.completion_label);
+    assert_eq!(compact.value_label, baseline.value_label);
     assert_eq!(
         compact.instructions_executed,
         baseline.instructions_executed
@@ -582,7 +583,7 @@ fn compact_tier1_binary_ifc_join_matches_tier_r_bd_performance_bridge_5_2() {
 
     assert_execution_semantics_equal(&compact, &baseline);
     assert_eq!(compact.value, Value::Int(42));
-    assert_eq!(compact.completion_label, Label::Secret);
+    assert_eq!(compact.value_label, Label::Secret);
     assert_eq!(compact.tier_i_specialized_instructions_executed, 0);
     assert_eq!(compact_core.get_register_label(0), Ok(&Label::Secret));
     assert_eq!(baseline_core.get_register_label(0), Ok(&Label::Secret));
@@ -2056,7 +2057,7 @@ fn compact_tier1_scope_inert_method_preserves_labels_and_accounting() {
 
     assert_execution_semantics_equal(&compact, &baseline);
     assert_eq!(compact.value, Value::Int(42));
-    assert_eq!(compact.completion_label, Label::Secret);
+    assert_eq!(compact.value_label, Label::Secret);
     assert!(compact_core.call_stack.is_empty());
     assert_scope_inert_terminal_state_equal(&mut compact_core, &mut baseline_core, &module);
 }
@@ -2087,7 +2088,7 @@ fn compact_tier1_scope_inert_method_without_captured_environment() {
             let baseline = baseline.expect("baseline plain method returns");
             assert_execution_semantics_equal(&compact, &baseline);
             assert_eq!(compact.value, Value::Int(42));
-            assert_eq!(compact.completion_label, Label::Secret);
+            assert_eq!(compact.value_label, Label::Secret);
             assert!(compact_core.call_stack.is_empty());
         } else {
             let compact_error = compact.expect_err("compact mixed numeric method refuses");
@@ -7665,7 +7666,7 @@ fn weakset_membership_retains_receiver_and_callee_selection_across_public_aliase
                 .expect("classified selection");
             let result = core.execute(&module).expect("actual builtin method calls");
             assert_eq!(result.value, Value::Bool(true));
-            assert_eq!(result.completion_label, label);
+            assert_eq!(result.value_label, label);
             assert_eq!(core.object_mutation_labels.get(&set), Some(&label));
             assert!(core.active_inline_callback_context_label.is_none());
             assert_eq!(

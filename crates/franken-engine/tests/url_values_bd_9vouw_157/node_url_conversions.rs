@@ -141,7 +141,7 @@ fn node_url_retains_argument_getter_and_abrupt_completion_provenance() {
                     core.set_gc_stress_interval(stress);
                     let execution = core.execute(&module).expect("node:url labelled conversion");
                     assert_eq!(&execution.value, expected, "{source}");
-                    assert_eq!(execution.completion_label, label, "{source}");
+                    assert_eq!(execution.value_label, label, "{source}");
                     assert_eq!(
                         core.estimated_memory_bytes(),
                         core.recompute_estimated_memory_bytes(),

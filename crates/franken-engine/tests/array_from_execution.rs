@@ -329,7 +329,7 @@ fn later_public_mapper_results_do_not_erase_input_provenance() {
         core.set_register_label(input_register, Label::Secret)
             .unwrap();
         let execution = core.execute(&module).unwrap();
-        assert_eq!(execution.completion_label, Label::Secret);
+        assert_eq!(execution.value_label, Label::Secret);
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
@@ -373,7 +373,7 @@ fn mapper_throw_preserves_its_observation_label_through_catch() {
             .unwrap();
         let execution = core.execute(&module).unwrap();
         assert_eq!(execution.value, Value::str("public"));
-        assert_eq!(execution.completion_label, Label::Secret);
+        assert_eq!(execution.value_label, Label::Secret);
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
@@ -749,7 +749,7 @@ Array.from(source)[0];
             .unwrap();
         let execution = core.execute(&module).unwrap();
         assert_eq!(execution.value, Value::str("public"));
-        assert_eq!(execution.completion_label, Label::Secret);
+        assert_eq!(execution.value_label, Label::Secret);
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
@@ -1076,7 +1076,7 @@ fn callable_result_alias_retains_labelled_elements_for_from_and_of() {
                 .unwrap();
             let execution = core.execute(&module).expect("labelled callable result");
             assert_eq!(execution.value, Value::str("secret"));
-            assert_eq!(execution.completion_label, Label::Secret);
+            assert_eq!(execution.value_label, Label::Secret);
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()

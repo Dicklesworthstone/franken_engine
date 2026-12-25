@@ -411,7 +411,7 @@ fn effects_only_policy_preserves_real_authority_and_stops_witness_denied_effects
                 let result = result.expect("authorized snapshot read");
                 assert_eq!(records[0].action, HookAction::Allow);
                 assert_eq!(result.result.value, Value::str("secret-value"));
-                assert_eq!(result.result.completion_label, Label::Secret);
+                assert_eq!(result.result.value_label, Label::Secret);
                 assert_eq!(transcript.entries().len(), 1);
             }
         }

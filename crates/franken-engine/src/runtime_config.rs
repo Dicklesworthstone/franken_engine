@@ -177,6 +177,11 @@ pub struct ExecutionConfig {
     /// Shared by both execution lanes and carried in replay input.
     #[serde(default, skip_serializing_if = "NodeBuiltinTarget::is_default")]
     pub node_builtins: NodeBuiltinTarget,
+    /// The operator wants random bytes for identifiers, not for keys: what a
+    /// program reads from the random source is `Internal` like a file, and not
+    /// `Secret`. Keys that the engine generates stay secret. Grants nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordinary_random: bool,
 }
 
 impl Default for ExecutionConfig {
@@ -192,6 +197,7 @@ impl Default for ExecutionConfig {
             max_total_memory_bytes: None,
             max_console_entries: None,
             node_builtins: NodeBuiltinTarget::default(),
+            ordinary_random: false,
         }
     }
 }

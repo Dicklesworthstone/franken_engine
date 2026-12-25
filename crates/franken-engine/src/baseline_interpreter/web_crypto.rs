@@ -503,7 +503,7 @@ impl InterpreterCore {
         let (buffer, offset, length) = self.crypto_binary_view_range(&target, false)?;
         let output_label = self.json_parse_context_label()?;
         let output_label =
-            self.join_owned_label_with_temporary_budget(output_label, &Label::Secret)?;
+            self.join_owned_label_with_temporary_budget(output_label, &self.random_bytes_label())?;
         let scratch = (length as u64)
             .saturating_mul(3)
             .saturating_add(Self::estimate_label_bytes(&output_label).saturating_mul(2));
@@ -545,7 +545,7 @@ impl InterpreterCore {
         self.require_random_read_capability()?;
         let output_label = self.json_parse_context_label()?;
         let output_label =
-            self.join_owned_label_with_temporary_budget(output_label, &Label::Secret)?;
+            self.join_owned_label_with_temporary_budget(output_label, &self.random_bytes_label())?;
         let scratch =
             256_u64.saturating_add(Self::estimate_label_bytes(&output_label).saturating_mul(2));
         self.json_reserve_temporary(scratch)?;

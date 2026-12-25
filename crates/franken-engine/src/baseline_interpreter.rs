@@ -17674,6 +17674,9 @@ pub struct InterpreterConfig {
     /// to look for one then needs no authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinary_environment: Option<Vec<String>>,
+    /// See [`crate::runtime_config::ExecutionConfig::ordinary_random`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordinary_random: bool,
     /// Origins whose answers the operator declared public.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_network_origins: Option<crate::ifc_artifacts::PublicNetworkOrigins>,
@@ -17729,6 +17732,7 @@ impl PartialEq for InterpreterConfig {
             && self.restrict_codegen_to_caller_grants == other.restrict_codegen_to_caller_grants
             && self.file_read_class == other.file_read_class
             && self.ordinary_environment == other.ordinary_environment
+            && self.ordinary_random == other.ordinary_random
             && self.public_network_origins == other.public_network_origins
             && self.ifc_flow_policy == other.ifc_flow_policy
             && self.declassification_receipts == other.declassification_receipts
@@ -17777,6 +17781,7 @@ impl InterpreterConfig {
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
             disable_persistent_native_cache: false,
             node_builtins: NodeBuiltinTarget::default(),
+            ordinary_random: false,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -17818,6 +17823,7 @@ impl InterpreterConfig {
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
             disable_persistent_native_cache: false,
             node_builtins: NodeBuiltinTarget::default(),
+            ordinary_random: false,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -17865,6 +17871,7 @@ impl InterpreterConfig {
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
             disable_persistent_native_cache: false,
             node_builtins: config.node_builtins,
+            ordinary_random: config.ordinary_random,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -17912,6 +17919,7 @@ impl InterpreterConfig {
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
             disable_persistent_native_cache: false,
             node_builtins: config.node_builtins,
+            ordinary_random: config.ordinary_random,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,

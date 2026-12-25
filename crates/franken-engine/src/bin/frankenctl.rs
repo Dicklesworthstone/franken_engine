@@ -179,7 +179,7 @@ use frankenengine_engine::ts_normalization::{
 use frankenengine_engine::workspace_locator::{BuildIdentity, build_identity};
 use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
-    DenyAllHostIo, EnvironmentSnapshotHostIo, HostIoCapability, HostIoError,
+    DenyAllHostIo, EntropyHostIo, EnvironmentSnapshotHostIo, HostIoCapability, HostIoError,
     HostIoExceptionProvenance, HostIoOutcome, HostIoProvider, HostIoRecorder, HostIoRequest,
     InMemoryHostIoTranscript,
 };
@@ -629,6 +629,10 @@ struct ExecutionOverrides {
     /// manifest (bd-x5m1s).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     allow_generated_code: bool,
+    /// `run --allow-random`: random bytes for identifiers, as ordinary data
+    /// (bd-e8x7a).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_random: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_heap_objects: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,6 +734,7 @@ impl ExecutionOverrides {
         runtime_config.execution.max_heap_objects = self.max_heap_objects;
         runtime_config.execution.max_total_memory_bytes = self.max_heap_bytes;
         runtime_config.execution.max_console_entries = self.max_console_entries;
+        runtime_config.execution.ordinary_random = self.allow_random;
         runtime_config.guardplane.allow_generated_code = self.allow_generated_code;
     }
 
@@ -3727,6 +3732,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
                 overrides.environment_names = environment.keys().cloned().collect();
             }
             "--allow-generated-code" => overrides.allow_generated_code = true,
+            "--allow-random" => overrides.allow_random = true,
             "--instruction-budget" => {
                 instruction_budget = Some(parse_instruction_budget_flag(args, &mut index)?);
             }
@@ -9624,14 +9630,19 @@ fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     )?;
     args.overrides
         .give_program_arguments(&mut orchestrator, &source_label);
-    if !args.environment.is_empty() {
-        let denied = Arc::new(ReportHostIo::recording_denials());
-        let provider = EnvironmentSnapshotHostIo::with_provider(args.environment.clone(), denied)
-            .map_err(|error| format!("--env: {error}"))?;
-        orchestrator.set_host_io_with_journal(
-            Arc::new(provider),
-            Arc::new(InMemoryHostEffectJournal::recording()),
-        );
+    if !args.environment.is_empty() || args.overrides.allow_random {
+        let mut provider: Arc<dyn HostIoProvider> = Arc::new(ReportHostIo::recording_denials());
+        if args.overrides.allow_random {
+            provider = Arc::new(EntropyHostIo::with_provider(provider));
+        }
+        if !args.environment.is_empty() {
+            let values = args.environment.clone();
+            provider = EnvironmentSnapshotHostIo::with_provider(values, provider)
+                .map(Arc::new)
+                .map_err(|error| format!("--env: {error}"))?;
+        }
+        orchestrator
+            .set_host_io_with_journal(provider, Arc::new(InMemoryHostEffectJournal::recording()));
     }
     if args.emit_profile.is_some() {
         orchestrator.enable_profiling(ProfilingConfig::default());
@@ -14093,11 +14104,15 @@ fn emit_lowering_rejection(
 
 impl RunArgs {
     /// What this run grants its program, before a package or a witness narrows
-    /// it: the profile of the command, and the variables of `--env`.
+    /// it: the profile of the command, the variables of `--env`, and random
+    /// bytes with `--allow-random`.
     fn granted_capabilities(&self) -> BTreeSet<RuntimeCapability> {
         let mut granted = run_cli_capability_set(self.parse_goal, self.commonjs_entry);
         if !self.environment.is_empty() {
             granted.insert(RuntimeCapability::EnvRead);
+        }
+        if self.overrides.allow_random {
+            granted.insert(RuntimeCapability::RandomRead);
         }
         granted
     }
@@ -23449,8 +23464,8 @@ fn run_usage() -> String {
         "      [--node-builtins node22|node24|node26]",
         "      [--package <signed-extension.json> --package-trust <trust.json>",
         "       --expected-package-trust-digest <hex> --package-revocations <list.json>]",
-        "      [--env <NAME[=VALUE]>]... [--allow-generated-code] [--calls <calls.jsonl|->]",
-        "      [-- <argument>...]",
+        "      [--env <NAME[=VALUE]>]... [--allow-generated-code] [--allow-random]",
+        "      [--calls <calls.jsonl|->] [-- <argument>...]",
         "",
         "  --package runs a program only if a trusted publisher signed it, every",
         "  listed file is unchanged, and nothing about it is revoked. The run gets",
@@ -23482,6 +23497,11 @@ fn run_usage() -> String {
         "  and set timers. It has no files, network, processes or modules of its own.",
         "  A function of the program or of fs that it is handed keeps the program's",
         "  rights. eval stays unavailable.",
+        "",
+        "  --allow-random gives the program random bytes, for identifiers such as",
+        "  crypto.randomUUID() makes. They count as ordinary data, which it may",
+        "  print, and the report records them, so do not let it make keys of them.",
+        "  Keys that the engine generates stay secret.",
         "",
         "  With --witness, a run without --goal uses the goal the witness was made for.",
         "",

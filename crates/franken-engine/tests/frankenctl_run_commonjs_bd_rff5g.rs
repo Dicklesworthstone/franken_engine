@@ -2731,6 +2731,82 @@ for (const text of ['return typeof process', 'return typeof require', 'return ty
     );
 }
 
+/// uuid, nanoid and ulid make identifiers of random bytes. An operator can
+/// give a run such bytes, which are then ordinary data; a key that the engine
+/// generates is not.
+#[test]
+fn an_operator_can_give_random_bytes_for_identifiers_bd_e8x7a() {
+    let dir = temp_dir("fe_run_random");
+    let app = dir.join("app.js");
+    let report = dir.join("report.json");
+    let run = |source: &str, options: &[&str]| {
+        fs::write(&app, source).expect("app.js");
+        let mut args = vec!["run", "--input", utf8(&app), "--extension-id", "random"];
+        args.extend(options);
+        args.extend(["--out", utf8(&report)]);
+        frankenctl(&args)
+    };
+    let source = r#"
+const nodeCrypto = require('crypto');
+const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_';
+let id = '';
+for (const byte of nodeCrypto.randomBytes(21)) id += alphabet[byte & 63];
+const pool = nodeCrypto.randomFillSync(new Uint8Array(8));
+const web = crypto.getRandomValues(new Uint8Array(8));
+const form = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const uuids = [nodeCrypto.randomUUID(), crypto.randomUUID()];
+console.log(id.length, uuids.map((text) => form.test(text)).join(), pool.length, web.length);
+if (web[0] < 128) console.log('low'); else console.log('high');
+console.log(id, uuids.join(), pool.join(), web.join(), nodeCrypto.randomInt(1000000));
+nodeCrypto.randomBytes(4, (error, bytes) => console.log(error, bytes.toString('hex').length));
+"#;
+    let mut printed = Vec::new();
+    for _ in 0..2 {
+        let output = run(source, &["--allow-random"]);
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let lines = console_messages(&report);
+        assert_eq!(lines[0], "21 true,true 8 8");
+        assert_eq!(lines[3], "null 8");
+        printed.push(lines[2].clone());
+        let output = frankenctl(&[
+            "replay",
+            "run",
+            "--mode",
+            "strict",
+            "--trace",
+            utf8(&report),
+        ]);
+        assert!(output.status.success(), "{}", stderr_of(&output));
+    }
+    assert_ne!(printed[0], printed[1]);
+
+    let output = run(source, &[]);
+    let error = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(error.contains("capability denied: random_read"), "{error}");
+
+    let import = "import { randomUUID } from 'node:crypto';\n\
+                  import nodeCrypto from 'crypto';\n\
+                  console.log(randomUUID().length, nodeCrypto.randomBytes(2).toString('hex').length);";
+    let root = ["--allow-random", "--module-root", utf8(&dir)];
+    for options in [&root[..1], &root[..]] {
+        let output = run(import, options);
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        assert_eq!(console_messages(&report), ["36 4"]);
+    }
+
+    let key = r#"
+const algorithm = { name: 'AES-GCM', length: 128 };
+crypto.subtle.generateKey(algorithm, true, ['encrypt'])
+  .then((key) => crypto.subtle.exportKey('raw', key))
+  .then((raw) => console.log(new Uint8Array(raw).join()));
+"#;
+    let output = run(key, &["--allow-random"]);
+    let error = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(error.contains(":confidentiality"), "{error}");
+}
+
 /// chalk and commander import `process` beside other core modules; core-js
 /// asks `process.getBuiltinModule` for them. The lines are Node 26's.
 #[test]

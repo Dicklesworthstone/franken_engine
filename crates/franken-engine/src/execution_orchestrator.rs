@@ -7127,7 +7127,9 @@ impl ExecutionOrchestrator {
                 context.with_preserved_runtime_module_loads()
             } else if !commonjs_entry
                 && self.config.parse_goal == ParseGoal::Module
-                && package.module_root.is_some()
+                // The rewritten imports give random bytes a fixed label.
+                && (package.module_root.is_some()
+                    || self.runtime_config.execution.ordinary_random)
             {
                 context.with_preserved_runtime_esm_core_imports()
             } else {

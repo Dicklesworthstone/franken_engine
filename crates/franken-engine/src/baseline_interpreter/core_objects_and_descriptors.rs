@@ -5957,6 +5957,16 @@ impl InterpreterCore {
         }
     }
 
+    /// The label of random bytes that a program asked for. A key that the
+    /// engine makes from its own random bytes is `Secret` whatever this says.
+    pub(super) fn random_bytes_label(&self) -> Label {
+        if self.config.ordinary_random {
+            Label::Internal
+        } else {
+            Label::Secret
+        }
+    }
+
     pub(super) fn require_random_read_capability(&self) -> Result<(), InterpreterError> {
         if self
             .config
@@ -6116,8 +6126,8 @@ impl InterpreterCore {
             };
             bytes
         };
-        // The bytes are secret. That there is a new buffer for them, and that it
-        // is as long as the program asked for, is not.
+        // The bytes are protected. That there is a new buffer for them, and that
+        // it is as long as the program asked for, is not.
         let value = self.crypto_output_value_with_temporary_budget(
             &bytes,
             None,
@@ -6125,7 +6135,7 @@ impl InterpreterCore {
             false,
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         )?;
-        let output_label = invocation_label.join(&Label::Secret);
+        let output_label = invocation_label.join(&self.random_bytes_label());
         if let Value::Object(buffer) = value {
             self.join_written_bytes_label(buffer, &output_label)?;
         }
@@ -6179,7 +6189,8 @@ impl InterpreterCore {
             bytes[14],
             bytes[15]
         );
-        self.replace_pending_hostcall_result_label(Some(invocation_label.join(&Label::Secret)))?;
+        let output_label = invocation_label.join(&self.random_bytes_label());
+        self.replace_pending_hostcall_result_label(Some(output_label))?;
         Ok(Value::str(uuid))
     }
 
@@ -6289,7 +6300,7 @@ impl InterpreterCore {
             return self.crypto_random_failure(invocation_label, callback);
         };
         let value = Value::Int(min + offset as i64);
-        let output_label = invocation_label.join(&Label::Secret);
+        let output_label = invocation_label.join(&self.random_bytes_label());
         if let Some(callback) = callback {
             self.schedule_io_callback_with_label(callback, vec![Value::Null, value], output_label)?;
             Ok(Value::Undefined)
@@ -6373,7 +6384,7 @@ impl InterpreterCore {
             };
             bytes
         };
-        let output_label = label.join(&Label::Secret);
+        let output_label = label.join(&self.random_bytes_label());
         let absolute_start =
             view_offset
                 .checked_add(offset)

@@ -12183,6 +12183,8 @@ fn commonjs_finalization_keeps_exact_named_exports_bd_b12xs_6() {
             star_sources: BTreeSet::new(),
             static_dependencies: BTreeSet::new(),
             static_dependencies_recorded: false,
+            imports_bounded: false,
+            native: None,
             require_async: None,
             require_projection: None,
             prelinked_delivered_imports: BTreeMap::new(),

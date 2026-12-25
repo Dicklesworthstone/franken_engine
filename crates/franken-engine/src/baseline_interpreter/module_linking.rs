@@ -591,7 +591,12 @@ impl InterpreterCore {
             // discovery completed, every reachable module must satisfy the
             // bound strictly without deferral before any body evaluates.
             for (target_specifier, bound) in &deferred_flow_bounds {
-                self.verify_cached_module_import_flow_bound(target_specifier, bound, false)?;
+                self.verify_cached_module_import_flow_bound(
+                    module,
+                    target_specifier,
+                    bound,
+                    false,
+                )?;
             }
             // Every static declaration now exists, including cyclic barrels
             // and distinct paths to the same defining binding.
@@ -715,9 +720,7 @@ impl InterpreterCore {
             .as_ref()
             .map(|_| self.resolve_installed_module(specifier, ImportStyle::Import, attributes))
             .transpose()?;
-        let import_bound = (crate::lowering_pipeline::is_bounded_import_specifier(specifier)
-            && Self::unit_declares_bounded_imports(module))
-        .then_some(crate::lowering_pipeline::IFC_BOUNDED_IMPORT_LABEL);
+        let import_bound = self.static_import_bound(module, specifier);
         if let Some(source) = delivered.as_ref()
             && let Some(native) = NativeBuiltinModule::from_record(&source.module.record)
         {
@@ -904,6 +907,9 @@ impl InterpreterCore {
             specifier,
             native.record(specifier).canonical_hash(),
         )?;
+        if let Some(record) = self.module_state.modules.get_mut(specifier) {
+            record.native = Some(native);
+        }
         self.declare_module_export_binding(specifier, &JsString::from("default"), None)?;
         for name in self.native_exports_for_target(native) {
             self.json_charge_work()?;

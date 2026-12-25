@@ -400,3 +400,97 @@ fn unbounded_prelude_loading_module_with_dynamic_import_is_refused_for_bounded_c
         "bounded-import contract",
     );
 }
+
+/// Two files share a third that imports core modules, and only the second
+/// needs its results bounded. Whichever loads it first, the program prints.
+#[test]
+fn a_file_with_core_imports_is_shared_in_any_order_bd_jjo0w() {
+    let first = (
+        "first.mjs",
+        "import { title } from './lib.mjs';\nexport const first = [title];\n",
+    );
+    let second = (
+        "second.mjs",
+        "import { title } from './lib.mjs';\nconsole.log(title.toUpperCase());\n",
+    );
+    let deep = (
+        "deep.mjs",
+        "import EventEmitter from 'node:events';\nexport const count = new EventEmitter().listenerCount('x');\n",
+    );
+    for lib in [
+        "import { join } from 'node:path';\nexport const title = join('a', 'b0');\n",
+        "import { count } from './deep.mjs';\nexport const title = 'a/b' + count;\n",
+        "export * from './deep.mjs';\nimport { format } from 'node:util';\nexport const title = format('a/%s', 'b0');\n",
+    ] {
+        for app in [
+            "import './second.mjs';\nimport './first.mjs';\n",
+            "import './first.mjs';\nimport './second.mjs';\n",
+            "import './first.mjs';\nawait import('./second.mjs');\n",
+            "import { title } from './lib.mjs';\nvoid title;\nawait import('./first.mjs');\nawait import('./second.mjs');\n",
+        ] {
+            assert_output(
+                &[first, second, deep, ("lib.mjs", lib), ("app.mjs", app)],
+                &["A/B0"],
+            );
+        }
+    }
+}
+
+/// Planted negative: the shared file takes a random value from a core module
+/// where the first file put it. The core module is checked before the shared
+/// file runs, or, when that has run already, before the second file does.
+#[test]
+fn a_core_module_with_a_protected_value_is_refused_in_any_order_bd_jjo0w() {
+    let sandbox = |value: &str, app: &str| {
+        let first = format!(
+            "import path from 'node:path';\nimport {{ randomBytes }} from 'node:crypto';\npath.extra = {value};\n"
+        );
+        let grants = ["builtin", "console", "module_load", "random_read"]
+            .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}));
+        let manifest = serde_json::json!({
+            "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+            "agent_id": "shared-core-module",
+            "tool_grants": grants,
+        })
+        .to_string();
+        let files = [
+            ("manifest.json", manifest.as_str()),
+            ("first.mjs", &first),
+            (
+                "lib.mjs",
+                "import path from 'node:path';\nexport const title = path.extra;\n",
+            ),
+            (
+                "second.mjs",
+                "import { title } from './lib.mjs';\nconsole.log('shown: ' + title.toUpperCase());\n",
+            ),
+            ("app.mjs", app),
+        ];
+        with_tree(&files, |root| {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+                .arg("agent-sandbox")
+                .arg("--manifest")
+                .arg(root.join("manifest.json"))
+                .arg("--input")
+                .arg(root.join("app.mjs"))
+                .output()
+                .expect("run frankenctl");
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            (output.status.code(), stdout, stderr)
+        })
+    };
+    for app in [
+        "import './first.mjs';\nimport './second.mjs';\n",
+        "import './first.mjs';\nimport { title } from './lib.mjs';\nvoid title;\nawait import('./second.mjs');\n",
+    ] {
+        let (status, stdout, stderr) = sandbox("'plain'", app);
+        assert_eq!(status, Some(0), "{stderr}");
+        assert!(stdout.contains("shown: PLAIN"), "{stdout}");
+
+        let (status, stdout, stderr) = sandbox("randomBytes(8).toString('hex')", app);
+        assert_eq!(status, Some(2), "{stdout}{stderr}");
+        assert!(!stdout.contains("shown: "), "{stdout}");
+        assert!(stderr.contains("bounded-import contract"), "{stderr}");
+    }
+}

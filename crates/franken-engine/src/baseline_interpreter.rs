@@ -14151,6 +14151,13 @@ struct ModuleRuntimeRecord {
     /// True once `static_dependencies` contains every static request of this
     /// module (or the module has no static requests).
     static_dependencies_recorded: bool,
+    /// A bounded importer relies on this module although it was lowered
+    /// without the bounded-imports contract (bd-jjo0w). Its static
+    /// dependencies were verified, and its own imports are checked against
+    /// the bound when they run, as they are under the contract.
+    imports_bounded: bool,
+    /// The core module whose namespace this record holds.
+    native: Option<NativeBuiltinModule>,
     /// A top-level await makes the module asynchronous even when it is
     /// unreachable or already fulfilled. Otherwise the closed static graph
     /// decides this on the first CommonJS require. Dynamic imports don't count.

@@ -13851,6 +13851,8 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
                 star_sources: BTreeSet::new(),
                 static_dependencies: BTreeSet::new(),
                 static_dependencies_recorded: false,
+                imports_bounded: false,
+                native: None,
                 require_async: None,
                 require_projection: None,
                 prelinked_delivered_imports: BTreeMap::new(),

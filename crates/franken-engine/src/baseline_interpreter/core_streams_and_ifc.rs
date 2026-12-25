@@ -14165,6 +14165,8 @@ impl InterpreterCore {
                 star_sources: BTreeSet::new(),
                 static_dependencies: BTreeSet::new(),
                 static_dependencies_recorded: false,
+                imports_bounded: false,
+                native: None,
                 require_async: None,
                 require_projection: None,
                 prelinked_delivered_imports: BTreeMap::new(),
@@ -14647,7 +14649,12 @@ impl InterpreterCore {
             }
             if let Some(bound) = import_bound {
                 let allow_deferred_link = matches!(load_kind, ModuleLoadKind::Link(_));
-                self.verify_cached_module_import_flow_bound(resolved, bound, allow_deferred_link)?;
+                self.verify_cached_module_import_flow_bound(
+                    module,
+                    resolved,
+                    bound,
+                    allow_deferred_link,
+                )?;
             }
             // A successful import (even one whose promise has settled) does
             // not make an async ESM graph eligible for synchronous require.
@@ -15514,11 +15521,7 @@ impl InterpreterCore {
         } else {
             None
         };
-        // A unit lowered under the bounded-imports contract assumed this
-        // module yields at most IFC_BOUNDED_IMPORT_LABEL.
-        let import_bound = (crate::lowering_pipeline::is_bounded_import_specifier(specifier)
-            && Self::unit_declares_bounded_imports(module))
-        .then_some(crate::lowering_pipeline::IFC_BOUNDED_IMPORT_LABEL);
+        let import_bound = self.static_import_bound(module, specifier);
         if let Some(source) = delivered.as_ref()
             && let Some(native) = NativeBuiltinModule::from_record(&source.module.record)
         {
@@ -15591,6 +15594,21 @@ impl InterpreterCore {
             matches!(instruction, Ir3Instruction::HostCall { capability, .. }
                 if capability.0 == crate::lowering_pipeline::IFC_BOUNDED_IMPORTS_CONTRACT)
         })
+    }
+
+    /// The bound that `module`'s static import of `specifier` is checked
+    /// against. A unit lowered under the bounded-imports contract assumed that
+    /// the import yields at most IFC_BOUNDED_IMPORT_LABEL. A bounded importer
+    /// assumes the same of a module it relies on (`imports_bounded`).
+    pub(super) fn static_import_bound(&self, module: &Ir3Module, specifier: &str) -> Option<Label> {
+        let bounded = crate::lowering_pipeline::is_bounded_import_specifier(specifier)
+            && (Self::unit_declares_bounded_imports(module)
+                || self
+                    .module_state
+                    .modules
+                    .get(&module.header.source_label)
+                    .is_some_and(|record| record.imports_bounded));
+        bounded.then_some(crate::lowering_pipeline::IFC_BOUNDED_IMPORT_LABEL)
     }
 
     /// Retain a module's flow ceiling only after its dynamic label payload
@@ -15794,8 +15812,14 @@ impl InterpreterCore {
     /// recorded `static_dependencies` satisfies `bound` (either directly via
     /// `flow_label_ceiling <= bound`, or inductively via
     /// `static_bounded_ceiling <= bound` with recorded static dependencies).
-    /// Native, Wasm, CommonJS, failed, opaque, dynamic-import, and still-
-    /// lowering modules fail closed.
+    /// Wasm, CommonJS, failed, opaque, dynamic-import, and still-lowering
+    /// modules fail closed.
+    ///
+    /// A core module has no ceiling. Under the contract, its live state is
+    /// checked when the import runs, and this does the same (bd-jjo0w): a
+    /// loaded core module is checked here, and success marks the verified
+    /// modules `imports_bounded`, so that the imports they have yet to run are
+    /// checked then.
     ///
     /// When `allow_deferred_link` is true (during `link_module_graph` before
     /// any module evaluates), an `Unlinked` static ESM node whose
@@ -15804,6 +15828,7 @@ impl InterpreterCore {
     /// with `allow_deferred_link = false` once graph discovery completes.
     pub(super) fn verify_cached_module_import_flow_bound(
         &mut self,
+        module: &Ir3Module,
         resolved: &str,
         bound: &Label,
         allow_deferred_link: bool,
@@ -15840,12 +15865,33 @@ impl InterpreterCore {
         let mut visited = BTreeSet::new();
         visited.insert(resolved.to_string());
         let mut worklist = vec![resolved.to_string()];
+        let mut deferred = false;
         let outcome = (|| -> Result<(), InterpreterError> {
             while let Some(current) = worklist.pop() {
                 self.json_charge_work()?;
                 let Some(rec) = self.module_state.modules.get(&current) else {
                     return Err(refusal.clone());
                 };
+                if let Some(native) = rec.native {
+                    let provider = match rec.status {
+                        // Linked only: the import that loads it is still to
+                        // come, and checks it.
+                        ModuleRuntimeStatus::LinkedNative => continue,
+                        ModuleRuntimeStatus::Evaluated => {
+                            rec.exports.get(&JsString::from("default")).cloned()
+                        }
+                        _ => None,
+                    };
+                    let provider = provider.ok_or_else(|| refusal.clone())?;
+                    self.native_builtin_namespace(
+                        module,
+                        native.canonical_specifier(),
+                        native,
+                        provider,
+                        Some(bound),
+                    )?;
+                    continue;
+                }
                 if rec.linkage_opaque
                     || matches!(
                         rec.status,
@@ -15857,6 +15903,7 @@ impl InterpreterCore {
                 match &rec.flow_label_ceiling {
                     None => return Err(refusal.clone()),
                     Some(ceiling) if ceiling.can_flow_to(bound) => continue,
+                    Some(_) if rec.imports_bounded => continue,
                     Some(_) => {}
                 }
                 if matches!(
@@ -15881,6 +15928,7 @@ impl InterpreterCore {
                             ModuleRuntimeStatus::Unlinked { commonjs: false }
                         )
                     {
+                        deferred = true;
                         continue;
                     }
                     return Err(refusal.clone());
@@ -15894,6 +15942,13 @@ impl InterpreterCore {
             }
             Ok(())
         })();
+        if outcome.is_ok() && !deferred {
+            for specifier in &visited {
+                if let Some(record) = self.module_state.modules.get_mut(specifier) {
+                    record.imports_bounded = record.native.is_none();
+                }
+            }
+        }
         drop(worklist);
         drop(visited);
         self.json_release_temporary(temporary_bytes);

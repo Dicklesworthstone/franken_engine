@@ -1,0 +1,58 @@
+bare let | ReferenceError: Cannot access 'x' before initialization
+bare const | ReferenceError: Cannot access 'x' before initialization
+bare class | ReferenceError: Cannot access 'X' before initialization
+bare in block | ReferenceError: Cannot access 'x' before initialization
+bare in try | no error ReferenceError
+used let | ReferenceError: Cannot access 'x' before initialization
+typeof | ReferenceError: Cannot access 'x' before initialization
+void | ReferenceError: Cannot access 'x' before initialization
+comma | ReferenceError: Cannot access 'x' before initialization
+and | ReferenceError: Cannot access 'x' before initialization
+conditional | ReferenceError: Cannot access 'x' before initialization
+undeclared | ReferenceError: nothingHere is not defined
+undeclared void | ReferenceError: nothingHere is not defined
+undeclared comma | ReferenceError: nothingHere is not defined
+undeclared and | ReferenceError: nothingHere is not defined
+undeclared in for | ReferenceError: nothingHere is not defined
+in for | ReferenceError: Cannot access 'x' before initialization
+captured | ReferenceError: Cannot access 'x' before initialization
+captured bare | ReferenceError: Cannot access 'x' before initialization
+captured class bare | ReferenceError: Cannot access 'X' before initialization
+own initializer | ReferenceError: Cannot access 'x' before initialization
+class own heritage | ReferenceError: Cannot access 'X' before initialization
+class own key | ReferenceError: Cannot access 'X' before initialization
+switch | ReferenceError: Cannot access 'x' before initialization
+switch class | ReferenceError: Cannot access 'X' before initialization
+assign | ReferenceError: Cannot access 'x' before initialization
+update | ReferenceError: Cannot access 'x' before initialization
+destructure | ReferenceError: Cannot access 'x' before initialization
+parameter | ReferenceError: Cannot access 'b' before initialization
+loop | ReferenceError: Cannot access 'x' before initialization
+global getter | no error 1
+member | no error 2
+nullish member | TypeError: Cannot read properties of null (reading 'a')
+template | ReferenceError: Cannot access 'x' before initialization
+this in derived | ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+unary plus symbol | TypeError: Cannot convert a Symbol value to a number
+bigint mix | TypeError: Cannot mix BigInt and other types, use explicit conversions
+in non object | TypeError: Cannot use 'in' operator to search for 'a' in 1
+instanceof | TypeError: Right-hand side of 'instanceof' is not an object
+comparison effect | no error 1
+class typeof | ReferenceError: Cannot access 'X' before initialization
+class assigned from | ReferenceError: Cannot access 'X' before initialization
+class extended | ReferenceError: Cannot access 'X' before initialization
+class with a field | ReferenceError: Cannot access 'X' before initialization
+class with a static field | ReferenceError: Cannot access 'X' before initialization
+class that extends | ReferenceError: Cannot access 'X' before initialization
+class that names itself | ReferenceError: Cannot access 'X' before initialization
+class in a block | ReferenceError: Cannot access 'X' before initialization
+class after a branch | ReferenceError: Cannot access 'X' before initialization
+class in the second round | no error ReferenceError ReferenceError 
+class read after | no error 1X
+class read after a branch | no error X
+class read in a later case | no error X
+class of each round | no error 0 1
+class assigned after | no error X5
+class replaced before | ReferenceError: Cannot access 'X' before initialization
+class and a function | ReferenceError: Cannot access 'X' before initialization
+class and many names | no error Cannot access 'X' before initialization

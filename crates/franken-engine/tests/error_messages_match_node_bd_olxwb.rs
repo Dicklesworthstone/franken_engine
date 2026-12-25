@@ -212,6 +212,17 @@ fn methods_on_a_receiver_of_another_kind() {
     check("receivers");
 }
 
+/// A class is in its dead zone until its declaration has run, like a `let`.
+#[test]
+fn bindings_read_before_their_declaration() {
+    check("declarations");
+}
+
+#[test]
+fn arguments_of_the_wrong_kind() {
+    check("arguments");
+}
+
 /// `depd`, which express uses, and other packages find their caller this way.
 #[test]
 fn stacks_and_the_hook_that_makes_them() {

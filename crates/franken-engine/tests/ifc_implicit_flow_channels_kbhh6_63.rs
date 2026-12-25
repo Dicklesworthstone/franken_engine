@@ -3629,6 +3629,11 @@ fn an_error_keeps_the_label_of_its_text() {
         ("bound", "send(new (Error.bind(null, S))().message);"),
         ("engine error", "send((() => { try { null[S]; } catch (e) { return e.message; } })());"),
         ("assert", "send((() => { try { require('assert')(0, S); } catch (e) { return e.message; } })());"),
+        ("refused listener", "send((() => { try { new (require('events'))().on('x', new (Object.defineProperty(class {}, 'name', { value: S }))()); } catch (e) { return e.message; } })());"),
+        ("refused list of buffers", "send((() => { try { Buffer.concat(new (Object.defineProperty(class {}, 'name', { value: S }))()); } catch (e) { return e.message; } })());"),
+        ("refused buffer", "send((() => { try { Buffer.concat([new (Object.defineProperty(class {}, 'name', { value: S }))()]); } catch (e) { return e.message; } })());"),
+        ("refused text", "send((() => { try { Buffer.byteLength(new (Object.defineProperty(class {}, 'name', { value: S }))()); } catch (e) { return e.message; } })());"),
+        ("refused promise", "send((() => { try { Buffer.byteLength(Object.defineProperty(class extends Promise {}, 'name', { value: S }).resolve(1)); } catch (e) { return e.message; } })());"),
         ("kept in a Map", "send(new Map([['k', new Error(S)]]).get('k').message);"),
         ("kept in a class", "send((() => { class H { constructor() { this.e = new Error(S); } } return new H().e.message; })());"),
     ]

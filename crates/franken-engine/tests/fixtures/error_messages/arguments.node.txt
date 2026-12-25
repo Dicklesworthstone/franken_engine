@@ -1,0 +1,91 @@
+concat no argument | TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received undefined
+concat empty list | buffer 0 
+concat empty list, bad length | buffer 0 
+concat two buffers | buffer 4 61626364
+concat a view and a buffer | buffer 3 010278
+concat length shorter | buffer 3 616263
+concat length longer | buffer 5 6162000000
+concat length undefined | buffer 2 6162
+concat length null | TypeError ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received null
+concat length text | TypeError ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received type string ('2')
+concat length fraction | RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be an integer. Received 1.5
+concat length negative | RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+concat length NaN | RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be an integer. Received NaN
+concat length infinite | RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be an integer. Received Infinity
+concat length zero | buffer 0 
+concat text element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received type string ('ab')
+concat number element | TypeError ERR_INVALID_ARG_TYPE The "list[1]" argument must be an instance of Buffer or Uint8Array. Received type number (5)
+concat null element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received null
+concat null element with length | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received null
+concat undefined element | TypeError ERR_INVALID_ARG_TYPE The "list[1]" argument must be an instance of Buffer or Uint8Array. Received undefined
+concat hole | TypeError ERR_INVALID_ARG_TYPE The "list[1]" argument must be an instance of Buffer or Uint8Array. Received undefined
+concat array element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received an instance of Array
+concat wide view element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received an instance of Uint16Array
+concat clamped view element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received an instance of Uint8ClampedArray
+concat array buffer element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received an instance of ArrayBuffer
+concat data view element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received an instance of DataView
+concat own element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received an instance of Own
+concat function element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received function named
+concat class element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received function Own
+concat promise element | TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received an instance of Promise
+concat array-like list | TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received an instance of Object
+concat buffer as list | TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received an instance of Buffer
+concat text as list | TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received type string ('abc')
+concat set as list | TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received an instance of Set
+concat iterator as list | TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received an instance of Iterator
+concat own as list | TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received an instance of Own
+concat function as list | TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received function Own
+concat proxy of a list | buffer 2 6162
+concat length beyond everything | RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0 && <= 9007199254740991. Received 9_007_199_254_740_992
+concat first bad element after the length is full | TypeError ERR_INVALID_ARG_TYPE The "list[1]" argument must be an instance of Buffer or Uint8Array. Received type string ('x')
+byteLength array buffer | number 5
+byteLength shared buffer | number 6
+byteLength wide view | number 6
+byteLength data view | number 6
+byteLength wrapped text | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received an instance of String
+byteLength object | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received an instance of Object
+byteLength list | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received an instance of Array
+byteLength number | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received type number (5)
+byteLength nothing | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received undefined
+byteLength null | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received null
+byteLength function | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received function Own
+byteLength own | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received an instance of Own
+byteLength null prototype | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received [Object: null prototype] {}
+byteLength symbol | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received type symbol (Symbol(s))
+byteLength iterator | TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received an instance of Iterator
+byteLength encoding of another kind | number 2
+byteLength unknown encoding | number 2
+byteLength latin1 | number 1
+byteLength base64 | number 3
+from promise | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Promise
+listener promise | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Promise
+from promise of a class | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Later
+listener promise of a class | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Later
+from generator | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received Object [Generator] {}
+listener generator | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received Object [Generator] {}
+from async generator | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received Object [AsyncGenerator] {}
+listener async generator | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received Object [AsyncGenerator] {}
+from array iterator | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Iterator
+listener array iterator | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Iterator
+from map iterator | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Iterator
+listener map iterator | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Iterator
+from map | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Map
+listener map | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Map
+from regexp | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of RegExp
+listener regexp | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of RegExp
+from error | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of TypeError
+listener error | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of TypeError
+from own | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Own
+listener own | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Own
+from bare | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received [Object: null prototype] {}
+listener bare | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received [Object: null prototype] {}
+from proxy | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object
+listener proxy | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Object
+from symbol | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type symbol (Symbol(s))
+listener symbol | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received type symbol (Symbol(s))
+from bigint | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type bigint (5n)
+listener bigint | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received type bigint (5n)
+from nan | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type number (NaN)
+listener nan | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received type number (NaN)
+from true | TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type boolean (true)
+listener true | TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received type boolean (true)

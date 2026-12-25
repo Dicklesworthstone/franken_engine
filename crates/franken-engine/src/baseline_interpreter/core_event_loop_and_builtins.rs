@@ -6598,12 +6598,16 @@ impl InterpreterCore {
 
     /// The listener of `on`, `once`, `off` and the like: Node refuses
     /// anything but a function, before it looks at the event name.
-    pub(super) fn event_listener_arg(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+    pub(super) fn event_listener_arg(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
         let listener = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         if listener.is_callable() {
             return Ok(listener);
         }
-        let received = self.node_received_description(&listener);
+        let received = self.node_received_description_in(module, &listener);
         Err(self.throw_buffer_node_error(
             "TypeError",
             "ERR_INVALID_ARG_TYPE",
@@ -7378,9 +7382,39 @@ impl InterpreterCore {
         Ok(Value::Object(view_id))
     }
 
-    pub(super) fn buffer_byte_length(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+    /// Node's complaint about an argument of a Buffer function that has to be
+    /// `wanted`.
+    fn buffer_argument_error(
+        &mut self,
+        module: Option<&Ir3Module>,
+        name: &str,
+        wanted: &str,
+        value: &Value,
+    ) -> InterpreterError {
+        let received = self.node_received_description_in(module, value);
+        self.throw_buffer_node_error(
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            format!("The \"{name}\" argument must be {wanted}. Received {received}"),
+        )
+    }
+
+    pub(super) fn buffer_byte_length(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        self.observe_buffer_arguments(args, |core| core.buffer_byte_length_observed(module, args))
+    }
+
+    fn buffer_byte_length_observed(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        const WANTED: &str = "of type string or an instance of Buffer or ArrayBuffer";
         let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let length = match value {
+        let length = match &value {
             Value::Str(text) => {
                 let encoding = match self.builtin_arg(args, 1)? {
                     Some(Value::Str(encoding)) => encoding.to_ascii_lowercase(),
@@ -7416,7 +7450,7 @@ impl InterpreterCore {
                     _ => text.len(),
                 }
             }
-            Value::Object(object_id) => {
+            &Value::Object(object_id) => {
                 if let Some(storage) = self.binary_storage_label_ref(object_id).cloned()
                     && storage != Label::Public
                 {
@@ -7433,75 +7467,141 @@ impl InterpreterCore {
                 } else if let Some(view) = &object.data_view {
                     view.byte_length
                 } else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "string, Buffer, ArrayBuffer, TypedArray, or DataView"
-                            .to_string(),
-                        got: "ordinary object".to_string(),
-                    });
+                    return Err(self.buffer_argument_error(module, "string", WANTED, &value));
                 }
             }
-            other => {
-                return Err(InterpreterError::TypeError {
-                    expected: "string, Buffer, ArrayBuffer, TypedArray, or DataView".to_string(),
-                    got: other.type_name().to_string(),
-                });
-            }
+            other => return Err(self.buffer_argument_error(module, "string", WANTED, other)),
         };
         Ok(Value::Int(i64::try_from(length).unwrap_or(i64::MAX)))
     }
 
-    pub(super) fn buffer_concat(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
-        let mut label = self.join_arg_range_label(args)?;
+    /// `Buffer.concat(list, length)`: the bytes of a list of byte arrays, one
+    /// after the other, cut off or filled with zeros to be `length` long.
+    pub(super) fn buffer_concat(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        self.observe_buffer_arguments(args, |core| core.buffer_concat_observed(module, args))
+    }
+
+    fn buffer_concat_observed(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        // As in buffer_from_observed: a getter of the list keeps nothing
+        // alive that only this function holds.
+        self.gc_nested_request = None;
         let list = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let Value::Object(list_id) = list else {
-            return Err(InterpreterError::TypeError {
-                expected: "array-like list of Buffer or Uint8Array values".to_string(),
-                got: list.type_name().to_string(),
-            });
-        };
-        if let Some(mutation) = self.object_mutation_labels.get(&list_id) {
-            label = label.join(mutation);
-        }
-        let list_length = self.array_like_length(list_id)?;
-        let mut natural_length = 0usize;
-        for index in 0..list_length {
-            let value = self
-                .array_index_value(list_id, index)?
-                .unwrap_or(Value::Undefined);
-            let view = self.buffer_like_view(&value)?;
-            if let Some(storage) = self.binary_storage_label_ref(view.buffer) {
-                label = label.join(storage);
+        let list_id = match &list {
+            Value::Object(id) if self.generic_is_array(*id)? => *id,
+            _ => {
+                return Err(self.buffer_argument_error(
+                    module,
+                    "list",
+                    "an instance of Array",
+                    &list,
+                ));
             }
-            natural_length = natural_length
-                .checked_add(view.byte_length)
-                .ok_or_else(|| InterpreterError::RangeError {
-                    message: "Buffer.concat total length overflows host address space".to_string(),
-                })?;
+        };
+        if let Some(mutation) = self.object_mutation_labels.get(&list_id).cloned() {
+            self.json_observe_label(mutation)?;
         }
-        let output_length = match self.builtin_arg(args, 1)? {
-            None | Some(Value::Undefined) => natural_length,
-            Some(value) => self.buffer_numeric_length(&value, "totalLength", true)?,
+        let list_length = if self.proxy_record(list_id)?.is_some() {
+            match self.buffer_from_property(module, &list, &Self::generic_length_key())? {
+                Value::Int(length) => usize::try_from(length).unwrap_or(0),
+                _ => 0,
+            }
+        } else {
+            self.array_like_length(list_id)?
+        };
+        if list_length == 0 {
+            let view = self.alloc_buffer_from_bytes(&[])?;
+            return self.buffer_from_result(view);
+        }
+        let given_length = self
+            .builtin_arg(args, 1)?
+            .filter(|length| !matches!(length, Value::Undefined));
+        let output_length = match given_length {
+            Some(length) => self.buffer_concat_length(&length)?,
+            None => {
+                let mut total = 0usize;
+                for index in 0..list_length {
+                    let element = self.buffer_concat_element(module, &list, list_id, index)?;
+                    // What is no byte array is refused below, in its turn.
+                    let Ok(view) = self.buffer_like_view(&element) else {
+                        continue;
+                    };
+                    total = total.checked_add(view.byte_length).ok_or_else(|| {
+                        InterpreterError::RangeError {
+                            message: "Array buffer allocation failed".to_string(),
+                        }
+                    })?;
+                }
+                total
+            }
         };
         self.checked_typed_array_byte_length(TypedArrayKind::Uint8, output_length)?;
         self.check_buffer_temporary_bytes(output_length)?;
         let mut output = Vec::with_capacity(output_length);
         for index in 0..list_length {
-            let value = self
-                .array_index_value(list_id, index)?
-                .unwrap_or(Value::Undefined);
-            let view = self.buffer_like_view(&value)?;
+            // Every element is checked, also one there is no room left for.
+            let element = self.buffer_concat_element(module, &list, list_id, index)?;
+            let Ok(view) = self.buffer_like_view(&element) else {
+                return Err(self.buffer_argument_error(
+                    module,
+                    &format!("list[{index}]"),
+                    "an instance of Buffer or Uint8Array",
+                    &element,
+                ));
+            };
+            if let Some(storage) = self.binary_storage_label_ref(view.buffer).cloned() {
+                self.json_observe_label(storage)?;
+            }
             let chunk = self.typed_array_view_bytes(&view)?;
             let remaining = output_length.saturating_sub(output.len());
             output.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            if output.len() == output_length {
-                break;
-            }
         }
         output.resize(output_length, 0);
         let view = self.alloc_buffer_from_bytes(&output)?;
-        self.join_binary_storage_label(view, &label)?;
-        self.join_into_pending_hostcall_result_label(Some(label))?;
-        Ok(Value::Object(view))
+        self.buffer_from_result(view)
+    }
+
+    /// An element of the list `Buffer.concat` was given. One that the array
+    /// holds itself is taken from it; for a hole, a getter or a Proxy it is
+    /// an ordinary read, which can run the program's code.
+    fn buffer_concat_element(
+        &mut self,
+        module: Option<&Ir3Module>,
+        list: &Value,
+        list_id: ObjectId,
+        index: usize,
+    ) -> Result<Value, InterpreterError> {
+        match self.array_index_value(list_id, index)? {
+            Some(element) if !matches!(element, Value::Accessor { .. }) => Ok(element),
+            _ => {
+                let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+                self.buffer_from_property(module, list, &key)
+            }
+        }
+    }
+
+    /// The second argument of `Buffer.concat`.
+    fn buffer_concat_length(&mut self, value: &Value) -> Result<usize, InterpreterError> {
+        let number = match value {
+            Value::Int(number) => *number as f64,
+            Value::Float(number) => number.inner(),
+            other => return Err(self.buffer_number_expected("length", other)),
+        };
+        let wanted = if number.fract() != 0.0 {
+            "an integer".to_string()
+        } else if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&number) {
+            format!(">= 0 && <= {MAX_SAFE_INTEGER}")
+        } else {
+            return self.admit_buffer_length(number as u64);
+        };
+        Err(self.buffer_number_out_of_range("length", &wanted, number))
     }
 
     pub(super) fn compare_buffer_bytes(left: &[u8], right: &[u8]) -> i64 {

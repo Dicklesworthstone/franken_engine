@@ -2470,14 +2470,16 @@ impl InterpreterCore {
                             .is_some_and(HeapObject::all_property_attributes_writable);
                     if can_fast_writeback {
                         let arr_index = arr_id.0 as usize;
-                        let mut old_val_bytes = 0u64;
-                        let mut new_val_bytes = 0u64;
-                        self.mutate_heap(|heap| {
-                            if let Some(obj) = heap.get_mut(arr_index) {
+                        // The values stay the same. The cells for those that do
+                        // not fit into a slot can become more, while a value has
+                        // been written to its new place and not yet replaced at
+                        // its old one (bd-jhyku).
+                        let (old_bytes, new_bytes) = self.mutate_heap(|heap| {
+                            heap.get_mut(arr_index).map_or((0, 0), |obj| {
+                                let old_bytes = obj.properties.estimated_bytes();
                                 for (idx, element) in elements.into_iter().enumerate() {
                                     // Numeric slots own no dynamic payload before or
-                                    // after a same-kind overwrite. A widening write
-                                    // still accounts for both values below.
+                                    // after a same-kind overwrite.
                                     if matches!(
                                         obj.properties.dense_kind(),
                                         DenseElementKind::PackedSmi | DenseElementKind::PackedF64
@@ -2486,21 +2488,16 @@ impl InterpreterCore {
                                     ) {
                                         continue;
                                     }
-                                    new_val_bytes = new_val_bytes
-                                        .saturating_add(Self::estimate_value_bytes(&element));
-                                    if let Ok(prev) =
-                                        obj.properties.replace_index(idx as u32, element)
-                                    {
-                                        old_val_bytes = old_val_bytes
-                                            .saturating_add(Self::estimate_value_bytes(&prev));
-                                    }
+                                    // `sort_storage_receiver` vouches for every index.
+                                    let _ = obj.properties.replace_index(idx as u32, element);
                                 }
-                            }
+                                (old_bytes, obj.properties.estimated_bytes())
+                            })
                         });
                         self.estimated_memory_bytes = self
                             .estimated_memory_bytes
-                            .saturating_sub(old_val_bytes)
-                            .saturating_add(new_val_bytes);
+                            .saturating_sub(old_bytes)
+                            .saturating_add(new_bytes);
                         self.gc_write_barrier(arr_id);
                     } else {
                         for (index, element) in elements.into_iter().enumerate() {
@@ -4108,7 +4105,7 @@ impl InterpreterCore {
             BuiltinFunctionKind::EmitterOn => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let target_id = self.emitter_key(module, &receiver, ".on(event, listener)")?;
-                let listener = self.event_listener_arg(args)?;
+                let listener = self.event_listener_arg(Some(module), args)?;
                 let event = self.event_name_arg(args, 0)?;
                 if Self::is_internal_readable_pipe_listener(&listener) {
                     return Err(InterpreterError::TypeError {
@@ -4177,7 +4174,7 @@ impl InterpreterCore {
             | BuiltinFunctionKind::EmitterPrependOnceListener => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let target_id = self.emitter_key(module, &receiver, "listener registration")?;
-                let listener = self.event_listener_arg(args)?;
+                let listener = self.event_listener_arg(Some(module), args)?;
                 let event = self.event_name_arg(args, 0)?;
                 if Self::is_internal_readable_pipe_listener(&listener) {
                     return Err(InterpreterError::TypeError {
@@ -4289,7 +4286,7 @@ impl InterpreterCore {
             BuiltinFunctionKind::EmitterOff => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let target_id = self.emitter_key(module, &receiver, "removeListener")?;
-                let listener = self.event_listener_arg(args)?;
+                let listener = self.event_listener_arg(Some(module), args)?;
                 let event = self.event_name_arg(args, 0)?;
                 let listener_label = self.join_arg_range_label(args)?;
                 if let Some(event) = event && listener.is_callable() {
@@ -12005,13 +12002,20 @@ impl InterpreterCore {
                     Err(InterpreterError::UncaughtException { value: description })
                 }
             };
+            // Only this generator's own bytes change. A recount would also drop
+            // what the callers of this step have reserved, which they release
+            // themselves (bd-jhyku).
+            let previous_bytes = Self::estimate_generator_bytes(&self.generators[generator_index]);
             let generator = &mut self.generators[generator_index];
             generator.phase = GeneratorPhase::Completed;
             generator.invocation = None;
             self.closures
                 .replace_activation(&mut generator.execution, None);
             generator.resume_dst = None;
-            self.sync_estimated_memory_bytes()?;
+            self.apply_memory_component_delta(
+                previous_bytes,
+                Self::estimate_generator_bytes(&self.generators[generator_index]),
+            )?;
             return outcome;
         }
         let caller_depth = self.effective_call_depth();
@@ -12036,6 +12040,7 @@ impl InterpreterCore {
             label: argument_label,
         });
         let mut start_heap_checkpoint = None;
+        let setup_estimated_bytes = self.estimated_memory_bytes;
         // bd-j9r60: the setup transfer below is accounted as one delta.
         let setup_transfer_bytes = self.generator_transfer_memory_bytes(generator_index);
         #[cfg(test)]
@@ -12158,7 +12163,7 @@ impl InterpreterCore {
             if let Some(previous_heap_len) = start_heap_checkpoint {
                 self.rollback_heap_to_len(previous_heap_len);
             }
-            self.sync_estimated_memory_bytes()?;
+            self.estimated_memory_bytes = setup_estimated_bytes;
             return Err(error);
         }
         if phase == GeneratorPhase::SuspendedStart {
@@ -12226,8 +12231,7 @@ impl InterpreterCore {
             self.run_loop_labeled(owner_module.as_ref())
         })();
         self.active_foreign_module_call_depth = previous_foreign_call_depth;
-        // bd-j9r60: the completion transfer below is accounted as one delta
-        // on the yield and return paths.
+        // bd-j9r60: the completion transfer below is accounted as one delta.
         let completion_transfer_bytes = self.generator_transfer_memory_bytes(generator_index);
         #[cfg(test)]
         let completion_drift = self.memory_walk_drift();
@@ -12325,7 +12329,7 @@ impl InterpreterCore {
                     .replace_activation(&mut generator.execution, None);
                 generator.resume_dst = None;
                 generator.phase = GeneratorPhase::Completed;
-                self.sync_estimated_memory_bytes()?;
+                self.apply_generator_transfer_delta(generator_index, completion_transfer_bytes)?;
                 Ok((
                     self.generator_result_object(Value::Undefined, true)?,
                     Label::Public,
@@ -12337,11 +12341,17 @@ impl InterpreterCore {
                     .replace_activation(&mut generator.execution, None);
                 generator.resume_dst = None;
                 generator.phase = GeneratorPhase::Completed;
+                self.apply_generator_transfer_delta(generator_index, completion_transfer_bytes)?;
+                #[cfg(test)]
+                debug_assert_eq!(
+                    self.memory_walk_drift(),
+                    completion_drift,
+                    "generator failure transfer drifted from the full walk (bd-jhyku)"
+                );
                 if let Some((value, label)) = escaped_exception {
                     self.suspend_current_abrupt_completion()?;
                     self.replace_pending_abrupt_slots(Some((value, label)), None)?;
                 }
-                self.sync_estimated_memory_bytes()?;
                 Err(error)
             }
         }

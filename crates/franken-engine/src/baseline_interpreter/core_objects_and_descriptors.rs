@@ -11741,30 +11741,18 @@ impl InterpreterCore {
                         let write_label =
                             source_label.join(&self.clone_active_execution_context_label()?);
                         for (key, value) in self.string_index_entries(text)? {
-                            let prop_key = RuntimePropertyKey::String(key.clone());
                             // [[Set]] grows an array target's length
-                            // (`Object.assign([], 'hi')`).
-                            let committed = self.proxy_aware_set_labelled(
+                            // (`Object.assign([], 'hi')`), and a setter's
+                            // `this` is the target itself, also when that is
+                            // a function or a promise.
+                            self.copy_data_property_write(
                                 module,
                                 target_obj_id,
-                                &prop_key,
+                                RuntimePropertyKey::String(key),
                                 value,
-                                Value::Object(target_obj_id),
-                                0,
-                                Some(&write_label),
+                                true,
+                                write_label.clone(),
                             )?;
-                            if !committed {
-                                return Err(self.refused_write(module, target_obj_id, &prop_key));
-                            }
-                            if write_label != Label::Public
-                                && !self.is_module_namespace(target_obj_id)
-                            {
-                                self.set_own_runtime_property_label(
-                                    target_obj_id,
-                                    &prop_key,
-                                    &write_label,
-                                )?;
-                            }
                         }
                         continue;
                     }
@@ -12735,8 +12723,8 @@ impl InterpreterCore {
             }
             "builtin:BufferOf" => self.buffer_of(module, args),
             "builtin:BufferCopyBytesFrom" => self.buffer_copy_bytes_from(args),
-            "builtin:BufferByteLength" => self.buffer_byte_length(args),
-            "builtin:BufferConcat" => self.buffer_concat(args),
+            "builtin:BufferByteLength" => self.buffer_byte_length(module, args),
+            "builtin:BufferConcat" => self.buffer_concat(module, args),
             "builtin:BufferCompare" => self.buffer_static_compare(args),
             "builtin:BufferIsBuffer" => self.buffer_is_buffer_builtin(args),
             "builtin:BufferIsEncoding" => self.buffer_is_encoding_builtin(args),

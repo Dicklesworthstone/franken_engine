@@ -10459,7 +10459,11 @@ fn lexical_tdz_bindings<'a, 'b>(
                     }
                 }
             }
-            Ir1Op::StoreBinding { binding_id } | Ir1Op::InitializeBinding { binding_id } => {
+            // A class declaration whose name nothing can observe while the
+            // class is being made is stored by the declaration itself.
+            Ir1Op::StoreBinding { binding_id }
+            | Ir1Op::InitializeBinding { binding_id }
+            | Ir1Op::DeclareFunction { binding_id, .. } => {
                 if let Some(name) = lexicals.get(binding_id) {
                     has_initializer.insert(*binding_id);
                     // Synthetic phi-like temporaries have stores on multiple
@@ -15482,14 +15486,14 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     if let Some(name) = spilled_name {
                         let pool_idx = push_constant_optimized(&mut constant_pool, name);
                         ir3.instructions.push(publish(pool_idx));
-                    } else if mapped_arguments
-                        && !child_capture_id_to_name.contains_key(inner_bid)
-                        && param_binding_ids.values().any(|id| id == inner_bid)
+                    } else if !child_capture_id_to_name.contains_key(inner_bid)
                         && let Some(name) = runtime_local_id_to_name.get(inner_bid)
                     {
                         // A function declaration may replace a sloppy formal.
                         // Its mapped index must observe that initialization,
                         // just as it observes a var initializer or assignment.
+                        // A class that a statement before it reads leaves its
+                        // dead zone here.
                         let pool_idx = push_constant_optimized(&mut constant_pool, name);
                         ir3.instructions.push(publish(pool_idx));
                     }

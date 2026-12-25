@@ -406,13 +406,14 @@ fn buffer_concat_validates_and_truncates_an_explicit_total_length() {
         console.log(rejectsType(2n));
         console.log(rejectsRange(Infinity));
         console.log(rejectsRange(-1));
-        console.log(Buffer.concat(chunks, NaN).length);
-        console.log(Buffer.concat(chunks, 2.9).toString());
+        console.log(rejectsRange(NaN));
+        console.log(rejectsRange(2.9));
+        console.log(Buffer.concat(chunks, 2).toString());
         console.log(Buffer.concat(chunks, undefined).toString());
     "#;
     assert_eq!(
         eval_console(source),
-        "true\ntrue\ntrue\ntrue\ntrue\ntrue\n0\nab\nabcd"
+        "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nab\nabcd"
     );
 }
 

@@ -1333,11 +1333,33 @@ impl InterpreterCore {
     }
 
     /// The same, with the names of the program's own functions and classes.
+    ///
+    /// The text goes into an error, which a program can catch and print. The
+    /// name of a class can be protected data, and most callers do not watch
+    /// what is read here, so whatever the text shows counts for the run.
     pub(super) fn node_received_description_in(
         &mut self,
         module: Option<&Ir3Module>,
         value: &Value,
     ) -> String {
+        let mut text = String::new();
+        let shown = self
+            .begin_property_observation(std::iter::empty())
+            .and_then(|saved| {
+                text = self.describe_received(module, value);
+                let raised = self
+                    .json_parse_context_label()
+                    .and_then(|label| self.raise_run_label(&label));
+                self.finish_property_write_observation(saved, raised)
+            });
+        // Without the memory for the label, the text must not say anything.
+        if shown.is_err() {
+            text = "another value".to_string();
+        }
+        text
+    }
+
+    fn describe_received(&mut self, module: Option<&Ir3Module>, value: &Value) -> String {
         match value {
             Value::Undefined => "undefined".to_string(),
             Value::Null => "null".to_string(),
@@ -1354,6 +1376,22 @@ impl InterpreterCore {
                     .inspect_with_depth(module, value, -1)
                     .unwrap_or_else(|_| "an object".to_string()),
             },
+            Value::Promise(_) => {
+                let class = self
+                    .own_property_holder(module, value, false)
+                    .and_then(|holder| match holder {
+                        Some(holder) => self.shown_constructor_name(module, holder),
+                        None => Ok(None),
+                    })
+                    .ok()
+                    .flatten();
+                format!("an instance of {}", class.as_deref().unwrap_or("Promise"))
+            }
+            Value::Iterator(_) => "an instance of Iterator".to_string(),
+            // The `constructor` that a generator inherits has no name.
+            Value::Generator(_) | Value::AsyncGeneratorObject(_) => self
+                .inspect_with_depth(module, value, -1)
+                .unwrap_or_else(|_| "an object".to_string()),
             _ => {
                 let inspected = self
                     .inspect_with_depth(module, value, INSPECT_DEPTH)

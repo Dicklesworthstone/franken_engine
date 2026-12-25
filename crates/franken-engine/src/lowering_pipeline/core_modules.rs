@@ -1,9 +1,11 @@
-//! `constants`, `dns`, `http2`, `v8` and `worker_threads` (bd-c7uks).
+//! `constants`, `dns`, `http2`, `v8` and `worker_threads` (bd-c7uks), and
+//! `module` (bd-9qapu).
 //!
 //! Packages load these modules for a table, a flag or a class: `graceful-fs`
 //! reads `constants`, `koa` asks `v8` whether it builds a snapshot, `pino` asks
-//! `worker_threads` whether it runs on the main thread. The engine has no name
-//! lookup for programs, no HTTP/2, no V8 and no threads. Each source says what
+//! `worker_threads` whether it runs on the main thread, `@babel/core` asks
+//! `module` for the names of the core modules. The engine has no name lookup
+//! for programs, no HTTP/2, no V8, no threads and no replaceable loader. Each source says what
 //! it answers, and refuses the rest when it is called; none has a host effect.
 //!
 //! As with `process`, a program's `require` of one stays a runtime load in
@@ -26,6 +28,7 @@ pub(super) enum CoreModule {
     Constants,
     Dns,
     Http2,
+    Module,
     V8,
     WorkerThreads,
 }
@@ -81,6 +84,11 @@ static HTTP2: Entry = entry!(
         "TypeError"
     ]
 );
+static MODULE: Entry = entry!(
+    "module",
+    "module_module.js",
+    &["Object", "Set", "TypeError"]
+);
 static V8: Entry = entry!("v8", "v8_module.js", &["Error", "TypeError"]);
 static WORKER_THREADS: Entry = entry!(
     "worker_threads",
@@ -103,10 +111,11 @@ static WORKER_THREADS: Entry = entry!(
 
 impl CoreModule {
     #[cfg(test)]
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Constants,
         Self::Dns,
         Self::Http2,
+        Self::Module,
         Self::V8,
         Self::WorkerThreads,
     ];
@@ -118,6 +127,7 @@ impl CoreModule {
             NativeBuiltinModule::Dns => Some((Self::Dns, None)),
             NativeBuiltinModule::DnsPromises => Some((Self::Dns, Some("promises"))),
             NativeBuiltinModule::Http2 => Some((Self::Http2, None)),
+            NativeBuiltinModule::Module => Some((Self::Module, None)),
             NativeBuiltinModule::V8 => Some((Self::V8, None)),
             NativeBuiltinModule::WorkerThreads => Some((Self::WorkerThreads, None)),
             _ => None,
@@ -129,6 +139,7 @@ impl CoreModule {
             Self::Constants => &CONSTANTS,
             Self::Dns => &DNS,
             Self::Http2 => &HTTP2,
+            Self::Module => &MODULE,
             Self::V8 => &V8,
             Self::WorkerThreads => &WORKER_THREADS,
         }
@@ -156,7 +167,7 @@ impl CoreModule {
 }
 
 pub(super) fn is_binding(name: &str) -> bool {
-    [&CONSTANTS, &DNS, &HTTP2, &V8, &WORKER_THREADS]
+    [&CONSTANTS, &DNS, &HTTP2, &MODULE, &V8, &WORKER_THREADS]
         .iter()
         .any(|entry| entry.binding == name)
 }
@@ -169,6 +180,7 @@ pub(crate) fn core_module_export_names(native: NativeBuiltinModule) -> Vec<&'sta
         NativeBuiltinModule::Dns => DNS_EXPORTS,
         NativeBuiltinModule::DnsPromises => DNS_PROMISES_EXPORTS,
         NativeBuiltinModule::Http2 => HTTP2_EXPORTS,
+        NativeBuiltinModule::Module => MODULE_EXPORTS,
         NativeBuiltinModule::V8 => V8_EXPORTS,
         NativeBuiltinModule::WorkerThreads => WORKER_THREADS_EXPORTS,
         _ => "",
@@ -196,6 +208,12 @@ const HTTP2_EXPORTS: &str = "\
     connect constants createServer createSecureServer getDefaultSettings getPackedSettings \
     getUnpackedSettings performServerHandshake sensitiveHeaders Http2ServerRequest \
     Http2ServerResponse \
+";
+const MODULE_EXPORTS: &str = "\
+    _cache _pathCache _extensions globalPaths wrapper wrap isBuiltin _nodeModulePaths _load \
+    _resolveFilename createRequire syncBuiltinESMExports Module registerHooks builtinModules \
+    register constants enableCompileCache findPackageJSON flushCompileCache getCompileCacheDir \
+    findSourceMap \
 ";
 const V8_EXPORTS: &str = "\
     cachedDataVersionTag getHeapSnapshot getHeapStatistics getHeapSpaceStatistics \
@@ -271,7 +289,10 @@ mod tests {
                 module.globals().iter().map(|name| (*name).into()).collect();
             let has_dependencies = matches!(
                 module,
-                CoreModule::Constants | CoreModule::Dns | CoreModule::WorkerThreads
+                CoreModule::Constants
+                    | CoreModule::Dns
+                    | CoreModule::Module
+                    | CoreModule::WorkerThreads
             );
             let mut expected = globals.clone();
             let mut protected = BTreeSet::from(["globalThis".to_string()]);
@@ -299,6 +320,7 @@ mod tests {
             "dns",
             "dns/promises",
             "http2",
+            "module",
             "v8",
             "worker_threads",
         ] {

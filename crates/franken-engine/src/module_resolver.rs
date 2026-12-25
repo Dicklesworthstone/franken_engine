@@ -17,6 +17,7 @@ use crate::hash_tiers::ContentHash;
 use crate::import_attributes::{ImportAttributes, ImportAttributesError};
 use crate::lowering_pipeline::TypedHostcallAnnotation;
 use crate::module_compatibility_matrix::CompatibilityMode;
+use crate::runtime_config::NodeBuiltinTarget;
 
 pub type ResolutionResult<T> = Result<T, Box<ResolutionError>>;
 pub type RegistryResult<T> = Result<T, RegistryError>;
@@ -653,6 +654,40 @@ pub fn node_builtin_specifier(specifier: &str) -> Option<&'static str> {
         "node:test" => Some("node:test"),
         "node:test/reporters" => Some("node:test/reporters"),
         _ => None,
+    }
+}
+
+/// `module.builtinModules` of the selected release, in Node's order. Node 22
+/// leaves out the names that need the `node:` prefix.
+pub(crate) fn node_builtin_modules(target: NodeBuiltinTarget) -> Vec<&'static str> {
+    const NAMES: &str = "\
+        _http_agent _http_client _http_common _http_incoming _http_outgoing _http_server \
+        _stream_duplex _stream_passthrough _stream_readable _stream_transform _stream_wrap \
+        _stream_writable _tls_common _tls_wrap assert assert/strict async_hooks buffer \
+        child_process cluster console constants crypto dgram diagnostics_channel dns \
+        dns/promises domain events fs fs/promises http http2 https inspector \
+        inspector/promises module net os path path/posix path/win32 perf_hooks process punycode \
+        querystring readline readline/promises repl stream stream/consumers stream/promises \
+        stream/web string_decoder sys timers timers/promises tls trace_events tty url util \
+        util/types v8 vm wasi worker_threads zlib \
+        node:ffi node:sea node:sqlite node:test node:test/reporters";
+    let prefix_only = node_prefix_only_modules(target);
+    NAMES
+        .split_whitespace()
+        .filter(|name| match name.strip_prefix("node:") {
+            Some(bare) => target != NodeBuiltinTarget::Node22 && prefix_only.contains(&bare),
+            None => target != NodeBuiltinTarget::Node26 || !name.starts_with("_stream_"),
+        })
+        .collect()
+}
+
+/// The core modules that a program can name only with the `node:` prefix.
+pub(crate) fn node_prefix_only_modules(target: NodeBuiltinTarget) -> &'static [&'static str] {
+    match target {
+        NodeBuiltinTarget::Node22 | NodeBuiltinTarget::Node24 => {
+            &["sea", "sqlite", "test", "test/reporters"]
+        }
+        NodeBuiltinTarget::Node26 => &["ffi", "sea", "sqlite", "test", "test/reporters"],
     }
 }
 

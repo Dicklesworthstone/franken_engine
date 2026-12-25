@@ -1057,6 +1057,7 @@ fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
                 include_str!("fs_recursive_readdir.js"),
             ),
             ("http2_module.js", include_str!("http2_module.js")),
+            ("module_module.js", include_str!("module_module.js")),
             (
                 "native_module_loader.js",
                 include_str!("native_module_loader.js"),

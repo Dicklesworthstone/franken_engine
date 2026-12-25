@@ -15919,23 +15919,29 @@ impl InterpreterCore {
         }
     }
 
-    /// The captured-graph `node:module` surface. `createRequire` itself is
-    /// unbound: each call validates the executing module's trusted origin,
-    /// then returns the ordinary require value bound to that opaque id.
-    pub(super) fn module_core_module(&mut self) -> Result<Value, InterpreterError> {
-        if let Some(object) = self.builtin_prototypes.get(MODULE_MODULE_KEY) {
-            return Ok(Value::Object(*object));
-        }
-        let object = self.alloc_object_with_properties(&[(
-            "createRequire",
-            Value::BuiltinFunction(BuiltinFunction::new_kind(
-                BuiltinFunctionKind::ModuleCreateRequire,
-            )),
-        )])?;
-        self.mutate_builtin_prototypes(|prototypes| {
-            prototypes.insert(MODULE_MODULE_KEY.to_string(), object);
-        });
-        Ok(Value::Object(object))
+    /// What `module_module.js` cannot make itself. `createRequire` is unbound:
+    /// each call validates the executing module's trusted origin, then returns
+    /// the ordinary require value bound to that opaque id. The names are those
+    /// of the selected Node release.
+    pub(super) fn module_module_parts(&mut self) -> Result<Value, InterpreterError> {
+        let target = self.config.node_builtins;
+        let names = |names: Vec<&'static str>| names.into_iter().map(Value::str).collect();
+        let listed: Vec<Value> = names(crate::module_resolver::node_builtin_modules(target));
+        let prefix_only: Vec<Value> =
+            names(crate::module_resolver::node_prefix_only_modules(target).to_vec());
+        let listed = self.alloc_array_from_values(&listed)?;
+        let prefix_only = self.alloc_array_from_values(&prefix_only)?;
+        let parts = self.alloc_object_with_properties(&[
+            (
+                "createRequire",
+                Value::BuiltinFunction(BuiltinFunction::new_kind(
+                    BuiltinFunctionKind::ModuleCreateRequire,
+                )),
+            ),
+            ("builtinModules", Value::Object(listed)),
+            ("prefixOnly", Value::Object(prefix_only)),
+        ])?;
+        Ok(Value::Object(parts))
     }
 
     /// First-class crypto exports use the same native hostcalls as direct
@@ -16906,7 +16912,6 @@ impl InterpreterCore {
             NativeBuiltinModule::Tls => self.net_core_module(module, true),
             NativeBuiltinModule::ChildProcess => self.child_process_core_module(module),
             NativeBuiltinModule::Cluster => self.cluster_core_module(),
-            NativeBuiltinModule::Module => self.module_core_module(),
             NativeBuiltinModule::Os => self.os_core_module(),
             NativeBuiltinModule::Querystring => self.querystring_core_module(),
             NativeBuiltinModule::Url => self.url_core_module(),
@@ -16939,6 +16944,7 @@ impl InterpreterCore {
             | NativeBuiltinModule::Dns
             | NativeBuiltinModule::DnsPromises
             | NativeBuiltinModule::Http2
+            | NativeBuiltinModule::Module
             | NativeBuiltinModule::V8
             | NativeBuiltinModule::WorkerThreads
             | NativeBuiltinModule::DiagnosticsChannel => {
@@ -17145,7 +17151,6 @@ impl InterpreterCore {
                 "glob",
                 "cp",
             ],
-            NativeBuiltinModule::Module => vec!["createRequire"],
             NativeBuiltinModule::Crypto => crate::lowering_pipeline::CRYPTO_METHOD_NAMES
                 .into_iter()
                 .chain([
@@ -17326,6 +17331,7 @@ impl InterpreterCore {
             | NativeBuiltinModule::Dns
             | NativeBuiltinModule::DnsPromises
             | NativeBuiltinModule::Http2
+            | NativeBuiltinModule::Module
             | NativeBuiltinModule::V8
             | NativeBuiltinModule::WorkerThreads => {
                 crate::lowering_pipeline::core_module_export_names(native)
@@ -18880,6 +18886,11 @@ impl InterpreterCore {
             NativeBuiltinModule::Http2 => (
                 NativeBuiltinModule::Http2,
                 "\0franken-engine/native-http2",
+                None,
+            ),
+            NativeBuiltinModule::Module => (
+                NativeBuiltinModule::Module,
+                "\0franken-engine/native-module",
                 None,
             ),
             NativeBuiltinModule::V8 => {

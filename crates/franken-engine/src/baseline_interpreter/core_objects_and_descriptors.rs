@@ -18201,12 +18201,15 @@ impl InterpreterCore {
                     _ => None,
                 };
                 match (module, native) {
+                    // The module object is made from these parts.
+                    (_, Some(NativeBuiltinModule::Module)) => self.module_module_parts(),
                     (
                         Some(module),
                         Some(
                             native @ (NativeBuiltinModule::Crypto
                             | NativeBuiltinModule::Fs
                             | NativeBuiltinModule::Os
+                            | NativeBuiltinModule::Path
                             | NativeBuiltinModule::Process
                             | NativeBuiltinModule::Timers
                             | NativeBuiltinModule::Util),

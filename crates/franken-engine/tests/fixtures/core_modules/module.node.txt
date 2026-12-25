@@ -1,0 +1,64 @@
+class -> [ 'function', 'Module', 0, true, true ]
+names -> _http_agent _http_client _http_common _http_incoming _http_outgoing _http_server _tls_common _tls_wrap assert assert/strict async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns dns/promises domain events fs fs/promises http http2 https inspector inspector/promises module net os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises repl stream stream/consumers stream/promises stream/web string_decoder sys timers timers/promises tls trace_events tty url util util/types v8 vm wasi worker_threads zlib node:ffi node:sea node:sqlite node:test node:test/reporters
+list -> [ true, true ]
+isBuiltin string fs -> true
+isBuiltin string node:fs -> true
+isBuiltin string fs/promises -> true
+isBuiltin string node:fs/promises -> true
+isBuiltin string test -> false
+isBuiltin string node:test -> true
+isBuiltin string test/reporters -> false
+isBuiltin string node:test/reporters -> true
+isBuiltin string sqlite -> false
+isBuiltin string node:sqlite -> true
+isBuiltin string sea -> false
+isBuiltin string node:sea -> true
+isBuiltin string sys -> true
+isBuiltin string process -> true
+isBuiltin string module -> true
+isBuiltin string _http_agent -> true
+isBuiltin string _stream_readable -> false
+isBuiltin string node:_stream_readable -> false
+isBuiltin string nope -> false
+isBuiltin string node:nope -> false
+isBuiltin string  -> false
+isBuiltin string node: -> false
+isBuiltin string node:node:fs -> false
+isBuiltin string ./fs -> false
+isBuiltin string FS -> false
+isBuiltin string Node:fs -> false
+isBuiltin string fs  -> false
+isBuiltin string internal/util -> false
+isBuiltin string constructor -> false
+isBuiltin string node:__proto__ -> false
+isBuiltin undefined undefined -> false
+isBuiltin object null -> false
+isBuiltin number 5 -> false
+isBuiltin object [object Object] -> false
+isBuiltin object fs -> false
+paths / -> /node_modules
+paths /a -> /a/node_modules:/node_modules
+paths /a/b/ -> /a/b/node_modules:/a/node_modules:/node_modules
+paths /a/b/c.js -> /a/b/c.js/node_modules:/a/b/node_modules:/a/node_modules:/node_modules
+paths /a/node_modules -> /a/node_modules:/node_modules
+paths /a/node_modules/b -> /a/node_modules/b/node_modules:/a/node_modules:/node_modules
+paths /node_modules/x/node_modules/y -> /node_modules/x/node_modules/y/node_modules:/node_modules/x/node_modules:/node_modules
+paths /a/xnode_modules/b -> /a/xnode_modules/b/node_modules:/a/xnode_modules/node_modules:/a/node_modules:/node_modules
+paths /a/node_modulesx/b -> /a/node_modulesx/b/node_modules:/a/node_modulesx/node_modules:/a/node_modules:/node_modules
+paths /a/../b/./c -> /b/c/node_modules:/b/node_modules:/node_modules
+paths //a//b -> /a/b/node_modules:/a/node_modules:/node_modules
+paths /café/a b -> /café/a b/node_modules:/café/node_modules:/node_modules
+wrap -> "(function (exports, require, module, __filename, __dirname) { x = 1;\n});"
+wrapper -> ["(function (exports, require, module, __filename, __dirname) { ","\n});"]
+extensions -> .js,.json,.node
+no hooks -> null
+resolve -> fs,node:test,path/posix
+constants -> {"compileCacheStatus":{"FAILED":0,"ENABLED":1,"ALREADY_ENABLED":2,"DISABLED":3}}
+frozen -> [ true, true ]
+source map -> undefined
+cache folder -> undefined
+lengths -> isBuiltin isBuiltin 1; _nodeModulePaths  1; _load  3; _resolveFilename  4; createRequire createRequire 1; syncBuiltinESMExports syncBuiltinESMExports 0; registerHooks registerHooks 1; register register 1; enableCompileCache enableCompileCache 1; findPackageJSON findPackageJSON 1; flushCompileCache flushCompileCache 0; getCompileCacheDir getCompileCacheDir 0; findSourceMap findSourceMap 1
+instance -> id,path,exports,filename,loaded,children|/a/b/child.js|/a/b||false|{}|true|0|true
+no id -> "",.
+own require -> true
+same function -> true

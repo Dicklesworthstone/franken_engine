@@ -561,13 +561,16 @@ fn restricted_host_module_effect(specifier: &str) -> Option<EffectKind> {
 }
 
 /// `createRequire` of the core module `module` returns a `require` that loads
-/// any module.
+/// any module. `Module` is the module object itself.
 fn reaches_create_require(clause: &ImportClause) -> bool {
     match clause {
         ImportClause::SideEffect => false,
-        ImportClause::Named { specifiers } => specifiers
-            .iter()
-            .any(|item| matches!(item.import_name.as_str(), "createRequire" | "default")),
+        ImportClause::Named { specifiers } => specifiers.iter().any(|item| {
+            matches!(
+                item.import_name.as_str(),
+                "createRequire" | "default" | "Module"
+            )
+        }),
         _ => true,
     }
 }

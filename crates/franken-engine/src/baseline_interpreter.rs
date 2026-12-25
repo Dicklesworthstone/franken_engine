@@ -7818,9 +7818,6 @@ fn native_http_function_metadata(tag: &str) -> Option<(&'static str, &'static st
     })
 }
 
-/// Retained native `module` provider shared by bare and `node:` aliases.
-const MODULE_MODULE_KEY: &str = "<module module>";
-
 /// Seed-tracked slot of the `require('os')` module object (bd-9vouw.204).
 const OS_MODULE_KEY: &str = "<module os>";
 

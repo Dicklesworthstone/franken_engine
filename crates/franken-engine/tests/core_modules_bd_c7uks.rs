@@ -1,6 +1,7 @@
 //! `constants`, `dns`, `http2`, `v8`, `worker_threads` and `cluster` as modules
-//! that a program can load (bd-c7uks). Packages such as `graceful-fs`, `koa`,
-//! `axios` and `pino` load them on their way and used to stop there.
+//! that a program can load (bd-c7uks), and all of `module` (bd-9qapu). Packages
+//! such as `graceful-fs`, `koa`, `axios`, `pino` and `@babel/core` load them on
+//! their way and used to stop there.
 //!
 //! `fixtures/core_modules/*.cjs` use what each module answers here, and
 //! `*.node.txt` is what Node v26.15.1 prints for the same files. The rest,
@@ -116,11 +117,43 @@ fn ports_and_broadcast_channels_work_on_one_thread() {
     matches_node("worker_threads");
 }
 
-const MODULES: [&str; 7] = [
+#[test]
+fn module_lists_the_core_modules_of_node() {
+    matches_node("module");
+}
+
+/// Node 22 leaves out the names that need the prefix, Node 24 lists them, and
+/// Node 26 has no `_stream_*` files any more.
+#[test]
+fn the_list_of_core_modules_follows_the_selected_release() {
+    let program = "import { builtinModules as all, isBuiltin } from 'module';\n\
+        console.log(all.length, all.includes('_stream_wrap'), all.includes('node:test'), \
+        all.includes('node:ffi'), isBuiltin('node:test'), isBuiltin('test'));";
+    for (release, expected) in [
+        ("node22", "68 true false false true false"),
+        ("node24", "72 true true false true false"),
+        ("node26", "67 false true true true false"),
+    ] {
+        let dir = temp_dir("fe_core_module_names");
+        std::fs::write(dir.join("main.mjs"), program).expect("program file");
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["run", "--extension-id", "core-modules", "--input"])
+            .arg(dir.join("main.mjs"))
+            .arg("--module-root")
+            .arg(&dir)
+            .args(["--node-builtins", release])
+            .output()
+            .expect("frankenctl starts");
+        assert_eq!(printed(&output, release), expected, "{release}");
+    }
+}
+
+const MODULES: [&str; 8] = [
     "constants",
     "dns",
     "dns/promises",
     "http2",
+    "module",
     "v8",
     "worker_threads",
     "cluster",
@@ -129,6 +162,11 @@ const MODULES: [&str; 7] = [
 #[test]
 fn every_way_to_load_a_module_gives_the_same_object() {
     for module in MODULES {
+        let kind = if module == "module" {
+            "function"
+        } else {
+            "object"
+        };
         let commonjs = format!(
             "const literal = require('{module}'); const load = require;\n\
              const same = [literal === require('node:{module}'), literal === load('{module}'), literal === require('./child.cjs')];\n\
@@ -141,7 +179,7 @@ fn every_way_to_load_a_module_gives_the_same_object() {
         ];
         assert_eq!(
             prints(&files, &[]),
-            "object true,true,true true",
+            format!("{kind} true,true,true true"),
             "{module}"
         );
 
@@ -169,6 +207,11 @@ console.log(failure(() => http2.connect('http://localhost')));
 console.log(failure(() => http2.createServer()));
 console.log(failure(() => v8.serialize({})));
 console.log(failure(() => v8.getHeapStatistics()));
+const Module = require('module');
+console.log(failure(() => new Module('x')._compile('1', 'x')));
+console.log(failure(() => Module._load('./child.cjs')));
+console.log(failure(() => Module.registerHooks({})));
+console.log(failure(() => Module._extensions['.js'](module, 'x')));
 dns.lookup('example.com', (e, address) => console.log('lookup', e.code, e.syscall, e.hostname, address));
 dns.promises.resolve4('example.com').catch((e) => console.log('resolve4', e.code, e.syscall, e.hostname));
 dns.lookup('localhost', (e, address, family) => console.log('localhost', e, address, family));
@@ -177,7 +220,7 @@ dns.lookup('localhost', (e, address, family) => console.log('localhost', e, addr
         .lines()
         .map(str::to_string)
         .collect();
-    let questions = lines.split_off(5);
+    let questions = lines.split_off(9);
     for line in &lines {
         assert!(
             line.starts_with("Error ERR_") || line.starts_with("TypeError ERR_"),

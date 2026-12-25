@@ -266,6 +266,14 @@ pub struct AgentSandboxManifest {
     /// takes precedence even when this flag is true.
     #[serde(default)]
     pub acknowledge_unfiltered_network: bool,
+    /// Let the program compile text into functions, as template and validator
+    /// packages do. Without it the guard stops the program at its first
+    /// `Function(...)` call. Generated code can compute, print and set timers
+    /// if the program may. It has no file, network, process or module of its
+    /// own. A function of the program or of `fs` that it is handed keeps the
+    /// program's rights.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_generated_code: bool,
     /// Data-contract purpose the run binds to (defaults to the data-contract
     /// default purpose at the CLI layer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -784,6 +792,7 @@ mod tests {
             public_network_origins: None,
             environment: None,
             acknowledge_unfiltered_network: false,
+            allow_generated_code: false,
             purpose: Some("agent_sandbox".to_string()),
             metadata: BTreeMap::new(),
         }

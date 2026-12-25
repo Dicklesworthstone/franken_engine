@@ -13,8 +13,10 @@
 use std::collections::BTreeMap;
 
 use frankenengine_engine::execution_orchestrator::{
-    ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt,
+    ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt, OrchestratorConfig,
 };
+use frankenengine_engine::expected_loss_selector::ContainmentAction;
+use frankenengine_engine::runtime_config::RuntimeConfig;
 
 fn package(id: &str, source: &str) -> ExtensionPackage {
     ExtensionPackage {
@@ -133,15 +135,36 @@ fn orchestrated_constructible_event_emitter_still_constructs() {
 }
 
 /// `new Function` is on the computed [[Construct]] allowlist: the generated
-/// function is produced and stays invocable as a plain call.
+/// function is produced and stays invocable as a plain call. Compiling text
+/// needs the operator's permission (bd-x5m1s); without it the guard suspends
+/// the program at that call (bd-11ua).
 #[test]
 fn orchestrated_constructible_new_function_still_constructs() {
-    let lines = console_lines(
-        "ext-zyndq-function",
-        r#"
-        const generated = new Function('return 7');
-        console.log('fn:' + generated());
-        "#,
-    );
-    assert_eq!(lines, vec!["fn:7".to_string()]);
+    for allowed in [true, false] {
+        let mut config = RuntimeConfig::default();
+        config.guardplane.allow_generated_code = allowed;
+        let result =
+            ExecutionOrchestrator::new_with_runtime_config(OrchestratorConfig::default(), config)
+                .execute(&package(
+                    "ext-zyndq-function",
+                    r#"
+            console.log('before');
+            const generated = new Function('return 7');
+            console.log('fn:' + generated());
+            "#,
+                ))
+                .unwrap_or_else(|error| panic!("allowed={allowed}: {error}"));
+        let lines: Vec<_> = result
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        if allowed {
+            assert_eq!(lines, ["before", "fn:7"]);
+            assert_eq!(result.containment_action, ContainmentAction::Allow);
+        } else {
+            assert_eq!(lines, ["before"]);
+            assert_eq!(result.containment_action, ContainmentAction::Suspend);
+        }
+    }
 }

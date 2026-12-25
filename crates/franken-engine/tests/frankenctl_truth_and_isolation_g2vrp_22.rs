@@ -936,6 +936,7 @@ fn frankenctl_executes_all_42_leaf_commands_with_zero_fabricated_stubs() {
         public_network_origins: None,
         environment: None,
         acknowledge_unfiltered_network: false,
+        allow_generated_code: false,
         purpose: None,
         metadata: BTreeMap::new(),
     };

@@ -777,6 +777,8 @@ pub struct GuardplaneAdapter {
     context: GuardplaneExtensionContext,
     epoch: SecurityEpoch,
     hook_scope: GuardplaneHookScope,
+    /// See [`crate::runtime_config::GuardplaneConfig::allow_generated_code`].
+    allow_generated_code: bool,
     tripwire_calls: AtomicU64,
     tripwire_allocations: AtomicU64,
     tripwire_observations: AtomicU64,
@@ -901,6 +903,7 @@ impl GuardplaneAdapter {
             context,
             epoch,
             hook_scope,
+            allow_generated_code: runtime_config.guardplane.allow_generated_code,
             tripwire_calls: AtomicU64::new(0),
             tripwire_allocations: AtomicU64::new(0),
             tripwire_observations: AtomicU64::new(0),
@@ -1562,16 +1565,18 @@ impl InterpreterHook for GuardplaneAdapter {
             callee_name: None,
             arg_count: args.len(),
         };
-        let mut neutral_instruction = false;
+        // Only construct_dynamic_function emits this sentinel. A guest can
+        // name an ordinary IR3 function `Function` or `constructor`; its
+        // spelling cannot confer the runtime code-generation identity, nor
+        // the operator's permission for it.
+        let runtime_codegen = matches!(callee,
+            FunctionRef::Function { function_index: u32::MAX, name: Some(name) }
+                if name == "Function");
+        let allowed_codegen = runtime_codegen && self.allow_generated_code;
+        let witness_objects = self.capability_penalty_millionths(&operation) != 0;
+        let mut neutral_instruction = allowed_codegen && !witness_objects;
         if self.hook_scope == GuardplaneHookScope::BudgetedAllocationAndCallTripwires {
-            // Only construct_dynamic_function emits this sentinel. A guest
-            // can name an ordinary IR3 function `Function` or `constructor`;
-            // its spelling cannot confer the runtime code-generation identity.
-            let runtime_codegen = matches!(callee,
-                FunctionRef::Function { function_index: u32::MAX, name: Some(name) }
-                    if name == "Function");
-            let security_relevant =
-                runtime_codegen || self.capability_penalty_millionths(&operation) != 0;
+            let security_relevant = witness_objects || (runtime_codegen && !allowed_codegen);
             if !self.observe_tripwire(security_relevant, &self.tripwire_calls) {
                 return HookAction::Allow;
             }
@@ -2855,6 +2860,61 @@ mod tests {
                 "{name} code generation after ordinary work must be contained, got {action:?}"
             );
         }
+    }
+
+    /// The operator's permission covers the engine's own code generation. It
+    /// does not cover a guest function called `eval`, other suspicious
+    /// operations, or a witness that denies calls (bd-x5m1s).
+    #[test]
+    fn allowed_generated_code_is_an_ordinary_call_and_nothing_else_is() {
+        let mut config = RuntimeConfig::default();
+        config.guardplane.allow_generated_code = true;
+        let generate = FunctionRef::Function {
+            function_index: u32::MAX,
+            name: Some("Function".to_string()),
+        };
+        let denied = [("capability_witness.denied_capabilities", "function.call")];
+        for constructor in [
+            GuardplaneAdapter::from_runtime_config,
+            GuardplaneAdapter::budgeted_tripwires_from_runtime_config,
+        ] {
+            let adapter = |metadata: &[(&str, &str)]| {
+                constructor(
+                    context_with_metadata(metadata),
+                    LossMatrix::balanced(),
+                    &config,
+                    SecurityEpoch::from_raw(1),
+                )
+            };
+            let allowed = adapter(&[]);
+            let before = admission_evidence(&allowed).posterior;
+            for index in 1..=200 {
+                assert_eq!(
+                    allowed.pre_call(&test_hook_context(index), &generate, &[]),
+                    HookAction::Allow
+                );
+            }
+            assert_eq!(admission_evidence(&allowed).posterior, before);
+
+            let witnessed = adapter(&denied);
+            assert!(
+                (1..=8).any(|index| {
+                    witnessed.pre_call(&test_hook_context(index), &generate, &[])
+                        != HookAction::Allow
+                }),
+                "a witness that denies calls still stops generated code"
+            );
+        }
+        let sandbox = GuardplaneAdapter::from_runtime_config(
+            context_with_metadata(&[]),
+            LossMatrix::balanced(),
+            &config,
+            SecurityEpoch::from_raw(1),
+        );
+        assert_ne!(
+            sandbox.pre_call(&test_hook_context(1), &named_call("eval"), &[]),
+            HookAction::Allow
+        );
     }
 
     #[test]

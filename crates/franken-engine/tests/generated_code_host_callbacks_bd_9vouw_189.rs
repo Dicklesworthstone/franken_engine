@@ -17,8 +17,11 @@ use frankenengine_engine::execution_orchestrator::LabFixtureExecutionOrchestrato
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
 };
+use frankenengine_engine::runtime_config::RuntimeConfig;
 
-/// Runs the program as frankenctl does. Generated code itself cannot reach
+/// Runs the program as `frankenctl run --allow-generated-code` does; without
+/// that permission the guard stops every one of these programs at its first
+/// `Function` call (bd-11ua, bd-x5m1s). Generated code itself cannot reach
 /// `Function` (its realm forbids that global), so the cases alternate the
 /// boundary through closures the program passes in.
 fn try_run(source: &str, lane: LaneChoice) -> Result<Vec<String>, String> {
@@ -31,11 +34,16 @@ fn try_run(source: &str, lane: LaneChoice) -> Result<Vec<String>, String> {
         version: "1.0.0".to_string(),
         metadata: Default::default(),
     };
-    ExecutionOrchestrator::new(OrchestratorConfig {
-        force_lane: Some(lane),
-        parse_goal: ParseGoal::Script,
-        ..OrchestratorConfig::default()
-    })
+    let mut runtime_config = RuntimeConfig::default();
+    runtime_config.guardplane.allow_generated_code = true;
+    ExecutionOrchestrator::new_with_runtime_config(
+        OrchestratorConfig {
+            force_lane: Some(lane),
+            parse_goal: ParseGoal::Script,
+            ..OrchestratorConfig::default()
+        },
+        runtime_config,
+    )
     .execute(&package)
     .map(|result| {
         result

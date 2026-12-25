@@ -2567,6 +2567,170 @@ fn a_program_that_the_guard_stops_is_told_so_bd_8z81b() {
     );
 }
 
+/// Template and validator packages compile text into functions. An operator
+/// can let them, for one run, and strict replay repeats that. The generated
+/// code still gets nothing but computing and printing. The lines are Node 26's,
+/// but for the three that name what generated code cannot reach.
+#[test]
+fn an_operator_can_allow_generated_functions_bd_x5m1s() {
+    let dir = temp_dir("fe_run_generated_code");
+    let app = dir.join("app.js");
+    let report = dir.join("report.json");
+    let run = |source: &str, options: &[&str]| {
+        fs::write(&app, source).expect("app.js");
+        let mut args = vec!["run", "--input", utf8(&app), "--extension-id", "generated"];
+        args.extend(options);
+        args.extend(["--out", utf8(&report)]);
+        frankenctl(&args)
+    };
+    // How lodash, ajv, handlebars and pug each make theirs.
+    let templates = r#"
+const escape = (text) => String(text).replace(/</g, '&lt;');
+const row = Function('_', 'return ' + "function (it) { return '<b>' + _.escape(it.name) + '</b>'; }");
+console.log(row.call(undefined, { escape })({ name: 'a<b' }));
+const check = new Function('self', 'scope', 'const min = scope.min; return function (data) { if (data < min) { check.errors = [data]; return false; } return true; }; function check() {}');
+console.log(check({}, { min: 3 })(2), check({}, { min: 3 })(4));
+const args = ['a', 'b = 2', 'return a * b'];
+console.log(Function.apply(null, args)(21), new Function(...args).length);
+const AsyncFunction = (async () => {}).constructor;
+new AsyncFunction('value', 'return await value + 1')(1).then((sum) => console.log('later', sum));
+try { new Function('return ]'); } catch (error) { console.log(error.name); }
+try { new Function('throw new TypeError("no")')(); } catch (error) { console.log(error.name, error.message); }
+"#;
+    let output = run(templates, &["--allow-generated-code"]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        console_messages(&report),
+        [
+            "<b>a&lt;b</b>",
+            "false true",
+            "42 1",
+            "SyntaxError",
+            "TypeError no",
+            "later 2",
+        ]
+    );
+    let replay = |report: &Path| {
+        let output = frankenctl(&["replay", "run", "--mode", "strict", "--trace", utf8(report)]);
+        assert!(output.status.success(), "{}", stderr_of(&output));
+    };
+    replay(&report);
+    let output = run(templates, &[]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_of(&output));
+
+    fs::write(dir.join("other.js"), "module.exports = 'other';\n").expect("other.js");
+    let reach = r#"
+const fs = require('fs');
+console.log(require('./other'), typeof fs.readFileSync, typeof process);
+for (const text of ['return typeof process', 'return typeof require', 'return typeof fetch',
+  'return typeof module', 'return typeof fs']) {
+  console.log(text, new Function(text)());
+}
+"#;
+    let output = run(reach, &["--allow-generated-code"]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        console_messages(&report),
+        [
+            "other function object",
+            "return typeof process undefined",
+            "return typeof require undefined",
+            "return typeof fetch function",
+            "return typeof module undefined",
+            "return typeof fs undefined",
+        ]
+    );
+    // A global that they do see gives them no more than it gives the program.
+    for source in [
+        "fetch('http://127.0.0.1:9')",
+        "new Function(\"return fetch('http://127.0.0.1:9')\")()",
+    ] {
+        let output = run(source, &["--allow-generated-code"]);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
+        assert!(
+            stderr_of(&output).contains("capability denied: net:request"),
+            "{}",
+            stderr_of(&output)
+        );
+    }
+
+    // In a sandbox the manifest decides.
+    let manifest = dir.join("manifest.json");
+    let grants = ["builtin", "console"]
+        .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}));
+    let mut policy = serde_json::json!({
+        "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+        "agent_id": "generated",
+        "tool_grants": grants,
+        "allow_generated_code": true,
+    });
+    fs::write(&app, templates).expect("app.js");
+    let sandbox = |policy: &serde_json::Value| {
+        fs::write(&manifest, policy.to_string()).expect("manifest");
+        frankenctl(&[
+            "agent-sandbox",
+            "--manifest",
+            utf8(&manifest),
+            "--input",
+            utf8(&app),
+        ])
+    };
+    let output = sandbox(&policy);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        text.contains("<b>a&lt;b</b>") && text.contains("later 2"),
+        "{text}"
+    );
+    let saved = dir.join("sandbox.json");
+    fs::write(&saved, &output.stdout).expect("sandbox.json");
+    replay(&saved);
+    policy["allow_generated_code"] = serde_json::json!(false);
+    let output = sandbox(&policy);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_of(&output));
+
+    // Generated code finds no `fs`, not even one that the program made global.
+    // A file function that it is handed keeps the program's rights, as every
+    // function of the program does (bd-9vouw.189).
+    fs::write(dir.join("note.txt"), "note\n").expect("note.txt");
+    policy["allow_generated_code"] = serde_json::json!(true);
+    policy["host_io_root"] = serde_json::json!(utf8(&dir));
+    policy["tool_grants"] = ["builtin", "console", "module_load", "fs:read"]
+        .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}))
+        .into();
+    let read = "fs.readFileSync('note.txt', 'utf8')";
+    fs::write(
+        &app,
+        format!("const fs = require('fs'); console.log('own', {read}.length);"),
+    )
+    .expect("app.js");
+    let output = sandbox(&policy);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("own 5"));
+    fs::write(
+        &app,
+        format!(
+            "console.log('given', new Function('fs', \"return {read}\")(require('fs')).length);"
+        ),
+    )
+    .expect("app.js");
+    let output = sandbox(&policy);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("given 5"));
+    fs::write(
+        &app,
+        format!("globalThis.fs = require('fs'); new Function(\"return {read}\")();"),
+    )
+    .expect("app.js");
+    let output = sandbox(&policy);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
+    assert!(
+        stderr_of(&output).contains("fs is not defined"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
 /// chalk and commander import `process` beside other core modules; core-js
 /// asks `process.getBuiltinModule` for them. The lines are Node 26's.
 #[test]

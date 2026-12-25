@@ -9,7 +9,9 @@ use frankenengine_engine::execution_orchestrator::LabFixtureExecutionOrchestrato
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig, OrchestratorError,
 };
+use frankenengine_engine::runtime_config::RuntimeConfig;
 
+/// Generated code is allowed: one case is about the names it declares.
 fn run(source: &str, goal: ParseGoal) -> Result<Vec<String>, OrchestratorError> {
     let package = ExtensionPackage {
         extension_id: "script-global-declarations".to_string(),
@@ -20,10 +22,15 @@ fn run(source: &str, goal: ParseGoal) -> Result<Vec<String>, OrchestratorError> 
         version: "1.0.0".to_string(),
         metadata: Default::default(),
     };
-    ExecutionOrchestrator::new(OrchestratorConfig {
-        parse_goal: goal,
-        ..OrchestratorConfig::default()
-    })
+    let mut runtime_config = RuntimeConfig::default();
+    runtime_config.guardplane.allow_generated_code = true;
+    ExecutionOrchestrator::new_with_runtime_config(
+        OrchestratorConfig {
+            parse_goal: goal,
+            ..OrchestratorConfig::default()
+        },
+        runtime_config,
+    )
     .execute(&package)
     .map(|result| {
         result

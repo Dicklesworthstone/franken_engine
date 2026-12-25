@@ -624,6 +624,11 @@ struct ExecutionOverrides {
     /// older report does not, and replays as it ran.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     names_checked_at_use: bool,
+    /// The operator allowed `Function(...)` calls: `run
+    /// --allow-generated-code`, or `allow_generated_code` in the sandbox
+    /// manifest (bd-x5m1s).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_generated_code: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_heap_objects: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -725,6 +730,7 @@ impl ExecutionOverrides {
         runtime_config.execution.max_heap_objects = self.max_heap_objects;
         runtime_config.execution.max_total_memory_bytes = self.max_heap_bytes;
         runtime_config.execution.max_console_entries = self.max_console_entries;
+        runtime_config.guardplane.allow_generated_code = self.allow_generated_code;
     }
 
     /// Parser options for a CLI execution, with the `--max-source-bytes`
@@ -3720,6 +3726,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
                 }
                 overrides.environment_names = environment.keys().cloned().collect();
             }
+            "--allow-generated-code" => overrides.allow_generated_code = true,
             "--instruction-budget" => {
                 instruction_budget = Some(parse_instruction_budget_flag(args, &mut index)?);
             }
@@ -10787,7 +10794,7 @@ fn validate_sandbox_evidence_roots(
 /// `frankenctl agent-sandbox` (bd-fqlfw.8.5, E8.T5): execute agent-generated
 /// code under the manifest's tool authority, with the guardplane armed as a
 /// behavior firewall, and hand the certificate bundle back on exit.
-fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
+fn execute_agent_sandbox(mut args: AgentSandboxArgs) -> Result<i32, String> {
     let protected = sandbox_evidence_paths(&args)?;
     let manifest: AgentSandboxManifest = load_json_file(&args.manifest)?;
     manifest.validate().map_err(|error| {
@@ -10796,6 +10803,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
             args.manifest.display()
         )
     })?;
+    args.overrides.allow_generated_code = manifest.allow_generated_code;
 
     let egress_files: Vec<_> = protected
         .iter()
@@ -11266,7 +11274,11 @@ fn guard_stop_notice(
     };
     let operation = match detail("guardplane_operation") {
         Some("call") => match detail("guardplane_callee_name") {
-            Some("Function") => " at a call of `Function`, which compiles text into code",
+            Some("Function") => {
+                " at a call of `Function`, which compiles text into code (`run \
+                 --allow-generated-code` or `allow_generated_code` in a sandbox \
+                 manifest permits that)"
+            }
             Some("eval") => " at a call of `eval`, which compiles text into code",
             _ => " at a function call",
         },
@@ -23437,7 +23449,8 @@ fn run_usage() -> String {
         "      [--node-builtins node22|node24|node26]",
         "      [--package <signed-extension.json> --package-trust <trust.json>",
         "       --expected-package-trust-digest <hex> --package-revocations <list.json>]",
-        "      [--env <NAME[=VALUE]>]... [--calls <calls.jsonl|->] [-- <argument>...]",
+        "      [--env <NAME[=VALUE]>]... [--allow-generated-code] [--calls <calls.jsonl|->]",
+        "      [-- <argument>...]",
         "",
         "  --package runs a program only if a trusted publisher signed it, every",
         "  listed file is unchanged, and nothing about it is revoked. The run gets",
@@ -23462,6 +23475,13 @@ fn run_usage() -> String {
         "  gives the program one variable: NAME=VALUE, or NAME for the value that",
         "  frankenctl has. The report names them and records each value that the",
         "  program reads.",
+        "",
+        "  A program that compiles text into functions, as many template and",
+        "  validator packages do, is stopped (exit 3) at its first Function(...)",
+        "  call. --allow-generated-code lets it go on. Such code can compute, print",
+        "  and set timers. It has no files, network, processes or modules of its own.",
+        "  A function of the program or of fs that it is handed keeps the program's",
+        "  rights. eval stays unavailable.",
         "",
         "  With --witness, a run without --goal uses the goal the witness was made for.",
         "",
@@ -23627,6 +23647,9 @@ fn agent_sandbox_usage() -> String {
         "  values of the manifest's environment, such as {\"PORT\": \"8080\"}. Any",
         "  other name is not set: the environment of frankenctl is never read.",
         "  The report records the values, which are labelled like file contents.",
+        "",
+        "  \"allow_generated_code\": true in the manifest lets the program compile",
+        "  text into functions, as `run --allow-generated-code` does.",
         "",
         "  What the network answers is labelled internal, and a program that lets",
         "  such an answer decide anything sends no further request. If an origin",

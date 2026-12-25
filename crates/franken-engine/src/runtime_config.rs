@@ -349,6 +349,12 @@ pub struct GuardplaneConfig {
     pub thresholds: DecisionThresholdsConfig,
     /// Containment timeouts.
     pub containment: ContainmentConfig,
+    /// The operator lets the program compile text into functions. By default
+    /// the guard stops a program at its first `Function(...)` call. Generated
+    /// code keeps its contained capabilities either way, and a capability
+    /// witness that denies calls still counts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_generated_code: bool,
 }
 
 // ---------------------------------------------------------------------------

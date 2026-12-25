@@ -73,6 +73,12 @@ fn count(report: &ProfilingReport, opcode: &str) -> u64 {
         .map_or(0, |stats| stats.count)
 }
 
+/// `values[0]` and `box.value`: a name known to the compiler has an opcode of
+/// its own.
+fn property_reads(report: &ProfilingReport) -> u64 {
+    count(report, "GetProperty") + count(report, "GetPropertyStatic")
+}
+
 fn resolved(syntax: ModuleSyntax, source: &str) -> ResolutionOutcome {
     let mut resolver = DeterministicModuleResolver::new("/profile");
     resolver
@@ -180,7 +186,7 @@ fn failed_execution_keeps_the_faulting_opcode_and_excludes_unexecuted_tail() {
             let failed = report(&engine);
             assert!(count(&failed, "LoadInt") > 0);
             assert_eq!(count(&failed, "LoadNull"), 1);
-            assert_eq!(count(&failed, "GetProperty"), 1);
+            assert_eq!(property_reads(&failed), 1);
             assert_eq!(count(&failed, "Mul"), 0);
             assert_eq!(count(&failed, "Return"), 0);
             assert_eq!(count(&failed, "Halt"), 0);
@@ -219,7 +225,7 @@ fn resolved_esm_and_commonjs_entries_publish_real_allocation_and_opcode_counts()
             assert_eq!(result.tier_i_instructions_executed, 0);
             let observed = report(&engine);
             assert_eq!(count(&observed, "Add"), 1);
-            assert!(count(&observed, "GetProperty") >= 3);
+            assert!(property_reads(&observed) >= 3);
             assert!(count(&observed, "HostCall") >= 1);
             assert!(observed.memory_stats.objects_allocated >= 1);
             assert!(observed.memory_stats.arrays_allocated >= 1);

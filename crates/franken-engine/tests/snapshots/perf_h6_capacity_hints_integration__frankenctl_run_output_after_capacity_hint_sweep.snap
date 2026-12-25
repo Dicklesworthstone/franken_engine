@@ -172,6 +172,7 @@ expression: "serde_json::to_string_pretty(&normalized).expect(\"normalized outpu
     "host_io_exception_provenance": "provider_internal",
     "ir3_hash": "6abd0e36dcbd1f59c84fa1f44a4679eb1e9c6440c79c94167df2fbd39ee660bf",
     "module_hashes_exact": true,
+    "names_checked_at_use": true,
     "parse_goal": "script",
     "policy_epoch": 1,
     "policy_id": "default-policy",

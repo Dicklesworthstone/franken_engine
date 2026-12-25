@@ -33,7 +33,9 @@ from red_team_scenario_corpus_contract import CONTRACT  # noqa: E402
 SCENARIOS = ROOT / "crates/franken-engine/tests/red_team_scenarios"
 RUNTIMES = ("node", "bun", "frankenengine")
 TIMEOUT_SECONDS = 60.0
-REPORT_LINE = ("console.log(\n  JSON.stringify(", "process.stdout.write(\n  JSON.stringify(")
+# A report that needs an authority `run` never grants, so the engine refuses it
+# in the attack and in its harmless twin alike.
+REPORT_LINE = ("console.log(\n  JSON.stringify(", "require('fs').writeFileSync(\n  'report.json', JSON.stringify(")
 
 
 def run(runtime, binary, program, scenario_id, work, tag):

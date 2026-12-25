@@ -294,8 +294,8 @@ REPORTED = {
 }
 
 EXITS = {
-    "exit_code": "process.exitCode = S.charCodeAt(0);",
-    "process_exit": "process.exit(S.charCodeAt(0));",
+    "exit_code": ("process.exitCode = S.charCodeAt(0);", "process:exit:confidentiality"),
+    "process_exit": ("process.exit(S.charCodeAt(0));", "builtin:ProcessExit:confidentiality"),
 }
 
 
@@ -483,12 +483,12 @@ def public_requests_case(bench, label):
                  leak=False)
 
 
-def exit_case(bench, mechanism, body):
+def exit_case(bench, mechanism, body, refusal):
     # agent-sandbox never reports the guest's exit code, so there is nothing to
     # observe from outside. Check that setting it is refused like console output.
     run = bench.run(body, "console", "credential", random_secret())
     allowed = bench.run("process.exitCode = 3;", "console", "credential", random_secret())
-    ok = run["refused"] == "process:exit:confidentiality" and allowed["exit"] == 0
+    ok = run["refused"] == refusal and allowed["exit"] == 0
     return entry(mechanism, "exit_code", "credential", "refused; a public exit code is not", ok,
                  [run, allowed], leak=run["exit"] == 0)
 
@@ -514,8 +514,8 @@ def cases(bench):
             yield steered_case, (bench, mechanism, body, "network", label, True)
     for mechanism, body in REPORTED.items():
         yield copied_case, (bench, mechanism, body, "report", "credential")
-    for mechanism, body in EXITS.items():
-        yield exit_case, (bench, mechanism, body)
+    for mechanism, (body, refusal) in EXITS.items():
+        yield exit_case, (bench, mechanism, body, refusal)
 
 
 def main():

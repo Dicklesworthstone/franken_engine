@@ -420,7 +420,25 @@ impl ModulePolicyHook for RevokingPolicy {
 #[test]
 fn current_policy_is_rechecked_for_detached_calls_and_after_guest_coercion() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        for (deny_at, expected) in [(3, vec!["before"]), (4, vec!["before", "converted"])] {
+        // Linking and loading the module ask the policy as well. The refusals
+        // below come after as many calls as an import alone makes.
+        let loading = Arc::new(RevokingPolicy {
+            wasm_calls: AtomicUsize::new(0),
+            deny_at: usize::MAX,
+        });
+        run(
+            lane,
+            "import { add } from './math.wasm';\nconst detached = add;",
+            &add_binary(),
+            RuntimeConfig::default(),
+            loading.clone(),
+            true,
+        )
+        .0
+        .expect("the import alone is allowed");
+        let loads = loading.wasm_calls.load(Ordering::SeqCst);
+        for (call, expected) in [(1, vec!["before"]), (2, vec!["before", "converted"])] {
+            let deny_at = loads + call;
             let policy = Arc::new(RevokingPolicy {
                 wasm_calls: AtomicUsize::new(0),
                 deny_at,

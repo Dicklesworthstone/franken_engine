@@ -2287,6 +2287,8 @@ impl InterpreterCore {
     fn gc_mark_roots(&self, m: &mut GcMarker) {
         let InterpreterCore {
             failure_place: _,
+            // An id only, compared with a rooted exception; never reused.
+            refused_eval: _,
             // Configuration, providers and hooks hold no heap references.
             config: _,
             test262_async_completion: _,

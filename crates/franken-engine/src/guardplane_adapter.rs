@@ -1569,14 +1569,21 @@ impl InterpreterHook for GuardplaneAdapter {
         // name an ordinary IR3 function `Function` or `constructor`; its
         // spelling cannot confer the runtime code-generation identity, nor
         // the operator's permission for it.
-        let runtime_codegen = matches!(callee,
-            FunctionRef::Function { function_index: u32::MAX, name: Some(name) }
-                if name == "Function");
-        let allowed_codegen = runtime_codegen && self.allow_generated_code;
+        let runtime_codegen = match callee {
+            FunctionRef::Function {
+                function_index: u32::MAX,
+                name: Some(name),
+            } => Some(name.as_str()),
+            _ => None,
+        };
+        let allowed_codegen = runtime_codegen.is_some() && self.allow_generated_code;
         let witness_objects = self.capability_penalty_millionths(&operation) != 0;
         let mut neutral_instruction = allowed_codegen && !witness_objects;
         if self.hook_scope == GuardplaneHookScope::BudgetedAllocationAndCallTripwires {
-            let security_relevant = witness_objects || (runtime_codegen && !allowed_codegen);
+            // The engine itself refuses `eval` of a string with an error that
+            // the program can handle; only `Function` would compile the text.
+            let security_relevant =
+                witness_objects || (runtime_codegen == Some("Function") && !allowed_codegen);
             if !self.observe_tripwire(security_relevant, &self.tripwire_calls) {
                 return HookAction::Allow;
             }
@@ -2914,6 +2921,29 @@ mod tests {
         assert_ne!(
             sandbox.pre_call(&test_hook_context(1), &named_call("eval"), &[]),
             HookAction::Allow
+        );
+    }
+
+    /// The engine refuses `eval` of a string by itself, with an error the
+    /// program can handle. Only a sandboxed agent is also stopped for trying
+    /// (bd-9vouw.100).
+    #[test]
+    fn an_attempted_eval_stops_a_sandboxed_agent_only() {
+        let refused = FunctionRef::Function {
+            function_index: u32::MAX,
+            name: Some("eval".to_string()),
+        };
+        let run = budgeted_adapter();
+        for index in 1..=200 {
+            assert_eq!(
+                run.pre_call(&test_hook_context(index), &refused, &[]),
+                HookAction::Allow
+            );
+        }
+        let action = agent_sandbox_adapter().pre_call(&test_hook_context(1), &refused, &[]);
+        assert!(
+            hook_action_rank(&action) >= hook_action_rank(&HookAction::Suspend),
+            "{action:?}"
         );
     }
 

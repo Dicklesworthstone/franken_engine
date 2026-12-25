@@ -2859,3 +2859,67 @@ import('node:nope').catch((error) => console.log(error.code, error.message));
         ]
     );
 }
+
+/// depd, bluebird and terser name `eval`, or `require` in an ES module, on
+/// paths that an ordinary program never takes. Such a program runs as in Node,
+/// and the refusal comes with the call.
+#[test]
+fn code_that_never_runs_does_not_refuse_the_program_bd_9vouw_100() {
+    let dir = temp_dir("fe_run_unreached_eval");
+    let app = dir.join("app.js");
+    let report = dir.join("report.json");
+    let run = |source: &str, options: &[&str]| {
+        fs::write(&app, source).expect("app.js");
+        let mut args = vec!["run", "--input", utf8(&app), "--extension-id", "unreached"];
+        args.extend(options);
+        args.extend(["--out", utf8(&report)]);
+        frankenctl(&args)
+    };
+    let output = run(
+        r#"
+function wrap(fn, args) {
+  return eval('(function (' + args + ') { return fn.apply(this, arguments) })');
+}
+function toFastProperties(object) {
+  function Fake() {}
+  Fake.prototype = object;
+  return object;
+  eval(object);
+}
+console.log(typeof wrap, toFastProperties({ a: 1 }).a);
+try { wrap(() => 1, 'a'); } catch (error) {
+  console.log(error.name, error instanceof EvalError, error.message);
+}
+console.log(eval(5), eval(), eval({ b: 2 }).b);
+const kept = eval;
+try { kept('1'); } catch (error) { console.log(error.name); }
+"#,
+        &[],
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        console_messages(&report),
+        [
+            "function 1",
+            "EvalError true code generation from strings is not permitted: eval requires the \
+             runtime.eval effect",
+            "5 undefined 2",
+            "EvalError",
+        ]
+    );
+
+    let output = run(
+        "export function minify() { return require('acorn'); }\n\
+         console.log(typeof minify, typeof require);\n\
+         try { minify(); } catch (error) { console.log(error.name, error.message); }\n",
+        &["--goal", "module"],
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        console_messages(&report),
+        [
+            "function undefined",
+            "ReferenceError require is not defined",
+        ]
+    );
+}

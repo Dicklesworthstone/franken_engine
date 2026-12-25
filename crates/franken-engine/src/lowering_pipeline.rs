@@ -639,8 +639,10 @@ pub enum AmbientAuthorityGrant {
     /// checked when it does it (bd-8z81b). `process` is the object that
     /// `require('process')` returns: the program may keep it and look up any
     /// member, and each member asks for its own authority. Names of other
-    /// hosts, such as `Deno`, are not defined. A direct `eval` and a free
-    /// `require` stay refused here, because they would act, not only exist.
+    /// hosts, such as `Deno`, are not defined, nor is `require` in an ES
+    /// module. A direct `eval` is a call like any other of that function,
+    /// which throws an `EvalError` for a string. A free `require` stays
+    /// refused in a script, where it would act.
     CheckedAtUse,
 }
 
@@ -2025,6 +2027,9 @@ fn lower_ir0_to_ir1_on_current_stack(
     }
     if ambient_grant == AmbientAuthorityGrant::CheckedAtUse {
         binding_lookup.insert(CHECKED_AT_USE_SENTINEL.to_string(), 0);
+        if ir0.tree.goal == ParseGoal::Module {
+            binding_lookup.insert(ABSENT_REQUIRE_SENTINEL.to_string(), 0);
+        }
     }
     if ordinary_environment {
         binding_lookup.insert(ORDINARY_ENVIRONMENT_SENTINEL.to_string(), 0);
@@ -17760,7 +17765,7 @@ fn ambient_effect_in_unit(
             | "SharedWorker" | "importScripts" | "localStorage" | "sessionStorage" | "indexedDB",
         ) => true,
         // The loader is a parameter of a CommonJS file, not a global.
-        Some("require") => is_global_member,
+        Some("require") => is_global_member || binding_lookup.contains_key(ABSENT_REQUIRE_SENTINEL),
         _ => false,
     };
     (!is_inert || !binding_lookup.contains_key(CHECKED_AT_USE_SENTINEL)).then_some(effect)
@@ -17999,6 +18004,10 @@ const ORDINARY_ENVIRONMENT_SENTINEL: &str = "\0ambient_grant\0ordinary_environme
 /// Marks a unit under [`AmbientAuthorityGrant::CheckedAtUse`]. As a lexical
 /// marker of an internal name it reaches every nested body.
 const CHECKED_AT_USE_SENTINEL: &str = "\0lexical\0\0checked-at-use";
+/// Marks an ES module under that grant, where `require` is no more than a name
+/// that nothing defines. The calls the lowering resolves itself, such as
+/// `require('fs')`, never look at it.
+const ABSENT_REQUIRE_SENTINEL: &str = "\0lexical\0\0absent-require";
 
 /// The ambient-authority [`EffectSet`] lowering enforces for `scope_id`.
 ///
@@ -21958,7 +21967,11 @@ fn lower_expression_to_ir1_inner(
             }
             // A direct `eval(src)` keeps its ambient check: only a read of
             // `eval` as a value lowers to the inert function (bd-9vouw.191).
+            // Where names are checked when they are used, the call is one of
+            // that function: it compiles nothing, and code that never runs
+            // does not stop the program (bd-9vouw.100).
             if is_eval_value_read(callee, binding_lookup)
+                && !binding_lookup.contains_key(CHECKED_AT_USE_SENTINEL)
                 && let Err(caller_profile) =
                     check_ambient_authority_allowed(EffectKind::Eval, root_scope_id, binding_lookup)
             {
@@ -23198,6 +23211,7 @@ fn lower_expression_to_ir1_inner(
             if let Expression::Identifier(name) = callee.as_ref()
                 && name == "require"
                 && !has_source_lexical_binding(binding_lookup, name)
+                && !binding_lookup.contains_key(ABSENT_REQUIRE_SENTINEL)
             {
                 // Ambient-authority gate (bd-1lw7r.12): `require` is an ambient
                 // filesystem-authority surface (FsRead). It must be rejected at

@@ -13950,7 +13950,13 @@ fn format_orchestration_error(command: &str, input: &Path, error: &OrchestratorE
     if let Some(classification) = classify_run_error(error) {
         detail.push_str(format!("\nclassification: {classification}").as_str());
     }
-    if command == "agent-sandbox" && is_refused_environment_read(error) {
+    if was_denied(error, &frankenengine_engine::effect_set::EffectKind::Eval) {
+        detail.push_str(
+            "\nhint: the program called `eval` with a string, which this engine never compiles; \
+             the call throws an EvalError that the program can catch",
+        );
+    }
+    if command == "agent-sandbox" && was_denied(error, &RuntimeCapability::EnvRead) {
         detail.push_str(
             "\nhint: process.env needs a tool grant for `env_read`; the variables are those that \
              the manifest lists in `environment`",
@@ -13973,12 +13979,12 @@ fn format_orchestration_error(command: &str, input: &Path, error: &OrchestratorE
     detail
 }
 
-/// Whether the program was stopped at a variable of `process.env`.
-fn is_refused_environment_read(error: &OrchestratorError) -> bool {
+/// Whether the program was stopped for want of `capability`.
+fn was_denied(error: &OrchestratorError, denied: &impl std::fmt::Display) -> bool {
     matches!(
         error.primary_error(),
         OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
-            if *capability == RuntimeCapability::EnvRead.to_string()
+            if *capability == denied.to_string()
     )
 }
 

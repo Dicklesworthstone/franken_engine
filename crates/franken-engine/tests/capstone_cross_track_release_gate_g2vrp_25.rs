@@ -652,6 +652,10 @@ fn capstone_ac2_split_contract_and_franken_node_consumer_boundary() {
 enum ProbeExpect {
     Pass,
     DeniedByDesign,
+    /// The program catches the `EvalError` of a direct `eval` (bd-9vouw.100)
+    /// and prints this, as Node does with
+    /// `--disallow-code-generation-from-strings`.
+    EvalRefused(&'static str),
 }
 
 const PROBE_LEDGER: &[(&str, ProbeExpect)] = &[
@@ -680,7 +684,10 @@ const PROBE_LEDGER: &[(&str, ProbeExpect)] = &[
     ("23_number_format", ProbeExpect::Pass),
     ("24_date", ProbeExpect::Pass),
     ("25_getter_setter_proto", ProbeExpect::Pass),
-    ("26_error_types", ProbeExpect::DeniedByDesign),
+    (
+        "26_error_types",
+        ProbeExpect::EvalRefused("EvalError\nEvalError\nEvalError\nEvalError"),
+    ),
     ("27_weakmap_holes", ProbeExpect::Pass),
     ("28_sort_stability", ProbeExpect::Pass),
     ("29_promise_all_race", ProbeExpect::Pass),
@@ -952,7 +959,7 @@ fn capstone_ac3_dist_archive_offline_installer_and_shipped_61_probe_truth_gate()
                         .expect("run installed frankenctl probe");
 
                     match expect {
-                        ProbeExpect::Pass => {
+                        ProbeExpect::Pass | ProbeExpect::EvalRefused(_) => {
                             if !output.status.success() {
                                 failures.lock().expect("lock").push(format!(
                                     "{id}: expected PASS, failed: {}",
@@ -971,12 +978,16 @@ fn capstone_ac3_dist_archive_offline_installer_and_shipped_61_probe_truth_gate()
                                 .map(|e| e["message"].as_str().unwrap_or_default())
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            if text != *expected_node {
+                            let (expected, count) = match expect {
+                                ProbeExpect::EvalRefused(refused) => (refused, &denied_count),
+                                _ => (expected_node.as_str(), &passed_count),
+                            };
+                            if text != expected {
                                 failures.lock().expect("lock").push(format!(
-                                    "{id}: output mismatch expected={expected_node:?} got={text:?}"
+                                    "{id}: output mismatch expected={expected:?} got={text:?}"
                                 ));
                             } else {
-                                passed_count.fetch_add(1, Ordering::Relaxed);
+                                count.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         ProbeExpect::DeniedByDesign => {
@@ -1008,7 +1019,10 @@ fn capstone_ac3_dist_archive_offline_installer_and_shipped_61_probe_truth_gate()
         probes_passed, 58,
         "expected 58/61 exact Node-passing probes"
     );
-    assert_eq!(probes_denied, 3, "expected 3/61 DeniedByDesign probes");
+    assert_eq!(
+        probes_denied, 3,
+        "expected 3/61 probes refused by design: two before they run, one inside"
+    );
     assert_eq!(probes_passed + probes_denied, 61);
 
     // 5. Execute TypeScript, React compile + doctor, and offline replay round-trip

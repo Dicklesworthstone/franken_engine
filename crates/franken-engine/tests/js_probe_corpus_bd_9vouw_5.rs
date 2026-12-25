@@ -13,7 +13,10 @@
 //! - `KnownFailure` cases must still fail and name the bead that owns the fix.
 //!   When a fix lands the case starts passing, and this test fails until the
 //!   case is moved to `Pass` — so the ledger cannot silently go stale;
-//! - `DeniedByDesign` cases must be refused by the ambient-authority membrane.
+//! - `DeniedByDesign` cases must be refused by the ambient-authority membrane;
+//! - `EvalRefused` cases catch the `EvalError` that a direct `eval` of a string
+//!   throws (bd-9vouw.100). They must print exactly what Node prints for them
+//!   with `--disallow-code-generation-from-strings`.
 //!
 //! The one `OutOfScope` case (ES2022 private class fields, beyond the ES2020
 //! target) moved to `Pass` with bd-9vouw.64, and the category went with it.
@@ -35,6 +38,9 @@ enum Expect {
     /// Names the bead that owns the fix.
     KnownFailure(&'static str),
     DeniedByDesign,
+    /// What Node 22.24 and 24.24 print with
+    /// `--disallow-code-generation-from-strings`.
+    EvalRefused(&'static str),
 }
 
 /// Case id -> expectation. Every corpus case must appear exactly once.
@@ -57,7 +63,9 @@ enum Expect {
 /// (bd-9vouw.89), and 49 once a plain `.js` file ran as CommonJS
 /// (bd-9vouw.541, 2026-12-22), and 48 once `process` was the object of
 /// `require('process')` (bd-8z81b, 2026-12-23). `run` has no environment
-/// variables, so its Node output is that of a Node without any.
+/// variables, so its Node output is that of a Node without any. 26 moved from
+/// DeniedByDesign to EvalRefused with bd-9vouw.100 (2026-12-25): it catches
+/// what its `eval` throws, and does not match a Node that compiles strings.
 const LEDGER: &[(&str, Expect)] = &[
     ("01_closure", Expect::Pass),
     ("02_class_super", Expect::Pass),
@@ -84,7 +92,10 @@ const LEDGER: &[(&str, Expect)] = &[
     ("23_number_format", Expect::Pass),
     ("24_date", Expect::Pass),
     ("25_getter_setter_proto", Expect::Pass),
-    ("26_error_types", Expect::DeniedByDesign),
+    (
+        "26_error_types",
+        Expect::EvalRefused("EvalError\nEvalError\nEvalError\nEvalError"),
+    ),
     ("27_weakmap_holes", Expect::Pass),
     ("28_sort_stability", Expect::Pass),
     ("29_promise_all_race", Expect::Pass),
@@ -221,9 +232,13 @@ fn evaluate_observations(
             .expect("every corpus case must have an observation");
         let matches = matches!(observed, Observed::Output(text) if text == node_output);
         let denied = matches!(observed, Observed::Failed(stderr) if is_denied_stderr(stderr));
+        let eval_refused = matches!(
+            (observed, ledger.get(id.as_str())),
+            (Observed::Output(text), Some(Expect::EvalRefused(refused))) if text == refused
+        );
         let verdict = if matches {
             "PASS"
-        } else if denied {
+        } else if denied || eval_refused {
             "DENIED"
         } else {
             "FAIL"
@@ -267,6 +282,11 @@ fn evaluate_observations(
             Some(Expect::DeniedByDesign) if !denied => {
                 problems.push(format!(
                     "{id}: expected an ambient-authority refusal, {detail}"
+                ));
+            }
+            Some(Expect::EvalRefused(refused)) if !eval_refused => {
+                problems.push(format!(
+                    "{id}: expected the output {refused:?} of a refused eval, {detail}"
                 ));
             }
             _ => {}
@@ -341,6 +361,7 @@ fn negative_fault_injection_trips_two_way_ratchet_with_readable_diff() {
             Some(Expect::DeniedByDesign) => Observed::Failed(
                 "compile failed for probe: ambient authority violation on host global".to_string(),
             ),
+            Some(Expect::EvalRefused(refused)) => Observed::Output(refused.to_string()),
             Some(Expect::KnownFailure(_)) => {
                 Observed::Failed("compile failed for probe: unsupported with statement".to_string())
             }
@@ -373,6 +394,20 @@ fn negative_fault_injection_trips_two_way_ratchet_with_readable_diff() {
     let (wrap_problems, _, _) = evaluate_observations(&cases, &int_wrap, &ledger);
     assert_eq!(wrap_problems.len(), 1);
     assert!(wrap_problems[0].contains("41_int_overflow: expected Node output"));
+
+    // A refused eval may neither compile its text nor end the program.
+    for observed in [
+        Observed::Output("ReferenceError\nTypeError\nTypeError\nRangeError".to_string()),
+        Observed::Failed(
+            "run failed for probe: ambient authority violation: access to 'eval'".to_string(),
+        ),
+    ] {
+        let mut eval_changed = baseline.clone();
+        eval_changed.insert("26_error_types".to_string(), observed);
+        let (eval_problems, _, _) = evaluate_observations(&cases, &eval_changed, &ledger);
+        assert_eq!(eval_problems.len(), 1);
+        assert!(eval_problems[0].contains("26_error_types: expected the output"));
+    }
 
     // Fault 3: stale KnownFailure that now matches Node must trip the upward ratchet.
     let mut stale_ledger = ledger.clone();

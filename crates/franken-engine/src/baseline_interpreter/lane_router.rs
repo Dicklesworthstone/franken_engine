@@ -77,7 +77,12 @@ impl InterpreterCore {
     /// first frame of its `stack`, also when a promise carried it here.
     pub(super) fn failure_place(&self, error: &InterpreterError) -> Option<(String, Label)> {
         let mut shown = Label::Public;
-        let place = if matches!(error, InterpreterError::UncaughtException { .. }) {
+        let thrown = match error {
+            InterpreterError::UncaughtException { .. } => true,
+            InterpreterError::CapabilityDenied { .. } => self.ends_with_refused_eval(),
+            _ => false,
+        };
+        let place = if thrown {
             let Some(Value::Object(id)) = &self.pending_exception else {
                 return None;
             };

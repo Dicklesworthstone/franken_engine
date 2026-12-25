@@ -20886,6 +20886,9 @@ struct StateCaptureBatch {
 pub struct InterpreterCore {
     /// Where the last engine error left the program (bd-avsie).
     failure_place: Option<Box<FailurePlace>>,
+    /// The last EvalError with which the engine refused to compile a string
+    /// (bd-9vouw.100). If it ends the run, the run ends with that denial.
+    refused_eval: Option<ObjectId>,
     config: InterpreterConfig,
     test262_async_completion: Option<Test262AsyncCompletion>,
     conformance_eval: Option<ConformanceEvalToken>,

@@ -8,7 +8,7 @@
 //! uncommitted evidence chain for post-cell failures; the orchestrator now
 //! attaches a signed denial entry to capability-denial failures, which the
 //! CLI verifies against the run's identity before writing it out.
-//! Lowering-time rejections (e.g. a direct `eval`) happen before an execution
+//! Lowering-time rejections (e.g. a computed `require` in a script) happen before an execution
 //! cell exists, so there is no execution evidence to chain; they now write a
 //! rejection report naming the refused access, its required effect and span.
 //! No-claim: that rejection report is not a signed evidence entry.
@@ -132,7 +132,12 @@ fn denied_fetch_writes_a_failure_report_with_signed_denial_evidence() {
     assert_eq!(replay_json["divergence_count"], 0);
 }
 
-fn run(dir: &std::path::Path, name: &str, source: &str) -> (std::process::Output, PathBuf) {
+fn run(
+    dir: &std::path::Path,
+    name: &str,
+    source: &str,
+    options: &[&str],
+) -> (std::process::Output, PathBuf) {
     let input = dir.join(format!("{name}.js"));
     let report = dir.join(format!("{name}.report.json"));
     fs::write(&input, source).expect("program");
@@ -146,6 +151,7 @@ fn run(dir: &std::path::Path, name: &str, source: &str) -> (std::process::Output
             "--out",
             report.to_str().expect("utf8"),
         ])
+        .args(options)
         .output()
         .expect("frankenctl should execute");
     (output, report)
@@ -154,7 +160,12 @@ fn run(dir: &std::path::Path, name: &str, source: &str) -> (std::process::Output
 #[test]
 fn lowering_time_rejection_writes_a_rejection_report() {
     let dir = scratch_dir();
-    let (output, report) = run(&dir, "eval", "console.log(eval('1 + 1'));\n");
+    let (output, report) = run(
+        &dir,
+        "computed_require",
+        "const name = 'f' + 's'; console.log(require(name));\n",
+        &["--goal", "script"],
+    );
     assert_eq!(output.status.code(), Some(2), "the rejection fails the run");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("ambient authority violation"), "{stderr}");
@@ -177,8 +188,8 @@ fn lowering_time_rejection_writes_a_rejection_report() {
     assert_eq!(written["exit_code"], 2);
     let rejection = &written["rejection"];
     assert_eq!(rejection["kind"], "ambient_authority");
-    assert_eq!(rejection["accessor"], "eval");
-    assert_eq!(rejection["required_effect"], "runtime.eval");
+    assert_eq!(rejection["accessor"], "require");
+    assert_eq!(rejection["required_effect"], "fs.read");
     assert_eq!(rejection["span"]["start_line"], 1);
     let entries = written["evidence_chain_artifact"]["entries"]
         .as_array()
@@ -196,7 +207,7 @@ fn lowering_time_rejection_writes_a_rejection_report() {
 
     // A program that does not parse is refused for another reason, and its
     // signed record says so.
-    let (output, report) = run(&dir, "syntax", "let x = ;\n");
+    let (output, report) = run(&dir, "syntax", "let x = ;\n", &[]);
     assert_eq!(output.status.code(), Some(2));
     let written: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&report).expect("failure report written"))
@@ -211,6 +222,60 @@ fn lowering_time_rejection_writes_a_rejection_report() {
     );
 }
 
+/// A program that does not handle the refusal of its `eval` ends with a denial
+/// of that authority. An error that it throws itself is its own failure, also
+/// if it looks the same.
+#[test]
+fn an_unhandled_refusal_of_eval_is_a_denial_bd_9vouw_100() {
+    let dir = scratch_dir();
+    let rethrown =
+        "try { eval('1 + 1'); } catch (error) { console.log(error.name); throw error; }\n";
+    let later = "Promise.resolve('1 + 1').then(eval);\n";
+    for (name, source) in [
+        ("eval_direct", "console.log(eval('1 + 1'));\n"),
+        ("eval_rethrown", rethrown),
+        ("eval_later", later),
+    ] {
+        let (output, report) = run(&dir, name, source, &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("capability denied: runtime.eval"),
+            "{stderr}"
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).expect("failure report written"))
+                .expect("report json");
+        assert_eq!(written["outcome"], "capability_denied", "{name}");
+        let entry = &written["committed_evidence_chain"]["entries"][0];
+        assert_eq!(entry["decision_type"], "SecurityAction", "{name}");
+        assert_eq!(
+            entry["metadata"]["denied_capability"], "runtime.eval",
+            "{name}"
+        );
+        assert!(entry["signed_envelope"]["signature"].is_object(), "{name}");
+        let replay = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["replay", "run", "--mode", "strict", "--trace"])
+            .arg(&report)
+            .output()
+            .expect("strict replay should execute");
+        assert!(
+            replay.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+    }
+
+    let own = "let text; try { eval('1 + 1'); } catch (error) { text = error.message; }\n\
+               throw new EvalError(text);\n";
+    let (output, report) = run(&dir, "eval_own_error", own, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report).expect("failure report written"))
+            .expect("report json");
+    assert_eq!(written["outcome"], "execution_failed");
+}
+
 #[test]
 fn capability_denial_terminates_unrecoverably_even_inside_try_catch() {
     let dir = scratch_dir();
@@ -218,6 +283,7 @@ fn capability_denial_terminates_unrecoverably_even_inside_try_catch() {
         &dir,
         "try_catch_fetch",
         "try { fetch('http://198.51.100.7/ping'); console.log('escaped'); } catch (e) { console.log('caught'); }\n",
+        &[],
     );
     assert_eq!(
         output.status.code(),

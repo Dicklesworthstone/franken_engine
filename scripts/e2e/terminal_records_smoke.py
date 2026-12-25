@@ -40,14 +40,17 @@ from pathlib import Path
 REFUSED = "the program was refused before it ran"
 BRANCH = "const s = require('fs').readFileSync('key.txt', 'utf8'); if (s[0] === 'k') {} console.log('x');"
 
-# ending: (program, run options, exit, record type, action, outcome, reason it has no replay)
+# ending: (program, run options, exit, record type, action, outcome, reason it has no replay[, denied capability])
 ENDINGS = {
     "normal": ("40 + 2;", [], 0, "SecurityAction", "allow", None, None),
     "guest throw": ("throw new Error('x');", [], 2, "GuestFailure", "stop", "execution_failed", None),
     "guest type error": ("null.x;", [], 2, "GuestFailure", "stop", "execution_failed", None),
     "does not parse": ("let x = ;", [], 2, "ProgramRejected", "refuse", "rejected_before_run", REFUSED),
     "ambient authority": (
-        "eval('1 + 1');", [], 2, "ProgramRejected", "refuse", "rejected_at_lowering", REFUSED,
+        "require('f' + 's');", ["--goal", "script"], 2, "ProgramRejected", "refuse", "rejected_at_lowering", REFUSED,
+    ),
+    "unhandled refusal of eval": (
+        "eval('1 + 1');", [], 2, "SecurityAction", "terminate", "capability_denied", None, "runtime.eval",
     ),
     "instruction limit": (
         "let n = 0; while (true) { n++; }", ["--instruction-budget", "2000"],
@@ -380,7 +383,8 @@ def main():
             {
                 "ending": "count of containments",
                 "containments": [row["ending"] for row in stops],
-                "ok": len(stops) == 1 + len(SANDBOX_ENDINGS),
+                "ok": [row["ending"] for row in stops]
+                == ["unhandled refusal of eval", "guardplane stop", *SANDBOX_ENDINGS],
             }
         )
 

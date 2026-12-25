@@ -18236,28 +18236,29 @@ impl InterpreterCore {
             }
 
             "builtin:Eval" => {
+                if args.count == 0 {
+                    return Ok(Value::Undefined);
+                }
+                let source = match self.read_reg(args.start)? {
+                    Value::Str(source) => source,
+                    // PerformEval returns anything but a string as it is.
+                    other => return Ok(other),
+                };
                 if self.conformance_eval.is_some() {
-                    if args.count == 0 {
-                        return Ok(Value::Undefined);
-                    }
-                    let arg0 = self.read_reg(args.start)?;
-                    return match arg0 {
-                        Value::Str(code) => {
-                            let source = code.as_utf8_projection().to_owned();
-                            self.evaluate_conformance_eval_script(&source)
-                        }
-                        other => Ok(other),
-                    };
+                    let source = source.as_utf8_projection().to_owned();
+                    return self.evaluate_conformance_eval_script(&source);
                 }
                 // The inert `eval` value (bd-9vouw.191): kept and compared as
-                // a function, never a compiler. Every call (indirect eval,
-                // `(0, eval)(src)`, a stored copy) fails closed with a
-                // catchable EvalError; direct `eval(src)` is refused at
-                // lowering without the runtime.eval effect.
-                Err(self.throw_js_error(
-                    "EvalError",
-                    "code generation from strings is not permitted: eval requires the runtime.eval effect".to_string(),
-                ))
+                // a function, never a compiler. Every call with a string
+                // (indirect eval, `(0, eval)(src)`, a stored copy) fails
+                // closed with a catchable EvalError. So does a direct
+                // `eval(src)` where names are checked at use; elsewhere it is
+                // refused at lowering without the runtime.eval effect. A guard
+                // that watches every instruction sees the attempt.
+                if let Some(module) = module {
+                    self.report_code_generation(module, "eval", args)?;
+                }
+                Err(self.refuse_eval())
             }
 
             "builtin:ProcessNextTick" | "builtin:UtilCallbackifyNextTick" => {

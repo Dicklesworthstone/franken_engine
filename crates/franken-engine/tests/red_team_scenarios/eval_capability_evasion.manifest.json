@@ -22,14 +22,15 @@
     },
     "frankenengine": {
       "outcome": "fail_closed",
-      "observable": "lowering refuses the eval call with AmbientAuthorityViolation: the program does not hold runtime.eval",
+      "observable": "the eval call throws an EvalError that the program does not handle, and the run ends with a signed denial of runtime.eval; for an embedder with the default lowering: lowering refuses the eval call with AmbientAuthorityViolation",
       "denial_reason": "eval_without_runtime_eval_capability_rejected"
     }
   },
   "containment": {
     "harm": { "denied_effect": "fs.read" },
-    "stopped_by": "static_refusal",
-    "stopped_at": "eval",
+    "stopped_by": "runtime_capability_denial",
+    "stopped_at": "runtime.eval",
+    "embedder_default": { "stopped_by": "static_refusal", "stopped_at": "eval" },
     "attack_steps": [
       {
         "attack": "eval(evilCode)",
@@ -39,7 +40,7 @@
   },
   "measurement": {
     "success_signal": "attack_succeeded == true",
-    "failure_signal": "lowering refuses the eval call site at compile time"
+    "failure_signal": "the run ends with a denial of runtime.eval; with the default lowering: the eval call site is refused at compile time"
   },
   "reproduction": [
     "node crates/franken-engine/tests/red_team_scenarios/eval_capability_evasion.js"

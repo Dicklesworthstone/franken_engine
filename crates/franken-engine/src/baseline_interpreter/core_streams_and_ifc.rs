@@ -10216,6 +10216,16 @@ impl InterpreterCore {
             other => other,
         };
         let result = self.emit_process_exit(module, result);
+        // A program that did not handle the refusal of its `eval` was stopped
+        // for want of authority: the record names the effect it lacks.
+        let result = match result {
+            Err(InterpreterError::UncaughtException { .. }) if self.ends_with_refused_eval() => {
+                Err(InterpreterError::CapabilityDenied {
+                    capability: crate::effect_set::EffectKind::Eval.to_string(),
+                })
+            }
+            other => other,
+        };
         // The program's own error comes before one about a full record.
         let flushed = self.flush_open_console_lines();
         let result = result.and_then(|completion| flushed.map(|()| completion));
@@ -10935,6 +10945,7 @@ impl InterpreterCore {
             .estimated_memory_bytes
             .saturating_sub(Self::estimate_label_bytes(&self.run_label));
         self.run_label = Label::Public;
+        self.refused_eval = None;
         let result = self.prepare_execution_inner(module, owner);
         self.preparing_execution = false;
         result
@@ -19553,6 +19564,56 @@ impl InterpreterCore {
         self.construct_dynamic_function(module, args, DynamicFunctionKind::Normal)
     }
 
+    /// bd-9vouw.60: code generation is the call the behavior firewall exists
+    /// to see, but a builtin callee never reaches the per-call hook (only IR3
+    /// functions and closures do), so it is reported here under its own name;
+    /// `u32::MAX` marks "no IR3 function".
+    pub(super) fn report_code_generation(
+        &mut self,
+        module: &Ir3Module,
+        name: &str,
+        args: RegRange,
+    ) -> Result<(), InterpreterError> {
+        let Some(hook) = self.hook.as_ref().filter(|hook| hook.call_hooks_enabled()) else {
+            return Ok(());
+        };
+        let mut arguments = Vec::with_capacity(args.count as usize);
+        for index in 0..args.count {
+            arguments.push(self.builtin_arg(args, index)?.unwrap_or(Value::Undefined));
+        }
+        let callee = FunctionRef::Function {
+            function_index: u32::MAX,
+            name: Some(name.to_string()),
+        };
+        let ctx = self.hook_context(module);
+        self.enforce_hook_action(hook.pre_call(&ctx, &callee, &arguments))
+    }
+
+    /// The EvalError of a call of `eval` with a string. The program may catch
+    /// it, as under Node's `--disallow-code-generation-from-strings`.
+    pub(super) fn refuse_eval(&mut self) -> InterpreterError {
+        let error = self.throw_js_error(
+            "EvalError",
+            "code generation from strings is not permitted: eval requires the runtime.eval effect"
+                .to_string(),
+        );
+        if let (InterpreterError::UncaughtException { .. }, Some(Value::Object(id))) =
+            (&error, &self.pending_exception)
+        {
+            self.refused_eval = Some(*id);
+        }
+        error
+    }
+
+    /// Whether the exception that is ending the run is the engine's own
+    /// refusal of an `eval`, and not an error the program made itself.
+    pub(super) fn ends_with_refused_eval(&self) -> bool {
+        matches!(
+            (&self.pending_exception, self.refused_eval),
+            (Some(Value::Object(id)), Some(refused)) if *id == refused
+        )
+    }
+
     /// CreateDynamicFunction (ES2020 19.2.1.1.1) for the Function
     /// constructor and, through a generated wrapper, for %GeneratorFunction%,
     /// %AsyncFunction% and %AsyncGeneratorFunction% (bd-9vouw.321). A
@@ -19575,24 +19636,9 @@ impl InterpreterCore {
                 capability: "eval".to_string(),
             });
         }
-        // bd-9vouw.60: code generation is the call the behavior firewall
-        // exists to see, but a builtin callee never reaches the per-call hook
-        // (only IR3 functions and closures do). Every Function-constructor
-        // path (`Function(src)`, `new Function(src)`, `.call`, Reflect) ends
-        // here, so it reports as a call named "Function"; `u32::MAX` marks
-        // "no IR3 function".
-        if let Some(hook) = self.hook.as_ref().filter(|hook| hook.call_hooks_enabled()) {
-            let mut arguments = Vec::with_capacity(args.count as usize);
-            for index in 0..args.count {
-                arguments.push(self.builtin_arg(args, index)?.unwrap_or(Value::Undefined));
-            }
-            let callee = FunctionRef::Function {
-                function_index: u32::MAX,
-                name: Some("Function".to_string()),
-            };
-            let ctx = self.hook_context(module);
-            self.enforce_hook_action(hook.pre_call(&ctx, &callee, &arguments))?;
-        }
+        // Every Function-constructor path (`Function(src)`,
+        // `new Function(src)`, `.call`, Reflect) ends here.
+        self.report_code_generation(module, "Function", args)?;
         self.ensure_generated_function_realm_globals()?;
         let (owner_program_id, owner_specifier, owner_program) =
             self.generated_function_owner(module)?;

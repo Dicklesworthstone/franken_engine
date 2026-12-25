@@ -320,12 +320,28 @@ fn dates_in_other_time_zones_match_node() {
     assert_eq!(engine.lines().count(), node.lines().count());
 }
 
+/// `style: 'unit'` in English: every permitted unit, ranges and errors.
+#[test]
+fn numbers_with_units_match_node() {
+    let node = include_str!("fixtures/intl/units.node.txt");
+    let engine = console_output(include_str!("fixtures/intl/units.js")).expect("program");
+    let different: Vec<_> = node
+        .lines()
+        .zip(engine.lines())
+        .filter(|(node, engine)| node != engine)
+        .collect();
+    assert!(different.is_empty(), "{different:#?}");
+    assert_eq!(engine.lines().count(), node.lines().count());
+}
+
 /// Locale negotiation does not make unsupported formatting options usable.
 /// The bounded providers must still refuse patterns and zone names they lack.
 #[test]
 fn unsupported_formatting_options_are_refused() {
     for source in [
         "new Intl.NumberFormat('en', { notation: 'compact' });",
+        "new Intl.NumberFormat('en-GB', { style: 'unit', unit: 'meter' });",
+        "new Intl.NumberFormat('de', { style: 'unit', unit: 'meter' });",
         "new Intl.DateTimeFormat('de', { month: 'long' });",
         "new Intl.DateTimeFormat('de', { timeZoneName: 'short' });",
         "new Intl.DateTimeFormat('en', { timeZoneName: 'shortGeneric' });",

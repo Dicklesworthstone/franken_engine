@@ -3,7 +3,8 @@
 //! The engine has no ICU. It formats the locales whose number symbols it
 //! knows (English, Japanese, Chinese and Korean: `1,234.5`; German:
 //! `1.234,5`) in decimal style, and percent and a few currencies in the
-//! English-like locales, with the fraction-digit and grouping options.
+//! English-like locales, with the fraction-digit and grouping options, and
+//! units in English.
 //! Everything else is a typed refusal, never a silently different string.
 //! Rounding uses decimal digits, including exact BigInts, with the nine
 //! ECMA-402 rounding modes and permitted rounding increments. The default
@@ -53,6 +54,146 @@ pub(super) enum NumberLocaleStyle {
     Percent,
     /// ISO 4217 code, upper case.
     Currency(String),
+    Unit(Unit),
+}
+
+/// `unitDisplay` (ECMA-402 15.1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum UnitDisplay {
+    #[default]
+    Short,
+    Narrow,
+    Long,
+}
+
+impl UnitDisplay {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "short" => Self::Short,
+            "narrow" => Self::Narrow,
+            "long" => Self::Long,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Short => "short",
+            Self::Narrow => "narrow",
+            Self::Long => "long",
+        }
+    }
+}
+
+/// A unit that ECMA-402 permits, alone or per another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Unit {
+    unit: &'static [&'static str; 8],
+    per: Option<&'static [&'static str; 8]>,
+    display: UnitDisplay,
+}
+
+/// The permitted units with their English names, from Node 26 (ICU 78):
+/// identifier; long, singular and plural; short, singular and plural, with
+/// the space before them if there is one; narrow; short and narrow after
+/// "per".
+#[rustfmt::skip]
+static UNITS: [[&str; 8]; 45] = [
+    ["acre", "acre", "acres", " ac", " ac", "ac", "ac", "ac"],
+    ["bit", "bit", "bits", " bit", " bit", "bit", "bit", "bit"],
+    ["byte", "byte", "bytes", " byte", " byte", "B", "byte", "B"],
+    ["celsius", "degree Celsius", "degrees Celsius", "°C", "°C", "°C", "°C", "°C"],
+    ["centimeter", "centimeter", "centimeters", " cm", " cm", "cm", "cm", "cm"],
+    ["day", "day", "days", " day", " days", "d", "d", "d"],
+    ["degree", "degree", "degrees", " deg", " deg", "°", "deg", "°"],
+    ["fahrenheit", "degree Fahrenheit", "degrees Fahrenheit", "°F", "°F", "°", "°F", "°"],
+    ["fluid-ounce", "fluid ounce", "fluid ounces", " fl oz", " fl oz", "fl oz", "fl oz", "fl oz"],
+    ["foot", "foot", "feet", " ft", " ft", "′", "ft", "ft"],
+    ["gallon", "gallon", "gallons", " gal", " gal", "gal", "gal US", "gal"],
+    ["gigabit", "gigabit", "gigabits", " Gb", " Gb", "Gb", "Gb", "Gb"],
+    ["gigabyte", "gigabyte", "gigabytes", " GB", " GB", "GB", "GB", "GB"],
+    ["gram", "gram", "grams", " g", " g", "g", "g", "g"],
+    ["hectare", "hectare", "hectares", " ha", " ha", "ha", "ha", "ha"],
+    ["hour", "hour", "hours", " hr", " hr", "h", "h", "h"],
+    ["inch", "inch", "inches", " in", " in", "″", "in", "in"],
+    ["kilobit", "kilobit", "kilobits", " kb", " kb", "kb", "kb", "kb"],
+    ["kilobyte", "kilobyte", "kilobytes", " kB", " kB", "kB", "kB", "kB"],
+    ["kilogram", "kilogram", "kilograms", " kg", " kg", "kg", "kg", "kg"],
+    ["kilometer", "kilometer", "kilometers", " km", " km", "km", "km", "km"],
+    ["liter", "liter", "liters", " L", " L", "L", "L", "L"],
+    ["megabit", "megabit", "megabits", " Mb", " Mb", "Mb", "Mb", "Mb"],
+    ["megabyte", "megabyte", "megabytes", " MB", " MB", "MB", "MB", "MB"],
+    ["meter", "meter", "meters", " m", " m", "m", "m", "m"],
+    ["microsecond", "microsecond", "microseconds", " μs", " μs", "μs", "μs", "μs"],
+    ["mile", "mile", "miles", " mi", " mi", "mi", "mi", "mi"],
+    ["mile-scandinavian", "mile-scandinavian", "miles-scandinavian", " smi", " smi", "smi", "smi", "smi"],
+    ["milliliter", "milliliter", "milliliters", " mL", " mL", "mL", "mL", "mL"],
+    ["millimeter", "millimeter", "millimeters", " mm", " mm", "mm", "mm", "mm"],
+    ["millisecond", "millisecond", "milliseconds", " ms", " ms", "ms", "ms", "ms"],
+    ["minute", "minute", "minutes", " min", " min", "m", "min", "min"],
+    ["month", "month", "months", " mth", " mths", "m", "m", "m"],
+    ["nanosecond", "nanosecond", "nanoseconds", " ns", " ns", "ns", "ns", "ns"],
+    ["ounce", "ounce", "ounces", " oz", " oz", "oz", "oz", "oz"],
+    ["percent", "percent", "percent", "%", "%", "%", "%", "%"],
+    ["petabyte", "petabyte", "petabytes", " PB", " PB", "PB", "PB", "PB"],
+    ["pound", "pound", "pounds", " lb", " lb", "#", "lb", "lb"],
+    ["second", "second", "seconds", " sec", " sec", "s", "s", "s"],
+    ["stone", "stone", "stones", " st", " st", "st", "st", "st"],
+    ["terabit", "terabit", "terabits", " Tb", " Tb", "Tb", "Tb", "Tb"],
+    ["terabyte", "terabyte", "terabytes", " TB", " TB", "TB", "TB", "TB"],
+    ["week", "week", "weeks", " wk", " wks", "w", "w", "w"],
+    ["yard", "yard", "yards", " yd", " yd", "yd", "yd", "yd"],
+    ["year", "year", "years", " yr", " yrs", "y", "y", "y"],
+];
+
+impl Unit {
+    pub(super) fn from_identifier(identifier: &str, display: UnitDisplay) -> Option<Self> {
+        let find = |name: &str| UNITS.iter().find(|unit| unit[0] == name);
+        let (unit, per) = match (find(identifier), identifier.split_once("-per-")) {
+            (Some(unit), _) => (unit, None),
+            (None, Some((unit, per))) => (find(unit)?, Some(find(per)?)),
+            (None, None) => return None,
+        };
+        Some(Self { unit, per, display })
+    }
+
+    pub(super) fn identifier(self) -> String {
+        match self.per {
+            Some(per) => format!("{}-per-{}", self.unit[0], per[0]),
+            None => self.unit[0].to_string(),
+        }
+    }
+
+    pub(super) fn display(self) -> UnitDisplay {
+        self.display
+    }
+
+    pub(super) fn shown(self, display: UnitDisplay) -> Self {
+        Self { display, ..self }
+    }
+
+    /// What follows the number, with the space between them.
+    fn text(self, singular: bool) -> String {
+        let [name, long_one, long, short_one, short, narrow, ..] = *self.unit;
+        let per = self.per.map(|per| (per[0], per[1], per[6], per[7]));
+        let long = if singular { long_one } else { long };
+        let short = if singular { short_one } else { short };
+        match (self.display, per) {
+            (UnitDisplay::Long, None) => format!(" {long}"),
+            (UnitDisplay::Long, Some((_, per, ..))) => format!(" {long} per {per}"),
+            (UnitDisplay::Short, None) => short.to_string(),
+            (UnitDisplay::Narrow, None) => narrow.to_string(),
+            // ICU has names of their own for these two, and says nothing of
+            // what a percentage is per.
+            (UnitDisplay::Short, Some(("hour", ..))) if name == "mile" => " mph".to_string(),
+            (UnitDisplay::Narrow, Some(("hour", ..))) if name == "mile" => "mph".to_string(),
+            (UnitDisplay::Short, Some(("gallon", ..))) if name == "mile" => " mpg".to_string(),
+            (UnitDisplay::Narrow, Some(("gallon", ..))) if name == "mile" => "mpg".to_string(),
+            (_, Some(_)) if name == "percent" => "%".to_string(),
+            (UnitDisplay::Short, Some((.., per, _))) => format!("{short}/{per}"),
+            (UnitDisplay::Narrow, Some((.., per))) => format!("{narrow}/{per}"),
+        }
+    }
 }
 
 /// When a sign is written (`signDisplay`, ECMA-402 15.5.11); "zero" is the
@@ -466,6 +607,16 @@ fn layout_and_digits(
     };
     let (prefix, suffix, default_min, default_max) = match &options.style {
         NumberLocaleStyle::Decimal => ("", "", 0, 3),
+        // The names are those of en. Other regions spell them differently.
+        NumberLocaleStyle::Unit(_)
+            if !matches!(symbols.currencies, Some(CurrencySymbols::UnitedStates)) =>
+        {
+            return Err(NumberLocaleError::Unsupported(format!(
+                "unit names for locale {:?} (known: en, en-US, en-PH)",
+                locale.unwrap_or("en-US")
+            )));
+        }
+        NumberLocaleStyle::Unit(_) => ("", "", 0, 3),
         NumberLocaleStyle::Percent if !symbols.english_layout => {
             return Err(unsupported_style());
         }
@@ -543,9 +694,16 @@ pub(super) fn format_number_locale<'a>(
     options: &NumberLocaleOptions,
 ) -> Result<String, NumberLocaleError> {
     let formatted = format_number(value.into(), locale, options)?;
+    let singular = formatted.is_one();
     Ok(format!(
-        "{}{}{}{}",
-        formatted.sign, formatted.prefix, formatted.body, formatted.suffix
+        "{}{}{}{}{}",
+        formatted.sign,
+        formatted.prefix,
+        formatted.body,
+        formatted.suffix,
+        formatted
+            .unit
+            .map_or_else(String::new, |unit| unit.text(singular)),
     ))
 }
 
@@ -561,8 +719,17 @@ pub(super) fn format_number_locale_parts<'a>(
     Ok(number_parts(format_number(value.into(), locale, options)?))
 }
 
+fn unit_parts(text: &str) -> impl Iterator<Item = (&'static str, String)> {
+    let name = text.trim_start_matches(' ');
+    (name.len() < text.len())
+        .then(|| ("literal", " ".to_string()))
+        .into_iter()
+        .chain([("unit", name.to_string())])
+}
+
 fn number_parts(formatted: FormattedNumber) -> Vec<(&'static str, String)> {
     let mut parts = Vec::new();
+    let unit = formatted.unit.map(|unit| unit.text(formatted.is_one()));
     if !formatted.sign.is_empty() {
         let kind = if formatted.sign == "-" {
             "minusSign"
@@ -597,6 +764,7 @@ fn number_parts(formatted: FormattedNumber) -> Vec<(&'static str, String)> {
     if !formatted.suffix.is_empty() {
         parts.push(("percentSign", formatted.suffix.to_string()));
     }
+    parts.extend(unit.iter().flat_map(|text| unit_parts(text)));
     parts
 }
 
@@ -610,8 +778,8 @@ pub(super) fn format_range_parts(
     locale: &str,
     options: &NumberLocaleOptions,
 ) -> Result<Vec<RangePart>, NumberLocaleError> {
-    let first = format_number(start, Some(locale), options)?;
-    let last = format_number(end, Some(locale), options)?;
+    let mut first = format_number(start, Some(locale), options)?;
+    let mut last = format_number(end, Some(locale), options)?;
     // CLDR 46 range and approximation symbols (Node 22.13.1, ICU 76.1).
     let (separator, approximate) = match locale.split('-').next() {
         Some("de") => ("–", "≈"),
@@ -638,6 +806,9 @@ pub(super) fn format_range_parts(
         return Ok(result);
     }
 
+    // The two numbers share a unit. In English a range is never singular.
+    last.unit = None;
+    let shared_unit = first.unit.take().map(|unit| unit.text(false));
     // A multi-character unit modifier (e.g. US$ or -$) is shared if
     // both endpoints have it. A single currency or percent sign repeats.
     let unit = !first.prefix.is_empty() || !first.suffix.is_empty();
@@ -674,6 +845,9 @@ pub(super) fn format_range_parts(
     if let Some((kind, text)) = suffix {
         result.push((kind, text, "shared"));
     }
+    if let Some(text) = &shared_unit {
+        result.extend(unit_parts(text).map(|(kind, text)| (kind, text, "shared")));
+    }
     Ok(result)
 }
 
@@ -687,6 +861,14 @@ struct FormattedNumber {
     group: char,
     decimal: char,
     special: Option<&'static str>,
+    unit: Option<Unit>,
+}
+
+impl FormattedNumber {
+    /// Whether the digits shown are those of one. `1.0` is a plural.
+    fn is_one(&self) -> bool {
+        self.body.trim_start_matches('0') == "1"
+    }
 }
 
 fn format_number(
@@ -802,6 +984,10 @@ fn format_number(
         group: symbols.group,
         decimal: symbols.decimal,
         special,
+        unit: match options.style {
+            NumberLocaleStyle::Unit(unit) => Some(unit),
+            _ => None,
+        },
     })
 }
 

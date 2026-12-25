@@ -1689,16 +1689,35 @@ impl InterpreterCore {
                 return Err(Self::intl_refusal(SERVICE, format!("option {key}")));
             }
         }
-        if !matches!(self.intl_option(module, options, "unit")?, Value::Undefined) {
-            return Err(Self::intl_refusal(SERVICE, "option unit".to_string()));
-        }
-        self.intl_string_option(
-            module,
-            options,
-            "unitDisplay",
-            &["short", "narrow", "long"],
-            SERVICE,
-        )?;
+        let unit = match self.intl_option(module, options, "unit")? {
+            Value::Undefined => None,
+            other => Some(self.intl_to_string(module, other)?),
+        };
+        let invalid_unit =
+            |unit: &str| format!("Invalid unit argument for Intl.{SERVICE}() '{unit}'");
+        let unit = match &unit {
+            None if style == "unit" => {
+                return Err(InterpreterError::type_error(invalid_unit("")));
+            }
+            None => None,
+            Some(name) => Some(
+                number_locale::Unit::from_identifier(name, Default::default()).ok_or_else(
+                    || InterpreterError::RangeError {
+                        message: invalid_unit(name),
+                    },
+                )?,
+            ),
+        };
+        let unit_display = self
+            .intl_string_option(
+                module,
+                options,
+                "unitDisplay",
+                &["short", "narrow", "long"],
+                SERVICE,
+            )?
+            .and_then(|name| number_locale::UnitDisplay::from_name(&name))
+            .unwrap_or_default();
         let locale_style = match style.as_str() {
             "decimal" => number_locale::NumberLocaleStyle::Decimal,
             "percent" => number_locale::NumberLocaleStyle::Percent,
@@ -1711,7 +1730,10 @@ impl InterpreterCore {
                     });
                 }
             },
-            _ => return Err(Self::intl_refusal(SERVICE, "style \"unit\"".to_string())),
+            _ => match unit {
+                Some(unit) => number_locale::NumberLocaleStyle::Unit(unit.shown(unit_display)),
+                None => return Err(InterpreterError::type_error(invalid_unit(""))),
+            },
         };
         if self
             .intl_string_option(
@@ -1789,6 +1811,10 @@ impl InterpreterCore {
             resolved.push(("currency", Value::str(code.clone())));
             resolved.push(("currencyDisplay", Value::str("symbol")));
             resolved.push(("currencySign", Value::str("standard")));
+        }
+        if let number_locale::NumberLocaleStyle::Unit(unit) = &parsed.style {
+            resolved.push(("unit", Value::str(unit.identifier())));
+            resolved.push(("unitDisplay", Value::str(unit.display().name())));
         }
         resolved.push((
             "minimumIntegerDigits",
@@ -3335,6 +3361,14 @@ fn intl_number_options_from_lookup(
     let style = match string("style").as_str() {
         "percent" => number_locale::NumberLocaleStyle::Percent,
         "currency" => number_locale::NumberLocaleStyle::Currency(string("currency")),
+        "unit" => number_locale::Unit::from_identifier(
+            &string("unit"),
+            number_locale::UnitDisplay::from_name(&string("unitDisplay")).unwrap_or_default(),
+        )
+        .map_or(
+            number_locale::NumberLocaleStyle::Decimal,
+            number_locale::NumberLocaleStyle::Unit,
+        ),
         _ => number_locale::NumberLocaleStyle::Decimal,
     };
     let digits = |key: &str| match lookup(key) {

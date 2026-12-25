@@ -1,0 +1,83 @@
+acre 1 acre/2 acres 1 ac/2 ac 1ac/2ac | 1 acre per hour/2 acres per hour 1 ac/h/2 ac/h 1ac/h/2ac/h | 1 megabyte per acre/2 megabytes per acre 1 MB/ac/2 MB/ac 1MB/ac/2MB/ac
+bit 1 bit/2 bits 1 bit/2 bit 1bit/2bit | 1 bit per hour/2 bits per hour 1 bit/h/2 bit/h 1bit/h/2bit/h | 1 megabyte per bit/2 megabytes per bit 1 MB/bit/2 MB/bit 1MB/bit/2MB/bit
+byte 1 byte/2 bytes 1 byte/2 byte 1B/2B | 1 byte per hour/2 bytes per hour 1 byte/h/2 byte/h 1B/h/2B/h | 1 megabyte per byte/2 megabytes per byte 1 MB/byte/2 MB/byte 1MB/B/2MB/B
+celsius 1 degree Celsius/2 degrees Celsius 1°C/2°C 1°C/2°C | 1 degree Celsius per hour/2 degrees Celsius per hour 1°C/h/2°C/h 1°C/h/2°C/h | 1 megabyte per degree Celsius/2 megabytes per degree Celsius 1 MB/°C/2 MB/°C 1MB/°C/2MB/°C
+centimeter 1 centimeter/2 centimeters 1 cm/2 cm 1cm/2cm | 1 centimeter per hour/2 centimeters per hour 1 cm/h/2 cm/h 1cm/h/2cm/h | 1 megabyte per centimeter/2 megabytes per centimeter 1 MB/cm/2 MB/cm 1MB/cm/2MB/cm
+day 1 day/2 days 1 day/2 days 1d/2d | 1 day per hour/2 days per hour 1 day/h/2 days/h 1d/h/2d/h | 1 megabyte per day/2 megabytes per day 1 MB/d/2 MB/d 1MB/d/2MB/d
+degree 1 degree/2 degrees 1 deg/2 deg 1°/2° | 1 degree per hour/2 degrees per hour 1 deg/h/2 deg/h 1°/h/2°/h | 1 megabyte per degree/2 megabytes per degree 1 MB/deg/2 MB/deg 1MB/°/2MB/°
+fahrenheit 1 degree Fahrenheit/2 degrees Fahrenheit 1°F/2°F 1°/2° | 1 degree Fahrenheit per hour/2 degrees Fahrenheit per hour 1°F/h/2°F/h 1°/h/2°/h | 1 megabyte per degree Fahrenheit/2 megabytes per degree Fahrenheit 1 MB/°F/2 MB/°F 1MB/°/2MB/°
+fluid-ounce 1 fluid ounce/2 fluid ounces 1 fl oz/2 fl oz 1fl oz/2fl oz | 1 fluid ounce per hour/2 fluid ounces per hour 1 fl oz/h/2 fl oz/h 1fl oz/h/2fl oz/h | 1 megabyte per fluid ounce/2 megabytes per fluid ounce 1 MB/fl oz/2 MB/fl oz 1MB/fl oz/2MB/fl oz
+foot 1 foot/2 feet 1 ft/2 ft 1′/2′ | 1 foot per hour/2 feet per hour 1 ft/h/2 ft/h 1′/h/2′/h | 1 megabyte per foot/2 megabytes per foot 1 MB/ft/2 MB/ft 1MB/ft/2MB/ft
+gallon 1 gallon/2 gallons 1 gal/2 gal 1gal/2gal | 1 gallon per hour/2 gallons per hour 1 gal/h/2 gal/h 1gal/h/2gal/h | 1 megabyte per gallon/2 megabytes per gallon 1 MB/gal US/2 MB/gal US 1MB/gal/2MB/gal
+gigabit 1 gigabit/2 gigabits 1 Gb/2 Gb 1Gb/2Gb | 1 gigabit per hour/2 gigabits per hour 1 Gb/h/2 Gb/h 1Gb/h/2Gb/h | 1 megabyte per gigabit/2 megabytes per gigabit 1 MB/Gb/2 MB/Gb 1MB/Gb/2MB/Gb
+gigabyte 1 gigabyte/2 gigabytes 1 GB/2 GB 1GB/2GB | 1 gigabyte per hour/2 gigabytes per hour 1 GB/h/2 GB/h 1GB/h/2GB/h | 1 megabyte per gigabyte/2 megabytes per gigabyte 1 MB/GB/2 MB/GB 1MB/GB/2MB/GB
+gram 1 gram/2 grams 1 g/2 g 1g/2g | 1 gram per hour/2 grams per hour 1 g/h/2 g/h 1g/h/2g/h | 1 megabyte per gram/2 megabytes per gram 1 MB/g/2 MB/g 1MB/g/2MB/g
+hectare 1 hectare/2 hectares 1 ha/2 ha 1ha/2ha | 1 hectare per hour/2 hectares per hour 1 ha/h/2 ha/h 1ha/h/2ha/h | 1 megabyte per hectare/2 megabytes per hectare 1 MB/ha/2 MB/ha 1MB/ha/2MB/ha
+hour 1 hour/2 hours 1 hr/2 hr 1h/2h | 1 hour per hour/2 hours per hour 1 hr/h/2 hr/h 1h/h/2h/h | 1 megabyte per hour/2 megabytes per hour 1 MB/h/2 MB/h 1MB/h/2MB/h
+inch 1 inch/2 inches 1 in/2 in 1″/2″ | 1 inch per hour/2 inches per hour 1 in/h/2 in/h 1″/h/2″/h | 1 megabyte per inch/2 megabytes per inch 1 MB/in/2 MB/in 1MB/in/2MB/in
+kilobit 1 kilobit/2 kilobits 1 kb/2 kb 1kb/2kb | 1 kilobit per hour/2 kilobits per hour 1 kb/h/2 kb/h 1kb/h/2kb/h | 1 megabyte per kilobit/2 megabytes per kilobit 1 MB/kb/2 MB/kb 1MB/kb/2MB/kb
+kilobyte 1 kilobyte/2 kilobytes 1 kB/2 kB 1kB/2kB | 1 kilobyte per hour/2 kilobytes per hour 1 kB/h/2 kB/h 1kB/h/2kB/h | 1 megabyte per kilobyte/2 megabytes per kilobyte 1 MB/kB/2 MB/kB 1MB/kB/2MB/kB
+kilogram 1 kilogram/2 kilograms 1 kg/2 kg 1kg/2kg | 1 kilogram per hour/2 kilograms per hour 1 kg/h/2 kg/h 1kg/h/2kg/h | 1 megabyte per kilogram/2 megabytes per kilogram 1 MB/kg/2 MB/kg 1MB/kg/2MB/kg
+kilometer 1 kilometer/2 kilometers 1 km/2 km 1km/2km | 1 kilometer per hour/2 kilometers per hour 1 km/h/2 km/h 1km/h/2km/h | 1 megabyte per kilometer/2 megabytes per kilometer 1 MB/km/2 MB/km 1MB/km/2MB/km
+liter 1 liter/2 liters 1 L/2 L 1L/2L | 1 liter per hour/2 liters per hour 1 L/h/2 L/h 1L/h/2L/h | 1 megabyte per liter/2 megabytes per liter 1 MB/L/2 MB/L 1MB/L/2MB/L
+megabit 1 megabit/2 megabits 1 Mb/2 Mb 1Mb/2Mb | 1 megabit per hour/2 megabits per hour 1 Mb/h/2 Mb/h 1Mb/h/2Mb/h | 1 megabyte per megabit/2 megabytes per megabit 1 MB/Mb/2 MB/Mb 1MB/Mb/2MB/Mb
+megabyte 1 megabyte/2 megabytes 1 MB/2 MB 1MB/2MB | 1 megabyte per hour/2 megabytes per hour 1 MB/h/2 MB/h 1MB/h/2MB/h | 1 megabyte per megabyte/2 megabytes per megabyte 1 MB/MB/2 MB/MB 1MB/MB/2MB/MB
+meter 1 meter/2 meters 1 m/2 m 1m/2m | 1 meter per hour/2 meters per hour 1 m/h/2 m/h 1m/h/2m/h | 1 megabyte per meter/2 megabytes per meter 1 MB/m/2 MB/m 1MB/m/2MB/m
+microsecond 1 microsecond/2 microseconds 1 μs/2 μs 1μs/2μs | 1 microsecond per hour/2 microseconds per hour 1 μs/h/2 μs/h 1μs/h/2μs/h | 1 megabyte per microsecond/2 megabytes per microsecond 1 MB/μs/2 MB/μs 1MB/μs/2MB/μs
+mile 1 mile/2 miles 1 mi/2 mi 1mi/2mi | 1 mile per hour/2 miles per hour 1 mph/2 mph 1mph/2mph | 1 megabyte per mile/2 megabytes per mile 1 MB/mi/2 MB/mi 1MB/mi/2MB/mi
+mile-scandinavian 1 mile-scandinavian/2 miles-scandinavian 1 smi/2 smi 1smi/2smi | 1 mile-scandinavian per hour/2 miles-scandinavian per hour 1 smi/h/2 smi/h 1smi/h/2smi/h | 1 megabyte per mile-scandinavian/2 megabytes per mile-scandinavian 1 MB/smi/2 MB/smi 1MB/smi/2MB/smi
+milliliter 1 milliliter/2 milliliters 1 mL/2 mL 1mL/2mL | 1 milliliter per hour/2 milliliters per hour 1 mL/h/2 mL/h 1mL/h/2mL/h | 1 megabyte per milliliter/2 megabytes per milliliter 1 MB/mL/2 MB/mL 1MB/mL/2MB/mL
+millimeter 1 millimeter/2 millimeters 1 mm/2 mm 1mm/2mm | 1 millimeter per hour/2 millimeters per hour 1 mm/h/2 mm/h 1mm/h/2mm/h | 1 megabyte per millimeter/2 megabytes per millimeter 1 MB/mm/2 MB/mm 1MB/mm/2MB/mm
+millisecond 1 millisecond/2 milliseconds 1 ms/2 ms 1ms/2ms | 1 millisecond per hour/2 milliseconds per hour 1 ms/h/2 ms/h 1ms/h/2ms/h | 1 megabyte per millisecond/2 megabytes per millisecond 1 MB/ms/2 MB/ms 1MB/ms/2MB/ms
+minute 1 minute/2 minutes 1 min/2 min 1m/2m | 1 minute per hour/2 minutes per hour 1 min/h/2 min/h 1m/h/2m/h | 1 megabyte per minute/2 megabytes per minute 1 MB/min/2 MB/min 1MB/min/2MB/min
+month 1 month/2 months 1 mth/2 mths 1m/2m | 1 month per hour/2 months per hour 1 mth/h/2 mths/h 1m/h/2m/h | 1 megabyte per month/2 megabytes per month 1 MB/m/2 MB/m 1MB/m/2MB/m
+nanosecond 1 nanosecond/2 nanoseconds 1 ns/2 ns 1ns/2ns | 1 nanosecond per hour/2 nanoseconds per hour 1 ns/h/2 ns/h 1ns/h/2ns/h | 1 megabyte per nanosecond/2 megabytes per nanosecond 1 MB/ns/2 MB/ns 1MB/ns/2MB/ns
+ounce 1 ounce/2 ounces 1 oz/2 oz 1oz/2oz | 1 ounce per hour/2 ounces per hour 1 oz/h/2 oz/h 1oz/h/2oz/h | 1 megabyte per ounce/2 megabytes per ounce 1 MB/oz/2 MB/oz 1MB/oz/2MB/oz
+percent 1 percent/2 percent 1%/2% 1%/2% | 1 percent per hour/2 percent per hour 1%/2% 1%/2% | 1 megabyte per percent/2 megabytes per percent 1 MB/%/2 MB/% 1MB/%/2MB/%
+petabyte 1 petabyte/2 petabytes 1 PB/2 PB 1PB/2PB | 1 petabyte per hour/2 petabytes per hour 1 PB/h/2 PB/h 1PB/h/2PB/h | 1 megabyte per petabyte/2 megabytes per petabyte 1 MB/PB/2 MB/PB 1MB/PB/2MB/PB
+pound 1 pound/2 pounds 1 lb/2 lb 1#/2# | 1 pound per hour/2 pounds per hour 1 lb/h/2 lb/h 1#/h/2#/h | 1 megabyte per pound/2 megabytes per pound 1 MB/lb/2 MB/lb 1MB/lb/2MB/lb
+second 1 second/2 seconds 1 sec/2 sec 1s/2s | 1 second per hour/2 seconds per hour 1 sec/h/2 sec/h 1s/h/2s/h | 1 megabyte per second/2 megabytes per second 1 MB/s/2 MB/s 1MB/s/2MB/s
+stone 1 stone/2 stones 1 st/2 st 1st/2st | 1 stone per hour/2 stones per hour 1 st/h/2 st/h 1st/h/2st/h | 1 megabyte per stone/2 megabytes per stone 1 MB/st/2 MB/st 1MB/st/2MB/st
+terabit 1 terabit/2 terabits 1 Tb/2 Tb 1Tb/2Tb | 1 terabit per hour/2 terabits per hour 1 Tb/h/2 Tb/h 1Tb/h/2Tb/h | 1 megabyte per terabit/2 megabytes per terabit 1 MB/Tb/2 MB/Tb 1MB/Tb/2MB/Tb
+terabyte 1 terabyte/2 terabytes 1 TB/2 TB 1TB/2TB | 1 terabyte per hour/2 terabytes per hour 1 TB/h/2 TB/h 1TB/h/2TB/h | 1 megabyte per terabyte/2 megabytes per terabyte 1 MB/TB/2 MB/TB 1MB/TB/2MB/TB
+week 1 week/2 weeks 1 wk/2 wks 1w/2w | 1 week per hour/2 weeks per hour 1 wk/h/2 wks/h 1w/h/2w/h | 1 megabyte per week/2 megabytes per week 1 MB/w/2 MB/w 1MB/w/2MB/w
+yard 1 yard/2 yards 1 yd/2 yd 1yd/2yd | 1 yard per hour/2 yards per hour 1 yd/h/2 yd/h 1yd/h/2yd/h | 1 megabyte per yard/2 megabytes per yard 1 MB/yd/2 MB/yd 1MB/yd/2MB/yd
+year 1 year/2 years 1 yr/2 yrs 1y/2y | 1 year per hour/2 years per hour 1 yr/h/2 yrs/h 1y/h/2y/h | 1 megabyte per year/2 megabytes per year 1 MB/y/2 MB/y 1MB/y/2MB/y
+mile-per-hour 1,234.5 miles per hour 1,234.5 mph 1,234.5mph
+mile-per-gallon 1,234.5 miles per gallon 1,234.5 mpg 1,234.5mpg
+percent-per-day 1,234.5 percent per day 1,234.5% 1,234.5%
+mile-per-second 1,234.5 miles per second 1,234.5 mi/s 1,234.5mi/s
+1 hour; -1 hour; 0 hours; 0.999 hours; 1 hour; 1 hour; 1.5 hours; NaN hours; ∞ hours; -0 hours; 1,000,000 hours
+1.0 hours 01 hour
+1 hour +1 hour
+1 hour 1 hour 12345 hours
+5 L 12d
+minusSign=-,integer=1,group=,,integer=234,decimal=.,fraction=5,literal= ,unit=degrees Celsius
+integer=1,literal= ,unit=kilometer per hour
+minusSign=-,integer=1,group=,,integer=234,decimal=.,fraction=5,unit=°C
+integer=1,literal= ,unit=km/h
+minusSign=-,integer=1,group=,,integer=234,decimal=.,fraction=5,unit=°C
+integer=1,unit=km/h
+minusSign=-,infinity=∞,literal= ,unit=days nan=NaN,literal= ,unit=days
+1–5 kilometers | ~1 kilometer | -3 – -1 kilometers
+integer:0:startRange,literal:–:shared,integer:1:endRange,literal: :shared,unit:kilometers:shared
+1–5 km | ~1 km | -3 – -1 km
+integer:0:startRange,literal:–:shared,integer:1:endRange,literal: :shared,unit:km:shared
+1–5km | ~1km | -3 – -1km
+integer:0:startRange,literal:–:shared,integer:1:endRange,unit:km:shared
+{"locale":"en-US","numberingSystem":"latn","style":"unit","unit":"mile","unitDisplay":"short","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+{"locale":"en-US","numberingSystem":"latn","style":"unit","unit":"second-per-mile","unitDisplay":"long","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":0,"useGrouping":"auto","notation":"standard","signDisplay":"auto","roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}
+5 false
+{"style":"unit"} TypeError: Invalid unit argument for Intl.NumberFormat() ''
+{"style":"unit","unit":"parsec"} RangeError: Invalid unit argument for Intl.NumberFormat() 'parsec'
+{"style":"unit","unit":"Meter"} RangeError: Invalid unit argument for Intl.NumberFormat() 'Meter'
+{"style":"unit","unit":""} RangeError: Invalid unit argument for Intl.NumberFormat() ''
+{"style":"unit","unit":"meter-per"} RangeError: Invalid unit argument for Intl.NumberFormat() 'meter-per'
+{"style":"unit","unit":"meter-per-hour-per-day"} RangeError: Invalid unit argument for Intl.NumberFormat() 'meter-per-hour-per-day'
+{"style":"unit","unit":"per-hour"} RangeError: Invalid unit argument for Intl.NumberFormat() 'per-hour'
+{"style":"unit","unit":"mile-scandinavian-per-hour"} 3 smi/h
+{"unit":"light-year"} RangeError: Invalid unit argument for Intl.NumberFormat() 'light-year'
+{"style":"unit","unit":"meter","unitDisplay":"wide"} RangeError: Value wide out of range for Intl.NumberFormat options property unitDisplay
+{"style":"unit","unit":5} RangeError: Invalid unit argument for Intl.NumberFormat() '5'
+{"style":"unit","unit":null} RangeError: Invalid unit argument for Intl.NumberFormat() 'null'
+localeMatcher,numberingSystem,style,currency,currencyDisplay,currencySign,unit,unitDisplay,notation,minimumIntegerDigits,minimumFractionDigits,maximumFractionDigits,minimumSignificantDigits,maximumSignificantDigits,roundingIncrement,roundingMode,roundingPriority,trailingZeroDisplay,compactDisplay,useGrouping,signDisplay

@@ -7877,9 +7877,8 @@ impl InterpreterCore {
         Ok(Value::Object(result))
     }
 
-    /// The bytes a Buffer search looks for, and whether they are the UTF-16
-    /// units of a string. Node takes a string, a byte (`value >>> 0`) or a
-    /// Uint8Array.
+    /// The bytes a Buffer search looks for, and whether they are UTF-16
+    /// units. Node takes a string, a byte (`value >>> 0`) or a Uint8Array.
     fn buffer_search_needle(
         &mut self,
         value: Value,
@@ -7907,7 +7906,13 @@ impl InterpreterCore {
                 {
                     self.join_into_pending_hostcall_result_label(Some(storage))?;
                 }
-                Ok((self.bytes_for_buffer_like(&value)?, false))
+                // An unknown encoding means bytes here, and is refused only
+                // where it has to turn a string into bytes.
+                let units = matches!(&encoding, Some(Value::Str(name))
+                    if ["ucs2", "ucs-2", "utf16le", "utf-16le"]
+                        .iter()
+                        .any(|encoding| name.eq_ignore_ascii_case(encoding)));
+                Ok((self.bytes_for_buffer_like(&value)?, units))
             }
             other => {
                 let received = self.node_received_description(other);
@@ -7954,13 +7959,16 @@ impl InterpreterCore {
     }
 
     /// The first place of `needle` at or after `start`, or the last one at
-    /// or before it.
+    /// or before it. A single byte holds no UTF-16 unit and is nowhere.
     fn buffer_find<T: PartialEq>(
         haystack: &[T],
         needle: &[T],
         start: usize,
         forward: bool,
     ) -> Option<usize> {
+        if needle.is_empty() {
+            return None;
+        }
         let last = haystack.len().checked_sub(needle.len())?;
         if forward {
             haystack
@@ -8396,6 +8404,12 @@ impl InterpreterCore {
         if name == "lastIndexOf" {
             return self.buffer_index_of(module, receiver, args, false);
         }
+        if let Some(encoding) = name.strip_suffix("Slice") {
+            return self.buffer_encoded_slice(module, &receiver, args, encoding);
+        }
+        if let Some(encoding) = name.strip_suffix("Write") {
+            return self.buffer_encoded_write(module, &receiver, args, encoding);
+        }
         let Some((write, format, little_endian)) = BufferNumberFormat::parse(name) else {
             return Err(InterpreterError::TypeError {
                 expected: "Buffer numeric accessor".to_string(),
@@ -8611,11 +8625,30 @@ impl InterpreterCore {
             }
         }
         let encoding = encoding.to_ascii_lowercase();
-        let bytes = self.decode_buffer_string(&text, &encoding)?;
+        let start =
+            view.byte_offset
+                .checked_add(offset)
+                .ok_or_else(|| InterpreterError::RangeError {
+                    message: "Buffer write offset overflows host address space".to_string(),
+                })?;
+        self.store_buffer_text(view.buffer, start, count, &text, &encoding)
+    }
+
+    /// Store at most `count` bytes of `text` in `encoding` at `start` of
+    /// `buffer`, and return their number.
+    fn store_buffer_text(
+        &mut self,
+        buffer: ObjectId,
+        start: usize,
+        count: usize,
+        text: &JsString,
+        encoding: &str,
+    ) -> Result<Value, InterpreterError> {
+        let bytes = self.decode_buffer_string(text, encoding)?;
         let mut written = bytes.len().min(count);
         // Node writes whole characters only.
         if written < bytes.len() {
-            match encoding.as_str() {
+            match encoding {
                 "utf8" | "utf-8" => {
                     while written > 0 && bytes[written] & 0xc0 == 0x80 {
                         written -= 1;
@@ -8625,13 +8658,7 @@ impl InterpreterCore {
                 _ => {}
             }
         }
-        let start =
-            view.byte_offset
-                .checked_add(offset)
-                .ok_or_else(|| InterpreterError::RangeError {
-                    message: "Buffer write offset overflows host address space".to_string(),
-                })?;
-        self.with_array_buffer_bytes_mut(view.buffer, |storage| {
+        self.with_array_buffer_bytes_mut(buffer, |storage| {
             let slot = storage.get_mut(start..start + written).ok_or_else(|| {
                 InterpreterError::RangeError {
                     message: "Buffer write exceeds backing storage".to_string(),
@@ -8641,6 +8668,146 @@ impl InterpreterCore {
             Ok::<(), InterpreterError>(())
         })??;
         Ok(Value::Int(i64::try_from(written).unwrap_or(i64::MAX)))
+    }
+
+    /// The bytes that a method named after an encoding works on: any view of
+    /// an ArrayBuffer, not only a Buffer.
+    fn buffer_encoded_receiver(
+        &mut self,
+        receiver: &Value,
+    ) -> Result<(ObjectId, usize, usize), InterpreterError> {
+        match self.crypto_binary_view_range(receiver, false) {
+            Err(InterpreterError::TypeError { .. }) => Err(self.throw_buffer_node_error(
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                "argument must be a buffer".to_string(),
+            )),
+            range => range,
+        }
+    }
+
+    fn buffer_encoded_number(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+        index: u32,
+    ) -> Result<Option<f64>, InterpreterError> {
+        match self.builtin_arg(args, index)? {
+            None | Some(Value::Undefined) => Ok(None),
+            Some(value) => self
+                .conversion_to_number(Some(module), value, false)
+                .map(Some),
+        }
+    }
+
+    /// An index as Node's native Buffer code reads it: anything that turns
+    /// into a number, cut to an integer that must not be negative.
+    fn buffer_encoded_index(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+        index: u32,
+        default: usize,
+    ) -> Result<usize, InterpreterError> {
+        let Some(number) = self.buffer_encoded_number(module, args, index)? else {
+            return Ok(default);
+        };
+        usize::try_from(Self::f64_as_integer(number)).map_err(|_| self.buffer_index_out_of_range())
+    }
+
+    fn buffer_index_out_of_range(&mut self) -> InterpreterError {
+        self.throw_buffer_node_error(
+            "RangeError",
+            "ERR_OUT_OF_RANGE",
+            "Index out of range".to_string(),
+        )
+    }
+
+    fn buffer_argument_out_of_bounds(&mut self, name: &str) -> InterpreterError {
+        self.throw_buffer_node_error(
+            "RangeError",
+            "ERR_BUFFER_OUT_OF_BOUNDS",
+            format!("\"{name}\" is outside of buffer bounds"),
+        )
+    }
+
+    /// `buf.latin1Slice([start[, end]])` and its relatives: the text of the
+    /// bytes in the encoding that the name says (bd-yniu8).
+    fn buffer_encoded_slice(
+        &mut self,
+        module: &Ir3Module,
+        receiver: &Value,
+        args: RegRange,
+        encoding: &str,
+    ) -> Result<Value, InterpreterError> {
+        let (_, _, length) = self.buffer_encoded_receiver(receiver)?;
+        let start = self.buffer_encoded_index(module, args, 0, 0)?;
+        let end = self.buffer_encoded_index(module, args, 1, length)?;
+        // Converting a bound may have resized or detached the buffer.
+        let (buffer, offset, length) = self.buffer_encoded_receiver(receiver)?;
+        if end > length {
+            return Err(self.buffer_index_out_of_range());
+        }
+        if start >= end {
+            return Ok(Value::str(""));
+        }
+        // Admits the copy to the memory budget.
+        let bytes = self.copy_crypto_binary_view_range(buffer, offset + start, end - start)?;
+        Ok(Value::str(self.encode_buffer_bytes(&bytes, encoding)?))
+    }
+
+    /// `buf.latin1Write(string[, offset[, length]])` and its relatives. In
+    /// Node `ascii`, `latin1` and `utf8` check both bounds before anything
+    /// else and take no length beyond the end; the others cut it.
+    fn buffer_encoded_write(
+        &mut self,
+        module: &Ir3Module,
+        receiver: &Value,
+        args: RegRange,
+        encoding: &str,
+    ) -> Result<Value, InterpreterError> {
+        let (_, _, size) = self.buffer_encoded_receiver(receiver)?;
+        let strict = matches!(encoding, "ascii" | "latin1" | "utf8");
+        let text = self.builtin_arg(args, 0)?;
+        if !strict && !matches!(text, Some(Value::Str(_))) {
+            return Err(self.buffer_text_expected());
+        }
+        let (offset, count) = if strict {
+            // NaN passes both checks, as in Node, and counts as 0.
+            let offset = self.buffer_encoded_number(module, args, 1)?.unwrap_or(0.0);
+            if offset < 0.0 || offset > size as f64 {
+                return Err(self.buffer_argument_out_of_bounds("offset"));
+            }
+            let left = size as f64 - offset;
+            let count = self.buffer_encoded_number(module, args, 2)?.unwrap_or(left);
+            if count < 0.0 || count > left {
+                return Err(self.buffer_argument_out_of_bounds("length"));
+            }
+            (offset as usize, count as usize)
+        } else {
+            let offset = self.buffer_encoded_index(module, args, 1, 0)?;
+            if offset > size {
+                return Err(self.buffer_argument_out_of_bounds("offset"));
+            }
+            (offset, self.buffer_encoded_index(module, args, 2, size)?)
+        };
+        let Some(Value::Str(text)) = text else {
+            return Err(self.buffer_text_expected());
+        };
+        // Converting a bound may have resized or detached the buffer.
+        let (buffer, start, size) = self.buffer_encoded_receiver(receiver)?;
+        let Some(left) = size.checked_sub(offset) else {
+            return Err(self.buffer_argument_out_of_bounds("offset"));
+        };
+        self.store_buffer_text(buffer, start + offset, count.min(left), &text, encoding)
+    }
+
+    fn buffer_text_expected(&mut self) -> InterpreterError {
+        self.throw_buffer_node_error(
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            "argument must be a string".to_string(),
+        )
     }
 
     /// `buf.fill(value[, offset[, end]][, encoding])`: a string, a Buffer

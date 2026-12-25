@@ -9138,7 +9138,27 @@ const BUFFER_NUMERIC_METHODS: &[&str] = &[
     "readBigUint64BE",
     "writeBigUint64LE",
     "writeBigUint64BE",
+    "asciiSlice",
+    "base64Slice",
+    "base64urlSlice",
+    "latin1Slice",
+    "hexSlice",
+    "ucs2Slice",
+    "utf8Slice",
+    "asciiWrite",
+    "base64Write",
+    "base64urlWrite",
+    "latin1Write",
+    "hexWrite",
+    "ucs2Write",
+    "utf8Write",
 ];
+
+/// Whether a [`BUFFER_NUMERIC_METHODS`] entry stores into its receiver. The
+/// rest only read, so what they return carries the label of the bytes.
+fn buffer_method_stores(name: &str) -> bool {
+    name.starts_with("write") || name.ends_with("Write") || name == "fill"
+}
 
 /// The number format of a [`BUFFER_NUMERIC_METHODS`] accessor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

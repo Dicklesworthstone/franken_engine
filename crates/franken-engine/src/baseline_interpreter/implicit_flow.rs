@@ -826,10 +826,7 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         // Its first argument is the buffer to write to.
         K::BufferCopy => BuiltinUse::Stores(1),
         K::DataViewMethod if builtin.module_specifier.starts_with("set") => BuiltinUse::Stores(0),
-        K::BufferNumericMethod
-            if builtin.module_specifier.starts_with("write")
-                || &*builtin.module_specifier == "fill" =>
-        {
+        K::BufferNumericMethod if buffer_method_stores(&builtin.module_specifier) => {
             BuiltinUse::Stores(0)
         }
         K::TypedArrayMethod if matches!(&*builtin.module_specifier, "reverse" | "sort") => {

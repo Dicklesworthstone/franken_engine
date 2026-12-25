@@ -13,6 +13,9 @@
 //! The last rows are about searches from the end, which compared numbers only,
 //! and about what `map` and `filter` of a Buffer make (bd-m3nzf). Their
 //! expected lines are Node v26.15.1's.
+//!
+//! The methods named after an encoding (`latin1Slice`, `utf8Write`, bd-yniu8)
+//! have their rows and Node v26.15.1's answers in `fixtures/buffer`.
 
 use std::process::Command;
 
@@ -206,6 +209,36 @@ const EXPECTED: &[&str] = &[
 
 #[test]
 fn buffer_numeric_accessors_and_write_match_node() {
+    assert_eq!(
+        printed_by(PROGRAM, "buffer_numeric.mjs", "module"),
+        EXPECTED
+    );
+}
+
+/// `latin1Slice` and its thirteen relatives, and searches for a Buffer in
+/// UTF-16 units: a needle of one byte holds no unit.
+#[test]
+fn the_methods_named_after_an_encoding_match_node_bd_yniu8() {
+    let printed = printed_by(
+        include_str!("fixtures/buffer/encoding_methods.cjs"),
+        "encoding_methods.cjs",
+        "commonjs",
+    );
+    let expected: Vec<&str> = include_str!("fixtures/buffer/encoding_methods.node.txt")
+        .lines()
+        .collect();
+    let different: Vec<_> = printed
+        .iter()
+        .map(String::as_str)
+        .zip(expected.iter().copied())
+        .filter(|(engine, node)| engine != node)
+        .collect();
+    assert!(different.is_empty(), "(engine, Node): {different:#?}");
+    assert_eq!(printed.len(), expected.len());
+}
+
+/// The lines that `frankenctl run` prints for the program.
+fn printed_by(program: &str, file: &str, goal: &str) -> Vec<String> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system time after unix epoch")
@@ -215,8 +248,8 @@ fn buffer_numeric_accessors_and_write_match_node() {
         std::process::id()
     ));
     std::fs::create_dir_all(&root).expect("persistent temp dir");
-    let entry = root.join("buffer_numeric.mjs");
-    std::fs::write(&entry, PROGRAM).expect("write program");
+    let entry = root.join(file);
+    std::fs::write(&entry, program).expect("write program");
     let report = root.join("report.json");
     let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
         .args([
@@ -224,7 +257,7 @@ fn buffer_numeric_accessors_and_write_match_node() {
             "--input",
             entry.to_str().expect("utf8 path"),
             "--goal",
-            "module",
+            goal,
             "--extension-id",
             "buffer-numeric-accessors",
             "--out",
@@ -239,12 +272,11 @@ fn buffer_numeric_accessors_and_write_match_node() {
     );
     let report: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&report).expect("read report")).expect("json");
-    let printed: Vec<String> = report["console_output"]
+    report["console_output"]
         .as_array()
         .expect("console_output")
         .iter()
         .filter_map(|entry| entry["message"].as_str())
         .flat_map(|message| message.split('\n').map(str::to_string))
-        .collect();
-    assert_eq!(printed, EXPECTED);
+        .collect()
 }

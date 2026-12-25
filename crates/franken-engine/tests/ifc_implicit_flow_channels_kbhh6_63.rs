@@ -4208,6 +4208,89 @@ fn an_object_stored_while_printing_is_checked_when_it_is_printed() {
     check(&rows, false);
 }
 
+/// `latin1Write` and `latin1Slice` do what `write` and `toString` do, so the
+/// label goes with the bytes. Their names do not start with `write` or `read`
+/// (bd-yniu8).
+#[test]
+fn the_methods_named_after_an_encoding_move_the_label_with_the_bytes() {
+    assert_still_sends(&[
+        "const g = Buffer.alloc(64); g.latin1Write(S); g.utf8Write(S, 1); g.ucs2Write(S); g.asciiWrite(S); if (g.length === 64)",
+        "const g = Buffer.alloc(64); g.hexWrite(S); g.base64Write(S); g.base64urlWrite(S); if (g.length === 64)",
+        "const g = Buffer.alloc(64); g.latin1Write(S); g.latin1Slice(); g.utf8Slice(1); g.ucs2Slice(); g.asciiSlice(0, 9); g.hexSlice(); g.base64Slice(); g.base64urlSlice();",
+        "const g = Buffer.alloc(64); g.latin1Write(S); g.indexOf(Buffer.from([1, 0]), 0, 'ucs2'); g.indexOf(Buffer.from(S), 0, 'ucs2');",
+    ]);
+    let slices = [
+        "ascii",
+        "latin1",
+        "utf8",
+        "ucs2",
+        "hex",
+        "base64",
+        "base64url",
+    ];
+    let copied: Vec<(String, String)> = slices
+        .iter()
+        .flat_map(|encoding| {
+            [
+                (
+                    format!("{encoding}Slice"),
+                    format!("send(Buffer.from(S).{encoding}Slice());"),
+                ),
+                (
+                    format!("{encoding}Write"),
+                    format!(
+                        "const t = Buffer.alloc(128); const n = Buffer.from(S).toString('{encoding}'); \
+                         t.{encoding}Write(n); send(t.toString('latin1'));"
+                    ),
+                ),
+            ]
+        })
+        .chain([
+            (
+                "written to a DataView".to_string(),
+                "const a = new ArrayBuffer(64); Buffer.prototype.latin1Write.call(new DataView(a), S); \
+                 send(Buffer.from(a).toString('latin1'));"
+                    .to_string(),
+            ),
+            (
+                "read from a wide array".to_string(),
+                "const a = new Uint16Array(32); Buffer.from(a.buffer).write(S); \
+                 send(Buffer.prototype.latin1Slice.call(a));"
+                    .to_string(),
+            ),
+            (
+                "number of bytes written".to_string(),
+                "const g = Buffer.alloc(64); send(g.toString('utf8', 0, g.utf8Write(S)));".to_string(),
+            ),
+        ])
+        .map(|(name, body)| (name, format!("{COMMONJS} {body}")))
+        .collect();
+    let copied: Vec<(&str, &str)> = copied
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    check(&copied, false);
+    let steered = [
+        ("end of a slice", "if (Buffer.from('ab').latin1Slice(0, b)) emit(i);"),
+        ("start of a slice", "if (Buffer.from('a').hexSlice(b) === '') emit(i);"),
+        ("bound with valueOf", "if (Buffer.from('ab').latin1Slice(0, { valueOf: () => b })) emit(i);"),
+        ("place of a write", "const t = Buffer.alloc(2); t.latin1Write('x', b); if (t[1]) emit(i);"),
+        ("length of a write", "const t = Buffer.alloc(2); t.hexWrite('ff', 0, b); if (t[0]) emit(i);"),
+        ("count of a write", "if (Buffer.alloc(2).utf8Write(['', 'x'][b])) emit(i);"),
+        ("refused bound", "try { Buffer.alloc(1).latin1Write('x', b * 2); } catch { emit(i); }"),
+        ("refused slice", "try { Buffer.alloc(1).latin1Slice(0, 1 + b); } catch { emit(i); }"),
+        ("units found", "if (Buffer.from([97, 0, 98, 0]).indexOf(Buffer.from([97 + b, 0]), 0, 'ucs2') === 2) emit(i);"),
+        ("encoding of a search", "if (Buffer.from('ab').indexOf(Buffer.from('b'), 0, ['ucs2', 'utf8'][b]) === 1) emit(i);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+}
+
 /// Writing protected bytes into a buffer changes none of its sizes, so asking
 /// for `length` says nothing about them. A size that was chosen by protected
 /// data keeps the label, wherever the buffer is kept.

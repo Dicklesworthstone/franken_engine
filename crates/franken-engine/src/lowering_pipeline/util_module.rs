@@ -983,13 +983,17 @@ fn native_runtime_wrapper(native: NativeBuiltinModule) -> Option<(&'static str, 
             WEB_STREAMS_SOURCE.len() + loader_bytes,
         )),
         NativeBuiltinModule::Stream | NativeBuiltinModule::StreamPromises => Some((
-            "module.exports = require('stream');",
+            concat!(
+                "module.exports = require('stream');",
+                include_str!("crypto_streams.js"),
+            ),
             // The ordinary module-object rewrite also installs collection
             // operators, Node/Web adapters and completion observation. Their
             // Web dependency is lazy at execution, but its syntax is still
             // parsed/lowered. Include all four private loaders and every
             // embedded source before admitting this retained factory.
             STREAM_SOURCE.len()
+                + include_str!("crypto_streams.js").len()
                 + EVENTS_SOURCE.len()
                 + STRING_DECODER_SOURCE.len()
                 + WEB_STREAMS_SOURCE.len()
@@ -1071,6 +1075,7 @@ fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
             ),
             ("buffer_module.js", include_str!("buffer_module.js")),
             ("constants_module.js", include_str!("constants_module.js")),
+            ("crypto_streams.js", include_str!("crypto_streams.js")),
             (
                 "diagnostics_channel_module.js",
                 include_str!("diagnostics_channel_module.js"),

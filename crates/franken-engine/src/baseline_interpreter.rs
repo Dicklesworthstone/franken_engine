@@ -1715,7 +1715,8 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         ASYNC_ITERATOR_PROTOTYPE => Some(ASYNC_ITERATOR_PROTOTYPE),
         _ => temporal::class(name)
             .map(|class| class.name)
-            .or_else(|| crypto_keys::class(name).map(|class| class.name)),
+            .or_else(|| crypto_keys::class(name).map(|class| class.name))
+            .or_else(|| crypto_streams::class(name).map(|class| class.name)),
     }
 }
 
@@ -4640,6 +4641,10 @@ pub enum BuiltinFunctionKind {
     /// Two more methods of a cipher. Append only.
     CryptoSetAAD,
     CryptoSetAutoPadding,
+    /// The accessor of a member that `crypto`'s classes have as streams, named
+    /// by `module_specifier`.
+    CryptoStreamGetter,
+    CryptoStreamSetter,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6386,6 +6391,9 @@ impl BuiltinFunction {
             BuiltinFunctionKind::KeyObjectMethod => {
                 crypto_keys::metadata(&self.module_specifier).map_or("", |(name, _)| name)
             }
+            BuiltinFunctionKind::CryptoStreamGetter | BuiltinFunctionKind::CryptoStreamSetter => {
+                crypto_streams::member_name(&self.module_specifier)
+            }
             // V8's accessors have no name either.
             BuiltinFunctionKind::ErrorStackGetter | BuiltinFunctionKind::ErrorStackSetter => "",
             BuiltinFunctionKind::CallSiteMethod => call_sites::METHODS
@@ -7192,6 +7200,11 @@ impl BuiltinFunction {
         }
         if self.kind == K::StandardConstructor
             && let Some(class) = crypto_keys::class(&self.module_specifier)
+        {
+            return Some(class.length);
+        }
+        if self.kind == K::StandardConstructor
+            && let Some(class) = crypto_streams::class(&self.module_specifier)
         {
             return Some(class.length);
         }
@@ -21815,6 +21828,7 @@ mod core_streams_and_ifc;
 mod crypto_ciphers;
 mod crypto_keys;
 mod crypto_signatures;
+mod crypto_streams;
 mod dense_elems;
 mod integer_loop;
 mod lane_router;

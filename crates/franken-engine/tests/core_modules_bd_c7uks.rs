@@ -1,9 +1,10 @@
 //! `constants`, `dns`, `http2`, `v8`, `worker_threads`, `cluster` and `vm` as
 //! modules that a program can load (bd-c7uks), all of `module` (bd-9qapu), the classes
 //! of `http` (bd-m7mgf), those of `zlib` (bd-bogmv), the ciphers of `crypto`
-//! (bd-vmf1q), and the globals that come with `worker_threads` (bd-zf91j). Packages such as `graceful-fs`, `koa`, `axios`,
-//! `pino`, `@babel/core` and `express` load them on their way and used to stop
-//! there.
+//! (bd-vmf1q) and its classes as streams (bd-mrxny), and the globals that come
+//! with `worker_threads` (bd-zf91j). Packages such as `graceful-fs`, `koa`,
+//! `axios`, `pino`, `@babel/core` and `express` load them on their way and used
+//! to stop there.
 //!
 //! `fixtures/core_modules/*.cjs` use what each module answers here, and
 //! `*.node.txt` is what Node v26.15.1 prints for the same files. The rest,
@@ -120,6 +121,82 @@ fn http2_has_the_tables_and_settings_of_node() {
 #[test]
 fn ciphers_and_one_shot_hashes_are_those_of_node() {
     matches_node("ciphers");
+}
+
+/// No hash, cipher or signature was a stream, so `file.pipe(createHash(…))`
+/// and every upload that computes a checksum on its way stopped.
+#[test]
+fn hashes_ciphers_and_signatures_are_streams_as_in_node() {
+    matches_node("crypto_streams");
+}
+
+/// A program that uses a hash without `stream` in sight has all of it, and one
+/// that only calls `update` and `digest` does not pay for loading it.
+#[test]
+fn a_hash_becomes_a_stream_when_it_is_used_as_one() {
+    let instructions = |source: &str, wanted: &str| {
+        let program = temp_dir("fe_lazy_hash").join("main.cjs");
+        std::fs::write(&program, source).expect("program");
+        let output = run(&program, &[]);
+        assert_eq!(printed(&output, source), wanted);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("a report");
+        report["instructions_executed"].as_u64().expect("a count")
+    };
+    const DIGEST: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let plain = instructions(
+        "console.log(require('crypto').createHash('sha256').update('abc').digest('hex'));",
+        DIGEST,
+    );
+    assert!(plain < 100, "{plain} instructions for one digest");
+    let stream = instructions(
+        "const h = require('crypto').createHash('sha256').setEncoding('hex');\n\
+         h.on('data', console.log); h.write('ab'); h.end('c');",
+        DIGEST,
+    );
+    assert!(stream > plain * 10, "{stream} instructions for a stream");
+}
+
+#[test]
+fn a_file_is_hashed_and_encrypted_on_its_way() {
+    let root = temp_dir("fe_piped_file");
+    std::fs::write(root.join("in.txt"), "a line of text\n".repeat(10_000)).expect("file");
+    let program = root.join("main.js");
+    std::fs::write(
+        &program,
+        "const fs = require('fs'), crypto = require('crypto'), { pipeline } = require('stream/promises');\n\
+         const key = Buffer.alloc(32, 1), iv = Buffer.alloc(16, 2);\n\
+         const digest = (name) => crypto.createHash('sha256').update(fs.readFileSync(name)).digest('hex');\n\
+         fs.createReadStream('in.txt').pipe(crypto.createHash('sha256').setEncoding('hex'))\n\
+           .on('data', (hex) => console.log(hex === digest('in.txt'), hex));\n\
+         (async () => {\n\
+           await pipeline(fs.createReadStream('in.txt'), crypto.createCipheriv('aes-256-cbc', key, iv), fs.createWriteStream('out.bin'));\n\
+           console.log(fs.statSync('out.bin').size, digest('out.bin'));\n\
+           await pipeline(fs.createReadStream('out.bin'), crypto.createDecipheriv('aes-256-cbc', key, iv), fs.createWriteStream('back.txt'));\n\
+           console.log(digest('back.txt') === digest('in.txt'));\n\
+         })();",
+    )
+    .expect("program");
+    let output = sandboxed(
+        &program,
+        &[
+            "builtin",
+            "console",
+            "module_load",
+            "fs_read",
+            "fs_write",
+            "timer",
+        ],
+        serde_json::json!({"host_io_root": root}),
+    );
+    // What Node 26.15.1 prints for the same program and file.
+    assert_eq!(
+        printed(&output, "a piped file"),
+        concat!(
+            "true b8452d2ecceb1d060ff9476149a9b6e3eaa2c909cd0c752a8203f3816bbcad9c\n",
+            "150016 cd4d498ac1ac44de9e3bdf65ba655e4c692bb5b51df2366d50d1e063d375178c\n",
+            "true"
+        )
+    );
 }
 
 #[test]

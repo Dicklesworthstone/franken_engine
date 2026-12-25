@@ -336,7 +336,11 @@ impl InterpreterCore {
         }
     }
 
-    fn own_data_value(&self, object: ObjectId, key: &RuntimePropertyKey) -> Option<Value> {
+    pub(super) fn own_data_value(
+        &self,
+        object: ObjectId,
+        key: &RuntimePropertyKey,
+    ) -> Option<Value> {
         match self
             .heap
             .get(object.0 as usize)?
@@ -452,7 +456,7 @@ impl InterpreterCore {
         }
     }
 
-    fn with_form_data_observation<T>(
+    pub(super) fn with_form_data_observation<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
     ) -> Result<T, InterpreterError> {

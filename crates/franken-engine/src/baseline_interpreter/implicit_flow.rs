@@ -1031,6 +1031,7 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::BufferToJson
         | K::CryptoCopy
         | K::KeyObjectMethod
+        | K::CryptoStreamGetter
         | K::ErrorStackGetter
         | K::CallSiteMethod
         | K::MathAbs

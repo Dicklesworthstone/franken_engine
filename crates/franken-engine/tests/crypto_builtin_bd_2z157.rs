@@ -2264,7 +2264,7 @@ fn a_program_can_use_random_bytes_without_showing_them() {
             "console.log(Object.keys(crypto).filter((k) => typeof crypto[k] === 'function') \
              .map((k) => k + crypto[k].length).sort().join());",
             0,
-            "KeyObject2,createCipheriv4,createDecipheriv4,createHash2,createHmac3,createPrivateKey1,createPublicKey1,createSecretKey2,createSign2,createVerify2,generateKeyPairSync2,getCipherInfo1,getCiphers0,getHashes0,getRandomValues1,hash3,hkdf6,hkdfSync5,pbkdf26,pbkdf2Sync5,randomBytes2,randomFill4,randomFillSync1,randomInt3,randomUUID1,scrypt4,scryptSync3,sign4,timingSafeEqual0,verify5",
+            "Cipheriv4,Decipheriv4,Hash2,Hmac3,KeyObject2,Sign2,Verify2,createCipheriv4,createDecipheriv4,createHash2,createHmac3,createPrivateKey1,createPublicKey1,createSecretKey2,createSign2,createVerify2,generateKeyPairSync2,getCipherInfo1,getCiphers0,getHashes0,getRandomValues1,hash3,hkdf6,hkdfSync5,pbkdf26,pbkdf2Sync5,randomBytes2,randomFill4,randomFillSync1,randomInt3,randomUUID1,scrypt4,scryptSync3,sign4,timingSafeEqual0,verify5",
         ),
     ] {
         let source = format!("const crypto = require('crypto'); {source}");

@@ -605,6 +605,10 @@ fn engine_owned_javascript_modules_require_no_raw_fallback() {
             include_str!("../src/lowering_pipeline/stream_consumers.js"),
         ),
         (
+            "crypto_streams",
+            include_str!("../src/lowering_pipeline/crypto_streams.js"),
+        ),
+        (
             "web_stream",
             include_str!("../src/lowering_pipeline/web_stream_module.js"),
         ),

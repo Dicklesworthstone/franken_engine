@@ -5467,6 +5467,69 @@ mod function_prototype_call_apply_tests_current {
     }
 
     #[test]
+    fn crypto_stand_ins_name_every_member_of_the_stream_classes() {
+        let stack_bytes = interpreter_execution_stack_bytes(
+            test_config().max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH),
+        )
+        .expect("production native execution stack");
+        std::thread::Builder::new()
+            .name("crypto-stand-ins".into())
+            .stack_size(stack_bytes)
+            .spawn(|| {
+                let caller = test_module_with_functions(Vec::new(), Vec::new());
+                let mut core = test_interpreter();
+                core.config.instruction_budget = DEFAULT_V8_BUDGET;
+                core.config
+                    .granted_capabilities
+                    .insert(RuntimeCapability::ModuleLoad);
+                core.source_builtin_module(&caller, NativeBuiltinModule::Stream, None)
+                    .expect("execute the authenticated Stream factory");
+                let object_prototype = core.ensure_builtin_prototype("Object").unwrap();
+                for (class, base) in [("Hash", "Transform"), ("Sign", "Writable")] {
+                    let carrier = core.builtin_prototypes["\0franken-engine/native-stream"];
+                    let Some(Value::Object(prototype)) =
+                        core.prototype_chain_get(carrier, base).ok()
+                    else {
+                        panic!("the prototype of {base} is captured");
+                    };
+                    let class_prototype = core.ensure_builtin_prototype(class).unwrap();
+                    let stand_in = core.heap[class_prototype.0 as usize].prototype.unwrap();
+                    assert_eq!(core.heap[stand_in.0 as usize].prototype, Some(prototype));
+                    // A class has its own `_transform`, `_flush` and `_write`.
+                    let names = |id: ObjectId| {
+                        core.heap[id.0 as usize]
+                            .own_runtime_property_keys()
+                            .into_iter()
+                            .filter_map(|key| match key {
+                                RuntimePropertyKey::String(name) => {
+                                    name.as_str().map(str::to_string)
+                                }
+                                RuntimePropertyKey::Symbol(_) => None,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let mut real = BTreeSet::new();
+                    let mut next = Some(prototype);
+                    while let Some(id) = next.filter(|id| *id != object_prototype) {
+                        real.extend(names(id));
+                        next = core.heap[id.0 as usize].prototype;
+                    }
+                    let mut stood_in: BTreeSet<String> = names(stand_in).into_iter().collect();
+                    assert!(stood_in.remove("_writableState"));
+                    assert_eq!(stood_in.remove("_readableState"), base == "Transform");
+                    stood_in.extend(names(class_prototype));
+                    for own in ["_flush", "copy", "digest", "update", "sign"] {
+                        stood_in.remove(own);
+                    }
+                    assert_eq!(real, stood_in, "{base}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn native_stream_accessor_admission_keeps_origins_and_nested_labels() {
         let stack_bytes = interpreter_execution_stack_bytes(
             test_config().max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH),

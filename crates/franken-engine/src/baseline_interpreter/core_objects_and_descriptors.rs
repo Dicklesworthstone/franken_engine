@@ -3773,96 +3773,9 @@ impl InterpreterCore {
         result
     }
 
-    /// Attach receiver-bound lifecycle methods onto a crypto object created via
-    /// first-class runtime module dispatch (`crypto_core_module` / `.copy()`).
-    /// Direct `Ir3Instruction::HostCall` script-facade objects do not invoke
-    /// this helper and remain methodless at the generic property boundary
-    /// (bd-2z157).
-    pub(super) fn install_crypto_runtime_methods(
-        &mut self,
-        object_id: ObjectId,
-    ) -> Result<(), InterpreterError> {
-        let methods: &[(&str, BuiltinFunctionKind)] = match self.crypto_objects.get(&object_id) {
-            Some(
-                CryptoObjectState::HashActive { .. } | CryptoObjectState::HashFinalized { .. },
-            ) => &[
-                ("update", BuiltinFunctionKind::CryptoUpdate),
-                ("digest", BuiltinFunctionKind::CryptoDigest),
-                ("copy", BuiltinFunctionKind::CryptoCopy),
-            ],
-            Some(
-                CryptoObjectState::HmacActive { .. } | CryptoObjectState::HmacFinalized { .. },
-            ) => &[
-                ("update", BuiltinFunctionKind::CryptoUpdate),
-                ("digest", BuiltinFunctionKind::CryptoDigest),
-            ],
-            Some(
-                CryptoObjectState::SignActive { .. } | CryptoObjectState::SignFinalized { .. },
-            ) => &[
-                ("update", BuiltinFunctionKind::CryptoUpdate),
-                ("end", BuiltinFunctionKind::CryptoObjectEnd),
-                ("sign", BuiltinFunctionKind::CryptoObjectSign),
-            ],
-            Some(
-                CryptoObjectState::VerifyActive { .. } | CryptoObjectState::VerifyFinalized { .. },
-            ) => &[
-                ("update", BuiltinFunctionKind::CryptoUpdate),
-                ("end", BuiltinFunctionKind::CryptoObjectEnd),
-                ("verify", BuiltinFunctionKind::CryptoObjectVerify),
-            ],
-            Some(
-                CryptoObjectState::SignatureActive {
-                    direction: CryptoSignatureDirection::Sign,
-                    ..
-                }
-                | CryptoObjectState::SignatureFinalized {
-                    direction: CryptoSignatureDirection::Sign,
-                    ..
-                },
-            ) => &[
-                ("update", BuiltinFunctionKind::CryptoUpdate),
-                ("sign", BuiltinFunctionKind::CryptoSignFinal),
-            ],
-            Some(
-                CryptoObjectState::SignatureActive {
-                    direction: CryptoSignatureDirection::Verify,
-                    ..
-                }
-                | CryptoObjectState::SignatureFinalized {
-                    direction: CryptoSignatureDirection::Verify,
-                    ..
-                },
-            ) => &[
-                ("update", BuiltinFunctionKind::CryptoUpdate),
-                ("verify", BuiltinFunctionKind::CryptoVerifyFinal),
-            ],
-            Some(state) => match state.cipher_direction() {
-                Some(CryptoCipherDirection::Encrypt) => &[
-                    ("update", BuiltinFunctionKind::CryptoCipherUpdate),
-                    ("final", BuiltinFunctionKind::CryptoCipherFinal),
-                    ("setAutoPadding", BuiltinFunctionKind::CryptoSetAutoPadding),
-                    ("getAuthTag", BuiltinFunctionKind::CryptoGetAuthTag),
-                    ("setAAD", BuiltinFunctionKind::CryptoSetAAD),
-                ],
-                Some(CryptoCipherDirection::Decrypt) => &[
-                    ("update", BuiltinFunctionKind::CryptoCipherUpdate),
-                    ("final", BuiltinFunctionKind::CryptoCipherFinal),
-                    ("setAutoPadding", BuiltinFunctionKind::CryptoSetAutoPadding),
-                    ("setAuthTag", BuiltinFunctionKind::CryptoSetAuthTag),
-                    ("setAAD", BuiltinFunctionKind::CryptoSetAAD),
-                ],
-                None => return Ok(()),
-            },
-            _ => return Ok(()),
-        };
-        for &(name, kind) in methods {
-            let mut builtin = BuiltinFunction::new_kind(kind);
-            builtin.bound_object = Some(object_id.0);
-            self.set_object_property(object_id, name.to_string(), Value::BuiltinFunction(builtin))?;
-        }
-        Ok(())
-    }
-
+    /// The object a crypto method acts on. A method of a class prototype is
+    /// bound to no object and takes every one that has the method; the methods
+    /// that a script's `HostCall` instructions use are bound to theirs.
     pub(super) fn crypto_receiver_id(
         &self,
         receiver: Option<Value>,
@@ -3876,9 +3789,14 @@ impl InterpreterCore {
                 got: receiver.type_name().to_string(),
             });
         };
-        if builtin.bound_object != Some(object_id.0)
-            || !self.crypto_objects.contains_key(&object_id)
-        {
+        let accepted =
+            self.crypto_objects
+                .get(&object_id)
+                .is_some_and(|state| match builtin.bound_object {
+                    Some(bound) => bound == object_id.0,
+                    None => crypto_streams::accepts(state, builtin.kind),
+                });
+        if !accepted {
             return Err(InterpreterError::TypeError {
                 expected: format!("authenticated crypto receiver for {method}"),
                 got: "detached or forged receiver".to_string(),
@@ -6125,6 +6043,11 @@ impl InterpreterCore {
                     self.estimated_memory_bytes = previous_estimated_bytes;
                     return Err(error);
                 }
+                Ok(Value::Object(object_id))
+            }
+            CryptoObjectState::SignatureActive { .. } => {
+                let label = previous.lifecycle_label().join(&invocation_label);
+                self.replace_pending_hostcall_result_label(Some(label))?;
                 Ok(Value::Object(object_id))
             }
             _ => Err(InterpreterError::TypeError {

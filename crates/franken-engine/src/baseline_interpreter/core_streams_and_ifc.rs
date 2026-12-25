@@ -3,7 +3,7 @@ use super::*;
 const CONSOLE_MODULE_KEY: &str = "\0franken-engine/native-console";
 const READABLE_STREAM_BRAND_KEY: &str = "\0franken-engine/readable-stream-brand";
 const FETCH_BODY_STREAM_KEY: &str = "\0franken-engine/fetch-body-stream";
-const STREAM_FACTORY_KEY: &str = "\0franken-engine/native-stream";
+pub(super) const STREAM_FACTORY_KEY: &str = "\0franken-engine/native-stream";
 const STREAM_DUPLEX_PROTOTYPE: &str = "\0franken-engine/stream-duplex-prototype";
 const NET_SOCKET_PROTOTYPE: &str = "\0franken-engine/native-net/prototype/builtin:NetSocket";
 
@@ -16024,10 +16024,15 @@ impl InterpreterCore {
                 })
                 .collect();
             members.push(("constants", constants));
-            members.push((
-                "KeyObject",
-                Value::BuiltinFunction(BuiltinFunction::standard_constructor("KeyObject")),
-            ));
+            for name in ["KeyObject"]
+                .into_iter()
+                .chain(crypto_streams::class_names())
+            {
+                members.push((
+                    name,
+                    Value::BuiltinFunction(BuiltinFunction::standard_constructor(name)),
+                ));
+            }
             let object = self.alloc_object_with_properties(&members)?;
             self.install_web_crypto_module_exports(object)?;
             self.mutate_builtin_prototypes(|prototypes| {
@@ -16324,10 +16329,11 @@ impl InterpreterCore {
         Ok(prototype)
     }
 
-    /// Capture the intrinsic before the first stream export escapes. Future
+    /// Capture the intrinsics before the first stream export escapes. Future
     /// writes to exports.Duplex or to the constructor's prototype property
-    /// must not select a guest object as the parent of a native socket.
-    fn capture_duplex_prototype(
+    /// must not select a guest object as the parent of a native socket, nor
+    /// one to `exports.Transform` as that of a hash.
+    fn capture_stream_prototypes(
         &mut self,
         module: &Ir3Module,
         carrier: ObjectId,
@@ -16336,29 +16342,49 @@ impl InterpreterCore {
         let Some(backing) = self.function_own_property_object(module, exports)? else {
             return Ok(());
         };
-        let Some(duplex) = self
-            .heap
-            .get(backing.0 as usize)
-            .and_then(|object| object.properties.get("Duplex"))
-            .cloned()
-        else {
-            return Ok(());
-        };
-        if !matches!(
-            self.native_factory_function(&duplex),
-            Some((NativeBuiltinModule::Stream, code, Some(_)))
-                if code.name.as_deref() == Some("Duplex") && code.arity == 1
-        ) {
-            return Ok(());
+        let [transform, writable] = crypto_streams::STREAM_BASES;
+        for (name, slot) in [
+            ("Duplex", STREAM_DUPLEX_PROTOTYPE),
+            (transform, transform),
+            (writable, writable),
+        ] {
+            let Some(class) = self
+                .heap
+                .get(backing.0 as usize)
+                .and_then(|object| object.properties.get(name))
+                .cloned()
+            else {
+                return Ok(());
+            };
+            if !matches!(
+                self.native_factory_function(&class),
+                Some((NativeBuiltinModule::Stream, code, Some(_)))
+                    if code.name.as_deref() == Some(name) && code.arity == 1
+            ) {
+                return Ok(());
+            }
+            let key = RuntimePropertyKey::String(JsString::from(name));
+            self.json_observe_label(self.own_stored_runtime_property_label(backing, &key))?;
+            let prototype = self.default_constructor_prototype_for_value(module, &class)?;
+            self.json_store_parsed_property(
+                carrier,
+                JsString::from(slot),
+                Value::Object(prototype),
+            )?;
         }
-        let key = RuntimePropertyKey::String(JsString::from("Duplex"));
-        self.json_observe_label(self.own_stored_runtime_property_label(backing, &key))?;
-        let prototype = self.default_constructor_prototype_for_value(module, &duplex)?;
-        self.json_store_parsed_property(
-            carrier,
-            JsString::from(STREAM_DUPLEX_PROTOTYPE),
-            Value::Object(prototype),
-        )?;
+        let key = RuntimePropertyKey::String(JsString::from(crypto_streams::CONNECT));
+        if let Some(connect) = self.own_data_value(backing, &key) {
+            self.json_store_parsed_property(
+                carrier,
+                JsString::from(crypto_streams::CONNECT),
+                connect,
+            )?;
+        }
+        if !self.remove_object_property(backing, crypto_streams::CONNECT)? {
+            return Err(InterpreterError::InternalError {
+                details: "native stream factory omitted its crypto classes".to_string(),
+            });
+        }
         if let Some(socket) = self.builtin_prototypes.get(NET_SOCKET_PROTOTYPE).copied() {
             self.link_socket_to_duplex(socket, carrier)?;
         }
@@ -17187,6 +17213,7 @@ impl InterpreterCore {
                     "getRandomValues",
                     "KeyObject",
                 ])
+                .chain(crypto_streams::class_names())
                 .collect(),
             NativeBuiltinModule::Zlib => zlib::EXPORTS.to_vec(),
             NativeBuiltinModule::Buffer => vec![
@@ -18159,6 +18186,12 @@ impl InterpreterCore {
             }
             let inert = builtin.kind == BuiltinFunctionKind::ThrowTypeError
                 || (!setter && builtin.kind == BuiltinFunctionKind::KeyObjectMethod)
+                || builtin.kind
+                    == (if setter {
+                        BuiltinFunctionKind::CryptoStreamSetter
+                    } else {
+                        BuiltinFunctionKind::CryptoStreamGetter
+                    })
                 || (!setter
                     && builtin.kind == BuiltinFunctionKind::NativeTimerPromisesGetter
                     && builtin.bound_object.is_some_and(|holder| {
@@ -19068,11 +19101,14 @@ impl InterpreterCore {
                     self.json_store_parsed_property(carrier, JsString::from(name), selected)?;
                 }
                 if factory == NativeBuiltinModule::Stream {
-                    self.capture_duplex_prototype(module, carrier, &value)?;
+                    self.capture_stream_prototypes(module, carrier, &value)?;
                 }
                 self.mutate_builtin_prototypes(|prototypes| {
                     prototypes.insert(id.to_string(), carrier);
                 });
+                if factory == NativeBuiltinModule::Stream {
+                    self.link_crypto_stand_ins()?;
+                }
                 carrier
             }
         };

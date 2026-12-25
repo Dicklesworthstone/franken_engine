@@ -1683,6 +1683,7 @@ fn crypto_calls_and_reflect_set_keep_protected_data_in_their_results() {
         "const c = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 8 }); \
          c.setAAD(S).setAutoPadding(false); c.final(); c.getAuthTag();",
         "crypto.hash('sha256', S); crypto.getCipherInfo('aes-256-gcm', { mark: S });",
+        // Not `h.write(S)`: a stream compares the length with its buffer's.
         "crypto.scryptSync(S, 'salt', 16, { N: 16 });",
         "crypto.pbkdf2Sync(S, 'salt', 1, 16, 'sha256');",
         "crypto.timingSafeEqual(Buffer.from(S), Buffer.from(S));",
@@ -1720,6 +1721,15 @@ fn crypto_calls_and_reflect_set_keep_protected_data_in_their_results() {
             "tag of protected associated data",
             "(() => { const c = crypto.createCipheriv('aes-256-gcm', Buffer.alloc(32), iv); \
              c.setAAD(S); c.final(); return c.getAuthTag().toString('hex'); })()",
+        ),
+        (
+            "hash of text written to it",
+            "(() => { const h = crypto.createHash('sha256'); h.write(S); return h.digest('hex'); })()",
+        ),
+        (
+            "what a cipher stream gives out",
+            "(() => { const c = crypto.createCipheriv('aes-256-cbc', Buffer.alloc(32), iv); \
+             c.write(S + ' '.repeat(16)); return c.read().toString('hex'); })()",
         ),
         ("hash in one call", "crypto.hash('sha256', S)"),
         ("hash in one call, bytes", "crypto.hash('sha256', Buffer.from(S), 'buffer').toString('hex')"),
@@ -1762,6 +1772,27 @@ fn crypto_calls_and_reflect_set_keep_protected_data_in_their_results() {
         (
             "which hash is finished",
             "h[b].digest(); try { one.update('z'); } catch { emit(i); }",
+        ),
+        (
+            "which hash is written to",
+            "h[b].write('z'); if (one.digest('hex') !== empty) emit(i);",
+        ),
+        (
+            "which hash is ended",
+            "h[b].end(); if (one.writableEnded) emit(i);",
+        ),
+        (
+            "which hash gets a listener",
+            "h[b].on('x', () => emit(i)); one.emit('x');",
+        ),
+        (
+            "which hash gets a member",
+            "h[b].write = () => emit(i); one.write('z');",
+        ),
+        (
+            "how much a hash buffers",
+            "const many = crypto.createHash('sha256', { highWaterMark: [5, 6][b] }); \
+             if (many.writableHighWaterMark === 6) emit(i);",
         ),
         (
             "which hash update returns",

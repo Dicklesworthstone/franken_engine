@@ -10093,6 +10093,9 @@ impl InterpreterCore {
                 _ if builtin.kind == BuiltinFunctionKind::IntlConstructor => {
                     self.construct_intl_service(module, &builtin.module_specifier, args)?
                 }
+                Some(name) if crypto_streams::class(name).is_some() => {
+                    self.construct_crypto_class(module, name, args)?
+                }
                 _ if builtin.kind == BuiltinFunctionKind::DateConstructor => {
                     let instruction_index = u32::try_from(self.ip).unwrap_or(u32::MAX);
                     check_hostcall_capability_gate(self, "builtin:Date", instruction_index)?;
@@ -12134,6 +12137,14 @@ impl InterpreterCore {
             let parent = self.ensure_builtin_prototype(class.parent.unwrap_or("Object"))?;
             let prototype = self.alloc_object_with_prototype(Some(parent))?;
             self.install_key_prototype(class, prototype)?;
+            self.mutate_builtin_prototypes(|bp| {
+                bp.insert(canonical.to_string(), prototype);
+            });
+            return Ok(prototype);
+        }
+
+        if let Some(class) = crypto_streams::class(canonical) {
+            let prototype = self.new_crypto_class_prototype(class)?;
             self.mutate_builtin_prototypes(|bp| {
                 bp.insert(canonical.to_string(), prototype);
             });
@@ -14839,6 +14850,7 @@ impl InterpreterCore {
             .chain(FUNCTION_KIND_INTRINSICS)
             .chain(temporal::CLASSES.iter().map(|class| class.name))
             .chain(crypto_keys::CLASSES.iter().map(|class| class.name))
+            .chain(crypto_streams::class_names())
             .find(|name| *name == &*builtin.module_specifier)
             .ok_or_else(|| InterpreterError::TypeError {
                 expected: "standard constructor".to_string(),
@@ -15033,6 +15045,7 @@ impl InterpreterCore {
                 _ => temporal::class(name)
                     .map(|class| class.length)
                     .or_else(|| crypto_keys::class(name).map(|class| class.length))
+                    .or_else(|| crypto_streams::class(name).map(|class| class.length))
                     .unwrap_or(1),
             }),
             "error" | "json" | "redirect" if name == "Response" => {
@@ -15243,6 +15256,9 @@ impl InterpreterCore {
                 "TypeError",
                 format!("Class constructor {name} cannot be invoked without 'new'"),
             )),
+            name if crypto_streams::class(name).is_some() => {
+                self.construct_crypto_class(module, name, args)
+            }
             name if event_target::EVENT_TARGET_FAMILY.contains(&name)
                 || temporal::class(name).is_some()
                 || matches!(name, "Blob" | "Headers" | "Response" | "Request") =>
@@ -15518,18 +15534,8 @@ impl InterpreterCore {
         self.gc_exit_builtin();
         let result = self.dispatch_builtin_hostcall(&tag, args, Some(module));
         self.gc_enter_builtin();
-        if let Ok(Value::Object(object_id)) = &result
-            && matches!(
-                tag.as_str(),
-                "builtin:CryptoCreateHash"
-                    | "builtin:CryptoCreateHmac"
-                    | "builtin:CryptoCreateCipheriv"
-                    | "builtin:CryptoCreateDecipheriv"
-                    | "builtin:CryptoCreateSign"
-                    | "builtin:CryptoCreateVerify"
-            )
-        {
-            self.install_crypto_runtime_methods(*object_id)?;
+        if let Ok(object) = &result {
+            self.join_created_crypto_class(&tag, object, args)?;
         }
         result
     }

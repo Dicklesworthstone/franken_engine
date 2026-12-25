@@ -1,0 +1,83 @@
+hash class: Hash,[object Object],object
+hash is a: true,true,true,true,true,true
+hash has: function,function,function,function,function,function,function,function,function,function,function,function,function,function
+hash in: true,true,true,true,false
+hash state: true,true,false,false,false,false,65536,65536
+hash chain: function,true,true,2
+hmac class: Hmac,[object Object],object
+hmac is a: true,true,true,true,true,true
+hmac has: function,function,function,function,function,function,function,function,function,function,function,function,function,function
+hmac in: true,true,true,true,false
+hmac state: true,true,false,false,false,false,65536,65536
+hmac chain: function,true,true,3
+cipher class: Cipheriv,[object Object],object
+cipher is a: true,true,true,true,true,true
+cipher has: function,function,function,function,function,function,function,function,function,function,function,function,function,function
+cipher in: true,true,true,true,false
+cipher state: true,true,false,false,false,false,65536,65536
+cipher chain: function,true,true,4
+decipher class: Decipheriv,[object Object],object
+decipher is a: true,true,true,true,true,true
+decipher has: function,function,function,function,function,function,function,function,function,function,function,function,function,function
+decipher in: true,true,true,true,false
+decipher state: true,true,false,false,false,false,65536,65536
+decipher chain: function,true,true,4
+sign class: Sign,[object Object],object
+sign is a: false,false,false,true,true,true
+sign has: function,function,function,function,function,function,undefined,undefined,function,undefined,undefined,function,undefined,function
+sign in: true,true,true,true,false
+sign state: ,true,false,false,,false,65536,
+sign chain: function,true,true,2
+verify class: Verify,[object Object],object
+verify is a: false,false,false,true,true,true
+verify has: function,function,function,function,function,function,undefined,undefined,function,undefined,undefined,function,undefined,function
+verify in: true,true,true,true,false
+verify state: ,true,false,false,,false,65536,
+verify chain: function,true,true,2
+members of Hash: _flush,_transform,constructor,copy,digest,update
+members of Hmac: _flush,_transform,constructor,digest,update
+members of Cipheriv: _flush,_transform,constructor,final,getAuthTag,setAAD,setAutoPadding,update
+members of Decipheriv: _flush,_transform,constructor,final,setAAD,setAuthTag,setAutoPadding,update
+members of Sign: _write,constructor,sign,update
+members of Verify: _write,constructor,update,verify
+hash by class: ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb
+hash by new: ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb
+cipher by class: 6e1c4a3f4c7e3173bf8675e9b6fa8f40
+copy is a Hash: true
+borrowed method: 2d711642
+method of the prototype: 2d711642
+attributes: function/true/false/true,function/true/true/true,function/true/true/true
+subclass: true,true,Own,242ed53862c43c5be5f2c5213586d50724138dea7ae1d8760752c91f315dcd31
+added method: ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb,true,
+assigned member: mine x,true,true
+method of a plain object: TypeError
+own names: _options
+docs example 1307990e6ba5ca145eb35e99182a9bec46531bc54ddf656a602c780fa0240dee
+hash data ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+hash end
+hash text ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+finish ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+hmac finish "" 9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab
+mixed ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+hex chunk 06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8
+piped 3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282
+there and back AAAAAAAAAAAAAAAA
+there and back AAAABBBBBBBBBBBB
+there and back BBBBBBBB
+cipher parts 32,16
+bad decipher Error ERR_OSSL_BAD_DECRYPT: error:1C800064:Provider routines::bad decrypt true
+pipeline fails Error ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH: error:1C80006B:Provider routines::wrong final block length
+gcm undefined 4a90c6772d47 e898a7d48512934f85253ba26b1e9765 onetwo
+for await ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+options 5 5
+destroyed true
+write after end Error ERR_STREAM_WRITE_AFTER_END: write after end
+write 5 TypeError ERR_INVALID_ARG_TYPE: The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)
+early listeners finish true
+promised pipeline ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb
+own event 3 0
+sign finish
+sign returns true true false true
+verify finish true
+others unchanged false true
+digest, then write Error ERR_CRYPTO_HASH_UPDATE_FAILED: Hash update failed

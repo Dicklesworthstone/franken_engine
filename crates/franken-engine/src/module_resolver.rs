@@ -745,6 +745,7 @@ pub enum NativeBuiltinModule {
     V8,
     WorkerThreads,
     Cluster,
+    Vm,
 }
 
 /// Where what a module load returns came from. It decides the label.
@@ -818,6 +819,7 @@ impl NativeBuiltinModule {
             "v8" | "node:v8" => Some(Self::V8),
             "worker_threads" | "node:worker_threads" => Some(Self::WorkerThreads),
             "cluster" | "node:cluster" => Some(Self::Cluster),
+            "vm" | "node:vm" => Some(Self::Vm),
             _ => None,
         }
     }
@@ -869,6 +871,7 @@ impl NativeBuiltinModule {
             Self::V8 => "node:v8",
             Self::WorkerThreads => "node:worker_threads",
             Self::Cluster => "node:cluster",
+            Self::Vm => "node:vm",
         }
     }
 
@@ -6765,6 +6768,7 @@ mod tests {
             "v8",
             "worker_threads",
             "cluster",
+            "vm",
         ] {
             let builtin = NativeBuiltinModule::from_specifier(name).unwrap();
             assert_eq!(builtin.canonical_specifier(), format!("node:{name}"));
@@ -6876,6 +6880,7 @@ mod tests {
             NativeBuiltinModule::V8,
             NativeBuiltinModule::WorkerThreads,
             NativeBuiltinModule::Cluster,
+            NativeBuiltinModule::Vm,
         ] {
             let original = builtin.record("captured:graph:native");
             if original

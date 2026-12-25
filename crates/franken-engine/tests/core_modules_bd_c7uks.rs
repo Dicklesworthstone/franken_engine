@@ -1,5 +1,5 @@
-//! `constants`, `dns`, `http2`, `v8`, `worker_threads` and `cluster` as modules
-//! that a program can load (bd-c7uks), all of `module` (bd-9qapu), the classes
+//! `constants`, `dns`, `http2`, `v8`, `worker_threads`, `cluster` and `vm` as
+//! modules that a program can load (bd-c7uks), all of `module` (bd-9qapu), the classes
 //! of `http` (bd-m7mgf), those of `zlib` (bd-bogmv), and the globals that come
 //! with `worker_threads` (bd-zf91j). Packages such as `graceful-fs`, `koa`, `axios`,
 //! `pino`, `@babel/core` and `express` load them on their way and used to stop
@@ -120,6 +120,43 @@ fn http2_has_the_tables_and_settings_of_node() {
 #[test]
 fn v8_answers_what_needs_no_v8() {
     matches_node("v8");
+}
+
+/// `require('vm')` worked in the program's own first file only, so `jsdom` and
+/// `jsonpath-plus` stopped while they loaded. What runs code still refuses, in
+/// a package as in the first file.
+#[test]
+fn vm_loads_in_every_file_and_runs_no_code() {
+    matches_node("vm");
+    let files = [
+        (
+            "main.cjs",
+            "const vm = require('vm'), jsonpath = require('./lib.cjs');\n\
+             console.log(jsonpath.vm === vm, jsonpath.find([1, 2, 3], 'x > 1'));\n\
+             import('./lib.mjs').then((lib) => console.log(lib.same(vm), lib.names));",
+        ),
+        (
+            "lib.cjs",
+            "const vm = require('node:vm');\n\
+             exports.vm = vm;\n\
+             exports.find = (list, filter) => {\n\
+               const tried = [() => new vm.Script(filter), () => vm.createContext({ list }),\n\
+                 () => vm.runInNewContext(filter, { x: 1 }), () => vm.runInThisContext(filter),\n\
+                 () => vm.compileFunction(filter)];\n\
+               return tried.map((run) => { try { run(); return 'ran'; } catch (error) { return error.name; } }).join();\n\
+             };",
+        ),
+        (
+            "lib.mjs",
+            "import vm, { Script, constants } from 'node:vm';\n\
+             export const same = (other) => other === vm && Script === vm.Script;\n\
+             export const names = Object.keys(constants).length;",
+        ),
+    ];
+    assert_eq!(
+        prints(&files, &[]),
+        "true EvalError,EvalError,EvalError,EvalError,EvalError\ntrue 2"
+    );
 }
 
 #[test]
@@ -387,7 +424,7 @@ fn the_list_of_core_modules_follows_the_selected_release() {
     }
 }
 
-const MODULES: [&str; 10] = [
+const MODULES: [&str; 11] = [
     "constants",
     "dns",
     "dns/promises",
@@ -397,6 +434,7 @@ const MODULES: [&str; 10] = [
     "v8",
     "worker_threads",
     "cluster",
+    "vm",
     "zlib",
 ];
 

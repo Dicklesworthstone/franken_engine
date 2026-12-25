@@ -2093,7 +2093,7 @@ mod tests {
         write_package_fixture(
             root.path(),
             "package.json",
-            r##"{"imports":{"#path":"path","#parts/*":"path/*","#dual":{"import":"path/posix","require":"./fallback.cjs"},"#invalid":"node:path","#opaque":"vm"}}"##,
+            r##"{"imports":{"#path":"path","#parts/*":"path/*","#dual":{"import":"path/posix","require":"./fallback.cjs"},"#invalid":"node:path","#opaque":"inspector"}}"##,
         );
         write_package_fixture(root.path(), "fallback.cjs", "module.exports = 42;");
         // A user package with the core module's name must not be selected.
@@ -2109,7 +2109,7 @@ mod tests {
         );
         write_package_fixture(
             root.path(),
-            "node_modules/vm/index.js",
+            "node_modules/inspector/index.js",
             "throw 'unsupported core module was shadowed';",
         );
         let core = package_test_core(root.path());

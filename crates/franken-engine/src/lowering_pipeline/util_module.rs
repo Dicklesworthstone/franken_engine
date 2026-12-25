@@ -311,30 +311,51 @@ const TIMERS_PLACEHOLDERS: [(&str, &str); 3] = [
 
 /// `vm`: Node's members, but the engine has no vm contexts, so every entry
 /// point that would run code refuses when called, as `eval` does without the
-/// runtime.eval grant. Loading the module runs nothing.
+/// runtime.eval grant. Loading the module runs nothing, and that is all that
+/// `jsdom` without scripts and `jsonpath-plus` need of it.
 const VM_SOURCE: &str = r#"(function () {
   'use strict';
   function refuse() {
     throw new EvalError('code generation from strings is not permitted: the vm module has no contexts in this engine');
   }
-  function Script() {
-    refuse();
+  function received(value) {
+    if (value === null || value === undefined) return `Received ${value}`;
+    if (typeof value === 'function') return `Received function ${value.name}`;
+    let shown = typeof value === 'bigint' ? `${value}n` : String(value);
+    if (shown.length > 28) shown = `${shown.slice(0, 25)}...`;
+    return `Received type ${typeof value} (${typeof value === 'string' ? `'${shown}'` : shown})`;
   }
-  function isContext(object) {
-    if (object === null || (typeof object !== 'object' && typeof object !== 'function')) {
-      throw new TypeError('The "object" argument must be of type object');
-    }
-    return false;
+  class Script {
+    constructor(code, options = {}) { refuse(); }
+    runInThisContext(options) { refuse(); }
+    runInContext(contextifiedObject, options) { refuse(); }
+    runInNewContext(contextObject, options) { refuse(); }
   }
   return {
-    Script: Script,
-    createContext: refuse,
-    isContext: isContext,
-    runInContext: refuse,
-    runInNewContext: refuse,
-    runInThisContext: refuse,
-    compileFunction: refuse,
-    createScript: refuse
+    Script,
+    createContext(contextObject = {}, options = {}) { refuse(); },
+    createScript(code, options) { refuse(); },
+    runInContext(code, contextifiedObject, options) { refuse(); },
+    runInNewContext(code, contextObject, options) { refuse(); },
+    runInThisContext(code, options) { refuse(); },
+    isContext(object) {
+      if (object === null || typeof object !== 'object') {
+        const error = new TypeError(`The "object" argument must be of type object. ${received(object)}`);
+        error.code = 'ERR_INVALID_ARG_TYPE';
+        throw error;
+      }
+      return false;
+    },
+    compileFunction(code, params, options = {}) { refuse(); },
+    measureMemory(options = {}) {
+      const error = new TypeError('The feature vm.measureMemory is unavailable in this engine');
+      error.code = 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM';
+      throw error;
+    },
+    constants: Object.freeze(Object.assign(Object.create(null), {
+      USE_MAIN_CONTEXT_DEFAULT_LOADER: Symbol('vm_dynamic_import_main_context_default'),
+      DONT_CONTEXTIFY: Symbol('vm_context_no_contextify')
+    }))
   };
 })()"#;
 
@@ -602,7 +623,7 @@ const DIAGNOSTICS_CHANNEL_GLOBALS: [&str; 7] = [
     "queueMicrotask",
 ];
 
-const VM_GLOBALS: [&str; 2] = ["EvalError", "TypeError"];
+const VM_GLOBALS: [&str; 5] = ["EvalError", "Object", "String", "Symbol", "TypeError"];
 const TTY_GLOBALS: [&str; 3] = ["Error", "RangeError", "String"];
 const PUNYCODE_GLOBALS: [&str; 3] = ["Math", "RangeError", "String"];
 
@@ -996,6 +1017,10 @@ fn native_runtime_wrapper(native: NativeBuiltinModule) -> Option<(&'static str, 
         NativeBuiltinModule::Tty => Some((
             "module.exports = require('tty');",
             TTY_SOURCE.len() + loader_bytes,
+        )),
+        NativeBuiltinModule::Vm => Some((
+            "module.exports = require('vm');",
+            VM_SOURCE.len() + loader_bytes,
         )),
         NativeBuiltinModule::Punycode => Some((
             "module.exports = require('punycode');",
@@ -2295,6 +2320,7 @@ impl BuiltinRewriter {
                     | PureModule::StreamConsumers
                     | PureModule::WebStreams
                     | PureModule::Tty
+                    | PureModule::Vm
                     | PureModule::Punycode
             )
         {

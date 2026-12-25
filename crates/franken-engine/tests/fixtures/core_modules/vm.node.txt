@@ -1,0 +1,15 @@
+members -> Script,createContext,createScript,runInContext,runInNewContext,runInThisContext,isContext,compileFunction,measureMemory,constants
+lengths -> 1,0,2,3,3,2,1,2,0
+script -> constructor,runInContext,runInNewContext,runInThisContext
+constants -> USE_MAIN_CONTEXT_DEFAULT_LOADER Symbol(vm_dynamic_import_main_context_default),DONT_CONTEXTIFY Symbol(vm_context_no_contextify)
+constants stay -> true
+isContext -> false
+isContext -> false
+isContext !! TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received function named
+isContext -> false
+isContext !! TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received null
+isContext !! TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received undefined
+isContext !! TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received type number (1)
+isContext !! TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received type string ('a text longer than what i...')
+isContext !! TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received type boolean (true)
+isContext !! TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received type bigint (5n)

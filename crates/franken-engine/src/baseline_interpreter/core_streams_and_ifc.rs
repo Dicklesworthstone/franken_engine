@@ -16970,6 +16970,7 @@ impl InterpreterCore {
             | NativeBuiltinModule::AsyncHooks
             | NativeBuiltinModule::Process
             | NativeBuiltinModule::Tty
+            | NativeBuiltinModule::Vm
             | NativeBuiltinModule::Punycode
             | NativeBuiltinModule::Constants
             | NativeBuiltinModule::Dns
@@ -17339,6 +17340,18 @@ impl InterpreterCore {
             }
             NativeBuiltinModule::AsyncHooks => vec!["AsyncLocalStorage", "AsyncResource"],
             NativeBuiltinModule::Tty => vec!["isatty", "ReadStream", "WriteStream"],
+            NativeBuiltinModule::Vm => vec![
+                "Script",
+                "createContext",
+                "createScript",
+                "runInContext",
+                "runInNewContext",
+                "runInThisContext",
+                "isContext",
+                "compileFunction",
+                "measureMemory",
+                "constants",
+            ],
             NativeBuiltinModule::Punycode => vec![
                 "version",
                 "ucs2",
@@ -18262,6 +18275,7 @@ impl InterpreterCore {
             }
             NativeBuiltinModule::AsyncHooks => "\0franken-engine/native-async_hooks/esm",
             NativeBuiltinModule::Tty => "\0franken-engine/native-tty/esm",
+            NativeBuiltinModule::Vm => "\0franken-engine/native-vm/esm",
             NativeBuiltinModule::Punycode => "\0franken-engine/native-punycode/esm",
             NativeBuiltinModule::Constants => "\0franken-engine/native-constants/esm",
             NativeBuiltinModule::Dns => "\0franken-engine/native-dns/esm",
@@ -18894,6 +18908,9 @@ impl InterpreterCore {
                 "\0franken-engine/native-tty",
                 None,
             ),
+            NativeBuiltinModule::Vm => {
+                (NativeBuiltinModule::Vm, "\0franken-engine/native-vm", None)
+            }
             NativeBuiltinModule::Process => (
                 NativeBuiltinModule::Process,
                 "\0franken-engine/native-process",

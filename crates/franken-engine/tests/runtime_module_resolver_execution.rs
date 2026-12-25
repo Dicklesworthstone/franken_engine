@@ -208,6 +208,7 @@ impl OpaqueResolver {
             NativeBuiltinModule::V8,
             NativeBuiltinModule::WorkerThreads,
             NativeBuiltinModule::Cluster,
+            NativeBuiltinModule::Vm,
         ] {
             let canonical = native.canonical_specifier();
             let names = [

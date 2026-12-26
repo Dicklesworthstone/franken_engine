@@ -10,6 +10,8 @@ const reference = require('node:buffer');
 const web = require('node:stream/web');
 const source = fs.readFileSync(process.env.BUFFER_FILES_SOURCE || path.join(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/buffer_file_module.js'), 'utf8');
+const readerSource = fs.readFileSync(path.join(__dirname,
+  '../../crates/franken-engine/src/lowering_pipeline/blob_stream.js'), 'utf8');
 const hostBlob = reference.Blob;
 const nativeSize = Object.getOwnPropertyDescriptor(hostBlob.prototype, 'size');
 const nativeType = Object.getOwnPropertyDescriptor(hostBlob.prototype, 'type');
@@ -31,8 +33,6 @@ function factory(options = {}) {
         Reflect.apply(nativeArrayBuffer, this, []);
     }
   }
-  // Leave stream without an own descriptor so the production installer
-  // defines it. The post-install assertion rejects an inherited Node fallback.
   Object.defineProperties(PayloadBlob.prototype, {
     size: nativeSize, type: nativeType,
   });
@@ -61,15 +61,27 @@ function factory(options = {}) {
     iterator: Symbol.iterator, tag: Symbol.toStringTag,
     iteratorPrototype: Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())),
   };
-  Object.defineProperty(context, '__franken_buffer_web_streams', {
-    get() { stats.dependencies++; return options.web || web; },
+  // Model only the native method dispatch. Run the exact private byte reader
+  // with instrumented binary operations and the host Web Stream classes.
+  context.__franken_web_binary_primordials = () => context.__franken_buffer_primordials;
+  const installReader = vm.runInNewContext(readerSource, context, { filename: 'blob_stream.js' });
+  let reader;
+  function stream() {
+    Reflect.apply(nativeSize.get, this, []);
+    if (reader === undefined) {
+      stats.dependencies++;
+      reader = installReader({ ...web })['\u0000franken-engine/blob-stream'];
+      assert.equal(typeof reader, 'function');
+    }
+    return reader(this, false);
+  }
+  Object.defineProperty(PayloadBlob.prototype, 'stream', {
+    value: stream, enumerable: true, configurable: true, writable: true,
   });
   const module = { Blob: PayloadBlob };
   const install = vm.runInNewContext(source, context, { filename: 'buffer_file_module.js' });
   install(module);
-  assert.equal(Object.hasOwn(PayloadBlob.prototype, 'stream'), true,
-    'the production installer must supply its own Blob stream');
-  assert.equal(typeof PayloadBlob.prototype.stream, 'function');
+  assert.equal(PayloadBlob.prototype.stream, stream, 'Buffer must preserve the native Blob method');
   return { module, stats, install, context };
 }
 const microtasks = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
@@ -381,13 +393,14 @@ test('already supplied File and Blob streaming implementations are retained', ()
 
 test('full buffer-source composition exports File without replacing Buffer or initializing streams', async () => {
   const { module, stats, context } = factory();
-  delete module.Blob.prototype.stream;
+  const stream = module.Blob.prototype.stream;
   const base = fs.readFileSync(path.join(__dirname,
     '../../crates/franken-engine/src/lowering_pipeline/buffer_module.js'), 'utf8');
   Object.assign(context, { Blob: module.Blob, Buffer, File: undefined, atob, btoa, TextDecoder });
   const composite = vm.runInNewContext('(' + source + ')(' + base + ')', context);
   assert.equal(composite.Buffer, Buffer);
   assert.equal(Object.hasOwn(composite.Blob.prototype, 'stream'), true);
+  assert.equal(composite.Blob.prototype.stream, stream);
   assert.equal(stats.dependencies, 0);
   const file = new composite.File(['composed'], 'x', { lastModified: 0 });
   assert.equal((await contents(file.stream())).toString(), 'composed');

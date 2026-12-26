@@ -60,6 +60,68 @@ fn run_for_target(
 }
 
 #[test]
+fn global_blob_has_independent_default_and_byob_readers_before_any_import() {
+    let source = r#"
+const names=Object.getOwnPropertyNames(Blob.prototype);
+console.log(names.includes('bytes'),names.includes('stream'),Blob.prototype.stream.length);
+const blob=new Blob(['AB!']);
+blob.slice=()=>{throw Error('public slice');};
+blob.arrayBuffer=()=>{throw Error('public read');};
+const one=blob.stream().getReader();
+const two=blob.stream().getReader({mode:'byob'});
+(async function(){
+ const first=await two.read(new Uint8Array(2));
+ console.log(first.done,Array.from(first.value).join(','));
+ first.value[0]=0;
+ const all=await one.read();
+ console.log(Array.from(all.value).join(','),(await one.read()).done);
+ const last=await two.read(new Uint8Array(2));
+ console.log(last.done,last.value[0],(await two.read(new Uint8Array(1))).done);
+})();
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run(source, ParseGoal::Script, lane),
+            [
+                "true true 0",
+                "false 65,66",
+                "65,66,33 true",
+                "false 33 true"
+            ]
+        );
+    }
+}
+
+#[test]
+fn blob_text_stream_tracks_target_and_decodes_across_the_pull_boundary() {
+    let source = r#"
+const names=Object.getOwnPropertyNames(Blob.prototype);
+console.log(typeof Blob.prototype.textStream,names.includes('textStream'));
+if(typeof Blob.prototype.textStream==='function'){
+ const blob=new Blob(['a'.repeat(65535),'€!']);
+ const reader=blob.textStream().getReader();
+ (async function(){
+  let text='';
+  for(;;){const part=await reader.read();if(part.done)break;text+=part.value;}
+  console.log(text.length,text.slice(-2));
+ })();
+}
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run_for_target(source, ParseGoal::Script, lane, NodeBuiltinTarget::Node22),
+            ["undefined false"]
+        );
+        for target in [NodeBuiltinTarget::Node24, NodeBuiltinTarget::Node26] {
+            assert_eq!(
+                run_for_target(source, ParseGoal::Script, lane, target),
+                ["function true", "65537 €!"]
+            );
+        }
+    }
+}
+
+#[test]
 fn files_retain_native_blob_storage_and_module_identity() {
     let source = r#"
 const {File, Blob}=require('buffer');
@@ -93,6 +155,8 @@ fn esm_files_use_the_same_byte_stream_constructor_and_byob_eof() {
     let source = r#"
 import {File as BinaryFile, Blob} from 'node:buffer';
 import {ReadableStream} from 'node:stream/web';
+import * as web from 'node:stream/web';
+console.log(Object.getOwnPropertyNames(web).includes('\u0000franken-engine/blob-stream'));
 const WeakMap='guest', Date='guest', Symbol='guest', process='guest';
 const file=new BinaryFile(['abcde'],'data.bin',{lastModified:0});
 const stream=file.stream();console.log(stream instanceof ReadableStream,file instanceof Blob);
@@ -105,7 +169,12 @@ const end=await reader.read(new Uint8Array(2));console.log(end.done,end.value.by
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         assert_eq!(
             run(source, ParseGoal::Module, lane),
-            ["true true", "false 97,98 true 99,100,101", "true 0",]
+            [
+                "false",
+                "true true",
+                "false 97,98 true 99,100,101",
+                "true 0",
+            ]
         );
     }
 }

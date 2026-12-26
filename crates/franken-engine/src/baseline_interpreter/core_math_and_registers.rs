@@ -15744,7 +15744,7 @@ impl InterpreterCore {
     /// The builtin method `key` that the canonical prototype registered as
     /// `name` in `builtin_prototypes` supplies virtually (bd-9vouw.17): these
     /// prototypes do not store their methods as own heap properties.
-    pub(super) fn canonical_prototype_method(name: &str, key: &str) -> Option<Value> {
+    pub(super) fn canonical_prototype_method(&self, name: &str, key: &str) -> Option<Value> {
         let defined = |value: Value| (!matches!(value, Value::Undefined)).then_some(value);
         match name {
             "EventTarget" | "Event" | "AbortController" | "AbortSignal" => {
@@ -15809,6 +15809,12 @@ impl InterpreterCore {
                     iterator_handle: None,
                     bound_object: None,
                 }))
+            }
+            "Blob"
+                if key == "textStream"
+                    && self.config.node_builtins == NodeBuiltinTarget::Node22 =>
+            {
+                None
             }
             "Blob" => BuiltinFunction::blob_method(key).map(Value::BuiltinFunction),
             _ => None,
@@ -15886,7 +15892,7 @@ impl InterpreterCore {
                 None
             }
             _ if VIRTUAL_METHOD_PROTOTYPES.contains(&name) => {
-                Self::canonical_prototype_method(name, key)
+                self.canonical_prototype_method(name, key)
             }
             _ => None,
         }

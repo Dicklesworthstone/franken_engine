@@ -3135,7 +3135,7 @@ impl InterpreterCore {
             return Some(val);
         }
 
-        let val = Self::canonical_prototype_method("String", key_str)?;
+        let val = self.canonical_prototype_method("String", key_str)?;
         *current_slot = IpIcSlot::StringProtoMethod(Box::new(StringProtoMethodIc {
             key: key.clone(),
             proto_id: None,

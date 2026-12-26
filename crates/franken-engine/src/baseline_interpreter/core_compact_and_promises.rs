@@ -6687,7 +6687,7 @@ impl InterpreterCore {
             return Ok((value, Some(prototype)));
         }
         if let Some(name) = key.as_str() {
-            if let Some(value) = Self::canonical_prototype_method(type_name, name) {
+            if let Some(value) = self.canonical_prototype_method(type_name, name) {
                 return Ok((value, None));
             }
             if name == "constructor" && type_name == "Promise" {

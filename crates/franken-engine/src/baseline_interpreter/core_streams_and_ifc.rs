@@ -19096,7 +19096,11 @@ impl InterpreterCore {
                             details: "native stream factory exported a non-object".to_string(),
                         });
                     };
-                    for name in [READABLE_STREAM_BRAND_KEY, FETCH_BODY_STREAM_KEY] {
+                    for name in [
+                        READABLE_STREAM_BRAND_KEY,
+                        FETCH_BODY_STREAM_KEY,
+                        blob::STREAM_KEY,
+                    ] {
                         let key = RuntimePropertyKey::String(JsString::from(name));
                         let predicate = match self
                             .heap

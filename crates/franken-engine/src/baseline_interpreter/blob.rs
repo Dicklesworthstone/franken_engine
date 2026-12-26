@@ -2,18 +2,23 @@
 //! is an immutable byte sequence with a MIME type. The engine keeps both in
 //! the object's `blob` slot, so no guest-visible property holds them (the
 //! bd-9vouw.150 lesson); `size` and `type` are accessors on Blob.prototype
-//! (prototype_getters), `slice`, `text`, `bytes` and `arrayBuffer` its methods, and
+//! (prototype_getters), its streams use the shared Web Streams factory, and
 //! its @@toStringTag is "Blob". sqids checks `new Blob([alphabet]).size`
 //! against the alphabet's length to refuse multibyte alphabets.
-//!
-//! Not modeled: `stream()`, `File`, the `endings: 'native'`
-//! option, structured cloning of a blob.
 
 use super::*;
 
 /// The methods of Blob.prototype; a [`BuiltinFunctionKind::BlobMethod`]'s
 /// specifier is one of them.
-pub(super) const BLOB_METHODS: [&str; 4] = ["slice", "text", "arrayBuffer", "bytes"];
+pub(super) const BLOB_METHODS: [&str; 6] = [
+    "slice",
+    "text",
+    "arrayBuffer",
+    "bytes",
+    "stream",
+    "textStream",
+];
+pub(super) const STREAM_KEY: &str = "\0franken-engine/blob-stream";
 
 /// Private per-interpreter Blob object-URL registry stored in
 /// `builtin_prototypes` so it participates in GC root tracing, snapshot
@@ -448,7 +453,7 @@ impl InterpreterCore {
         }
     }
 
-    /// Blob.prototype.slice / text / arrayBuffer / bytes. A result
+    /// Blob prototype methods. A result
     /// carries the receiver's label, its object label and the arguments'.
     pub(super) fn blob_method(
         &mut self,
@@ -474,6 +479,10 @@ impl InterpreterCore {
             label = label.join(object_label);
         }
         match method {
+            "stream" | "textStream" => self.scoped_conversion(|core| {
+                core.json_observe_label(label)?;
+                core.create_blob_stream(module, receiver, method == "textStream")
+            }),
             "slice" => {
                 if let Some(prior) = self.take_pending_hostcall_result_label() {
                     label = label.join(&prior);

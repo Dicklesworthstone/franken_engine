@@ -29,10 +29,6 @@
   const blobSize = primordials.blobSize;
   const blobType = primordials.blobType;
   const blobSlice = primordials.blobSlice;
-  const blobArrayBuffer = primordials.blobArrayBuffer;
-  const Bytes = primordials.Uint8Array;
-  const byteSet = primordials.byteSet;
-  const typedLength = primordials.typedLength;
   let metadata;
   let filePrototype;
 
@@ -223,78 +219,5 @@
   define(module, '__franken_file_from_blob', internal);
   internal.value = cloneFile;
   define(module, '__franken_clone_file', internal);
-  // The byte-stream machinery is the same private module as stream/web. Its
-  // constructor/protocols are acquired on first stream(), not on a Buffer
-  // import or File construction. Loading that dependency confers no I/O.
-  let protocols;
-  function streamProtocols() {
-    if (protocols === undefined) {
-      const web = __franken_buffer_web_streams;
-      const controller = web.ReadableByteStreamController.prototype;
-      const request = web.ReadableStreamBYOBRequest.prototype;
-      protocols = {
-        Stream: web.ReadableStream,
-        request: descriptor(request, 'view').get,
-        controllerRequest: descriptor(controller, 'byobRequest').get,
-        respond: request.respond,
-        enqueue: controller.enqueue,
-        close: controller.close
-      };
-    }
-    return protocols;
-  }
-  function byteStream(payload, size) {
-    const operations = streamProtocols();
-    let offset = 0;
-    let cancelled = false;
-    function finish(controller) {
-      payload = undefined;
-      apply(operations.close, controller, []);
-      // At EOF a BYOB read (including one with min > bytes available) still
-      // owns its destination. Commit its final partial/empty result explicitly.
-      const request = apply(operations.controllerRequest, controller, []);
-      if (request !== null) apply(operations.respond, request, [0]);
-    }
-    return new operations.Stream({
-      type: 'bytes',
-      async pull(controller) {
-        if (cancelled) return;
-        if (offset === size) { finish(controller); return; }
-        try {
-          const request = apply(operations.controllerRequest, controller, []);
-          const view = request === null ? undefined : apply(operations.request, request, []);
-          let count = size - offset;
-          if (count > 65536) count = 65536;
-          if (view !== undefined) {
-            const available = apply(typedLength, view, []);
-            if (count > available) count = available;
-          }
-          // Only the demanded range is copied. A large immutable Blob is not
-          // first converted to one whole ArrayBuffer, nor prefetched at load.
-          const part = apply(blobSlice, payload, [offset, offset + count]);
-          const bytes = new Bytes(await apply(blobArrayBuffer, part, []));
-          if (cancelled) return;
-          if (apply(typedLength, bytes, []) !== count) {
-            throw new TypeError('Blob binary read returned an unexpected byte count');
-          }
-          offset += count;
-          if (request === null) apply(operations.enqueue, controller, [bytes]);
-          else {
-            apply(byteSet, view, [bytes]);
-            apply(operations.respond, request, [count]);
-          }
-          if (offset === size) finish(controller);
-        } catch (failure) { payload = undefined; throw failure; }
-      },
-      cancel() { cancelled = true; payload = undefined; }
-    }, { highWaterMark: 0 });
-  }
-  if (descriptor(BlobClass.prototype, 'stream') === undefined) {
-    property(BlobClass.prototype, 'stream', function stream() {
-      // Authenticate before acquiring the stream dependency. Own size/slice/
-      // arrayBuffer properties cannot substitute bytes or redirect the reader.
-      return byteStream(this, apply(blobSize, this, []));
-    });
-  }
   return module;
 })

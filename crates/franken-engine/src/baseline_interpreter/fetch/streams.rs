@@ -144,13 +144,40 @@ impl InterpreterCore {
             details: "Fetch stream operation requires its executing module".to_string(),
         })?;
         self.with_gc_nested_request(arguments.clone(), |core| {
-            core.call_fetch_stream_protocol(module, arguments)
+            core.call_web_stream_protocol(module, BODY_PROTOCOL, arguments)
         })
     }
 
-    fn call_fetch_stream_protocol(
+    /// Keep the authenticated Blob live across lazy initialization and the
+    /// reader constructor. Each call creates an independent pull cursor.
+    pub(in crate::baseline_interpreter) fn create_blob_stream(
         &mut self,
         module: &Ir3Module,
+        receiver: Value,
+        text: bool,
+    ) -> Result<Value, InterpreterError> {
+        let pins = self.gc_pin_network_values([receiver.clone()]);
+        let result = (|| {
+            let args = vec![receiver, Value::Bool(text)];
+            let value = self.with_gc_nested_request(args.clone(), |core| {
+                core.call_web_stream_protocol(module, blob::STREAM_KEY, args)
+            })?;
+            let Value::Object(stream) = value else {
+                return Err(InterpreterError::InternalError {
+                    details: "private Blob reader returned a non-object".to_string(),
+                });
+            };
+            self.join_object_mutation_label(stream, &self.json_parse_context_label()?)?;
+            Ok(value)
+        })();
+        self.gc_unpin_network_values(pins);
+        result
+    }
+
+    fn call_web_stream_protocol(
+        &mut self,
+        module: &Ir3Module,
+        name: &'static str,
         arguments: Vec<Value>,
     ) -> Result<Value, InterpreterError> {
         self.source_builtin_module(module, NativeBuiltinModule::StreamWeb, None)?;
@@ -161,12 +188,12 @@ impl InterpreterCore {
             .ok_or_else(|| InterpreterError::InternalError {
                 details: "native stream factory lost its private carrier".to_string(),
             })?;
-        let key = RuntimePropertyKey::String(JsString::from(BODY_PROTOCOL));
+        let key = RuntimePropertyKey::String(JsString::from(name));
         let protocol = self.heap[carrier.0 as usize]
             .own_runtime_property_value(&key)
             .filter(Value::is_callable)
             .ok_or_else(|| InterpreterError::InternalError {
-                details: "native stream factory lost its Fetch protocol".to_string(),
+                details: format!("native stream factory lost its private protocol {name:?}"),
             })?;
         let retained = self.own_stored_runtime_property_label(carrier, &key);
         self.json_observe_label(retained)?;
@@ -202,8 +229,9 @@ impl InterpreterCore {
         let has_body = body.is_some();
         let disturbed = match (stream, module) {
             (Some(stream), Some(module)) if !used => {
-                let state = self.call_fetch_stream_protocol(
+                let state = self.call_web_stream_protocol(
                     module,
+                    BODY_PROTOCOL,
                     vec![Value::str("state"), Value::Object(stream)],
                 )?;
                 matches!(state, Value::Int(state) if state & 2 != 0)

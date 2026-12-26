@@ -272,11 +272,17 @@ const STREAM_CONSUMERS_SOURCE: &str = include_str!("stream_consumers.js");
 // constructors. The installer adds exports without creating another module.
 const WEB_STREAMS_SOURCE: &str = concat!(
     "(",
+    include_str!("blob_stream.js"),
+    ")((",
     include_str!("web_text_stream_module.js"),
     ")(",
     include_str!("web_stream_module.js"),
-    ")",
+    "))",
 );
+const WEB_STREAMS_PLACEHOLDERS: [(&str, &str); 1] = [(
+    "__franken_web_binary_primordials",
+    "%NativeBinaryPrimordials",
+)];
 // File owns only metadata; native Blob owns bytes and the shared byte-stream
 // module owns demand, BYOB transfer and cancellation. Parsing is still eager.
 const BUFFER_SOURCE: &str = concat!(
@@ -295,13 +301,10 @@ const NATIVE_BUFFER_BINDINGS_SOURCE: &str = "(function (Buffer, Blob, File, __fr
     return __franken_native_buffer_source; \
     })(__franken_native_buffer_constructor(), __franken_native_blob_constructor(), undefined, \
        __franken_native_binary_primordials())";
-const BUFFER_PLACEHOLDERS: [(&str, &str); 2] = [
-    ("__franken_buffer_web_streams", WEB_STREAMS_BINDING),
-    (
-        "__franken_buffer_resolve_object_url",
-        "%BufferResolveObjectUrl",
-    ),
-];
+const BUFFER_PLACEHOLDERS: [(&str, &str); 1] = [(
+    "__franken_buffer_resolve_object_url",
+    "%BufferResolveObjectUrl",
+)];
 // The factory reads no guest globals and returns the realm's cached module.
 // Its methods are native callable values, not wrappers with separate identities.
 const QUERYSTRING_SOURCE: &str = "__franken_querystring_module()";
@@ -964,13 +967,8 @@ fn native_runtime_wrapper(native: NativeBuiltinModule) -> Option<(&'static str, 
         )),
         NativeBuiltinModule::Buffer => Some((
             "module.exports = require('buffer');",
-            // File metadata and Blob.stream use the same existing binary
-            // factory. Its Web Streams dependency stays lazy at execution,
-            // but both complete sources and loaders are admitted up front.
-            BUFFER_SOURCE.len()
-                + NATIVE_BUFFER_BINDINGS_SOURCE.len()
-                + WEB_STREAMS_SOURCE.len()
-                + loader_bytes * 2,
+            // Blob methods admit Web Streams separately on first use.
+            BUFFER_SOURCE.len() + NATIVE_BUFFER_BINDINGS_SOURCE.len() + loader_bytes,
         )),
         NativeBuiltinModule::Util | NativeBuiltinModule::UtilTypes => {
             Some(("module.exports = require('util');", util_bytes))
@@ -1082,6 +1080,7 @@ fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
                 "async_hooks_module.js",
                 include_str!("async_hooks_module.js"),
             ),
+            ("blob_stream.js", include_str!("blob_stream.js")),
             (
                 "buffer_file_module.js",
                 include_str!("buffer_file_module.js"),
@@ -1187,7 +1186,6 @@ pub(crate) fn native_runtime_module_tree(
             (PureModule::StringDecoder, "%NativeStringDecoderModule"),
             (PureModule::WebStreams, "%NativeWebStreamsModule"),
         ],
-        NativeBuiltinModule::Buffer => &[(PureModule::WebStreams, "%NativeWebStreamsModule")],
         NativeBuiltinModule::Readline | NativeBuiltinModule::ReadlinePromises => &[
             (PureModule::Events, "%NativeEventsModule"),
             (PureModule::StringDecoder, "%NativeStringDecoderModule"),
@@ -1293,15 +1291,14 @@ pub(crate) fn native_runtime_module_tree(
     }
     if matches!(
         native,
-        NativeBuiltinModule::Buffer
-            | NativeBuiltinModule::Stream
+        NativeBuiltinModule::Stream
             | NativeBuiltinModule::StreamPromises
             | NativeBuiltinModule::Fs
             | NativeBuiltinModule::FsPromises
     ) {
-        // Blob.stream, Node/Web adapters and filesystem streams must use the
+        // Node/Web adapters and filesystem streams must use the
         // same constructors as a public stream/web import. Keep this as a
-        // private lazy dependency; obtaining Buffer or Stream does not create
+        // private lazy dependency; obtaining Stream does not create
         // a Web stream or initialize a second realm of stream classes.
         let span = SourceSpan::new(0, 0, 1, 1, 1, 1);
         let dependency = Expression::Call {
@@ -1478,11 +1475,6 @@ fn rewrite_module_objects_with_substitutions(
             restore_claimed_initializers(statement, held);
             outcome?;
         }
-    }
-    // Blob.stream reads this private dependency only on first invocation.
-    // Explicit stream/web imports and binary files must share its identity.
-    if rewriter.modules.contains(&PureModule::Buffer) {
-        rewriter.modules.insert(PureModule::WebStreams);
     }
     if rewriter.modules.is_empty() {
         return Ok(fs_rewritten);
@@ -2262,6 +2254,7 @@ impl Walk for ModuleRenamer {
                 .chain(PROFILE_PLACEHOLDERS.iter())
                 .chain(READLINE_PLACEHOLDERS.iter())
                 .chain(BUFFER_PLACEHOLDERS.iter())
+                .chain(WEB_STREAMS_PLACEHOLDERS.iter())
                 .chain(QUERYSTRING_PLACEHOLDERS.iter())
                 .chain(zlib_module::PLACEHOLDERS.iter())
                 .chain(core_modules::PLACEHOLDERS.iter())
@@ -2676,7 +2669,6 @@ mod tests {
             }
         }
         for native in [
-            NativeBuiltinModule::Buffer,
             NativeBuiltinModule::Stream,
             NativeBuiltinModule::StreamPromises,
             NativeBuiltinModule::Fs,
@@ -2691,6 +2683,10 @@ mod tests {
             );
         }
         for (native, source_bytes) in [
+            (
+                NativeBuiltinModule::Buffer,
+                BUFFER_SOURCE.len() + NATIVE_BUFFER_BINDINGS_SOURCE.len(),
+            ),
             (
                 NativeBuiltinModule::StreamConsumers,
                 STREAM_CONSUMERS_SOURCE.len(),
@@ -3071,17 +3067,25 @@ mod tests {
                 "%NativeBlobConstructor".to_string(),
                 "%NativeBinaryPrimordials".to_string(),
                 "%BufferResolveObjectUrl".to_string(),
-                WEB_STREAMS_BINDING.to_string(),
             ])
         );
     }
 
     #[test]
-    fn binary_files_and_explicit_web_imports_share_one_deferred_dependency() {
-        for source in [
-            "const {File, Blob}=require('buffer'); new File(['x'],'x').stream();",
-            "const b=require('node:buffer'); const w=require('stream/web'); b.Blob===Blob;",
-            "function unused(){return require('buffer').File;} require('node:stream/web');",
+    fn binary_files_only_bind_web_streams_for_an_explicit_import() {
+        for (source, expected) in [
+            (
+                "const {File, Blob}=require('buffer'); new File(['x'],'x').stream();",
+                1,
+            ),
+            (
+                "const b=require('node:buffer'); const w=require('stream/web'); b.Blob===Blob;",
+                2,
+            ),
+            (
+                "function unused(){return require('buffer').File;} require('node:stream/web');",
+                2,
+            ),
         ] {
             let tree = CanonicalEs2020Parser
                 .parse_with_options(
@@ -3101,14 +3105,14 @@ mod tests {
                 .iter()
                 .filter(|statement| is_module_declaration(statement))
                 .collect();
-            assert_eq!(
-                declarations.len(),
-                2,
-                "only buffer and stream/web: {source}"
-            );
+            assert_eq!(declarations.len(), expected, "{source}");
             assert!(rewrite_util_requires(&rewritten).unwrap().is_none());
         }
         assert_eq!(intrinsic_capability("__franken_buffer_web_streams"), None);
+        assert_eq!(
+            intrinsic_capability("__franken_web_binary_primordials"),
+            None
+        );
         assert_eq!(intrinsic_capability(WEB_STREAMS_BINDING), None);
     }
 
@@ -4158,12 +4162,17 @@ mod web_stream_tests {
         let mut source = parse_module_source(PureModule::WebStreams).expect("native parser");
         let mut expected = names.clone();
         expected.insert("__franken_node_major".into());
+        expected.insert("__franken_web_binary_primordials".into());
         assert_eq!(super::tests::free_names(&mut source), expected);
         let mut protected =
             module_source_with_runtime_sources(&names, PureModule::WebStreams, true).unwrap();
         assert_eq!(
             super::tests::free_names(&mut protected),
-            BTreeSet::from(["globalThis".to_string(), "%NodeBuiltinMajor".to_string()]),
+            BTreeSet::from([
+                "globalThis".to_string(),
+                "%NodeBuiltinMajor".to_string(),
+                "%NativeBinaryPrimordials".to_string(),
+            ]),
         );
         assert_eq!(parse_module_source(PureModule::WebStreams).unwrap(), source);
         let mut public = module_source(&names, PureModule::WebStreams).unwrap();

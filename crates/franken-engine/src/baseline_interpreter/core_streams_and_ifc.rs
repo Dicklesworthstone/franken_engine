@@ -503,37 +503,10 @@ impl InterpreterCore {
         } else {
             0
         };
-        let mut projected_object = HeapObject::new();
-        for (key, value) in object_properties {
-            projected_object
-                .properties
-                .insert((*key).to_string(), value.clone());
-        }
-        projected_object.set_brand(JsString::from(READABLE_BRAND));
-        let object_bytes = Self::estimate_heap_object_bytes(&projected_object);
-        let requested_bytes = self
-            .estimated_memory_bytes
-            .saturating_add(state_bytes)
-            .saturating_add(object_bytes)
-            .saturating_add(pump_bytes);
-        if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
-            return Err(self.memory_budget_error(
-                requested_bytes,
-                self.heap_object_count_u32().saturating_add(1),
-            ));
-        }
         let previous_total = self.estimated_memory_bytes;
         let previous_heap_len = self.heap.len();
-        self.apply_memory_component_delta(0, state_bytes)?;
-
-        let object_id = match self.alloc_branded_object(READABLE_BRAND, object_properties) {
-            Ok(object_id) => object_id,
-            Err(error) => {
-                self.estimated_memory_bytes =
-                    self.estimated_memory_bytes.saturating_sub(state_bytes);
-                return Err(error);
-            }
-        };
+        let object_id =
+            self.alloc_stream_object(READABLE_BRAND, object_properties, state_bytes, pump_bytes)?;
         self.readable_from_streams.insert(object_id, state);
         if schedule_pump && let Err(error) = self.schedule_readable_from_pump(object_id) {
             self.readable_from_streams.remove(&object_id);

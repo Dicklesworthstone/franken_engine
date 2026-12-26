@@ -8533,7 +8533,7 @@ impl InterpreterCore {
     /// Common object admission. A new row may arrive with fields already
     /// encoded, but the allocation event is still the base object. The
     /// profiler never counted subsequent property storage as allocations.
-    fn alloc_plain_slot(
+    pub(super) fn alloc_plain_slot(
         &mut self,
         is_array: bool,
         field_bytes: u64,

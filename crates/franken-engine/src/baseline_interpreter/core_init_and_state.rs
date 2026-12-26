@@ -12904,34 +12904,8 @@ impl InterpreterCore {
             inside_write_invocation: false,
             lifecycle_label,
         };
-        let mut projected_object = HeapObject::new();
-        for (key, value) in &properties {
-            projected_object
-                .properties
-                .insert((*key).to_string(), value.clone());
-        }
-        projected_object.set_brand(JsString::from("Writable"));
-        let object_bytes = Self::estimate_heap_object_bytes(&projected_object);
         let state_bytes = Self::estimate_writable_state_bytes(&state);
-        let requested_bytes = self
-            .estimated_memory_bytes
-            .saturating_add(object_bytes)
-            .saturating_add(state_bytes);
-        if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
-            return Err(self.memory_budget_error(
-                requested_bytes,
-                self.heap_object_count_u32().saturating_add(1),
-            ));
-        }
-        self.apply_memory_component_delta(0, state_bytes)?;
-        let object_id = match self.alloc_branded_object("Writable", &properties) {
-            Ok(object_id) => object_id,
-            Err(error) => {
-                self.estimated_memory_bytes =
-                    self.estimated_memory_bytes.saturating_sub(state_bytes);
-                return Err(error);
-            }
-        };
+        let object_id = self.alloc_stream_object("Writable", &properties, state_bytes, 0)?;
         self.writable_streams.insert(object_id, state);
         Ok(Value::Object(object_id))
     }
@@ -13032,43 +13006,9 @@ impl InterpreterCore {
             ("destroyed", Value::Bool(false)),
             ("closed", Value::Bool(false)),
         ];
-        let mut projected_object = HeapObject::new();
-        for (key, value) in &properties {
-            projected_object
-                .properties
-                .insert((*key).to_string(), value.clone());
-        }
-        projected_object.set_brand(JsString::from(brand));
-        let readable_bytes = Self::estimate_readable_from_state_bytes(&readable_state);
-        let writable_bytes = Self::estimate_writable_state_bytes(&writable_state);
-        let object_bytes = Self::estimate_heap_object_bytes(&projected_object);
-        // The projected object exists only to make the aggregate admission
-        // exact. Release that duplicate property map before the real heap
-        // allocation clones the fixed constructor property slice.
-        drop(projected_object);
-        let requested_bytes = self
-            .estimated_memory_bytes
-            .saturating_add(readable_bytes)
-            .saturating_add(writable_bytes)
-            .saturating_add(object_bytes);
-        if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
-            return Err(self.memory_budget_error(
-                requested_bytes,
-                self.heap_object_count_u32().saturating_add(1),
-            ));
-        }
-
-        let previous_total = self.estimated_memory_bytes;
-        let previous_heap_len = self.heap.len();
-        self.apply_memory_component_delta(0, readable_bytes.saturating_add(writable_bytes))?;
-        let object_id = match self.alloc_branded_object(brand, &properties) {
-            Ok(object_id) => object_id,
-            Err(error) => {
-                self.rollback_heap_to_len(previous_heap_len);
-                self.estimated_memory_bytes = previous_total;
-                return Err(error);
-            }
-        };
+        let state_bytes = Self::estimate_readable_from_state_bytes(&readable_state)
+            .saturating_add(Self::estimate_writable_state_bytes(&writable_state));
+        let object_id = self.alloc_stream_object(brand, &properties, state_bytes, 0)?;
         self.readable_from_streams.insert(object_id, readable_state);
         self.writable_streams.insert(object_id, writable_state);
         Ok(Value::Object(object_id))
@@ -13204,39 +13144,9 @@ impl InterpreterCore {
             ("destroyed", Value::Bool(false)),
             ("closed", Value::Bool(false)),
         ];
-        let mut projected_object = HeapObject::new();
-        for (key, value) in &properties {
-            projected_object
-                .properties
-                .insert((*key).to_string(), value.clone());
-        }
-        projected_object.set_brand(JsString::from(brand));
-        let readable_bytes = Self::estimate_readable_from_state_bytes(&readable_state);
-        let writable_bytes = Self::estimate_writable_state_bytes(&writable_state);
-        let object_bytes = Self::estimate_heap_object_bytes(&projected_object);
-        drop(projected_object);
-        let requested_bytes = self
-            .estimated_memory_bytes
-            .saturating_add(readable_bytes)
-            .saturating_add(writable_bytes)
-            .saturating_add(object_bytes);
-        if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
-            return Err(self.memory_budget_error(
-                requested_bytes,
-                self.heap_object_count_u32().saturating_add(1),
-            ));
-        }
-        let previous_total = self.estimated_memory_bytes;
-        let previous_heap_len = self.heap.len();
-        self.apply_memory_component_delta(0, readable_bytes.saturating_add(writable_bytes))?;
-        let object_id = match self.alloc_branded_object(brand, &properties) {
-            Ok(object_id) => object_id,
-            Err(error) => {
-                self.rollback_heap_to_len(previous_heap_len);
-                self.estimated_memory_bytes = previous_total;
-                return Err(error);
-            }
-        };
+        let state_bytes = Self::estimate_readable_from_state_bytes(&readable_state)
+            .saturating_add(Self::estimate_writable_state_bytes(&writable_state));
+        let object_id = self.alloc_stream_object(brand, &properties, state_bytes, 0)?;
         self.readable_from_streams.insert(object_id, readable_state);
         self.writable_streams.insert(object_id, writable_state);
         Ok(Value::Object(object_id))

@@ -12551,11 +12551,37 @@ fn readable_close_preserves_deleted_terminal_mirrors_at_ceiling_bd_6vh2s() {
 
 #[test]
 fn readable_from_precharges_fixed_state_before_heap_side_effects_bd_fw7zd() {
+    check_readable_from_budget(true);
+    check_readable_from_budget(false);
+}
+
+fn exhaust_stream_shapes(core: &mut InterpreterCore) {
+    let root = core.shape_table.empty_plain_shape_id();
+    for i in 0..4096 {
+        if core
+            .shape_table
+            .transition_add_property(
+                root,
+                &format!("key{i}"),
+                dense_elems::SHAPE_FLAG_DEFAULT_DATA,
+            )
+            .is_none()
+        {
+            return;
+        }
+    }
+    panic!("expected to exhaust the shape table before stream construction");
+}
+
+fn check_readable_from_budget(shaped: bool) {
     let mut core = test_interpreter();
     let source = core
         .alloc_array_from_values(&[])
         .expect("empty source array");
     core.mutate_registers(|registers| registers[0] = Value::Object(source));
+    if !shaped {
+        exhaust_stream_shapes(&mut core);
+    }
     let baseline_bytes = core.estimated_memory_bytes();
     let baseline_heap_len = core.heap.len();
     let state = ReadableFromState {
@@ -12604,12 +12630,20 @@ fn readable_from_precharges_fixed_state_before_heap_side_effects_bd_fw7zd() {
     );
 
     let properties = InterpreterCore::readable_object_properties(true, 1);
-    let mut projected_object = HeapObject::new();
-    for (key, value) in properties {
-        projected_object.properties.insert(key.to_string(), value);
-    }
-    projected_object.set_brand(JsString::from(READABLE_BRAND));
-    let object_bytes = InterpreterCore::estimate_heap_object_bytes(&projected_object);
+    let object_bytes = if shaped {
+        // The small integers, booleans and null fit in one tag each.
+        // The shared layout owns the names outside the per-object charge.
+        MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+            + properties.len() as u64 * 8
+            + READABLE_BRAND.len() as u64
+    } else {
+        let mut projected_object = HeapObject::new();
+        for (key, value) in properties {
+            projected_object.properties.insert(key.to_string(), value);
+        }
+        projected_object.set_brand(JsString::from(READABLE_BRAND));
+        InterpreterCore::estimate_heap_object_bytes(&projected_object)
+    };
     core.config.max_total_memory_bytes = baseline_bytes
         .saturating_add(state_bytes)
         .saturating_add(object_bytes)
@@ -12642,7 +12676,8 @@ fn readable_from_precharges_fixed_state_before_heap_side_effects_bd_fw7zd() {
         .expect_err("successor pump charge must be part of constructor preflight");
     assert!(matches!(
         error,
-        InterpreterError::MemoryBudgetExceeded { .. }
+        InterpreterError::MemoryBudgetExceeded { requested_bytes, max_bytes, .. }
+            if requested_bytes == exact_bytes && max_bytes == exact_bytes - 1
     ));
     assert_eq!(core.heap.len(), baseline_heap_len);
     assert!(core.readable_from_streams.is_empty());
@@ -12656,6 +12691,9 @@ fn readable_from_precharges_fixed_state_before_heap_side_effects_bd_fw7zd() {
     else {
         panic!("Readable.from must return an object");
     };
+    let properties = &core.heap[readable.0 as usize].properties;
+    assert_eq!(properties.is_shaped(), shaped);
+    assert_eq!(properties.is_ordinary_fallback(), !shaped);
     assert!(core.readable_from_streams.contains_key(&readable));
     assert_eq!(core.pending_readable_from_pumps.len(), 1);
     assert_eq!(core.estimated_memory_bytes(), exact_bytes);
@@ -12663,6 +12701,77 @@ fn readable_from_precharges_fixed_state_before_heap_side_effects_bd_fw7zd() {
         core.estimated_memory_bytes(),
         core.recompute_estimated_memory_bytes()
     );
+}
+
+#[test]
+fn stream_constructors_admit_the_actual_layout_and_both_halves() {
+    type Constructor = fn(&mut InterpreterCore, RegRange) -> Result<Value, InterpreterError>;
+    let constructors: [(&str, Constructor); 4] = [
+        ("Readable", InterpreterCore::construct_stream_readable),
+        ("Writable", InterpreterCore::construct_stream_writable),
+        ("PassThrough", InterpreterCore::construct_stream_passthrough),
+        ("Transform", InterpreterCore::construct_stream_transform),
+    ];
+    let args = RegRange { start: 0, count: 1 };
+    for (brand, construct) in constructors {
+        for shaped in [true, false] {
+            let prepare = || {
+                let mut core = test_interpreter();
+                let callback = Value::BuiltinFunction(BuiltinFunction::new_kind(
+                    BuiltinFunctionKind::ArrayIsArray,
+                ));
+                let options = core
+                    .alloc_object_with_properties(&[("transform", callback)])
+                    .expect("options");
+                core.write_reg(0, Value::Object(options))
+                    .expect("options register");
+                if !shaped {
+                    exhaust_stream_shapes(&mut core);
+                }
+                core
+            };
+            let exact = {
+                let mut reference = prepare();
+                construct(&mut reference, args).expect("unlimited stream");
+                reference.recompute_estimated_memory_bytes()
+            };
+            let mut core = prepare();
+            let baseline = core.estimated_memory_bytes();
+            let len = core.heap.len();
+            core.config.max_total_memory_bytes = exact - 1;
+            let error = construct(&mut core, args).expect_err("one byte short");
+            assert!(
+                matches!(
+                    error,
+                    InterpreterError::MemoryBudgetExceeded { requested_bytes, max_bytes, .. }
+                        if requested_bytes == exact && max_bytes == exact - 1
+                ),
+                "{brand} shaped={shaped}, {error:?}"
+            );
+            assert_eq!(core.heap.len(), len);
+            assert!(core.writable_streams.is_empty());
+            assert!(core.readable_from_streams.is_empty());
+            assert!(core.pending_readable_from_pumps.is_empty());
+            assert_eq!(core.estimated_memory_bytes(), baseline);
+            assert_eq!(core.recompute_estimated_memory_bytes(), baseline);
+
+            core.config.max_total_memory_bytes = exact;
+            let Value::Object(id) = construct(&mut core, args).expect("exact ceiling") else {
+                panic!("{brand} must return an object");
+            };
+            let object = &core.heap[id.0 as usize];
+            assert_eq!(object.brand(), Some(brand));
+            assert_eq!(object.properties.is_shaped(), shaped);
+            assert_eq!(object.properties.is_ordinary_fallback(), !shaped);
+            assert_eq!(core.writable_streams.contains_key(&id), brand != "Readable");
+            assert_eq!(
+                core.readable_from_streams.contains_key(&id),
+                brand != "Writable"
+            );
+            assert_eq!(core.estimated_memory_bytes(), exact);
+            assert_eq!(core.recompute_estimated_memory_bytes(), exact);
+        }
+    }
 }
 
 #[test]

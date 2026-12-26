@@ -13767,6 +13767,72 @@ impl InterpreterCore {
         Ok(id)
     }
 
+    /// Build the property carrier off-heap. A fresh object can start at the
+    /// empty root even when other objects have mapped argument bindings.
+    fn build_plain_property_batch(
+        &mut self,
+        object_id: Option<ObjectId>,
+        props: &[(&str, Value)],
+    ) -> (ObjectProperties, u32) {
+        let can_use_shape = props.iter().all(|(k, v)| {
+            *k != "__proto__"
+                && Self::canonical_array_index_key(k).is_none()
+                && !matches!(v, Value::Accessor { .. })
+        });
+        if !can_use_shape {
+            let mut raw = OrderedStringMap::with_capacity(props.len());
+            for (key, value) in props {
+                raw.insert((*key).to_string(), value.clone());
+            }
+            return (ObjectProperties::from(raw), shape_ic::SHAPE_ID_UNVERIFIED);
+        }
+        let root = match object_id {
+            Some(id) => self.ensure_plain_object_shape_id(id),
+            None => self.shape_table.empty_plain_shape_id(),
+        };
+        if let Some(desc) = self.shape_table.plain_batch_descriptor(root, props) {
+            let id = desc.id;
+            if let Some(properties) = ObjectProperties::from_shaped_batch(desc, props) {
+                return (properties, id);
+            }
+        }
+        let mut properties = ObjectProperties::new();
+        let mut shape = root;
+        for (key, value) in props {
+            if let Some(slot) = properties.ordinary_slot_of(key) {
+                if let Err(val) = properties.overwrite_ordinary_slot_value(slot, value.clone()) {
+                    properties.insert((*key).to_string(), val);
+                    shape = shape_ic::SHAPE_ID_UNVERIFIED;
+                }
+            } else if shape != shape_ic::SHAPE_ID_UNVERIFIED
+                && let Some((next, desc, _)) = self.shape_table.transition_add_property(
+                    shape,
+                    key,
+                    dense_elems::SHAPE_FLAG_DEFAULT_DATA,
+                )
+                && properties.push_shaped_slot(desc, value.clone()).is_ok()
+            {
+                shape = next;
+            } else {
+                properties.insert((*key).to_string(), value.clone());
+                shape = shape_ic::SHAPE_ID_UNVERIFIED;
+            }
+        }
+        (properties, shape)
+    }
+
+    fn validate_property_batch(&self, props: &[(&str, Value)]) -> Result<(), InterpreterError> {
+        for (_, value) in props {
+            validate_symbol_value(&self.symbol_state, value).map_err(|got| {
+                InterpreterError::TypeError {
+                    expected: "resolved Symbol value".to_string(),
+                    got,
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Batch-install plain string properties onto a non-array, extensible,
     /// unfrozen object in a single budget check and single heap mutation pass
     /// (`bd-perf-v8-qjs-gap-closure-e3bf8.7`). Falls back to per-property
@@ -13779,14 +13845,7 @@ impl InterpreterCore {
         if props.is_empty() {
             return Ok(());
         }
-        for (_, value) in props {
-            validate_symbol_value(&self.symbol_state, value).map_err(|got| {
-                InterpreterError::TypeError {
-                    expected: "resolved Symbol value".to_string(),
-                    got,
-                }
-            })?;
-        }
+        self.validate_property_batch(props)?;
         let heap_index = object_id.0 as usize;
         let (is_plain_empty, needs_reserve, fallback_needed) = {
             let Some(object) = self.heap.get(heap_index) else {
@@ -13810,62 +13869,7 @@ impl InterpreterCore {
             return Ok(());
         }
         if is_plain_empty {
-            let can_use_shape = props.iter().all(|(k, v)| {
-                *k != "__proto__"
-                    && Self::canonical_array_index_key(k).is_none()
-                    && !matches!(v, Value::Accessor { .. })
-            });
-            let root = if can_use_shape {
-                self.ensure_plain_object_shape_id(object_id)
-            } else {
-                shape_ic::SHAPE_ID_UNVERIFIED
-            };
-            let (properties, shape_id) = if let Some(batch) = self
-                .shape_table
-                .plain_batch_descriptor(root, props)
-                .and_then(|desc| {
-                    let id = desc.id;
-                    ObjectProperties::from_shaped_batch(desc, props)
-                        .map(|properties| (properties, id))
-                }) {
-                batch
-            } else if can_use_shape {
-                let mut props_obj = ObjectProperties::new();
-                let mut cur_shape = root;
-                let mut all_shaped = true;
-                for (key, value) in props {
-                    if let Some(slot) = props_obj.ordinary_slot_of(key) {
-                        if let Err(val) =
-                            props_obj.overwrite_ordinary_slot_value(slot, value.clone())
-                        {
-                            props_obj.insert((*key).to_string(), val);
-                            cur_shape = shape_ic::SHAPE_ID_UNVERIFIED;
-                            all_shaped = false;
-                        }
-                    } else if all_shaped
-                        && let Some((next_shape_id, next_desc, _slot_idx)) =
-                            self.shape_table.transition_add_property(
-                                cur_shape,
-                                key,
-                                dense_elems::SHAPE_FLAG_DEFAULT_DATA,
-                            )
-                        && props_obj.push_shaped_slot(next_desc, value.clone()).is_ok()
-                    {
-                        cur_shape = next_shape_id;
-                    } else {
-                        props_obj.insert((*key).to_string(), value.clone());
-                        cur_shape = shape_ic::SHAPE_ID_UNVERIFIED;
-                        all_shaped = false;
-                    }
-                }
-                (props_obj, cur_shape)
-            } else {
-                let mut raw = OrderedStringMap::with_capacity(props.len());
-                for (key, value) in props {
-                    raw.insert((*key).to_string(), value.clone());
-                }
-                (ObjectProperties::from(raw), shape_ic::SHAPE_ID_UNVERIFIED)
-            };
+            let (properties, shape_id) = self.build_plain_property_batch(Some(object_id), props);
             let added_bytes = properties.estimated_bytes();
             let requested_bytes = self.estimated_memory_bytes.saturating_add(added_bytes);
             if self
@@ -13905,6 +13909,45 @@ impl InterpreterCore {
         self.mutate_heap(|heap| heap[heap_index].properties = next);
         self.gc_write_barrier(object_id);
         Ok(())
+    }
+
+    /// Admit the actual stream properties, brand and side tables together.
+    /// A first pump must also fit, but its queue charges it when scheduled.
+    pub(super) fn alloc_stream_object(
+        &mut self,
+        brand: &str,
+        props: &[(&str, Value)],
+        state_bytes: u64,
+        pump_bytes: u64,
+    ) -> Result<ObjectId, InterpreterError> {
+        self.validate_property_batch(props)?;
+        let (properties, shape_id) = self.build_plain_property_batch(None, props);
+        let mut object = HeapObject::new_plain(properties, None, None, false);
+        object.set_brand(JsString::from(brand));
+        let object_bytes = Self::estimate_heap_object_bytes(&object);
+        if pump_bytes != 0 {
+            let requested_bytes = self
+                .estimated_memory_bytes
+                .saturating_add(state_bytes)
+                .saturating_add(object_bytes)
+                .saturating_add(pump_bytes);
+            if self
+                .memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes)
+            {
+                return Err(self.memory_budget_error(
+                    requested_bytes,
+                    self.heap_object_count_u32().saturating_add(1),
+                ));
+            }
+        }
+        let extra_bytes = object_bytes
+            .saturating_sub(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES)
+            .saturating_add(state_bytes);
+        let id = self.alloc_plain_slot(false, extra_bytes, |heap| {
+            heap.push_slot_with(|| HeapSlot::plain(object, shape_id, object_bytes));
+        })?;
+        self.gc_write_barrier(id);
+        Ok(id)
     }
 
     /// A host object of kind `brand` (bd-9vouw.150) with `props`.

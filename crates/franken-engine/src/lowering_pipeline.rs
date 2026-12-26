@@ -147,6 +147,76 @@ fn capture_origin_sentinel(name: &str) -> String {
     format!("{CAPTURE_ORIGIN_SENTINEL_PREFIX}{name}")
 }
 
+/// The number of the variable `name` of the enclosing function that is
+/// visible where a function body starts.
+fn enclosing_origin_sentinel(name: &str) -> String {
+    format!("\0enclosing-origin\0{name}")
+}
+
+/// The number kept for a function expression's own name in its body.
+fn own_name_sentinel(name: &str) -> String {
+    format!("\0own-name\0{name}")
+}
+
+/// Keep a number for a function expression's own name, once its parameters
+/// have theirs. The name becomes a binding of the body at its first use, which
+/// can come after a closure in the body was lowered. That closure has to know
+/// the number, see `skip_enclosing_origin`.
+///
+/// A parameter of the same name hides it, and so does the `arguments` object.
+fn reserve_own_name(
+    body_lookup: &mut BTreeMap<String, BindingId>,
+    body_binding_index: &mut BindingId,
+    name: &str,
+) {
+    if name == "arguments" || body_lookup.contains_key(name) {
+        return;
+    }
+    let binding_id = *body_binding_index;
+    *body_binding_index = body_binding_index.saturating_add(1);
+    body_lookup.insert(own_name_sentinel(name), binding_id);
+    body_lookup.insert(capture_origin_sentinel(name), binding_id);
+}
+
+/// The number for the first use of `name` in a function body that has no
+/// binding of that name yet.
+fn alloc_bridge_id(
+    binding_lookup: &BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    name: &str,
+) -> BindingId {
+    if let Some(&own) = binding_lookup.get(&own_name_sentinel(name)) {
+        return own;
+    }
+    let binding_id = *binding_index;
+    *binding_index = binding_index.saturating_add(1);
+    binding_id
+}
+
+/// Leave out the number that the enclosing function's variable `name` has.
+///
+/// Every function numbers its bindings from 0, and the cell of a captured
+/// variable is called by its number and its name. The frame with the cells
+/// of a body is open in the whole body. So a variable of one block that got
+/// the number of the variable it hides would hide it outside of its block
+/// too: closures and the body itself used the wrong one (bd-ps4dj).
+///
+/// A parameter keeps its number, which is its position. It hides the
+/// enclosing variable everywhere.
+fn skip_enclosing_origin(
+    binding_lookup: &BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    name: &str,
+) {
+    if binding_lookup
+        .get(&enclosing_origin_sentinel(name))
+        .copied()
+        == Some(*binding_index)
+    {
+        *binding_index = binding_index.saturating_add(1);
+    }
+}
+
 /// The entries of `lookup` whose keys start with `prefix`. Keys order by
 /// their bytes, so they are one contiguous range: reading it costs its own
 /// length, not the whole lookup's, which every function body would otherwise
@@ -522,8 +592,7 @@ fn materialize_source_binding_id(
         });
     }
 
-    let binding_id = *binding_index;
-    *binding_index = binding_index.saturating_add(1);
+    let binding_id = alloc_bridge_id(binding_lookup, binding_index, name);
     bindings.push(ResolvedBinding {
         name: name.to_string(),
         binding_id,
@@ -3542,10 +3611,7 @@ fn reserve_binding_id(
         return *existing_id;
     }
 
-    let binding_id = *binding_index;
-    *binding_index = binding_index.saturating_add(1);
-    binding_lookup.insert(name.to_string(), binding_id);
-    binding_id
+    reserve_fresh_binding_id(binding_lookup, binding_index, name)
 }
 
 /// Reserve a binding ID that shadows any same-named binding in an enclosing
@@ -3557,6 +3623,7 @@ fn reserve_fresh_binding_id(
     binding_index: &mut BindingId,
     name: &str,
 ) -> BindingId {
+    skip_enclosing_origin(binding_lookup, binding_index, name);
     let binding_id = *binding_index;
     *binding_index = binding_index.saturating_add(1);
     binding_lookup.insert(name.to_string(), binding_id);
@@ -4067,6 +4134,7 @@ fn begin_class_name_scope<'a>(
         return Ok(None);
     }
 
+    skip_enclosing_origin(binding_lookup, binding_index, self_name);
     let private_name = class_expression_self_capture_name(self_name, *binding_index);
     let id = alloc_binding(
         bindings,
@@ -4156,6 +4224,14 @@ fn prepare_function_body_bindings(
     let parameter_binds_arguments = local_names.contains("arguments");
     let body_shadows_arguments = statements
         .is_some_and(|statements| direct_lexical_binding_names(statements).contains("arguments"));
+    for name in &mentioned.names {
+        if let Some(&origin) = outer_lookup
+            .get(&capture_origin_sentinel(name))
+            .or_else(|| outer_lookup.get(*name))
+        {
+            body_lookup.insert(enclosing_origin_sentinel(name), origin);
+        }
+    }
     if let Some(statements) = statements {
         local_names.extend(reserve_root_scope_bindings(
             statements,
@@ -16864,6 +16940,7 @@ fn alloc_binding(
         return Ok(*existing_id);
     }
 
+    skip_enclosing_origin(binding_lookup, binding_index, name);
     let binding_id = *binding_index;
     *binding_index = binding_index.saturating_add(1);
     bindings.push(ResolvedBinding {
@@ -16940,6 +17017,7 @@ fn alloc_shadow_binding(
     name: &str,
     kind: BindingKind,
 ) -> BindingId {
+    skip_enclosing_origin(binding_lookup, binding_index, name);
     let binding_id = *binding_index;
     *binding_index = binding_index.saturating_add(1);
     bindings.push(ResolvedBinding {
@@ -16977,8 +17055,7 @@ fn append_free_var_capture(
         return;
     }
     if !outer_lookup.contains_key(name) {
-        let outer_id = *outer_binding_index;
-        *outer_binding_index = outer_binding_index.saturating_add(1);
+        let outer_id = alloc_bridge_id(outer_lookup, outer_binding_index, name);
         outer_bindings.push(ResolvedBinding {
             name: name.to_string(),
             binding_id: outer_id,
@@ -24698,6 +24775,12 @@ fn lower_expression_to_ir1_inner(
                 &mut body_binding_index,
                 body_scope,
             )?;
+            let mut mentioned = MentionedNames::of_function(None, params, &body.body);
+            if let Some(own_name) = name.as_deref()
+                && !mentioned.names.insert(own_name)
+            {
+                reserve_own_name(&mut body_lookup, &mut body_binding_index, own_name);
+            }
             let mut body_spans = span_table.nested();
             let parameter_prologue = lower_function_parameter_prologue(
                 &destructure_params,
@@ -24723,7 +24806,7 @@ fn lower_expression_to_ir1_inner(
                 Some(&body.body),
                 name.as_deref(),
                 false,
-                &MentionedNames::of_function(name.as_deref(), params, &body.body),
+                &mentioned,
                 binding_lookup,
                 &mut body_lookup,
                 &mut body_binding_index,

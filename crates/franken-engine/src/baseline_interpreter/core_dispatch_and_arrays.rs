@@ -20243,7 +20243,15 @@ impl InterpreterCore {
                     // imported binding: aliases must already resolve to their
                     // source when a cyclic star dependent observes the write.
                     if let Some((binding, _, _)) = previous.as_ref() {
-                        if let Some(specifier) = self.current_module_specifier.clone() {
+                        // Functions number their bindings from 0 again, so a
+                        // local of one can have the name of an exported cell.
+                        let module_body_end = module
+                            .function_table
+                            .get(1)
+                            .map_or(usize::MAX, |function| function.entry as usize);
+                        if self.ip < module_body_end
+                            && let Some(specifier) = self.current_module_specifier.clone()
+                        {
                             self.link_module_binding_exports(
                                 &specifier,
                                 &JsString::from(name.as_ref()),

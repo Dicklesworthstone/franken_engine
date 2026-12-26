@@ -17719,8 +17719,10 @@ fn a_body_inherits_markers_only_for_names_its_code_mentions_bd_9vouw_223() {
     let mut expected = vec![
         (lexical_binding_sentinel("v1"), 0),
         (capture_origin_sentinel("v1"), 2),
+        (enclosing_origin_sentinel("v1"), 2),
         (lexical_binding_sentinel("v999"), 0),
         (capture_origin_sentinel("v999"), 1000),
+        (enclosing_origin_sentinel("v999"), 1000),
         (commonjs_wrapper_sentinel("require"), 2000),
         (capture_origin_sentinel("require"), 2000),
         (CANONICAL_COMMONJS_REQUIRE_SENTINEL.to_string(), 2000),

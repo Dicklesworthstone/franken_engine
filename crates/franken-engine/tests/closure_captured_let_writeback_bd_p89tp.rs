@@ -342,3 +342,129 @@ function hoisted() { return typeof c + ':' + c; }
         ]
     );
 }
+
+/// Every function numbers its bindings from 0, and a captured variable's cell
+/// is called by its number and its name. A block variable `x` with the number
+/// of the enclosing function's `x` hid that one in the whole body: closures
+/// and the body read and wrote the wrong variable (bd-ps4dj). The other
+/// variables before each `x` give the two every pair of small numbers.
+///
+/// The answers are Node 26.15.1's.
+#[test]
+fn a_block_variable_hides_the_enclosing_one_in_its_block_only_bd_ps4dj() {
+    let shapes = [
+        (
+            "read",
+            "(function () { OUTERlet x = 'outer'; const inner = function () { INNERlet keep; { let x = 'inner'; keep = () => x; } return [keep(), x, (() => x)()]; }; return inner(); })()",
+            "inner,outer,outer",
+        ),
+        (
+            "write",
+            "(function () { OUTERlet x = 1; const inner = function () { INNERlet keep; { let x = 10; keep = () => ++x; } x += 1; keep(); return [keep(), x]; }; return [inner(), x]; })()",
+            "12,2,2",
+        ),
+        (
+            "param",
+            "(function (PARAMSx) { const inner = function () { INNERlet keep; { let x = 'inner'; keep = () => x; } return [keep(), x]; }; return inner(); })(ARGS'outer')",
+            "inner,outer",
+        ),
+        (
+            "catch",
+            "(function () { OUTERlet x = 'outer'; const inner = () => { INNERlet keep; try { throw 'inner'; } catch (x) { keep = () => x; } return [keep(), x, (() => x)()]; }; return inner(); })()",
+            "inner,outer,outer",
+        ),
+        (
+            "loop",
+            "(function () { OUTERlet x = 'outer'; const inner = () => { INNERconst keep = []; for (let x = 0; x < 2; x++) keep.push(() => x); for (const x of ['of']) keep.push(() => x); keep.push(() => x); return keep.map((f) => f()); }; return inner(); })()",
+            "0,1,of,outer",
+        ),
+        (
+            "nested",
+            "(function () { OUTERlet x = 'outer'; const inner = () => { INNERconst keep = []; { let x = 'one'; keep.push(() => x); { let x = 'two'; keep.push(() => x); { let x = 'three'; keep.push(() => x); } } } keep.push(() => x); return keep.map((f) => f()).concat(x); }; return inner(); })()",
+            "one,two,three,outer,outer",
+        ),
+        (
+            "deep",
+            "(function () { OUTERlet x = 'outer'; return (() => { INNERconst keep = []; { let x = 'middle'; keep.push(() => { INNER{ let x = 'inner'; keep.push(() => x); } return x; }); } keep.push(() => x); return [keep[0](), keep[1](), keep[2](), x]; })(); })()",
+            "middle,outer,inner,outer",
+        ),
+        (
+            "default",
+            "(function () { OUTERlet x = 'outer'; const inner = function (p = () => x) { INNERlet x = 'body'; const keep = () => x; return [p(), keep(), x]; }; return inner(); })()",
+            "outer,body,body",
+        ),
+        (
+            "class",
+            "(function () { OUTERclass X { name() { return X.is; } } X.is = 'outer'; const inner = () => { INNERlet keep; { class X { name() { return X.is; } } X.is = 'inner'; keep = new X(); } return [keep.name(), new X().name(), (() => X.is)()]; }; return inner(); })()",
+            "inner,outer,outer",
+        ),
+        (
+            "named class",
+            "(function () { OUTERconst made = class X { static is = 'outer'; other() { INNERconst inner = class X { static is = 'inner'; name() { return X.is; } }; return [new inner().name(), X.is, (() => X.is)()]; } }; return new made().other(); })()",
+            "inner,outer,outer",
+        ),
+        (
+            "function",
+            "(function () { OUTERfunction x() { return 'outer'; } const inner = () => { INNERlet keep; { let x = () => 'inner'; keep = () => x(); } return [keep(), x(), (() => x())()]; }; return inner(); })()",
+            "inner,outer,outer",
+        ),
+        (
+            "switch",
+            "(function () { OUTERlet x = 'outer'; const inner = (k) => { INNERlet keep; switch (k) { case 1: let x = 'inner'; keep = () => x; } return [keep(), x]; }; return inner(1); })()",
+            "inner,outer",
+        ),
+        (
+            "own name",
+            "(function x() { OUTERconst inner = () => { INNERlet keep; { let x = 'inner'; keep = () => x; } return [keep(), typeof x, (() => typeof x)()]; }; return inner(); })()",
+            "inner,function,function",
+        ),
+        (
+            "own name and a loop",
+            "(function walk(n) { OUTERconst go = (list) => { INNERconst keep = []; for (const walk of list) keep.push(() => walk); return keep.map((f) => f()).concat(n ? walk(n - 1) : 'end'); }; return go([n]); })(2)",
+            "2,1,0,end",
+        ),
+        (
+            "own name in a default",
+            "(function x(p = () => { INNERlet keep; { let x = 'inner'; keep = () => x; } return [keep(), typeof x, (() => typeof x)()]; }) { OUTERreturn p().concat(typeof x); })()",
+            "inner,function,function,function",
+        ),
+        (
+            "own name hidden in the body",
+            "(function x(p = () => typeof x) { OUTERvar x = 'body'; return (() => { INNERlet keep; { let x = 'inner'; keep = () => x; } return [keep(), x, p()]; })(); })()",
+            "inner,body,function",
+        ),
+        (
+            "own name of a generator",
+            "[...(function* x() { OUTERconst inner = () => { INNERlet keep; { let x = 'inner'; keep = () => x; } return [keep(), typeof x, (() => typeof x)()]; }; yield inner(); })()]",
+            "inner,function,function",
+        ),
+        (
+            "own name in own name",
+            "(function x(a, b) { OUTERreturn (() => { INNERconst inner = function x(c) { return (() => x.length)(); }; return [inner(), x.length, (() => x.length)()]; })(); })()",
+            "1,2,2",
+        ),
+    ];
+    let numbered = |prefix: &str, count: usize, text: &dyn Fn(String) -> String| {
+        (0..count)
+            .map(|index| text(format!("{prefix}{index}")))
+            .collect::<String>()
+    };
+    let mut wrong = Vec::new();
+    for (shape, program, expected) in shapes {
+        for outer in 0..5 {
+            for inner in 0..5 {
+                let declared = |name: String| format!("let {name} = 0; ");
+                let source = program
+                    .replace("OUTER", &numbered("o", outer, &declared))
+                    .replace("INNER", &numbered("i", inner, &declared))
+                    .replace("PARAMS", &numbered("o", outer, &|name| format!("{name}, ")))
+                    .replace("ARGS", &"0, ".repeat(outer));
+                let answer = eval_value(&format!("String({source})"));
+                if answer != expected {
+                    wrong.push(format!("{shape} {outer} {inner}: {answer}, not {expected}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

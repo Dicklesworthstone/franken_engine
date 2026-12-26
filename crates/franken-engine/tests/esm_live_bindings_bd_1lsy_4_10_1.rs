@@ -245,3 +245,41 @@ fn live_updates_follow_shared_diamond_paths_without_repeating_the_graph() {
     std::fs::write(root.path().join("main.mjs"), entry).expect("write entry");
     assert_eq!(run_module(root.path(), "main.mjs"), ["1 1", "2 2"]);
 }
+
+/// A local of a function can have the number and the name of an exported
+/// variable. Its initialization was published as the export's (bd-ps4dj).
+#[test]
+fn a_local_of_a_function_is_not_the_export_of_its_name_bd_ps4dj() {
+    let root = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        root.path().join("lib.mjs"),
+        r#"export let value = 1;
+export const fixed = 'fixed';
+export function parameter(value) { const read = () => value; return read(); }
+export function locals() { let value = 8; const fixed = 9; const read = () => value + fixed; return read(); }
+export function early() { const read = () => fixed; const fixed = 'own'; return read(); }
+export function set(next) { value = next; return value; }
+"#,
+    )
+    .expect("write lib.mjs");
+    std::fs::write(
+        root.path().join("main.mjs"),
+        r#"import { value, fixed, parameter, locals, early, set } from './lib.mjs';
+import * as ns from './lib.mjs';
+console.log(parameter(7), value, ns.value);
+console.log(locals(), value, fixed, ns.value, ns.fixed);
+console.log(early(), fixed, ns.fixed);
+console.log(set(3), value, ns.value, parameter(4), value);
+"#,
+    )
+    .expect("write main.mjs");
+    assert_eq!(
+        run_module(root.path(), "main.mjs"),
+        [
+            "7 1 1",
+            "17 1 fixed 1 fixed",
+            "own fixed fixed",
+            "3 3 3 4 3",
+        ]
+    );
+}

@@ -4182,8 +4182,16 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
             // division, not a regex starting a new statement. `x = 18\n/\n2`
             // is 18 / 2 and `a\n/g/i` is a / g / i, as Node reads them;
             // both were split into a second statement (bd-9vouw.362).
-            let division_continues_previous =
-                starts_division && (extends_chain || previous_ends_expression());
+            // No call can follow `i++`, so a `(` starts a statement there, but
+            // a division can: `r = i++\n/ 2` (bd-ixahl).
+            let division_continues_previous = starts_division
+                && (extends_chain
+                    || previous_ends_expression()
+                    || result
+                        .iter()
+                        .rev()
+                        .find(|line| !is_comment_only_line(line))
+                        .is_some_and(|line| slash_follows_postfix_update(&line.text)));
             let continues_operand = paren_continues_previous || division_continues_previous;
             // An exported function header also joins its parameter list,
             // but what follows it has to be checked as a declaration.
@@ -4287,6 +4295,11 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
         // A space or line break ends the identifier being read: the next word
         // is a new one (`k in`, `async function`), not a continuation (`kin`).
         let mut trailing_identifier_closed = true;
+        // What a `/` means depends on the text before it, which can be on an
+        // earlier line. The line was just appended to the merged text, so an
+        // offset in it has the same distance from the end there.
+        let merged_end = current_text.len();
+        let merged_offset = |offset: usize| merged_end - (line.len() - offset);
         let mut chars = line.char_indices().peekable();
         while let Some((offset, ch)) = chars.next() {
             if in_block_comment {
@@ -4297,7 +4310,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 continue;
             }
             if quotes.active() {
-                quotes.advance_char(ch, line, offset);
+                quotes.advance_char(ch, &current_text, merged_offset(offset));
                 continue;
             }
             if in_regex_literal {
@@ -4345,7 +4358,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                             last_significant,
                             trailing_identifier.as_str(),
                             next_char,
-                            &line[..offset],
+                            &current_text[..merged_offset(offset)],
                         ) =>
                     {
                         in_regex_literal = true;

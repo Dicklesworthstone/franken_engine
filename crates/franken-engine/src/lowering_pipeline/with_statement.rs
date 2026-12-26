@@ -1815,18 +1815,18 @@ mod tests {
         let contains_raw = raw.in_expression(&expression);
         let contains_with = EXPANSION_SEARCH.in_expression(&expression);
 
-        // This regression exercises searching, not Rust's recursive Box drop.
-        // Release the constructed chain iteratively before asserting results.
+        let mut cursor = &expression;
         loop {
-            expression = match expression {
-                Expression::Binary { left, .. } => *left,
-                Expression::Assignment { right, .. } => *right,
-                Expression::Member { object, .. } => *object,
-                Expression::Call { callee, .. } => *callee,
+            cursor = match cursor {
+                Expression::Binary { left, .. } => left,
+                Expression::Assignment { right, .. } => right,
+                Expression::Member { object, .. } => object,
+                Expression::Call { callee, .. } => callee,
                 Expression::Raw(_) => break,
                 _ => unreachable!("only the chain nodes above were constructed"),
             };
         }
+        drop(expression);
         assert!(contains_raw);
         assert!(!contains_with);
     }

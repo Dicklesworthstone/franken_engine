@@ -936,16 +936,17 @@ fn assignments_inside_conditional_branches_belong_to_the_branch() {
         consequent,
         alternate,
         ..
-    } = expression_statement("c ? m.x = 1 : 0;")
+    } = &expression_statement("c ? m.x = 1 : 0;")
     else {
         panic!("expected a conditional");
     };
-    assert!(matches!(*consequent, Expression::Assignment { .. }));
-    assert!(!matches!(*alternate, Expression::Raw(_)));
-    let Expression::Conditional { alternate, .. } = expression_statement("c ? 0 : m.x = 2;") else {
+    assert!(matches!(consequent.as_ref(), Expression::Assignment { .. }));
+    assert!(!matches!(alternate.as_ref(), Expression::Raw(_)));
+    let Expression::Conditional { alternate, .. } = &expression_statement("c ? 0 : m.x = 2;")
+    else {
         panic!("expected a conditional");
     };
-    assert!(matches!(*alternate, Expression::Assignment { .. }));
+    assert!(matches!(alternate.as_ref(), Expression::Assignment { .. }));
 
     // dayjs's UMD header (dayjs.min.js 1.11.13), which failed at 1:1.
     expression_statement(
@@ -960,18 +961,18 @@ fn assignments_inside_conditional_branches_belong_to_the_branch() {
         "r = x ?? y ? 1 : 2;",
         "r = /a?/.test(s) ? 1 : 2;",
     ] {
-        let Expression::Assignment { right, .. } = expression_statement(source) else {
+        let Expression::Assignment { right, .. } = &expression_statement(source) else {
             panic!("{source}: expected an assignment");
         };
         let Expression::Conditional {
             test,
             consequent,
             alternate,
-        } = *right
+        } = right.as_ref()
         else {
             panic!("{source}: expected a conditional value");
         };
-        for part in [&*test, &*consequent, &*alternate] {
+        for part in [test.as_ref(), consequent.as_ref(), alternate.as_ref()] {
             assert!(!matches!(part, Expression::Raw(_)), "{source}: {part:?}");
         }
     }
@@ -1068,17 +1069,18 @@ fn regex_literal_contents_never_split_statements_or_operands() {
     ] {
         parse_without_raw(source);
     }
-    let Expression::Assignment { right, .. } = expression_statement("x = /a.b/.test(s);") else {
+    let Expression::Assignment { right, .. } = &expression_statement("x = /a.b/.test(s);") else {
         panic!("expected an assignment");
     };
-    let Expression::Call { callee, .. } = *right else {
+    let Expression::Call { callee, .. } = right.as_ref() else {
         panic!("expected a call");
     };
-    let Expression::Member { object, .. } = *callee else {
+    let Expression::Member { object, .. } = callee.as_ref() else {
         panic!("expected a member callee");
     };
-    assert_eq!(regex_pattern(&object), "a.b");
-    let Expression::Call { arguments, .. } = expression_statement("s.replace(/[()]/g, '');") else {
+    assert_eq!(regex_pattern(object), "a.b");
+    let Expression::Call { arguments, .. } = &expression_statement("s.replace(/[()]/g, '');")
+    else {
         panic!("expected a call");
     };
     assert_eq!(arguments.len(), 2);
@@ -1091,12 +1093,12 @@ fn regex_literal_contents_never_split_statements_or_operands() {
         "q = s.length / 2 / n;",
         "q = x[0] / 2;",
     ] {
-        let Expression::Assignment { right, .. } = expression_statement(source) else {
+        let Expression::Assignment { right, .. } = &expression_statement(source) else {
             panic!("{source}: expected an assignment");
         };
         assert!(
             matches!(
-                *right,
+                right.as_ref(),
                 Expression::Binary {
                     operator: BinaryOperator::Divide,
                     ..
@@ -1112,25 +1114,25 @@ fn new_with_a_parenthesised_callee_and_no_argument_list() {
     // lodash 4.17.21 `mapCacheClear`: `new (Map || ListCache)` constructs the
     // parenthesised expression's value. The `(...)` used to be read as an
     // argument list with an empty callee ("empty expression statement").
-    let Expression::Assignment { right, .. } = expression_statement("x = new (Map || ListCache);")
+    let Expression::Assignment { right, .. } = &expression_statement("x = new (Map || ListCache);")
     else {
         panic!("expected an assignment");
     };
     let Expression::New {
         callee, arguments, ..
-    } = *right
+    } = right.as_ref()
     else {
         panic!("expected a new expression");
     };
     assert!(arguments.is_empty());
-    assert!(!matches!(*callee, Expression::Raw(_)), "{callee:?}");
+    assert!(!matches!(callee.as_ref(), Expression::Raw(_)), "{callee:?}");
     assert!(format!("{callee:?}").contains("LogicalOr"), "{callee:?}");
 
     // A parenthesised callee followed by an argument list keeps its arguments.
-    let Expression::Assignment { right, .. } = expression_statement("x = new (a.b)(1, 2);") else {
+    let Expression::Assignment { right, .. } = &expression_statement("x = new (a.b)(1, 2);") else {
         panic!("expected an assignment");
     };
-    let Expression::New { arguments, .. } = *right else {
+    let Expression::New { arguments, .. } = right.as_ref() else {
         panic!("expected a new expression");
     };
     assert_eq!(arguments.len(), 2);

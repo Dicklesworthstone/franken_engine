@@ -11162,7 +11162,7 @@ fn try_parse_postfix_with_min_base(
             PeeledLink::TaggedTemplate { template_src } => {
                 let diagnostic_site = context.function_sources.position_of_slice(template_src);
                 prev_call_site_slice = None;
-                let template = match parse_template_literal(
+                let mut template = match parse_template_literal(
                     template_src,
                     span,
                     context,
@@ -11181,7 +11181,7 @@ fn try_parse_postfix_with_min_base(
                 let Expression::TemplateLiteral {
                     quasis,
                     expressions,
-                } = template
+                } = &mut template
                 else {
                     return Some(Err(unsupported_expression_syntax_error(
                         "tagged template did not parse to a template literal",
@@ -11223,7 +11223,7 @@ fn try_parse_postfix_with_min_base(
                 };
                 let mut arguments = Vec::with_capacity(expressions.len() + 1);
                 arguments.push(strings_with_raw);
-                arguments.extend(expressions);
+                arguments.append(expressions);
                 current = Expression::Call {
                     callee: Box::new(current),
                     arguments,

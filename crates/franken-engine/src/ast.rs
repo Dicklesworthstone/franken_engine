@@ -2430,7 +2430,33 @@ pub enum Expression {
     Super,
 }
 
+impl Drop for Expression {
+    fn drop(&mut self) {
+        // Flat chains can be much longer than the parser's nesting budget.
+        // A partial chain on a parse error has no SyntaxTree owner yet.
+        let Some(link) = self.chain_operand() else {
+            return;
+        };
+        while let Some(next) = link.chain_operand() {
+            // Detach the continuation before dropping this link. Its own
+            // destructor now sees a leaf. Normal field drop still releases
+            // the other operand, arguments, property and box storage.
+            *link = std::mem::replace(next, Self::UndefinedLiteral);
+        }
+    }
+}
+
 impl Expression {
+    fn chain_operand(&mut self) -> Option<&mut Self> {
+        match self {
+            Self::Binary { left, .. } => Some(left),
+            Self::Assignment { right, .. } => Some(right),
+            Self::Member { object, .. } | Self::OptionalMember { object, .. } => Some(object),
+            Self::Call { callee, .. } | Self::OptionalCall { callee, .. } => Some(callee),
+            _ => None,
+        }
+    }
+
     pub fn canonical_value(&self) -> CanonicalValue {
         match self {
             Self::Identifier(value) => CanonicalValue::map_from_entries([
@@ -3138,7 +3164,7 @@ mod tests {
                 right: Box::new(Expression::NumericLiteral(1)),
             };
         }
-        let mut tree = SyntaxTree {
+        let tree = SyntaxTree {
             goal: ParseGoal::Script,
             body: vec![make_expr_stmt(expr)],
             span: make_span(),
@@ -3148,13 +3174,7 @@ mod tests {
         deterministic_serde::drop_canonical_value_iteratively(owned);
         let actual = tree.canonical_bytes();
         let digest = tree.canonical_hash();
-        let Some(Statement::Expression(stmt)) = tree.body.pop() else {
-            unreachable!()
-        };
-        let mut cursor = stmt.expression;
-        while let Expression::Binary { left, .. } = cursor {
-            cursor = *left;
-        }
+        drop(tree);
         assert_eq!(actual, expected);
         assert_eq!(
             digest,

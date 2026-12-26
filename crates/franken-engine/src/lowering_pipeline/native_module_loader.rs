@@ -457,14 +457,14 @@ mod rewrite_tests {
             .unwrap();
         let Expression::Call {
             callee, arguments, ..
-        } = expression
+        } = &expression
         else {
             panic!("call");
         };
-        assert_loader_call(&callee, "%events_module");
+        assert_loader_call(callee, "%events_module");
         assert_eq!(
-            arguments,
-            vec![Expression::StringLiteral("argument".into())]
+            arguments.as_slice(),
+            [Expression::StringLiteral("argument".into())]
         );
     }
 

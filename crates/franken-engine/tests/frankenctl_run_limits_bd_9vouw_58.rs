@@ -216,6 +216,31 @@ fn a_module_as_large_as_lodash_needs_no_flag_bd_v2k83() {
 }
 
 #[test]
+fn raised_token_budget_runs_a_flat_sum_to_completion_bd_wvj6e() {
+    let dir = temp_dir("fe_run_long_sum");
+    let source = dir.join("sum.js");
+    let sum = format!("let s={}1; console.log(s);", "1+".repeat(261_999));
+    fs::write(&source, sum).expect("write flat sum");
+
+    let output = frankenctl(&[
+        "run",
+        "--goal",
+        "script",
+        "--input",
+        utf8(&source),
+        "--extension-id",
+        "flat-sum",
+        "--parser-max-tokens",
+        "1000000",
+        "--instruction-budget",
+        "3000000",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("run report");
+    assert_eq!(report["console_output"][0]["message"], "262000");
+}
+
+#[test]
 fn run_with_parser_max_tokens_parses_and_replays_strictly_bd_9vouw_58() {
     let dir = temp_dir("fe_run_parser_budget");
     let source = dir.join("large.js");

@@ -249,6 +249,40 @@ fn nested_if_parses_from_a_tiny_caller_stack_bd_rucba() {
     );
 }
 
+#[test]
+fn flat_chains_drop_on_the_callers_small_stack_bd_wvj6e() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let tree = parse_script(&format!("{}1;", "1+".repeat(16_384)));
+            let mut cursor = first_expr(&tree);
+            let mut operators = 0;
+            while let Expression::Binary { left, .. } = cursor {
+                operators += 1;
+                cursor = left;
+            }
+            assert_eq!(operators, 16_384);
+            drop(tree);
+
+            let tree = parse_script(&format!("f{};", ".x()?.y?.()".repeat(4096)));
+            assert!(matches!(first_expr(&tree), Expression::OptionalCall { .. }));
+            drop(tree);
+        })
+        .expect("spawn small caller")
+        .join()
+        .expect("drop long chains on the caller");
+}
+
+#[test]
+fn invalid_last_operand_releases_the_partial_chain_bd_wvj6e() {
+    // Parse directly on this thread so the parser's stack reserve cannot
+    // hide recursion when it discards the prefix on the error path.
+    let source = format!("{}()", "1+".repeat(60_000));
+    let error = parse_single_script_statement(&source).expect_err("missing final expression");
+    assert_eq!(error.code, ParseErrorCode::InvalidSyntax);
+    assert!(error.message.contains("empty expression"));
+}
+
 /// bd-rucba: nesting beyond a tight recursion budget must fail closed with
 /// the recoverable budget error, never a native stack abort.
 #[test]

@@ -172,7 +172,8 @@
     }
     dest.on('drain', ondrain);
     let didOnEnd = false;
-    if (!dest._isStdio && (!options || options.end !== false)) {
+    const ends = !dest._isStdio && (!options || options.end !== false);
+    if (ends) {
       source.on('end', onend);
       source.on('close', onclose);
     }
@@ -207,6 +208,12 @@
     source.on('close', cleanup);
     dest.on('close', cleanup);
     dest.emit('pipe', source);
+    if (endedNatively(source)) {
+      __franken_stream_next_tick(function () {
+        cleanup();
+        if (ends) onend();
+      });
+    }
     return dest;
   };
 
@@ -2306,6 +2313,18 @@
   };
 
   // ---- finished (end-of-stream) ----
+  // A native stream has no `_readableState`. What it has emitted, it never
+  // emits again, and it says so in two properties.
+  function isNativeReadable(stream) {
+    return !stream._readableState && !stream._writableState
+      && typeof stream.closed === 'boolean' && typeof stream.readableEnded === 'boolean';
+  }
+  function endedNatively(stream) {
+    return isNativeReadable(stream) && stream.readableEnded;
+  }
+  function closedNatively(stream) {
+    return isNativeReadable(stream) && stream.closed;
+  }
   function once(callback) {
     let called = false;
     return function () {
@@ -2358,7 +2377,7 @@
       if (emitsClose && (!stream.readable || readable)) return;
       if (!readable || readableFinished) callback.call(stream);
     };
-    let readableFinished = isReadableFinished(stream, false);
+    let readableFinished = isReadableFinished(stream, false) || endedNatively(stream);
     const onend = function () {
       readableFinished = true;
       if (stream.destroyed) emitsClose = false;
@@ -2368,7 +2387,7 @@
     const onerror = function (error) {
       callback.call(stream, error);
     };
-    let closed = isClosed(stream);
+    let closed = isClosed(stream) || closedNatively(stream);
     const onclose = function () {
       closed = true;
       const errored = isWritableErrored(stream) || isReadableErrored(stream);

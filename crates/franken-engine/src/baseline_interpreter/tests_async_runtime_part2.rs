@@ -8673,7 +8673,7 @@ fn readable_destroy_is_synchronous_idempotent_and_memory_exact_bd_fw7zd() {
     );
     for (key, expected) in [
         ("destroyed", Value::Bool(true)),
-        ("closed", Value::Bool(true)),
+        ("closed", Value::Bool(false)),
         ("readable", Value::Bool(false)),
         ("readableEnded", Value::Bool(false)),
     ] {
@@ -12914,6 +12914,7 @@ fn ordinary_inherited_data_preserves_owner_witness_labels_and_every_work_cut() {
                         core.readable_terminal_states.insert(
                             tail,
                             ReadableTerminalState {
+                                paused: false,
                                 lifecycle_label: Label::TopSecret,
                             },
                         );

@@ -905,6 +905,7 @@ impl InterpreterCore {
         let state_bytes = Self::estimate_readable_from_state_bytes(&state);
         let terminal = ReadableTerminalState {
             lifecycle_label: std::mem::replace(&mut state.lifecycle_label, Label::Public),
+            paused: state.paused,
         };
         let terminal_bytes = Self::estimate_readable_terminal_state_bytes(&terminal);
         let previous = self.readable_terminal_states.insert(object_id, terminal);
@@ -4277,8 +4278,8 @@ impl InterpreterCore {
         self.estimated_memory_bytes = requested_bytes;
         self.readable_from_streams.insert(object_id, projected);
 
+        // It is `closed` once its `close` listeners run.
         self.mirror_readable_bool(object_id, "destroyed", true);
-        self.mirror_readable_bool(object_id, "closed", true);
         self.mirror_readable_bool(object_id, "readable", false);
         Ok(receiver)
     }
@@ -5312,6 +5313,7 @@ impl InterpreterCore {
         }
         let terminal = ReadableTerminalState {
             lifecycle_label: std::mem::replace(&mut state.lifecycle_label, Label::Public),
+            paused: state.paused,
         };
         debug_assert_eq!(
             Self::estimate_readable_terminal_state_bytes(&terminal),
@@ -21379,6 +21381,9 @@ impl InterpreterCore {
             let instruction_index = u32::try_from(self.ip).unwrap_or(u32::MAX);
             check_hostcall_capability_gate(self, capability.as_ref(), instruction_index)?;
         }
+        if let Some(answer) = self.closed_readable_answer(builtin.kind, receiver.as_ref()) {
+            return Ok(answer);
+        }
         let legacy_regexp_generation = self.legacy_regexp_generation;
         let receiver_given = receiver.is_some();
         let receiver_had_register = receiver_register.is_some();
@@ -21440,7 +21445,7 @@ impl InterpreterCore {
                 self.dispatch_writable_builtin_function(module, builtin.kind, args, receiver)
             }
             BuiltinFunctionKind::StreamReadableToArray => {
-                self.dispatch_readable_to_array(receiver, receiver_register)
+                self.dispatch_readable_to_array(module, receiver, receiver_register)
             }
             BuiltinFunctionKind::StreamReadableRead => {
                 self.dispatch_readable_read(module, receiver.unwrap_or(Value::Undefined), args)
@@ -21478,11 +21483,17 @@ impl InterpreterCore {
     /// selection is observed by the common function-invocation boundary.
     pub(super) fn dispatch_readable_to_array(
         &mut self,
+        module: &Ir3Module,
         receiver: Option<Value>,
         receiver_register: Option<u32>,
     ) -> Result<Value, InterpreterError> {
+        let receiver = receiver.unwrap_or(Value::Undefined);
         let observation = self.begin_property_observation(receiver_register)?;
-        let outcome = self.readable_to_array(receiver.unwrap_or(Value::Undefined));
+        let outcome = if self.is_closed_readable(&receiver) {
+            self.call_stream_method(module, "Readable", "toArray".into(), receiver, Vec::new())
+        } else {
+            self.readable_to_array(receiver)
+        };
         self.finish_property_read_observation(observation, outcome)
     }
 

@@ -487,3 +487,169 @@ fn an_answer_can_be_iterated_and_piped() {
         ),
     ]);
 }
+
+/// Node 22 and 24 print these lines; Node 26 ignores `pause` on a closed answer.
+#[test]
+fn a_closed_answer_keeps_its_methods() {
+    check(&[
+        (
+            "a slowed answer",
+            "http.get(U + '/json', (r) => { const seen = []; r.on('data', (d) => { r.pause(); \
+             seen.push(d.length); setTimeout(() => { r.resume(); seen.push('on'); }, 5); }); \
+             r.on('close', () => seen.push('close')); \
+             setTimeout(() => log(seen.sort().join()), 30); });",
+            &["30,close,on"],
+        ),
+        (
+            "methods in a close listener",
+            "http.get(U + '/json', (r) => { r.resume(); r.on('close', () => log(r.resume() === r, \
+             r.destroy() === r, r.read())); });",
+            &["true true null"],
+        ),
+        (
+            "methods after it was read",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { \
+             log(r.isPaused(), r.pause() === r, r.isPaused(), r.resume() === r, r.isPaused()); \
+             log(r.read(), r.read(5), r.unpipe() === r, r.setEncoding('utf8') === r); \
+             log(r.push('x'), r.unshift('x'), r.destroy() === r, r.destroy(new Error('late')) === \
+             r); log(r.destroyed, r.readable, r.readableEnded, r.closed, r.readableFlowing); }, \
+             2)); r.resume(); });",
+            &[
+                "false true true true false",
+                "null null true true",
+                "false false true true",
+                "true false true true true",
+            ],
+        ),
+        (
+            "methods after it was destroyed",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { \
+             log(r.isPaused(), r.pause() === r, r.isPaused(), r.resume() === r, r.isPaused()); \
+             log(r.read(), r.unpipe() === r, r.destroy() === r, r.readableEnded); }, 2)); \
+             r.destroy(); });",
+            &["false true true true false", "null true true false"],
+        ),
+        (
+            "listeners that come too late",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { for \
+             (const n of ['data', 'end', 'close', 'error']) r.on(n, () => log(n)); r.resume(); \
+             setTimeout(() => log('quiet'), 5); }, 2)); r.resume(); });",
+            &["quiet"],
+        ),
+        (
+            "collected after it was read",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { \
+             log((await r.toArray()).length); for await (const d of r) log('data'); log('end'); \
+             }, 2)); r.resume(); });",
+            &["0", "end"],
+        ),
+        (
+            "piped after it was read",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { const { \
+             PassThrough } = require('stream'); const p = new PassThrough(); p.resume(); \
+             p.on('finish', () => log('finish')); log(r.pipe(p) === p); }, 2)); r.resume(); });",
+            &["true", "finish"],
+        ),
+        (
+            "piped in an end listener",
+            "const { PassThrough } = require('stream'); http.get(U + '/json', (r) => { \
+             r.resume(); r.on('end', () => { const p = new PassThrough(); p.resume(); \
+             p.on('finish', () => log('finish')); r.pipe(p); }); });",
+            &["finish"],
+        ),
+        (
+            "piped to a stream that stays open",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { const { \
+             PassThrough } = require('stream'); const p = new PassThrough(); r.pipe(p, { end: \
+             false }); setTimeout(() => log(p.writableEnded), 5); }, 2)); r.resume(); });",
+            &["false"],
+        ),
+        (
+            "piped after it was destroyed",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { const { \
+             PassThrough } = require('stream'); const p = new PassThrough(); r.pipe(p); \
+             setTimeout(() => log(p.writableEnded, p.destroyed), 5); }, 2)); r.destroy(); });",
+            &["false false"],
+        ),
+        (
+            "finished",
+            "const { finished } = require('stream'); http.get(U + '/json', (r) => { r.resume(); \
+             r.on('close', () => setTimeout(() => finished(r, (e) => log(e === undefined || e === \
+             null)), 2)); });",
+            &["true"],
+        ),
+        (
+            "finished right after it was destroyed",
+            "const { finished } = require('stream'); http.get(U + '/json', (r) => { r.destroy(); \
+             log(r.closed, r.destroyed, r.readable); finished(r, (e) => log(e ? e.code : \
+             'fine')); });",
+            &["false true false", "fine"],
+        ),
+        (
+            "flags after pause and resume",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { \
+             r.pause(); log(r.isPaused(), r.readableFlowing); r.resume(); log(r.isPaused(), \
+             r.readableFlowing); r.pause(); r.pause(); log(r.isPaused(), r.readableFlowing); }, \
+             2)); r.resume(); });",
+            &["true false", "false true", "true false"],
+        ),
+        (
+            "flags of a destroyed one",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { \
+             log(r.isPaused(), r.readableFlowing); r.pause(); log(r.isPaused(), \
+             r.readableFlowing); r.resume(); log(r.isPaused(), r.readableFlowing); }, 2)); \
+             r.destroy(); });",
+            &["false null", "true false", "false true"],
+        ),
+        (
+            "destroyed while paused",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { \
+             log(r.isPaused(), r.readableFlowing); }, 2)); r.pause(); r.destroy(); });",
+            &["true false"],
+        ),
+        (
+            "closed on the way",
+            "http.get(U + '/json', (r) => { const now = (w) => log(w, r.closed, r.destroyed, \
+             r.readable, r.readableEnded); now('start'); r.on('end', () => now('end')); \
+             r.on('close', () => now('close')); r.resume(); });",
+            &[
+                "start false false true false",
+                "end false false false true",
+                "close true true false true",
+            ],
+        ),
+        (
+            "closed on the way when destroyed",
+            "http.get(U + '/json', (r) => { const now = (w) => log(w, r.closed, r.destroyed, \
+             r.readable, r.readableEnded); r.on('close', () => now('close')); r.destroy(); \
+             now('destroyed'); });",
+            &[
+                "destroyed false true false false",
+                "close true true false false",
+            ],
+        ),
+    ]);
+}
+
+/// In Node both programs end well if the whole body had arrived before
+/// `destroy`, and with this error otherwise. What nobody read counts as cut off
+/// here.
+#[test]
+fn an_answer_destroyed_before_it_was_read_was_cut_off() {
+    check(&[
+        (
+            "collected after it was destroyed",
+            "http.get(U + '/json', (r) => { r.on('close', () => setTimeout(async () => { await \
+             r.toArray().catch((e) => log(e.code)); try { for await (const d of r) log('data'); } \
+             catch (e) { log(e.message); } }, 2)); r.destroy(); });",
+            &["ERR_STREAM_PREMATURE_CLOSE", "Premature close"],
+        ),
+        (
+            "finished long after it was destroyed",
+            "const { finished } = require('stream'); http.get(U + '/json', (r) => { r.destroy(); \
+             r.on('close', () => setTimeout(() => finished(r, (e) => log(e ? e.code : 'fine')), \
+             2)); });",
+            &["ERR_STREAM_PREMATURE_CLOSE"],
+        ),
+    ]);
+}

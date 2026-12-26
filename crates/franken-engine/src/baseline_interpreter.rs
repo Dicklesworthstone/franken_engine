@@ -20674,6 +20674,8 @@ struct ReadableFromState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReadableTerminalState {
     lifecycle_label: Label,
+    /// What `isPaused` answers.
+    paused: bool,
 }
 
 /// Exact scheduler headroom retained across one guest Readable callback.

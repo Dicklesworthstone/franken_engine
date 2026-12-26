@@ -99,23 +99,14 @@ impl InterpreterCore {
             self.failure_place
                 .as_deref()
                 .filter(|noted| noted.error == *error)
-                .map(|noted| noted.frame.clone())
+                .and_then(|noted| noted.frames.iter().find(|frame| !frame.is_async_boundary))
+                .filter(|frame| frame.line_number > 0)
+                .map(StackFrameInfo::format)
         }?;
         // A capability denial prints engine constants, but where it happened
         // can depend on what the program read.
         let label = self.failure_text_label(error).join(&self.run_label);
         Some((place, label.join(&shown)))
-    }
-
-    /// The active frame, when its position is known.
-    pub(super) fn innermost_frame(&self) -> Option<String> {
-        self.capture_stack_frames(&StackTraceConfig {
-            include_async_frames: false,
-            ..StackTraceConfig::first(1)
-        })
-        .first()
-        .filter(|frame| frame.line_number > 0)
-        .map(StackFrameInfo::format)
     }
 }
 

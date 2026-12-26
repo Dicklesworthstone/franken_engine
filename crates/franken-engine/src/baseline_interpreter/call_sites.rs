@@ -19,7 +19,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::lane_router::{StackFunction, StackTraceConfig};
+use super::lane_router::{StackFrameInfo, StackFunction, StackTraceConfig};
 use super::*;
 
 type ResultOf<T> = Result<T, InterpreterError>;
@@ -233,6 +233,61 @@ impl InterpreterCore {
             configurable: true,
         };
         self.set_own_property_attributes(target, &key, attributes)
+    }
+
+    /// The present stack, as long as a program can ask for, and with what its
+    /// `Error.prepareStackTrace` could ask the frames.
+    pub(super) fn longest_stack(&self) -> Vec<StackFrameInfo> {
+        let error = Value::BuiltinFunction(BuiltinFunction::standard_constructor("Error"));
+        let with_receivers = self
+            .function_own_property_object_optional_module(None, &error)
+            .ok()
+            .flatten()
+            .and_then(|statics| self.heap.get(statics.0 as usize))
+            .and_then(|statics| statics.own_runtime_property_value(&"prepareStackTrace".into()))
+            .is_some_and(|hook| hook.is_callable());
+        self.capture_stack_frames(&StackTraceConfig {
+            with_receivers,
+            ..StackTraceConfig::first(MAX_STACK_TRACE_LIMIT)
+        })
+    }
+
+    /// Give the object made of an engine error the stack of the place where
+    /// it happened. If that was in a function that the engine called (a
+    /// promise reaction, the callback of `forEach`), the calls down to it have
+    /// been left by now.
+    pub(super) fn restore_failure_stack(
+        &mut self,
+        target: ObjectId,
+        error: &InterpreterError,
+    ) -> ResultOf<()> {
+        let Some(place) = self.failure_place.as_deref().filter(|place| {
+            place.instructions_executed == self.instructions_executed && place.error == *error
+        }) else {
+            return Ok(());
+        };
+        let mut frames = place.frames.clone();
+        let stack = self
+            .heap
+            .get(target.0 as usize)
+            .and_then(|object| object.own_runtime_property_value(&"stack".into()));
+        let settings = self.stack_settings()?;
+        let (Some(limit), Some(holder)) = (
+            settings.limit,
+            stack.as_ref().and_then(Self::error_stack_holder),
+        ) else {
+            return Ok(());
+        };
+        frames.truncate(limit);
+        if settings.hook.is_some() {
+            let sites = frames
+                .iter()
+                .filter_map(|frame| frame.call_site())
+                .collect();
+            self.set_host_slots(holder, HostObjectSlots::CallSites(sites))?;
+        }
+        let lines = Self::format_captured_frames(&frames);
+        self.set_object_property(holder, "frames".to_string(), Value::str(lines))
     }
 
     /// Give an error that `set_error_stack` has just prepared a finished

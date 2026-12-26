@@ -1503,29 +1503,7 @@ impl InterpreterCore {
             Some(executor_label.clone()),
             CallbackResult::Unused,
         ) {
-            // The rejection reason is the thrown value itself (an explicit
-            // `throw`, taken from the isolated run's pending slot so the slot
-            // never stays armed) or the JS error object for a catchable native
-            // fault.
-            let (reason, reason_label) = match &error {
-                InterpreterError::UncaughtException { .. } => {
-                    match self.take_pending_exception_slot() {
-                        Some((thrown, thrown_label)) => (
-                            self.promise_value(&thrown)?,
-                            thrown_label.join(&executor_label),
-                        ),
-                        None => (
-                            Self::promise_rejection_from_error(&error),
-                            executor_label.clone(),
-                        ),
-                    }
-                }
-                native if Self::js_catchable_error_name(native).is_some() => {
-                    let thrown = self.native_error_to_thrown_value(native)?;
-                    (self.promise_value(&thrown)?, executor_label.clone())
-                }
-                _ => return Err(error),
-            };
+            let (reason, reason_label) = self.promise_rejection(error, &executor_label)?;
             // A resolving function already called by the executor wins: a
             // later throw is inert (ES `alreadyResolved`), also when it
             // resolved the promise to one it now follows.
@@ -1534,6 +1512,32 @@ impl InterpreterCore {
             }
         }
         Ok(Value::Promise(promise.0))
+    }
+
+    /// Why a promise is rejected whose executor or reaction failed with
+    /// `error`, and the label of that: the value of a guest `throw`, taken
+    /// from the pending slot so that the slot never stays armed, or the JS
+    /// error object of a catchable engine fault. Budgets, containment and
+    /// `process.exit` (bd-my9hk) are not JS exceptions: they come back as they
+    /// are and end the run.
+    pub(super) fn promise_rejection(
+        &mut self,
+        error: InterpreterError,
+        label: &Label,
+    ) -> Result<(crate::object_model::JsValue, Label), InterpreterError> {
+        if matches!(error, InterpreterError::UncaughtException { .. }) {
+            return Ok(match self.take_pending_exception_slot() {
+                Some((thrown, thrown_label)) => {
+                    (self.promise_value(&thrown)?, thrown_label.join(label))
+                }
+                None => (Self::promise_rejection_from_error(&error), label.clone()),
+            });
+        }
+        if Self::js_catchable_error_name(&error).is_none() {
+            return Err(error);
+        }
+        let thrown = self.native_error_to_thrown_value(&error)?;
+        Ok((self.promise_value(&thrown)?, label.clone()))
     }
 
     pub(super) fn promise_rejection_from_error(
@@ -1836,30 +1840,8 @@ impl InterpreterCore {
                                     )?;
                                 }
                                 Err(err) => {
-                                    // Budgets, containment and `process.exit`
-                                    // (bd-my9hk) are not JS exceptions: they end
-                                    // the run instead of rejecting the chain,
-                                    // exactly as in the executor path.
-                                    if !matches!(err, InterpreterError::UncaughtException { .. })
-                                        && Self::js_catchable_error_name(&err).is_none()
-                                    {
-                                        return Err(err);
-                                    }
-                                    // A guest throw re-arms the thrown value in
-                                    // the pending-exception slot; reject with it
-                                    // (an Error object stays an object) instead
-                                    // of its stringified message (bd-9vouw.38).
                                     let (reason, reason_label) =
-                                        match self.take_pending_exception_slot() {
-                                            Some((thrown, thrown_label)) => (
-                                                self.promise_value(&thrown)?,
-                                                thrown_label.join(task_label),
-                                            ),
-                                            None => (
-                                                Self::promise_rejection_from_error(&err),
-                                                task_label.clone(),
-                                            ),
-                                        };
+                                        self.promise_rejection(err, task_label)?;
                                     self.reject_promise(*result_promise, reason, reason_label)?;
                                 }
                             }
@@ -18539,8 +18521,16 @@ impl InterpreterCore {
 
         let previous_call_stack_bytes = self.call_stack_memory_bytes();
         let boundary_index = self.call_stack.len();
+        // The event loop starts its jobs after the program has ended. Then no
+        // JavaScript called the callback, and its stack must not name the
+        // program's last statement as the caller.
+        let caller_ip = if self.native_run_loop_depth == 0 {
+            module.instructions.len()
+        } else {
+            saved_ip
+        };
         let pushed_frame = CallFrame {
-            return_ip: saved_ip,
+            return_ip: caller_ip,
             return_reg: 0,
             register_base: saved_register_base,
             register_width: saved_register_width,

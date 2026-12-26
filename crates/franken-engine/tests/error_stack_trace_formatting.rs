@@ -709,6 +709,13 @@ fn a_stack_starts_where_the_error_was_made_as_in_node() {
     as_node::matches_node("error_stacks", "frames", DIFFERENT);
 }
 
+/// A fault of the engine inside a promise reaction used to arrive in `catch`
+/// as a string, and one inside a callback without the callback's frame.
+#[test]
+fn an_engine_fault_in_a_job_or_callback_is_an_error_with_its_place_as_in_node() {
+    as_node::matches_node("error_stacks", "rejections", DIFFERENT);
+}
+
 const DIFFERENT: &[Different] = &[
     Different {
         program: "first_line",
@@ -743,6 +750,25 @@ const DIFFERENT: &[Different] = &[
         rows: &["Reflect.construct, renamed:"],
         why: "`new.target` never ran, so V8 leaves out every frame. The class \
               has no constructor of its own, and the engine leaves out none.",
+    },
+    Different {
+        program: "rejections",
+        releases: &[],
+        rows: &[
+            "null ; ",
+            "const ; ",
+            "bigint ; ",
+            "symbol ; ",
+            "in ; ",
+            "iterate ; ",
+            "dead zone ; ",
+            "unknown name ; ",
+            "sort ",
+            "toString ",
+        ],
+        why: "The engine keeps the place of calls and `throw` only. A fault of \
+              another operation names the file without a line, or the start of \
+              the line for `for`-`of` and for a conversion in a template.",
     },
 ];
 

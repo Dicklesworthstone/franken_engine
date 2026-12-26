@@ -18119,12 +18119,12 @@ pub enum GuestExceptionClass {
     PublicConstructor(String),
 }
 
-/// Where an engine error left the program, as a stack frame prints it.
+/// Where an engine error left the program: the stack at that place.
 #[derive(Debug, Clone)]
 struct FailurePlace {
     instructions_executed: u64,
     error: InterpreterError,
-    frame: String,
+    frames: Vec<lane_router::StackFrameInfo>,
 }
 
 impl InterpreterError {

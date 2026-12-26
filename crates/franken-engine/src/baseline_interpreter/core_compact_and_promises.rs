@@ -3622,13 +3622,11 @@ impl InterpreterCore {
         }) {
             return;
         }
-        self.failure_place = self.innermost_frame().map(|frame| {
-            Box::new(FailurePlace {
-                instructions_executed: self.instructions_executed,
-                error: error.clone(),
-                frame,
-            })
-        });
+        self.failure_place = Some(Box::new(FailurePlace {
+            instructions_executed: self.instructions_executed,
+            error: error.clone(),
+            frames: self.longest_stack(),
+        }));
     }
 
     /// Build a JS error object (name/message/stack) for a host
@@ -3676,6 +3674,7 @@ impl InterpreterCore {
         let prototype = self.ensure_builtin_prototype(class)?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;
         self.initialize_error_like_object(error_id, name, message)?;
+        self.restore_failure_stack(error_id, err)?;
         let failed_call = match err {
             InterpreterError::HostFilesystem { call, .. } => call.as_deref(),
             _ => None,

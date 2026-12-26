@@ -3,11 +3,12 @@
   // Engine-owned `worker_threads` module (bd-c7uks). A program is one thread:
   // it is the main thread, and `new Worker` throws. Ports and broadcast
   // channels work within the program. A message is cloned when it is posted
-  // and delivered from `setImmediate`, all that are waiting at once.
+  // and delivered from `setImmediate`. A listener can also take a queued
+  // message synchronously, including one in the batch being dispatched.
   //
   // Unlike Node: a program ends although a port is still open; a port cannot
-  // be transferred; `listenerCount` and `eventNames` count what `on` and `once`
-  // added; and only `postMessage` looks at the two marks, on the value itself
+  // be transferred; `eventNames` lists what `on` and `once` added; and only
+  // `postMessage` looks at the two marks, on the value itself
   // and on the list. `locks` and `moveMessagePortToContext` are missing.
   const load = (id) => __franken_core_dependency(id);
   function failure(Base, code, message) {
@@ -68,8 +69,16 @@
   }
   class MessageEvent extends Event {
     constructor(type, eventInitDict) {
-      const init = settings(MessageEvent, arguments.length, eventInitDict);
-      super(type, flags(init));
+      const delivery = eventInitDict === make;
+      const init = delivery ? undefined : settings(MessageEvent, arguments.length, eventInitDict);
+      super(type, delivery ? undefined : flags(init));
+      if (delivery) {
+        // A posted value is already cloned. In particular it isn't a public
+        // event dictionary, and an undefined message must reach .on as-is.
+        details.set(this, { data: arguments[2], lastEventId: '', origin: '',
+          ports: Object.freeze([]), source: null });
+        return;
+      }
       const { data, lastEventId, origin, source } = init;
       details.set(this, {
         data: data === undefined ? null : data,
@@ -79,7 +88,10 @@
         source: source === undefined || source === null ? null : portOf(source, 'source')
       });
     }
-    get data() { return detail(this, 'data'); }
+    get data() {
+      const value = detail(this, 'data');
+      return value === undefined ? null : value;
+    }
     get origin() { return detail(this, 'origin'); }
     get lastEventId() { return detail(this, 'lastEventId'); }
     get source() { return detail(this, 'source'); }
@@ -154,8 +166,10 @@
   const states = new WeakMap();
   const uncloneable = new WeakSet();
   const untransferable = new WeakSet();
+  const shift = [].shift;
   function newState(started) {
-    return { peer: undefined, queue: [], started, scheduled: false, closed: false,
+    return { peer: undefined, queue: Object.setPrototypeOf([], null), remaining: 0,
+      started, scheduled: false, closed: false, receivers: undefined, captures: undefined,
       handlers: { message: null, messageerror: null }, listeners: new Map(),
       referenced: started, maximum: 10 };
   }
@@ -166,21 +180,40 @@
     }
     return state;
   }
-  function deliver(target, state) {
-    state.scheduled = false;
-    const waiting = state.queue;
-    state.queue = [];
-    for (const data of waiting) target.dispatchEvent(new MessageEvent('message', { data }));
+  function take(state) {
+    // The engine advances a cursor on dense arrays. Leave storage reclamation
+    // to that implementation and count only messages from the current turn.
+    if (state.remaining !== 0) state.remaining--;
+    return shift.call(state.queue);
+  }
+  function enqueue(target, state, message) {
+    const queue = state.queue;
+    queue[queue.length] = message;
+    if (state.started && !state.scheduled) schedule(target, state);
+  }
+  async function deliver(target, state) {
+    // Keep the entire batch visible to receiveMessageOnPort. A post made
+    // from a callback joins the next turn unless it is polled first.
+    state.remaining = state.queue.length;
+    try {
+      while (state.started && state.remaining !== 0) {
+        target.dispatchEvent(new MessageEvent('message', make, take(state)));
+        // A listener's queued microtask may poll or stop the port before
+        // the next event. A one-message turn needs no extra continuation.
+        if (state.started && state.remaining !== 0) await undefined;
+      }
+    } finally {
+      state.scheduled = false;
+      if (state.started && state.queue.length) schedule(target, state);
+    }
   }
   function schedule(target, state) {
-    if (state.started && !state.scheduled && state.queue.length > 0) {
-      state.scheduled = true;
-      later(deliver, target, state);
-    }
+    state.scheduled = true;
+    later(deliver, target, state);
   }
   function begin(target, state) {
     state.started = true;
-    schedule(target, state);
+    if (!state.scheduled && state.queue.length) schedule(target, state);
   }
   function setHandler(target, state, type, handler) {
     const previous = state.handlers[type];
@@ -196,11 +229,13 @@
     return current === null ? null : current.handler;
   }
   function cloned(value, list) {
-    if (value instanceof MessagePort) throw unavailable('MessagePort transfer');
-    const isObject = (typeof value === 'object' && value !== null) || typeof value === 'function';
-    if (isObject && uncloneable.has(value)) {
-      throw new DOMException('Object could not be cloned.', 'DataCloneError');
+    if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+      if (value instanceof MessagePort) throw unavailable('MessagePort transfer');
+      if (uncloneable.has(value)) {
+        throw new DOMException('Object could not be cloned.', 'DataCloneError');
+      }
     }
+    if (list === undefined || list.length === 0) return structuredClone(value);
     for (const entry of list) {
       if (entry instanceof MessagePort) throw unavailable('MessagePort transfer');
       if (untransferable.has(entry)) {
@@ -208,10 +243,23 @@
           'DataCloneError');
       }
     }
-    return list.length > 0 ? structuredClone(value, { transfer: list }) : structuredClone(value);
+    return structuredClone(value, { transfer: list });
   }
 
   // ---- ports ----
+  function hasOptions(options) {
+    return options !== null && (typeof options === 'object' || typeof options === 'function');
+  }
+  function forgetReceiver(state, receivers, listener) {
+    const record = receivers.get(listener);
+    if (record === undefined) return;
+    receivers.delete(listener);
+    if (!(state.receivers && state.receivers.size) && !(state.captures && state.captures.size)) {
+      state.started = false;
+      state.referenced = false;
+    }
+    if (record.abort !== undefined) record.abort[Symbol.dispose]();
+  }
   class MessagePort extends EventTarget {
     constructor(key) {
       if (key !== make) {
@@ -226,19 +274,24 @@
         throw failure(TypeError, 'ERR_MISSING_ARGS',
           'Not enough arguments to MessagePort.postMessage');
       }
-      let list = transfer;
-      if (list !== undefined && list !== null && typeof list[Symbol.iterator] !== 'function') {
-        if (typeof list !== 'object') {
-          throw failure(TypeError, 'ERR_INVALID_ARG_TYPE',
-            'Optional transferList argument must be an iterable');
+      let list;
+      if (transfer !== undefined && transfer !== null) {
+        let items = transfer;
+        if (typeof items[Symbol.iterator] !== 'function') {
+          if (typeof items !== 'object') {
+            throw failure(TypeError, 'ERR_INVALID_ARG_TYPE',
+              'Optional transferList argument must be an iterable');
+          }
+          items = transfer.transfer;
         }
-        list = list.transfer;
+        if (items !== undefined && items !== null) list = [...items];
       }
-      const message = cloned(value, list === undefined || list === null ? [] : [...list]);
+      // Only objects and functions can carry transfer and clone marks.
+      // Keep native cloning for primitives too, including symbol rejection.
+      const message = list === undefined && typeof value !== 'object' && typeof value !== 'function'
+        ? structuredClone(value) : cloned(value, list);
       if (state.closed) return;
-      const other = states.get(state.peer);
-      other.queue.push(message);
-      schedule(state.peer, other);
+      enqueue(state.peer, states.get(state.peer), message);
     }
     start() {
       const state = stateOf(this, MessagePort);
@@ -265,12 +318,52 @@
       setHandler(this, stateOf(this, MessagePort), 'messageerror', handler);
     }
     addEventListener(type, listener, options) {
-      super.addEventListener(type, listener, options);
       const state = states.get(this);
-      if (type === 'message' && listener && state !== undefined && !state.closed) {
-        state.referenced = true;
-        begin(this, state);
+      if (type !== 'message' || !listener || state === undefined || state.closed) {
+        return super.addEventListener(type, listener, options);
       }
+      // EventTarget removes once and aborted registrations internally. Keep
+      // the port's receiving state in step without reading option getters twice.
+      const opts = hasOptions(options);
+      const capture = Boolean(opts ? options.capture : options);
+      const once = opts && Boolean(options.once);
+      const passive = opts && Boolean(options.passive);
+      const signal = opts ? options.signal : undefined;
+      const key = capture ? 'captures' : 'receivers';
+      if (state[key] === undefined) state[key] = new Map();
+      const receivers = state[key];
+      const existing = receivers.get(listener);
+      let run = listener;
+      if (existing !== undefined) run = existing.run;
+      else if (once && (typeof listener === 'object' || typeof listener === 'function')) {
+        run = (event) => {
+          forgetReceiver(state, receivers, listener);
+          if (typeof listener === 'function') listener.call(this, event);
+          else listener.handleEvent(event);
+        };
+      }
+      super.addEventListener(type, run, { capture, once, passive, signal });
+      if (existing !== undefined || (signal !== undefined && signal.aborted)) return;
+      const record = { run, abort: undefined };
+      receivers.set(listener, record);
+      if (signal !== undefined) {
+        record.abort = load('events').addAbortListener(signal, () => {
+          forgetReceiver(state, receivers, listener);
+        });
+      }
+      state.referenced = true;
+      begin(this, state);
+    }
+    removeEventListener(type, listener, options) {
+      const state = states.get(this);
+      if (type !== 'message' || state === undefined) {
+        return super.removeEventListener(type, listener, options);
+      }
+      const capture = Boolean(hasOptions(options) ? options.capture : options);
+      const receivers = capture ? state.captures : state.receivers;
+      const record = receivers && receivers.get(listener);
+      super.removeEventListener(type, record ? record.run : listener, capture);
+      if (record) forgetReceiver(state, receivers, listener);
     }
     on(type, listener) {
       return listen(this, type, listener, false);
@@ -294,7 +387,21 @@
       return this.off(type, listener);
     }
     removeAllListeners(type) {
-      const { listeners } = stateOf(this, MessagePort);
+      const state = stateOf(this, MessagePort);
+      const { listeners } = state;
+      if (type === undefined || type === 'message') {
+        // Node's bulk removal clears both kinds of message listeners while
+        // leaving the port's current start and ref state alone.
+        for (const [capture, group] of [[false, state.receivers], [true, state.captures]]) {
+          if (group === undefined) continue;
+          for (const record of group.values()) {
+            super.removeEventListener('message', record.run, { capture });
+            if (record.abort !== undefined) record.abort[Symbol.dispose]();
+          }
+          group.clear();
+        }
+        listeners.delete('message');
+      }
       for (const name of type === undefined ? [...listeners.keys()] : [type]) {
         for (const listener of [...(listeners.get(name) || new Map()).keys()]) this.off(name, listener);
       }
@@ -303,11 +410,14 @@
     emit(type, value) {
       const heard = this.listenerCount(type) > 0;
       const data = type === 'message' || type === 'messageerror';
-      this.dispatchEvent(data ? new MessageEvent(type, { data: value }) : new Event(type));
+      this.dispatchEvent(data ? new MessageEvent(type, make, value) : new Event(type));
       return heard;
     }
     listenerCount(type) {
       const state = stateOf(this, MessagePort);
+      if (type === 'message') {
+        return (state.receivers ? state.receivers.size : 0) + (state.captures ? state.captures.size : 0);
+      }
       const added = state.listeners.get(type);
       return (added === undefined ? 0 : added.size) + (state.handlers[type] ? 1 : 0);
     }
@@ -327,7 +437,7 @@
     if (added.has(listener)) return port;
     const run = (event) => {
       if (once) port.off(type, listener);
-      listener.call(port, event instanceof MessageEvent ? event.data : event);
+      listener.call(port, event instanceof MessageEvent ? detail(event, 'data') : event);
     };
     added.set(listener, run);
     port.addEventListener(type, run);
@@ -348,7 +458,7 @@
       throw failure(TypeError, 'ERR_INVALID_ARG_TYPE',
         'The "port" argument must be a MessagePort instance');
     }
-    return state.queue.length > 0 ? { message: state.queue.shift() } : undefined;
+    return state.queue.length > 0 ? { message: take(state) } : undefined;
   }
 
   // ---- broadcast channels ----
@@ -376,9 +486,7 @@
       }
       for (const other of [...channels.get(state.name)]) {
         if (other === this) continue;
-        const { queue } = states.get(other);
-        queue.push(cloned(message, []));
-        schedule(other, states.get(other));
+        enqueue(other, states.get(other), cloned(message));
       }
     }
     close() {

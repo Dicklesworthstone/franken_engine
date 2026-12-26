@@ -7,11 +7,14 @@ import * as native from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { binaryPrimordials } from './tests/buffer_validation.cjs';
 
 const sourcePath = process.argv[2] || new URL('../crates/franken-engine/src/lowering_pipeline/buffer_module.js', import.meta.url);
 const source = readFileSync(sourcePath, 'utf8');
 const globals = { Buffer, Blob, atob, btoa, TextDecoder, ArrayBuffer, Uint8Array, Object, String, Error, TypeError };
-const candidate = vm.runInNewContext(source, globals, { timeout: 5000 });
+const candidate = vm.runInNewContext(source, {
+  ...globals, __franken_buffer_primordials: binaryPrimordials(),
+}, { timeout: 5000 });
 const encodings = ['utf8', 'utf16le', 'ascii', 'latin1'];
 const cases = [[], [0], [0x80, 0xff], [0xe2, 0x82], [0, 0xd8], [0, 0xd8, 0x41],
   [0x41, 0, 0xff], [0xef, 0xbb, 0xbf, 0x41], [...Buffer.from('A😀é€')], [0x3d, 0xd8, 0, 0xde]];

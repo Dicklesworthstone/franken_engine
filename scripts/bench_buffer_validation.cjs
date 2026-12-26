@@ -6,6 +6,9 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
+const native = require('node:buffer');
+const { binaryPrimordials } = require('./tests/buffer_validation.cjs');
 if (process.argv.length < 3 || process.argv.length > 4) {
   throw new Error('Usage: node scripts/bench_buffer_validation.cjs BEFORE_SOURCE [OLDER_SOURCE]');
 }
@@ -15,25 +18,39 @@ const paths = {
 };
 if (process.argv[3]) paths.older = path.resolve(process.argv[3]);
 const roles = {}, hashes = {};
+// Give every source the same private operations. Node's scanner measures
+// the host dispatch tradeoff only. The release CLI tests exercise Rust.
+function validateBytes(bytes, ascii) {
+  return ascii ? native.isAscii(bytes) : native.isUtf8(bytes);
+}
 for (const [name, file] of Object.entries(paths)) {
   const source = fs.readFileSync(file, 'utf8');
   hashes[name] = crypto.createHash('sha256').update(source).digest('hex');
   // Trusted local source snapshots only; never substitute this for a native candidate.
-  roles[name] = new Function('return ' + source)();
+  roles[name] = vm.runInNewContext(source, {
+    Buffer, Blob, TextDecoder, atob, btoa,
+    __franken_buffer_primordials: binaryPrimordials({ validateBytes }),
+  }, { filename: file, timeout: 5000 });
 }
-roles.node = require('node:buffer');
+roles.node = native;
 const ascii = Buffer.alloc(1048576, 65);
 const unicode = Buffer.from('é😀'.repeat(65536));
 const badFirst = Buffer.from(ascii), badLast = Buffer.from(ascii);
 badFirst[0] = 255; badLast[badLast.length - 1] = 255;
 const workloads = [
   ['utf8-small', 'isUtf8', Buffer.from('package payload'), 12000],
+  ['utf8-255', 'isUtf8', ascii.subarray(1, 256), 12000],
+  ['utf8-256', 'isUtf8', ascii.subarray(1, 257), 12000],
+  ['utf8-short-unicode', 'isUtf8', Buffer.from('é😀'.repeat(40)), 12000],
+  ['utf8-short-truncated', 'isUtf8', unicode.subarray(0, 255), 12000],
   ['utf8-ascii-64k', 'isUtf8', ascii.subarray(0, 65536), 128],
   ['utf8-ascii-1m', 'isUtf8', ascii, 16],
   ['utf8-unicode', 'isUtf8', unicode, 32],
   ['utf8-bad-prefix', 'isUtf8', badFirst, 4000],
   ['utf8-bad-tail', 'isUtf8', badLast, 16],
   ['ascii-small', 'isAscii', Buffer.from('abc'), 12000],
+  ['ascii-255', 'isAscii', ascii.subarray(1, 256), 12000],
+  ['ascii-256', 'isAscii', ascii.subarray(1, 257), 12000],
   ['ascii-1m', 'isAscii', ascii, 16],
   ['ascii-unicode', 'isAscii', unicode, 4000],
 ];
@@ -75,4 +92,5 @@ const summary = workloads.map(([workload]) => {
   return row;
 });
 console.log(JSON.stringify({ node: process.version, kind: 'host wall/CPU; not native performance',
+  scanner: 'node:buffer',
   source_sha256: hashes, sink, rows, median_ms_per_call: summary }, null, 2));

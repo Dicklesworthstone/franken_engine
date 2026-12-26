@@ -9,13 +9,15 @@ const { test } = require('node:test');
 const reference = require('node:buffer');
 const sourcePath = process.env.BUFFER_VALIDATION_SOURCE || path.resolve(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/buffer_module.js');
-const source = fs.readFileSync(sourcePath, 'utf8');
-function load(overrides = {}) {
+// The benchmark and the transcode differential supply their own snapshots.
+// Importing the bindings alone must not execute a second factory.
+let source, candidate;
+function binaryPrimordials(overrides = {}) {
   // Supply the private operations captured by the native module loader.
   // Capture before the tests replace public getters. The view-allocation
   // checks instrument the constructor used by the factory itself.
   const typed = Object.getPrototypeOf(Uint8Array.prototype);
-  const primordials = {
+  return {
     apply: Reflect.apply, define: Object.defineProperty, create: Object.create,
     typedBuffer: Object.getOwnPropertyDescriptor(typed, 'buffer').get,
     typedOffset: Object.getOwnPropertyDescriptor(typed, 'byteOffset').get,
@@ -23,14 +25,18 @@ function load(overrides = {}) {
     bufferLength: Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get,
     isView: ArrayBuffer.isView, Uint8Array: overrides.Uint8Array ?? Uint8Array,
     DataView, readWord: DataView.prototype.getUint32, Error, TypeError, atob, btoa,
+    validateBytes: overrides.validateBytes,
   };
-  const names = Object.keys(overrides);
+}
+function load(overrides = {}) {
+  source ??= fs.readFileSync(sourcePath, 'utf8');
+  const primordials = binaryPrimordials(overrides);
+  const names = Object.keys(overrides).filter(name => name !== 'validateBytes');
   return vm.compileFunction('return ' + source, ['__franken_buffer_primordials', ...names],
     { filename: sourcePath })(
     primordials, ...names.map(name => overrides[name]));
 }
-const candidate = load();
-module.exports = { load, candidate, sourcePath };
+module.exports = { load, sourcePath, binaryPrimordials, get candidate() { return candidate ??= load(); } };
 function outcome(fn, input) {
   try { return { value: fn(input) }; }
   catch (error) { return { name: error.name, code: error.code }; }
@@ -42,6 +48,61 @@ function compare(input) {
 }
 function byteInput(bytes) { return Uint8Array.from(bytes); }
 if (require.main === module) {
+  candidate = load();
+  test('the scanner receives each exact byte window once, including short records', () => {
+    // The host scanner exercises dispatch and range selection. The exhaustive
+    // comparisons below run the separate JS implementation without this hook.
+    const calls = [];
+    const api = load({ validateBytes(bytes, ascii) {
+      calls.push([bytes.buffer, bytes.byteOffset, bytes.byteLength, ascii]);
+      return ascii ? reference.isAscii(bytes) : reference.isUtf8(bytes);
+    } });
+    for (const width of [0, 1, 2, 15, 32, 63, 128, 254, 255, 256, 257, 513]) {
+      const storage = new Uint8Array(width + 4).fill(65);
+      storage[1] = 255;
+      storage[width + 2] = 169;
+      const row = storage.subarray(2, width + 2);
+      for (const name of ['buffer', 'byteOffset', 'byteLength']) {
+        Object.defineProperty(row, name, { get() { throw Error('public ' + name); } });
+      }
+      function check(utf8, ascii) {
+        calls.length = 0;
+        assert.equal(api.isUtf8(row), utf8);
+        assert.equal(api.isAscii(row), ascii);
+        assert.deepEqual(calls.map(call => call.slice(1)), [[2, width, false], [2, width, true]]);
+        for (const call of calls) assert.equal(call[0], storage.buffer);
+      }
+      check(true, true);
+      if (width > 0) {
+        row[width - 1] = 195; // the continuation just outside the view must not count
+        check(false, false);
+      }
+      if (width > 1) {
+        row[width - 2] = 195;
+        row[width - 1] = 169;
+        check(true, false);
+      }
+    }
+    calls.length = 0;
+    const detached = new Uint8Array(8);
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+    for (const name of ['isUtf8', 'isAscii']) {
+      assert.throws(() => api[name](detached), { code: 'ERR_INVALID_STATE' });
+      assert.throws(() => api[name](new DataView(new ArrayBuffer(8))), { code: 'ERR_INVALID_ARG_TYPE' });
+    }
+    assert.equal(calls.length, 0);
+  });
+  test('scanner errors propagate without an unmetered retry', () => {
+    const failure = new Error('interrupted');
+    let calls = 0;
+    const api = load({ validateBytes() { calls++; throw failure; } });
+    for (const name of ['isUtf8', 'isAscii']) {
+      for (const width of [1, 255, 256]) {
+        assert.throws(() => api[name](new Uint8Array(width)), error => error === failure);
+      }
+    }
+    assert.equal(calls, 6);
+  });
   test('UTF-8 scalar boundaries, overlong forms, surrogates, truncation and BOM agree with Node', () => {
     const rows = [[], [0], [0x7f], [0xc2,0x80], [0xdf,0xbf], [0xe0,0xa0,0x80],
       [0xed,0x9f,0xbf], [0xee,0x80,0x80], [0xef,0xbf,0xbf], [0xf0,0x90,0x80,0x80],

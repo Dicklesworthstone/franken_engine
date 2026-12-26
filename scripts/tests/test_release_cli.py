@@ -147,6 +147,27 @@ console.log(results.join(','));
 """
         self.check_default_budget_replay(source, "true,true,false,false,false,true")
 
+    def test_short_buffer_records_at_default_budget_and_replay(self):
+        # A continuation byte in the delimiter would complete the truncated
+        # record if a validator looked past the end of the supplied view.
+        source = """const {Buffer,isAscii,isUtf8}=require('node:buffer');
+const width=255,stride=width+2;
+const records=Buffer.alloc(96*stride,65);
+let ascii=0,utf8=0;
+for(let i=0;i<96;i++){
+  const start=i*stride+1;
+  records[start-1]=255;
+  records[start+width]=169;
+  const row=records.subarray(start,start+width);
+  if(i%3===1){row[width-2]=195;row[width-1]=169;}
+  if(i%3===2)row[width-1]=195;
+  if(isAscii(row))ascii++;
+  if(isUtf8(row))utf8++;
+}
+console.log(ascii,utf8);
+"""
+        self.check_default_budget_replay(source, "32 64")
+
     def test_event_iterator_handoffs_at_default_budget_and_replay(self):
         source = """const E = require('events');
 const e = new E(), marker = {kept: true};

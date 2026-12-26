@@ -155,8 +155,10 @@
   }
   function isUtf8(input) {
     var bytes = bytesOf('input', input);
+    // The native scanner meters partial blocks too. Keep the same branded
+    // window for every length and let scanner failures propagate directly.
+    if (validateBytes !== undefined) return validateBytes(bytes, false);
     var length = apply(typedLength, bytes, []);
-    if (length >= 256 && validateBytes !== undefined) return validateBytes(bytes, false);
     var index = 0;
     var words;
     // Validate bytes directly: no decoder, input-sized string or replacement
@@ -200,8 +202,8 @@
   }
   function isAscii(input) {
     var bytes = bytesOf('input', input);
+    if (validateBytes !== undefined) return validateBytes(bytes, true);
     var length = apply(typedLength, bytes, []);
-    if (length >= 256 && validateBytes !== undefined) return validateBytes(bytes, true);
     var index = 0;
     // Check a short prefix first: invalid prefixes and tiny inputs need no
     // word-reader allocation, regardless of the full backing-buffer size.

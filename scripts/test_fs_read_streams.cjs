@@ -335,7 +335,15 @@ test('large single writes borrow byte windows without a staging allocation', asy
   assert.equal(allocations, 0);
   const writes = calls.filter(call => call.operation === 'write_fd');
   assert.equal(writes.length, 4);
-  assert(writes.every(call => call.args[1] === data));
+  // The host must receive a private byte view, so public metadata on the
+  // input cannot redirect it. All four calls must borrow the same storage
+  // through that one authenticated wrapper.
+  const borrowed = writes[0].args[1];
+  assert.notEqual(borrowed, data);
+  assert.equal(borrowed.buffer, data.buffer);
+  assert.equal(borrowed.byteOffset, data.byteOffset);
+  assert.equal(borrowed.byteLength, data.byteLength);
+  assert(writes.every(call => call.args[1] === borrowed));
   assert.deepEqual(writes.map(call => call.args.slice(2, 4)), [[0,16384],[16384,16384],[32768,16384],[49152,5]]);
   assert.deepEqual(fs.readFileSync(file), data);
 });
@@ -354,6 +362,23 @@ test('short writes advance the same batch without loss, duplication or stack rec
   const writes = calls.filter(call => call.operation === 'write_fd');
   assert(writes.length >= 10000);
   assert.equal(new Set(writes.map(call => call.args[1])).size, 2);
+});
+
+test('a detached byte window cannot reach a second descriptor write', async () => {
+  const data = Buffer.alloc(20, 65);
+  const { facade, file, calls } = fixture((operation, args) => {
+    if (operation !== 'write_fd') return;
+    const written = fs.writeSync(args[0], args[1], args[2], 1, args[4]);
+    structuredClone(data.buffer, { transfer: [data.buffer] });
+    return written;
+  });
+  const stream = facade.createWriteStream(file);
+  const done = finished(stream);
+  stream.end(data);
+  await assert.rejects(done, { code: 'ERR_OUT_OF_RANGE' });
+  assert.equal(stream.bytesWritten, 1);
+  assert.deepEqual(calls.map(call => call.operation), ['open', 'write_fd', 'close_fd']);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'A');
 });
 
 test('FileHandle write streams keep positioned I/O and borrowed-descriptor ownership', async () => {

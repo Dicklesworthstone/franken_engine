@@ -880,6 +880,126 @@ test('one nonempty vector borrows its Buffer window without staging or scatter',
   }
 });
 
+test('adjacent mixed views borrow the exact byte range for short reads and EOF', async () => {
+  const { api, counts } = measuredBuffers();
+  const { facade, file, calls } = fixture(undefined, { Buffer: api });
+  const handle = await facade.promises.open(file, 'w+');
+  try {
+    const bytes = Uint8Array.from([45, 65, 66, 67, 68, 69, 70, 71, 45]);
+    const parts = [new DataView(bytes.buffer, 1, 1), new Uint16Array(bytes.buffer, 2, 2),
+      Buffer.alloc(0), bytes.subarray(6, 8)];
+    const out = new Uint8Array(11).fill(45);
+    const targets = [out.subarray(2, 4), new DataView(out.buffer, 4, 4), out.subarray(8, 10)];
+    for (const view of [...parts, ...targets]) {
+      for (const key of ['buffer', 'byteOffset', 'byteLength', 'length']) {
+        Object.defineProperty(view, key, { get() { throw new Error('public ' + key); } });
+      }
+    }
+    const put = await handle.writev(parts, 0);
+    assert.equal(put.buffers, parts);
+    assert.equal(put.bytesWritten, 7);
+    const read = await handle.readv(targets, 1);
+    assert.equal(read.buffers, targets);
+    assert.equal(read.bytesRead, 6);
+    assert.equal(facade.readvSync(handle.fd, targets, 7), 0);
+    assert.equal(Buffer.from(out.buffer).toString(), '--BCDEFG---');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'ABCDEFG');
+    assert.deepEqual(counts, { allocations: 0, allocatedBytes: 0, concats: 0, copies: 0 });
+    const effects = calls.slice(1);
+    assert.deepEqual(effects.map(c => c.operation), ['write_fd', 'read_fd', 'read_fd']);
+    for (const effect of effects) {
+      const read = effect.operation === 'read_fd';
+      assert.equal(effect.authority, read ? 'fs_read' : 'fs_write');
+      assert.equal(effect.args[1].buffer, read ? out.buffer : bytes.buffer);
+      assert.equal(effect.args[1].byteOffset, read ? 2 : 1);
+      assert.equal(effect.args[1].byteLength, read ? 8 : 7);
+    }
+  } finally { await handle.close(); }
+});
+
+test('separate vector ranges retain gaps, order and overlapping destinations', () => {
+  for (const [ranges, written, scattered] of [
+    [[[0, 1], [1, 3], [4, 5], [5, 6]], 'ABCEF', '123-45'],
+    [[[4, 6], [0, 2]], 'EFAB', '34--12'],
+    [[[0, 1], [1, 3], [2, 4]], 'ABCCD', '1245--'],
+  ]) {
+    const { api, counts } = measuredBuffers();
+    const { facade, file, calls } = fixture(undefined, { Buffer: api });
+    const data = Buffer.from('ABCDEF');
+    const split = buffer => ranges.map(([a, b]) => buffer.subarray(a, b));
+    const fd = facade.openSync(file, 'w+');
+    try {
+      assert.equal(facade.writevSync(fd, split(data), 0), written.length);
+      assert.equal(fs.readFileSync(file, 'utf8'), written);
+      fs.writeSync(fd, '123456', 0);
+      const out = Buffer.alloc(6, 45);
+      assert.equal(facade.readvSync(fd, split(out), 0), written.length);
+      assert.equal(out.toString(), scattered);
+      assert.deepEqual(counts, { allocations: 1, allocatedBytes: written.length, concats: 1, copies: 2 });
+      assert.deepEqual(calls.map(c => c.operation), ['open', 'write_fd', 'read_fd']);
+    } finally { facade.closeSync(fd); }
+  }
+});
+
+test('equal end and start offsets in distinct stores never join', () => {
+  const { facade, file, calls } = fixture();
+  const first = Uint8Array.from([65, 66, 45, 45]);
+  const second = Uint8Array.from([45, 45, 67, 68]);
+  const parts = [first.subarray(0, 2), second.subarray(2, 4)];
+  const fd = facade.openSync(file, 'w+');
+  try {
+    assert.equal(facade.writevSync(fd, parts, 0), 4);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'ABCD');
+    first.fill(45); second.fill(45);
+    assert.equal(facade.readvSync(fd, parts, 1), 3);
+    assert.equal(Buffer.from(first).toString(), 'BC--');
+    assert.equal(Buffer.from(second).toString(), '--D-');
+    assert.deepEqual(calls.map(c => c.operation), ['open', 'write_fd', 'read_fd']);
+  } finally { facade.closeSync(fd); }
+});
+
+test('detached trailing views reject the entire vector before descriptor I/O', () => {
+  const { facade, file, calls } = fixture();
+  const data = Buffer.from('abcd');
+  const detached = new Uint8Array(4);
+  structuredClone(detached.buffer, { transfer: [detached.buffer] });
+  const parts = [data.subarray(0, 2), data.subarray(2), detached];
+  const fd = facade.openSync(file, 'w+');
+  try {
+    assert.throws(() => facade.writevSync(fd, parts), TypeError);
+    assert.throws(() => facade.readvSync(fd, parts), TypeError);
+    assert.deepEqual(calls.map(c => c.operation), ['open']);
+    assert.equal(fs.statSync(file).size, 0);
+  } finally { facade.closeSync(fd); }
+});
+
+test('deferred vector I/O keeps the original adjacent views after array replacement', async () => {
+  const { facade, file, calls } = callbackFixture();
+  const fd = facade.openSync(file, 'w+');
+  try {
+    const input = Buffer.from('!abcd!');
+    const out = Buffer.alloc(6, 45);
+    for (const [method, bytes] of [['writev', input], ['readv', out]]) {
+      const parts = [bytes.subarray(1, 3), bytes.subarray(3, 5)];
+      const pending = new Promise((resolve, reject) => {
+        facade[method](fd, parts, 0, (error, count, original) => {
+          if (error) reject(error); else resolve({ count, original });
+        });
+      });
+      parts[1] = Buffer.from('XX');
+      const result = await pending;
+      assert.equal(result.count, 4);
+      assert.equal(result.original, parts);
+      const window = calls.at(-1).args[1];
+      assert.equal(window.buffer, bytes.buffer);
+      assert.equal(window.byteOffset, bytes.byteOffset + 1);
+      assert.equal(window.length, 4);
+    }
+    assert.equal(out.toString(), '-abcd-');
+    assert.deepEqual(calls.map(c => c.operation), ['open', 'write_fd', 'read_fd']);
+  } finally { facade.closeSync(fd); }
+});
+
 test('single-vector selection still visits trailing getters before any I/O', async () => {
   for (const operation of ['readv', 'writev']) {
     const { facade, file, calls } = fixture();

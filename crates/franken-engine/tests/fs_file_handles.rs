@@ -336,6 +336,37 @@ fn file_handle_read_file_preserves_multichunk_utf8_and_cursor() {
 }
 
 #[test]
+fn adjacent_views_keep_their_byte_range_through_short_reads_and_eof() {
+    let root = tempfile::tempdir().expect("sandbox");
+    let output = run(
+        r#"const fs = require('node:fs');
+        const bytes = new Uint8Array([45,65,66,67,68,69,70,71,45]);
+        const parts = [new DataView(bytes.buffer,1,1), new Uint16Array(bytes.buffer,2,2),
+                       new Uint8Array(0), bytes.subarray(6,8)];
+        const out = new Uint8Array(11).fill(45);
+        const targets = [out.subarray(2,4), new DataView(out.buffer,4,4), out.subarray(8,10)];
+        (async () => {
+          const handle = await fs.promises.open('adjacent.bin', 'w+');
+          try {
+            const put = await handle.writev(parts, 0);
+            const got = await handle.readv(targets, 1);
+            const eof = fs.readvSync(handle.fd, targets, 7);
+            console.log(put.bytesWritten, put.buffers === parts, got.bytesRead,
+                        got.buffers === targets, eof, Buffer.from(out.buffer).toString());
+          } finally { await handle.close(); }
+        })();"#,
+        root.path(),
+        &["fs_read", "fs_write"],
+    )
+    .expect("contiguous descriptor windows");
+    assert_eq!(output, ["7 true 6 true 0 --BCDEFG---"]);
+    assert_eq!(
+        std::fs::read(root.path().join("adjacent.bin")).unwrap(),
+        b"ABCDEFG"
+    );
+}
+
+#[test]
 fn file_handle_single_nonempty_vector_preserves_view_offsets_and_short_read_tail() {
     let root = tempfile::tempdir().expect("sandbox");
     let output = run(

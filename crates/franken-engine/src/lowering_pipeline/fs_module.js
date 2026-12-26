@@ -226,27 +226,37 @@
     if (!arrayIsArray(buffers)) { throw argumentError('buffers (expected ArrayBufferView array)'); }
     // Snapshot entries before I/O. An array getter can mutate a later entry or
     // re-enter close(); validation must finish before any descriptor effect.
-    var entries = [];
-    var lengths = [];
+    var window = { backing: undefined, offset: 0, length: 0 };
+    var backing, start, entries, lengths;
+    var size = 0;
     var total = 0;
-    var nonempty = 0;
-    var single;
     var count = buffers.length;
     for (var index = 0; index < count; index += 1) {
-      var buffer = buffers[index];
-      var window = bufferWindow(buffer);
-      entries[index] = window.buffer;
-      lengths[index] = window.length;
+      byteBuffer(buffers[index], window);
+      if (window.length === 0) { continue; }
       total += window.length;
-      if (window.length !== 0) { nonempty += 1; single = window.buffer; }
       if (total > 9007199254740991) {
         var error = new RangeError('Combined buffer length is out of range');
         error.code = 'ERR_OUT_OF_RANGE';
         throw error;
       }
+      // Join only byte-adjacent views in caller order. A gap, overlap or
+      // different backing store ends the run, preserving scatter order.
+      if (size !== 0 && (backing !== window.backing || start + size !== window.offset)) {
+        if (entries === undefined) { entries = []; lengths = []; }
+        entries[entries.length] = bufferFrom(backing, start, size);
+        lengths[lengths.length] = size;
+        size = 0;
+      }
+      if (size === 0) { backing = window.backing; start = window.offset; }
+      size += window.length;
     }
-    return { entries: entries, lengths: lengths, total: total,
-      single: nonempty === 1 ? single : undefined };
+    if (total === 0) { return { total: 0 }; }
+    var last = bufferFrom(backing, start, size);
+    if (entries === undefined) { return { total: total, single: last }; }
+    entries[entries.length] = last;
+    lengths[lengths.length] = size;
+    return { entries: entries, lengths: lengths, total: total, single: undefined };
   }
   function vectorPosition(position) {
     // Node's vector APIs use the descriptor cursor unless given a valid,
@@ -257,10 +267,8 @@
   function readvSync(fd, buffers, position) {
     var vector = vectorBuffers(buffers);
     if (vector.total === 0) { return 0; }
-    // A single nonempty byte view is already a native read target. Validate
-    // every entry first, including empty entries and getters after that view.
-    // Multiple targets still stage one read and scatter its returned prefix;
-    // in particular, overlapping views must keep their ordered scatter.
+    // A single contiguous range is already a native read target. Separate
+    // ranges stage one read and scatter only the returned prefix.
     var data = vector.single === undefined ? bufferAlloc(vector.total) : vector.single;
     var count = checkedCount(readSync(fd, data, 0, vector.total, vectorPosition(position)),
       vector.total, 'readv', false);
@@ -339,13 +347,10 @@
     });
   }
   // Linux's numbers and those of libuv, in Node's order.
-  // Like Node's, the object is not frozen. A plain literal calls no builtin,
-  // so building the module needs no authority beyond the program's own
-  // (Object.freeze here made every fs program require the builtin
-  // capability), and it touches no `__proto__` key, which the agent-sandbox
-  // guardplane scores as prototype pollution (a `{ __proto__: null }`
-  // literal suspended every sandboxed fs program). Node's has a null
-  // prototype; this one inherits from Object.prototype.
+  // Keep this literal mutable like Node's constants. Object.freeze requires
+  // extra builtin authority during module loading. Node uses a null prototype
+  // here, but setting the prototype in a literal triggers the agent sandbox's
+  // prototype pollution check, so this object inherits from Object.prototype.
   var constants = { UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2,
     O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, UV_DIRENT_UNKNOWN: 0,
     UV_DIRENT_FILE: 1, UV_DIRENT_DIR: 2, UV_DIRENT_LINK: 3, UV_DIRENT_FIFO: 4,
@@ -377,7 +382,7 @@
     error.code = 'ERR_INVALID_ARG_TYPE';
     return error;
   }
-  function byteBuffer(buffer) {
+  function byteBuffer(buffer, window) {
     if (!isView(buffer)) { throw argumentError('buffer (expected ArrayBufferView)'); }
     var backing;
     var offset;
@@ -389,10 +394,20 @@
       backing = apply(dataBuffer, buffer, []);
       offset = apply(dataOffset, buffer, []);
       length = apply(dataLength, buffer, []);
-      return bufferFrom(backing, offset, length);
     }
-    offset = apply(typedOffset, buffer, []);
-    length = apply(typedLength, buffer, []);
+    if (length === undefined) {
+      offset = apply(typedOffset, buffer, []);
+      length = apply(typedLength, buffer, []);
+    }
+    // Vectors reuse one private record and create a Buffer per contiguous
+    // range. Still validate empty views, including detached typed arrays.
+    if (window !== undefined) {
+      if (length === 0) { bufferFrom(backing, offset, length); }
+      window.backing = backing;
+      window.offset = offset;
+      window.length = length;
+      return;
+    }
     // Normalize Buffers too: an own length getter must not control later
     // bounds checks. This makes a fresh byte view, not a payload copy. Public
     // read/write results still return the original caller-supplied object.
@@ -884,7 +899,20 @@
       writeFile: handle.writeFile,
       appendFile: handle.appendFile,
       read: handle.read,
-      write: handle.write,
+      // Streams own an authenticated byte view or a private batch. A retry
+      // needs the descriptor guard and a live bounds check, not another view
+      // and the public FileHandle.write result object.
+      writeBytes: function (buffer, offset, length, position) {
+        return perform('write', function (fd) {
+          if (offset + length > apply(typedLength, buffer, [])) {
+            var error = new RangeError('Buffer offset or length is out of range');
+            error.code = 'ERR_OUT_OF_RANGE';
+            throw error;
+          }
+          return checkedCount(writeSync(fd, buffer, offset, length,
+            position === undefined ? null : position), length, 'write', true);
+        });
+      },
       sync: handle.sync,
       close: handle.close,
       descriptor: function () { return closing ? -1 : descriptor; }
@@ -1017,7 +1045,7 @@
     function bindOwner(state, owner) {
       state.owner = owner;
       state.read = handleOperation(owner, 'read');
-      state.write = handleOperation(owner, 'write');
+      state.writeBytes = handleOperation(owner, 'writeBytes');
       state.sync = handleOperation(owner, 'sync');
       state.close = handleOperation(owner, 'close');
       state.descriptor = handleOperation(owner, 'descriptor');
@@ -1277,10 +1305,7 @@
             }
           } catch (error) { done(failure(error)); return; }
         }
-        observe(state.write(pending, cursor, stop - cursor, state.offset), function (result) {
-          var count;
-          try { count = checkedCount(result.bytesWritten, stop - cursor, 'write', true); }
-          catch (error) { done(error); return; }
+        observe(state.writeBytes(pending, cursor, stop - cursor, state.offset), function (count) {
           cursor += count;
           state.bytes += count;
           if (state.offset !== undefined) { state.offset += count; }

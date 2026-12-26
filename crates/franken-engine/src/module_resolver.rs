@@ -753,6 +753,8 @@ pub enum NativeBuiltinModule {
 pub(crate) enum LoadedFrom {
     /// Module bytes that the host delivered.
     Host,
+    /// A file that belongs to the program, as `module_file_origin` decides.
+    Program,
     /// The engine. Whatever a program stores on the module object keeps its
     /// own property label.
     Engine,

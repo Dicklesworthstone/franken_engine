@@ -14225,6 +14225,9 @@ struct ModuleRuntimeRecord {
     /// of a name they still re-export publishes it from them too.
     star_reexporters: BTreeSet<String>,
     cjs_module_object: Option<ObjectId>,
+    /// An importer in a cycle got the namespace before this CommonJS module
+    /// had finished, and so before anything knew the names of its exports.
+    cjs_namespace_shown_early: bool,
     /// Source-recognized candidates, retained independently of mutable function
     /// properties. Ordinary object exports retain their existing projection.
     cjs_export_names: Vec<JsString>,

@@ -951,8 +951,7 @@ impl InterpreterCore {
                     // An authenticated engine-local effect namespace reads no
                     // host module bytes. Its initial contents are Public, but
                     // a cached load must retain all guest-written state and
-                    // opaque accessors. Ordinary source loads keep their
-                    // existing Internal floor, including source re-exports.
+                    // opaque accessors.
                     let result_label = if loaded_from == LoadedFrom::EngineEffects {
                         let Value::Object(object) = value else {
                             return Err(InterpreterError::InternalError {
@@ -5853,14 +5852,6 @@ impl InterpreterCore {
         self.register_module_export_exact_labeled(JsString::from(name), value, Label::Public)
     }
 
-    pub(super) fn register_module_export_exact(
-        &mut self,
-        name: JsString,
-        value: Value,
-    ) -> Result<(), InterpreterError> {
-        self.register_module_export_exact_labeled(name, value, Label::Public)
-    }
-
     fn module_export_local_name(
         module: &Ir3Module,
         local_name_pool_index: Option<u32>,
@@ -6298,6 +6289,10 @@ impl InterpreterCore {
                 self.resolve_module_export_with_readiness(&specifier, name, true, false)?;
             if !ready || matches!(resolution, ModuleExportResolution::Resolved(_)) {
                 return Ok(());
+            }
+            // The import fails because of the names that the module has.
+            if let Some(names) = self.object_mutation_labels.get(&namespace_object).cloned() {
+                self.raise_run_label(&names)?;
             }
 
             let state = cell
@@ -7094,6 +7089,9 @@ impl InterpreterCore {
             .expect("source module exists")
             .star_reexporters
             .insert(specifier.clone());
+        if let Some(names_label) = self.object_mutation_labels.get(&namespace_object).cloned() {
+            self.label_module_names(&specifier, &names_label)?;
+        }
         let source = &self.module_state.modules[&source_specifier];
         let names_bytes = source
             .exports
@@ -7142,11 +7140,15 @@ impl InterpreterCore {
                                 .get(name)
                                 .cloned();
                             let result = if let Some(value) = value {
+                                let stored = self.own_stored_runtime_property_label(
+                                    namespace_object,
+                                    &RuntimePropertyKey::String(name.clone()),
+                                );
                                 self.publish_module_export(
                                     &specifier,
                                     name.clone(),
                                     value,
-                                    label.clone(),
+                                    label.join(&stored),
                                     ExportPublication::Star,
                                 )
                             } else {
@@ -16096,6 +16098,7 @@ impl InterpreterCore {
                             .unwrap_or(Label::Public);
                         Self::module_load_label("module_load", loaded_from, &specifier_label)
                             .join(&observed)
+                            .join(&self.module_names_label(&namespace))
                     };
                     self.write_reg_with_label(dst, namespace, result_label)?;
                     self.ip += 1;

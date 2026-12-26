@@ -11,6 +11,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         resolved: &str,
         source: &str,
+        origin: LoadedFrom,
         import_bound: Option<&Label>,
     ) -> Result<Value, InterpreterError> {
         // Keep the raw source admitted while its UTF-16 decoding and parsed
@@ -18,7 +19,8 @@ impl InterpreterCore {
         let source_bytes = Self::estimate_string_bytes(source);
         let outcome = (|| {
             self.json_reserve_temporary(source_bytes)?;
-            let outcome = self.initialize_json_module(module, resolved, source, import_bound);
+            let outcome =
+                self.initialize_json_module(module, resolved, source, origin, import_bound);
             self.json_release_temporary(source_bytes);
             outcome
         })();
@@ -51,6 +53,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         resolved: &str,
         source: &str,
+        origin: LoadedFrom,
         import_bound: Option<&Label>,
     ) -> Result<Value, InterpreterError> {
         let selected_label = self.json_parse_context_label()?;
@@ -61,16 +64,28 @@ impl InterpreterCore {
         let observation = observation?;
         let outcome = (|| {
             self.json_observe_label(selected_label)?;
-            // Source-loaded data has the ordinary module-load provenance
-            // floor; a classified caller can only raise it.
-            self.json_observe_label(Label::Internal)?;
+            // Data beside the program has the ordinary module-load provenance
+            // floor, a table of an installed package has none. A classified
+            // caller can only raise it.
+            self.json_observe_label(Self::module_load_label(
+                "module_load",
+                origin,
+                &Label::Public,
+            ))?;
             let ceiling = self.json_parse_context_label()?;
             let ceiling_bytes = Self::estimate_label_bytes(&ceiling);
             self.json_reserve_temporary(ceiling_bytes)?;
             let outcome = (|| {
                 Self::check_import_flow_bound(resolved, &ceiling, import_bound)?;
                 self.set_module_flow_label_ceiling(resolved, &ceiling)?;
-                let value = self.json_parse_module_source(source)?;
+                let value = match self.json_parse_module_source(source) {
+                    // The contents of the file end the load here.
+                    Err(error @ InterpreterError::UncaughtException { .. }) => {
+                        self.raise_run_label(&ceiling)?;
+                        return Err(error);
+                    }
+                    parsed => parsed?,
+                };
                 let parent = self
                     .active_cjs_context
                     .as_ref()

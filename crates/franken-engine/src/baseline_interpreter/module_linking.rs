@@ -828,12 +828,61 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// What the names are known by that the namespace of a loaded module shows.
+    /// An import gives the namespace itself this label, because `in`, a listing
+    /// of the keys and a missing export all tell the names.
+    pub(super) fn module_names_label(&self, namespace: &Value) -> Label {
+        match namespace {
+            Value::Object(id) => self
+                .object_mutation_labels
+                .get(id)
+                .cloned()
+                .unwrap_or(Label::Public),
+            _ => Label::Public,
+        }
+    }
+
+    /// The names that a module exports are known by `label`. So is what its
+    /// namespace shows of them, and the namespace of every module that passes
+    /// all of them on. An importer that already has the namespace got it
+    /// without the label, so then the run takes it.
+    pub(super) fn label_module_names(
+        &mut self,
+        specifier: &str,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        if *label == Label::Public {
+            return Ok(());
+        }
+        if self.module_state.modules[specifier].cjs_namespace_shown_early {
+            self.raise_run_label(label)?;
+        }
+        let mut seen = BTreeSet::from([specifier.to_string()]);
+        let mut pending = vec![specifier.to_string()];
+        while let Some(specifier) = pending.pop() {
+            self.json_charge_work()?;
+            let record = &self.module_state.modules[&specifier];
+            for target in &record.star_reexporters {
+                if seen.insert(target.clone()) {
+                    pending.push(target.clone());
+                }
+            }
+            let namespaces = [Some(record.namespace_object), record.require_namespace()];
+            for namespace in namespaces.into_iter().flatten() {
+                self.join_object_mutation_label(namespace, label)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Source-recognized CJS names exist even when their assignment did not
     /// run. Ordinary object/primitive defaults must publish undefined for those
     /// names; callable exports keep their separate first-import getter snapshot.
+    /// `exports_label` is what the exported value is known by.
     pub(super) fn publish_missing_cjs_link_exports(
         &mut self,
         specifier: &str,
+        exports_label: &Label,
     ) -> Result<(), InterpreterError> {
         let count = self.module_state.modules[specifier].cjs_export_names.len();
         for index in 0..count {
@@ -855,7 +904,11 @@ impl InterpreterCore {
             let name = record.cjs_export_names[index].clone();
             // Absence can depend on branches in the wrapper. Preserve its
             // admitted conservative label instead of classifying it as public.
-            let label = record.flow_label_ceiling.clone().unwrap_or(Label::Public);
+            let label = record
+                .flow_label_ceiling
+                .as_ref()
+                .unwrap_or(&Label::Public)
+                .join(exports_label);
             let outcome = self.publish_module_export(
                 specifier,
                 name,

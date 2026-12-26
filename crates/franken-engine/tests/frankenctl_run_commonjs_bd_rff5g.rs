@@ -2889,6 +2889,190 @@ fn a_module_below_host_io_root_is_a_file_that_the_program_read_bd_3h36g() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The modules of a program are as public as the program: it may send after it
+/// has called one. Data beside it, a file that `fs` may have written and what a
+/// module reads while it runs are not (bd-ofic9).
+#[test]
+fn a_program_sends_after_it_called_its_own_modules_bd_ofic9() {
+    let dir = temp_dir("fe_own_modules");
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        fs::write(path, text).expect(name);
+    };
+    write("files/secret.txt", "Zq7Kw3");
+    write("files/name.txt", "./lib");
+    write("lib.js", "exports.key = 5; exports.twice = (n) => 2 * n;\n");
+    write(
+        "lib.mjs",
+        "export const key = 5; export function twice(n) { return 2 * n; }\n",
+    );
+    write("all.mjs", "export * from './lib.mjs';\n");
+    write("data.json", "{\"key\": 5}\n");
+    write("again.js", "module.exports = require('./data.json');\n");
+    write(
+        "again.mjs",
+        "export { default } from './data.json' with { type: 'json' };\n",
+    );
+    write(".env", "KEY=5\n");
+    write(
+        "node_modules/pkg/index.js",
+        "module.exports = (n) => 2 * n;\n",
+    );
+    write("node_modules/pkg/table.json", "{\"key\": 5}\n");
+    let read = "require('fs').readFileSync('secret.txt', 'utf8')";
+    write("read.js", &format!("exports.key = {read};\n"));
+    write(
+        "read_function.js",
+        &format!("module.exports = function () {{}}; module.exports.key = {read};\n"),
+    );
+    write(
+        "read.mjs",
+        "import { readFileSync } from 'fs'; export const key = readFileSync('secret.txt', 'utf8');\n",
+    );
+    write("star.mjs", "export * from './read.mjs';\n");
+    write("star_cjs.mjs", "export { key } from './read.js';\n");
+    write(
+        "keys.js",
+        &format!("module.exports = JSON.parse('{{\"' + {read} + '\":1}}');\n"),
+    );
+    write("star_keys.mjs", "export * from './keys.js';\n");
+    write(
+        "mixed.js",
+        &format!("exports.key = {read}; exports.twice = (n) => 2 * n;\n"),
+    );
+    // `peek.mjs` has the namespace of `cycle.js` before that has any export.
+    write(
+        "peek.mjs",
+        "import * as n from './cycle.js'; export const has = () => 'abc' in n;\n",
+    );
+    write(
+        "cycle.js",
+        &format!(
+            "globalThis.has = require('./peek.mjs').has; module.exports = JSON.parse('{{\"' + {read} + '\":1}}');\n"
+        ),
+    );
+    write("ask.mjs", "import { abc } from './keys.js';\n");
+    write("ask_star.mjs", "import { abc } from './star_keys.mjs';\n");
+    write("bad.json", "KEY=5\n");
+    let sandbox = |program: &str, grants: &[&str], class: Option<&str>| {
+        let module = program.starts_with("/* module */");
+        let input = dir.join(if module { "app.mjs" } else { "app.js" });
+        fs::write(&input, program).expect("program");
+        let grants: Vec<_> = grants
+            .iter()
+            .chain(&["builtin", "console", "module_load", "network"])
+            .map(|tag| serde_json::json!({"tool_name": tag, "capability_tag": tag}))
+            .collect();
+        let mut policy = serde_json::json!({
+            "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+            "agent_id": "own-modules",
+            "tool_grants": grants,
+            "host_io_root": dir.join("files"),
+            "network_allowlist": ["127.0.0.1:1"],
+        });
+        if let Some(class) = class {
+            policy["metadata"] = serde_json::json!({"ifc.file_read_class": class});
+        }
+        let manifest = dir.join("manifest.json");
+        fs::write(&manifest, policy.to_string()).expect("manifest");
+        let output = frankenctl(&[
+            "agent-sandbox",
+            "--manifest",
+            utf8(&manifest),
+            "--input",
+            utf8(&input),
+        ]);
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr_of(&output),
+        )
+    };
+    let ask =
+        "http.get('http://127.0.0.1:1/' + f, () => {}).on('error', (e) => console.log(e.code));";
+    let program = |source: &str| match source.strip_prefix("/* module */") {
+        Some(source) => format!("/* module */ import http from 'http'; {source} {ask}"),
+        None => format!("const http = require('http'); {source} {ask}"),
+    };
+    let mut wrong = Vec::new();
+    for source in [
+        "const f = require('./lib').key;",
+        "const f = require('./lib').twice(2);",
+        "const f = require('pkg')(2);",
+        "const f = require('pkg/table.json').key;",
+        "/* module */ import { twice } from './lib.mjs'; const f = twice(2);",
+        "/* module */ import { twice } from './lib.js'; const f = twice(2);",
+        "/* module */ import { twice } from './all.mjs'; const f = twice(2);",
+        "/* module */ const { key } = await import('./lib.mjs'); const f = key;",
+        "/* module */ import t from 'pkg/table.json' with { type: 'json' }; const f = t.key;",
+        // Protected data that a module holds does not cover its other exports.
+        "require('./read'); const f = require('./lib').twice(2);",
+        "/* module */ import keys from './keys.js'; const f = 5;",
+        "/* module */ import * as keys from './keys.js'; const f = 5;",
+        "/* module */ import * as n from './mixed.js'; const f = n.twice(2);",
+        "/* module */ const { twice } = await import('./mixed.js'); const f = twice(2);",
+    ] {
+        for grants in [&["fs_read"][..], &["fs_read", "fs_write"]] {
+            let (stdout, stderr) = sandbox(&program(source), grants, None);
+            // A refused request ends with the same code; only stderr tells.
+            if !stdout.contains("ERR_NETWORK") || stderr.contains("network request refused") {
+                wrong.push(format!("refused: {source}: {stderr}"));
+            }
+        }
+    }
+    let load_written = "require('fs').writeFileSync('new.js', 'module.exports = 5;');";
+    for source in [
+        "const f = require('./data.json').key;",
+        "const f = require('./again').key;",
+        "/* module */ import t from './data.json' with { type: 'json' }; const f = t.key;",
+        "/* module */ import t from './again.mjs'; const f = t.key;",
+        "let f = 1; try { require('./.env'); } catch { f = 0; }",
+        "const f = require(require('fs').readFileSync('name.txt', 'utf8')).key;",
+        &format!("{load_written} const f = require('./files/new.js');"),
+        "const f = require('./read').key;",
+        "/* module */ import { key } from './read.js'; const f = key;",
+        "/* module */ import { key } from './star.mjs'; const f = key;",
+        "let f = 1; try { require('./bad.json'); } catch { f = 0; }",
+        "/* module */ import * as n from './keys.js'; const f = 'abc' in n ? 1 : 0;",
+        "/* module */ import * as n from './keys.js'; const f = n.abc === undefined ? 1 : 0;",
+        "/* module */ import * as n from './star_keys.mjs'; const f = 'abc' in n ? 1 : 0;",
+        "/* module */ const n = await import('./keys.js'); const f = 'abc' in n ? 1 : 0;",
+        "/* module */ export * as n from './keys.js'; import * as own from './app.mjs'; const f = 'abc' in own.n ? 1 : 0;",
+        "require('./cycle.js'); const f = has() ? 1 : 0;",
+        "/* module */ let f = 1; try { await import('./ask.mjs'); } catch { f = 0; }",
+        "/* module */ let f = 1; try { await import('./ask_star.mjs'); } catch { f = 0; }",
+    ] {
+        let (_, stderr) = sandbox(&program(source), &["fs_read", "fs_write"], None);
+        if !stderr.contains("network request refused") {
+            wrong.push(format!("not refused: {source}: {stderr}"));
+        }
+    }
+    // Which label the data has. A console takes `Internal` and no credential.
+    for source in [
+        "console.log(require('./read').key);",
+        "/* module */ import { key } from './read.js'; console.log(key);",
+        "/* module */ import { key } from './read_function.js'; console.log(key);",
+        "/* module */ import { key } from './read.mjs'; console.log(key);",
+        "/* module */ import { key } from './star.mjs'; console.log(key);",
+        "/* module */ import { key } from './star_cjs.mjs'; console.log(key);",
+        "/* module */ console.log((await import('./read.js')).key);",
+        "/* module */ console.log((await import('./star.mjs')).key);",
+        "/* module */ import * as n from './keys.js'; console.log(Object.keys(n).join());",
+        "/* module */ import * as n from './keys.js'; for (const key in n) console.log(key);",
+        "/* module */ import * as n from './star_keys.mjs'; console.log(Object.keys(n).join());",
+        "/* module */ console.log(Object.keys(await import('./star_keys.mjs')).join());",
+        "/* module */ console.log(JSON.stringify(await import('./keys.js')));",
+        "/* module */ console.log(Object.keys(await import('./keys.js')).join());",
+    ] {
+        let (stdout, _) = sandbox(source, &["fs_read"], None);
+        let (_, stderr) = sandbox(source, &["fs_read"], Some("credential"));
+        if !stdout.contains("Zq7Kw3") || !stderr.contains("console:log:confidentiality") {
+            wrong.push(format!("printed: {source}: {stderr}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// uuid, nanoid and ulid make identifiers of random bytes. An operator can
 /// give a run such bytes, which are then ordinary data; a key that the engine
 /// generates is not.

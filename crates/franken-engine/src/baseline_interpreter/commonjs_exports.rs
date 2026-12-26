@@ -391,6 +391,9 @@ impl InterpreterCore {
                     .ok_or_else(|| InterpreterError::InternalError {
                         details: "CommonJS callable has no property storage".to_string(),
                     })?;
+                if let Some(contents) = self.object_mutation_labels.get(&holder).cloned() {
+                    self.json_observe_label(contents)?;
+                }
                 for name in &names {
                     self.json_charge_work()?;
                     let key = RuntimePropertyKey::String(name.clone());

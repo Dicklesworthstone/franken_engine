@@ -1735,7 +1735,9 @@ impl InterpreterCore {
     ) -> Label {
         match loaded_from {
             LoadedFrom::Host => hostcall_result_contract(capability).result_label(selected, None),
-            LoadedFrom::Engine | LoadedFrom::EngineEffects => selected.clone(),
+            LoadedFrom::Program | LoadedFrom::Engine | LoadedFrom::EngineEffects => {
+                selected.clone()
+            }
         }
     }
 

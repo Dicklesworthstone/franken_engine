@@ -256,8 +256,7 @@ impl InterpreterCore {
                 {
                     // As for static imports and require, authenticated native
                     // factories read no host source bytes. Keep selection,
-                    // cached mutations and accessor observations; source
-                    // re-exports still take the ordinary Internal floor.
+                    // cached mutations and accessor observations.
                     let state =
                         self.native_builtin_state_label_with_floor(module, *object, Label::Public)?;
                     let label = self.join_owned_label_with_temporary_budget(state, &task.label)?;
@@ -266,11 +265,16 @@ impl InterpreterCore {
                         .unwrap_or(Label::Public);
                     self.join_owned_label_with_temporary_budget(label, &observed)?
                 } else {
+                    let observed = self
+                        .take_pending_hostcall_result_label()
+                        .unwrap_or(Label::Public);
                     Self::module_load_label(
                         crate::capability::DYNAMIC_IMPORT_CAPABILITY,
                         loaded_from,
                         &task.label,
                     )
+                    .join(&observed)
+                    .join(&self.module_names_label(&namespace))
                 };
                 Ok((namespace, label))
             });
@@ -393,6 +397,7 @@ impl InterpreterCore {
             unreachable!("native import targets returned their namespace above");
         };
         let resolved = self.module_key_for_canonical_path(&path);
+        *loaded_from = self.module_file_origin(&resolved);
         self.load_module_resolved(
             module,
             &resolved,

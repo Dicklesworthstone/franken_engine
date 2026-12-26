@@ -5198,6 +5198,11 @@ fn module_load_paths_apply_source_floor_bd_z1peg() {
         .config
         .granted_capabilities
         .insert(RuntimeCapability::ModuleLoad);
+    // The program could have written this module (bd-ofic9).
+    import_core
+        .config
+        .granted_capabilities
+        .insert(RuntimeCapability::FsWrite);
     import_core
         .execute(&import_module)
         .expect("direct ImportModule execution");
@@ -5218,7 +5223,7 @@ fn module_load_paths_apply_source_floor_bd_z1peg() {
     require_core
         .config
         .granted_capabilities
-        .insert(RuntimeCapability::ModuleLoad);
+        .extend([RuntimeCapability::ModuleLoad, RuntimeCapability::FsWrite]);
     require_core
         .write_reg_with_label(0, Value::str("./dependency.mjs"), Label::Public)
         .expect("require specifier");
@@ -5272,10 +5277,11 @@ fn module_load_paths_apply_source_floor_bd_z1peg() {
         .set_module_root(temp.path().display().to_string())
         .expect("set delegated module root");
     delegated_core.current_module_specifier = Some(entry.display().to_string());
-    delegated_core
-        .config
-        .granted_capabilities
-        .extend([RuntimeCapability::Builtin, RuntimeCapability::ModuleLoad]);
+    delegated_core.config.granted_capabilities.extend([
+        RuntimeCapability::Builtin,
+        RuntimeCapability::ModuleLoad,
+        RuntimeCapability::FsWrite,
+    ]);
     delegated_core
         .execute(&delegated_module)
         .expect("ApplyHostCall delegated module load");
@@ -13888,6 +13894,7 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
                 import_bindings: BTreeMap::new(),
                 star_reexporters: BTreeSet::new(),
                 cjs_module_object: None,
+                cjs_namespace_shown_early: false,
                 cjs_export_names: Vec::new(),
                 cjs_reexports: CjsReexports::default(),
                 cjs_callable_exports: CjsCallableExportState::Pending,

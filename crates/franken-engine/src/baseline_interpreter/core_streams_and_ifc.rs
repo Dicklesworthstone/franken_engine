@@ -14184,6 +14184,7 @@ impl InterpreterCore {
                 import_bindings: BTreeMap::new(),
                 star_reexporters: BTreeSet::new(),
                 cjs_module_object: None,
+                cjs_namespace_shown_early: false,
                 cjs_export_names: Vec::new(),
                 cjs_reexports: CjsReexports::default(),
                 cjs_callable_exports: CjsCallableExportState::Pending,
@@ -14459,6 +14460,7 @@ impl InterpreterCore {
         context: &CjsModuleContext,
     ) -> Result<(), InterpreterError> {
         let observation = self.begin_property_observation([])?;
+        let mut exports_label = Label::Public;
         let selected = (|| {
             let key = RuntimePropertyKey::String(JsString::from("exports"));
             let value = self.iterator_protocol_property(
@@ -14468,6 +14470,7 @@ impl InterpreterCore {
                 Value::Object(context.module_object),
             )?;
             let label = self.json_parse_context_label()?;
+            exports_label = label.clone();
             self.register_module_export_exact_labeled(
                 JsString::from("default"),
                 value.clone(),
@@ -14478,6 +14481,10 @@ impl InterpreterCore {
         let export_value = self.finish_property_read_observation(observation, selected)?;
         let callable_export = export_value.is_callable();
         if let Value::Object(object_id) = export_value {
+            // A named import reads one property of the exported object, and gets
+            // the labels that such a read gives. What another export holds is not
+            // among them: which properties an object has is public, because a
+            // protected key marks the run when it is stored.
             let properties = {
                 let object = self
                     .heap
@@ -14499,15 +14506,19 @@ impl InterpreterCore {
                         .collect::<Vec<_>>()
                 }
             };
+            self.label_module_names(&context.module_specifier, &exports_label)?;
             for (key, value) in properties {
                 if key.as_str() == Some("default") {
                     continue;
                 }
-                self.register_module_export_exact(key, value)?;
+                let property = RuntimePropertyKey::String(key.clone());
+                let label = exports_label
+                    .join(&self.own_stored_runtime_property_label(object_id, &property));
+                self.register_module_export_exact_labeled(key, value, label)?;
             }
         }
         if !callable_export {
-            self.publish_missing_cjs_link_exports(&context.module_specifier)?;
+            self.publish_missing_cjs_link_exports(&context.module_specifier, &exports_label)?;
         }
         Ok(())
     }
@@ -14609,6 +14620,16 @@ impl InterpreterCore {
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("json")),
         };
+        let origin = if delivered.is_some() {
+            LoadedFrom::Host
+        } else {
+            self.module_file_origin(resolved)
+        };
+        // `require('./.env')` runs data as a program. The error that this causes
+        // quotes it, and it can assign globals, so the run takes the label.
+        if delivered.is_none() && !is_json && !self.is_module_code(resolved) {
+            self.raise_run_label(&Label::Internal)?;
+        }
         let empty_attributes = ImportAttributes::default();
         let (style, attributes) = match load_kind {
             ModuleLoadKind::Require => (ImportStyle::Require, &empty_attributes),
@@ -14682,6 +14703,15 @@ impl InterpreterCore {
                     })
             {
                 self.check_synchronous_require(resolved)?;
+            }
+            if matches!(
+                load_kind,
+                ModuleLoadKind::Import(_) | ModuleLoadKind::DynamicImport(_)
+            ) && let Some(record) = self.module_state.modules.get_mut(resolved)
+                && record.cjs_module_object.is_some()
+                && matches!(record.status, ModuleRuntimeStatus::Evaluating)
+            {
+                record.cjs_namespace_shown_early = true;
             }
             let record = &self.module_state.modules[resolved];
             let namespace = record.namespace_object;
@@ -14843,7 +14873,7 @@ impl InterpreterCore {
                     }
                 },
             };
-            return self.load_json_module(module, resolved, source.as_ref(), import_bound);
+            return self.load_json_module(module, resolved, source.as_ref(), origin, import_bound);
         }
 
         let source_is_delivered = delivered.is_some();
@@ -15566,6 +15596,9 @@ impl InterpreterCore {
                 }
             },
         };
+        if delivered.is_none() {
+            *loaded_from = self.module_file_origin(&resolved);
+        }
         self.load_module_resolved(
             module,
             &resolved,
@@ -16767,6 +16800,9 @@ impl InterpreterCore {
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("json")),
         };
+        if delivered.is_none() {
+            *loaded_from = self.module_file_origin(&resolved);
+        }
         let namespace = self.load_module_resolved(
             module,
             &resolved,
@@ -16901,6 +16937,9 @@ impl InterpreterCore {
             let facade = self.alloc_object_with_prototype(None)?;
             self.store_prototype_link(facade, None);
             self.seal_module_namespace(facade)?;
+            if let Some(contents) = self.object_mutation_labels.get(&namespace).cloned() {
+                self.join_object_mutation_label(facade, &contents)?;
+            }
             for name in names {
                 self.json_charge_work()?;
                 let (value, label) = if name == marker {

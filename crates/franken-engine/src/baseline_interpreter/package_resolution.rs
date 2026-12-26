@@ -1367,6 +1367,45 @@ impl InterpreterCore {
         self.raise_run_label(&label)
     }
 
+    /// What the module file `resolved` is to the program that loads it
+    /// (bd-ofic9). The modules of a program are as public as the program itself,
+    /// if they hold code and the program cannot have written them: otherwise it
+    /// could pass protected data through a file. A module below the folder of
+    /// `fs` has marked the run already, see [`Self::raise_for_host_file`].
+    pub(super) fn module_file_origin(&self, resolved: &str) -> LoadedFrom {
+        let granted = &self.config.granted_capabilities;
+        let may_have_written = granted.contains(&RuntimeCapability::ProcessSpawn)
+            || (granted.contains(&RuntimeCapability::FsWrite)
+                && self.config.host_file_root.is_none());
+        if may_have_written || !self.is_module_code(resolved) {
+            LoadedFrom::Host
+        } else {
+            LoadedFrom::Program
+        }
+    }
+
+    /// Whether a module file is code. Beside the program, `credentials.json` or
+    /// `.env` is data that `require` can read. Everything in an installed
+    /// package is code: packages keep tables in JSON files.
+    pub(super) fn is_module_code(&self, resolved: &str) -> bool {
+        let path = Path::new(resolved);
+        path.extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|extension| {
+                matches!(
+                    extension,
+                    "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "wasm"
+                )
+            })
+            || self.canonical_module_root_path().is_some_and(|root| {
+                path.strip_prefix(root).is_ok_and(|below| {
+                    below
+                        .components()
+                        .any(|part| part.as_os_str() == "node_modules")
+                })
+            })
+    }
+
     /// [`Self::raise_for_host_file`] for every place where a package can be that
     /// the current module names. The package that the module belongs to can map
     /// a name into that folder.
@@ -3480,5 +3519,61 @@ mod tests {
         for map in ["null", "5", r#""./value.cjs""#, "[]"] {
             assert!(import_target(map, "#x").is_err());
         }
+    }
+
+    #[test]
+    fn a_module_is_public_unless_it_is_data_or_may_have_been_written_bd_ofic9() {
+        use RuntimeCapability::{FsRead, FsWrite, ProcessSpawn};
+        let origin =
+            |root: &str, granted: &[RuntimeCapability], files: Option<&str>, path: &str| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.canonical_module_root = Some(PathBuf::from(root));
+                config.granted_capabilities.extend(granted);
+                config.host_file_root = files.map(PathBuf::from);
+                InterpreterCore::new(config, "module-origin-test").module_file_origin(path)
+            };
+        for (path, expected) in [
+            ("/app/lib.js", LoadedFrom::Program),
+            ("/app/lib.mjs", LoadedFrom::Program),
+            ("/app/types.ts", LoadedFrom::Program),
+            ("/app/data.json", LoadedFrom::Host),
+            ("/app/.env", LoadedFrom::Host),
+            ("/app/key.pem", LoadedFrom::Host),
+            ("/app/LICENSE", LoadedFrom::Host),
+            ("/app/my_node_modules/data.json", LoadedFrom::Host),
+            ("/app/node_modules/p/index.js", LoadedFrom::Program),
+            ("/app/node_modules/p/table.json", LoadedFrom::Program),
+            ("/app/node_modules/p/bin/run", LoadedFrom::Program),
+        ] {
+            assert_eq!(origin("/app", &[], None, path), expected, "{path}");
+            assert_eq!(origin("/app", &[FsRead], None, path), expected, "{path}");
+            // The folder of `fs` is known, and loading from it marks the run.
+            assert_eq!(
+                origin("/app", &[FsWrite], Some("/files"), path),
+                expected,
+                "{path}"
+            );
+            for (granted, files) in [
+                (FsWrite, None),
+                (ProcessSpawn, None),
+                (ProcessSpawn, Some("/files")),
+            ] {
+                assert_eq!(
+                    origin("/app", &[granted], files, path),
+                    LoadedFrom::Host,
+                    "{granted:?} {files:?} {path}"
+                );
+            }
+        }
+        // A program that is a package itself has its own data beside it.
+        assert_eq!(
+            origin(
+                "/x/node_modules/app",
+                &[],
+                None,
+                "/x/node_modules/app/d.json"
+            ),
+            LoadedFrom::Host
+        );
     }
 }

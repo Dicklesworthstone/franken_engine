@@ -162,7 +162,26 @@ because the module can show its contents by an error, by an export or by what
 it does.
 
 A program whose own modules lie under `host_io_root` therefore sends nothing to
-the network after it has loaded one. Modules anywhere else change nothing.
+the network after it has loaded one. A module anywhere else is `Public` like the
+program, with these exceptions, which are `Internal`:
+
+- **A file that the program may have written.** That is every module if the
+  program may start processes, or may write files and the engine does not know
+  the folder of `fs`. `agent-sandbox` always tells it. A program could otherwise
+  write a secret into a file and load it as code.
+- **Data beside the program.** The value of a JSON file outside `node_modules`
+  is `Internal`, because it may be a credential, and a file that is no JSON
+  raises `run_label` when its load fails. Any other file there that has
+  no extension of a script or of WebAssembly (`require('./.env')`) raises
+  `run_label`: it runs as JavaScript, and the error that this causes quotes it.
+- **A module from a resolver that an embedder installed.** The interface does
+  not say when such a resolver read its files.
+
+So a program can send what a script in its own folder exports, such as a key in
+`config.js`. Protected data that a module reads while it runs keeps its label on
+every way out of the module. If it chose the names of the exports
+(`module.exports = JSON.parse(text)`), the namespace shows them under its label,
+and importing a name that is not among them raises `run_label`.
 
 ## What the Environment Holds
 

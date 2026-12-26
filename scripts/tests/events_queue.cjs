@@ -40,7 +40,7 @@ async function settle(promise) {
   catch (error) { return { error: [error.name, error.code, error.message, error.cause] }; }
 }
 async function testPublicAPI() {
-  for (const size of [0, 1, 2, 31, 32, 33, 63, 64, 65, 129, 4097]) {
+  for (const size of [0, 1, 2, 31, 32, 33, 63, 64, 65, 128, 129, 130, 256, 257, 258, 4097]) {
     for (const waiting of [false, true]) {
       await compare(`FIFO size=${size} waiting=${waiting}`, async E => {
         const e = new E, it = E.on(e, 'data', { close: ['end'] });
@@ -57,7 +57,7 @@ async function testPublicAPI() {
       });
     }
   }
-  for (const buffered of [0, 1, 33, 65]) {
+  for (const buffered of [0, 1, 33, 65, 130, 257]) {
     for (const waiting of [0, 1, 33, 65]) {
       for (const terminal of ['close', 'return', 'error', 'abort', 'throw']) {
         await compare(`terminal ${terminal} buffered=${buffered} waiting=${waiting}`, async E => {
@@ -154,6 +154,43 @@ async function testPublicAPI() {
   assert.ok(outcomes.slice(1).every(item => item.ok.done));
   assert.equal(e.listenerCount('data'), 0); checks++;
 }
+async function testBufferedReentry() {
+  const e = new candidate, it = candidate.on(e, 'data', { close: ['end'] });
+  const original = Object.setPrototypeOf;
+  const unexpected = () => { throw new Error('inherited queue operation'); };
+  // Only the synchronous emit loop runs with these hooks installed.
+  try {
+    Object.setPrototypeOf = unexpected;
+    Object.defineProperty(Array.prototype, '127', { configurable: true, set: unexpected });
+    for (let i = 0; i < 130; i++) e.emit('data', i);
+  } finally {
+    delete Array.prototype[127];
+    Object.setPrototypeOf = original;
+  }
+  for (let i = 0; i < 127; i++) assert.deepEqual((await it.next()).value, [i]);
+  // Promise resolution can invoke a guest getter before next() returns.
+  // Refill and consume again at the boundary between two backing blocks.
+  let outer, inner;
+  Object.defineProperty(Object.prototype, 'then', {
+    configurable: true,
+    get() {
+      if (this.done === false && this.value[0] === 127) {
+        e.emit('data', 130);
+        inner = it.next();
+        e.emit('end');
+      }
+    },
+  });
+  try { outer = it.next(); }
+  finally { delete Object.prototype.then; }
+  assert.deepEqual((await outer).value, [127]);
+  assert.deepEqual((await inner).value, [128]);
+  assert.deepEqual((await it.next()).value, [129]);
+  assert.deepEqual((await it.next()).value, [130]);
+  assert.equal((await it.next()).done, true);
+  assert.deepEqual(e.eventNames(), []);
+  checks++;
+}
 async function testNativeFixtures() {
   const rust = fs.readFileSync(path.join(__dirname,
     '../../crates/franken-engine/tests/events_queue_handoffs.rs'), 'utf8');
@@ -167,7 +204,7 @@ async function testNativeFixtures() {
     ['RESUME_ERROR_SOURCE', '0 true 2 2 pause:resume:resume 0\nmissing false true'],
     ['PENDING_SOURCE', '1:empty:done:done pause:resume:paused true 0'],
   ]);
-  assert.deepEqual(fixtures, ['SINGLE_SOURCE', 'OVERFLOW_SOURCE', 'TERMINALS_SOURCE',
+  assert.deepEqual(fixtures, ['SINGLE_SOURCE', 'OVERFLOW_SOURCE', 'BUFFERED_SOURCE', 'TERMINALS_SOURCE',
     ...reference.keys(), 'RESOLUTION_SOURCE']);
   for (const name of fixtures) {
     const expected = constants.get(name.replace(/_SOURCE$/, '_EXPECTED'));
@@ -248,6 +285,7 @@ async function benchmark(baselinePath, events) {
     await benchmark(process.argv[flag + 1], events);
   }
   await testPublicAPI();
+  await testBufferedReentry();
   await testNativeFixtures();
   console.log(`PASS ${checks} public API and fixture scenarios`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

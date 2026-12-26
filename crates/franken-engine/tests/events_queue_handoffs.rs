@@ -97,6 +97,41 @@ fn concurrent_reads_keep_overflow_before_new_waiters() {
     assert_events(OVERFLOW_SOURCE, OVERFLOW_EXPECTED);
 }
 
+const BUFFERED_SOURCE: &str = r#"
+const E = require('node:events'), e = new E(), marker = {}, fault = new Error('stop');
+const it = E.on(e, 'data');
+(async () => {
+  let total = 0;
+  for (let i = 0; i < 130; i++) e.emit('data', i, marker, undefined);
+  for (let i = 0; i < 390; i++) {
+    const item = await it.next();
+    const args = item.value;
+    if (item.done || args.length !== 3 || args[0] !== i || args[1] !== marker ||
+        args[2] !== undefined || Reflect.ownKeys(args).length !== 4) throw Error('payload');
+    total += args[0];
+    // Exposed arrays cannot contain queue links or still hold pending state.
+    args.length = 0;
+    if (i < 260) e.emit('data', 130 + i, marker, undefined);
+  }
+  const pending = it.next();
+  e.emit('data');
+  e.emit('data', 'first');
+  e.emit('data', 'last');
+  e.emit('error', fault);
+  const empty = await pending, first = await it.next(), last = await it.next();
+  let same = false;
+  try { await it.next(); } catch (error) { same = error === fault; }
+  console.log(total, empty.value.length, first.value[0], last.value[0], same,
+              (await it.next()).done, e.eventNames().length);
+})().catch(error => console.log('FAIL', error.message));
+"#;
+const BUFFERED_EXPECTED: &str = r#"75855 0 first last true true 0"#;
+
+#[test]
+fn buffered_refill_keeps_payloads_private_and_drains_before_error() {
+    assert_events(BUFFERED_SOURCE, BUFFERED_EXPECTED);
+}
+
 const TERMINALS_SOURCE: &str = r#"
 const E = require('events');
 (async () => {

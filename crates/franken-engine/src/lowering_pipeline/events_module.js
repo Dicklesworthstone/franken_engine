@@ -19,6 +19,7 @@
   var defineProperty = Object.defineProperty;
   var createObject = Object.create;
   var isArray = Array.isArray;
+  var setPrototypeOf = Object.setPrototypeOf;
   // Internal event delivery must not call guest-replaced Promise helpers after
   // removing an event or installing a waiter. Capture them alongside the other
   // realm intrinsics; binding once avoids an argument-array allocation per read.
@@ -223,9 +224,7 @@
     });
   }
 
-  // Linked FIFOs release dequeued nodes without array shifting or retaining
-  // an ever-growing prefix. A waiter is already a private record, so link
-  // it directly. Wrap public payload arrays and cleanup functions separately.
+  // Waiters and cleanup records are private, so they can link directly.
   function queue() { return { first: null, last: null, size: 0 }; }
   function put(queue, node) {
     if (queue.last === null) { queue.first = node; } else { queue.last.next = node; }
@@ -259,7 +258,11 @@
     var low = watermark(options, 'lowWaterMark', 'lowWatermark', 1);
     var closeEvents = options.close;
     var links = subscriptions(emitter);
-    var values = queue();
+    // Keep the first buffered event directly. Larger backlogs use blocks
+    // of references, never properties on the arrays handed to callers.
+    // A null prototype keeps indexed setters out of the private queue.
+    var firstValue, head, tail;
+    var offset = 0, buffered = 0;
     // Sequential consumers need only the two resolver slots. Link later
     // reads behind the first one without allocating a node for every handoff.
     var firstResolve, firstReject;
@@ -278,7 +281,7 @@
     var resumeRequested = false;
     var hasError = false;
     var terminalError;
-    function result(value, done) { return { value: value, done: done }; }
+    function done() { return { value: undefined, done: true }; }
     function finish(error, failed) {
       if (finished) { return; }
       if (signal !== undefined && isAborted(signal)) {
@@ -290,9 +293,9 @@
         var settle = failed ? firstReject : firstResolve;
         firstResolve = undefined;
         firstReject = undefined;
-        settle(failed ? error : result(undefined, true));
+        settle(failed ? error : done());
       } else if (failed) { hasError = true; terminalError = error; }
-      while (waiters.size > 0) { take(waiters).resolve(result(undefined, true)); }
+      while (waiters.size > 0) { take(waiters).resolve(done()); }
     }
     function event(...args) {
       if (finished) { return; }
@@ -311,8 +314,22 @@
         }
         resolve({ value: args, done: false });
       } else {
-        put(values, { value: args, next: null });
-        if (!paused && values.size > high) {
+        if (buffered === 0) {
+          // A valid high watermark is at least one.
+          firstValue = args;
+          buffered = 1;
+          return;
+        }
+        if (tail === undefined) {
+          head = tail = setPrototypeOf([args], null);
+        } else if (tail.length === 128) {
+          tail.next = setPrototypeOf([args], null);
+          tail = tail.next;
+        } else {
+          tail[tail.length] = args;
+        }
+        buffered++;
+        if (!paused && buffered > high) {
           paused = true;
           flowDepth++;
           try { emitter.pause(); } catch (error) { fail(error); }
@@ -337,7 +354,7 @@
         // Clear this request before guest code; only reentrant next() calls
         // can request another reconciliation after the callback completes.
         resumeRequested = false;
-        if (!paused || values.size >= low) { return; }
+        if (!paused || buffered >= low) { return; }
         paused = false;
         flowDepth++;
         try { emitter.resume(); } catch (error) { fail(error); }
@@ -350,12 +367,24 @@
     var iterator = {
       next: function () {
         if (!finished && signal !== undefined && isAborted(signal)) { fail(aborted(signal)); }
-        if (values.size > 0) {
-          var value = take(values).value;
+        if (buffered > 0) {
+          var value = firstValue;
+          buffered--;
+          if (buffered === 0) {
+            firstValue = undefined;
+          } else {
+            firstValue = head[offset];
+            head[offset++] = undefined;
+            if (offset === head.length) {
+              head = head.next;
+              if (head === undefined) { tail = undefined; }
+              offset = 0;
+            }
+          }
           // Reserve this delivery before invoking user code. A failing resume
           // becomes the iterator's terminal error, after already queued events,
           // instead of throwing from next() and silently losing this value.
-          var ready = resolvePromise(result(value, false));
+          var ready = resolvePromise({ value: value, done: false });
           // Reads inside a resume callback can create demand for a pause
           // later in that same callback, even while paused is false.
           if (paused || flowDepth !== 0) {
@@ -370,7 +399,7 @@
           terminalError = undefined;
           return rejectPromise(error);
         }
-        if (finished) { return resolvePromise(result(undefined, true)); }
+        if (finished) { return resolvePromise(done()); }
         var pending = new EventPromise(wait);
         if (paused || flowDepth !== 0) {
           resumeRequested = true;
@@ -378,7 +407,7 @@
         }
         return pending;
       },
-      return: function () { close(); return resolvePromise(result(undefined, true)); },
+      return: function () { close(); return resolvePromise(done()); },
       throw: function (error) {
         if (!(error instanceof Error)) { throw invalidType('error'); }
         // Explicit iterator injection is permitted even after return/close,

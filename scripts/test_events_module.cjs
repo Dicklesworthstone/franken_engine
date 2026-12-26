@@ -18,9 +18,10 @@ function candidate(Controller = AbortController, Signal = AbortSignal) {
 }
 
 function isolatedSource(program) {
+  // The child owns its Node module. Use the callable constructor itself,
+  // including EventEmitter.call(this) used by transpiled subclasses.
   return `const { EventEmitter } = require('node:events');
-    class AdapterEmitter extends EventEmitter {}
-    const E = require(${JSON.stringify(eventsFactory)}).createEvents(AdapterEmitter);
+    const E = require(${JSON.stringify(eventsFactory)}).createEvents(EventEmitter);
     require('node:vm').compileFunction(${JSON.stringify(program)}, ['require'])(specifier => {
       if (specifier !== 'events' && specifier !== 'node:events') throw new Error('unexpected dependency');
       return E;
@@ -55,34 +56,36 @@ async function run() {
   let rustSourceChecks=0;
   let protectedSourceChecks = 0;
   let inlineSourceChecks = 0;
-  for (const match of rustTests.matchAll(/assert_native_events\(\s*(\w+),\s*("(?:[^"\\]|\\.)*"),\s*false,?\s*\)/g)) {
-    let name = match[1], program = programs.get(name);
-    const expected = JSON.parse(match[2]);
-    if (name === 'source') {
-      // New regression tests keep their program in a function-local raw
-      // string. Resolve that binding within its own test, rather than skipping
-      // the test or assuming all fixtures are file-level constants.
-      const start = rustTests.lastIndexOf('\nfn ', match.index);
-      assert.notEqual(start, -1, 'inline fixture must belong to a test');
-      const prefix = rustTests.slice(start, match.index);
-      const binding = prefix.match(/let source = r#"([\s\S]*?)"#;/);
-      assert.ok(binding, 'missing inline regression source');
-      name = prefix.match(/\nfn (\w+)/)[1];
-      program = binding[1];
-      // These tests intentionally mutate module exports. Run the real Node
-      // module and the candidate in fresh processes so one test cannot change
-      // later tests' reference helpers or constructor settings.
-      for (const candidateRun of [false, true]) {
-        const input = candidateRun ? isolatedSource(program) : program;
-        const child = spawnSync(process.execPath, ['-'], { input, encoding: 'utf8', timeout: 2000 });
-        if (child.error) throw child.error;
-        assert.equal(child.status, 0, name + ': ' + child.stderr);
-        assert.equal(child.stdout.trimEnd(), expected, name + (candidateRun ? ' candidate' : ' Node'));
-      }
-      inlineSourceChecks++;
-      count++;
-      continue;
+  let inlineLiteralChecks = 0;
+  // Bind both forms of expected output to their own test. Refuse an
+  // unfamiliar assertion instead of consuming the next test's expectation.
+  for (const match of rustTests.matchAll(/let source = r#"([\s\S]*?)"#;/g)) {
+    const start = rustTests.lastIndexOf('\nfn ', match.index);
+    assert.notEqual(start, -1, 'inline fixture must belong to a test');
+    const name = rustTests.slice(start, match.index).match(/\nfn (\w+)/)[1];
+    const program = match[1];
+    const rest = rustTests.slice(match.index + match[0].length);
+    const literal = rest.match(/^\s*assert_native_events\(\s*source,\s*("(?:[^"\\]|\\.)*"),\s*false,?\s*\);/);
+    const raw = rest.match(/^\s*let expected = r#"((?:(?!"#)[\s\S])*)"#;\s*assert_eq!\(console_output\(source\), expected\);/);
+    assert.ok(literal || raw, 'missing inline expectation for ' + name);
+    if (literal) inlineLiteralChecks++;
+    const expected = literal ? JSON.parse(literal[1]) : raw[1];
+    // Export mutations must stay confined to each child.
+    for (const candidateRun of [false, true]) {
+      const input = candidateRun ? isolatedSource(program) : program;
+      const child = spawnSync(process.execPath, ['-'], { input, encoding: 'utf8', timeout: 2000 });
+      if (child.error) throw child.error;
+      assert.equal(child.status, 0, name + ': ' + child.stderr);
+      assert.equal(child.stdout.trimEnd(), expected, name + (candidateRun ? ' candidate' : ' Node'));
     }
+    inlineSourceChecks++;
+    count++;
+  }
+  for (const match of rustTests.matchAll(/assert_native_events\(\s*(\w+),\s*("(?:[^"\\]|\\.)*"),\s*false,?\s*\)/g)) {
+    const name = match[1];
+    if (name === 'source') continue; // exercised in both processes above
+    const program = programs.get(name);
+    const expected = JSON.parse(match[2]);
     assert.ok(program, 'missing regression source ' + name);
     if (name.startsWith('PROTECTED_')) {
       // A separate process contains the intentional primordial mutations.
@@ -117,6 +120,8 @@ async function run() {
     'every non-ESM regression source must be exercised');
   assert.equal(inlineSourceChecks, [...rustTests.matchAll(/let source = r#"/g)].length,
     'every inline raw-string regression source must be exercised');
+  assert.equal(inlineLiteralChecks, [...rustTests.matchAll(/assert_native_events\(\s*source\s*,/g)].length,
+    'every inline assert_native_events call must be exercised');
   const esm=require('node:child_process').spawnSync(process.execPath,
     ['--input-type=module','-e',programs.get('ESM_EXPORTS')],{encoding:'utf8',timeout:2000});
   assert.equal(esm.status,0,esm.stderr);

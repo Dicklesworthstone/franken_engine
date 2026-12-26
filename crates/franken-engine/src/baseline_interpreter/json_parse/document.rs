@@ -861,10 +861,10 @@ impl InterpreterCore {
             MIXED_RECORDS.set(MIXED_RECORDS.get().map(|n| n + 1));
             added
         } else {
-            let mut size = 0;
+            let mut size = 0u64;
             for (key, &tag) in fields.shape.keys.iter().zip(fields.slots.iter()) {
                 let value = dense_elems::decode_tagged_with_overflow(tag, &fields.overflow);
-                let (_, after) = self
+                let (released, added) = self
                     .heap
                     .value
                     .json_insert_plain_object_property(
@@ -874,7 +874,7 @@ impl InterpreterCore {
                         &mut self.shape_table,
                     )
                     .ok()?;
-                size = after;
+                size = size.checked_sub(released)?.checked_add(added)?;
             }
             size
         };
@@ -3199,6 +3199,45 @@ mod tests {
             core.heap[nested.0 as usize].properties.get_value("a\tb"),
             Some(Value::Int(1))
         );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn an_object_with_many_keys_is_not_measured_again_for_each_key() {
+        // Past 128 keys an object is a dictionary. All of it was measured, and
+        // its keys sorted, for every key: 12,000 keys took 7 s in a release
+        // build. This test would take minutes.
+        let (mut core, object, array) = ascii_parser("many-member-keys");
+        core.config.instruction_budget = 100_000_000;
+        let mut text = String::from("{");
+        for i in 0..20_000 {
+            text.push_str(&format!("\"k{i}\":{i},"));
+        }
+        text.push_str(
+            r#""k7":"again","5":50,"0":null,"1":[1],"a\tb":{"c":2},"k7":77,"k8":"a longer text"}"#,
+        );
+        let Some(Value::Object(root)) = core
+            .try_json_parse_ascii_document(&text, Some((object, array)))
+            .unwrap()
+        else {
+            panic!("expected direct ASCII parse");
+        };
+        let properties = &core.heap[root.0 as usize].properties;
+        assert_eq!(properties.len(), 20_004);
+        for (key, value) in [
+            ("k0", Value::Int(0)),
+            ("k7", Value::Int(77)),
+            ("k8", Value::str("a longer text")),
+            ("k19999", Value::Int(19_999)),
+            ("0", Value::Null),
+            ("5", Value::Int(50)),
+        ] {
+            assert_eq!(properties.get_value(key), Some(value), "{key}");
+        }
         assert_eq!(core.json_parse_temporary_bytes, 0);
         assert_eq!(
             core.estimated_memory_bytes(),

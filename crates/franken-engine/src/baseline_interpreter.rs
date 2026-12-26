@@ -11099,7 +11099,7 @@ impl Heap {
 
     /// Insert or overwrite a plain string property on a freshly parsed JSON
     /// object in Public context using `ShapeTransitionTree` (`8 B/prop`),
-    /// returning the exact `(old_bytes, new_bytes)` delta.
+    /// returning `(released_bytes, added_bytes)`.
     #[inline]
     fn json_insert_plain_object_property(
         &mut self,
@@ -11117,8 +11117,12 @@ impl Heap {
         if slot.object.is_array || slot.object.is_frozen {
             return Err(value);
         }
-        let before = slot.object.properties.estimated_bytes();
         let properties = &mut slot.object.properties;
+        // A dictionary keeps no running size. Measuring it sorts all its keys,
+        // so for each key of a large object that is only affordable once.
+        let change = (properties.is_ordinary_fallback() && !properties.has_exact_only_keys())
+            .then(|| properties.insert_delta(&key, &value));
+        let before = change.map_or_else(|| properties.estimated_bytes(), |(released, _)| released);
         let flags = dense_elems::SHAPE_FLAG_DEFAULT_DATA;
         // An edge learned while parsing a previous row proves absence
         // without searching this row's prefix. Match the descriptor too,
@@ -11169,7 +11173,7 @@ impl Heap {
             properties.insert(key.into_owned(), value);
             slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
         }
-        let after = properties.estimated_bytes();
+        let after = change.map_or_else(|| properties.estimated_bytes(), |(_, added)| added);
         if before != after && !slot.dirty.get() {
             let slot_bytes = slot
                 .measured_bytes

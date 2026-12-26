@@ -1602,6 +1602,7 @@ impl InterpreterCore {
             register_width: max_regs,
             failure_place: None,
             refused_eval: None,
+            exit_event_is_over: false,
             native_run_loop_depth: 0,
             register_dirty_end: 0,
             top_level_compact_tier1: None,
@@ -1670,6 +1671,7 @@ impl InterpreterCore {
             async_resumption_contexts: BTreeMap::new(),
             top_level_await_resumption_contexts: BTreeMap::new(),
             top_level_await_outcome: None,
+            top_level_await_thrown: None,
             async_generators: ReclaimableTable::new(
                 "async generator",
                 Self::estimate_async_generator_bytes,

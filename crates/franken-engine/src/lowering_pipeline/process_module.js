@@ -7,8 +7,7 @@
   //
   // What reaches the host's process is not offered: `kill`, `abort`, `chdir`,
   // `binding`, `umask`, the user and group ids and `memoryUsage`. A listener
-  // for a signal or for `uncaughtException` is accepted and never called. A
-  // program still ends at its first uncaught error.
+  // for a signal or for `rejectionHandled` is accepted and never called.
   const process = __franken_process_object();
   const EventEmitter = __franken_process_events();
   const ModuleBuffer = Buffer;
@@ -256,7 +255,8 @@
     __franken_util_callbackify_next_tick(showWarning, warning);
   };
 
-  // ---- events: the engine emits `beforeExit` and `exit` ----
+  // ---- events: the engine emits `beforeExit`, `exit`, `uncaughtException`,
+  // `uncaughtExceptionMonitor` and `unhandledRejection` ----
   setPrototypeOf(process, create(EventEmitter.prototype, {
     constructor: { value: function process() {}, writable: true, configurable: true },
     [Symbol.toStringTag]: { value: 'process', configurable: true }

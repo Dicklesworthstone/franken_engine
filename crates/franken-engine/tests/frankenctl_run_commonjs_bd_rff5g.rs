@@ -770,7 +770,7 @@ console.log('sync');
 
 /// `require('process')` member by member (bd-zfara). The lines are Node
 /// v26.15.1's, standard error included.
-const PROCESS_MODULE_ROWS: [(&str, &str, &[&str]); 17] = [
+const PROCESS_MODULE_ROWS: [(&str, &str, &[&str]); 18] = [
     (
         "fixed values",
         r#"const p = require('node:process');
@@ -947,6 +947,12 @@ stdout.write(`${cwd() === p.cwd()} ${versions === p.versions}\n`);"#,
 console.log(all.default.env === all.env, typeof all.emitWarning, all.stdout === all.default.stdout);"#,
         &["true function true"],
     ),
+    (
+        "an import of the exit code, which stays as it was",
+        r#"import p, { exitCode } from 'process';
+p.exitCode = 0; console.log(exitCode, p.exitCode);"#,
+        &["undefined 0"],
+    ),
 ];
 
 /// How a program ends through the module: the source, its lines and the exit
@@ -1082,6 +1088,552 @@ fn process_module_ends_a_run_as_node_does_bd_zfara() {
         let (lines, code) = run_process_program(name, source);
         assert_eq!(lines, expected, "{name}");
         assert_eq!(code, Some(exit_code), "{name}");
+    }
+}
+
+/// Errors that nothing catches: the kind of program, whether it listens for
+/// `uncaughtException`, its lines and its exit code, or `None` where it fails
+/// with `boom` or waits for ever. Node 22, 24 and 26 print these lines.
+type UncaughtRow = (
+    &'static str,
+    &'static str,
+    bool,
+    &'static str,
+    &'static [&'static str],
+    Option<i64>,
+);
+const UNCAUGHT_ROWS: [UncaughtRow; 44] = [
+    (
+        "an error of the entry",
+        "js",
+        false,
+        "setTimeout(() => log('never'), 1); throw new Error('boom');",
+        &["exit 1 1"],
+        None,
+    ),
+    (
+        "an error of a timer",
+        "js",
+        false,
+        "setTimeout(() => { throw new Error('boom'); }, 1); setTimeout(() => log('never'), 5);",
+        &["exit 1 1"],
+        None,
+    ),
+    (
+        "an error of a tick",
+        "js",
+        false,
+        "p.nextTick(() => { throw new Error('boom'); });",
+        &["exit 1 1"],
+        None,
+    ),
+    (
+        "a rejection",
+        "js",
+        false,
+        "Promise.reject(new Error('boom'));",
+        &["exit 1 1"],
+        None,
+    ),
+    (
+        "a fault of the engine",
+        "js",
+        false,
+        "p.exitCode = 3; null.boom;",
+        &["exit 1 1"],
+        None,
+    ),
+    (
+        "a listener for `exit` starts work",
+        "js",
+        false,
+        "p.on('exit', () => { setTimeout(() => log('never'), 0); Promise.resolve().then(() => log('never')); }); throw new Error('boom');",
+        &["exit 1 1"],
+        None,
+    ),
+    (
+        "an error of a module",
+        "mjs",
+        false,
+        "setTimeout(() => log('never'), 1); throw new Error('boom');",
+        &["exit 1 1"],
+        None,
+    ),
+    (
+        "an error of a module that waited",
+        "mjs",
+        false,
+        "setTimeout(() => log('never'), 5); await Promise.reject(new Error('boom'));",
+        &["exit 1 1"],
+        None,
+    ),
+    (
+        "the entry fails, caught",
+        "js",
+        true,
+        "p.nextTick(() => log('tick')); Promise.resolve().then(() => log('job')); setTimeout(() => log('timer'), 1); throw new Error('boom');",
+        &[
+            "caught boom uncaughtException",
+            "tick",
+            "job",
+            "timer",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a module fails, caught",
+        "mjs",
+        true,
+        "setTimeout(() => log('timer'), 1); await null; throw new Error('boom');",
+        &[
+            "caught boom unhandledRejection",
+            "timer",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a module fails after its jobs",
+        "mjs",
+        false,
+        "await null; Promise.resolve().then(() => log('job')); p.nextTick(() => log('never')); throw new Error('boom');",
+        &["job", "exit 1 1"],
+        None,
+    ),
+    (
+        "a module fails between jobs and ticks, caught",
+        "mjs",
+        true,
+        "await null; Promise.resolve().then(() => { try { throw new Error('inner'); } catch { log('job'); } }); p.nextTick(() => log('tick')); throw new Error('boom');",
+        &[
+            "job",
+            "caught boom unhandledRejection",
+            "tick",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a module fails before a rejection, caught",
+        "mjs",
+        true,
+        "Promise.reject(new Error('one')); await null; throw new Error('boom');",
+        &[
+            "caught boom unhandledRejection",
+            "caught one unhandledRejection",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a fault of the engine in a module, caught",
+        "mjs",
+        true,
+        "await null; Promise.resolve().then(() => log('job')); null.boom;",
+        &[
+            "job",
+            "caught Cannot read properties of null (reading 'boom') unhandledRejection",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a tick fails, caught",
+        "js",
+        true,
+        "p.nextTick(() => { throw new Error('boom'); }); p.nextTick(() => log('tick')); Promise.resolve().then(() => log('job'));",
+        &[
+            "caught boom uncaughtException",
+            "tick",
+            "job",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a job fails, caught",
+        "js",
+        true,
+        "queueMicrotask(() => { throw new Error('boom'); }); queueMicrotask(() => log('job'));",
+        &["caught boom uncaughtException", "job", "exit 0 undefined"],
+        Some(0),
+    ),
+    (
+        "an interval fails, caught",
+        "js",
+        true,
+        "let n = 0; const t = setInterval(() => { n += 1; if (n === 3) { clearInterval(t); log('done'); return; } throw new Error('n' + n); }, 1);",
+        &[
+            "caught n1 uncaughtException",
+            "caught n2 uncaughtException",
+            "done",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "an immediate fails, caught",
+        "js",
+        true,
+        "setImmediate(() => { throw new Error('boom'); }); setImmediate(() => log('next'));",
+        &["caught boom uncaughtException", "next", "exit 0 undefined"],
+        Some(0),
+    ),
+    (
+        "an event nobody hears, caught",
+        "js",
+        true,
+        "const E = require('events'); setTimeout(() => { new E().emit('error', new Error('boom')); log('never'); }, 1);",
+        &["caught boom uncaughtException", "exit 0 undefined"],
+        Some(0),
+    ),
+    (
+        "a listener of a stream fails, caught",
+        "js",
+        true,
+        "const r = require('stream').Readable.from(['a', 'b']); r.on('data', (d) => { log(d); if (d === 'a') throw new Error('boom'); }); r.on('end', () => log('end'));",
+        &[
+            "a",
+            "caught boom uncaughtException",
+            "b",
+            "end",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a callback of zlib fails, caught",
+        "js",
+        true,
+        "require('zlib').deflate('a', () => { throw new Error('boom'); });",
+        &["caught boom uncaughtException", "exit 0 undefined"],
+        Some(0),
+    ),
+    (
+        "a fault of the engine, caught",
+        "js",
+        true,
+        "setTimeout(() => log('timer'), 1); null.boom;",
+        &[
+            "caught Cannot read properties of null (reading 'boom') uncaughtException",
+            "timer",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "nothing is thrown, caught",
+        "js",
+        true,
+        "throw undefined;",
+        &["caught undefined uncaughtException", "exit 0 undefined"],
+        Some(0),
+    ),
+    (
+        "beforeExit fails, caught",
+        "js",
+        true,
+        "let n = 0; p.on('beforeExit', () => { log('before'); n += 1; if (n === 1) throw new Error('boom'); });",
+        &[
+            "before",
+            "caught boom uncaughtException",
+            "before",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "rejections, caught",
+        "js",
+        true,
+        "Promise.reject(new Error('one')); (async () => { await null; throw new Error('two'); })(); setTimeout(() => log('timer'), 1);",
+        &[
+            "caught one unhandledRejection",
+            "caught two unhandledRejection",
+            "timer",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a rejection without an error, caught",
+        "js",
+        false,
+        "p.on('uncaughtException', (e, from) => log(e.name, e.code, e.message, from)); Promise.reject({ boom: 1 });",
+        &[
+            "UnhandledPromiseRejection ERR_UNHANDLED_REJECTION This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"#<Object>\". unhandledRejection",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a rejection that is handled in time",
+        "js",
+        true,
+        "const r = Promise.reject(new Error('boom')); p.nextTick(() => r.catch(() => log('handled')));",
+        &["handled", "exit 0 undefined"],
+        Some(0),
+    ),
+    (
+        "unhandledRejection",
+        "js",
+        true,
+        "p.on('unhandledRejection', function (e, promise) { log('rejected', e.message, promise instanceof Promise, this === p, arguments.length); }); Promise.reject(new Error('one')); Promise.reject(new Error('two')); setTimeout(() => log('timer'), 1);",
+        &[
+            "rejected one true true 2",
+            "rejected two true true 2",
+            "timer",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a listener handles the next rejection",
+        "js",
+        true,
+        "const second = []; p.on('unhandledRejection', (e) => { log('rejected', e.message); second[0].catch(() => log('handled')); }); Promise.reject(new Error('one')); second.push(Promise.reject(new Error('two')));",
+        &[
+            "rejected one",
+            "rejected two",
+            "handled",
+            "handled",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a listener for rejections fails",
+        "js",
+        false,
+        "p.on('unhandledRejection', () => { log('rejected'); throw new Error('boom'); }); Promise.reject(new Error('one'));",
+        &["rejected", "exit 1 1"],
+        None,
+    ),
+    (
+        "a listener for rejections fails, caught",
+        "js",
+        true,
+        "p.on('unhandledRejection', () => { log('rejected'); throw new Error('boom'); }); Promise.reject(new Error('one'));",
+        &[
+            "rejected",
+            "caught boom uncaughtException",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a listener for errors fails",
+        "js",
+        true,
+        "p.on('uncaughtException', () => { throw new Error('boom'); }); throw new Error('one');",
+        &["caught one uncaughtException"],
+        None,
+    ),
+    (
+        "a listener for one error",
+        "js",
+        false,
+        "p.once('uncaughtException', (e) => log('once', e.message)); setTimeout(() => { throw new Error('boom'); }, 1); throw new Error('one');",
+        &["once one", "exit 1 1"],
+        None,
+    ),
+    (
+        "a listener that was taken off",
+        "js",
+        false,
+        "const never = () => log('never'); p.on('uncaughtException', never); p.off('uncaughtException', never); throw new Error('boom');",
+        &["exit 1 1"],
+        None,
+    ),
+    (
+        "a listener ends the run",
+        "js",
+        true,
+        "p.on('uncaughtException', () => p.exit(3)); setTimeout(() => log('never'), 1); throw new Error('one');",
+        &["caught one uncaughtException", "exit 3 3"],
+        Some(3),
+    ),
+    (
+        "a listener sets the code",
+        "js",
+        true,
+        "p.on('uncaughtException', () => { p.exitCode = 6; }); throw new Error('one');",
+        &["caught one uncaughtException", "exit 6 6"],
+        Some(6),
+    ),
+    (
+        "the monitor",
+        "js",
+        false,
+        "p.on('uncaughtExceptionMonitor', (e, from) => log('seen', e.message, from)); Promise.reject(new Error('boom'));",
+        &["seen boom unhandledRejection", "exit 1 1"],
+        None,
+    ),
+    (
+        "the monitor and a listener",
+        "js",
+        true,
+        "p.on('uncaughtExceptionMonitor', (e, from) => log('seen', e.message, from)); throw new Error('one');",
+        &[
+            "seen one uncaughtException",
+            "caught one uncaughtException",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a module that waited overflows the stack, caught",
+        "mjs",
+        true,
+        "await null; Promise.resolve().then(() => log('job')); (function f() { f(); })();",
+        &[
+            "job",
+            "caught Maximum call stack size exceeded unhandledRejection",
+            "exit 0 undefined",
+        ],
+        Some(0),
+    ),
+    (
+        "a module waits for ever",
+        "mjs",
+        true,
+        "p.on('beforeExit', (code) => log('before', code)); await new Promise(() => {});",
+        &["before 0", "exit 13 13"],
+        None,
+    ),
+    (
+        "a module with an exit code waits for ever",
+        "mjs",
+        false,
+        "p.exitCode = 4; await new Promise(() => {});",
+        &["exit 4 4"],
+        None,
+    ),
+    (
+        "a listener for `beforeExit` ends the wait",
+        "mjs",
+        false,
+        "let go; p.once('beforeExit', () => { log('before'); go(); }); await new Promise((resolve) => { go = resolve; }); log('on');",
+        &["before", "on", "exit 0 undefined"],
+        Some(0),
+    ),
+    (
+        "a listener for `exit` fails",
+        "js",
+        false,
+        "p.on('exit', () => { throw new Error('boom'); }); p.on('exit', () => log('never'));",
+        &["exit 0 undefined"],
+        None,
+    ),
+    (
+        "a listener for `exit` fails, caught",
+        "js",
+        true,
+        "p.on('exit', () => { throw new Error('boom'); }); p.on('exit', () => log('never'));",
+        &["exit 0 undefined", "caught boom uncaughtException"],
+        Some(0),
+    ),
+];
+
+/// A run of one of these programs: its lines, how the command ended, the exit
+/// code of the program and the error.
+struct UncaughtRun {
+    lines: Vec<String>,
+    status: std::process::ExitStatus,
+    code: i64,
+    error: String,
+}
+
+fn run_uncaught(root: &Path, release: &str, kind: &str, listens: bool, body: &str) -> UncaughtRun {
+    let load = if kind == "js" {
+        "const p = require('process');"
+    } else {
+        "import p from 'process';"
+    };
+    let listener = if listens {
+        "p.on('uncaughtException', (e, from) => log('caught', e && e.message, from));"
+    } else {
+        ""
+    };
+    let entry = root.join(format!("app.{kind}"));
+    let source = format!(
+        "{load}\nconst log = console.log; \
+         p.on('exit', (code) => log('exit', code, p.exitCode));\n{listener}\n{body}\n"
+    );
+    fs::write(&entry, source).expect("write program");
+    let output = frankenctl(&[
+        "run",
+        "--input",
+        utf8(&entry),
+        "--extension-id",
+        "uncaught",
+        "--node-builtins",
+        release,
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+    let lines = report
+        .get("console_output")
+        .or_else(|| report.pointer("/replay_input/execution/console_output"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["message"].as_str())
+        .map(str::to_string)
+        .collect();
+    UncaughtRun {
+        lines,
+        status: output.status,
+        code: report["program_exit_code"].as_i64().unwrap_or(0),
+        error: stderr_of(&output),
+    }
+}
+
+#[test]
+fn errors_that_nothing_catches_reach_the_process_events_as_in_node() {
+    let root = temp_dir("fe_uncaught");
+    let mut wrong = Vec::new();
+    for (name, kind, listens, body, expected, code) in UNCAUGHT_ROWS {
+        let run = run_uncaught(&root, "node22", kind, listens, body);
+        let ended = match code {
+            Some(code) => run.status.success() && run.code == code,
+            None => {
+                run.status.code() == Some(2)
+                    && (run.error.contains("boom") || run.error.contains("top-level await"))
+            }
+        };
+        if run.lines != expected || !ended {
+            wrong.push(format!(
+                "{name}: {:?}, not {expected:?}; {} {}",
+                run.lines, run.status, run.error
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The evaluation of a module that fails at once is a rejected promise in Node
+/// 22 and 24, which tells of it after the queued jobs. Node 26 ends the program
+/// right away. No release runs the queued ticks and timers.
+#[test]
+fn a_module_that_fails_at_once_runs_only_its_jobs_and_from_node_26_on_nothing() {
+    let root = temp_dir("fe_failed_at_once");
+    let queue = "Promise.resolve().then(() => log('job')); p.nextTick(() => log('never')); \
+                 setTimeout(() => log('never'), 0);";
+    for (failure, reason) in [
+        ("throw new Error('boom');", "boom"),
+        ("(function f() { f(); })();", "stack"),
+    ] {
+        for (release, expected) in [
+            ("node22", &["job", "exit 1 1"][..]),
+            ("node24", &["job", "exit 1 1"]),
+            ("node26", &["exit 1 1"]),
+        ] {
+            let run = run_uncaught(&root, release, "mjs", false, &format!("{queue} {failure}"));
+            assert_eq!(run.lines, expected, "{release}: {failure}");
+            assert_eq!(run.status.code(), Some(2), "{release}: {}", run.error);
+            assert!(run.error.contains(reason), "{release}: {}", run.error);
+        }
     }
 }
 

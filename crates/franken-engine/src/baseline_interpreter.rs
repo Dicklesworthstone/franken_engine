@@ -20950,6 +20950,9 @@ pub struct InterpreterCore {
     /// The last EvalError with which the engine refused to compile a string
     /// (bd-9vouw.100). If it ends the run, the run ends with that denial.
     refused_eval: Option<ObjectId>,
+    /// A listener for uncaught errors failed itself. Such a run ends without
+    /// the `exit` event.
+    exit_event_is_over: bool,
     config: InterpreterConfig,
     test262_async_completion: Option<Test262AsyncCompletion>,
     conformance_eval: Option<ConformanceEvalToken>,
@@ -21458,6 +21461,9 @@ pub struct InterpreterCore {
     /// halts, or throws. `drain_microtasks` cannot return an error directly, so
     /// the outer execution driver consumes this after the event-loop drain.
     top_level_await_outcome: Option<Result<LabeledReturn, InterpreterError>>,
+    /// The value that the resumed entry threw. The jobs that still run before
+    /// the failure is reported use the pending exception slot themselves.
+    top_level_await_thrown: Option<LabeledReturn>,
     /// Async generator object store. The collector reclaims entries nothing
     /// names (bd-9vouw.57).
     async_generators: ReclaimableTable<AsyncGeneratorObject>,

@@ -104,8 +104,7 @@ impl InterpreterCore {
         }
         // A `toJSON` method can queue jobs, and a call that threw has not run
         // the ones it queued.
-        self.drain_runtime_checkpoint(Some(module))?;
-        self.raise_unhandled_rejection()?;
+        self.end_tick(Some(module))?;
         self.clear_pending_abrupt_slots();
         self.replace_pending_hostcall_result_label(None)?;
         Ok(outcome)
@@ -252,8 +251,7 @@ impl InterpreterCore {
         label: Label,
     ) -> Result<Completion, InterpreterError> {
         let Value::Promise(id) = value else {
-            self.drain_runtime_checkpoint(Some(module))?;
-            self.raise_unhandled_rejection()?;
+            self.end_tick(Some(module))?;
             return Ok(Ok((value, label)));
         };
         let handle = crate::promise_model::PromiseHandle(id);
@@ -264,8 +262,7 @@ impl InterpreterCore {
         self.promise_store
             .mark_rejection_handled(handle)
             .map_err(missing)?;
-        self.drain_runtime_checkpoint(Some(module))?;
-        self.raise_unhandled_rejection()?;
+        self.end_tick(Some(module))?;
         if !self.promise_is_settled(handle) {
             // How long the host waits now depends on which promise this is.
             self.raise_run_label(&label)?;

@@ -4989,28 +4989,38 @@ impl InterpreterCore {
     }
 
     pub(super) fn top_level_await_outcome_memory_bytes(&self) -> u64 {
-        match &self.top_level_await_outcome {
+        let outcome = match &self.top_level_await_outcome {
             Some(Ok(completion)) => Self::estimate_labeled_return_bytes(completion),
             Some(Err(error)) => Self::estimate_interpreter_error_bytes(error),
             None => 0,
-        }
+        };
+        let thrown = self.top_level_await_thrown.as_ref();
+        outcome.saturating_add(thrown.map_or(0, Self::estimate_labeled_return_bytes))
     }
 
     pub(super) fn replace_top_level_await_outcome(
         &mut self,
         outcome: Result<LabeledReturn, InterpreterError>,
     ) {
-        let previous_bytes = self.top_level_await_outcome_memory_bytes();
+        self.clear_top_level_await_outcome();
+        if matches!(outcome, Err(InterpreterError::UncaughtException { .. }))
+            && let Some((value, label)) = self.take_pending_exception_slot()
+        {
+            let thrown = LabeledReturn { value, label };
+            self.estimated_memory_bytes = self
+                .estimated_memory_bytes
+                .saturating_add(Self::estimate_labeled_return_bytes(&thrown));
+            self.top_level_await_thrown = Some(thrown);
+        }
         let next_bytes = match &outcome {
             Ok(completion) => Self::estimate_labeled_return_bytes(completion),
             Err(error) => Self::estimate_interpreter_error_bytes(error),
         };
-        match self.apply_memory_component_delta(previous_bytes, next_bytes) {
+        match self.apply_memory_component_delta(0, next_bytes) {
             Ok(_) => self.top_level_await_outcome = Some(outcome),
             Err(memory_error) => {
                 self.estimated_memory_bytes = self
                     .estimated_memory_bytes
-                    .saturating_sub(previous_bytes)
                     .saturating_add(Self::estimate_interpreter_error_bytes(&memory_error));
                 self.top_level_await_outcome = Some(Err(memory_error));
             }
@@ -5020,6 +5030,7 @@ impl InterpreterCore {
     pub(super) fn clear_top_level_await_outcome(&mut self) {
         let released_bytes = self.top_level_await_outcome_memory_bytes();
         self.top_level_await_outcome = None;
+        self.top_level_await_thrown = None;
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released_bytes);
     }
 
@@ -5028,7 +5039,13 @@ impl InterpreterCore {
     ) -> Option<Result<LabeledReturn, InterpreterError>> {
         let released_bytes = self.top_level_await_outcome_memory_bytes();
         let outcome = self.top_level_await_outcome.take();
+        let thrown = self.top_level_await_thrown.take();
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released_bytes);
+        if let Some(LabeledReturn { value, label }) = thrown
+            && let Err(error) = self.replace_pending_abrupt_slots(Some((value, label)), None)
+        {
+            return Some(Err(error));
+        }
         outcome
     }
 

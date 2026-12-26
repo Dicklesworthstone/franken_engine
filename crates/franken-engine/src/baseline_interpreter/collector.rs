@@ -2296,6 +2296,7 @@ impl InterpreterCore {
             failure_place: _,
             // An id only, compared with a rooted exception; never reused.
             refused_eval: _,
+            exit_event_is_over: _,
             // Configuration, providers and hooks hold no heap references.
             config: _,
             test262_async_completion: _,
@@ -2465,6 +2466,7 @@ impl InterpreterCore {
             async_resumption_contexts,
             top_level_await_resumption_contexts,
             top_level_await_outcome,
+            top_level_await_thrown,
             async_generators,
             async_generator_runtime,
             promise_store,
@@ -2778,6 +2780,9 @@ impl InterpreterCore {
             .for_each(|function| m.async_function(function));
         if let Some(Ok(completion)) = top_level_await_outcome {
             m.labeled_return(completion);
+        }
+        if let Some(thrown) = top_level_await_thrown {
+            m.labeled_return(thrown);
         }
         // An async generator that runs, awaits or has queued requests will
         // resume. Otherwise only a value naming it keeps it.

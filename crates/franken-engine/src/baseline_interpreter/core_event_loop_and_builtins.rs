@@ -819,10 +819,13 @@ impl InterpreterCore {
             }
             self.finish_promise_task_transfer(transferred_bytes);
             if let Some(error) = macrotask_error {
-                if let Some(object_id) = failed_readable {
-                    self.abort_readable_after_async_failure(object_id);
+                let from = super::process_module::UncaughtFrom::Throw;
+                if let Err(error) = self.uncaught_error(module, error, from) {
+                    if let Some(object_id) = failed_readable {
+                        self.abort_readable_after_async_failure(object_id);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
 
             if let Some(end) = import_batch_end {
@@ -830,14 +833,13 @@ impl InterpreterCore {
                     continue;
                 }
                 import_batch_end = None;
-                if self.continue_module_checkpoint(module)? {
+                if self.module_checkpoint(module)? {
                     continue;
                 }
             }
 
             // Phase 2: settle internal Writable work, then drain microtasks.
-            self.drain_runtime_checkpoint(module)?;
-            self.raise_unhandled_rejection()?;
+            self.end_tick(module)?;
         }
         if turns >= max_turns
             && self.event_loop.has_pending_work()
@@ -1649,7 +1651,12 @@ impl InterpreterCore {
             }
             let previous_promise_bytes = self.promise_runtime_memory_bytes();
             let Some((task, frame)) = self.event_loop.microtasks.dequeue_with_frame() else {
-                if !include_ticks || self.next_tick_queue.is_empty() {
+                // An entry that failed after an await is reported before the
+                // next ticks, as in Node.
+                if !include_ticks
+                    || self.next_tick_queue.is_empty()
+                    || matches!(self.top_level_await_outcome, Some(Err(_)))
+                {
                     break;
                 }
                 // Ticks the round's jobs queued run now, then their jobs.
@@ -2422,7 +2429,11 @@ impl InterpreterCore {
                         None,
                     )
                 };
-                if repeating && result.is_ok() {
+                let goes_on = match &result {
+                    Ok(()) => true,
+                    Err(error) => self.outlives_error(error),
+                };
+                if repeating && goes_on {
                     // Re-schedule the next tick unless the callback (or
                     // anything it ran) cleared the interval.
                     if self.active_timers.contains_key(&task.timer_id) {

@@ -10953,6 +10953,7 @@ impl InterpreterCore {
             .saturating_sub(Self::estimate_label_bytes(&self.run_label));
         self.run_label = Label::Public;
         self.refused_eval = None;
+        self.exit_event_is_over = false;
         let result = self.prepare_execution_inner(module, owner);
         self.preparing_execution = false;
         result
@@ -11229,19 +11230,16 @@ impl InterpreterCore {
         // can run. Never start another host turn after an entry failure.
         if script_ok
             && !self.top_level_await_resumption_contexts.is_empty()
-            && self.continue_module_checkpoint(Some(module))?
+            && self.module_checkpoint(Some(module))?
         {
             return self.run_loaded_program(module);
         }
-        // Writable completion callbacks occupy Node's internal stream-tick
-        // checkpoint ahead of Promise/nextTick work and Immediate macrotasks.
-        self.drain_runtime_checkpoint(Some(module))?;
         if !script_ok {
-            return Ok(());
+            return self.end_failed_entry(module);
         }
         // The end of the entry's first tick: a rejection nothing handled by
         // now fails the program before any timer runs, as in Node.
-        self.raise_unhandled_rejection()?;
+        self.end_tick(Some(module))?;
         self.run_loaded_program(module)
     }
 
@@ -11249,11 +11247,7 @@ impl InterpreterCore {
     fn run_loaded_program(&mut self, module: &Ir3Module) -> Result<(), InterpreterError> {
         if self.export_calls.is_none() {
             self.run_event_loop_until_idle_with_module(Some(module))?;
-            return if self.top_level_await_resumption_contexts.is_empty() {
-                self.emit_before_exit(module)
-            } else {
-                Ok(())
-            };
+            return self.emit_before_exit(module);
         }
         // The host calls as soon as the entry is evaluated. Timers the entry
         // started go on during calls that wait.
@@ -11304,6 +11298,10 @@ impl InterpreterCore {
             self.gc_restore_safe_depth(previous_gc_depth);
             result
         };
+        let result = match result {
+            Err(error) if self.hears_of(&error) => Ok(self.failed_entry(module, error)?),
+            completed => completed,
+        };
         // A terminal runtime/security failure revokes guest execution, not
         // just the current stack. In particular, a queued Promise reaction,
         // nextTick, or Writable callback must not perform another host effect
@@ -11349,15 +11347,9 @@ impl InterpreterCore {
         }
 
         if suspended_at_top_level_await && !self.top_level_await_resumption_contexts.is_empty() {
-            let got = if self.event_loop.has_pending_work() {
-                "pending module Promise after the deterministic event-loop turn limit"
-            } else {
-                "pending module Promise with no remaining event-loop work"
-            };
-            return Err(InterpreterError::TypeError {
-                expected: "top-level await to settle before the event loop became idle".to_string(),
-                got: got.to_string(),
-            });
+            return Err(Self::unsettled_top_level_await(
+                self.event_loop.has_pending_work(),
+            ));
         }
 
         result
@@ -17079,7 +17071,7 @@ impl InterpreterCore {
         // the grant. Without it they stay reachable through the default
         // export, which refuses at the read.
         if native == NativeBuiltinModule::Process && self.config.process_shape_read_allowed {
-            names.extend(["argv", "execArgv", "pid"]);
+            names.extend(["argv", "execArgv", "exitCode", "pid"]);
             if self
                 .config
                 .granted_capabilities

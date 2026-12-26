@@ -8493,6 +8493,15 @@ impl InterpreterCore {
         if outcome.as_ref().is_err_and(Self::stops_guest_execution) {
             return outcome.map(|_| ());
         }
+        let outcome = if self.hears_uncaught_errors() {
+            // Jobs still run before the listeners get the error.
+            self.materialize_module_guest_exception(outcome)
+        } else {
+            outcome
+        };
+        if outcome.is_err() {
+            self.leave_failed_functions()?;
+        }
         self.replace_top_level_await_outcome(outcome);
         // Retaining the completion can itself exceed the memory budget.
         if self

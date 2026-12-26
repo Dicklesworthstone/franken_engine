@@ -923,6 +923,61 @@ fn an_exception_caused_by_a_secret_is_confined() {
     );
 }
 
+/// The listeners of `process` for errors that nothing caught get the error with
+/// its label, and that they run at all is known by what the error is known by.
+#[test]
+fn process_reports_an_error_with_its_label() {
+    assert_still_sends(&[
+        "const p = require('process'); p.on('uncaughtException', () => {}); p.nextTick(() => { throw new Error(S); });",
+        "const p = require('process'); const v = [S]; p.on('unhandledRejection', () => {}); Promise.reject(1);",
+    ]);
+    assert_ok_arrives(&[
+        "const p = require('process'); const v = [S]; p.on('uncaughtException', (e) => send(e.message)); throw new Error('ok');",
+        "const p = require('process'); const v = [S]; p.on('unhandledRejection', (e) => send(e)); Promise.reject('ok');",
+    ]);
+    let copied = [
+        ("message", "p.on('uncaughtException', (e) => send(e.message)); throw new Error(S);"),
+        ("message, later", "p.on('uncaughtException', (e) => send(e.message)); p.nextTick(() => { throw new Error(S); });"),
+        ("a text that was thrown", "p.on('uncaughtException', (e) => send(e)); p.nextTick(() => { throw S; });"),
+        ("an engine fault", "p.on('uncaughtException', (e) => send(e.message.replaceAll(' ', ''))); null[S];"),
+        ("the monitor", "p.on('uncaughtExceptionMonitor', (e) => send(e.message)); throw new Error(S);"),
+        ("a rejection", "p.on('unhandledRejection', (e) => send(e)); Promise.reject(S);"),
+        ("a rejection as an error", "p.on('uncaughtException', (e) => send(e.message.slice(-14).replaceAll('\"', ''))); Promise.reject(S);"),
+        ("the promise of a rejection", "p.on('unhandledRejection', (e, q) => { q.catch((e) => send(e)); }); Promise.reject(S);"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} const p = require('process'); {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
+    let steered = [
+        ("a fault or none", "p.nextTick(() => { p.removeAllListeners('uncaughtException'); p.on('uncaughtException', () => emit(i)); [null, {}][b].x; });"),
+        ("a rejection or none", "p.nextTick(() => { p.on('unhandledRejection', (e) => { if (e === i) emit(i); }); [() => Promise.reject(i), () => {}][b](); });"),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} const p = require('process'); {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+    // Nothing that an `exit` listener starts is carried out, so only the sinks
+    // that act at once can tell the code.
+    let body = format!(
+        "{COMMONJS} require('process').on('exit', (code) => send(code)); \
+         [{{}}, null][S.charCodeAt(0) & 1].x;"
+    );
+    for sink in [Sink::File, Sink::Console] {
+        let [failed, ended] = OPPOSITES.map(|text| run(&body, sink, false, text, false).output);
+        assert_ne!(failed, ended, "{sink:?}: not live");
+        let [failed, ended] = OPPOSITES.map(|text| run(&body, sink, true, text, true).output);
+        assert!(
+            failed.starts_with(&ended) || ended.starts_with(&failed),
+            "{sink:?}: {failed:?}, {ended:?}"
+        );
+    }
+}
+
 /// The promise a host call returns is public. Its value is not.
 #[test]
 fn a_secret_read_through_a_promise_keeps_its_label() {

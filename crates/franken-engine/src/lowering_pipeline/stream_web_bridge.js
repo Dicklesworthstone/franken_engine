@@ -429,19 +429,19 @@
         if (body.readable) {
           const direct = body.readable instanceof R;
           originalRead = body.readable;
-          readable = direct && originalRead instanceof R ? originalRead : fromValue(originalRead, depth + 1);
+          readable = direct && originalRead instanceof R ? originalRead : fromValue(originalRead, depth + 1, 1);
         }
         if (body.writable) {
           const direct = body.writable instanceof W;
           originalWrite = body.writable;
-          writable = direct && originalWrite instanceof W ? originalWrite : fromValue(originalWrite, depth + 1);
+          writable = direct && originalWrite instanceof W ? originalWrite : fromValue(originalWrite, depth + 1, 2);
         }
       } else {
         // Web and mixed endpoints are selected once before acquiring locks.
         readable = originalRead;
         writable = originalWrite;
-        if (readable != null && !nodeStage(readable)) readable = fromValue(readable, depth + 1);
-        if (writable != null && !nodeStage(writable)) writable = fromValue(writable, depth + 1);
+        if (readable != null && !nodeStage(readable)) readable = fromValue(readable, depth + 1, 1);
+        if (writable != null && !nodeStage(writable)) writable = fromValue(writable, depth + 1, 2);
       }
       const pair = create(null); pair.readable = readable; pair.writable = writable;
       return apply(genericDuplexFrom, D, [pair]);
@@ -460,7 +460,7 @@
       throw error;
     }
   }
-  function fromValue(body, depth) {
+  function fromValue(body, depth, pairSide) {
     if (depth > 32) {
       const error = new Type('Duplex source nesting exceeds its limit');
       error.code = 'ERR_INVALID_ARG_VALUE'; throw error;
@@ -516,6 +516,10 @@
     // demand, exclusive ownership and asynchronous cancellation/finalization.
     // Do not classify a Web readable as an object-mode generic iterable.
     const endpoint = kind === 1 ? readableFromWeb(body) : writableFromWeb(body);
+    // A matching pair slot already has a Duplex owner. Give it the adapter
+    // directly so writes, EOF and teardown do not cross a second Duplex.
+    // Standalone conversion still needs a Duplex with its other half disabled.
+    if (kind === pairSide) return endpoint;
     try { return apply(genericDuplexFrom, D, [endpoint]); }
     catch (error) {
       // Only the conversion-created intermediate is ours on setup failure.

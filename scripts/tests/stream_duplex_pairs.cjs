@@ -22,7 +22,7 @@ function bytes(web, chunks) { return new web.ReadableStream({start(c){for(const 
 function compare(name, action) {
   test(name, {timeout:5000}, async()=>{
     await bounded(action(reference, referenceWeb, 'node'));
-    const c=load(); await bounded(action(c.stream, c.web, 'candidate'));
+    const c=load(); await bounded(action(c.stream, c.web, 'candidate', c));
   });
 }
 function candidate(name, action) {
@@ -38,6 +38,87 @@ compare('Node readable and Web writable retain independent data and modes', asyn
   assert.equal(pair.readableObjectMode,true);assert.equal(pair.writableObjectMode,false);
   assert.deepEqual(await collect(pair),['source']);await completed;
   assert.deepEqual(written,['sink']);assert.equal(closed,1);
+});
+candidate('mixed protocol delivers the last reply through one pair owner', async(io,web,lane)=>{
+  const readable=new io.Readable({read(){}});
+  const events=[];
+  const writable=new web.WritableStream({
+    write(chunk){events.push('write');readable.push(Buffer.from(chunk.toString().toUpperCase()));},
+    close(){events.push('close');readable.push(null);}
+  });
+  const pair=io.Duplex.from({readable,writable}),out=[];
+  await io.promises.pipeline(io.Readable.from(['hello ','café']),pair,sink(io,out));
+  assert.equal(Buffer.concat(out).toString(),'HELLO CAFÉ');
+  assert.deepEqual(events,['write','write','close']);
+  assert.equal(lane.conversions(),1,'only the pair needs a generic Duplex');
+});
+compare('paired Web adapters share a Duplex and await the writer close', async(io,web,role,lane)=>{
+  const readable=bytes(web,['input']),events=[];
+  const writable=new web.WritableStream({
+    write(chunk){events.push(chunk.toString());},
+    async close(){await tick();events.push('closed');}
+  });
+  const pair=io.Duplex.from({readable,writable});
+  const completed=finish(io,pair);
+  pair.end('output');
+  const [chunks]=await Promise.all([collect(pair),completed.then(()=>events.push('finished'))]);
+  assert.equal(Buffer.concat(chunks).toString(),'input');
+  assert.deepEqual(events,['output','closed','finished']);
+  if(role==='candidate') assert.equal(lane.conversions(),1);
+});
+candidate('a duplicate pair completion cannot release the next write', async(io)=>{
+  const writes=[],callbacks=[];
+  let release,duplicate;
+  const writable=new io.Writable({write(chunk,encoding,done){
+    writes.push(chunk.toString());
+    if(writes.length===1) done();
+    else release=done;
+  }});
+  const write=writable.write;
+  writable.write=function(chunk,encoding,done){
+    if(!duplicate) duplicate=done;
+    return write.call(this,chunk,encoding,done);
+  };
+  const pair=io.Duplex.from({writable}),completed=finish(io,pair);
+  pair.write('first',()=>callbacks.push('first'));
+  pair.write('second',()=>callbacks.push('second'));
+  pair.end();
+  await tick();
+  assert.deepEqual(writes,['first','second']);
+  duplicate(Error('stale'));
+  await tick();
+  assert.deepEqual(callbacks,['first']);
+  release();
+  await completed;
+  assert.deepEqual(callbacks,['first','second']);
+});
+// Node and Bun can report success when the close rejects after iterator
+// teardown. Keep the actual writer error visible to the pair's owner here.
+candidate('an in-flight writer close can fail after the paired reader reaches EOF', async(io,web)=>{
+  const reason=Error('close failed');
+  let rejectClose;
+  const pending=new Promise((resolve,reject)=>{rejectClose=reject;});
+  const writable=new web.WritableStream({close(){return pending;}});
+  const pair=io.Duplex.from({readable:bytes(web,['input']),writable});
+  const completed=finish(io,pair).then(()=>null,e=>e);
+  pair.end();
+  assert.equal(Buffer.concat(await collect(pair)).toString(),'input');
+  rejectClose(reason);
+  assert.equal(await completed,reason);
+});
+candidate('explicit failure during finalization cancels both unfinished endpoints',async(io)=>{
+  let started;
+  const pending=new Promise(resolve=>{started=resolve;});
+  const readable=new io.Readable({read(){}});
+  const writable=sink(io,[],{final(){started();}});
+  const pair=io.Duplex.from({readable,writable}),reason=Error('cancel');
+  const completed=finish(io,pair).then(()=>null,e=>e);
+  pair.end();
+  await pending;
+  pair.destroy(reason);
+  assert.equal(await completed,reason);
+  assert.equal(readable.destroyed,true);
+  assert.equal(writable.destroyed,true);
 });
 compare('Web readable and Node writable preserve exact byte windows', async(io,web)=>{
   const storage=Buffer.from('xCAFÉy'), view=storage.subarray(1,storage.length-1),out=[];

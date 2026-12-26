@@ -656,6 +656,87 @@ async function checkWriteCompletions(filename) {
   assert.equal(pending, 0);
 }
 
+async function byteRelayTrace(io) {
+  const events = [];
+  const window = Buffer.from('xcaféy').subarray(1, -1);
+  const empty = Buffer.alloc(0);
+  const input = new io.Readable({ highWaterMark: window.length, read() {} });
+  events.push(input.push(empty), input.readableLength);
+  events.push(input.push(window), input.readableLength);
+  assert.equal(input.read(), window);
+  input.setEncoding('utf8');
+  input.push(window.subarray(0, -1));
+  events.push(input.read());
+  input.push(window.subarray(-1));
+  input.push(null);
+  events.push(input.read(), input.read());
+  const output = new io.Writable({
+    highWaterMark: window.length,
+    write(chunk, encoding, done) {
+      events.push([String(chunk), chunk === window, encoding, this.writableLength]);
+      done();
+    },
+  });
+  output.cork();
+  for (const [i, chunk] of [empty, window, new Uint8Array([33])].entries()) {
+    events.push(output.write(chunk, i === 1 ? 'buffer' : undefined,
+      error => events.push(['write', i, error?.code])));
+  }
+  events.push(output.writableLength);
+  output.uncork();
+  assert.throws(() => output.write(window, 'bogus'), { code: 'ERR_UNKNOWN_ENCODING' });
+  output.end(window, () => events.push('end'));
+  await tick();
+  return events;
+}
+
+async function nestedFinalization(stream, depth) {
+  const chain = [];
+  const events = [];
+  const frames = [];
+  for (let i = 0; i < depth; i++) {
+    const sink = new stream.Writable({
+      write(chunk, encoding, done) { done(); },
+      final(done) {
+        events.push('final ' + i);
+        frames.push(new Error().stack.split('\n').length - 1);
+        if (i) chain[i - 1].end(() => events.push('callback ' + (i - 1)));
+        events.push('return ' + i);
+        done();
+      },
+    });
+    for (const name of ['prefinish', 'finish', 'close']) {
+      sink.on(name, () => events.push(name + ' ' + i));
+    }
+    chain.push(sink);
+  }
+  const previous = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = 100;
+    chain[depth - 1].end(() => events.push('callback ' + (depth - 1)));
+    events.push('end returned');
+  } finally {
+    Error.stackTraceLimit = previous;
+  }
+  await tick();
+  return { events, frames };
+}
+
+async function checkNestedFinalization(stream) {
+  const depth = 8;
+  const expected = await nestedFinalization(nativeStream, depth);
+  const { events, frames } = await nestedFinalization(stream, depth);
+  assert.deepEqual(events, expected.events, 'nested synchronous finalization and deferred finish');
+  assert.equal(frames.length, depth);
+  assert(frames.at(-1) < 100, 'truncated finalization stack');
+  // Measure only the extra frames between successive _final hooks. A chain
+  // of eight must leave room for its caller under the strict 32-frame cap.
+  for (let i = 1; i < depth; i++) {
+    const growth = frames[i] - frames[i - 1];
+    assert(growth > 0 && growth <= 3, `nested end() added ${growth} frames`);
+  }
+}
+
 async function checkWritable(stream) {
   const result = {};
   for (const objectMode of [true, false]) {
@@ -719,6 +800,8 @@ async function sourceTests(filename) {
   }
   await tick();
   const writable = await checkWritable(stream);
+  assert.deepEqual(await byteRelayTrace(stream), await byteRelayTrace(nativeStream));
+  await checkNestedFinalization(stream);
   await checkWriteCompletions(filename);
   return { queue, readableModes: modes, fixtureOutputs, writable, bufferLimits };
 }

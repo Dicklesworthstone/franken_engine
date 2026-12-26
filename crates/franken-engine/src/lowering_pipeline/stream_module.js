@@ -753,7 +753,12 @@
   Readable.prototype._destroy = function (error, callback) { callback(error); };
   Readable.prototype.push = function (chunk, encoding) {
     const state = this._readableState;
-    if (state.objectMode && chunk !== null && !state.ended && !state.destroyed && !state.errored && !state.decoder) {
+    if (chunk === null) {
+      state.reading = false;
+      onEofChunk(this, state);
+      return false;
+    }
+    if (state.objectMode && !state.ended && !state.destroyed && !state.errored && !state.decoder) {
       state.reading = false;
       if (state.flowing && state.length === 0 && !state.sync && this.listenerCount('data') > 0) {
         if (state.multiAwaitDrain) {
@@ -778,6 +783,16 @@
         state.readingMore = true;
         __franken_stream_next_tick(maybeReadMoreNT, this, state);
       }
+      return !state.ended && (state.length < state.highWaterMark || state.length === 0);
+    }
+    // Buffers already have their final representation. Avoid another frame
+    // when an adapter pushes synchronously into a flowing byte stream.
+    if (state.flowing && !state.objectMode && !state.decoder && !state.ended && !state.destroyed && !state.errored
+        && streamIsView(chunk) && streamIsBuffer(chunk)) {
+      const hasData = chunk.length > 0;
+      state.reading = false;
+      if (hasData) addChunk(this, state, chunk, false);
+      else maybeReadMore(this, state);
       return !state.ended && (state.length < state.highWaterMark || state.length === 0);
     }
     return readableAddChunk(this, chunk, encoding, false);
@@ -1796,7 +1811,25 @@
       return error;
     }
     state.pendingcb++;
-    return writeOrBuffer(stream, state, chunk, encoding, callback);
+    // Start the write in this frame. Each adapter can synchronously relay
+    // the chunk into another writable before the first _write returns.
+    const length = state.objectMode ? 1 : chunk.length;
+    state.length += length;
+    if (state.writing || state.bufferProcessing || state.corked || state.errored || !state.constructed) {
+      state.buffered.push({ chunk: chunk, encoding: encoding, callback: callback });
+      if (state.allBuffers && encoding !== 'buffer') state.allBuffers = false;
+      if (state.allNoop && callback !== nop) state.allNoop = false;
+    } else {
+      state.writelen = length;
+      state.writecb = callback;
+      state.writing = true;
+      state.sync = true;
+      stream._write(chunk, encoding, state.onwrite);
+      state.sync = false;
+    }
+    const ret = state.length === 0 || state.length < state.highWaterMark;
+    if (!ret) state.needDrain = true;
+    return ret && !state.errored && !state.destroyed;
   }
   Writable.prototype.write = function (chunk, encoding, callback) {
     const state = this._writableState;
@@ -1842,25 +1875,6 @@
     this._writableState.defaultEncoding = encoding;
     return this;
   };
-  function writeOrBuffer(stream, state, chunk, encoding, callback) {
-    const length = state.objectMode ? 1 : chunk.length;
-    state.length += length;
-    if (state.writing || state.bufferProcessing || state.corked || state.errored || !state.constructed) {
-      state.buffered.push({ chunk: chunk, encoding: encoding, callback: callback });
-      if (state.allBuffers && encoding !== 'buffer') state.allBuffers = false;
-      if (state.allNoop && callback !== nop) state.allNoop = false;
-    } else {
-      state.writelen = length;
-      state.writecb = callback;
-      state.writing = true;
-      state.sync = true;
-      stream._write(chunk, encoding, state.onwrite);
-      state.sync = false;
-    }
-    const ret = state.length === 0 || state.length < state.highWaterMark;
-    if (!ret) state.needDrain = true;
-    return ret && !state.errored && !state.destroyed;
-  }
   function doWrite(stream, state, writev, length, chunk, encoding, callback) {
     state.writelen = length;
     state.writecb = callback;
@@ -2036,9 +2050,9 @@
       && !state.errored && state.buffered.length === 0 && !state.finished && !state.writing
       && !state.errorEmitted && !state.closeEmitted;
   }
-  function callFinal(stream, state) {
+  function makeFinalCallback(stream, state) {
     let called = false;
-    function onFinish(error) {
+    return function onFinish(error) {
       if (called) {
         errorOrDestroy(stream, error != null ? error : errors.multipleCallback());
         return;
@@ -2055,26 +2069,7 @@
         state.pendingcb++;
         __franken_stream_next_tick(finish, stream, state);
       }
-    }
-    state.sync = true;
-    state.pendingcb++;
-    try {
-      stream._final(onFinish);
-    } catch (error) {
-      onFinish(error);
-    }
-    state.sync = false;
-  }
-  function prefinish(stream, state) {
-    if (!state.prefinished && !state.finalCalled) {
-      if (typeof stream._final === 'function' && !state.destroyed) {
-        state.finalCalled = true;
-        callFinal(stream, state);
-      } else {
-        state.prefinished = true;
-        stream.emit('prefinish');
-      }
-    }
+    };
   }
   function finishMaybeNT(stream, state) {
     if (needFinish(state)) finish(stream, state);
@@ -2082,7 +2077,25 @@
   }
   function finishMaybe(stream, state, sync) {
     if (needFinish(state)) {
-      prefinish(stream, state);
+      // Composed streams can end another writable synchronously in _final.
+      // Call it directly so helper frames don't accumulate down the chain.
+      if (!state.prefinished && !state.finalCalled) {
+        if (typeof stream._final === 'function' && !state.destroyed) {
+          state.finalCalled = true;
+          const onFinish = makeFinalCallback(stream, state);
+          state.sync = true;
+          state.pendingcb++;
+          try {
+            stream._final(onFinish);
+          } catch (error) {
+            onFinish(error);
+          }
+          state.sync = false;
+        } else {
+          state.prefinished = true;
+          stream.emit('prefinish');
+        }
+      }
       if (state.pendingcb === 0 && needFinish(state)) {
         state.pendingcb++;
         if (sync) __franken_stream_next_tick(finishMaybeNT, stream, state);

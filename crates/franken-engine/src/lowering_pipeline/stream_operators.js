@@ -551,10 +551,6 @@
       return value != null && typeof value.write === 'function' && typeof value.on === 'function' &&
         typeof value.destroy === 'function' && typeof value.removeListener === 'function';
     }
-    function onceCallback(callback) {
-      let called = false;
-      return function (error) { if (!called) { called = true; callback(error); } };
-    }
     function destroyed() { return failure('ERR_STREAM_DESTROYED', 'Cannot operate on a destroyed duplex'); }
     function cancelledPair() {
       const error = new Error('The operation was aborted');
@@ -577,10 +573,6 @@
       let finalCallback;
       let cleanRead;
       let cleanWrite;
-      function finishWrite(error) {
-        const pending = writeCallback; writeCallback = undefined;
-        if (pending) pending(error);
-      }
       function finishFinal(error) {
         const pending = finalCallback; finalCallback = undefined;
         if (pending) pending(error);
@@ -610,7 +602,7 @@
       function onWriteDone(error) {
         writeDone = true;
         if (error) failed(error);
-        else finishFinal();
+        finishFinal(error);
         destroyedEndpoint();
       }
       function drain() {
@@ -634,20 +626,21 @@
         readableHighWaterMark: fromIterable ? readable.readableHighWaterMark : undefined,
         read() { wanted = true; drain(); },
         write(chunk, encoding, callback) {
-          const pending = onceCallback(callback);
-          if (tearingDown || writeDone) { pending(destroyed()); return; }
+          if (tearingDown || writeDone) { callback(destroyed()); return; }
+          // A completion can synchronously start another write. A duplicate
+          // callback or a late throw must never settle its successor.
+          function pending(error) {
+            if (writeCallback !== pending) return;
+            writeCallback = undefined;
+            callback(error);
+          }
           writeCallback = pending;
-          try {
-            writable.write(chunk, encoding, function (error) {
-              if (writeCallback === pending) writeCallback = undefined;
-              pending(error);
-            });
-          } catch (error) { finishWrite(error); }
+          try { writable.write(chunk, encoding, pending); }
+          catch (error) { pending(error); }
         },
         final(callback) {
-          const pending = onceCallback(callback);
-          if (tearingDown) { pending(teardownError || destroyed()); return; }
-          finalCallback = pending;
+          if (tearingDown) { callback(teardownError || destroyed()); return; }
+          finalCallback = callback;
           try {
             writable.end();
             if (writeDone) finishFinal();
@@ -655,9 +648,14 @@
         },
         destroy(error, callback) {
           tearingDown = true; wanted = false;
-          teardownError = teardownError || error || ((!readDone || !writeDone) ? cancelledPair() : undefined);
           destroyCallback = callback;
-          finishWrite(teardownError || destroyed());
+          // A for-await reader destroys the pair at natural EOF. If _final
+          // already owns the writer close, let onWriteDone settle it and
+          // report its result before completing destruction.
+          if (!error && !teardownError && readDone && duplex.readableEnded &&
+              finalCallback && !writeDone) return;
+          teardownError = teardownError || error || ((!readDone || !writeDone) ? cancelledPair() : undefined);
+          if (writeCallback) writeCallback(teardownError || destroyed());
           finishFinal(teardownError || destroyed());
           // EOS owns error/close observation until both admitted endpoints
           // complete, including asynchronous destruction and pending writes.

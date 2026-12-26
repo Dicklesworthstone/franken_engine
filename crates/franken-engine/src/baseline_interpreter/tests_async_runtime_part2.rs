@@ -11872,6 +11872,49 @@ fn flat_map_preserves_labels_stored_in_callback_returned_arrays_bd_9vouw_110() {
 }
 
 #[test]
+fn a_labeled_array_result_changes_only_its_own_label_entry() {
+    // Each write copied and measured the labels of all elements before it:
+    // 20,000 results took 4 s in a release build. This test would take minutes.
+    const ELEMENTS: i64 = 20_000;
+    let mut core = test_interpreter();
+    core.config.max_total_memory_bytes = 1 << 30;
+    let array = core.alloc_array_from_values(&[]).expect("result array");
+    let mut write = |index: i64, value: i64, label: &Label| {
+        core.create_labeled_data_property_or_throw(
+            array,
+            index.to_string(),
+            Value::Int(value),
+            label,
+        )
+        .expect("result element");
+    };
+    for index in 0..ELEMENTS {
+        write(index, index, &Label::Secret);
+    }
+    // Replace one label, clear one, and clear one that is already public.
+    write(7, 70, &Label::Internal);
+    write(8, 80, &Label::Public);
+    write(8, 81, &Label::Public);
+    for (index, value, label) in [
+        (0, 0, Label::Secret),
+        (7, 70, Label::Internal),
+        (8, 81, Label::Public),
+        (ELEMENTS - 1, ELEMENTS - 1, Label::Secret),
+    ] {
+        let key = index.to_string();
+        assert_eq!(
+            core.heap[array.0 as usize].properties.get_value(&key),
+            Some(Value::Int(value))
+        );
+        assert_eq!(core.own_property_label(array, &key), label, "{key}");
+    }
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn labeled_array_result_write_restores_prior_label_on_refusal_bd_9vouw_110() {
     let mut core = test_interpreter();
     let array = core

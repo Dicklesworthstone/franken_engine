@@ -10905,6 +10905,48 @@ impl InterpreterCore {
         if label == &Label::Public && object.property_labels_is_empty() {
             return self.create_data_property_or_throw(object_id, key, value);
         }
+        // Far from the memory limit only this one entry changes. Copying and
+        // measuring the whole map made each result of a labeled `map` cost as
+        // much as all results before it.
+        let exact = object
+            .property_labels()
+            .is_some_and(|map| map.exact_len() != map.len());
+        let added = if label == &Label::Public {
+            0
+        } else {
+            Self::estimate_ordered_label_entry_bytes(&key, label, exact)
+        };
+        let bound = self
+            .estimated_memory_bytes
+            .saturating_mul(2)
+            .saturating_add(added);
+        if !self.memory_request_exceeds_budget(bound, self.config.max_total_memory_bytes) {
+            // Reserve the entry first: after the value is written, nothing
+            // that can fail is left.
+            self.apply_memory_component_delta(0, added)?;
+            if let Err(error) = self.create_data_property_or_throw(object_id, key.clone(), value) {
+                self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(added);
+                return Err(error);
+            }
+            let released = self.heap[heap_index]
+                .property_labels()
+                .and_then(|map| map.get(&key))
+                .map(|old| Self::estimate_ordered_label_entry_bytes(&key, old, exact));
+            if released.is_some() || label != &Label::Public {
+                self.mutate_heap(|heap| {
+                    let labels = heap[heap_index].property_labels_mut();
+                    if label == &Label::Public {
+                        labels.remove(&key);
+                    } else {
+                        labels.insert(key, label.clone());
+                    }
+                });
+            }
+            self.estimated_memory_bytes = self
+                .estimated_memory_bytes
+                .saturating_sub(released.unwrap_or(0));
+            return Ok(());
+        }
         let previous_label_bytes = object
             .property_labels()
             .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes);

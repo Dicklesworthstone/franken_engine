@@ -233,7 +233,7 @@
     var end = text.length;
     while (start < end && envWhitespace(text[start])) { start++; }
     while (end > start && envWhitespace(text[end - 1])) { end--; }
-    return text.slice(start, end);
+    return start === 0 && end === text.length ? text : text.slice(start, end);
   }
   function envKeyOrder(a, b) {
     // Node returns keys in UTF-8 lexical order, i.e. scalar order for
@@ -259,6 +259,7 @@
     var entries = Object.create(null);
     var cursor = 0;
     var lineEnd = -1;
+    var equals = -1;
     var untrimmedContinuation = false;
     while (cursor < text.length) {
       var beforeIndent = cursor;
@@ -284,14 +285,15 @@
         continue;
       }
       untrimmedContinuation = false;
-      // Bound the separator search without copying the whole line's tail.
-      // Recovery from an empty key advances over the consumed separator,
-      // so neither malformed lines nor separator runs rescan old input.
-      var equals = cursor;
-      while (equals < lineEnd && text[equals] !== '=') { equals++; }
-      if (equals === lineEnd) { cursor = lineEnd + 1; continue; }
+      // Reuse a separator found beyond a malformed line. A comment or a
+      // continued value may consume it before we need the next assignment.
+      if (equals < cursor) {
+        equals = text.indexOf('=', cursor);
+        if (equals === -1) { break; }
+      }
+      if (equals >= lineEnd) { cursor = lineEnd + 1; continue; }
       var key = envTrim(text.slice(cursor, equals));
-      if (key.slice(0, 7) === 'export ') { key = envTrim(key.slice(7)); }
+      if (key.startsWith('export ')) { key = envTrim(key.slice(7)); }
       var start = equals + 1;
       cursor = lineEnd + 1;
       var value = '';
@@ -328,11 +330,21 @@
       }
       entries[key] = value;
     }
-    // Node 26 publishes own keys on a null-prototype object. In older
+    // Node 25+ publishes own keys on a null-prototype object. In older
     // profiles Set on an ordinary object invokes inherited setters, even
     // for __proto__. Publish once per distinct key after ordering it.
-    var result = nodeMajor >= 26 ? Object.create(null) : {};
-    var keys = Object.keys(entries).sort(envKeyOrder);
+    var result = nodeMajor >= 25 ? Object.create(null) : {};
+    var keys = Object.keys(entries);
+    if (keys.length > 1) {
+      // UTF-16 and scalar order agree for BMP keys. Check only distinct
+      // keys, never payloads, and let the native sorter compare prefixes.
+      var astral = /[\u{10000}-\u{10ffff}]/u;
+      var comparator;
+      for (var k = 0; k < keys.length; k++) {
+        if (astral.test(keys[k])) { comparator = envKeyOrder; break; }
+      }
+      keys.sort(comparator);
+    }
     for (var i = 0; i < keys.length; i++) {
       result[keys[i]] = entries[keys[i]];
     }

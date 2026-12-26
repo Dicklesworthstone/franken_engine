@@ -8,7 +8,8 @@ const path = require('node:path');
 const util = require('node:util');
 const vm = require('node:vm');
 const major = Number(process.versions.node.split('.')[0]);
-const prototype = major >= 26 ? null : Object.prototype;
+const ownKeysOnly = major >= 25;
+const prototype = ownKeysOnly ? null : Object.prototype;
 function record(fields) {
   return Object.assign(Object.create(prototype), fields);
 }
@@ -60,6 +61,13 @@ const examples = [
   'A=\n  # accepted-by-node22=y', '# first\n\t\n# ignored=x\nB=y',
   'A=x\n  # ignored=y\nB=z'
 ];
+examples.push(
+  'malformed\n  also bad\n# skip=x\nZ=last\nA=first',
+  'missing\n= =\tNEXT=ok\nignored\nno more separators',
+  'junk\n\n# ignored\nKEY="first\nsecond=inside"\nmalformed\nOTHER=last',
+  'A\u{10000}=one\nA\uE000=two\nA\u{10FFFF}=three\nA\uFFFF=four\nA=prefix',
+  'service=雪\nservice_id=🚀\nservice_name=mañana\nservice=last'
+);
 for (const text of examples) compare(text);
 for (const value of [undefined, null, true, false, 0, -0, 3.5, NaN, Infinity, 1n,
   Symbol('env'), {}, [], Buffer.from('A=x'), new String('A=x'), function parser() {}]) {
@@ -71,8 +79,8 @@ assert.deepStrictEqual(implementation.parseEnv('export APP = "hello # world"\nAP
   record({ APP: 'override', PORT: '3000' }));
 const untrusted = implementation.parseEnv('__proto__=not-an-object\nconstructor=ordinary-value');
 assert.equal(Object.getPrototypeOf(untrusted), prototype);
-assert.equal(Object.hasOwn(untrusted, '__proto__'), major >= 26);
-assert.deepStrictEqual(Object.getOwnPropertyDescriptor(untrusted, '__proto__'), major >= 26
+assert.equal(Object.hasOwn(untrusted, '__proto__'), ownKeysOnly);
+assert.deepStrictEqual(Object.getOwnPropertyDescriptor(untrusted, '__proto__'), ownKeysOnly
   ? { value: 'not-an-object', writable: true, enumerable: true, configurable: true }
   : undefined);
 assert.equal(untrusted.constructor, 'ordinary-value');
@@ -109,7 +117,7 @@ const nonString = { toString() { coerced = true; throw new Error('coercion must 
 compare(nonString, 'non-string is not coerced');
 assert.equal(coerced, false);
 checks += 3;
-// The same key exercises inherited Set on 22/24 and own storage on 26.
+// The same key exercises inherited Set on 22/24 and own storage on 25/26.
 function inheritedSetter(parse) {
   const values = [];
   const old = Object.getOwnPropertyDescriptor(Object.prototype, 'FRANKEN_ENV_SETTER');
@@ -126,11 +134,31 @@ function inheritedSetter(parse) {
 }
 const inherited = inheritedSetter(implementation.parseEnv);
 assert.deepStrictEqual(inherited, inheritedSetter(util.parseEnv));
-assert.deepStrictEqual(inherited.values, major >= 26 ? [] : ['two']);
-assert.equal(inherited.own, major >= 26);
+assert.deepStrictEqual(inherited.values, ownKeysOnly ? [] : ['two']);
+assert.equal(inherited.own, ownKeysOnly);
 checks++;
 compare(Array.from({ length: 20000 }, (_, i) => 'PACKAGE_' + i + '=version-' + i).reverse().join('\n'),
   'large package environment');
+// Count character dispatch rather than elapsed time. A shared ASCII prefix
+// must not be walked by the JS comparator for every pair in the sort.
+const prefix = 'APPLICATION_BACKEND_WORKER_POOL_';
+const service = Array.from({ length: 128 }, (_, i) =>
+  prefix + String((i * 37) % 128).padStart(3, '0') + '=worker-' + i).join('\n');
+const expectedService = compare(service, 'shared service prefixes');
+const codePointAt = String.prototype.codePointAt;
+let prefixReads = 0;
+let serviceResult;
+try {
+  String.prototype.codePointAt = function (at) {
+    prefixReads++;
+    return Reflect.apply(codePointAt, this, [at]);
+  };
+  serviceResult = implementation.parseEnv(service);
+} finally {
+  String.prototype.codePointAt = codePointAt;
+}
+assert.deepStrictEqual(Object.entries(serviceResult), Object.entries(expectedService));
+assert.ok(prefixReads <= service.length, 'repeated JS key comparisons: ' + prefixReads);
 // Count the logical spans passed to string searches and slices, not timing or
 // native instructions. In particular, empty-key recovery on one physical line
 // must not rescan/copy the suffix once per separator. Patching these methods is
@@ -162,5 +190,5 @@ for (const size of [1024, 8192, 65536]) {
     checks++;
   }
 }
-console.log(JSON.stringify({ suite: 'engine util.parseEnv host differential', node: process.version,
+console.log(JSON.stringify({ suite: 'engine util.parseEnv host differential', node: process.version, prefixReads,
   checks, scan_work: scanWork, native_engine_verified: false, bun_verified: false }));

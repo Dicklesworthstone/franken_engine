@@ -145,6 +145,8 @@ struct RunEnd {
     action: String,
     expected_loss_millionths: i64,
     instructions_executed: u64,
+    /// The decisions that the guard recorded. It only counts later routine
+    /// operations, and no policy decides those differently.
     guard_decisions: usize,
     host_effects: usize,
 }
@@ -312,7 +314,8 @@ impl Policy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Difference {
-    /// Position among the guard's decisions, or `None` for the final one.
+    /// Position among the recorded decisions of the guard, or `None` for the
+    /// final one.
     guard_decision: Option<usize>,
     operation: Option<String>,
     instructions_executed: u64,

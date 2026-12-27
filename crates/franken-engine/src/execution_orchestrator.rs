@@ -77,7 +77,7 @@ use crate::flow_lattice::{Clearance, DeclassificationObligation, Ir2FlowLattice,
 use crate::guardplane_adapter::{
     GuardplaneAdapter, GuardplaneDecisionRecord, GuardplaneExecutionSummary,
     GuardplaneExtensionContext, GuardplaneHookScope, GuardplaneLatencyReport, GuardplaneOperation,
-    GuardplaneSignalLatencyRecord,
+    GuardplaneSignalLatencyRecord, GuardplaneUnrecordedOperations,
 };
 use crate::hash_tiers::ContentHash;
 use crate::hostcall_effects_migration::{
@@ -191,6 +191,12 @@ const SCALE_MILLION: i64 = 1_000_000;
 const ADAPTIVE_ROUTING_DECISION_SCHEMA: &str = "franken-engine.adaptive-routing-decision.v2";
 const EVIDENCE_COMPRESSION_SKETCH_SCHEMA: &str = "franken-engine.evidence-compression-sketch.v3";
 const EVIDENCE_COMPRESSION_SKETCH_MAX_BYTES: usize = 512;
+/// How the signed record of a run names the operations that its guard allowed
+/// and only counted.
+const UNRECORDED_PROPERTY_ACCESSES: &str = "guardplane_unrecorded_property_accesses";
+const UNRECORDED_CALLS: &str = "guardplane_unrecorded_calls";
+const UNRECORDED_ALLOCATIONS: &str = "guardplane_unrecorded_allocations";
+const UNRECORDED_HOSTCALLS: &str = "guardplane_unrecorded_hostcalls";
 const LAB_EVIDENCE_CHAIN_INSTANCE_ID: &str =
     "franken-engine.execution-orchestrator.lab-chain-instance.v1";
 const RUNTIME_EVIDENCE_CHAIN_INSTANCE_DOMAIN: &str =
@@ -1701,6 +1707,25 @@ impl OrchestratorResult {
         })
     }
 
+    /// Routine operations that the guard allowed and only counted, as the
+    /// signed record of this run has them.
+    #[must_use]
+    pub fn guardplane_unrecorded_operations(&self) -> GuardplaneUnrecordedOperations {
+        let count = |key: &str| {
+            self.evidence_entries
+                .iter()
+                .find_map(|entry| entry.metadata.get(key))
+                .and_then(|count| count.parse().ok())
+                .unwrap_or(0)
+        };
+        GuardplaneUnrecordedOperations {
+            property_accesses: count(UNRECORDED_PROPERTY_ACCESSES),
+            calls: count(UNRECORDED_CALLS),
+            allocations: count(UNRECORDED_ALLOCATIONS),
+            hostcalls: count(UNRECORDED_HOSTCALLS),
+        }
+    }
+
     /// Export per-decision guardplane signal-to-action latency telemetry for
     /// `BRIDGE-09.10` / `FE-CLAIM-012` (`bd-9vouw.7`).
     #[must_use]
@@ -1728,6 +1753,7 @@ impl OrchestratorResult {
             max_signal_to_action_latency_ns,
             decision_count: self.guardplane_signal_latencies.len(),
             decisions: self.guardplane_signal_latencies.clone(),
+            unrecorded_operations: self.guardplane_unrecorded_operations(),
         }
     }
 }
@@ -2098,7 +2124,7 @@ struct GuardplaneHookReport {
     signal_latencies: Vec<GuardplaneSignalLatencyRecord>,
     hook_scope: GuardplaneHookScope,
     tripwire_stats: Option<crate::guardplane_adapter::GuardplaneTripwireStats>,
-    unrecorded: crate::guardplane_adapter::GuardplaneUnrecordedOperations,
+    unrecorded: GuardplaneUnrecordedOperations,
 }
 
 #[derive(Debug, Clone)]
@@ -2264,6 +2290,15 @@ struct RunEnding {
     outcome: &'static str,
     rationale: String,
     metadata: Vec<(&'static str, String)>,
+}
+
+fn unrecorded_counts(unrecorded: GuardplaneUnrecordedOperations) -> [(&'static str, u64); 4] {
+    [
+        (UNRECORDED_PROPERTY_ACCESSES, unrecorded.property_accesses),
+        (UNRECORDED_CALLS, unrecorded.calls),
+        (UNRECORDED_ALLOCATIONS, unrecorded.allocations),
+        (UNRECORDED_HOSTCALLS, unrecorded.hostcalls),
+    ]
 }
 
 impl RunEnding {
@@ -5215,13 +5250,24 @@ impl ExecutionOrchestrator {
 
     /// Every decision the guard recorded in the latest attempt, in order. A
     /// failed run signs only how it ended, so this is the only record of them.
-    /// Later routine operations are only counted (bd-vn1bd).
+    /// Later routine operations are only counted (bd-vn1bd), see
+    /// [`Self::last_guardplane_unrecorded_operations`].
     #[must_use]
     pub fn last_guardplane_decisions(&self) -> Vec<GuardplaneDecisionRecord> {
         self.last_guardplane
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().map(|guard| guard.decision_records()))
+            .unwrap_or_default()
+    }
+
+    /// What the guard allowed in the latest attempt without recording it.
+    #[must_use]
+    pub fn last_guardplane_unrecorded_operations(&self) -> GuardplaneUnrecordedOperations {
+        self.last_guardplane
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|guard| guard.unrecorded_operations()))
             .unwrap_or_default()
     }
 
@@ -6957,6 +7003,12 @@ impl ExecutionOrchestrator {
                 .metadata
                 .push((REPLAY_UNAVAILABLE, reason.to_string())),
         }
+        ending.metadata.extend(
+            unrecorded_counts(self.last_guardplane_unrecorded_operations())
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(key, count)| (key, count.to_string())),
+        );
         let (entries, receipt) =
             self.sign_run_ending(trace_id, decision_id, extension_id, ending)?;
         self.ledger.validate_chained_batch(&entries, &receipt)?;
@@ -8663,19 +8715,13 @@ impl ExecutionOrchestrator {
                     builder = builder.meta(key.to_string(), count.to_string());
                 }
             }
-            if let Some(unrecorded) = guardplane_report
-                .filter(|_| hook_scope == GuardplaneHookScope::InstructionsAndHostEffects)
-                .map(|report| report.unrecorded)
-            {
-                for (key, count) in [
-                    (
-                        "guardplane_unrecorded_property_accesses",
-                        unrecorded.property_accesses,
-                    ),
-                    ("guardplane_unrecorded_calls", unrecorded.calls),
-                    ("guardplane_unrecorded_allocations", unrecorded.allocations),
-                ] {
-                    builder = builder.meta(key.to_string(), count.to_string());
+            if let Some(report) = guardplane_report {
+                // Full instruction monitoring names its own kinds also at zero.
+                let monitored = hook_scope == GuardplaneHookScope::InstructionsAndHostEffects;
+                for (key, count) in unrecorded_counts(report.unrecorded) {
+                    if count > 0 || (monitored && key != UNRECORDED_HOSTCALLS) {
+                        builder = builder.meta(key.to_string(), count.to_string());
+                    }
                 }
             }
             builder = builder.meta(
@@ -12211,13 +12257,21 @@ mod tests {
         let package = simple_package();
         let orchestrator = ExecutionOrchestrator::with_defaults();
         let adapter = orchestrator.guardplane_adapter_for_package(&package);
+        // Three capabilities, because only the first 64 grants of each one are
+        // recorded.
+        let capabilities = [
+            "builtin:ClearTimeout",
+            "builtin:ClearInterval",
+            "builtin:ClearImmediate",
+        ];
         for index in 0..151 {
             let context = HookContext {
                 extension_id: package.extension_id.clone(),
                 instruction_count: index as u64 + 1,
                 current_ip: index,
             };
-            let _ = adapter.pre_hostcall(&context, "builtin:ClearTimeout", index != 150);
+            let capability = capabilities[index % capabilities.len()];
+            let _ = adapter.pre_hostcall(&context, capability, index != 150);
         }
         let decisions = adapter.decision_records();
         assert_eq!(decisions.len(), 151);

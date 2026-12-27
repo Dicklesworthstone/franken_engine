@@ -149,6 +149,111 @@ fn default_and_false_flags_keep_live_signed_host_observations_in_both_lanes() {
 }
 
 #[test]
+fn a_run_signs_the_first_grants_of_a_capability_and_counts_the_rest_bd_9vouw_536() {
+    let source = "for (let i = 0; i < 200; i++) { console.log('line ' + i); } \
+         for (let i = 0; i < 3; i++) { console.error('last ' + i); }";
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let mut orchestrator = ExecutionOrchestrator::new_lab(OrchestratorConfig {
+            force_lane: Some(lane),
+            ..OrchestratorConfig::default()
+        });
+        let trusted_identity = orchestrator.evidence_verification_identity();
+        let result = orchestrator
+            .execute(&package(source, &[]))
+            .expect("printing is an ordinary authorized effect");
+        assert_eq!(result.console_output.len(), 203);
+        assert_eq!(result.console_output[202].message, "last 2");
+        let signed = |capability: &str| {
+            let of_capability = |entry: &&_| {
+                let entry: &frankenengine_engine::evidence_ledger::EvidenceEntry = entry;
+                let recorded = entry.metadata.get("guardplane_hostcall_capability");
+                recorded.is_some_and(|recorded| recorded == capability)
+            };
+            result.evidence_entries.iter().filter(of_capability).count()
+        };
+        // What came first of its kind is on record after any number of others.
+        assert_eq!(signed("console:log"), 64, "{lane:?}");
+        assert_eq!(signed("console:error"), 3, "{lane:?}");
+        let run = &result.evidence_entries[0].metadata;
+        assert_eq!(run["guardplane_unrecorded_hostcalls"], "136", "{lane:?}");
+        // The signed record of the run names the witness, and that has all.
+        assert_eq!(
+            run["ir4_witness_hash"],
+            result.ir4_witness.content_hash().to_hex()
+        );
+        let listed = |capability: &str| {
+            let calls = result.ir4_witness.hostcall_decisions.iter();
+            calls
+                .filter(|call| call.capability.0 == capability && call.allowed)
+                .count()
+        };
+        assert_eq!(listed("console:log"), 200, "{lane:?}");
+        assert_eq!(listed("console:error"), 3, "{lane:?}");
+        result
+            .evidence_chain_receipt
+            .verify_exact_batch(
+                &result.evidence_entries,
+                &trusted_identity,
+                orchestrator.evidence_ledger_id(),
+                &result.trace_id,
+                0,
+                None,
+            )
+            .expect("the shorter chain is authenticated as a whole");
+    }
+}
+
+/// The decisions that a run lists are not all of them. What it does not list
+/// has to be counted wherever a reader could take the list for complete.
+#[test]
+fn grants_that_are_only_counted_are_named_next_to_the_decisions_bd_9vouw_536() {
+    let print = "for (let i = 0; i < 200; i++) { console.log(i); }";
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let orchestrator = || {
+            ExecutionOrchestrator::new_lab(OrchestratorConfig {
+                force_lane: Some(lane),
+                ..OrchestratorConfig::default()
+            })
+        };
+        let result = orchestrator()
+            .execute(&package(print, &[]))
+            .expect("printing is an ordinary authorized effect");
+        let report = result.export_guardplane_latency_report("default-policy");
+        assert_eq!(report.decision_count, 64, "{lane:?}");
+        assert_eq!(report.unrecorded_operations.hostcalls, 136, "{lane:?}");
+        let listed = serde_json::to_value(&report).expect("the report is plain data");
+        assert_eq!(listed["unrecorded_operations"]["hostcalls"], 136);
+
+        // A failed run signs one record and lists no decision.
+        let mut failing = orchestrator();
+        let error = failing
+            .execute(&package(&format!("{print} throw new Error('end');"), &[]))
+            .expect_err("the program throws");
+        let chain = error
+            .post_cell_failure()
+            .and_then(|failure| failure.committed_evidence_chain.as_ref())
+            .expect("a failed run leaves its record");
+        assert_eq!(chain.entries.len(), 1, "{lane:?}");
+        assert_eq!(
+            chain.entries[0].metadata["guardplane_unrecorded_hostcalls"], "136",
+            "{lane:?}"
+        );
+        assert_eq!(failing.last_guardplane_decisions().len(), 64, "{lane:?}");
+        let unrecorded = failing.last_guardplane_unrecorded_operations();
+        assert_eq!(unrecorded.hostcalls, 136, "{lane:?}");
+
+        // Few grants are all listed, and then no count says zero.
+        let result = orchestrator()
+            .execute(&package("console.log('one');", &[]))
+            .expect("printing is an ordinary authorized effect");
+        let report = result.export_guardplane_latency_report("default-policy");
+        assert_eq!(report.decision_count, 1, "{lane:?}");
+        let listed = serde_json::to_value(&report).expect("the report is plain data");
+        assert!(listed.get("unrecorded_operations").is_none(), "{lane:?}");
+    }
+}
+
+#[test]
 fn default_monitoring_preserves_symbol_utf16_and_ordinary_instruction_semantics() {
     let source = r#"
         const key = Symbol.iterator;
@@ -1482,6 +1587,68 @@ fn benign_corpus_reports_zero_false_positives_in_structured_log() {
         "benign corpus must incur zero false-positive containment actions"
     );
     assert_eq!(rate_millionths, 0);
+}
+
+/// Grants that the guard only counted have no entry of their own, so strict
+/// replay has to compare the count.
+#[test]
+fn cli_strict_replay_compares_the_count_of_unrecorded_grants_bd_9vouw_536() {
+    let dir = guardplane_artifact_dir("cli_replay_counts");
+    let frankenctl = |arguments: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(arguments)
+            .output()
+            .expect("frankenctl starts")
+    };
+    let source = dir.join("prints.js");
+    let report = dir.join("prints.run.json");
+    std::fs::write(&source, "for (let i = 0; i < 100; i++) console.log(i);\n")
+        .expect("write the program");
+    let run = frankenctl(&[
+        "run",
+        "--input",
+        source.to_str().unwrap(),
+        "--extension-id",
+        "counted-grants",
+        "--goal",
+        "script",
+        "--out",
+        report.to_str().unwrap(),
+    ]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).expect("read the report"))
+            .expect("the report is JSON");
+    let count = document["evidence_chain_artifact"]["entries"][0]["metadata"]
+        ["guardplane_unrecorded_hostcalls"]
+        .take();
+    assert_eq!(count, "36");
+    for (claimed, reproduced) in [("36", true), ("35", false)] {
+        document["evidence_chain_artifact"]["entries"][0]["metadata"]["guardplane_unrecorded_hostcalls"] =
+            claimed.into();
+        let trace = dir.join(format!("claims_{claimed}.run.json"));
+        std::fs::write(&trace, serde_json::to_vec(&document).unwrap()).expect("write the claim");
+        let replay = frankenctl(&[
+            "replay",
+            "run",
+            "--trace",
+            trace.to_str().unwrap(),
+            "--mode",
+            "strict",
+        ]);
+        let output = [replay.stdout, replay.stderr].concat();
+        let output = String::from_utf8_lossy(&output);
+        assert_eq!(replay.status.success(), reproduced, "{claimed}: {output}");
+        assert_eq!(
+            output.contains("re-execution counted"),
+            !reproduced,
+            "{claimed}: {output}"
+        );
+    }
 }
 
 #[test]

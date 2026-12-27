@@ -396,9 +396,18 @@ console.log(qs.stringify(o),seen.join('/'));
     def test_next_tick_burst_authenticates_the_last_window_and_replays_in_order(self):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-        # Cross the 512-row verification window. The last callback is queued
-        # during drain and has to run before the promise reaction.
+        # Cross the 512-row verification window. The guard signs the first 64
+        # grants of each capability, so eight other kinds of host calls fill
+        # that window. The last callback is queued during drain and has to run
+        # before the promise reaction.
         source = """
+for (let i = 0; i < 64; i++) {
+    clearTimeout(setTimeout(step, 1));
+    clearInterval(setInterval(step, 1));
+    clearImmediate(setImmediate(step));
+    console.info(i);
+    console.warn(i);
+}
 let count = 0, sum = 0;
 function step(i, label) {
     if (i !== count || label !== 'job') throw Error('order');
@@ -417,7 +426,11 @@ Promise.resolve().then(() => console.log(count, sum));
         self.assertEqual(stdout.encode(), raw + b"\n")
         original = json.loads(raw)
         self.assertEqual(raw, json.dumps(original, ensure_ascii=False, indent=2).encode())
-        self.check_output(original, f"514 {sum(range(514))}")
+        self.assertEqual(original["containment_action"], "allow")
+        self.assertEqual(original["dropped_console_entries"], 0)
+        self.assertEqual([(line["level"], line["message"]) for line in original["console_output"]],
+                         [(level, str(i)) for i in range(64) for level in ("Info", "Warn")]
+                         + [("Log", f"514 {sum(range(514))}")])
         artifact = original["evidence_chain_artifact"]
         rows = artifact["entries"]
         links = artifact["receipt"]["links"]
@@ -426,8 +439,21 @@ Promise.resolve().then(() => console.log(count, sum));
         self.assertEqual([link["entry_id"] for link in links], [row["entry_id"] for row in rows])
         ticks = [row for row in rows
                  if row["metadata"].get("guardplane_hostcall_capability") == "builtin:ProcessNextTick"]
-        self.assertEqual(len(ticks), 514)
-        self.assertEqual(len({row["entry_id"] for row in ticks}), 514)
+        self.assertEqual(len(ticks), 64)
+        self.assertEqual(len({row["entry_id"] for row in rows}), len(rows))
+        self.assertGreater(rows.index(ticks[-1]), 512)
+        first = next(row for row in rows
+                     if row["metadata"].get("guardplane_hostcall_capability") == "builtin:SetTimeout")
+        self.assertLess(rows.index(first), 512)
+        # The signed run record counts the other grants, and the witness that
+        # it names by hash lists every one of them.
+        terminal = rows[0]["metadata"]
+        self.assertEqual(terminal["guardplane_unrecorded_hostcalls"], str(514 - 64))
+        self.assertEqual(terminal["ir4_witness_hash"], original["ir4_witness_hash"])
+        granted = [call for call in original["ir4_witness"]["hostcall_decisions"]
+                   if call["capability"] == "builtin:ProcessNextTick"]
+        self.assertEqual([call["allowed"] for call in granted], [True] * 514)
+        self.assertEqual(len({call["seq"] for call in granted}), 514)
         # Independently reproduce the detached receipt bytes, including how
         # the compact receipt JSON itself becomes an array of decimal bytes.
         # Signing and replaying with the same broken encoder could agree.
@@ -467,7 +493,8 @@ Promise.resolve().then(() => console.log(count, sum));
         self.assertEqual(result["divergence_count"], 0)
         # A real signature on the wrong row must be rejected even when the
         # contents, chain order, signed links and pinned signer are intact.
-        ticks[-1]["signed_envelope"]["signature"] = ticks[0]["signed_envelope"]["signature"]
+        # The two rows are verified in different windows.
+        ticks[-1]["signed_envelope"]["signature"] = first["signed_envelope"]["signature"]
         self.write("wrong-signature.json", original)
         self.invoke(*replay, "wrong-signature.json", "--out", "rejected.json",
                     status=2, error="run evidence authentication failed before re-execution")

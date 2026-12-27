@@ -46,9 +46,9 @@ const SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS: i64 = 500_000;
 /// code generation and witness denials never depend on this sampling budget.
 const TRIPWIRE_SAMPLE_INTERVAL: u64 = 1_024;
 const TRIPWIRE_NEUTRAL_SAMPLES_PER_KIND: u64 = 64;
-/// How many routine operations of one kind full instruction monitoring records
-/// one by one. The later ones are counted, and judged only if the answer can
-/// be another one than before (bd-vn1bd).
+/// How many routine operations of one kind are recorded one by one. The later
+/// ones are counted, and judged only if the answer can be another one than
+/// before (bd-vn1bd). Each capability is a kind of host call.
 const RECORDED_ROUTINE_OPERATIONS_PER_KIND: u64 = 64;
 const TRUST_LEVEL_METADATA_KEYS: &[&str] = &[
     "capability_witness.trust_level",
@@ -705,20 +705,34 @@ pub struct GuardplaneTripwireStats {
     pub observations: u64,
 }
 
-/// Routine operations that full instruction monitoring allowed but did not
-/// record one by one. Such an operation is a property access, call or
-/// allocation that is no evidence for or against the program.
+/// Routine operations that the guard allowed but did not record one by one.
+/// Such an operation is no evidence for or against the program. Property
+/// accesses, calls and allocations are routine only under full instruction
+/// monitoring. The witness of a completed run lists every host call counted
+/// here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardplaneUnrecordedOperations {
     pub property_accesses: u64,
     pub calls: u64,
     pub allocations: u64,
+    #[serde(default)]
+    pub hostcalls: u64,
+}
+
+impl GuardplaneUnrecordedOperations {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Routine operations so far, by what was done with them.
 #[derive(Debug, Default)]
 struct RoutineOperations {
     recorded: GuardplaneUnrecordedOperations,
+    /// By capability: the first file a program writes is on record, however
+    /// much it has printed before.
+    recorded_hostcalls: BTreeMap<String, u64>,
     unrecorded: GuardplaneUnrecordedOperations,
     /// The latest judged operation was routine. An operation without evidence
     /// changes nothing that a judgment reads, so until something else is
@@ -728,7 +742,7 @@ struct RoutineOperations {
 }
 
 impl GuardplaneUnrecordedOperations {
-    /// The counter for this kind of operation. Imports, host calls and
+    /// The counter for this kind of operation. Imports, denied host calls and
     /// prototype writes have none: each of them is recorded.
     fn counter(&mut self, operation: &GuardplaneOperation) -> Option<&mut u64> {
         match operation {
@@ -736,6 +750,7 @@ impl GuardplaneUnrecordedOperations {
             | GuardplaneOperation::SymbolPropertyAccess { .. } => Some(&mut self.property_accesses),
             GuardplaneOperation::Call { .. } => Some(&mut self.calls),
             GuardplaneOperation::Allocation { .. } => Some(&mut self.allocations),
+            GuardplaneOperation::Hostcall { allowed: true, .. } => Some(&mut self.hostcalls),
             GuardplaneOperation::Import { .. }
             | GuardplaneOperation::Hostcall { .. }
             | GuardplaneOperation::PrototypeWrite { .. } => None,
@@ -744,19 +759,21 @@ impl GuardplaneUnrecordedOperations {
 }
 
 impl RoutineOperations {
-    /// Count a routine operation, and say whether to record it. What the
-    /// engine's own modules do while they load is not the program's behavior,
-    /// so none of it takes a place in the record.
+    /// Count a routine operation, and say whether to record it.
     fn admit(&mut self, context: &HookContext, operation: &GuardplaneOperation) -> bool {
-        let Some(recorded) = self.recorded.counter(operation) else {
-            return true;
-        };
-        if !is_engine_module(context) && *recorded < RECORDED_ROUTINE_OPERATIONS_PER_KIND {
-            *recorded += 1;
-            return true;
+        if self.has_recorded(context, operation) {
+            self.count_unrecorded(operation);
+            return false;
         }
-        self.count_unrecorded(operation);
-        false
+        if let GuardplaneOperation::Hostcall { capability, .. } = operation {
+            *self
+                .recorded_hostcalls
+                .entry(capability.clone())
+                .or_default() += 1;
+        } else if let Some(recorded) = self.recorded.counter(operation) {
+            *recorded += 1;
+        }
+        true
     }
 
     fn count_unrecorded(&mut self, operation: &GuardplaneOperation) {
@@ -766,8 +783,20 @@ impl RoutineOperations {
     }
 
     /// Whether this kind of operation has its place in the record, or gets
-    /// none.
+    /// none. What the engine's own modules do while they load is not the
+    /// program's behavior, so it gets none. But they call the host for the
+    /// program.
     fn has_recorded(&mut self, context: &HookContext, operation: &GuardplaneOperation) -> bool {
+        if let GuardplaneOperation::Hostcall {
+            capability,
+            allowed: true,
+        } = operation
+        {
+            return self
+                .recorded_hostcalls
+                .get(capability)
+                .is_some_and(|recorded| *recorded >= RECORDED_ROUTINE_OPERATIONS_PER_KIND);
+        }
         self.recorded.counter(operation).is_some_and(|recorded| {
             *recorded >= RECORDED_ROUTINE_OPERATIONS_PER_KIND || is_engine_module(context)
         })
@@ -800,9 +829,17 @@ pub struct GuardplaneLatencyReport {
     pub containment_action: String,
     pub containment_instruction_index: Option<u64>,
     pub containment_signal_to_action_latency_ns: Option<u64>,
+    /// Over the decisions listed here.
     pub max_signal_to_action_latency_ns: u64,
     pub decision_count: usize,
     pub decisions: Vec<GuardplaneSignalLatencyRecord>,
+    /// Operations that the guard allowed and only counted. None of them has a
+    /// decision or a latency above.
+    #[serde(
+        default,
+        skip_serializing_if = "GuardplaneUnrecordedOperations::is_empty"
+    )]
+    pub unrecorded_operations: GuardplaneUnrecordedOperations,
 }
 
 #[derive(Debug)]
@@ -1099,7 +1136,7 @@ impl GuardplaneAdapter {
         }
     }
 
-    /// What full instruction monitoring allowed without recording it.
+    /// What the guard allowed without recording it.
     pub fn unrecorded_operations(&self) -> GuardplaneUnrecordedOperations {
         self.lock_state("unrecorded_operations").routine.unrecorded
     }
@@ -1157,7 +1194,10 @@ impl GuardplaneAdapter {
         let decision_started = std::time::Instant::now();
         let mut state = self.lock_state("evaluate_operation");
         state.operation_count = state.operation_count.saturating_add(1);
-        if state.only_counts(hook_context, &operation)
+        let may_be_routine = self.instruction_hooks_enabled()
+            || matches!(operation, GuardplaneOperation::Hostcall { .. });
+        if may_be_routine
+            && state.only_counts(hook_context, &operation)
             && (neutral_instruction || self.is_no_evidence(&state.updater, &operation))
         {
             state.routine.count_unrecorded(&operation);
@@ -1254,7 +1294,7 @@ impl GuardplaneAdapter {
         let final_action = stricter_hook_action(action, unified_action);
         let routine = operation_evidence_neutral
             && matches!(final_action, HookAction::Allow)
-            && self.instruction_hooks_enabled();
+            && may_be_routine;
         state.routine.answer_is_settled = routine;
         let recorded = !routine || state.routine.admit(hook_context, &operation);
         if recorded {
@@ -2138,6 +2178,7 @@ mod tests {
             property_accesses: 40,
             calls: 40,
             allocations: 40,
+            hostcalls: 0,
         };
         assert_eq!(adapter.unrecorded_operations(), unrecorded);
 
@@ -2183,6 +2224,98 @@ mod tests {
         assert_eq!(adapter.decision_records().last().unwrap().action, stopped);
         unrecorded.property_accesses = 40;
         assert_eq!(adapter.unrecorded_operations(), unrecorded);
+    }
+
+    #[test]
+    fn allowed_host_calls_are_recorded_up_to_a_limit_per_capability_bd_9vouw_536() {
+        let limit = RECORDED_ROUTINE_OPERATIONS_PER_KIND;
+        for new_adapter in [budgeted_adapter, agent_sandbox_adapter] {
+            let adapter = new_adapter();
+            let call = |index: u64, capability: &str, allowed: bool| {
+                adapter.pre_hostcall(&test_hook_context(index), capability, allowed)
+            };
+            let before = admission_evidence(&adapter);
+            for index in 1..=limit + 1_000 {
+                assert_eq!(call(index, "console:log", true), HookAction::Allow);
+            }
+            let after = admission_evidence(&adapter);
+            assert_eq!(after.operations, before.operations + limit + 1_000);
+            assert_eq!(after.posterior, before.posterior);
+            assert_eq!(after.log_likelihood_ratio, before.log_likelihood_ratio);
+            assert_eq!(adapter.unrecorded_operations().hostcalls, 1_000);
+            let recorded = usize::try_from(limit).unwrap();
+            assert_eq!(adapter.decision_records().len(), recorded);
+            assert_eq!(adapter.signal_latency_records().len(), recorded);
+            // The summary tells of the latest call, on record or not.
+            assert_eq!(adapter.summary().last_action, Some(HookAction::Allow));
+
+            // Another capability has its own place, also when one of the
+            // engine's modules calls the host for the program.
+            let engine_module = HookContext {
+                extension_id: "\0franken-engine/native-fs".to_string(),
+                ..test_hook_context(limit + 1_001)
+            };
+            assert_eq!(
+                adapter.pre_hostcall(&engine_module, "fs_read", true),
+                HookAction::Allow
+            );
+            assert_eq!(adapter.decision_records().len(), recorded + 1);
+
+            // A refused call is evidence, however often the same capability
+            // was granted, and each one is on record.
+            for refused in 1..=3 {
+                let index = limit + 1_001 + u64::try_from(refused).unwrap();
+                let _ = call(index, "console:log", false);
+                let records = adapter.decision_records();
+                assert_eq!(records.len(), recorded + 1 + refused);
+                assert_eq!(
+                    records.last().unwrap().operation,
+                    GuardplaneOperation::Hostcall {
+                        capability: "console:log".to_string(),
+                        allowed: false,
+                    }
+                );
+            }
+            assert_ne!(admission_evidence(&adapter).posterior, before.posterior);
+            assert_eq!(adapter.unrecorded_operations().hostcalls, 1_000);
+        }
+    }
+
+    #[test]
+    fn a_host_call_that_the_witness_denies_is_always_recorded_bd_9vouw_536() {
+        // A denied capability is evidence even where the live check allows it.
+        let adapter =
+            adapter_with_metadata(&[("capability_witness.denied_capabilities", "network_egress")]);
+        let calls = RECORDED_ROUTINE_OPERATIONS_PER_KIND + 6;
+        for index in 1..=calls {
+            let _ = adapter.pre_hostcall(&test_hook_context(index), "network_egress", true);
+        }
+        let records = adapter.decision_records();
+        assert_eq!(records.len(), usize::try_from(calls).unwrap());
+        assert_eq!(adapter.unrecorded_operations().hostcalls, 0);
+        assert_ne!(records.last().unwrap().action, HookAction::Allow);
+    }
+
+    #[test]
+    fn sampled_calls_stay_on_record_after_many_host_calls_bd_9vouw_536() {
+        // In a budgeted run a sampled call is recorded, also one of an engine
+        // module. A settled answer about host calls must not change that.
+        let adapter = budgeted_adapter();
+        let engine_module = HookContext {
+            extension_id: "\0franken-engine/native-fs".to_string(),
+            ..test_hook_context(1)
+        };
+        for index in 1..=RECORDED_ROUTINE_OPERATIONS_PER_KIND + 5 {
+            let _ = adapter.pre_hostcall(&test_hook_context(index), "console:log", true);
+        }
+        assert!(adapter.lock_state("test_settled").routine.answer_is_settled);
+        let recorded = adapter.decision_records().len();
+        assert_eq!(
+            adapter.pre_call(&engine_module, &named_call("open"), &[]),
+            HookAction::Allow
+        );
+        assert_eq!(adapter.decision_records().len(), recorded + 1);
+        assert_eq!(adapter.unrecorded_operations().calls, 0);
     }
 
     #[test]
@@ -2355,10 +2488,14 @@ mod tests {
     #[test]
     fn a_settled_answer_is_what_judging_again_gives_bd_vn1bd() {
         assert!(!adapter_that_denies_properties().property_accesses_are_routine);
-        for new_adapter in [agent_sandbox_adapter, adapter_that_denies_properties] {
+        for new_adapter in [
+            agent_sandbox_adapter,
+            adapter_that_denies_properties,
+            budgeted_adapter,
+        ] {
             for later in 0..20 {
                 // Every kind is recorded no longer when the later one comes.
-                let mut steps = vec![(9, 3), (0, 70), (5, 70), (7, 70), (12, 1)];
+                let mut steps = vec![(9, 3), (0, 70), (5, 70), (7, 70), (12, 70)];
                 steps.extend([
                     (later, 2),
                     (0, 2),

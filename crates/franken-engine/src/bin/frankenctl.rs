@@ -24057,6 +24057,22 @@ fn run_report_decision_divergences(
                     .collect::<String>()
             ));
         }
+        // Grants that the guard only counted have no entry to compare.
+        let counted = |entry: &EvidenceEntry| {
+            entry
+                .metadata
+                .iter()
+                .filter(|(key, _)| key.starts_with("guardplane_unrecorded_"))
+                .map(|(key, count)| format!("{key}={count}"))
+                .collect::<Vec<_>>()
+        };
+        if counted(reported) != counted(actual) {
+            divergences.push(format!(
+                "evidence entry {index}: re-execution counted {:?}; the report claims {:?}",
+                counted(actual),
+                counted(reported)
+            ));
+        }
     }
     divergences
 }

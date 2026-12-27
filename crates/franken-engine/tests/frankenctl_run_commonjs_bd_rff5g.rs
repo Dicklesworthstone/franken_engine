@@ -404,7 +404,7 @@ fn a_sandboxed_program_finds_the_environment_of_its_manifest_bd_8txao() {
             "schema_version": "franken-engine.agent-sandbox-manifest.v1",
             "agent_id": "serve",
             "tool_grants": grants,
-            "network_allowlist": ["127.0.0.1:9"],
+            "network_allowlist": ["127.0.0.1:2"],
             "environment": {"PORT": "8080", "NODE_ENV": "production", "EMPTY": ""},
         });
         change(&mut policy);
@@ -466,10 +466,11 @@ fn a_sandboxed_program_finds_the_environment_of_its_manifest_bd_8txao() {
     );
 
     // A value leaves by the network only with an approval, and not at all to
-    // the console once the operator calls the sandbox's data credentials.
+    // the console once the operator calls the sandbox's data credentials. The
+    // port is closed, and not one that `fetch` itself avoids.
     let send = |port: &str| {
         let source = format!(
-            "const done = () => console.log('asked'); fetch('http://127.0.0.1:9/' + {port}).then(done, done);"
+            "const done = () => console.log('asked'); fetch('http://127.0.0.1:2/' + {port}).then(done, done);"
         );
         run(&source, |policy| {
             policy["host_io_root"] = serde_json::json!(std::env::temp_dir());

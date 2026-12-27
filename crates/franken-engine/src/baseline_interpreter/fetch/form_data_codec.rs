@@ -36,7 +36,11 @@ pub(super) enum FormParseError {
     InvalidBoundary,
     MissingBoundary,
     InvalidHeaders,
+    InvalidHeaderName,
+    MissingColon,
+    MissingDisposition,
     InvalidDisposition,
+    UnclosedQuote,
     MissingName,
     MissingClosingBoundary,
 }
@@ -45,11 +49,15 @@ impl fmt::Display for FormParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::InvalidBoundary => "invalid multipart boundary",
-            Self::MissingBoundary => "multipart body has no boundary delimiter",
-            Self::InvalidHeaders => "invalid multipart part headers",
-            Self::InvalidDisposition => "invalid multipart Content-Disposition",
-            Self::MissingName => "multipart part has no form-data name",
-            Self::MissingClosingBoundary => "multipart body has no closing boundary",
+            Self::MissingBoundary => "no boundary found in multipart body",
+            Self::InvalidHeaders => "expected CRLF",
+            Self::InvalidHeaderName => "header name does not match the field-name token production",
+            Self::MissingColon => "expected :",
+            Self::MissingDisposition => "header name is null",
+            Self::InvalidDisposition => "expected form-data for content-disposition header",
+            Self::UnclosedQuote => "Closing quote not found",
+            Self::MissingName => "name attribute is required in content-disposition header",
+            Self::MissingClosingBoundary => "expected boundary after body",
         })
     }
 }
@@ -344,7 +352,7 @@ fn parse_disposition(input: &[u8]) -> Result<(String, Option<String>), FormParse
             let end = remaining[1..]
                 .iter()
                 .position(|&byte| byte == b'"')
-                .ok_or(FormParseError::InvalidDisposition)?
+                .ok_or(FormParseError::UnclosedQuote)?
                 + 1;
             value = disposition_name(&remaining[1..end], true);
             remaining = trim_ows(&remaining[end + 1..]);
@@ -387,7 +395,7 @@ fn parse_headers(input: &[u8], mut index: usize) -> Result<PartHeaders, FormPars
         let line = &remaining[..end];
         index += end + 2;
         if line.is_empty() {
-            let (name, filename) = disposition.ok_or(FormParseError::MissingName)?;
+            let (name, filename) = disposition.ok_or(FormParseError::MissingDisposition)?;
             return Ok(PartHeaders {
                 name,
                 filename,
@@ -395,17 +403,16 @@ fn parse_headers(input: &[u8], mut index: usize) -> Result<PartHeaders, FormPars
                 body_start: index,
             });
         }
-        let colon = line
-            .iter()
-            .position(|&byte| byte == b':')
-            .ok_or(FormParseError::InvalidHeaders)?;
-        let header = trim_ows(&line[..colon]);
+        let colon = line.iter().position(|&byte| byte == b':');
+        let header = trim_ows(&line[..colon.unwrap_or(line.len())]);
+        if header.is_empty() || !header.iter().all(|&byte| token(byte)) {
+            return Err(FormParseError::InvalidHeaderName);
+        }
+        let colon = colon.ok_or(FormParseError::MissingColon)?;
         let value = trim_ows(&line[colon + 1..]);
-        if header.is_empty()
-            || !header.iter().all(|&byte| token(byte))
-            || !value
-                .iter()
-                .all(|&byte| byte == b'\t' || (byte >= b' ' && byte != 0x7f))
+        if !value
+            .iter()
+            .all(|&byte| byte == b'\t' || (byte >= b' ' && byte != 0x7f))
         {
             return Err(FormParseError::InvalidHeaders);
         }

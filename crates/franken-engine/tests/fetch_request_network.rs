@@ -527,6 +527,10 @@ fn inherited_and_late_mutated_request_secrets_never_reach_an_allowed_socket() {
         "const request = new Request(url, {method:'POST', body:secret}); fetch(request.clone());",
         "const request = new Request(url); request.headers.set('X-Secret', secret); fetch(request.clone());",
         "const request = new Request(url); fetch(request, {get headers() { request.headers.set('X-Secret', secret); return undefined; }});",
+        "fetch(url, {referrer: 'http://x.test/' + secret, referrerPolicy: 'unsafe-url'});",
+        "const request = new Request(url, {referrer: 'http://x.test/' + secret, referrerPolicy: 'unsafe-url'}); fetch(request.clone());",
+        "const request = new Request(url, {referrer: 'http://x.test/' + secret, referrerPolicy: 'unsafe-url'}); fetch(new Request(request, {method: 'PUT'}));",
+        "fetch(url, {cache: secret ? 'no-store' : 'default'});",
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

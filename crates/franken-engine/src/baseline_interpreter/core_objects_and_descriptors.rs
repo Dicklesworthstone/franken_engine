@@ -2031,16 +2031,34 @@ impl InterpreterCore {
         input: &str,
         base: Option<&str>,
     ) -> InterpreterError {
-        let made = made.and_then(|error| {
-            if let Value::Object(id) = &error {
-                self.set_object_property(*id, "input".to_string(), Value::str(input))?;
-                if let Some(base) = base {
-                    self.set_object_property(*id, "base".to_string(), Value::str(base))?;
-                }
-            }
-            Ok(error)
-        });
+        let made = made.and_then(|error| self.with_url_input(error, input, base));
         self.throw_made_error(made)
+    }
+
+    fn with_url_input(
+        &mut self,
+        error: Value,
+        input: &str,
+        base: Option<&str>,
+    ) -> Result<Value, InterpreterError> {
+        if let Value::Object(id) = &error {
+            self.set_object_property(*id, "input".to_string(), Value::str(input))?;
+            if let Some(base) = base {
+                self.set_object_property(*id, "base".to_string(), Value::str(base))?;
+            }
+        }
+        Ok(error)
+    }
+
+    /// The error of `new URL`, for the `cause` of another one.
+    pub(super) fn construct_invalid_url_error(
+        &mut self,
+        input: &str,
+        base: Option<&str>,
+    ) -> Result<Value, InterpreterError> {
+        let error =
+            self.construct_native_node_error("TypeError", "ERR_INVALID_URL", "Invalid URL")?;
+        self.with_url_input(error, input, base)
     }
 
     pub(super) fn parse_whatwg_url(

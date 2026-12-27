@@ -149,6 +149,110 @@ fn public_case_with_extra_caps(source: &str, expected: &[&str], extra_caps: &[Ru
     }
 }
 
+/// The answers of Node v22.24.0; v26.15.1 begins the text about `5` with
+/// `undefined:`, which `fixtures/web_fetch/request.cjs` compares.
+#[test]
+fn a_fetch_that_needs_no_server_answers_as_node_does() {
+    let invalid = |url: &str| {
+        format!(
+            "TypeError: Failed to parse URL from {url} | TypeError: Invalid URL \
+             {{\"code\":\"ERR_INVALID_URL\",\"input\":\"{url}\"}}"
+        )
+    };
+    let failed = |cause: &str| format!("TypeError: fetch failed | Error: {cause} {{}}");
+    let plain = |text: &str| format!("{text} | undefined undefined");
+    let rows = [
+        ("fetch('/api')", invalid("/api")),
+        ("fetch(5)", invalid("5")),
+        ("fetch()", invalid("undefined")),
+        (
+            "fetch('http://a:b@c/')",
+            plain(
+                "TypeError: Request cannot be constructed from a URL that includes credentials: \
+                 http://a:b@c/",
+            ),
+        ),
+        (
+            "fetch(Symbol('s'))",
+            plain("TypeError: Cannot convert a Symbol value to a string"),
+        ),
+        ("fetch('ftp://a/b')", failed("unknown scheme")),
+        ("fetch('foo:bar')", failed("unknown scheme")),
+        ("fetch('javascript:1')", failed("unknown scheme")),
+        ("fetch('ws://a.test/')", failed("unknown scheme")),
+        (
+            "fetch('about:blank')",
+            failed("about scheme is not supported"),
+        ),
+        ("fetch('file:///a')", failed("not implemented... yet...")),
+        ("fetch('http://a.test:25/')", failed("bad port")),
+        ("fetch('https://a.test:10080/')", failed("bad port")),
+        ("fetch('data:nope')", failed("failed to fetch the data URL")),
+        (
+            "fetch('data:text/plain;base64,a')",
+            failed("failed to fetch the data URL"),
+        ),
+        ("fetch('blob:nodedata:1')", failed("invalid method")),
+        (
+            "fetch('data:,x', {integrity: 'sha256-AAAA'})",
+            failed("integrity mismatch"),
+        ),
+        (
+            "fetch('data:,x', {method: 'a b'})",
+            plain("TypeError: 'a b' is not a valid HTTP method."),
+        ),
+        (
+            "fetch('data:,x', {cache: 'only-if-cached'})",
+            plain("TypeError: 'only-if-cached' can be set only with 'same-origin' mode"),
+        ),
+        (
+            "fetch('data:,x', 5)",
+            plain(
+                "TypeError: Request constructor: Expected 5 to be one of: Null, Undefined, Object.",
+            ),
+        ),
+        (
+            "fetch('data:,x', {signal: AbortSignal.abort()})",
+            plain("AbortError: This operation was aborted"),
+        ),
+        (
+            "fetch('data:,x', {method: 'POST', body: 'y'})",
+            "200 basic x".into(),
+        ),
+        ("fetch('data:,x', {mode: 'no-cors'})", "200 basic x".into()),
+        (
+            "fetch('data:,x', {mode: 'same-origin'})",
+            "200 basic x".into(),
+        ),
+        (
+            "fetch('data:,x', {cache: 'no-store', credentials: 'include', keepalive: true, \
+             referrerPolicy: 'origin', referrer: 'http://a.test/', priority: 'high'})",
+            "200 basic x".into(),
+        ),
+    ];
+    let calls: Vec<_> = rows
+        .iter()
+        .map(|(call, _)| format!("() => {call}"))
+        .collect();
+    let expected: Vec<_> = rows.iter().map(|(_, told)| told.as_str()).collect();
+    public_case(
+        &format!(
+            r#"
+(async () => {{
+  for (const call of [{}]) {{
+    await call().then(
+      async (r) => console.log(r.status, r.type, await r.text()),
+      (e) => console.log(`${{e}} | ${{e.cause}} ${{JSON.stringify(e.cause)}}`),
+    );
+  }}
+}})();
+"#,
+            calls.join(", ")
+        ),
+        &expected,
+    );
+}
+
 const DATA_DECODING: &str = r#"
 const cases = [
   ['data:,abc?x=1#fragment', 'text/plain;charset=US-ASCII', '6162633f783d31', 'data:,abc?x=1'],

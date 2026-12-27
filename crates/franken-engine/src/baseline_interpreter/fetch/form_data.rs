@@ -17,6 +17,9 @@ enum NativeFormValue {
     File { blob: ObjectId, filename: String },
 }
 
+const NO_FORM: &str = "Content-Type was not one of \"multipart/form-data\" or \
+                       \"application/x-www-form-urlencoded\".";
+
 fn invalid_form_snapshot() -> InterpreterError {
     InterpreterError::InternalError {
         details: "private FormData intrinsic returned an invalid entry snapshot".to_string(),
@@ -265,8 +268,8 @@ impl InterpreterCore {
         let pins = self.gc_pin_network_values([Value::Object(source)]);
         let outcome = (|| {
             let content_type = self.fetch_body_mime_type(source, &mut scratch)?;
-            let mime = mime::parse_mime_type(&content_type)
-                .ok_or_else(|| fetch_type_error("a form Content-Type"))?;
+            let mime =
+                mime::parse_mime_type(&content_type).ok_or_else(|| fetch_type_error(NO_FORM))?;
             let observed = self.json_parse_context_label()?;
             let label = label.join(&observed);
             // Covers parameter/header strings, delimiter match tables, part
@@ -297,10 +300,18 @@ impl InterpreterCore {
                         .parameters
                         .iter()
                         .find(|(name, _)| name == "boundary")
-                        .map(|(_, value)| value.as_str())
-                        .ok_or_else(|| fetch_type_error("a multipart boundary parameter"))?;
-                    let parts = codec::parse_multipart(bytes, boundary)
-                        .map_err(|error| fetch_type_error(&error.to_string()))?;
+                        .map(|(_, value)| value.as_str());
+                    let Some(boundary) = boundary else {
+                        return Err(
+                            self.fetch_form_data_error("missing boundary in content-type header")
+                        );
+                    };
+                    let parts = match codec::parse_multipart(bytes, boundary) {
+                        Ok(parts) => parts,
+                        Err(error) => {
+                            return Err(self.fetch_form_data_error(&error.to_string()));
+                        }
+                    };
                     for (index, part) in parts.into_iter().enumerate() {
                         let name = self.form_decoded_string(&part.name)?;
                         if let Some(filename) = part.filename {
@@ -326,7 +337,7 @@ impl InterpreterCore {
                         }
                     }
                 }
-                _ => return Err(fetch_type_error("a form Content-Type")),
+                _ => return Err(fetch_type_error(NO_FORM)),
             }
             let result =
                 self.call_form_data_intrinsic(module, "fromEntries", vec![Value::Object(rows)])?;

@@ -1,0 +1,4 @@
+51	copied => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=about:client referrerPolicy= integrity= keepalive=true duplex=half destination=
+52	copied, {} => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=about:client referrerPolicy= integrity= keepalive=true duplex=half destination=
+53	copied, undefined member => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=about:client referrerPolicy= integrity= keepalive=true duplex=half destination=
+54	copied, unknown member => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=about:client referrerPolicy= integrity= keepalive=true duplex=half destination=

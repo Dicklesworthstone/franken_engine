@@ -5670,6 +5670,13 @@ impl InterpreterCore {
                     .saturating_add(Self::estimate_string_bytes(&request.url))
                     .saturating_add(Self::estimate_string_bytes(&request.method))
                     .saturating_add(Self::estimate_js_string_bytes(&request.integrity))
+                    .saturating_add(
+                        request
+                            .policy
+                            .referrer
+                            .url()
+                            .map_or(0, Self::estimate_string_bytes),
+                    )
                     .saturating_add(request.body.as_ref().map_or(0, |bytes| bytes.len() as u64))
             }
             HostObjectSlots::FetchHeaders(headers) => headers.fields.iter().fold(

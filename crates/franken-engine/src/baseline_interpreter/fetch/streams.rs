@@ -31,7 +31,7 @@ impl InterpreterCore {
             });
         };
         if self.heap[id.0 as usize].fetch_response_slots().is_none() {
-            return Err(fetch_type_error("a native Fetch response"));
+            return Err(fetch_state_error("no response"));
         }
         self.mutate_heap(|heap| {
             if let Some(HostObjectSlots::FetchResponse(slots)) =
@@ -97,7 +97,7 @@ impl InterpreterCore {
         };
         if self.fetch_stream_state(module, *stream)? & 3 != 0 {
             return Err(fetch_type_error(
-                "an unlocked, undisturbed ReadableStream body",
+                "Response body object should not be disturbed or locked",
             ));
         }
         Ok(Some(*stream))
@@ -115,7 +115,7 @@ impl InterpreterCore {
             Some(HostObjectSlots::FetchRequest(slots)) => {
                 Ok((&slots.body, slots.body_used, slots.body_stream))
             }
-            _ => Err(fetch_type_error("a Request or Response body")),
+            _ => Err(fetch_state_error("no request and no response")),
         }
     }
 
@@ -256,10 +256,12 @@ impl InterpreterCore {
         }
     }
 
+    /// Refuse a body that was read or has a reader, with the text `refusal`.
     pub(in crate::baseline_interpreter) fn ensure_fetch_body_usable(
         &mut self,
         module: Option<&Ir3Module>,
         id: ObjectId,
+        refusal: &str,
     ) -> Result<(), InterpreterError> {
         self.json_observe_reachable_value(&Value::Object(id))?;
         let (_, used, stream) = self.fetch_body_parts(id)?;
@@ -270,7 +272,7 @@ impl InterpreterCore {
             None => 0,
         };
         if used || state & 3 != 0 {
-            return Err(fetch_type_error("an unlocked, undisturbed Fetch body"));
+            return Err(fetch_type_error(refusal));
         }
         Ok(())
     }
@@ -442,7 +444,7 @@ impl InterpreterCore {
         promise: crate::promise_model::PromiseHandle,
         label: &Label,
     ) -> Result<(), InterpreterError> {
-        self.ensure_fetch_body_usable(Some(module), id)?;
+        self.ensure_fetch_body_usable(Some(module), id, BODY_WAS_READ)?;
         let stream =
             self.fetch_body_stream_id(id)?
                 .ok_or_else(|| InterpreterError::InternalError {

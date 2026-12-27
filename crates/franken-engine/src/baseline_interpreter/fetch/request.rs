@@ -30,6 +30,8 @@ pub(in crate::baseline_interpreter) struct FetchRequestSlots {
     pub signal: ObjectId,
     #[serde(default, skip_serializing_if = "JsString::is_empty")]
     pub integrity: JsString,
+    #[serde(default, skip_serializing_if = "FetchRequestPolicy::is_default")]
+    pub policy: FetchRequestPolicy,
 }
 
 impl BuiltinFunction {
@@ -54,39 +56,47 @@ impl HeapObject {
     }
 }
 
+const USED_REQUEST: &str =
+    "Cannot construct a Request with a Request object that has already been used.";
+
 struct RequestInit {
     body: Value,
+    // Whether there is any option.
+    given: bool,
     duplex_given: bool,
     headers: Option<Vec<(String, String)>>,
     integrity: Option<JsString>,
     method: Option<String>,
+    cache: Option<FetchCacheMode>,
+    credentials: Option<FetchCredentials>,
+    keepalive: Option<bool>,
+    mode: Option<FetchMode>,
     redirect: Option<FetchRedirectMode>,
+    referrer: Option<String>,
+    referrer_policy: Option<FetchReferrerPolicy>,
     // None means absent; Some(None) explicitly disconnects an inherited signal.
     signal: Option<Option<ObjectId>>,
-    unsupported: Option<&'static str>,
     invalid_window: bool,
 }
 
 impl InterpreterCore {
-    fn fetch_request_enum(
+    fn fetch_request_option<T: FetchOption>(
         &mut self,
         module: Option<&Ir3Module>,
         init: &Value,
         name: &str,
-        choices: &[&str],
         scratch: &mut u64,
-    ) -> Result<Option<String>, InterpreterError> {
+    ) -> Result<Option<T>, InterpreterError> {
         let value = self.fetch_property(module, init, name)?;
         if matches!(value, Value::Undefined) {
             return Ok(None);
         }
+        self.refuse_fetch_member_symbol(&value, "DOMString", FetchOwner::Request, name)?;
         let text = self.fetch_string(module, value, scratch)?;
-        if !choices.contains(&text.as_str()) {
-            return Err(fetch_type_error(&format!(
-                "a valid RequestInit.{name} value"
-            )));
+        match T::named(&text) {
+            Some(choice) => Ok(Some(choice)),
+            None => Err(self.fetch_choice_error::<T>(&text)),
         }
-        Ok(Some(text))
     }
 
     fn convert_fetch_request_init(
@@ -95,46 +105,20 @@ impl InterpreterCore {
         init: &Value,
         scratch: &mut u64,
     ) -> Result<RequestInit, InterpreterError> {
-        if !matches!(init, Value::Undefined | Value::Null) && !init.is_object_like() {
-            return Err(fetch_type_error("a Request init dictionary"));
-        }
+        self.check_fetch_dictionary(module, init, FetchOwner::Request)?;
         self.json_observe_reachable_value(init)?;
-        let mut unsupported = None;
         // Dictionary values convert immediately after each Get, in Web IDL
         // lexicographic order. Semantic validation follows the full conversion.
         let body = self.fetch_property(module, init, "body")?;
         self.gc_pin_network_values([body.clone()]);
+        self.refuse_fetch_member_symbol(&body, "DOMString", FetchOwner::Request, "body")?;
         let body = self.normalize_fetch_body(module, body, scratch)?;
         self.gc_pin_network_values([body.clone()]);
-        let mut duplex_given = false;
-        for (name, choices, supported) in [
-            (
-                "cache",
-                &[
-                    "default",
-                    "no-store",
-                    "reload",
-                    "no-cache",
-                    "force-cache",
-                    "only-if-cached",
-                ][..],
-                "default",
-            ),
-            (
-                "credentials",
-                &["omit", "same-origin", "include"][..],
-                "same-origin",
-            ),
-            ("duplex", &["half"][..], "half"),
-        ] {
-            let value = self.fetch_request_enum(module, init, name, choices, scratch)?;
-            if name == "duplex" {
-                duplex_given = value.is_some();
-            }
-            if value.is_some_and(|value| value != supported) {
-                unsupported.get_or_insert(name);
-            }
-        }
+        let cache = self.fetch_request_option(module, init, "cache", scratch)?;
+        let credentials = self.fetch_request_option(module, init, "credentials", scratch)?;
+        let duplex_given = self
+            .fetch_request_option::<FetchDuplex>(module, init, "duplex", scratch)?
+            .is_some();
         let headers = self.fetch_property(module, init, "headers")?;
         let headers = if matches!(headers, Value::Undefined) {
             None
@@ -145,6 +129,12 @@ impl InterpreterCore {
         let integrity = if matches!(integrity, Value::Undefined) {
             None
         } else {
+            self.refuse_fetch_member_symbol(
+                &integrity,
+                "DOMString",
+                FetchOwner::Request,
+                "integrity",
+            )?;
             // Integrity is a DOMString, so retain exact UTF-16 code units.
             // Unlike URLs and body text, lone surrogates are not replaced.
             self.json_observe_reachable_value(&integrity)?;
@@ -155,9 +145,7 @@ impl InterpreterCore {
         };
         let keepalive = self.fetch_property(module, init, "keepalive")?;
         self.json_observe_reachable_value(&keepalive)?;
-        if keepalive.is_truthy() {
-            unsupported.get_or_insert("keepalive");
-        }
+        let keepalive = (!matches!(keepalive, Value::Undefined)).then(|| keepalive.is_truthy());
         let method = self.fetch_property(module, init, "method")?;
         let method = if matches!(method, Value::Undefined) {
             None
@@ -165,68 +153,30 @@ impl InterpreterCore {
             let module = module.ok_or_else(|| InterpreterError::InternalError {
                 details: "Request method conversion requires its executing module".to_string(),
             })?;
+            self.refuse_fetch_member_symbol(&method, "ByteString", FetchOwner::Request, "method")?;
             Some(self.fetch_object_byte_string(module, method, scratch)?)
         };
-        for (name, choices, supported) in [
-            (
-                "mode",
-                &["navigate", "same-origin", "no-cors", "cors"][..],
-                "cors",
-            ),
-            ("priority", &["high", "low", "auto"][..], "auto"),
-        ] {
-            if self
-                .fetch_request_enum(module, init, name, choices, scratch)?
-                .is_some_and(|value| value != supported)
-            {
-                unsupported.get_or_insert(name);
-            }
-        }
-        let redirect = self
-            .fetch_request_enum(
-                module,
-                init,
-                "redirect",
-                &["follow", "error", "manual"],
-                scratch,
-            )?
-            .map(|value| match value.as_str() {
-                "error" => FetchRedirectMode::Error,
-                "manual" => FetchRedirectMode::Manual,
-                _ => FetchRedirectMode::Follow,
-            });
+        let mode = self.fetch_request_option(module, init, "mode", scratch)?;
+        // Nothing depends on the priority. Node 22 takes any value for it.
+        let priority_given = if self.config.node_builtins.major() < 24 {
+            self.fetch_property(module, init, "priority")?;
+            false
+        } else {
+            self.fetch_request_option::<FetchPriority>(module, init, "priority", scratch)?
+                .is_some()
+        };
+        let redirect = self.fetch_request_option(module, init, "redirect", scratch)?;
         let referrer = self.fetch_property(module, init, "referrer")?;
-        if !matches!(referrer, Value::Undefined)
-            && self.fetch_string(module, referrer, scratch)? != "about:client"
-        {
-            unsupported.get_or_insert("referrer");
-        }
-        if self
-            .fetch_request_enum(
-                module,
-                init,
-                "referrerPolicy",
-                &[
-                    "",
-                    "no-referrer",
-                    "no-referrer-when-downgrade",
-                    "same-origin",
-                    "origin",
-                    "strict-origin",
-                    "origin-when-cross-origin",
-                    "strict-origin-when-cross-origin",
-                    "unsafe-url",
-                ],
-                scratch,
-            )?
-            .is_some_and(|value| !value.is_empty())
-        {
-            unsupported.get_or_insert("referrerPolicy");
-        }
+        let referrer = if matches!(referrer, Value::Undefined) {
+            None
+        } else {
+            Some(self.fetch_string(module, referrer, scratch)?)
+        };
+        let referrer_policy = self.fetch_request_option(module, init, "referrerPolicy", scratch)?;
         let signal = self.fetch_property(module, init, "signal")?;
         self.json_observe_reachable_value(&signal)?;
         self.gc_pin_network_values([signal.clone()]);
-        let signal = match signal {
+        let signal = match &signal {
             Value::Undefined => None,
             Value::Null => Some(None),
             Value::Object(id)
@@ -235,23 +185,113 @@ impl InterpreterCore {
                     .get(id.0 as usize)
                     .is_some_and(|object| object.abort_signal_slots().is_some()) =>
             {
-                Some(Some(id))
+                Some(Some(*id))
             }
-            _ => return Err(fetch_type_error("an AbortSignal or null")),
+            _ => return Err(self.fetch_signal_error(module, &signal)),
         };
         let window = self.fetch_property(module, init, "window")?;
         self.json_observe_reachable_value(&window)?;
+        let given = [
+            !matches!(body, Value::Undefined),
+            cache.is_some(),
+            credentials.is_some(),
+            duplex_given,
+            headers.is_some(),
+            integrity.is_some(),
+            keepalive.is_some(),
+            method.is_some(),
+            mode.is_some(),
+            priority_given,
+            redirect.is_some(),
+            referrer.is_some(),
+            referrer_policy.is_some(),
+            signal.is_some(),
+            !matches!(window, Value::Undefined),
+        ]
+        .contains(&true);
         Ok(RequestInit {
             body,
+            given,
             duplex_given,
             headers,
             integrity,
             method,
+            cache,
+            credentials,
+            keepalive,
+            mode,
             redirect,
+            referrer,
+            referrer_policy,
             signal,
-            unsupported,
             invalid_window: !matches!(window, Value::Undefined | Value::Null),
         })
+    }
+
+    fn parse_fetch_referrer(
+        &mut self,
+        text: &str,
+        scratch: &mut u64,
+    ) -> Result<FetchReferrer, InterpreterError> {
+        if text.is_empty() {
+            return Ok(FetchReferrer::None);
+        }
+        self.fetch_reserve(
+            scratch,
+            (text.len() as u64).saturating_mul(6).saturating_add(1024),
+        )?;
+        match Url::parse(text) {
+            Ok(url) if url.as_str() == FetchReferrer::Client.text() => Ok(FetchReferrer::Client),
+            Ok(url) => Ok(FetchReferrer::Url(url.to_string())),
+            Err(_) => {
+                Err(self.fetch_url_error(format!("Referrer \"{text}\" is not a valid URL."), text))
+            }
+        }
+    }
+
+    /// The options that a request keeps, in the order in which Node checks
+    /// them.
+    fn apply_fetch_request_policy(
+        &mut self,
+        policy: &mut FetchRequestPolicy,
+        init: &RequestInit,
+        scratch: &mut u64,
+    ) -> Result<(), InterpreterError> {
+        if init.given {
+            // A copy with options of its own is a new request, which does not
+            // say where the first one came from.
+            policy.referrer = FetchReferrer::Client;
+            policy.referrer_policy = FetchReferrerPolicy::Unset;
+        }
+        if let Some(referrer) = &init.referrer {
+            policy.referrer = self.parse_fetch_referrer(referrer, scratch)?;
+        }
+        if let Some(referrer_policy) = init.referrer_policy {
+            policy.referrer_policy = referrer_policy;
+        }
+        if let Some(mode) = init.mode {
+            if mode == FetchMode::Navigate {
+                return Err(fetch_type_error(
+                    "Request constructor: invalid request mode navigate.",
+                ));
+            }
+            policy.mode = mode;
+        }
+        if let Some(credentials) = init.credentials {
+            policy.credentials = credentials;
+        }
+        if let Some(cache) = init.cache {
+            policy.cache = cache;
+        }
+        if policy.cache == FetchCacheMode::OnlyIfCached && policy.mode != FetchMode::SameOrigin {
+            return Err(fetch_type_error(
+                "'only-if-cached' can be set only with 'same-origin' mode",
+            ));
+        }
+        if let Some(keepalive) = init.keepalive {
+            policy.keepalive = keepalive;
+        }
+        Ok(())
     }
 
     fn alloc_fetch_request(
@@ -362,12 +402,17 @@ impl InterpreterCore {
                         .saturating_mul(6)
                         .saturating_add(1024),
                 )?;
-                let url = Url::parse(&url_text)
-                    .map_err(|_| fetch_type_error("an absolute Request URL"))?;
-                if !url.username().is_empty() || url.password().is_some() {
-                    return Err(fetch_type_error(
-                        "a Request URL without embedded credentials",
+                let Ok(url) = Url::parse(&url_text) else {
+                    return Err(self.fetch_url_error(
+                        format!("Failed to parse URL from {url_text}"),
+                        &url_text,
                     ));
+                };
+                if !url.username().is_empty() || url.password().is_some() {
+                    return Err(fetch_type_error(format!(
+                        "Request cannot be constructed from a URL that includes credentials: \
+                         {url_text}"
+                    )));
                 }
                 slots = FetchRequestSlots {
                     url: url.to_string(),
@@ -380,24 +425,27 @@ impl InterpreterCore {
                     redirect: FetchRedirectMode::Follow,
                     signal: ObjectId(0),
                     integrity: JsString::empty(),
+                    policy: FetchRequestPolicy::default(),
                 };
                 fields = Vec::new();
             }
             if init.invalid_window {
-                return Err(fetch_type_error("a null RequestInit.window"));
+                return Err(fetch_type_error("'window' option 'client' must be null"));
             }
-            if let Some(option) = init.unsupported {
-                return Err(fetch_type_error(&format!(
-                    "the supported default for RequestInit.{option}"
-                )));
-            }
+            self.apply_fetch_request_policy(&mut slots.policy, &init, scratch)?;
             if let Some(mut method) = init.method {
-                if !http_token(&method)
-                    || ["CONNECT", "TRACE", "TRACK"]
-                        .iter()
-                        .any(|forbidden| method.eq_ignore_ascii_case(forbidden))
+                if !http_token(&method) {
+                    return Err(fetch_type_error(format!(
+                        "'{method}' is not a valid HTTP method."
+                    )));
+                }
+                if ["CONNECT", "TRACE", "TRACK"]
+                    .iter()
+                    .any(|forbidden| method.eq_ignore_ascii_case(forbidden))
                 {
-                    return Err(fetch_type_error("a permitted HTTP method"));
+                    return Err(fetch_type_error(format!(
+                        "'{method}' HTTP method is unsupported."
+                    )));
                 }
                 for canonical in ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"] {
                     if method.eq_ignore_ascii_case(canonical) {
@@ -406,6 +454,15 @@ impl InterpreterCore {
                     }
                 }
                 slots.method = method;
+            }
+            if slots.policy.mode == FetchMode::NoCors
+                && !matches!(slots.method.as_str(), "GET" | "HEAD" | "POST")
+            {
+                // Node has only the first quotation mark.
+                return Err(fetch_type_error(format!(
+                    "'{} is unsupported in no-cors mode.",
+                    slots.method
+                )));
             }
             if let Some(redirect) = init.redirect {
                 slots.redirect = redirect;
@@ -420,20 +477,24 @@ impl InterpreterCore {
             if matches!(slots.method.as_str(), "GET" | "HEAD")
                 && (!inherits_body || slots.body.is_some())
             {
-                return Err(fetch_type_error("a GET or HEAD request without a body"));
+                return Err(fetch_type_error(
+                    "Request with GET/HEAD method cannot have body.",
+                ));
             }
             if inherits_body {
                 if let Some(source) = source {
-                    self.ensure_fetch_body_usable(module, source)?;
-                }
-                if slots.body_used {
-                    return Err(fetch_type_error("an unused Request body"));
+                    self.ensure_fetch_body_usable(module, source, USED_REQUEST)?;
                 }
             } else {
+                if slots.policy.keepalive
+                    && self.is_authenticated_readable_stream_body(module, &init.body)?
+                {
+                    return Err(fetch_type_error("keepalive"));
+                }
                 let body = self.extract_fetch_body(module, init.body, scratch)?;
                 if body.stream.is_some() && !init.duplex_given {
                     return Err(fetch_type_error(
-                        "duplex: half for a ReadableStream request body",
+                        "RequestInit: duplex option is required when sending a body.",
                     ));
                 }
                 slots.body = body.bytes;
@@ -451,8 +512,10 @@ impl InterpreterCore {
                     )?;
                 }
             }
-            if matches!(slots.method.as_str(), "GET" | "HEAD") && slots.body.is_some() {
-                return Err(fetch_type_error("a GET or HEAD request without a body"));
+            if slots.body_from_stream && slots.policy.mode == FetchMode::NoCors {
+                return Err(fetch_type_error(
+                    "If request is made from ReadableStream, mode should be \"same-origin\" or \"cors\"",
+                ));
             }
             let source_signal = init.signal.unwrap_or(source.map(|_| slots.signal));
             if let Some(signal) = source_signal {
@@ -511,9 +574,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        if args.count == 0 {
-            return Err(fetch_type_error("the required Request input"));
-        }
+        check_argument_count("Request constructor", 1, args.count)?;
         let input = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let init = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let label = self.join_arg_range_label(args)?;
@@ -538,7 +599,7 @@ impl InterpreterCore {
             .heap
             .get(id.0 as usize)
             .and_then(HeapObject::fetch_request_slots)
-            .ok_or_else(|| fetch_type_error("a Request receiver"))?;
+            .ok_or_else(illegal_invocation)?;
         Ok(match key {
             "url" | "method" => {
                 let text = if key == "url" {
@@ -558,19 +619,21 @@ impl InterpreterCore {
             "headers" => Value::Object(slots.headers),
             "signal" => Value::Object(slots.signal),
             "bodyUsed" => Value::Bool(slots.body_used),
-            "redirect" => Value::str(match slots.redirect {
-                FetchRedirectMode::Follow => "follow",
-                FetchRedirectMode::Error => "error",
-                FetchRedirectMode::Manual => "manual",
-            }),
-            "destination" | "referrerPolicy" => Value::str(""),
-            "referrer" => Value::str("about:client"),
-            "mode" => Value::str("cors"),
-            "credentials" => Value::str("same-origin"),
-            "cache" => Value::str("default"),
+            "redirect" => Value::str(slots.redirect.text()),
+            "destination" => Value::str(""),
+            "referrer" => {
+                let text = slots.policy.referrer.text();
+                self.check_temporary_memory_budget(Self::estimate_string_bytes(text))?;
+                Value::str(text)
+            }
+            "referrerPolicy" => Value::str(slots.policy.referrer_policy.text()),
+            "mode" => Value::str(slots.policy.mode.text()),
+            "credentials" => Value::str(slots.policy.credentials.text()),
+            "cache" => Value::str(slots.policy.cache.text()),
+            "keepalive" => Value::Bool(slots.policy.keepalive),
             "duplex" => Value::str("half"),
-            "keepalive" | "isReloadNavigation" | "isHistoryNavigation" => Value::Bool(false),
-            _ => return Err(fetch_type_error("a known Request getter")),
+            "isReloadNavigation" | "isHistoryNavigation" => Value::Bool(false),
+            _ => return Err(fetch_state_error("a getter that Request does not have")),
         })
     }
 
@@ -583,7 +646,7 @@ impl InterpreterCore {
             .fetch_request_slots()
             .expect("validated Request");
         if slots.body_used {
-            return Err(fetch_type_error("an unused Request body"));
+            return Err(fetch_type_error("unusable"));
         }
         let headers = slots.headers;
         let scratch = Self::estimate_host_object_slots_bytes(
@@ -631,7 +694,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let method = builtin.display_name();
         if !REQUEST_METHODS.contains(&method) {
-            return Err(fetch_type_error("a known Request method"));
+            return Err(fetch_state_error("a method that Request does not have"));
         }
         let receiver = receiver.unwrap_or(Value::Undefined);
         let id = match &receiver {
@@ -661,8 +724,8 @@ impl InterpreterCore {
             let pins = core.gc_pin_network_values([receiver.clone()]);
             let result = (|| {
                 if method == "clone" {
-                    let id = id.ok_or_else(|| fetch_type_error("a Request receiver"))?;
-                    core.ensure_fetch_body_usable(Some(module), id)?;
+                    let id = id.ok_or_else(illegal_invocation)?;
+                    core.ensure_fetch_body_usable(Some(module), id, "unusable")?;
                     let copy = core.clone_fetch_request(id, &label)?;
                     core.gc_pin_network_values([Value::Object(copy)]);
                     core.clone_fetch_body_stream(Some(module), id, copy, &label)?;
@@ -683,7 +746,7 @@ impl InterpreterCore {
                     None => core.complete_fetch_promise(
                         Some(module),
                         promise,
-                        Err(fetch_type_error("a Request receiver")),
+                        Err(illegal_invocation()),
                         label,
                     ),
                 };

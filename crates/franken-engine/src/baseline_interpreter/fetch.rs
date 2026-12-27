@@ -14,6 +14,7 @@
 use super::core_objects_and_descriptors::brotli_codec;
 use super::*;
 
+mod errors;
 mod form_data;
 mod form_data_codec;
 mod integrity;
@@ -21,8 +22,13 @@ mod local_url;
 mod local_url_codec;
 mod mime;
 mod objects;
+mod policy;
 mod request;
 mod streams;
+
+use errors::*;
+use objects::{append_header_field, check_header_name};
+use policy::*;
 
 pub(super) use objects::FetchHeadersIteratorSlots;
 pub(super) use request::{FetchRequestSlots, REQUEST_METHODS};
@@ -36,18 +42,23 @@ pub(super) enum NetworkRequestOutcome {
     InvalidProviderResult,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum FetchRedirectMode {
-    Follow,
-    Error,
-    Manual,
-}
+const USED_RESPONSE: &str = "Response.clone: Body has already been consumed.";
 
 struct FetchRequestControl {
     redirect: FetchRedirectMode,
     signal: ObjectId,
     integrity: JsString,
     body_replayable: bool,
+    policy: FetchRequestPolicy,
+}
+
+/// One request of those that a call of `fetch` leads to.
+struct FetchHop<'a> {
+    method: &'a str,
+    url: &'a Url,
+    redirect_count: u8,
+    tainting: FetchTainting,
+    control: &'a FetchRequestControl,
 }
 
 struct ExtractedFetchBody {
@@ -70,6 +81,7 @@ enum FetchResponseAction {
     Redirect {
         status: u16,
         url: Url,
+        referrer_policy: Option<FetchReferrerPolicy>,
         // Transfer this URL's temporary allocation admission to the loop.
         reserved_bytes: u64,
     },
@@ -169,13 +181,6 @@ impl HeapObject {
             Some(HostObjectSlots::FetchHeaders(slots)) => Some(slots),
             _ => None,
         }
-    }
-}
-
-fn fetch_type_error(message: &str) -> InterpreterError {
-    InterpreterError::TypeError {
-        expected: message.to_string(),
-        got: "invalid Fetch input or response state".to_string(),
     }
 }
 
@@ -315,7 +320,7 @@ impl InterpreterCore {
         let module = module.ok_or_else(|| InterpreterError::InternalError {
             details: "Fetch header conversion requires its executing module".to_string(),
         })?;
-        self.fetch_convert_headers_init(module, input, scratch)
+        self.fetch_convert_headers_init(module, input, FetchOwner::Request, scratch)
     }
 
     fn normalize_fetch_body(
@@ -370,9 +375,7 @@ impl InterpreterCore {
         }
         self.json_observe_reachable_value(&input)?;
         if self.is_authenticated_readable_stream_body(module, &input)? {
-            return Err(fetch_type_error(
-                "a buffered Fetch body (ReadableStream bodies are not supported)",
-            ));
+            return Err(fetch_state_error("a stream where bytes are expected"));
         }
         if let Value::Object(id) = &input {
             if let Some(state) = self.url_search_params.get(id) {
@@ -519,9 +522,6 @@ impl InterpreterCore {
             let mut answer_floor = Label::Public;
             let completed = (|| {
                 let request_result = (|| {
-                    if args.count == 0 {
-                        return Err(fetch_type_error("the required Fetch input"));
-                    }
                     let input = core.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                     let init = core.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                     let request = core.prepare_fetch_request(module, input, init, &mut scratch)?;
@@ -621,13 +621,13 @@ impl InterpreterCore {
         self.json_observe_reachable_value(&Value::Object(request))?;
         let slots = self.heap[request.0 as usize]
             .fetch_request_slots()
-            .ok_or_else(|| fetch_type_error("a Request receiver"))?;
+            .ok_or_else(|| fetch_state_error("no request"))?;
         let signal = slots.signal;
         self.check_fetch_abort_signal(signal)?;
         let object = &self.heap[request.0 as usize];
         let slots = object.fetch_request_slots().expect("authenticated Request");
         if slots.body_used && !already_disturbed {
-            return Err(fetch_type_error("an unused Request body"));
+            return Err(fetch_state_error("a request that was used"));
         }
         let headers_id = slots.headers;
         let bytes =
@@ -635,69 +635,76 @@ impl InterpreterCore {
                 .saturating_add(Self::estimate_host_object_slots_bytes(
                     self.heap[headers_id.0 as usize]
                         .host_slots()
-                        .ok_or_else(|| fetch_type_error("native Request headers"))?,
+                        .ok_or_else(|| fetch_state_error("a request without headers"))?,
                 ))
                 .saturating_add((slots.url.len() as u64).saturating_mul(6))
                 .saturating_add(1024);
         self.fetch_reserve(scratch, bytes)?;
         self.fetch_charge_bytes(usize::try_from(bytes).unwrap_or(usize::MAX))?;
-        let slots = self.heap[request.0 as usize]
+        let mut url = self.heap[request.0 as usize]
             .fetch_request_slots()
-            .expect("authenticated Request");
-        let mut url =
-            Url::parse(&slots.url).map_err(|_| fetch_type_error("an absolute Fetch URL"))?;
-        if !matches!(url.scheme(), "http" | "https" | "data" | "blob")
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(fetch_type_error(
-                "an HTTP, HTTPS, data or blob URL without embedded credentials",
-            ));
+            .and_then(|slots| Url::parse(&slots.url).ok())
+            .ok_or_else(|| fetch_state_error("a request without a URL"))?;
+        let refused = match url.scheme() {
+            "http" | "https" if bad_port(&url) => Some("bad port"),
+            "http" | "https" | "data" | "blob" => None,
+            "about" => Some("about scheme is not supported"),
+            "file" => Some("not implemented... yet..."),
+            _ => Some("unknown scheme"),
+        };
+        if let Some(reason) = refused {
+            return Err(self.fetch_failed(reason));
         }
         url.set_fragment(None);
         let local = matches!(url.scheme(), "data" | "blob");
+        let slots = self.heap[request.0 as usize]
+            .fetch_request_slots()
+            .expect("authenticated Request");
         let method = slots.method.clone();
         let control = FetchRequestControl {
             redirect: slots.redirect,
             signal,
             integrity: slots.integrity.clone(),
             body_replayable: !slots.body_from_stream,
+            policy: slots.policy.clone(),
         };
-        let headers = self.heap[headers_id.0 as usize]
+        let mut headers = self.heap[headers_id.0 as usize]
             .fetch_headers_slots()
-            .ok_or_else(|| fetch_type_error("native Request headers"))?;
-        if !local && headers.fields.iter().any(|(_, value)| !value.is_ascii()) {
-            return Err(fetch_type_error(
-                "ASCII request header values (Latin-1 wire values are not supported)",
-            ));
+            .ok_or_else(|| fetch_state_error("a request without headers"))?
+            .fields
+            .clone();
+        if !local && headers.iter().any(|(_, value)| !value.is_ascii()) {
+            // Node sends Latin-1 values; the native sender frames UTF-8.
+            return Err(self.fetch_failed("header values outside ASCII cannot be sent"));
         }
-        let mut headers = headers.fields.clone();
-        if !local
-            && !headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
-        {
-            let encoding = if headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("range"))
-            {
-                "identity"
+        if !local {
+            let has = |name: &str| headers.iter().any(|(key, _)| key == name);
+            // A part of a compressed answer could not be read.
+            let encoding = if has("range") {
+                Some("identity")
+            } else if has("accept-encoding") {
+                None
             } else {
-                "gzip, deflate, br"
+                Some("gzip, deflate, br")
             };
-            // Transport negotiation belongs to this private request snapshot,
-            // not the observable Request.headers. Admit the vector growth and
-            // both strings before adding the header.
-            self.fetch_reserve(
-                scratch,
-                (headers.len() as u64)
-                    .saturating_add(1)
-                    .saturating_mul(std::mem::size_of::<(String, String)>() as u64)
-                    .saturating_add(Self::estimate_string_bytes("accept-encoding"))
-                    .saturating_add(Self::estimate_string_bytes(encoding)),
-            )?;
-            headers.reserve_exact(1);
-            headers.push(("accept-encoding".to_string(), encoding.to_string()));
+            if let Some(encoding) = encoding {
+                // Transport negotiation belongs to this private request snapshot,
+                // not the observable Request.headers. Admit the vector growth and
+                // both strings before adding the header.
+                self.fetch_reserve(
+                    scratch,
+                    (headers.len() as u64)
+                        .saturating_add(1)
+                        .saturating_mul(std::mem::size_of::<(String, String)>() as u64)
+                        .saturating_add(Self::estimate_string_bytes("accept-encoding"))
+                        .saturating_add(Self::estimate_string_bytes(encoding)),
+                )?;
+                append_header_field(
+                    &mut headers,
+                    "accept-encoding".to_string(),
+                    encoding.to_string(),
+                );
+            }
         }
         let label = self.json_parse_context_label()?;
         self.join_object_mutation_label(request, &label)?;
@@ -825,6 +832,9 @@ impl InterpreterCore {
         mut body: Option<Vec<u8>>,
         control: FetchRequestControl,
     ) -> Result<Value, InterpreterError> {
+        let first_url = url.clone();
+        let mut sender = FetchSender::new(&control.policy);
+        let mut tainting = FetchTainting::Basic;
         let mut redirect_count = 0u8;
         let mut url_reserved_bytes = 0;
         let result = (|| {
@@ -837,21 +847,20 @@ impl InterpreterCore {
                     // outer dispatch gate. Recheck that decision at egress,
                     // including the initial request.
                     check_hostcall_capability_gate(self, "net:request", self.ip as u32)?;
+                    self.fetch_reserve(&mut scratch, sender.header_bytes())?;
+                    let sent = sender.headers(&url, &headers);
                     let request_bytes = Self::estimate_string_bytes(url.as_str())
                         .saturating_add(Self::estimate_string_bytes(&method))
-                        .saturating_add(
-                            (headers.len() as u64).saturating_mul(std::mem::size_of::<(
-                                String,
-                                String,
-                            )>()
-                                as u64),
+                        .saturating_add((sent.len() as u64).saturating_mul(std::mem::size_of::<(
+                            String,
+                            String,
+                        )>(
                         )
-                        .saturating_add(Self::saturating_sum(headers.iter().map(
-                            |(name, value)| {
-                                Self::estimate_string_bytes(name)
-                                    .saturating_add(Self::estimate_string_bytes(value))
-                            },
-                        )))
+                            as u64))
+                        .saturating_add(Self::saturating_sum(sent.iter().map(|(name, value)| {
+                            Self::estimate_string_bytes(name)
+                                .saturating_add(Self::estimate_string_bytes(value))
+                        })))
                         .saturating_add(body.as_ref().map_or(0, |bytes| bytes.len() as u64));
                     self.fetch_reserve(&mut scratch, request_bytes)?;
                     self.fetch_charge_bytes(usize::try_from(request_bytes).unwrap_or(usize::MAX))?;
@@ -859,7 +868,7 @@ impl InterpreterCore {
                     let permit = self.approved_egress(
                         url.as_str(),
                         &method,
-                        &headers,
+                        &sent,
                         body.as_deref(),
                         &request_label,
                     );
@@ -877,7 +886,7 @@ impl InterpreterCore {
                             self.record_deferred_network_ifc_denial(
                                 url.as_str(),
                                 &method,
-                                &headers,
+                                &sent,
                                 body.as_deref(),
                             )?;
                         }
@@ -887,16 +896,18 @@ impl InterpreterCore {
                     let outcome = self.perform_net_request_bytes(
                         url.as_str().to_string(),
                         method.clone(),
-                        headers.clone(),
+                        sent,
                         body.clone(),
                         permit.unwrap_or(EgressPermit::Labels),
                     );
                     self.json_observe_label(response_label.clone())?;
                     let bytes = match outcome? {
                         NetworkRequestOutcome::Response(bytes) => bytes,
-                        NetworkRequestOutcome::Unavailable
-                        | NetworkRequestOutcome::TransportFailure => {
-                            return Err(fetch_type_error("a successful network response"));
+                        NetworkRequestOutcome::Unavailable => {
+                            return Err(self.fetch_failed("the network cannot be reached"));
+                        }
+                        NetworkRequestOutcome::TransportFailure => {
+                            return Err(self.fetch_failed("the connection failed"));
                         }
                         NetworkRequestOutcome::Denied => {
                             return Err(InterpreterError::CapabilityDenied {
@@ -916,14 +927,14 @@ impl InterpreterCore {
                         }
                     };
                     self.fetch_reserve(&mut scratch, bytes.len() as u64)?;
-                    match self.build_fetch_response(
-                        &bytes,
-                        &method,
-                        &url,
-                        control.redirect,
+                    let hop = FetchHop {
+                        method: &method,
+                        url: &url,
                         redirect_count,
-                        &response_label,
-                    )? {
+                        tainting,
+                        control: &control,
+                    };
+                    match self.build_fetch_response(&bytes, &hop, &response_label)? {
                         FetchResponseAction::Response(value) => {
                             self.verify_fetch_response_integrity(&value, &control.integrity)?;
                             self.retain_fetch_response_signal(&value, control.signal)?;
@@ -932,22 +943,36 @@ impl InterpreterCore {
                         FetchResponseAction::Redirect {
                             status,
                             url: next_url,
+                            referrer_policy,
                             reserved_bytes,
                         } => {
-                            // A caller-supplied stream has no replayable Body
-                            // source, even though this transport collected it.
-                            if status != 303 && body.is_some() && !control.body_replayable {
+                            // Once an answer came by way of another origin, it
+                            // stays marked, also when it leads back.
+                            let crossed = tainting != FetchTainting::Basic
+                                || !same_origin(&first_url, &next_url);
+                            let refused =
+                                if status != 303 && body.is_some() && !control.body_replayable {
+                                    // A caller-supplied stream has no replayable Body
+                                    // source, even though this transport collected it.
+                                    Some("the body was a stream and cannot be sent a second time")
+                                } else if crossed && control.policy.mode == FetchMode::SameOrigin {
+                                    Some("request mode cannot be \"same-origin\"")
+                                } else {
+                                    None
+                                };
+                            if let Some(reason) = refused {
                                 self.json_release_temporary(reserved_bytes);
-                                return Err(fetch_type_error(
-                                    "a replayable request body for a redirect",
-                                ));
+                                return Err(self.fetch_failed(reason));
                             }
-                            // URL parsing has already normalized host casing,
-                            // IDNA and default ports. Compare without allocating
-                            // another owned origin while staging the next hop.
-                            let cross_origin = url.scheme() != next_url.scheme()
-                                || url.host_str() != next_url.host_str()
-                                || url.port_or_known_default() != next_url.port_or_known_default();
+                            if crossed {
+                                tainting = if control.policy.mode == FetchMode::NoCors {
+                                    FetchTainting::Opaque
+                                } else {
+                                    FetchTainting::Cors
+                                };
+                            }
+                            sender.follow_policy(referrer_policy);
+                            let cross_origin = !same_origin(&url, &next_url);
                             url = next_url;
                             self.json_release_temporary(url_reserved_bytes);
                             url_reserved_bytes = reserved_bytes;
@@ -1018,14 +1043,15 @@ impl InterpreterCore {
                 details: "Fetch integrity requires its native Response".to_string(),
             });
         };
-        let slots = self.heap[id.0 as usize]
+        let body_len = self.heap[id.0 as usize]
             .fetch_response_slots()
-            .expect("Fetch created its native Response");
-        let body_len = slots
+            .expect("Fetch created its native Response")
             .body
             .as_ref()
-            .ok_or_else(|| fetch_type_error("a non-null body for response integrity"))?
-            .len();
+            .map(Vec::len);
+        let Some(body_len) = body_len else {
+            return Err(self.fetch_failed("integrity cannot be checked without a body"));
+        };
         // Parsing and matching each scan the metadata once. Admission precedes
         // hashing; the verifier retains only fixed-size digest/encoding buffers.
         self.fetch_charge_bytes(metadata.len().saturating_mul(2))?;
@@ -1044,9 +1070,7 @@ impl InterpreterCore {
             .as_deref()
             .expect("non-null body after work admission");
         if !metadata.matches(body) {
-            return Err(fetch_type_error(
-                "a response matching its integrity metadata",
-            ));
+            return Err(self.fetch_failed("integrity mismatch"));
         }
         Ok(())
     }
@@ -1100,7 +1124,7 @@ impl InterpreterCore {
             bytes = match decoded {
                 Ok(decoded) => decoded,
                 Err(ZlibOperationFailure::Data { .. }) => {
-                    return Err(fetch_type_error("a valid compressed HTTP response body"));
+                    return Err(fetch_type_error("the compressed body is damaged"));
                 }
                 Err(ZlibOperationFailure::OutputLimit) => {
                     return Err(InterpreterError::InternalError {
@@ -1137,10 +1161,7 @@ impl InterpreterCore {
     fn build_fetch_response(
         &mut self,
         raw: &[u8],
-        method: &str,
-        url: &Url,
-        redirect: FetchRedirectMode,
-        redirect_count: u8,
+        hop: &FetchHop<'_>,
         label: &Label,
     ) -> Result<FetchResponseAction, InterpreterError> {
         use frankenengine_extension_host::host_io::{
@@ -1151,8 +1172,17 @@ impl InterpreterCore {
                 details: "Fetch provider response exceeds its bounded byte contract".to_string(),
             });
         }
-        let parsed = parse_http_response(raw, method)
-            .map_err(|_| fetch_type_error("a complete, valid HTTP response"))?;
+        let FetchHop {
+            method,
+            url,
+            redirect_count,
+            tainting,
+            control,
+        } = *hop;
+        const NO_HTTP: &str = "the answer is not a complete HTTP response";
+        let Ok(parsed) = parse_http_response(raw, method) else {
+            return Err(self.fetch_failed(NO_HTTP));
+        };
         // Latin-1 headers can expand to two UTF-8 bytes. Admit native staging
         // before copying. The payload uses the shared HTTP framing parser.
         let mut scratch = (raw.len() as u64).saturating_mul(4).saturating_add(
@@ -1165,9 +1195,9 @@ impl InterpreterCore {
             self.fetch_charge_bytes(raw.len())?;
             let status = parsed.status;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                match redirect {
+                match control.redirect {
                     FetchRedirectMode::Error => {
-                        return Err(fetch_type_error("a response without an HTTP redirect"));
+                        return Err(self.fetch_failed("unexpected redirect"));
                     }
                     // As in server Fetch, expose the actual response, including
                     // Location and body, for callers handling redirects manually.
@@ -1178,7 +1208,7 @@ impl InterpreterCore {
                             .filter(|(name, _)| name.eq_ignore_ascii_case(b"location"));
                         if let Some((_, location)) = locations.next() {
                             if locations.next().is_some() {
-                                return Err(fetch_type_error("one unambiguous Location header"));
+                                return Err(self.fetch_failed("more than one Location header"));
                             }
                             self.fetch_reserve(
                                 &mut scratch,
@@ -1187,21 +1217,28 @@ impl InterpreterCore {
                                     .saturating_mul(8)
                                     .saturating_add(1024),
                             )?;
-                            let location: String =
-                                location.iter().map(|byte| char::from(*byte)).collect();
-                            let mut next_url = url
-                                .join(&location)
-                                .map_err(|_| fetch_type_error("a valid redirect Location URL"))?;
-                            if !matches!(next_url.scheme(), "http" | "https")
-                                || !next_url.username().is_empty()
-                                || next_url.password().is_some()
-                            {
-                                return Err(fetch_type_error(
-                                    "an HTTP or HTTPS redirect without embedded credentials",
-                                ));
-                            }
-                            if redirect_count == 20 {
-                                return Err(fetch_type_error("at most 20 HTTP redirects"));
+                            // Servers send letters outside ASCII as UTF-8.
+                            let location = String::from_utf8_lossy(location);
+                            let Ok(mut next_url) = url.join(&location) else {
+                                return Err(self.fetch_failed_at_url(&location, url.as_str()));
+                            };
+                            let has_credentials =
+                                !next_url.username().is_empty() || next_url.password().is_some();
+                            let refused = if !matches!(next_url.scheme(), "http" | "https") {
+                                Some("URL scheme must be a HTTP(S) scheme")
+                            } else if redirect_count == 20 {
+                                Some("redirect count exceeded")
+                            } else if has_credentials && control.policy.mode == FetchMode::Cors {
+                                Some("cross origin not allowed for request mode \"cors\"")
+                            } else if has_credentials {
+                                Some("a URL with a user name or password is not followed")
+                            } else if bad_port(&next_url) {
+                                Some("bad port")
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = refused {
+                                return Err(self.fetch_failed(reason));
                             }
                             // Removing a fragment truncates URL text but does
                             // not shrink its backing String. Retain admission
@@ -1214,6 +1251,7 @@ impl InterpreterCore {
                             return Ok(FetchResponseAction::Redirect {
                                 status,
                                 url: next_url,
+                                referrer_policy: referrer_policy_of(parsed.headers()),
                                 reserved_bytes,
                             });
                         }
@@ -1233,19 +1271,32 @@ impl InterpreterCore {
                         .collect::<String>(),
                 ));
             }
-            let status_text = parsed
-                .status_text
-                .iter()
-                .map(|byte| char::from(*byte))
-                .collect();
-            let body = if method == "HEAD" || matches!(status, 101 | 103 | 204 | 205 | 304) {
+            // Node hides these parts of an answer, but not where it came from.
+            let opaque = tainting == FetchTainting::Opaque;
+            let (status, status_text) = if opaque {
+                (0, String::new())
+            } else {
+                let text = parsed.status_text.iter();
+                (status, text.map(|byte| char::from(*byte)).collect())
+            };
+            let body = if opaque
+                || method == "HEAD"
+                || matches!(parsed.status, 101 | 103 | 204 | 205 | 304)
+            {
                 None
             } else {
-                let bytes = parsed
-                    .body_bytes()
-                    .map_err(|_| fetch_type_error("a complete HTTP body"))?
-                    .into_owned();
-                Some(self.decode_fetch_response_body(bytes, &fields, &mut scratch)?)
+                let Ok(bytes) = parsed.body_bytes() else {
+                    return Err(self.fetch_failed(NO_HTTP));
+                };
+                let bytes = bytes.into_owned();
+                match self.decode_fetch_response_body(bytes, &fields, &mut scratch) {
+                    Ok(bytes) => Some(bytes),
+                    // Its one error of this type is about the body.
+                    Err(InterpreterError::TypeError { got: reason, .. }) => {
+                        return Err(self.fetch_failed(&reason));
+                    }
+                    Err(error) => return Err(error),
+                }
             };
             self.alloc_fetch_response(
                 FetchResponseSlots {
@@ -1258,7 +1309,7 @@ impl InterpreterCore {
                     body_stream: None,
                     signal: None,
                     redirected: redirect_count != 0,
-                    response_type: default_fetch_response_type(),
+                    response_type: tainting.response_type().to_string(),
                 },
                 fields,
                 true,
@@ -1312,7 +1363,7 @@ impl InterpreterCore {
             .heap
             .get(id.0 as usize)
             .and_then(HeapObject::fetch_response_slots)
-            .ok_or_else(|| fetch_type_error("a Response receiver"))?;
+            .ok_or_else(illegal_invocation)?;
         Ok(match key {
             "status" => Value::Int(i64::from(slots.status)),
             "statusText" => {
@@ -1335,7 +1386,7 @@ impl InterpreterCore {
                 ))?;
                 Value::str(slots.response_type.as_str())
             }
-            _ => return Err(fetch_type_error("a known Response getter")),
+            _ => return Err(fetch_state_error("a getter that Response does not have")),
         })
     }
 
@@ -1367,7 +1418,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let method = builtin.display_name();
         if !RESPONSE_METHODS.contains(&method) {
-            return Err(fetch_type_error("a known Response method"));
+            return Err(fetch_state_error("a method that Response does not have"));
         }
         let receiver = receiver.unwrap_or(Value::Undefined);
         let id = match &receiver {
@@ -1398,8 +1449,8 @@ impl InterpreterCore {
             let pins = core.gc_pin_network_values([receiver.clone()]);
             let result = (|| {
                 if method == "clone" {
-                    let id = id.ok_or_else(|| fetch_type_error("a Response receiver"))?;
-                    core.ensure_fetch_body_usable(Some(module), id)?;
+                    let id = id.ok_or_else(illegal_invocation)?;
+                    core.ensure_fetch_body_usable(Some(module), id, USED_RESPONSE)?;
                     let copy = core.clone_fetch_response(id, &label)?;
                     core.gc_pin_network_values([Value::Object(copy)]);
                     core.clone_fetch_body_stream(Some(module), id, copy, &label)?;
@@ -1420,7 +1471,7 @@ impl InterpreterCore {
                     None => core.complete_fetch_promise(
                         Some(module),
                         promise,
-                        Err(fetch_type_error("a Response receiver")),
+                        Err(illegal_invocation()),
                         label,
                     ),
                 };
@@ -1615,10 +1666,10 @@ impl InterpreterCore {
         let (body, body_used) = match self.heap[id.0 as usize].host_slots() {
             Some(HostObjectSlots::FetchResponse(slots)) => (&slots.body, slots.body_used),
             Some(HostObjectSlots::FetchRequest(slots)) => (&slots.body, slots.body_used),
-            _ => return Err(fetch_type_error("a Request or Response body")),
+            _ => return Err(fetch_state_error("no request and no response")),
         };
         if body_used && !already_disturbed {
-            return Err(fetch_type_error("an unused Request or Response body"));
+            return Err(fetch_type_error(BODY_WAS_READ));
         }
         let has_body = body.is_some();
         if already_disturbed && (!body_used || !has_body) {
@@ -1756,7 +1807,7 @@ impl InterpreterCore {
         let headers = match self.heap[id.0 as usize].host_slots() {
             Some(HostObjectSlots::FetchResponse(slots)) => slots.headers,
             Some(HostObjectSlots::FetchRequest(slots)) => slots.headers,
-            _ => return Err(fetch_type_error("a Request or Response body")),
+            _ => return Err(fetch_state_error("no request and no response")),
         };
         self.json_observe_reachable_value(&Value::Object(headers))?;
         let fields = &self.heap[headers.0 as usize]
@@ -1797,7 +1848,7 @@ impl InterpreterCore {
         let object = &self.heap[id.0 as usize];
         let slots = object.fetch_response_slots().expect("validated response");
         if slots.body_used {
-            return Err(fetch_type_error("an unused Response body"));
+            return Err(fetch_type_error(USED_RESPONSE));
         }
         let headers = slots.headers;
         let response_bytes =
@@ -1842,10 +1893,10 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let method = builtin.display_name();
         if !HEADERS_METHODS.contains(&method) {
-            return Err(fetch_type_error("a known Headers method"));
+            return Err(fetch_state_error("a method that Headers does not have"));
         }
         let Some(Value::Object(id)) = receiver else {
-            return Err(fetch_type_error("a Headers receiver"));
+            return Err(illegal_invocation());
         };
         if self
             .heap
@@ -1853,7 +1904,7 @@ impl InterpreterCore {
             .and_then(HeapObject::fetch_headers_slots)
             .is_none()
         {
-            return Err(fetch_type_error("a Headers receiver"));
+            return Err(illegal_invocation());
         }
         let label = self.fetch_receiver_label(id, args, receiver_register)?;
         self.scoped_conversion(|core| {
@@ -1863,12 +1914,9 @@ impl InterpreterCore {
                 let name = if method == "getSetCookie" {
                     "set-cookie".to_string()
                 } else {
-                    let value = core.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-                    core.fetch_string(Some(module), value, &mut scratch)?
+                    core.fetch_header_argument(module, args, 0, method, &mut scratch)?
                 };
-                if !http_token(&name) {
-                    return Err(fetch_type_error("a valid HTTP header name"));
-                }
+                check_header_name(&name, method)?;
                 let field_count = core.heap[id.0 as usize]
                     .fetch_headers_slots()
                     .expect("validated headers")

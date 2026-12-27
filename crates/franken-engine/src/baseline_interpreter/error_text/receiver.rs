@@ -211,7 +211,7 @@ impl InterpreterCore {
                 "Cannot read private member #{method} from an object whose class did not declare it"
             ),
             "TextEncoder" => "Receiver must be an instance of class TextEncoder".to_string(),
-            "Response" => "Illegal invocation".to_string(),
+            "Request" | "Response" => "Illegal invocation".to_string(),
             "ArrayBuffer"
             | "DataView"
             | "Error"

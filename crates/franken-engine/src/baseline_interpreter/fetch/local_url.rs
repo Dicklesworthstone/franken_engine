@@ -6,6 +6,9 @@
 use super::local_url_codec::{self as codec, DecodeError};
 use super::*;
 
+/// Node says this also about a blob.
+const NO_DATA: &str = "failed to fetch the data URL";
+
 impl InterpreterCore {
     pub(super) fn perform_local_fetch_request(
         &mut self,
@@ -32,8 +35,9 @@ impl InterpreterCore {
     }
 
     fn local_data_response(&mut self, url: &Url, method: &str) -> Result<Value, InterpreterError> {
-        let parts = codec::split_data_url(url.as_str())
-            .map_err(|_| fetch_type_error("a data URL containing a comma"))?;
+        let Ok(parts) = codec::split_data_url(url.as_str()) else {
+            return Err(self.fetch_failed(NO_DATA));
+        };
         // The forgiving decoder holds UTF-16 input/sextets/output vectors.
         // MIME parsing additionally owns parameter strings and tree nodes.
         // Admit both before either parser allocates, including the eventual
@@ -62,7 +66,7 @@ impl InterpreterCore {
                             self.memory_budget_error(u64::MAX, self.heap_object_count_u32())
                         }
                         DecodeError::InvalidUrl | DecodeError::InvalidBase64 => {
-                            fetch_type_error("a valid data URL payload")
+                            self.fetch_failed(NO_DATA)
                         }
                     },
                 )?;
@@ -103,12 +107,14 @@ impl InterpreterCore {
         method: &str,
         headers: &[(String, String)],
     ) -> Result<Value, InterpreterError> {
+        // Node has this text also for a URL that names no blob.
+        const REFUSED: &str = "invalid method";
         if method != "GET" {
-            return Err(fetch_type_error("GET for a blob URL"));
+            return Err(self.fetch_failed(REFUSED));
         }
-        let blob = self
-            .registered_blob_url(url.as_str())?
-            .ok_or_else(|| fetch_type_error("a registered, unrevoked local blob URL"))?;
+        let Some(blob) = self.registered_blob_url(url.as_str())? else {
+            return Err(self.fetch_failed(REFUSED));
+        };
         let (length, type_length) = self
             .blob_data(&Value::Object(blob))
             .map(|data| (data.bytes.len(), data.content_type.len()))
@@ -122,12 +128,20 @@ impl InterpreterCore {
             Some((_, range)) => {
                 self.fetch_charge_bytes(range.len())?;
                 if ranges.next().is_some() {
-                    return Err(fetch_type_error("one satisfiable blob byte range"));
+                    return Err(self.fetch_failed(NO_DATA));
                 }
-                Some(
-                    codec::parse_blob_range(range, length)
-                        .ok_or_else(|| fetch_type_error("one satisfiable blob byte range"))?,
-                )
+                let selected = codec::parse_blob_range(range, length);
+                if selected.is_none() {
+                    // Only the length of this blob can be what is wrong with a
+                    // range that another one has.
+                    let outside = codec::parse_blob_range(range, usize::MAX).is_some();
+                    return Err(self.fetch_failed(if outside {
+                        "Range start is greater than the blob's size."
+                    } else {
+                        NO_DATA
+                    }));
+                }
+                selected
             }
             None => None,
         };

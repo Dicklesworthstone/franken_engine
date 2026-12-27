@@ -1,0 +1,37 @@
+23	priority nope => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+24	priority symbol => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+60	cache x => throws TypeError: Request constructor: x is not an accepted type. Expected one of default, no-store, reload, no-cache, force-cache, only-if-cached. | 
+61	credentials x => throws TypeError: Request constructor: x is not an accepted type. Expected one of omit, same-origin, include. | 
+62	mode x => throws TypeError: Request constructor: x is not an accepted type. Expected one of navigate, same-origin, no-cors, cors. | 
+63	redirect x => throws TypeError: Request constructor: x is not an accepted type. Expected one of follow, manual, error. | 
+64	referrerPolicy x => throws TypeError: Request constructor: x is not an accepted type. Expected one of , no-referrer, no-referrer-when-downgrade, same-origin, origin, strict-origin, origin-when-cross-origin, strict-origin-when-cross-origin, unsafe-url. | 
+65	duplex x => throws TypeError: Request constructor: x is not an accepted type. Expected one of half. | 
+66	cache null => throws TypeError: Request constructor: null is not an accepted type. Expected one of default, no-store, reload, no-cache, force-cache, only-if-cached. | 
+67	mode {} => throws TypeError: Request constructor: [object Object] is not an accepted type. Expected one of navigate, same-origin, no-cors, cors. | 
+68	cache Symbol(s) => throws TypeError: Request constructor: init.cache is a symbol, which cannot be converted to a DOMString. | 
+69	method Symbol(s) => throws TypeError: Request constructor: init.method is a symbol, which cannot be converted to a DOMString. | 
+70	integrity Symbol(s) => throws TypeError: Request constructor: init.integrity is a symbol, which cannot be converted to a DOMString. | 
+73	signal 5 => throws TypeError: Failed to construct 'Request': member signal is not of type AbortSignal. | 
+74	signal {} => throws TypeError: Failed to construct 'Request': member signal is not of type AbortSignal. | 
+75	signal x => throws TypeError: Failed to construct 'Request': member signal is not of type AbortSignal. | 
+76	signal 5 => throws TypeError: Failed to construct 'Request': member signal is not of type AbortSignal. | 
+77	signal Symbol(s) => throws TypeError: Failed to construct 'Request': member signal is not of type AbortSignal. | 
+78	signal true => throws TypeError: Failed to construct 'Request': member signal is not of type AbortSignal. | 
+79	signal () => 1 => throws TypeError: Failed to construct 'Request': member signal is not of type AbortSignal. | 
+80	signal class A {} => throws TypeError: Failed to construct 'Request': member signal is not of type AbortSignal. | 
+81	signal [1,{"a":{"b":{"c":1}}}] => throws TypeError: Failed to construct 'Request': member signal is not of type AbortSignal. | 
+99	headers [5] => throws TypeError: Request constructor: init.headers[0] (5) is not iterable. | 
+100	headers ["ab"] => throws TypeError: Request constructor: init.headers[0] ("ab") is not iterable. | 
+101	headers [{}] => throws TypeError: Request constructor: init.headers[0] is not iterable. | 
+102	headers [null] => throws TypeError: Request constructor: init.headers[0] (null) is not iterable. | 
+103	headers [["a","b"],5] => throws TypeError: Request constructor: init.headers[1] (5) is not iterable. | 
+104	headers [["a",null]] => throws TypeError: Request constructor: init.headers[0][1] is a symbol, which cannot be converted to a DOMString. | 
+109	headers {} => throws TypeError: Request constructor: init.headers is a symbol, which cannot be converted to a DOMString. | 
+110	headers {} => throws TypeError: Request constructor: init.headers is a symbol, which cannot be converted to a DOMString. | 
+125	init 5 => throws TypeError: Request constructor: Expected 5 to be one of: Null, Undefined, Object. | 
+126	init x => throws TypeError: Request constructor: Expected x to be one of: Null, Undefined, Object. | 
+127	init true => throws TypeError: Request constructor: Expected true to be one of: Null, Undefined, Object. | 
+131	init 5 => throws TypeError: Request constructor: Expected 5 to be one of: Null, Undefined, Object. | 
+134	body symbol => throws TypeError: Request constructor: init.body is a symbol, which cannot be converted to a DOMString. | 
+145	order: member, url => throws TypeError: Request constructor: x is not an accepted type. Expected one of default, no-store, reload, no-cache, force-cache, only-if-cached. | 
+146	order: signal, url => throws TypeError: Request constructor: x is not an accepted type. Expected one of default, no-store, reload, no-cache, force-cache, only-if-cached. | 

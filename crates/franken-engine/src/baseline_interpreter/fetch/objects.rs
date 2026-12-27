@@ -13,25 +13,33 @@ pub(in crate::baseline_interpreter) struct FetchHeadersIteratorSlots {
     pub kind: RuntimeTypedArrayIteratorKind,
 }
 
-fn header_pair_error() -> InterpreterError {
-    fetch_type_error("a two-item iterable header pair")
+pub(super) fn check_header_name(name: &str, method: &str) -> Result<(), InterpreterError> {
+    if http_token(name) {
+        return Ok(());
+    }
+    Err(fetch_type_error(format!(
+        "Headers.{method}: \"{name}\" is an invalid header name."
+    )))
 }
 
-fn normalize_header_pair(name: &mut str, value: &mut String) -> Result<(), InterpreterError> {
-    if !http_token(name) {
-        return Err(fetch_type_error("a valid HTTP header name"));
-    }
-    if value.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
-        return Err(fetch_type_error(
-            "an HTTP header value without NUL or line breaks",
-        ));
+/// `method` is the one that the text of an error names.
+fn normalize_header_pair(
+    name: &mut str,
+    value: &mut String,
+    method: &str,
+) -> Result<(), InterpreterError> {
+    check_header_name(name, method)?;
+    *value = value.trim_matches([' ', '\t', '\r', '\n']).to_string();
+    if value.contains(['\0', '\r', '\n']) {
+        return Err(fetch_type_error(format!(
+            "Headers.{method}: \"{value}\" is an invalid header value."
+        )));
     }
     name.make_ascii_lowercase();
-    *value = value.trim_matches([' ', '\t']).to_string();
     Ok(())
 }
 
-fn append_header_field(fields: &mut Vec<(String, String)>, name: String, value: String) {
+pub(super) fn append_header_field(fields: &mut Vec<(String, String)>, name: String, value: String) {
     if name != "set-cookie"
         && let Some((_, existing)) = fields.iter_mut().find(|(key, _)| *key == name)
     {
@@ -156,10 +164,15 @@ impl InterpreterCore {
                 .saturating_mul(2),
         )?;
         self.fetch_charge_bytes(text.len())?;
-        if text.encode_utf16().any(|unit| unit > 255) {
-            return Err(fetch_type_error(
-                "a ByteString containing only Latin-1 code units",
-            ));
+        if let Some((index, unit)) = text
+            .encode_utf16()
+            .enumerate()
+            .find(|(_, unit)| *unit > 255)
+        {
+            return Err(fetch_type_error(format!(
+                "Cannot convert argument to a ByteString because the character at index {index} \
+                 has a value of {unit} which is greater than 255."
+            )));
         }
         Ok(text.as_utf8_projection().to_string())
     }
@@ -181,10 +194,11 @@ impl InterpreterCore {
 
     /// Convert HeadersInit once, before validating or filling a header list.
     /// The same conversion is shared by Headers, ResponseInit and fetch init.
-    pub(in crate::baseline_interpreter) fn fetch_convert_headers_init(
+    pub(super) fn fetch_convert_headers_init(
         &mut self,
         module: &Ir3Module,
         input: Value,
+        owner: FetchOwner,
         scratch: &mut u64,
     ) -> Result<Vec<(String, String)>, InterpreterError> {
         if matches!(input, Value::Undefined) {
@@ -192,7 +206,8 @@ impl InterpreterCore {
         }
         if !input.is_object_like() {
             return Err(fetch_type_error(
-                "a header record or iterable of header pairs",
+                "Headers constructor: Argument 1 could not be converted to one of: \
+                 sequence<sequence<ByteString>>, record<ByteString, ByteString>.",
             ));
         }
         self.json_observe_reachable_value(&input)?;
@@ -203,7 +218,7 @@ impl InterpreterCore {
                 let iterator =
                     self.init_iterator_from_state(input.clone(), initial, IterationKind::ForOf)?;
                 self.gc_pin_network_values([iterator.clone()]);
-                let mut invalid_length = false;
+                let mut wrong_length = None;
                 loop {
                     self.json_charge_work()?;
                     let pair = self.advance_for_of_iterator(Some(module), iterator.clone())?;
@@ -212,9 +227,10 @@ impl InterpreterCore {
                         break;
                     };
                     let pair_pins = self.gc_pin_network_values([pair.clone()]);
-                    let converted = self.fetch_convert_header_pair(module, pair, scratch);
+                    let converted =
+                        self.fetch_convert_header_pair(module, pair, owner, fields.len(), scratch);
                     self.gc_unpin_network_values(pair_pins);
-                    let (name, value, valid_length) = match converted {
+                    let (name, value, length) = match converted {
                         Ok(pair) => pair,
                         Err(error) => {
                             return self.array_from_close_after_error(
@@ -224,13 +240,18 @@ impl InterpreterCore {
                             );
                         }
                     };
-                    invalid_length |= !valid_length;
+                    if length != 2 && wrong_length.is_none() {
+                        wrong_length = Some(length);
+                    }
                     self.fetch_stage_header_pair(&mut fields, name, value, scratch)?;
                 }
                 // Sequence conversion observes every pair before Headers.fill
                 // rejects a pair whose converted sequence has the wrong length.
-                if invalid_length {
-                    return Err(header_pair_error());
+                if let Some(length) = wrong_length {
+                    return Err(fetch_type_error(format!(
+                        "Headers constructor: expected name/value pair to be length 2, found \
+                         {length}."
+                    )));
                 }
                 return Ok(fields);
             }
@@ -250,11 +271,10 @@ impl InterpreterCore {
                 if !descriptor.is_some_and(|fields| fields.enumerable == Some(true)) {
                     continue;
                 }
-                let Value::Str(key_text) = key_value else {
-                    return Err(fetch_type_error("a string header record key"));
-                };
-                let name = self.fetch_object_byte_string(module, Value::Str(key_text), scratch)?;
+                self.refuse_fetch_record_symbol(module, owner, &key_value, None)?;
+                let name = self.fetch_object_byte_string(module, key_value.clone(), scratch)?;
                 let value = self.get_v(module, &input, &key)?;
+                self.refuse_fetch_record_symbol(module, owner, &key_value, Some(&value))?;
                 let value_pins = self.gc_pin_network_values([value.clone()]);
                 let converted = self.fetch_object_byte_string(module, value, scratch);
                 self.gc_unpin_network_values(value_pins);
@@ -270,14 +290,24 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         pair: Value,
+        owner: FetchOwner,
+        index: usize,
         scratch: &mut u64,
-    ) -> Result<(String, String, bool), InterpreterError> {
+    ) -> Result<(String, String, usize), InterpreterError> {
+        let subject = format!(
+            "{}: {}[{index}]",
+            self.fetch_owner_name(owner),
+            self.fetch_member_name(owner, "headers")
+        );
         if !pair.is_object_like() {
-            return Err(header_pair_error());
+            let shown = self.fetch_shown(Some(module), &pair)?;
+            return Err(fetch_type_error(format!(
+                "{subject} ({shown}) is not iterable."
+            )));
         }
-        let initial = self
-            .prepare_custom_for_of_state(module, &pair)?
-            .ok_or_else(header_pair_error)?;
+        let Some(initial) = self.prepare_custom_for_of_state(module, &pair)? else {
+            return Err(fetch_type_error(format!("{subject} is not iterable.")));
+        };
         let iterator = self.init_iterator_from_state(pair, initial, IterationKind::ForOf)?;
         let pins = self.gc_pin_network_values([iterator.clone()]);
         let result = (|| {
@@ -292,7 +322,9 @@ impl InterpreterCore {
                     break;
                 };
                 let item_pins = self.gc_pin_network_values([item.clone()]);
-                let converted = self.fetch_object_byte_string(module, item, scratch);
+                let converted = self
+                    .refuse_fetch_symbol(&item, "ByteString", |_| format!("{subject}[{count}]"))
+                    .and_then(|()| self.fetch_object_byte_string(module, item, scratch));
                 self.gc_unpin_network_values(item_pins);
                 let text = match converted {
                     Ok(text) => text,
@@ -307,7 +339,7 @@ impl InterpreterCore {
                 }
                 count = count.saturating_add(1);
             }
-            Ok((name, value, count == 2))
+            Ok((name, value, count))
         })();
         self.gc_unpin_network_values(pins);
         result
@@ -329,7 +361,7 @@ impl InterpreterCore {
         let mut normalized: Vec<(String, String)> = Vec::with_capacity(fields.len());
         for (mut name, mut value) in fields {
             self.fetch_charge_bytes(name.len().saturating_add(value.len()))?;
-            normalize_header_pair(&mut name, &mut value)?;
+            normalize_header_pair(&mut name, &mut value, "append")?;
             if name != "set-cookie" {
                 // Combining is a linear search; charge every possible string
                 // comparison before it runs, including long common prefixes.
@@ -353,7 +385,12 @@ impl InterpreterCore {
             core.json_observe_label(label)?;
             let mut scratch = 0;
             let result = (|| {
-                let fields = core.fetch_convert_headers_init(module, input, &mut scratch)?;
+                let fields = core.fetch_convert_headers_init(
+                    module,
+                    input,
+                    FetchOwner::Headers,
+                    &mut scratch,
+                )?;
                 let fields = core.fetch_fill_header_fields(fields, &mut scratch)?;
                 let prototype = core.ensure_builtin_prototype("Headers")?;
                 let id = core.alloc_object_with_prototype(Some(prototype))?;
@@ -386,7 +423,7 @@ impl InterpreterCore {
             {
                 Ok(*id)
             }
-            _ => Err(fetch_type_error("a Headers receiver")),
+            _ => Err(illegal_invocation()),
         }
     }
 
@@ -406,9 +443,7 @@ impl InterpreterCore {
             "get" | "has" | "delete" | "forEach" => 1,
             _ => 0,
         };
-        if args.count < required {
-            return Err(fetch_type_error("the required Headers method arguments"));
-        }
+        check_argument_count(&format!("Headers.{method}"), required, args.count)?;
         if matches!(method, "get" | "has" | "getSetCookie") {
             return self.dispatch_fetch_headers_method(
                 module,
@@ -445,10 +480,27 @@ impl InterpreterCore {
                 }
                 "forEach" => core.fetch_headers_for_each(module, id, args),
                 "append" | "set" | "delete" => core.mutate_fetch_headers(module, id, method, args),
-                _ => Err(fetch_type_error("a known Headers method")),
+                _ => Err(fetch_state_error("a method that Headers does not have")),
             })();
             core.finish_fetch_object_result(result)
         })
+    }
+
+    /// The name or the value that a method of `Headers` is given.
+    pub(super) fn fetch_header_argument(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+        index: u32,
+        method: &str,
+        scratch: &mut u64,
+    ) -> Result<String, InterpreterError> {
+        let value = self.arg_or_undefined(args, index)?;
+        self.refuse_fetch_symbol(&value, "ByteString", |_| {
+            let argument = if index == 0 { "name" } else { "value" };
+            format!("Headers.{method}: {argument}")
+        })?;
+        self.fetch_object_byte_string(module, value, scratch)
     }
 
     fn mutate_fetch_headers(
@@ -460,20 +512,18 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let mut scratch = 0;
         let result = (|| {
-            let name = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-            let mut name = self.fetch_object_byte_string(module, name, &mut scratch)?;
+            let mut name = self.fetch_header_argument(module, args, 0, method, &mut scratch)?;
             let mut value = if method == "delete" {
                 String::new()
             } else {
-                let value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                self.fetch_object_byte_string(module, value, &mut scratch)?
+                self.fetch_header_argument(module, args, 1, method, &mut scratch)?
             };
-            normalize_header_pair(&mut name, &mut value)?;
+            normalize_header_pair(&mut name, &mut value, method)?;
             let slots = self.heap[id.0 as usize]
                 .fetch_headers_slots()
                 .expect("checked receiver");
             if slots.immutable {
-                return Err(fetch_type_error("mutable Headers"));
+                return Err(fetch_type_error("immutable"));
             }
             let retained = Self::estimate_host_object_slots_bytes(
                 self.heap[id.0 as usize].host_slots().expect("header slots"),
@@ -617,8 +667,10 @@ impl InterpreterCore {
         receiver: Option<Value>,
         receiver_register: Option<u32>,
     ) -> Result<Value, InterpreterError> {
+        const NO_ITERATOR: &str =
+            "'next' called on an object that does not implement interface Headers Iterator.";
         let Some(Value::Object(id)) = receiver else {
-            return Err(fetch_type_error("a Headers Iterator receiver"));
+            return Err(fetch_type_error(NO_ITERATOR));
         };
         let slots = match self
             .heap
@@ -626,7 +678,7 @@ impl InterpreterCore {
             .and_then(|object| object.host_slots())
         {
             Some(HostObjectSlots::FetchHeadersIterator(slots)) => slots.clone(),
-            _ => return Err(fetch_type_error("a Headers Iterator receiver")),
+            _ => return Err(fetch_type_error(NO_ITERATOR)),
         };
         let label = self.fetch_receiver_label(id, args, receiver_register)?;
         self.scoped_conversion(|core| {
@@ -685,7 +737,9 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let callback = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         if !callback.is_callable() {
-            return Err(fetch_type_error("a callable Headers.forEach callback"));
+            return Err(fetch_type_error(
+                "Failed to execute 'forEach' on 'Headers': parameter 1 is not of type 'Function'.",
+            ));
         }
         let this_arg = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let receiver = Value::Object(id);
@@ -731,38 +785,53 @@ impl InterpreterCore {
 }
 
 impl InterpreterCore {
+    fn fetch_response_status(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+    ) -> Result<u16, InterpreterError> {
+        if let Value::BigInt(digits) = &value {
+            return Ok(response_status(digits.parse().unwrap_or(f64::NAN)));
+        }
+        let mut observed = None;
+        let number = self.builtin_argument_to_number(Some(module), value, &mut observed)?;
+        if let Some(observed) = observed {
+            self.json_observe_label(observed)?;
+        }
+        Ok(response_status(number))
+    }
+
     fn fetch_response_init(
         &mut self,
         module: &Ir3Module,
         init: Value,
         scratch: &mut u64,
     ) -> Result<ResponseInit, InterpreterError> {
-        if !matches!(init, Value::Undefined | Value::Null) && !init.is_object_like() {
-            return Err(fetch_type_error("a Response init dictionary"));
-        }
+        self.check_fetch_dictionary(Some(module), &init, FetchOwner::Response)?;
         self.json_observe_reachable_value(&init)?;
         let pins = self.gc_pin_network_values([init.clone()]);
         let result = (|| {
             // Web IDL dictionary members convert immediately after Get, in
             // lexicographic order. Header filling is a later operation.
             let headers = self.fetch_property(Some(module), &init, "headers")?;
-            let fields = self.fetch_convert_headers_init(module, headers, scratch)?;
+            let fields =
+                self.fetch_convert_headers_init(module, headers, FetchOwner::Response, scratch)?;
             let status = self.fetch_property(Some(module), &init, "status")?;
             let status = if matches!(status, Value::Undefined) {
                 200
             } else {
-                let mut observed = None;
-                let number =
-                    self.builtin_argument_to_number(Some(module), status, &mut observed)?;
-                if let Some(observed) = observed {
-                    self.json_observe_label(observed)?;
-                }
-                response_status(number)
+                self.fetch_response_status(module, status)?
             };
             let status_text = self.fetch_property(Some(module), &init, "statusText")?;
             let status_text = if matches!(status_text, Value::Undefined) {
                 String::new()
             } else {
+                self.refuse_fetch_member_symbol(
+                    &status_text,
+                    "ByteString",
+                    FetchOwner::Response,
+                    "statusText",
+                )?;
                 self.fetch_object_byte_string(module, status_text, scratch)?
             };
             Ok(ResponseInit {
@@ -789,17 +858,18 @@ impl InterpreterCore {
         if !(200..=599).contains(&init.status) {
             return Err(self.throw_js_error(
                 "RangeError",
-                "Response status must be between 200 and 599".to_string(),
+                "init[\"status\"] must be in the range of 200 to 599, inclusive.".to_string(),
             ));
         }
         if !valid_status_text(&init.status_text) {
-            return Err(fetch_type_error("a valid HTTP status message"));
+            return Err(fetch_type_error("Invalid statusText"));
         }
         let mut fields = self.fetch_fill_header_fields(init.fields, scratch)?;
         if body.is_some() && matches!(init.status, 204 | 205 | 304) {
-            return Err(fetch_type_error(
-                "a null body for a null-body response status",
-            ));
+            return Err(fetch_type_error(format!(
+                "Response constructor: Invalid response status code {}",
+                init.status
+            )));
         }
         if let Some(content_type) = content_type
             && !fields.iter().any(|(name, _)| name == "content-type")
@@ -846,6 +916,13 @@ impl InterpreterCore {
             let pins = core.gc_pin_network_values([body.clone(), init.clone()]);
             let mut scratch = 0;
             let result = (|| {
+                core.refuse_fetch_symbol(&body, "DOMString", |core| {
+                    if core.names_fetch_values_as_node_22() {
+                        "undefined: undefined".to_string()
+                    } else {
+                        "Response: body".to_string()
+                    }
+                })?;
                 let body = core.normalize_fetch_body(Some(module), body, &mut scratch)?;
                 core.gc_pin_network_values([body.clone()]);
                 let init = core.fetch_response_init(module, init, &mut scratch)?;
@@ -868,8 +945,8 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let method = builtin.display_name();
-        if matches!(method, "json" | "redirect") && args.count == 0 {
-            return Err(fetch_type_error("the required Response factory argument"));
+        if matches!(method, "json" | "redirect") {
+            check_argument_count(&format!("Response.{method}"), 1, args.count)?;
         }
         let label = self.join_arg_range_label(args)?;
         self.scoped_conversion(|core| {
@@ -893,7 +970,7 @@ impl InterpreterCore {
                             Value::Undefined,
                         )?;
                         let Value::Str(text) = serialized else {
-                            return Err(fetch_type_error("a JSON-serializable Response value"));
+                            return Err(fetch_type_error("Value is not JSON serializable"));
                         };
                         core.fetch_reserve(
                             &mut scratch,
@@ -927,28 +1004,25 @@ impl InterpreterCore {
                             status = if matches!(status_value, Value::Undefined) {
                                 302
                             } else {
-                                let mut observed = None;
-                                let number = core.builtin_argument_to_number(
-                                    Some(module),
-                                    status_value,
-                                    &mut observed,
-                                )?;
-                                if let Some(observed) = observed {
-                                    core.json_observe_label(observed)?;
-                                }
-                                response_status(number)
+                                core.fetch_response_status(module, status_value)?
                             };
                             core.fetch_reserve(
                                 &mut scratch,
                                 (url.len() as u64).saturating_mul(6).saturating_add(1024),
                             )?;
-                            let url = Url::parse(&url)
-                                .map_err(|_| fetch_type_error("an absolute redirect URL"))?;
+                            let url = match Url::parse(&url) {
+                                Ok(url) => url,
+                                Err(_) => {
+                                    return Err(core.fetch_url_error(
+                                        format!("Failed to parse URL from {url}"),
+                                        &url,
+                                    ));
+                                }
+                            };
                             if !matches!(status, 301 | 302 | 303 | 307 | 308) {
                                 return Err(core.throw_js_error(
                                     "RangeError",
-                                    "Response.redirect status must be a redirect status"
-                                        .to_string(),
+                                    format!("Invalid status code {status}"),
                                 ));
                             }
                             core.fetch_stage_header_pair(
@@ -979,7 +1053,7 @@ impl InterpreterCore {
                         core.join_into_pending_hostcall_result_label(Some(label))?;
                         Ok(Value::Object(id))
                     }
-                    _ => Err(fetch_type_error("a known Response factory")),
+                    _ => Err(fetch_state_error("a function that Response does not have")),
                 }
             })();
             let result = core.finish_fetch_object_result(result);
@@ -1122,7 +1196,7 @@ mod tests {
         ] {
             let mut name = name.to_string();
             let mut value = value.to_string();
-            normalize_header_pair(&mut name, &mut value).unwrap();
+            normalize_header_pair(&mut name, &mut value, "append").unwrap();
             append_header_field(&mut fields, name, value);
         }
         assert_eq!(
@@ -1135,8 +1209,33 @@ mod tests {
                 ("x-latin".to_string(), "\u{e9}".to_string()),
             ]
         );
-        for (name, value) in [("", "a"), ("x y", "a"), ("x", "a\r\nb"), ("x", "\0")] {
-            assert!(normalize_header_pair(&mut name.to_string(), &mut value.to_string()).is_err());
+        for (name, value, expected) in [
+            ("", "a", "Headers.set: \"\" is an invalid header name."),
+            (
+                "x y",
+                "a",
+                "Headers.set: \"x y\" is an invalid header name.",
+            ),
+            (
+                "x",
+                " a\r\nb\n",
+                "Headers.set: \"a\r\nb\" is an invalid header value.",
+            ),
+            ("x", "\0", "Headers.set: \"\0\" is an invalid header value."),
+        ] {
+            assert_eq!(
+                normalize_header_pair(&mut name.to_string(), &mut value.to_string(), "set"),
+                Err(InterpreterError::type_error(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn line_breaks_around_a_header_value_are_removed() {
+        for value in ["\r\n a\t\n", "a\n", "a"] {
+            let mut value = value.to_string();
+            normalize_header_pair(&mut "x".to_string(), &mut value, "append").unwrap();
+            assert_eq!(value, "a");
         }
     }
 

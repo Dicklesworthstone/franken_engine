@@ -321,7 +321,7 @@ fn request_signals_follow_native_dependencies_and_can_be_detached() {
 }
 
 #[test]
-fn request_rejects_malformed_inputs_and_explicitly_unsupported_policy_options() {
+fn request_rejects_malformed_inputs_and_policies_without_a_meaning() {
     assert_script(
         r#"
         let rejected = 0;
@@ -336,16 +336,23 @@ fn request_rejects_malformed_inputs_and_explicitly_unsupported_policy_options() 
             () => new Request("https://example.com", {signal: {aborted: false}}),
             () => new Request("https://example.com", {window: {}}),
             () => new Request("https://example.com", {duplex: "full"}),
-            () => new Request("https://example.com", {mode: "no-cors"}),
-            () => new Request("https://example.com", {credentials: "include"}),
+            () => new Request("https://example.com", {mode: "navigate"}),
+            () => new Request("https://example.com", {mode: "no-cors", method: "PUT"}),
+            () => new Request("https://example.com", {credentials: "maybe"}),
             () => new Request("https://example.com", {cache: "only-if-cached"}),
-            () => new Request("https://example.com", {keepalive: true}),
-            () => new Request("https://example.com", {referrer: "https://other.example"})
+            () => new Request("https://example.com", {referrerPolicy: "maybe"}),
+            () => new Request("https://example.com", {referrer: "/other"})
         ];
         for (const make of invalid) {
             try { make(); } catch (error) { if (error.name === "TypeError") rejected++; }
         }
-        check(rejected === invalid.length, "invalid or unsupported policy cannot disappear");
+        check(rejected === invalid.length, "an invalid policy cannot disappear");
+        const kept = new Request("https://example.com", {
+            mode: "no-cors", credentials: "include", cache: "reload", keepalive: true,
+            referrer: "https://other.example", referrerPolicy: "origin"
+        }).clone();
+        check([kept.mode, kept.credentials, kept.cache, kept.keepalive, kept.referrer, kept.referrerPolicy].join()
+            === "no-cors,include,reload,true,https://other.example/,origin", "a policy is kept");
         const custom = new Request("https://example.com", {method: "patch", headers: {"x-latin": "\u00e9"}});
         check(custom.method === "patch" && custom.headers.get("x-latin") === "\u00e9", "pure object keeps custom method and Latin-1");
         console.log("ok");

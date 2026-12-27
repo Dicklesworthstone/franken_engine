@@ -489,7 +489,12 @@ fn fetch_negotiates_content_codings_without_mutating_request_headers() {
         ("{}", "gzip, deflate, br", false),
         ("{Range: 'bytes=0-7'}", "identity", false),
         ("{'Accept-Encoding': 'gzip'}", "gzip", true),
-        ("{Range: 'bytes=0-7', 'Accept-Encoding': 'br'}", "br", true),
+        // As in Node, a part is asked for unencoded even beside an own choice.
+        (
+            "{Range: 'bytes=0-7', 'Accept-Encoding': 'br'}",
+            "br, identity",
+            true,
+        ),
         ("{'Accept-Encoding': ''}", "", true),
     ] {
         let source = format!(
@@ -1911,6 +1916,262 @@ fn origin_changes_remove_credentials_without_restoring_them_on_a_return_redirect
         HostIoRequest::NetworkRequest { endpoint, use_tls: true, .. }
             if endpoint == "other.test:8443"
     ));
+}
+
+/// What request `index` says about caches and about where it comes from.
+fn sent_policy(run: &Run, index: usize) -> String {
+    let requests = run.provider.requests.lock().unwrap();
+    let (head, _) = request_parts(&requests[index]);
+    let mut lines: Vec<_> = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| format!("{}: {}", name.to_ascii_lowercase(), value.trim()))
+        .filter(|line| {
+            ["cache-control:", "pragma:", "referer:"]
+                .iter()
+                .any(|name| line.starts_with(name))
+        })
+        .collect();
+    lines.sort();
+    lines.join(", ")
+}
+
+/// The headers that Node v26.15.1 sent to a local server for the same options.
+#[test]
+fn cache_and_referrer_options_send_the_headers_node_sends() {
+    let long = format!(
+        "{{referrer: 'http://a.test/{}'}}",
+        "x".repeat(4096 - "http://a.test/".len() + 1)
+    );
+    for (init, sent) in [
+        ("{cache: 'default'}", ""),
+        (
+            "{cache: 'no-store'}",
+            "cache-control: no-cache, pragma: no-cache",
+        ),
+        (
+            "{cache: 'reload'}",
+            "cache-control: no-cache, pragma: no-cache",
+        ),
+        ("{cache: 'no-cache'}", "cache-control: max-age=0"),
+        ("{cache: 'force-cache'}", ""),
+        ("{cache: 'only-if-cached', mode: 'same-origin'}", ""),
+        (
+            "{cache: 'no-store', headers: {'Cache-Control': 'max-age=9'}}",
+            "cache-control: max-age=9, pragma: no-cache",
+        ),
+        (
+            "{cache: 'no-cache', headers: {'Cache-Control': 'max-age=9'}}",
+            "cache-control: max-age=9",
+        ),
+        (
+            "{cache: 'no-store', headers: {Pragma: 'x'}}",
+            "cache-control: no-cache, pragma: x",
+        ),
+        (
+            "{headers: {'If-None-Match': 'x'}}",
+            "cache-control: no-cache, pragma: no-cache",
+        ),
+        (
+            "{cache: 'no-cache', headers: {'If-Range': 'x'}}",
+            "cache-control: max-age=0",
+        ),
+        ("{cache: 'force-cache', headers: {'If-Match': 'x'}}", ""),
+        ("{credentials: 'omit', keepalive: true}", ""),
+        ("{mode: 'no-cors'}", ""),
+        ("{referrer: ''}", ""),
+        ("{referrer: 'about:client'}", ""),
+        (
+            "{referrer: 'http://x.test/a?b#c'}",
+            "referer: http://x.test/",
+        ),
+        (
+            "{referrer: 'http://a.test/from?q=1#h'}",
+            "referer: http://a.test/from?q=1",
+        ),
+        ("{referrer: 'foo://h/p?q'}", "referer: foo://h"),
+        ("{referrer: 'data:,x', referrerPolicy: 'unsafe-url'}", ""),
+        (
+            "{referrer: 'about:blank', referrerPolicy: 'unsafe-url'}",
+            "",
+        ),
+        (
+            "{referrer: 'foo://h/p?q', referrerPolicy: 'unsafe-url'}",
+            "referer: foo://h/p?q",
+        ),
+        (long.as_str(), "referer: http://a.test/"),
+        ("{headers: {Referer: 'mine'}}", "referer: mine"),
+        (
+            "{headers: {Referer: 'mine'}, referrer: 'http://a.test/r'}",
+            "referer: mine, http://a.test/r",
+        ),
+    ] {
+        let run = run_case(
+            &format!(
+                "fetch('http://a.test/', {init}).then(async r => \
+                 console.log(r.status, r.type, await r.text()), error => console.log(error));"
+            ),
+            response(200, "", b"body"),
+        );
+        assert_eq!(messages(&run), ["200 basic body"], "{init}");
+        assert_eq!(sent_policy(&run, 0), sent, "{init}");
+        one_recorded_request(&run);
+    }
+}
+
+/// A referrer on the first server, then a redirect to another one: the
+/// `Referer` header each of them got from Node v26.15.1. v22.24.0 sends the
+/// origin even for `no-referrer` and only the origin for
+/// `no-referrer-when-downgrade`; those two mistakes are not repeated.
+#[test]
+fn a_referrer_policy_is_applied_to_every_request_of_a_redirect() {
+    let whole = "referer: http://a.test/from?q=1";
+    let origin = "referer: http://a.test/";
+    for (policy, first, second) in [
+        ("", whole, origin),
+        ("no-referrer", "", ""),
+        ("no-referrer-when-downgrade", whole, whole),
+        ("same-origin", "", ""),
+        ("origin", origin, origin),
+        ("strict-origin", origin, origin),
+        ("origin-when-cross-origin", origin, origin),
+        ("strict-origin-when-cross-origin", whole, origin),
+        ("unsafe-url", whole, whole),
+    ] {
+        let run = run_module(
+            &lower(&format!(
+                "fetch('http://a.test/to', {{referrer: 'http://a.test/from?q=1#h', \
+                 referrerPolicy: '{policy}'}}).then(r => console.log(r.type, r.url));"
+            )),
+            Reply::Sequence(vec![
+                response(302, "Location: http://b.test/\r\n", b""),
+                response(200, "", b""),
+            ]),
+            redirect_config(),
+        );
+        assert_eq!(messages(&run), ["cors http://b.test/"], "{policy}");
+        assert_eq!(sent_policy(&run, 0), first, "{policy}");
+        assert_eq!(sent_policy(&run, 1), second, "{policy}");
+        assert_recorded_hops(&run, 2);
+    }
+    for (header, second) in [
+        ("origin", origin),
+        ("bogus", whole),
+        ("origin, bogus", origin),
+        ("no-referrer, unsafe-url", whole),
+    ] {
+        let run = run_module(
+            &lower(
+                "fetch('http://a.test/to', {referrer: 'http://a.test/from?q=1'}) \
+                 .then(r => console.log(r.type));",
+            ),
+            Reply::Sequence(vec![
+                response(
+                    302,
+                    &format!("Location: /\r\nReferrer-Policy: {header}\r\n"),
+                    b"",
+                ),
+                response(200, "", b""),
+            ]),
+            redirect_config(),
+        );
+        assert_eq!(messages(&run), ["basic"], "{header}");
+        assert_eq!(sent_policy(&run, 0), whole, "{header}");
+        assert_eq!(sent_policy(&run, 1), second, "{header}");
+    }
+}
+
+/// What each mode makes of a redirect, as printed by Node v26.15.1.
+#[test]
+fn a_mode_decides_where_a_redirect_may_go_and_what_is_seen_of_the_answer() {
+    const TOLD: &str = ".then(async r => console.log(r.status, r.type, r.url, r.redirected, \
+         r.headers.get('x-own'), await r.text()), \
+         error => console.log(`${error} / ${error.cause} ${JSON.stringify(error.cause)}`));";
+    let to = |place: &str| response(302, &format!("Location: {place}\r\n"), b"");
+    let end = || response(200, "X-Own: 1\r\n", b"body");
+    for (init, replies, told, hops) in [
+        (
+            "{mode: 'cors'}",
+            vec![to("http://b.test/"), end()],
+            "200 cors http://b.test/ true 1 body",
+            2,
+        ),
+        (
+            "{mode: 'cors'}",
+            vec![to("http://b.test/"), to("http://a.test/end"), end()],
+            "200 cors http://a.test/end true 1 body",
+            3,
+        ),
+        (
+            "{mode: 'same-origin'}",
+            vec![to("/"), end()],
+            "200 basic http://a.test/ true 1 body",
+            2,
+        ),
+        (
+            "{mode: 'same-origin'}",
+            vec![to("http://b.test/")],
+            "TypeError: fetch failed / Error: request mode cannot be \"same-origin\" {}",
+            1,
+        ),
+        (
+            "{mode: 'no-cors'}",
+            vec![to("/"), end()],
+            "200 basic http://a.test/ true 1 body",
+            2,
+        ),
+        (
+            "{mode: 'no-cors'}",
+            vec![to("http://b.test/"), end()],
+            "0 opaque http://b.test/ true 1 ",
+            2,
+        ),
+        (
+            "{}",
+            vec![to("http://u:p@a.test/")],
+            "TypeError: fetch failed / Error: cross origin not allowed for request mode \"cors\" {}",
+            1,
+        ),
+        (
+            "{}",
+            vec![to("ftp://a.test/")],
+            "TypeError: fetch failed / Error: URL scheme must be a HTTP(S) scheme {}",
+            1,
+        ),
+        (
+            "{}",
+            vec![to("http://[")],
+            "TypeError: fetch failed / TypeError: Invalid URL \
+             {\"code\":\"ERR_INVALID_URL\",\"input\":\"http://[\",\"base\":\"http://a.test/to\"}",
+            1,
+        ),
+        (
+            "{redirect: 'error'}",
+            vec![to("/")],
+            "TypeError: fetch failed / Error: unexpected redirect {}",
+            1,
+        ),
+        (
+            "{integrity: 'sha256-AAAA'}",
+            vec![end()],
+            "TypeError: fetch failed / Error: integrity mismatch {}",
+            1,
+        ),
+        (
+            "{}",
+            vec![to("/to"); 21],
+            "TypeError: fetch failed / Error: redirect count exceeded {}",
+            21,
+        ),
+    ] {
+        let run = run_module(
+            &lower(&format!("fetch('http://a.test/to', {init}){TOLD}")),
+            Reply::Sequence(replies),
+            redirect_config(),
+        );
+        assert_eq!(messages(&run), [told], "{init}");
+        assert_recorded_hops(&run, hops);
+    }
 }
 
 #[test]

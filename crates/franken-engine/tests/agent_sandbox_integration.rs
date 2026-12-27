@@ -640,7 +640,7 @@ fn agent_host_effect_journal_preflights_every_host_family_in_both_lanes() {
             "require('fs').readFileSync('input.txt', 'utf8');",
             "require('fs').writeFileSync('blocked.txt', 'must not be written');",
             "const crypto = require('crypto'); crypto.randomBytes(8);",
-            "fetch('http://127.0.0.1:9/');",
+            "fetch('http://127.0.0.1:8009/');",
         ] {
             for (limits, expected) in [
                 (

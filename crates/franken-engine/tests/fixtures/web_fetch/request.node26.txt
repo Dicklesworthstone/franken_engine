@@ -1,0 +1,177 @@
+plain => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+cache default => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+cache no-store => method=GET mode=cors credentials=same-origin cache=no-store redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+cache reload => method=GET mode=cors credentials=same-origin cache=reload redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+cache no-cache => method=GET mode=cors credentials=same-origin cache=no-cache redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+cache force-cache => method=GET mode=cors credentials=same-origin cache=force-cache redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+cache only-if-cached => throws TypeError: 'only-if-cached' can be set only with 'same-origin' mode | 
+only-if-cached, same-origin => method=GET mode=same-origin credentials=same-origin cache=only-if-cached redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+credentials omit => method=GET mode=cors credentials=omit cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+credentials same-origin => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+credentials include => method=GET mode=cors credentials=include cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+mode same-origin => method=GET mode=same-origin credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+mode no-cors => method=GET mode=no-cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+mode cors => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+mode navigate => throws TypeError: Request constructor: invalid request mode navigate. | 
+keepalive 1 => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=true duplex=half destination=
+keepalive 0 => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+keepalive "" => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+keepalive null => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+priority high => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+priority low => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+priority auto => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+priority nope => throws TypeError: undefined: nope is not an accepted type. Expected one of high, low, auto. | 
+priority symbol => throws TypeError: undefined: undefined.priority is a symbol, which cannot be converted to a DOMString. | 
+referrer  => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer= referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer about:client => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer about:client?x => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client?x referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer about:blank => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:blank referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer http://x.test/a?b#c => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=http://x.test/a?b#c referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer http://u:p@x.test/a#b => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=http://u:p@x.test/a#b referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer HTTP://X.test => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=http://x.test/ referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer http://a.test/from => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=http://a.test/from referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer data:,x => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=data:,x referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer file:///a => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=file:///a referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer foo://h/p => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=foo://h/p referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrer /p => throws TypeError: Referrer "/p" is not a valid URL. | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"/p"}
+referrer 5 => throws TypeError: Referrer "5" is not a valid URL. | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"5"}
+referrer null => throws TypeError: Referrer "null" is not a valid URL. | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"null"}
+referrer symbol => throws TypeError: Cannot convert a Symbol value to a string | 
+referrerPolicy  => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+referrerPolicy no-referrer => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy=no-referrer integrity= keepalive=false duplex=half destination=
+referrerPolicy no-referrer-when-downgrade => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy=no-referrer-when-downgrade integrity= keepalive=false duplex=half destination=
+referrerPolicy same-origin => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy=same-origin integrity= keepalive=false duplex=half destination=
+referrerPolicy origin => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy=origin integrity= keepalive=false duplex=half destination=
+referrerPolicy strict-origin => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy=strict-origin integrity= keepalive=false duplex=half destination=
+referrerPolicy origin-when-cross-origin => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy=origin-when-cross-origin integrity= keepalive=false duplex=half destination=
+referrerPolicy strict-origin-when-cross-origin => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy=strict-origin-when-cross-origin integrity= keepalive=false duplex=half destination=
+referrerPolicy unsafe-url => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy=unsafe-url integrity= keepalive=false duplex=half destination=
+all of them => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=http://x.test/a referrerPolicy=unsafe-url integrity= keepalive=true duplex=half destination=
+clone => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=http://x.test/a referrerPolicy=unsafe-url integrity= keepalive=true duplex=half destination=
+copied => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=http://x.test/a referrerPolicy=unsafe-url integrity= keepalive=true duplex=half destination=
+copied, {} => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=http://x.test/a referrerPolicy=unsafe-url integrity= keepalive=true duplex=half destination=
+copied, undefined member => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=http://x.test/a referrerPolicy=unsafe-url integrity= keepalive=true duplex=half destination=
+copied, unknown member => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=http://x.test/a referrerPolicy=unsafe-url integrity= keepalive=true duplex=half destination=
+copied, cache => method=GET mode=same-origin credentials=omit cache=no-store redirect=manual referrer=about:client referrerPolicy= integrity= keepalive=true duplex=half destination=
+copied, policy => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=about:client referrerPolicy=origin integrity= keepalive=true duplex=half destination=
+copied, referrer => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer= referrerPolicy= integrity= keepalive=true duplex=half destination=
+copied, keepalive => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+copied, window => method=GET mode=same-origin credentials=omit cache=reload redirect=manual referrer=about:client referrerPolicy= integrity= keepalive=true duplex=half destination=
+cache x => throws TypeError: undefined: x is not an accepted type. Expected one of default, no-store, reload, no-cache, force-cache, only-if-cached. | 
+credentials x => throws TypeError: undefined: x is not an accepted type. Expected one of omit, same-origin, include. | 
+mode x => throws TypeError: undefined: x is not an accepted type. Expected one of navigate, same-origin, no-cors, cors. | 
+redirect x => throws TypeError: undefined: x is not an accepted type. Expected one of follow, manual, error. | 
+referrerPolicy x => throws TypeError: undefined: x is not an accepted type. Expected one of , no-referrer, no-referrer-when-downgrade, same-origin, origin, strict-origin, origin-when-cross-origin, strict-origin-when-cross-origin, unsafe-url. | 
+duplex x => throws TypeError: undefined: x is not an accepted type. Expected one of half. | 
+cache null => throws TypeError: undefined: null is not an accepted type. Expected one of default, no-store, reload, no-cache, force-cache, only-if-cached. | 
+mode {} => throws TypeError: undefined: [object Object] is not an accepted type. Expected one of navigate, same-origin, no-cors, cors. | 
+cache Symbol(s) => throws TypeError: undefined: undefined.cache is a symbol, which cannot be converted to a DOMString. | 
+method Symbol(s) => throws TypeError: undefined: undefined.method is a symbol, which cannot be converted to a ByteString. | 
+integrity Symbol(s) => throws TypeError: undefined: undefined.integrity is a symbol, which cannot be converted to a DOMString. | 
+window x => throws TypeError: 'window' option 'client' must be null | 
+window null => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+signal 5 => throws TypeError: RequestInit: Expected signal ("5") to be an instance of AbortSignal. | 
+signal {} => throws TypeError: RequestInit: Expected signal ("{}") to be an instance of AbortSignal. | 
+signal x => throws TypeError: RequestInit: Expected signal (""x"") to be an instance of AbortSignal. | 
+signal 5 => throws TypeError: RequestInit: Expected signal ("5n") to be an instance of AbortSignal. | 
+signal Symbol(s) => throws TypeError: RequestInit: Expected signal ("Symbol(s)") to be an instance of AbortSignal. | 
+signal true => throws TypeError: RequestInit: Expected signal ("true") to be an instance of AbortSignal. | 
+signal () => 1 => throws TypeError: RequestInit: Expected signal ("[Function (anonymous)]") to be an instance of AbortSignal. | 
+signal class A {} => throws TypeError: RequestInit: Expected signal ("[class A]") to be an instance of AbortSignal. | 
+signal [1,{"a":{"b":{"c":1}}}] => throws TypeError: RequestInit: Expected signal ("[ 1, { a: { b: [Object] } } ]") to be an instance of AbortSignal. | 
+signal null => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+method a b => throws TypeError: 'a b' is not a valid HTTP method. | 
+method  => throws TypeError: '' is not a valid HTTP method. | 
+method TRACE => throws TypeError: 'TRACE' HTTP method is unsupported. | 
+method connect => throws TypeError: 'connect' HTTP method is unsupported. | 
+method Track => throws TypeError: 'Track' HTTP method is unsupported. | 
+method post => method=POST mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+method Ā => throws TypeError: Cannot convert argument to a ByteString because the character at index 0 has a value of 256 which is greater than 255. | 
+method aĀ => throws TypeError: Cannot convert argument to a ByteString because the character at index 1 has a value of 256 which is greater than 255. | 
+integrity 5 => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity=5 keepalive=false duplex=half destination=
+body x => throws TypeError: Request with GET/HEAD method cannot have body. | 
+headers 5 => throws TypeError: Headers constructor: Argument 1 could not be converted to one of: sequence<sequence<ByteString>>, record<ByteString, ByteString>. | 
+headers null => throws TypeError: Headers constructor: Argument 1 could not be converted to one of: sequence<sequence<ByteString>>, record<ByteString, ByteString>. | 
+headers "x" => throws TypeError: Headers constructor: Argument 1 could not be converted to one of: sequence<sequence<ByteString>>, record<ByteString, ByteString>. | 
+headers [["a"]] => throws TypeError: Headers constructor: expected name/value pair to be length 2, found 1. | 
+headers [["a","b","c"]] => throws TypeError: Headers constructor: expected name/value pair to be length 2, found 3. | 
+headers [[]] => throws TypeError: Headers constructor: expected name/value pair to be length 2, found 0. | 
+headers [5] => throws TypeError: undefined: undefined.headers[0] (5) is not iterable. | 
+headers ["ab"] => throws TypeError: undefined: undefined.headers[0] ("ab") is not iterable. | 
+headers [{}] => throws TypeError: undefined: undefined.headers[0] is not iterable. | 
+headers [null] => throws TypeError: undefined: undefined.headers[0] (null) is not iterable. | 
+headers [["a","b"],5] => throws TypeError: undefined: undefined.headers[1] (5) is not iterable. | 
+headers [["a",null]] => throws TypeError: undefined: undefined.headers[0][1] is a symbol, which cannot be converted to a ByteString. | 
+headers {"a b":"1"} => throws TypeError: Headers.append: "a b" is an invalid header name. | 
+headers {"a":"1\n2"} => throws TypeError: Headers.append: "1\n2" is an invalid header value. | 
+headers {"a":"Ā"} => throws TypeError: Cannot convert argument to a ByteString because the character at index 0 has a value of 256 which is greater than 255. | 
+headers {"Ā":"a"} => throws TypeError: Cannot convert argument to a ByteString because the character at index 0 has a value of 256 which is greater than 255. | 
+headers {} => throws TypeError: undefined: undefined.headers["a"] is a symbol, which cannot be converted to a ByteString. | 
+headers {} => throws TypeError: undefined: Key Symbol(s) in undefined.headers is a symbol, which cannot be converted to a ByteString. | 
+headers [{}] => [["a","b"]]
+headers {} => [["a","b"]]
+url /api => throws TypeError: Failed to parse URL from /api | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"/api"}
+url  => throws TypeError: Failed to parse URL from  | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":""}
+url http:// => throws TypeError: Failed to parse URL from http:// | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"http://"}
+url http://a:b@c/ => throws TypeError: Request cannot be constructed from a URL that includes credentials: http://a:b@c/ | 
+url http://a@c/ => throws TypeError: Request cannot be constructed from a URL that includes credentials: http://a@c/ | 
+url 5 => throws TypeError: Failed to parse URL from 5 | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"5"}
+url undefined => throws TypeError: Failed to parse URL from undefined | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"undefined"}
+url null => throws TypeError: Failed to parse URL from null | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"null"}
+url [object Object] => throws TypeError: Failed to parse URL from [object Object] | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"[object Object]"}
+url Symbol(s) => throws TypeError: Cannot convert a Symbol value to a string | 
+url http://a.test/ => http://a.test/
+no url => throws TypeError: Request constructor: 1 argument required, but 0 found. | 
+init 5 => throws TypeError: undefined: Expected 5 to be one of: Null, Undefined, Object. | 
+init x => throws TypeError: undefined: Expected x to be one of: Null, Undefined, Object. | 
+init true => throws TypeError: undefined: Expected true to be one of: Null, Undefined, Object. | 
+init null => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+init undefined => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+init () => 1 => method=GET mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+init 5 => throws TypeError: undefined: Expected 5 to be one of: Null, Undefined, Object. | 
+init Symbol(s) => throws TypeError: Cannot convert a Symbol value to a string | 
+body on HEAD => throws TypeError: Request with GET/HEAD method cannot have body. | 
+body symbol => throws TypeError: undefined: undefined.body is a symbol, which cannot be converted to a DOMString. | 
+body from request => throws TypeError: Request with GET/HEAD method cannot have body. | 
+no-cors, PUT => throws TypeError: 'PUT is unsupported in no-cors mode. | 
+no-cors, POST => method=POST mode=no-cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+no-cors, own header => [["accept","text/css"],["x-a","1"]]
+stream without duplex => throws TypeError: RequestInit: duplex option is required when sending a body. | 
+stream with duplex => method=POST mode=cors credentials=same-origin cache=default redirect=follow referrer=about:client referrerPolicy= integrity= keepalive=false duplex=half destination=
+stream, no-cors => throws TypeError: If request is made from ReadableStream, mode should be "same-origin" or "cors" | 
+stream, keepalive => throws TypeError: keepalive | 
+locked stream => throws TypeError: Response body object should not be disturbed or locked | 
+order: url, window => throws TypeError: Failed to parse URL from /x | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"/x"}
+order: member, url => throws TypeError: undefined: x is not an accepted type. Expected one of default, no-store, reload, no-cache, force-cache, only-if-cached. | 
+order: signal, url => throws TypeError: undefined: x is not an accepted type. Expected one of default, no-store, reload, no-cache, force-cache, only-if-cached. | 
+order: window, referrer => throws TypeError: 'window' option 'client' must be null | 
+order: referrer, mode => throws TypeError: Referrer "x" is not a valid URL. | TypeError: Invalid URL {"code":"ERR_INVALID_URL","input":"x"}
+order: mode, cache => throws TypeError: Request constructor: invalid request mode navigate. | 
+order: cache, method => throws TypeError: 'only-if-cached' can be set only with 'same-origin' mode | 
+order: method, headers => throws TypeError: 'a b' is not a valid HTTP method. | 
+order: no-cors, headers => throws TypeError: 'PUT is unsupported in no-cors mode. | 
+order: headers, body => throws TypeError: Headers.append: "a b" is an invalid header name. | 
+url on {} => throws TypeError: Illegal invocation | 
+method on {} => throws TypeError: Illegal invocation | 
+headers on {} => throws TypeError: Illegal invocation | 
+signal on {} => throws TypeError: Illegal invocation | 
+referrer on {} => throws TypeError: Illegal invocation | 
+body on {} => throws TypeError: Illegal invocation | 
+bodyUsed on {} => throws TypeError: Illegal invocation | 
+clone on {} => throws TypeError: Illegal invocation | 
+cause of an error => [false,true,true,["code","input"],true,"TypeError: Failed to parse URL from /x"]
+used => throws TypeError: Cannot construct a Request with a Request object that has already been used. | 
+used, new body => http://a.test/
+used, clone => throws TypeError: unusable | 
+used, text => throws TypeError: Body is unusable: Body has already been read | 
+text on {} => throws TypeError: Illegal invocation | 
+used, json => throws TypeError: Body is unusable: Body has already been read | 
+json on {} => throws TypeError: Illegal invocation | 
+used, arrayBuffer => throws TypeError: Body is unusable: Body has already been read | 
+arrayBuffer on {} => throws TypeError: Illegal invocation | 
+used, blob => throws TypeError: Body is unusable: Body has already been read | 
+blob on {} => throws TypeError: Illegal invocation | 
+used, bytes => throws TypeError: Body is unusable: Body has already been read | 
+bytes on {} => throws TypeError: Illegal invocation | 
+used, formData => throws TypeError: Body is unusable: Body has already been read | 
+formData on {} => throws TypeError: Illegal invocation | 

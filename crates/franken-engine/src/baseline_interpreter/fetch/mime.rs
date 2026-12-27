@@ -367,15 +367,33 @@ pub(super) fn extract_mime_type(fields: &[(String, String)]) -> String {
 mod tests {
     use super::*;
     use crate::baseline_interpreter::{CancellationToken, InterpreterConfig, Label};
+    use crate::capability::RuntimeCapability;
     use crate::runtime_config::NodeBuiltinTarget;
 
     const ONE: RegRange = RegRange { start: 0, count: 1 };
     const TWO: RegRange = RegRange { start: 0, count: 2 };
 
     fn interpreter(input: &str) -> InterpreterCore {
-        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "util-mime");
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config
+            .granted_capabilities
+            .insert(RuntimeCapability::HeapAllocate);
+        let mut core = InterpreterCore::new(config, "util-mime");
         core.seed_register(0, Value::str(input)).unwrap();
         core
+    }
+
+    #[test]
+    fn node_mime_parse_requires_heap_authority_before_publishing_a_record() {
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "util-mime");
+        core.seed_register(0, Value::str("text/plain;a=b")).unwrap();
+        let before = core.heap.len();
+        assert!(matches!(
+            core.node_mime_parse(ONE),
+            Err(InterpreterError::CapabilityDenied { capability }) if capability == "HeapAllocate"
+        ));
+        assert_eq!(core.heap.len(), before);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
     }
 
     #[test]
@@ -477,10 +495,11 @@ mod tests {
         // Exhaust the budget while publishing entries, after admission.
         let work = input.len() * (input.len().ilog2() as usize + 1);
         core.config.instruction_budget = core.instructions_executed + work.div_ceil(64) as u64;
-        assert!(matches!(
-            core.node_mime_parse(ONE),
-            Err(InterpreterError::BudgetExhausted { .. })
-        ));
+        let refused = core.node_mime_parse(ONE);
+        assert!(
+            matches!(refused, Err(InterpreterError::BudgetExhausted { .. })),
+            "unexpected refusal: {refused:?}"
+        );
         assert_eq!(core.json_parse_temporary_bytes, 97);
         let token = CancellationToken::new();
         token.cancel();

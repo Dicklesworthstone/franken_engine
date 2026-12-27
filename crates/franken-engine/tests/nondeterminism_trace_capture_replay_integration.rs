@@ -26,7 +26,8 @@
 //! No mocks: the source string is parsed, lowered through the full IR0->IR3
 //! pipeline, and run on a real `QuickJsLane`.
 
-use frankenengine_engine::baseline_interpreter::{ExecutionResult, QuickJsLane};
+use frankenengine_engine::baseline_interpreter::{ExecutionResult, InterpreterConfig, QuickJsLane};
+use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::deterministic_replay::{
     NondeterminismSource, ReplayEngine, ReplayError, ReplayMode,
 };
@@ -80,7 +81,15 @@ fn compile(source: &str) -> Ir3Module {
 /// full `ExecutionResult`, including the captured (and finalised) trace.
 fn execute(source: &str, trace_id: &str) -> ExecutionResult {
     let module = compile(source);
-    QuickJsLane::new()
+    // Reading the clock needs the builtin capability; the others let a program run.
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = [
+        RuntimeCapability::VmDispatch,
+        RuntimeCapability::HeapAllocate,
+        RuntimeCapability::Builtin,
+    ]
+    .into();
+    QuickJsLane::with_config(config)
         .execute(&module, trace_id)
         .expect("execution should succeed")
 }

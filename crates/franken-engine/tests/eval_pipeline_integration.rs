@@ -255,7 +255,7 @@ fn invalid_syntax_maps_to_parse_failure_for_direct_lanes() {
     let mut v8 = V8InspiredNativeEngine;
 
     let quickjs_err = quickjs.eval("var").expect_err("expected parse failure");
-    let v8_err = v8.eval("let").expect_err("expected parse failure");
+    let v8_err = v8.eval("let 1").expect_err("expected parse failure");
 
     assert_eq!(quickjs_err.code, EvalErrorCode::ParseFailure);
     assert_eq!(v8_err.code, EvalErrorCode::ParseFailure);
@@ -270,7 +270,7 @@ fn invalid_syntax_maps_to_parse_failure_for_direct_lanes() {
 #[test]
 fn parse_failure_display_includes_location_correlation_and_stack_trace() {
     let mut quickjs = QuickJsInspiredNativeEngine;
-    let err = quickjs.eval("let").expect_err("expected parse failure");
+    let err = quickjs.eval("let 1").expect_err("expected parse failure");
     let display = format!("{err}");
 
     let location = err
@@ -372,7 +372,7 @@ fn boundary_propagation_appends_boundary_stack_frame() {
 #[test]
 fn boundary_propagation_copies_location_into_boundary_stack_frame() {
     let mut quickjs = QuickJsInspiredNativeEngine;
-    let err = quickjs.eval("let").expect_err("expected parse failure");
+    let err = quickjs.eval("let 1").expect_err("expected parse failure");
     let location = err.location.clone().expect("expected parse location");
     let propagated = propagate_error_across_boundary(err, ExceptionBoundary::Hostcall);
 
@@ -392,7 +392,7 @@ fn boundary_propagation_copies_location_into_boundary_stack_frame() {
 #[test]
 fn async_and_hostcall_boundary_chain_preserves_parse_location() {
     let mut quickjs = QuickJsInspiredNativeEngine;
-    let err = quickjs.eval("let").expect_err("expected parse failure");
+    let err = quickjs.eval("let 1").expect_err("expected parse failure");
     let location = err.location.clone().expect("expected parse location");
 
     let after_async = propagate_error_across_boundary(err, ExceptionBoundary::AsyncJob);

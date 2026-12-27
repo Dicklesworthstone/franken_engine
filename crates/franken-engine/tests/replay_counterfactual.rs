@@ -28,7 +28,8 @@ use e2e_harness::{
 // Real-engine surface (bd-bg9l1.6): drives a genuine parse -> lower -> execute
 // so replay is exercised against traces the interpreter actually captured,
 // rather than the fixture simulation above.
-use frankenengine_engine::baseline_interpreter::{ExecutionResult, QuickJsLane};
+use frankenengine_engine::baseline_interpreter::{ExecutionResult, InterpreterConfig, QuickJsLane};
+use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::deterministic_replay::{
     NondeterminismSource, NondeterminismTrace, ReplayEngine, ReplayMode,
 };
@@ -843,7 +844,15 @@ fn execute_real(source: &str, trace_id: &str) -> ExecutionResult {
     let module = lower_ir0_to_ir3(&ir0, &context)
         .expect("real test source should lower IR0->IR3")
         .ir3;
-    QuickJsLane::new()
+    // Reading the clock needs the builtin capability; the others let a program run.
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = [
+        RuntimeCapability::VmDispatch,
+        RuntimeCapability::HeapAllocate,
+        RuntimeCapability::Builtin,
+    ]
+    .into();
+    QuickJsLane::with_config(config)
         .execute(&module, trace_id)
         .expect("real execution should succeed")
 }

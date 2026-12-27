@@ -83,6 +83,13 @@ struct JsonCopyPlan {
     bytes: u64,
 }
 
+/// Only a completed guarded copy proves the entire fresh storage layout.
+/// A watched lookup can still fall back to ordinary parsing.
+pub(super) enum ParseWork {
+    Read(u64),
+    Copied(u64),
+}
+
 thread_local! {
     static PARSE_PROBE: std::cell::RefCell<Option<JsonParseProbe>> = const { std::cell::RefCell::new(None) };
 }
@@ -533,16 +540,21 @@ impl InterpreterCore {
                 JsonParseProbe::record(|probe| probe.interrupted_copies += 1);
                 return Some(Err(InterpreterError::Cancelled));
             }
-            let Some(copy) = self.heap.slot(index).and_then(|slot| {
+            let Some(make_slot) = self.heap.slot(index).and_then(|slot| {
                 let obj = &slot.object;
                 let fields = obj.properties.copy_json_fields(source.clone(), first)?;
-                let mut copy = HeapObject::new_plain(fields, obj.prototype, None, obj.is_array);
-                copy.cached_dense_length = obj.cached_dense_length;
-                Some(HeapSlot::plain(
-                    copy,
-                    slot.shape_id.get(),
-                    slot.measured_bytes.get(),
-                ))
+                let prototype = obj.prototype;
+                let array = obj.is_array;
+                let len = obj.cached_dense_length;
+                let shape = slot.shape_id.get();
+                let size = slot.measured_bytes.get();
+                // Grow the destination before building the full heap row.
+                // Only the copied fields cross the allocation boundary.
+                Some(move || {
+                    let mut copy = HeapObject::new_plain(fields, prototype, None, array);
+                    copy.cached_dense_length = len;
+                    HeapSlot::plain(copy, shape, size)
+                })
             }) else {
                 // Defensive refusal of an unexpected carrier or external ID.
                 // No work has been charged and no guest can see this suffix.
@@ -550,23 +562,17 @@ impl InterpreterCore {
                 JsonParseProbe::record(|probe| probe.field_misses += 1);
                 return None;
             };
-            self.mutate_heap(|heap| heap.push_slot_with(|| copy));
+            self.mutate_heap(|heap| heap.push_slot_with(make_slot));
         }
         self.estimated_memory_bytes = bytes;
-        if self.config.cancellation_token.is_some() {
-            for charged in 0..work {
-                if let Err(error) = self.json_charge_work() {
-                    // This tree will roll back. Account for the completed
-                    // prefix separately from successfully published copies.
-                    JsonParseProbe::record(|probe| {
-                        probe.interrupted_copies += 1;
-                        probe.interrupted_work += charged;
-                    });
-                    return Some(Err(error));
-                }
-            }
-        } else {
-            self.instructions_executed += work;
+        let before = self.instructions_executed;
+        if let Err(error) = self.json_charge_reused_work(work) {
+            // This tree will roll back. Count the completed prefix only.
+            JsonParseProbe::record(|probe| {
+                probe.interrupted_copies += 1;
+                probe.interrupted_work += self.instructions_executed - before;
+            });
+            return Some(Err(error));
         }
         #[cfg(test)]
         COPIED_JSON_TREES.set(COPIED_JSON_TREES.get() + 1);
@@ -632,10 +638,11 @@ impl InterpreterCore {
             let heap_checkpoint = self.heap.len();
             let memory_checkpoint = self.estimated_memory_bytes;
             let before = self.instructions_executed;
-            let result = match protos
+            let copy = protos
                 .filter(|_| JsonParseProbe::allow_copy())
-                .and_then(|pair| self.copy_watched_json_parse(&text, pair))
-            {
+                .and_then(|pair| self.copy_watched_json_parse(&text, pair));
+            let copied = copy.is_some();
+            let result = match copy {
                 Some(result) => result.map(Some),
                 None => self.try_json_parse_ascii_document(ascii_text, protos),
             };
@@ -644,13 +651,18 @@ impl InterpreterCore {
                     if let Value::Object(object) = &value
                         && let Some(prototypes) = protos
                     {
+                        let ticks = self.instructions_executed - before;
                         self.heap.watch_json_parse(
                             &text,
                             *object,
                             heap_checkpoint,
                             prototypes,
                             self.config.max_string_size,
-                            self.instructions_executed - before,
+                            if copied {
+                                ParseWork::Copied(ticks)
+                            } else {
+                                ParseWork::Read(ticks)
+                            },
                         );
                     }
                     return Ok(value);
@@ -984,22 +996,47 @@ impl InterpreterCore {
         self.observe_reachable_value(value, ReachableEdges::Inspect)
     }
 
-    pub(super) fn json_charge_work(&mut self) -> Result<(), InterpreterError> {
+    #[inline]
+    fn json_cancelled_at(token: &CancellationToken, _executed: u64) -> bool {
         #[cfg(test)]
-        if CANCEL_BEFORE_JSON_WORK.get() == Some(self.instructions_executed)
-            && let Some(token) = &self.config.cancellation_token
-        {
+        if CANCEL_BEFORE_JSON_WORK.get() == Some(_executed) {
             token.cancel();
         }
+        token.is_cancelled()
+    }
+
+    pub(super) fn json_charge_work(&mut self) -> Result<(), InterpreterError> {
         if self
             .config
             .cancellation_token
             .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+            .is_some_and(|token| Self::json_cancelled_at(token, self.instructions_executed))
         {
             return Err(InterpreterError::Cancelled);
         }
         self.charge_property_copy_work()
+    }
+
+    /// Replay a known run of charges with no intervening guest operation.
+    /// Bound the affordable prefix once. Every live cancellation/revocation
+    /// poll still runs, including the poll before a failing budget check.
+    pub(super) fn json_charge_reused_work(&mut self, work: u64) -> Result<(), InterpreterError> {
+        let start = self.instructions_executed;
+        let available = self.config.instruction_budget.saturating_sub(start);
+        let end = start + work.min(available);
+        if let Some(token) = &self.config.cancellation_token {
+            for executed in start..end {
+                if Self::json_cancelled_at(token, executed) {
+                    self.instructions_executed = executed;
+                    return Err(InterpreterError::Cancelled);
+                }
+            }
+        }
+        self.instructions_executed = end;
+        if work > available {
+            return self.json_charge_work();
+        }
+        Ok(())
     }
 
     /// Preserve observations across reentrant calls, whose own builtin
@@ -1364,6 +1401,34 @@ mod tests {
     fn parse(core: &mut InterpreterCore, input: Value) -> Result<Value, InterpreterError> {
         core.seed_register(0, input)?;
         core.dispatch_builtin_hostcall("builtin:JsonParse", RegRange { start: 0, count: 1 }, None)
+    }
+
+    #[test]
+    fn json_reused_work_preserves_every_prefix_and_cancellation_before_exhaustion() {
+        let mut vm = core();
+        for start in [0, 7, u64::MAX - 3, u64::MAX] {
+            for remaining in 0..=5 {
+                let budget = start.saturating_add(remaining);
+                for work in 0..=6 {
+                    for cut in [None, Some(0), Some(1), Some(3), Some(6)] {
+                        let mut run = |batch| {
+                            vm.instructions_executed = start;
+                            vm.config.instruction_budget = budget;
+                            vm.config.cancellation_token = cut.map(|_| CancellationToken::new());
+                            CANCEL_BEFORE_JSON_WORK.set(cut.and_then(|n| start.checked_add(n)));
+                            let result = if batch {
+                                vm.json_charge_reused_work(work)
+                            } else {
+                                (0..work).try_for_each(|_| vm.json_charge_work())
+                            };
+                            CANCEL_BEFORE_JSON_WORK.set(None);
+                            (result, vm.instructions_executed)
+                        };
+                        assert_eq!(run(true), run(false), "{start} {budget} {work} {cut:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

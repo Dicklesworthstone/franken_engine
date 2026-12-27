@@ -1758,28 +1758,49 @@ impl ObjectProperties {
         // immutable scalar, never an indirect reference to the old tree.
         let scalar =
             |value: &Value| matches!(value, Value::Str(_) | Value::Int(_) | Value::Float(_));
-        let mut copy = self.clone();
-        match &mut copy.ordinary {
-            OrdinaryProps::Empty => {}
-            OrdinaryProps::ShapedInline { slots, .. } => slots.iter_mut().try_for_each(shift)?,
+        // Build only the carriers admitted by the JSON reader. In particular
+        // a rejected dictionary must never clone the whole ordered map, and
+        // the copy never inherits a materialized view of the old object IDs.
+        let ordinary = match &self.ordinary {
+            OrdinaryProps::Empty => OrdinaryProps::Empty,
+            OrdinaryProps::ShapedInline { shape, slots } => {
+                let mut slots = slots.clone();
+                slots.iter_mut().try_for_each(shift)?;
+                OrdinaryProps::ShapedInline {
+                    shape: Arc::clone(shape),
+                    slots,
+                }
+            }
             OrdinaryProps::ShapedOverflow(fields) if fields.overflow.iter().all(scalar) => {
+                let mut fields = fields.clone();
                 fields.slots.iter_mut().try_for_each(shift)?;
+                OrdinaryProps::ShapedOverflow(fields)
             }
             _ => return None,
-        }
-        match &mut copy.dense_elems {
-            DenseElems::Empty | DenseElems::PackedSmi(..) | DenseElems::PackedF64(..) => {}
+        };
+        let dense_elems = match &self.dense_elems {
+            DenseElems::Empty => DenseElems::Empty,
+            DenseElems::PackedSmi(values, start) => DenseElems::PackedSmi(values.clone(), *start),
+            DenseElems::PackedF64(values, start) => DenseElems::PackedF64(values.clone(), *start),
             DenseElems::InlineVal { len, tags } => {
+                let mut tags = *tags;
                 tags.get_mut(..usize::from(*len))?
                     .iter_mut()
                     .try_for_each(shift)?;
+                DenseElems::InlineVal { len: *len, tags }
             }
             DenseElems::PackedVal(data) if data.overflow.iter().all(scalar) => {
+                let mut data = data.clone();
                 data.values.iter_mut().try_for_each(shift)?;
+                DenseElems::PackedVal(data)
             }
             _ => return None,
-        }
-        Some(copy)
+        };
+        Some(Self {
+            ordinary,
+            dense_elems,
+            materialized_view: OnceLock::new(),
+        })
     }
 
     /// Direct construction after a literal's complete key sequence and

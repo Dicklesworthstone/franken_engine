@@ -148,9 +148,33 @@ def cases():
         const t=JSON.stringify('q'.repeat(1024));
         const a=JSON.parse(t),b=JSON.parse(t);console.log(a===b,a.length);
         """, ("true 1024",), calls=2)
+    for padding in (1400, 34000):
+        # A second render completes the data walk. Keep the original and
+        # both parsed graphs live across unrelated allocations, on either
+        # side of the collection threshold. The late alias write must stay
+        # local even when a chunk also contains earlier versions.
+        source = """
+            const rows = JSON.parse('[' + '{"id":7,"tags":["a","b"]},'.repeat(144) +
+                '{"id":9,"tags":["a","b"]}]');
+            const wire = JSON.stringify(rows);
+            const again = JSON.stringify(rows);
+            const old = JSON.parse(wire);
+            const live = JSON.parse(again);
+            const padding = [];
+            """ + f"for (let i = 0; i < {padding}; ++i) padding.push({{}});" + """
+            const fresh = JSON.parse(wire);
+            live[144].tags[0] = "changed";
+            console.log(padding.length, old !== live, live !== fresh, fresh[144].tags !== live[144].tags);
+            console.log(live[144].tags[0], old[144].tags[0], fresh[144].tags[0], rows[144].tags[0]);
+            console.log(JSON.stringify(fresh) === wire, JSON.stringify(live) === wire);
+            """
+        yield Case(f"live-trees-{padding}", source,
+                   (f"{padding} true true true", "changed a a a", "true false"),
+                   copies=2, containers=582, calls=4, registrations=3,
+                   no_render=1, no_parse=1, budget=COMPARISON_BUDGET)
     for count in (16383, 16384, 16385):
         # With two full graphs plus builtins the 32768-object GC trigger
-        # clears the first parse watch. Keep that case and also stringify
+        # clears the one-off render watch. Keep that case and also stringify
         # the same bytes from shared leaves so the second lookup sees a live
         # graph. Every occurrence must still parse to its own fresh object.
         hit = int(count <= 16384)

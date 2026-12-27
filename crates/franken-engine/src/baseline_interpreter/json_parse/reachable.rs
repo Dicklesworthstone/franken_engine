@@ -807,10 +807,7 @@ impl InterpreterCore {
             // to preserve its first refusal and exact instruction count.
             let bound = work.saturating_mul(128 + 2 * size_of::<ObjectId>() as u64);
             if self.check_temporary_memory_budget(bound).is_ok() {
-                for _ in 0..*work {
-                    self.json_charge_work()?;
-                }
-                return Ok(());
+                return self.json_charge_reused_work(*work);
             }
             watching = None;
         }

@@ -66,8 +66,8 @@ impl RenderedGraph {
     }
 
     fn watched(&self, heap: &Heap) -> bool {
-        // A chunk absent at render time cannot contain a live ID. A later
-        // sweep or pop drops the entire proof before any ID can be reused.
+        // A chunk absent at render time cannot contain a live ID. A pop
+        // drops the proof. Collection must prove the full interval survives.
         heap.chunks.get(self.chunks()).is_some_and(|range| {
             range
                 .iter()
@@ -88,6 +88,9 @@ struct ParsedGraph {
     parse_work: u64,
     data_work: u64,
     cost: Option<(u64, u64)>,
+    // The guarded copier already validated every container and preserved
+    // its representation. Any subsequent write clears the chunk watch.
+    copied_layout: bool,
 }
 
 impl ParsedGraph {
@@ -108,11 +111,13 @@ impl ParsedGraph {
     }
 
     fn unchanged(&self, heap: &Heap) -> bool {
-        self.watched(heap)
-            && self.slots().all(|index| {
-                // A full shape table can select a fallback representation on
-                // a later parse. That renderer can reserve different scratch
-                // and stop at different byte boundaries. Never reuse its cost.
+        if !self.watched(heap) {
+            return false;
+        }
+        // A full shape table can select a fallback representation on a
+        // fresh parse. Its renderer can have different scratch and polls.
+        self.copied_layout
+            || self.slots().all(|index| {
                 heap.get(index).is_some_and(|object| {
                     let props = &object.properties;
                     if object.is_array {
@@ -126,6 +131,33 @@ impl ParsedGraph {
 }
 
 impl Heap {
+    /// Transfer the single weak render observation through a nonmoving
+    /// collection. Unmarked gaps are a miss, even for an unrelated slot in
+    /// the interval. A dead parse cannot invalidate a still-live original.
+    /// Bare sweeps, rollback and cloned heaps continue to forget everything.
+    pub(super) fn take_marked_json_reuse(
+        &mut self,
+        marked: impl Fn(std::ops::RangeInclusive<usize>) -> bool,
+    ) -> PlainJsonReuse {
+        let Some(mut saved) = self.json_reuse.get_mut().0.take() else {
+            return PlainJsonReuse::default();
+        };
+        // Only a second visit can establish a complete data walk over
+        // the rendered interval. Do no mark scanning for one-off outputs
+        // or graphs whose non-enumerable edges escape that interval.
+        if saved.data_work == 0
+            || saved.text.upgrade().is_none()
+            || !saved.watched(self)
+            || !marked(saved.slots.clone())
+        {
+            return PlainJsonReuse::default();
+        }
+        saved.parsed = saved
+            .parsed
+            .filter(|p| p.watched(self) && marked(p.slots()));
+        PlainJsonReuse(Some(saved))
+    }
+
     /// The rendered interval can be narrower than the reachable data graph
     /// (for example a non-enumerable property can hold an object). A first
     /// walk must check every reached ID against these exact slot bounds.
@@ -166,11 +198,11 @@ impl Heap {
         start: usize,
         (object_proto, array_proto): (ObjectId, ObjectId),
         max_string_size: usize,
-        parse_work: u64,
+        work: json_parse::ParseWork,
     ) {
         // The parser appends its complete tree after materializing the two
         // prototypes. It never uses an existing object for a child. A pop
-        // or sweep invalidates the entire proof before any ID can be reused.
+        // or unverified sweep invalidates the proof before ID reuse.
         let count = self.len().saturating_sub(start);
         if object.0 as usize != start
             || !(1..=16_384).contains(&count)
@@ -228,9 +260,12 @@ impl Heap {
         saved.parsed = Some(ParsedGraph {
             root,
             count,
-            parse_work,
+            parse_work: match work {
+                json_parse::ParseWork::Read(n) | json_parse::ParseWork::Copied(n) => n,
+            },
             data_work,
             cost,
+            copied_layout: matches!(work, json_parse::ParseWork::Copied(_)),
         });
         JsonParseProbe::record(|probe| probe.registrations += 1);
     }
@@ -1698,9 +1733,7 @@ impl InterpreterCore {
             );
             self.json_release_temporary(scratch);
             if admitted {
-                for _ in 0..work {
-                    self.json_charge_work()?;
-                }
+                self.json_charge_reused_work(work)?;
                 return Ok(Some(Value::Str(text)));
             }
         }
@@ -4122,6 +4155,152 @@ mod tests {
         assert_eq!(work, core.instructions_executed - before);
         assert!(scratch >= text.len() as u64);
         (original, text, work, scratch)
+    }
+
+    fn collect_at_json_boundary(vm: &mut InterpreterCore) {
+        let before = vm.gc_stats().collections;
+        let previous = vm.gc_arm_top_level();
+        vm.gc_enter_run_loop();
+        vm.gc_safe_point();
+        vm.gc_exit_run_loop();
+        vm.gc_restore_safe_depth(previous);
+        assert_eq!(vm.gc_stats().collections, before + 1);
+        assert_accounted(vm);
+    }
+
+    #[test]
+    fn plain_json_collection_retains_only_marked_trees_and_rechecks_writes() {
+        let mut vm = core();
+        // A dead predecessor moves physical positions during sweep.
+        let garbage = vm.alloc_object_with_prototype(None).unwrap();
+        let (original, text, work, scratch) = plain_copy_fixture(&mut vm, 617);
+        vm.json_observe_reachable_value(&Value::Object(original))
+            .unwrap();
+        let copied = parse_copy(&mut vm, &text);
+        let (source, parsed) = {
+            let reuse = vm.heap.json_reuse.borrow();
+            let saved = reuse.0.as_ref().unwrap();
+            let parsed = saved.parsed.as_ref().unwrap();
+            assert!(parsed.copied_layout);
+            (saved.root, parsed.root)
+        };
+        assert_eq!(parsed.object, copied);
+        vm.seed_register(0, Value::Object(original)).unwrap();
+        vm.seed_register(1, Value::Object(copied)).unwrap();
+        collect_at_json_boundary(&mut vm);
+        assert!(vm.heap.is_reclaimed(garbage.0 as usize));
+        assert_eq!(
+            vm.heap.live_json_render(parsed),
+            Some((text.clone(), work, scratch))
+        );
+        assert!(vm.heap.live_json_render(source).is_some());
+        let before = vm.instructions_executed;
+        let Some(Value::Str(encoded)) = vm
+            .try_fast_json_stringify_plain(&Value::Object(copied))
+            .unwrap()
+        else {
+            panic!("expected the copied tree to render");
+        };
+        assert_eq!(vm.instructions_executed - before, work);
+        assert_eq!(encoded, text);
+        let Some(Value::Object(last)) = vm.heap[copied.0 as usize].properties.get_index_value(616)
+        else {
+            panic!("missing last copied row");
+        };
+        vm.set_object_property(last, "rate".into(), Value::Int(99))
+            .unwrap();
+        assert!(vm.heap.live_json_render(parsed).is_none());
+        let Some(Value::Str(changed)) = vm
+            .try_fast_json_stringify_plain(&Value::Object(copied))
+            .unwrap()
+        else {
+            panic!("expected a fresh render after mutation");
+        };
+        assert!(
+            changed
+                .as_str()
+                .unwrap()
+                .ends_with(r#"{"rate":99,"flags":["held",false],"amount":0.25}]"#)
+        );
+        assert_accounted(&vm);
+    }
+
+    #[test]
+    fn plain_json_collection_forgets_dead_copies_without_rooting_text_or_source() {
+        let mut vm = core();
+        let (original, text, _, _) = plain_copy_fixture(&mut vm, 41);
+        vm.json_observe_reachable_value(&Value::Object(original))
+            .unwrap();
+        let (root, parsed, weak) = {
+            let reuse = vm.heap.json_reuse.borrow();
+            let saved = reuse.0.as_ref().unwrap();
+            (
+                saved.root,
+                saved.parsed.as_ref().unwrap().root,
+                saved.text.clone(),
+            )
+        };
+        vm.seed_register(0, Value::Object(original)).unwrap();
+        collect_at_json_boundary(&mut vm);
+        assert!(vm.heap.is_reclaimed(parsed.object.0 as usize));
+        assert!(vm.heap.live_json_render(parsed).is_none());
+        assert!(vm.heap.live_json_render(root).is_some());
+        let (new, probe) =
+            JsonParseProbe::measure(Some(JsonParseMode::Watched), || parse_copy(&mut vm, &text));
+        let probe = probe.unwrap();
+        assert_eq!((probe.no_parse, probe.copied_trees), (1, 0));
+        assert_ne!(new, parsed.object);
+        vm.seed_register(0, Value::Object(original)).unwrap();
+        drop(text);
+        assert!(weak.upgrade().is_none());
+        collect_at_json_boundary(&mut vm);
+        assert!(vm.heap.json_reuse.borrow().0.is_none());
+        assert!(vm.heap.is_reclaimed(new.0 as usize));
+        vm.seed_register(0, Value::Undefined).unwrap();
+        collect_at_json_boundary(&mut vm);
+        assert!(vm.heap.is_reclaimed(original.0 as usize));
+    }
+
+    #[test]
+    fn plain_json_collection_declines_gaps_dead_roots_and_restored_writes() {
+        for case in ["gap", "root", "write", "single"] {
+            let mut vm = core();
+            let child = vm
+                .alloc_array_from_values(&vec![Value::Int(1); 600])
+                .unwrap();
+            let gap = vm.alloc_object_with_prototype(None).unwrap();
+            let parent = vm.alloc_array_from_values(&[Value::Object(child)]).unwrap();
+            let Some(Value::Str(text)) = vm
+                .try_fast_json_stringify_plain(&Value::Object(parent))
+                .unwrap()
+            else {
+                panic!("expected a public array");
+            };
+            let root = vm.heap.json_reuse.borrow().0.as_ref().unwrap().root;
+            assert!(vm.heap.live_json_render(root).is_some());
+            if case != "single" {
+                vm.json_observe_reachable_value(&Value::Object(parent))
+                    .unwrap();
+                assert_eq!(vm.heap.watched_json_data(parent).unwrap().1, 2);
+            }
+            if case != "gap" {
+                vm.seed_register(1, Value::Object(gap)).unwrap();
+            }
+            if case != "root" {
+                vm.seed_register(0, Value::Object(parent)).unwrap();
+            }
+            if case == "write" {
+                vm.mutate_heap(|heap| {
+                    assert!(heap.overwrite_plain_dense_index(child.0 as usize, 599, Value::Int(2)));
+                    assert!(heap.overwrite_plain_dense_index(child.0 as usize, 599, Value::Int(1)));
+                });
+            }
+            collect_at_json_boundary(&mut vm);
+            assert_eq!(vm.heap.is_reclaimed(parent.0 as usize), case == "root");
+            assert_eq!(vm.heap.is_reclaimed(gap.0 as usize), case == "gap");
+            assert!(vm.heap.json_reuse.borrow().0.is_none(), "{case}");
+            assert_eq!(text.as_str().unwrap().len(), 1203);
+        }
     }
 
     #[test]

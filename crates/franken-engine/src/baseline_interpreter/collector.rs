@@ -220,6 +220,25 @@ impl ChunkedMarks {
             .is_some_and(|bits| bits.iter().all(|&word| word == u64::MAX))
     }
 
+    /// Require every logical ID in an inclusive interval. The first and
+    /// last words can contain unrelated garbage on either side of the tree.
+    fn covers(&self, slots: std::ops::RangeInclusive<usize>) -> bool {
+        let (start, end) = slots.into_inner();
+        if start > end || end >= self.len {
+            return false;
+        }
+        const WORDS: usize = HEAP_CHUNK_SLOTS / 64;
+        (start / 64..=end / 64).all(|word| {
+            let Some(bits) = self.chunks[word / WORDS].as_ref() else {
+                return false;
+            };
+            let lo = start.saturating_sub(word * 64);
+            let hi = (end - word * 64).min(63);
+            let mask = (u64::MAX << lo) & (u64::MAX >> (63 - hi));
+            bits[word % WORDS] & mask == mask
+        })
+    }
+
     /// Mark `index`; true when it was not marked before. Ids at or past the
     /// table length are ignored.
     fn mark(&mut self, index: usize) -> bool {
@@ -1522,6 +1541,10 @@ impl InterpreterCore {
         let released_arguments = before_arguments.saturating_sub(self.estimated_memory_bytes);
         let mut swept_heap_bytes = 0u64;
         self.mutate_heap(|heap| {
+            // The marker is complete (including ephemerons). Never add
+            // roots for JSON. Logical IDs of surviving slots stay fixed
+            // even if the sweep packs a chunk's physical rows.
+            let json = heap.take_marked_json_reuse(|slots| marker.objects.covers(slots));
             heap.sweep_chunks(
                 |chunk| marker.objects.fully_marked(chunk),
                 |index| marker.objects.is_marked(index),
@@ -1530,6 +1553,7 @@ impl InterpreterCore {
                     swept_heap_bytes = swept_heap_bytes.saturating_add(exact_bytes);
                 },
             );
+            *heap.json_reuse.get_mut() = json;
         });
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(swept_heap_bytes);
         reclaimed_bytes = reclaimed_bytes
@@ -5244,6 +5268,28 @@ mod tests {
         let retained = core.promise_store.len();
         assert!(retained < 16, "{retained} promise records retained");
         assert!(core.async_resumption_contexts.is_empty());
+    }
+
+    #[test]
+    fn json_live_intervals_require_all_marks_across_words_and_chunks() {
+        let n = HEAP_CHUNK_SLOTS;
+        let mut marks = ChunkedMarks::new(3 * n + 4);
+        for id in (61..=n + 64).chain(3 * n..3 * n + 4) {
+            if id != n - 1 {
+                marks.mark(id);
+            }
+        }
+        assert!(marks.covers(61..=63));
+        assert!(marks.covers(64..=n - 2));
+        assert!(marks.covers(n..=n + 64));
+        assert!(marks.covers(3 * n + 3..=3 * n + 3));
+        assert!(!marks.covers(60..=61));
+        assert!(!marks.covers(61..=n + 64));
+        assert!(!marks.covers(2 * n..=2 * n));
+        assert!(!marks.covers(3 * n..=3 * n + 4));
+        marks.mark(n - 1);
+        assert!(marks.covers(61..=n + 64));
+        assert!(!marks.covers(61..=n + 65));
     }
 
     #[test]

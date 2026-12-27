@@ -1,0 +1,45 @@
+81	read public pkcs1 der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+82	read public pkcs1 der, called spki as public: Error undefined Failed to read asymmetric key
+85	read public spki der as private: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+88	read public spki der, called pkcs1 as public: Error undefined Failed to read asymmetric key
+100	read no der as public: Error undefined Failed to read asymmetric key
+101	read no der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+102	read no der, called spki as public: Error undefined Failed to read asymmetric key
+105	read empty der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+106	read empty der, called spki as public: Error undefined Failed to read asymmetric key
+115	read shortened der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+116	read shortened der, called spki as public: Error undefined Failed to read asymmetric key
+121	read pkcs8 der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+122	read pkcs8 der, called spki as public: Error undefined Failed to read asymmetric key
+125	read pkcs8 der without a type as private: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received null
+126	read pkcs8 der without a type as public: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received null
+130	public jwk as private: TypeError ERR_INVALID_ARG_TYPE The "key.d" property must be of type string. Received undefined
+133	P-384 jwk with another d: private
+134	format x: TypeError ERR_INVALID_ARG_VALUE The property 'options.format' is invalid. Received 'x'
+135	passphrase 5: TypeError ERR_INVALID_ARG_VALUE The property 'options.passphrase' is invalid. Received 5
+136	jwk without n: TypeError ERR_INVALID_ARG_TYPE The "key.n" property must be of type string. Received undefined
+137	public jwk without n: TypeError ERR_INVALID_ARG_TYPE The "key.n" property must be of type string. Received undefined
+138	jwk without e: TypeError ERR_INVALID_ARG_TYPE The "key.e" property must be of type string. Received undefined
+139	public jwk without e: TypeError ERR_INVALID_ARG_TYPE The "key.e" property must be of type string. Received undefined
+140	jwk without d: TypeError ERR_INVALID_ARG_TYPE The "key.d" property must be of type string. Received undefined
+142	jwk without p: TypeError ERR_INVALID_ARG_TYPE The "key.p" property must be of type string. Received undefined
+143	public jwk without p: true
+144	jwk without q: TypeError ERR_INVALID_ARG_TYPE The "key.q" property must be of type string. Received undefined
+145	public jwk without q: true
+146	jwk without dp: TypeError ERR_INVALID_ARG_TYPE The "key.dp" property must be of type string. Received undefined
+147	public jwk without dp: true
+148	jwk without dq: TypeError ERR_INVALID_ARG_TYPE The "key.dq" property must be of type string. Received undefined
+149	public jwk without dq: true
+150	jwk without qi: TypeError ERR_INVALID_ARG_TYPE The "key.qi" property must be of type string. Received undefined
+151	public jwk without qi: true
+152	jwk with a number: TypeError ERR_INVALID_ARG_TYPE The "key.n" property must be of type string. Received type number (5)
+457	new rsa 0: Error undefined error:1C8000AB:Provider routines::key size too small
+459	new rsa 511: Error undefined error:1C8000AB:Provider routines::key size too small
+464	new rsa, exponent 1: Error undefined error:020000B2:rsa routines::pub exponent out of range
+465	new rsa, exponent 2: Error undefined error:020000B2:rsa routines::pub exponent out of range
+466	new rsa, exponent 4: Error undefined error:020000B2:rsa routines::pub exponent out of range
+479	callback of sign, padding 7: true Error undefined error:1C8000A5:Provider routines::illegal or unsupported padding mode undefined
+480	callback of sign, salt 1000: true Error undefined error:0200006E:rsa routines::data too large for key size undefined
+481	callback of sign, Ed25519 with a digest: true Error undefined error:1C80007A:Provider routines::invalid digest undefined
+485	callback of verify, padding 7: true Error undefined error:1C8000A5:Provider routines::illegal or unsupported padding mode undefined
+486	callback of verify, Ed25519 with a digest: true Error undefined error:1C80007A:Provider routines::invalid digest undefined

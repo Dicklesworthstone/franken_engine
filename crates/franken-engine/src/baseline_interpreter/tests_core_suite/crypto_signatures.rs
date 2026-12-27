@@ -118,6 +118,9 @@ fn assert_code(core: &mut InterpreterCore, error: InterpreterError, code: &str) 
 
 #[test]
 fn streaming_p256_native_signatures_interoperate_and_retain_labels() {
+    use p256::ecdsa::signature::{Signer, Verifier};
+    use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+
     let (mut core, private, public) = fixture();
     let signer = context(&mut core, CryptoSignatureDirection::Sign);
     assert_eq!(
@@ -145,19 +148,12 @@ fn streaming_p256_native_signatures_interoperate_and_retain_labels() {
         .crypto_input_bytes(&signature, Some(&Value::str("base64")))
         .unwrap();
     let (_, public_bytes, _) = core.crypto_key_pair_public(&Value::Object(public)).unwrap();
-    assert_eq!(
-        InterpreterCore::p256_verify_detached_der(&public_bytes, b"abc", &bytes),
-        Ok(true)
-    );
-    assert_eq!(
-        InterpreterCore::p256_verify_detached_der(&public_bytes, b"abd", &bytes),
-        Ok(false)
-    );
-    assert_eq!(
-        bytes,
-        InterpreterCore::p256_sign_detached_der(&[0x42; 32], b"abc"),
-        "streaming and one-shot share deterministic RFC6979 output"
-    );
+    let made = Signature::from_der(&bytes).unwrap();
+    let key = VerifyingKey::from_sec1_bytes(&public_bytes).unwrap();
+    assert!(key.verify(b"abc", &made).is_ok());
+    assert!(key.verify(b"abd", &made).is_err());
+    let expected: Signature = SigningKey::from_slice(&[0x42; 32]).unwrap().sign(b"abc");
+    assert_eq!(made, expected, "the output is RFC 6979's");
     assert!(matches!(
         core.crypto_objects[&signer],
         CryptoObjectState::SignatureFinalized {

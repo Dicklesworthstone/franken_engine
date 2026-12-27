@@ -1248,7 +1248,7 @@ const CRYPTO_CONSTANTS: &[(&str, i64)] = &[
     ("POINT_CONVERSION_HYBRID", 6),
 ];
 
-const CRYPTO_HASHES: [(&str, CryptoHashAlgorithm); 17] = [
+const CRYPTO_HASHES: [(&str, CryptoHashAlgorithm); 25] = [
     ("RSA-MD5", CryptoHashAlgorithm::Md5),
     ("RSA-SHA1", CryptoHashAlgorithm::Sha1),
     ("RSA-SHA224", CryptoHashAlgorithm::Sha224),
@@ -1256,16 +1256,24 @@ const CRYPTO_HASHES: [(&str, CryptoHashAlgorithm); 17] = [
     ("RSA-SHA384", CryptoHashAlgorithm::Sha384),
     ("RSA-SHA512", CryptoHashAlgorithm::Sha512),
     ("md5", CryptoHashAlgorithm::Md5),
+    ("md5WithRSAEncryption", CryptoHashAlgorithm::Md5),
     ("sha-1", CryptoHashAlgorithm::Sha1),
     ("sha-224", CryptoHashAlgorithm::Sha224),
     ("sha-256", CryptoHashAlgorithm::Sha256),
     ("sha-384", CryptoHashAlgorithm::Sha384),
     ("sha-512", CryptoHashAlgorithm::Sha512),
     ("sha1", CryptoHashAlgorithm::Sha1),
+    ("sha1WithRSAEncryption", CryptoHashAlgorithm::Sha1),
     ("sha224", CryptoHashAlgorithm::Sha224),
+    ("sha224WithRSAEncryption", CryptoHashAlgorithm::Sha224),
     ("sha256", CryptoHashAlgorithm::Sha256),
+    ("sha256WithRSAEncryption", CryptoHashAlgorithm::Sha256),
     ("sha384", CryptoHashAlgorithm::Sha384),
+    ("sha384WithRSAEncryption", CryptoHashAlgorithm::Sha384),
     ("sha512", CryptoHashAlgorithm::Sha512),
+    ("sha512WithRSAEncryption", CryptoHashAlgorithm::Sha512),
+    ("ssl3-md5", CryptoHashAlgorithm::Md5),
+    ("ssl3-sha1", CryptoHashAlgorithm::Sha1),
 ];
 
 impl CryptoHashAlgorithm {
@@ -1377,12 +1385,14 @@ enum CryptoObjectState {
     },
 }
 
-/// Asymmetric algorithms available to `crypto.generateKeyPairSync`
-/// (bd-53l89; slice 3 adds NIST P-256 with RFC 6979 deterministic ECDSA).
+/// The kinds of asymmetric keys that `crypto` signs with (bd-53l89). ECDSA
+/// takes its nonces from RFC 6979.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CryptoKeyPairAlgorithm {
     Ed25519,
     EcP256,
+    EcP384,
+    Rsa,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21893,6 +21903,7 @@ mod core_objects_and_descriptors;
 mod core_streams_and_ifc;
 mod crypto_ciphers;
 mod crypto_keys;
+mod crypto_rsa;
 mod crypto_signatures;
 mod crypto_streams;
 mod dense_elems;

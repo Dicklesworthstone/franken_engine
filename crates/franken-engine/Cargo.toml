@@ -5110,6 +5110,10 @@ p256 = { version = "0.13", default-features = false, features = [
     "sha256",
     "pkcs8",
 ] }
+p384 = { version = "0.13", default-features = false, features = ["std", "ecdsa"] }
+# Not below 0.10: earlier versions tell the key by the time they take
+# (RUSTSEC-2023-0071). `hazmat` signs digests that are already made.
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "hazmat"] }
 rand = "0.8"
 hex = "0.4"
 base64 = "0.23"

@@ -6247,6 +6247,7 @@ fn crypto_key_pair_allocates_distinct_authenticated_keys_bd_53l89() {
             CryptoKeyPairAlgorithm::Ed25519,
             private_key.clone(),
             public_key.clone(),
+            None,
             Label::Secret,
         )
         .expect("allocate separate signing and verification handles")
@@ -6345,6 +6346,7 @@ fn crypto_key_pair_heap_refusal_is_atomic_bd_53l89() {
                 CryptoKeyPairAlgorithm::Ed25519,
                 private_key,
                 public_key,
+                None,
                 Label::Secret,
             ),
             Err(InterpreterError::MemoryBudgetExceeded { .. })
@@ -6370,6 +6372,7 @@ fn crypto_key_pair_memory_refusal_is_atomic_bd_53l89() {
             CryptoKeyPairAlgorithm::Ed25519,
             private_key,
             public_key,
+            None,
             Label::Secret,
         )
         .expect("measure a complete key-pair allocation");
@@ -6394,6 +6397,7 @@ fn crypto_key_pair_memory_refusal_is_atomic_bd_53l89() {
                 CryptoKeyPairAlgorithm::Ed25519,
                 private_key,
                 public_key,
+                None,
                 Label::Secret,
             ),
             Err(InterpreterError::MemoryBudgetExceeded { .. })
@@ -6413,6 +6417,7 @@ fn crypto_key_pair_memory_refusal_is_atomic_bd_53l89() {
             CryptoKeyPairAlgorithm::Ed25519,
             private_key,
             public_key,
+            None,
             Label::Secret,
         )
         .expect("allocation must recover after budget refusal");
@@ -6433,6 +6438,7 @@ fn crypto_public_key_root_does_not_retain_private_key_bd_53l89() {
             CryptoKeyPairAlgorithm::Ed25519,
             private_key,
             public_key.clone(),
+            None,
             Label::Secret,
         )
         .expect("allocate collectible key pair")
@@ -6507,12 +6513,14 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
                 .to_encoded_point(false)
                 .as_bytes()
                 .to_vec(),
+            other => panic!("no fixture for {other:?}"),
         };
         let Value::Object(pair) = core
             .crypto_alloc_key_pair(
                 algorithm,
                 Zeroizing::new(seed.to_vec()),
                 public_key,
+                None,
                 Label::Secret,
             )
             .expect("allocate real asymmetric key material")
@@ -6535,7 +6543,7 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
         let (_, foreign_public, _) = allocate_pair(&mut core, algorithm, 0x24);
         let algorithm_value = match algorithm {
             CryptoKeyPairAlgorithm::Ed25519 => Value::Null,
-            CryptoKeyPairAlgorithm::EcP256 => Value::str("sha256"),
+            _ => Value::str("sha256"),
         };
         core.write_reg(0, algorithm_value)
             .expect("seed digest selection");

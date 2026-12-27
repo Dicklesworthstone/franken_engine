@@ -1,0 +1,161 @@
+pbkdf2 length 0Sync !! Error undefined PBKDF2 derivation failed
+pbkdf2 length -1Sync !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be >= 0 && <= 2147483647. Received -1
+pbkdf2 length 1.5Sync !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be an integer. Received 1.5
+pbkdf2 length 2**31Sync !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be >= 0 && <= 2147483647. Received 2147483648
+pbkdf2 length textSync !! TypeError ERR_INVALID_ARG_TYPE The "keylen" argument must be of type number. Received type string ('1')
+pbkdf2 length NaNSync !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be an integer. Received NaN
+pbkdf2 iterations 0Sync !! RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be >= 1 && <= 2147483647. Received 0
+pbkdf2 iterations 2**31Sync !! RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be >= 1 && <= 2147483647. Received 2147483648
+pbkdf2 iterations textSync !! TypeError ERR_INVALID_ARG_TYPE The "iterations" argument must be of type number. Received type string ('1')
+pbkdf2 iterations 1.5Sync !! RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be an integer. Received 1.5
+pbkdf2 digest noneSync !! TypeError ERR_INVALID_ARG_TYPE The "digest" argument must be of type string. Received undefined
+pbkdf2 digest nullSync !! TypeError ERR_INVALID_ARG_TYPE The "digest" argument must be of type string. Received null
+pbkdf2 digest wrongSync !! TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+pbkdf2 password numberSync !! TypeError ERR_INVALID_ARG_TYPE The "password" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+pbkdf2 salt numberSync !! TypeError ERR_INVALID_ARG_TYPE The "salt" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+pbkdf2 password and iterationsSync !! TypeError ERR_INVALID_ARG_TYPE The "password" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+pbkdf2 iterations and digestSync !! RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be >= 1 && <= 2147483647. Received 0
+pbkdf2 digest upperSync => bytes 1
+pbkdf2 digest RSA-SHA256Sync => bytes 1
+hkdf length 0Sync !! Error undefined HKDF derivation failed
+hkdf too longSync !! RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length
+hkdf length -1Sync !! RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+hkdf length textSync !! TypeError ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received type string ('1')
+hkdf length 1.5Sync !! RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be an integer. Received 1.5
+hkdf digest wrongSync !! TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+hkdf digest numberSync !! TypeError ERR_INVALID_ARG_TYPE The "digest" argument must be of type string. Received type number (5)
+hkdf key numberSync !! TypeError ERR_INVALID_ARG_TYPE The "ikm" argument must be of type string or an instance of SecretKeyObject, ArrayBuffer, TypedArray, DataView, or Buffer. Received type number (5)
+hkdf key emptySync => bytes 1
+hkdf salt numberSync !! TypeError ERR_INVALID_ARG_TYPE The "salt" argument must be of type string or an instance of ArrayBuffer, TypedArray, DataView, or Buffer. Received type number (5)
+hkdf info numberSync !! TypeError ERR_INVALID_ARG_TYPE The "info" argument must be of type string or an instance of ArrayBuffer, TypedArray, DataView, or Buffer. Received type number (5)
+hkdf info longSync !! RangeError ERR_OUT_OF_RANGE The value of "info" is out of range. It must be must not contain more than 1024 bytes. Received 1025
+hkdf info 1024Sync => bytes 1
+hkdf length 2**31Sync !! RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length
+scrypt length 0Sync => bytes 0
+scrypt length -1Sync !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be >= 0 && <= 2147483647. Received -1
+scrypt N 3Sync !! RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS Invalid scrypt params
+scrypt N 1Sync !! RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS Invalid scrypt params
+scrypt N and costSync !! TypeError ERR_INCOMPATIBLE_OPTION_PAIR Option "N" cannot be used in combination with option "cost"
+scrypt r 0Sync => bytes 1
+scrypt p 0Sync => bytes 1
+scrypt maxmem 1Sync !! RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS Invalid scrypt params: error:030000AC:digital envelope routines::memory limit exceeded
+scrypt maxmem textSync !! TypeError ERR_INVALID_ARG_TYPE The "maxmem" argument must be of type number. Received type string ('x')
+scrypt password numberSync !! TypeError ERR_INVALID_ARG_TYPE The "password" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+scrypt salt numberSync !! TypeError ERR_INVALID_ARG_TYPE The "salt" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+scrypt options nullSync => bytes 1
+scrypt N textSync !! TypeError ERR_INVALID_ARG_TYPE The "N" argument must be of type number. Received type string ('2')
+gcm tag 0 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 0
+gcm tag 0 declared 0 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 0
+gcm tag 0 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 0
+gcm tag 1 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 1
+gcm tag 1 declared 1 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 1
+gcm tag 1 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 1
+gcm tag 3 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 3
+gcm tag 3 declared 3 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 3
+gcm tag 3 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 3
+gcm tag 4 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 4
+gcm tag 4 declared 4 => hello world, hello
+gcm tag 4 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 4
+gcm tag 5 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 5
+gcm tag 5 declared 5 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 5
+gcm tag 5 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 5
+gcm tag 8 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 8
+gcm tag 8 declared 8 => hello world, hello
+gcm tag 8 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 8
+gcm tag 11 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 11
+gcm tag 11 declared 11 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 11
+gcm tag 11 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 11
+gcm tag 12 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 12
+gcm tag 12 declared 12 => hello world, hello
+gcm tag 12 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 12
+gcm tag 13 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 13
+gcm tag 13 declared 13 => hello world, hello
+gcm tag 13 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 13
+gcm tag 14 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 14
+gcm tag 14 declared 14 => hello world, hello
+gcm tag 14 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 14
+gcm tag 15 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 15
+gcm tag 15 declared 15 => hello world, hello
+gcm tag 15 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 15
+gcm tag 16 declared undefined => hello world, hello
+gcm tag 16 declared 16 => hello world, hello
+gcm tag 16 declared 16 => hello world, hello
+gcm tag 17 declared undefined !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 17
+gcm tag 17 declared 17 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 17
+gcm tag 17 declared 16 !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 17
+gcm wrong short tag !! TypeError ERR_CRYPTO_INVALID_AUTH_TAG Invalid authentication tag length: 4
+new ec, public pkcs1 pem !! Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 can only be used for RSA keys.
+new ed25519, public pkcs1 pem !! Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 can only be used for RSA keys.
+new ec, public nothing !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received undefined
+new ed25519, public nothing !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received undefined
+new rsa, public nothing !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received undefined
+new ec, public no format !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received undefined
+new ed25519, public no format !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received undefined
+new rsa, public no format !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received undefined
+new ec, public no type !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.type' is invalid. Received undefined
+new ed25519, public no type !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.type' is invalid. Received undefined
+new rsa, public no type !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.type' is invalid. Received undefined
+new ec, public format x !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received 'x'
+new ed25519, public format x !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received 'x'
+new rsa, public format x !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received 'x'
+new ec, public type x !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.type' is invalid. Received 'x'
+new ed25519, public type x !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.type' is invalid. Received 'x'
+new rsa, public type x !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.type' is invalid. Received 'x'
+new ec, public text !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding' is invalid. Received 'pem'
+new ed25519, public text !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding' is invalid. Received 'pem'
+new rsa, public text !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding' is invalid. Received 'pem'
+new ec, public number !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding' is invalid. Received 5
+new ed25519, public number !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding' is invalid. Received 5
+new rsa, public number !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding' is invalid. Received 5
+new ec, public array !! TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received an instance of Array
+new ed25519, public array !! TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received an instance of Array
+new rsa, public array !! TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received an instance of Array
+public null and curve none !! TypeError ERR_INVALID_ARG_TYPE The "options.namedCurve" property must be of type string. Received undefined
+public x and curve nope !! TypeError ERR_INVALID_ARG_VALUE The property 'options.publicKeyEncoding.format' is invalid. Received undefined
+pbkdf2 length 0 later => Error undefined PBKDF2 derivation failed
+pbkdf2 length -1 at once !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be >= 0 && <= 2147483647. Received -1
+pbkdf2 length 1.5 at once !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be an integer. Received 1.5
+pbkdf2 length 2**31 at once !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be >= 0 && <= 2147483647. Received 2147483648
+pbkdf2 length text at once !! TypeError ERR_INVALID_ARG_TYPE The "keylen" argument must be of type number. Received type string ('1')
+pbkdf2 length NaN at once !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be an integer. Received NaN
+pbkdf2 iterations 0 at once !! RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be >= 1 && <= 2147483647. Received 0
+pbkdf2 iterations 2**31 at once !! RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be >= 1 && <= 2147483647. Received 2147483648
+pbkdf2 iterations text at once !! TypeError ERR_INVALID_ARG_TYPE The "iterations" argument must be of type number. Received type string ('1')
+pbkdf2 iterations 1.5 at once !! RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be an integer. Received 1.5
+pbkdf2 digest none at once !! TypeError ERR_INVALID_ARG_TYPE The "digest" argument must be of type string. Received undefined
+pbkdf2 digest null at once !! TypeError ERR_INVALID_ARG_TYPE The "digest" argument must be of type string. Received null
+pbkdf2 digest wrong at once !! TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+pbkdf2 password number at once !! TypeError ERR_INVALID_ARG_TYPE The "password" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+pbkdf2 salt number at once !! TypeError ERR_INVALID_ARG_TYPE The "salt" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+pbkdf2 password and iterations at once !! TypeError ERR_INVALID_ARG_TYPE The "password" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+pbkdf2 iterations and digest at once !! RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be >= 1 && <= 2147483647. Received 0
+pbkdf2 digest upper later => bytes 1
+pbkdf2 digest RSA-SHA256 later => bytes 1
+hkdf length 0 later => Error undefined HKDF derivation failed
+hkdf too long at once !! RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length
+hkdf length -1 at once !! RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+hkdf length text at once !! TypeError ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received type string ('1')
+hkdf length 1.5 at once !! RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be an integer. Received 1.5
+hkdf digest wrong at once !! TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+hkdf digest number at once !! TypeError ERR_INVALID_ARG_TYPE The "digest" argument must be of type string. Received type number (5)
+hkdf key number at once !! TypeError ERR_INVALID_ARG_TYPE The "ikm" argument must be of type string or an instance of SecretKeyObject, ArrayBuffer, TypedArray, DataView, or Buffer. Received type number (5)
+hkdf key empty later => bytes 1
+hkdf salt number at once !! TypeError ERR_INVALID_ARG_TYPE The "salt" argument must be of type string or an instance of ArrayBuffer, TypedArray, DataView, or Buffer. Received type number (5)
+hkdf info number at once !! TypeError ERR_INVALID_ARG_TYPE The "info" argument must be of type string or an instance of ArrayBuffer, TypedArray, DataView, or Buffer. Received type number (5)
+hkdf info long at once !! RangeError ERR_OUT_OF_RANGE The value of "info" is out of range. It must be must not contain more than 1024 bytes. Received 1025
+hkdf info 1024 later => bytes 1
+hkdf length 2**31 at once !! RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length
+scrypt length 0 later => bytes 0
+scrypt length -1 at once !! RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be >= 0 && <= 2147483647. Received -1
+scrypt N 3 at once !! RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS Invalid scrypt params
+scrypt N 1 at once !! RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS Invalid scrypt params
+scrypt N and cost at once !! TypeError ERR_INCOMPATIBLE_OPTION_PAIR Option "N" cannot be used in combination with option "cost"
+scrypt r 0 later => bytes 1
+scrypt p 0 later => bytes 1
+scrypt maxmem 1 at once !! RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS Invalid scrypt params: error:030000AC:digital envelope routines::memory limit exceeded
+scrypt maxmem text at once !! TypeError ERR_INVALID_ARG_TYPE The "maxmem" argument must be of type number. Received type string ('x')
+scrypt password number at once !! TypeError ERR_INVALID_ARG_TYPE The "password" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+scrypt salt number at once !! TypeError ERR_INVALID_ARG_TYPE The "salt" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+scrypt options null later => bytes 1
+scrypt N text at once !! TypeError ERR_INVALID_ARG_TYPE The "N" argument must be of type number. Received type string ('2')
+end

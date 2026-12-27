@@ -77,3 +77,13 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Making one RSA key takes seconds without this.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3

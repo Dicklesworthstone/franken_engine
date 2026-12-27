@@ -1,0 +1,11 @@
+1	pbkdf2 length 0Sync !! Error undefined Deriving bits failed
+20	hkdf length 0Sync !! Error undefined Deriving bits failed
+56	gcm tag 4 declared undefined => hello world, hello
+62	gcm tag 8 declared undefined => hello world, hello
+68	gcm tag 12 declared undefined => hello world, hello
+71	gcm tag 13 declared undefined => hello world, hello
+74	gcm tag 14 declared undefined => hello world, hello
+77	gcm tag 15 declared undefined => hello world, hello
+86	gcm wrong short tag !! Error undefined Unsupported state or unable to authenticate data
+115	pbkdf2 length 0 later => Error undefined Deriving bits failed
+134	hkdf length 0 later => Error undefined Deriving bits failed

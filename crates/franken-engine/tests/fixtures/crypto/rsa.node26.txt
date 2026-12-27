@@ -1,0 +1,486 @@
+rsa details: private,rsa,1024,bigint,65537,
+open details: public,rsa,1024,bigint,65537,
+large details: public,rsa,2048,bigint,65537,
+small details: private,rsa,512,bigint,3,
+ec details: private,ec,,undefined,,secp384r1
+ecOpen details: public,ec,,undefined,,secp384r1
+write rsa pkcs1 pem: 887 57e03b5cda7807d5 -----BEGIN RSA PRIVATE KEY-----
+write open pkcs1 pem: 251 f6dc7de619099a41 -----BEGIN RSA PUBLIC KEY-----
+write ec pkcs1 pem: Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 can only be used for RSA keys.
+write ecOpen pkcs1 pem: Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 can only be used for RSA keys.
+write rsa pkcs1 der: 609 09c7fd831ecbc88c 
+write open pkcs1 der: 140 03d2247358d83976 
+write ec pkcs1 der: Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 can only be used for RSA keys.
+write ecOpen pkcs1 der: Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 can only be used for RSA keys.
+write rsa pkcs1 jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB","d":"Y-OaZaQT-r5kimq4ewFBYYslZ3QBq84hEaL4BFJ7PyxR4PzmZ4_m8v90-DTv1abLPTrqg4IX148-byBIewUBefPgAkMBGkABjNNa7zIrn0NJpQsDfF_v4K_hAdRgp0S09BcCqwaTIH_hk5VzYsiIiwY1DLkuXXqo24YjgxD5-rE","p":"3DFLkjJoGhPo7mmjzYoEQfkpxLtLIXlTZsMZBeIkICEUOkTV7cYBibbsgjlEgT7VleSCNWEbu_8-nvRVCnaDtw","q":"yDtI8AK77xgm28d7AFcX2J3KyzphTdkfT1s2l_U5O3lOFXW5uJ7wQduEqexCyHOD6ROHCGZpeXGCqcgU-pM4GQ","dp":"pXsypUPWssqFwy-HWEBCZOaBuoVbuGN7B37WPnKu3aqejhAPiqvFmh7sbg3l6xAy6nyaUs2RT19LS6CqjLt2zw","dq":"ULtWlS8FB0n9oO-1MFXtT3GPqpFHWlQIw75LLMm64bfvO8fTshSjWmpf-wM_igLJVNiCwWhJbqXNwRbjHoTtQQ","qi":"oreuUo6fsZcCKnyGZUZLUyVn30WZNXX7ybeU6kp-6gyNZEOVyXr4WjjxLK0wLMbr0faWwk9sE4kOtNQxfXAf9g"}
+write open pkcs1 jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB"}
+write ec pkcs1 jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384","d":"GWt_grZJmvcdKAlxsjSAqXXbTxILB2Uv69G--SV6uBnYW-KG-52LsM_P3m_xx2DX"}
+write ecOpen pkcs1 jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384"}
+write rsa pkcs8 pem: 916 d53aa0aba8de57ff -----BEGIN PRIVATE KEY-----
+write open pkcs8 pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'pkcs8'
+write ec pkcs8 pem: 306 aa619856220962af -----BEGIN PRIVATE KEY-----
+write ecOpen pkcs8 pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'pkcs8'
+write rsa pkcs8 der: 635 ad6fc07f054c97f3 
+write open pkcs8 der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'pkcs8'
+write ec pkcs8 der: 185 d954a68c21199b94 
+write ecOpen pkcs8 der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'pkcs8'
+write rsa pkcs8 jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB","d":"Y-OaZaQT-r5kimq4ewFBYYslZ3QBq84hEaL4BFJ7PyxR4PzmZ4_m8v90-DTv1abLPTrqg4IX148-byBIewUBefPgAkMBGkABjNNa7zIrn0NJpQsDfF_v4K_hAdRgp0S09BcCqwaTIH_hk5VzYsiIiwY1DLkuXXqo24YjgxD5-rE","p":"3DFLkjJoGhPo7mmjzYoEQfkpxLtLIXlTZsMZBeIkICEUOkTV7cYBibbsgjlEgT7VleSCNWEbu_8-nvRVCnaDtw","q":"yDtI8AK77xgm28d7AFcX2J3KyzphTdkfT1s2l_U5O3lOFXW5uJ7wQduEqexCyHOD6ROHCGZpeXGCqcgU-pM4GQ","dp":"pXsypUPWssqFwy-HWEBCZOaBuoVbuGN7B37WPnKu3aqejhAPiqvFmh7sbg3l6xAy6nyaUs2RT19LS6CqjLt2zw","dq":"ULtWlS8FB0n9oO-1MFXtT3GPqpFHWlQIw75LLMm64bfvO8fTshSjWmpf-wM_igLJVNiCwWhJbqXNwRbjHoTtQQ","qi":"oreuUo6fsZcCKnyGZUZLUyVn30WZNXX7ybeU6kp-6gyNZEOVyXr4WjjxLK0wLMbr0faWwk9sE4kOtNQxfXAf9g"}
+write open pkcs8 jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB"}
+write ec pkcs8 jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384","d":"GWt_grZJmvcdKAlxsjSAqXXbTxILB2Uv69G--SV6uBnYW-KG-52LsM_P3m_xx2DX"}
+write ecOpen pkcs8 jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384"}
+write rsa sec1 pem: Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding sec1 can only be used for EC keys.
+write open sec1 pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'sec1'
+write ec sec1 pem: 288 b72d5d183af808be -----BEGIN EC PRIVATE KEY-----
+write ecOpen sec1 pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'sec1'
+write rsa sec1 der: Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding sec1 can only be used for EC keys.
+write open sec1 der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'sec1'
+write ec sec1 der: 167 56925f91a3fb0f01 
+write ecOpen sec1 der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'sec1'
+write rsa sec1 jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB","d":"Y-OaZaQT-r5kimq4ewFBYYslZ3QBq84hEaL4BFJ7PyxR4PzmZ4_m8v90-DTv1abLPTrqg4IX148-byBIewUBefPgAkMBGkABjNNa7zIrn0NJpQsDfF_v4K_hAdRgp0S09BcCqwaTIH_hk5VzYsiIiwY1DLkuXXqo24YjgxD5-rE","p":"3DFLkjJoGhPo7mmjzYoEQfkpxLtLIXlTZsMZBeIkICEUOkTV7cYBibbsgjlEgT7VleSCNWEbu_8-nvRVCnaDtw","q":"yDtI8AK77xgm28d7AFcX2J3KyzphTdkfT1s2l_U5O3lOFXW5uJ7wQduEqexCyHOD6ROHCGZpeXGCqcgU-pM4GQ","dp":"pXsypUPWssqFwy-HWEBCZOaBuoVbuGN7B37WPnKu3aqejhAPiqvFmh7sbg3l6xAy6nyaUs2RT19LS6CqjLt2zw","dq":"ULtWlS8FB0n9oO-1MFXtT3GPqpFHWlQIw75LLMm64bfvO8fTshSjWmpf-wM_igLJVNiCwWhJbqXNwRbjHoTtQQ","qi":"oreuUo6fsZcCKnyGZUZLUyVn30WZNXX7ybeU6kp-6gyNZEOVyXr4WjjxLK0wLMbr0faWwk9sE4kOtNQxfXAf9g"}
+write open sec1 jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB"}
+write ec sec1 jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384","d":"GWt_grZJmvcdKAlxsjSAqXXbTxILB2Uv69G--SV6uBnYW-KG-52LsM_P3m_xx2DX"}
+write ecOpen sec1 jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384"}
+write rsa spki pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+write open spki pem: 272 ff6968d916cee42b -----BEGIN PUBLIC KEY-----
+write ec spki pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+write ecOpen spki pem: 215 b41b44de38c1f990 -----BEGIN PUBLIC KEY-----
+write rsa spki der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+write open spki der: 162 2b4f0a181532b686 
+write ec spki der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+write ecOpen spki der: 120 b3512139bfb53bc7 
+write rsa spki jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB","d":"Y-OaZaQT-r5kimq4ewFBYYslZ3QBq84hEaL4BFJ7PyxR4PzmZ4_m8v90-DTv1abLPTrqg4IX148-byBIewUBefPgAkMBGkABjNNa7zIrn0NJpQsDfF_v4K_hAdRgp0S09BcCqwaTIH_hk5VzYsiIiwY1DLkuXXqo24YjgxD5-rE","p":"3DFLkjJoGhPo7mmjzYoEQfkpxLtLIXlTZsMZBeIkICEUOkTV7cYBibbsgjlEgT7VleSCNWEbu_8-nvRVCnaDtw","q":"yDtI8AK77xgm28d7AFcX2J3KyzphTdkfT1s2l_U5O3lOFXW5uJ7wQduEqexCyHOD6ROHCGZpeXGCqcgU-pM4GQ","dp":"pXsypUPWssqFwy-HWEBCZOaBuoVbuGN7B37WPnKu3aqejhAPiqvFmh7sbg3l6xAy6nyaUs2RT19LS6CqjLt2zw","dq":"ULtWlS8FB0n9oO-1MFXtT3GPqpFHWlQIw75LLMm64bfvO8fTshSjWmpf-wM_igLJVNiCwWhJbqXNwRbjHoTtQQ","qi":"oreuUo6fsZcCKnyGZUZLUyVn30WZNXX7ybeU6kp-6gyNZEOVyXr4WjjxLK0wLMbr0faWwk9sE4kOtNQxfXAf9g"}
+write open spki jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB"}
+write ec spki jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384","d":"GWt_grZJmvcdKAlxsjSAqXXbTxILB2Uv69G--SV6uBnYW-KG-52LsM_P3m_xx2DX"}
+write ecOpen spki jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384"}
+write rsa undefined pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+write open undefined pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+write ec undefined pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+write ecOpen undefined pem: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+write rsa undefined der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+write open undefined der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+write ec undefined der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+write ecOpen undefined der: TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+write rsa undefined jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB","d":"Y-OaZaQT-r5kimq4ewFBYYslZ3QBq84hEaL4BFJ7PyxR4PzmZ4_m8v90-DTv1abLPTrqg4IX148-byBIewUBefPgAkMBGkABjNNa7zIrn0NJpQsDfF_v4K_hAdRgp0S09BcCqwaTIH_hk5VzYsiIiwY1DLkuXXqo24YjgxD5-rE","p":"3DFLkjJoGhPo7mmjzYoEQfkpxLtLIXlTZsMZBeIkICEUOkTV7cYBibbsgjlEgT7VleSCNWEbu_8-nvRVCnaDtw","q":"yDtI8AK77xgm28d7AFcX2J3KyzphTdkfT1s2l_U5O3lOFXW5uJ7wQduEqexCyHOD6ROHCGZpeXGCqcgU-pM4GQ","dp":"pXsypUPWssqFwy-HWEBCZOaBuoVbuGN7B37WPnKu3aqejhAPiqvFmh7sbg3l6xAy6nyaUs2RT19LS6CqjLt2zw","dq":"ULtWlS8FB0n9oO-1MFXtT3GPqpFHWlQIw75LLMm64bfvO8fTshSjWmpf-wM_igLJVNiCwWhJbqXNwRbjHoTtQQ","qi":"oreuUo6fsZcCKnyGZUZLUyVn30WZNXX7ybeU6kp-6gyNZEOVyXr4WjjxLK0wLMbr0faWwk9sE4kOtNQxfXAf9g"}
+write open undefined jwk: {"kty":"RSA","n":"rDmBIu_k8do9R42iVErJbrte_-wEtpFwbIovJyc9xt8pODitQGGC3yuN6J2mkIj3fnZNq21j9rMfBEScyJof6MlBy1SrL1gtg-mFXu2GfqXw0jt3noRE73QUqigEf-Iglr_DFnbF3enyaSNNsLGGI4cQkiLk76I5hf13kkp35N8","e":"AQAB"}
+write ec undefined jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384","d":"GWt_grZJmvcdKAlxsjSAqXXbTxILB2Uv69G--SV6uBnYW-KG-52LsM_P3m_xx2DX"}
+write ecOpen undefined jwk: {"kty":"EC","x":"vkxvsu3F7dnHfQrB9iPZgmzoSo_8EqF6Jtw98NIQ4mnn8Bw4NIoj7mk3aGDhYZmX","y":"3OyPlBI_khv93HxWvZJu2rLGLNIw6TOgKfnLi-hMj7DGq1bzb6CLx4kjfxJtQuXj","crv":"P-384"}
+read pkcs1 pem as private: rsa true
+read pkcs1 pem as public: rsa true
+read pkcs1 der as private: rsa true
+read pkcs1 der as public: rsa true
+read pkcs1 der, called pkcs8 as private: Error ERR_OSSL_ASN1_WRONG_TAG error:068000A8:asn1 encoding routines::wrong tag
+read pkcs1 der, called pkcs8 as public: Error ERR_OSSL_ASN1_WRONG_TAG error:068000A8:asn1 encoding routines::wrong tag
+read pkcs8 der as private: rsa true
+read pkcs8 der as public: rsa true
+read pkcs8 der, called pkcs1 as private: rsa true
+read pkcs8 der, called pkcs1 as public: rsa true
+read public pkcs1 pem as private: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read public pkcs1 pem as public: rsa true
+read public pkcs1 der as private: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read public pkcs1 der as public: rsa true
+read public pkcs1 der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received 'spki'
+read public pkcs1 der, called spki as public: Error ERR_OSSL_ASN1_WRONG_TAG Failed to read asymmetric key
+read public spki pem as private: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read public spki pem as public: rsa true
+read public spki der as private: TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received 'spki'
+read public spki der as public: rsa true
+read public spki der, called pkcs1 as private: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read public spki der, called pkcs1 as public: Error ERR_OSSL_UNSUPPORTED Failed to read asymmetric key
+read certificate as private: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read certificate as public: rsa true
+read P-384 certificate as private: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read P-384 certificate as public: ec true
+read P-384 sec1 pem as private: ec true
+read P-384 sec1 pem as public: ec true
+read P-384 sec1 der as private: ec true
+read P-384 sec1 der as public: ec true
+read shortened pem as private: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read shortened pem as public: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read no der as private: Error ERR_OSSL_ASN1_NOT_ENOUGH_DATA error:0680008E:asn1 encoding routines::not enough data
+read no der as public: Error ERR_OSSL_UNSUPPORTED Failed to read asymmetric key
+read no der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received 'spki'
+read no der, called spki as public: Error ERR_OSSL_ASN1_TOO_LONG Failed to read asymmetric key
+read empty der as private: Error undefined Failed to read private key
+read empty der as public: Error undefined Failed to read private key
+read empty der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received 'spki'
+read empty der, called spki as public: Error ERR_OSSL_ASN1_TOO_SMALL Failed to read asymmetric key
+read zeros, called pkcs8 as private: Error ERR_OSSL_ASN1_WRONG_TAG error:068000A8:asn1 encoding routines::wrong tag
+read zeros, called pkcs8 as public: Error ERR_OSSL_ASN1_WRONG_TAG error:068000A8:asn1 encoding routines::wrong tag
+read zeros, called sec1 as private: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read zeros, called sec1 as public: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read shortened der, called pkcs8 as private: Error ERR_OSSL_ASN1_NOT_ENOUGH_DATA error:0680008E:asn1 encoding routines::not enough data
+read shortened der, called pkcs8 as public: Error ERR_OSSL_ASN1_NOT_ENOUGH_DATA error:0680008E:asn1 encoding routines::not enough data
+read shortened der, called pkcs1 as private: Error ERR_OSSL_ASN1_NOT_ENOUGH_DATA error:0680008E:asn1 encoding routines::not enough data
+read shortened der, called pkcs1 as public: Error ERR_OSSL_ASN1_NOT_ENOUGH_DATA error:0680008E:asn1 encoding routines::not enough data
+read shortened der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received 'spki'
+read shortened der, called spki as public: Error ERR_OSSL_ASN1_TOO_LONG Failed to read asymmetric key
+read public spki der, called sec1 as private: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read public spki der, called sec1 as public: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+read public spki der, called pkcs8 as private: Error ERR_OSSL_ASN1_WRONG_TAG error:068000A8:asn1 encoding routines::wrong tag
+read public spki der, called pkcs8 as public: Error ERR_OSSL_ASN1_WRONG_TAG error:068000A8:asn1 encoding routines::wrong tag
+read pkcs8 der, called spki as private: TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received 'spki'
+read pkcs8 der, called spki as public: Error ERR_OSSL_ASN1_WRONG_TAG Failed to read asymmetric key
+read P-384 sec1 der, called pkcs1 as private: ec true
+read P-384 sec1 der, called pkcs1 as public: ec true
+read pkcs8 der without a type as private: TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received null
+read pkcs8 der without a type as public: TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received null
+jwk: true
+jwk as public: true
+public jwk: true
+public jwk as private: TypeError ERR_CRYPTO_INVALID_JWK JWK does not contain private key material
+P-384 jwk: true
+P-384 jwk with another curve: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK EC key
+P-384 jwk with another d: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK EC key
+format x: TypeError ERR_INVALID_ARG_VALUE The property 'key.format' is invalid. Received 'x'
+passphrase 5: TypeError ERR_INVALID_ARG_VALUE The property 'key.passphrase' is invalid. Received 5
+jwk without n: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+public jwk without n: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+jwk without e: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+public jwk without e: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+jwk without d: TypeError ERR_CRYPTO_INVALID_JWK JWK does not contain private key material
+public jwk without d: true
+jwk without p: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+public jwk without p: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+jwk without q: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+public jwk without q: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+jwk without dp: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+public jwk without dp: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+jwk without dq: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+public jwk without dq: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+jwk without qi: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+public jwk without qi: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+jwk with a number: TypeError ERR_CRYPTO_INVALID_JWK Invalid JWK RSA key
+private from public: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+equal: false,false,false,true
+sign md5: a083251d826803262b65cfe8b1fad32b3768a9469fc6713b1844b7b931857c4a4f0d207d0d8752089e0f1a3521c7ab7659f0798b013a0dbee7c8522f55610273ccd3776cd17c2e53170bb52de70b9a68630c119b941363a620c121df5defbfb6f7478bf7b72796ce185f65f497f730ec8ae585d1d9b3edf26187daf17cd7cb14
+createSign md5: a083251d826803262b65cfe8b1fad32b3768a9469fc6713b1844b7b931857c4a4f0d207d0d8752089e0f1a3521c7ab7659f0798b013a0dbee7c8522f55610273ccd3776cd17c2e53170bb52de70b9a68630c119b941363a620c121df5defbfb6f7478bf7b72796ce185f65f497f730ec8ae585d1d9b3edf26187daf17cd7cb14
+exchange md5: true,true,true,true
+P-384 with md5: true
+P-256 with md5: true
+sign sha1: 5e7f786770ec08dc972d267ef46e4fe1d60a3d445203060cd8f4a181df84346ec0ae7d5115552cda6cccfbf3411da5c8686d63c73c71ccd53f04124267cc9206e07a20831fd58bd6933c74590ca90834d5fbede0e450c5aa9b187bdc69a85594c78e172530bfe6294a7ad271f11e747181c8ce4f3ab72b7150f5c1e44001d597
+createSign sha1: 5e7f786770ec08dc972d267ef46e4fe1d60a3d445203060cd8f4a181df84346ec0ae7d5115552cda6cccfbf3411da5c8686d63c73c71ccd53f04124267cc9206e07a20831fd58bd6933c74590ca90834d5fbede0e450c5aa9b187bdc69a85594c78e172530bfe6294a7ad271f11e747181c8ce4f3ab72b7150f5c1e44001d597
+exchange sha1: true,true,true,true
+P-384 with sha1: true
+P-256 with sha1: true
+sign sha224: 77713e7ed83cf645dee6b8de89928a03b68870bb10034844ef3e843f61b36ffae077f226d8c64ce7950280b44c2874b0158f8ba3b933f587cd6f7de4d507447320983a9c99561453521669246a01847a54e7899a5df472eba7f3a409a0292f5781be432944664f30253053e17860b0e604995b25a1a87f5f54a2a3d8e49417b8
+createSign sha224: 77713e7ed83cf645dee6b8de89928a03b68870bb10034844ef3e843f61b36ffae077f226d8c64ce7950280b44c2874b0158f8ba3b933f587cd6f7de4d507447320983a9c99561453521669246a01847a54e7899a5df472eba7f3a409a0292f5781be432944664f30253053e17860b0e604995b25a1a87f5f54a2a3d8e49417b8
+exchange sha224: true,true,true,true
+P-384 with sha224: true
+P-256 with sha224: true
+sign sha256: 22d5c78de4ac6ddfb3bdb6770b07443149523dab97689da12de6ebc9b481b25181a206168ae74a8e5ded9bf88e9b08007d6e568ac75058aeac8586fbd249f410d5ce2cf266faab72cae3846151bc26c9b3a0f4dd5125a84dcb2ef3be3da5a1c76728a1833f7501e93b520f9cedf04ee47587c7d3a2d550f8c7317b353c24dc02
+createSign sha256: 22d5c78de4ac6ddfb3bdb6770b07443149523dab97689da12de6ebc9b481b25181a206168ae74a8e5ded9bf88e9b08007d6e568ac75058aeac8586fbd249f410d5ce2cf266faab72cae3846151bc26c9b3a0f4dd5125a84dcb2ef3be3da5a1c76728a1833f7501e93b520f9cedf04ee47587c7d3a2d550f8c7317b353c24dc02
+exchange sha256: true,true,true,true
+P-384 with sha256: true
+P-256 with sha256: true
+sign sha384: 2f61fcf67f6b914b87e386e9c582e690376677ff89a9feb146c6bd5d0153acef2c8f65baccef1639c8bec12239f5191f875b7ade992d13867f3d5d1911193252718d4e454a7302c281946b654336081ff554b8d2ca39579bc9bc28454c4585468d5729d400b1a5ba77a44be68126c464b03e18c7b75ed7e24d02f0094ac6bfcd
+createSign sha384: 2f61fcf67f6b914b87e386e9c582e690376677ff89a9feb146c6bd5d0153acef2c8f65baccef1639c8bec12239f5191f875b7ade992d13867f3d5d1911193252718d4e454a7302c281946b654336081ff554b8d2ca39579bc9bc28454c4585468d5729d400b1a5ba77a44be68126c464b03e18c7b75ed7e24d02f0094ac6bfcd
+exchange sha384: true,true,true,true
+P-384 with sha384: true
+P-256 with sha384: true
+sign sha512: 2f6e74cc02243c5e0e960785d0a6db47d13424a0d589b6a279118761b56d4ee7c496502bb02977c7c1b999a91c80d91484cafccf785b6df4edd783eadf97355c96f80c6fe88c3bbfd6da1b0eed876c479d454a2b0cb478e2fcfdd715009aba47559d3b9d769dd66bbf4920434ef6e67bfdc9c10792de723ff9154d65beda87b7
+createSign sha512: 2f6e74cc02243c5e0e960785d0a6db47d13424a0d589b6a279118761b56d4ee7c496502bb02977c7c1b999a91c80d91484cafccf785b6df4edd783eadf97355c96f80c6fe88c3bbfd6da1b0eed876c479d454a2b0cb478e2fcfdd715009aba47559d3b9d769dd66bbf4920434ef6e67bfdc9c10792de723ff9154d65beda87b7
+exchange sha512: true,true,true,true
+P-384 with sha512: true
+P-256 with sha512: true
+sign SHA-256: 22d5c78de4ac6ddfb3bdb6770b07443149523dab97689da12de6ebc9b481b25181a206168ae74a8e5ded9bf88e9b08007d6e568ac75058aeac8586fbd249f410d5ce2cf266faab72cae3846151bc26c9b3a0f4dd5125a84dcb2ef3be3da5a1c76728a1833f7501e93b520f9cedf04ee47587c7d3a2d550f8c7317b353c24dc02
+createSign SHA-256: 22d5c78de4ac6ddfb3bdb6770b07443149523dab97689da12de6ebc9b481b25181a206168ae74a8e5ded9bf88e9b08007d6e568ac75058aeac8586fbd249f410d5ce2cf266faab72cae3846151bc26c9b3a0f4dd5125a84dcb2ef3be3da5a1c76728a1833f7501e93b520f9cedf04ee47587c7d3a2d550f8c7317b353c24dc02
+exchange SHA-256: true,true,true,true
+P-384 with SHA-256: true
+P-256 with SHA-256: true
+sign RSA-SHA384: 2f61fcf67f6b914b87e386e9c582e690376677ff89a9feb146c6bd5d0153acef2c8f65baccef1639c8bec12239f5191f875b7ade992d13867f3d5d1911193252718d4e454a7302c281946b654336081ff554b8d2ca39579bc9bc28454c4585468d5729d400b1a5ba77a44be68126c464b03e18c7b75ed7e24d02f0094ac6bfcd
+createSign RSA-SHA384: 2f61fcf67f6b914b87e386e9c582e690376677ff89a9feb146c6bd5d0153acef2c8f65baccef1639c8bec12239f5191f875b7ade992d13867f3d5d1911193252718d4e454a7302c281946b654336081ff554b8d2ca39579bc9bc28454c4585468d5729d400b1a5ba77a44be68126c464b03e18c7b75ed7e24d02f0094ac6bfcd
+exchange RSA-SHA384: true,true,true,true
+P-384 with RSA-SHA384: true
+P-256 with RSA-SHA384: true
+sign sha512WithRSAEncryption: 2f6e74cc02243c5e0e960785d0a6db47d13424a0d589b6a279118761b56d4ee7c496502bb02977c7c1b999a91c80d91484cafccf785b6df4edd783eadf97355c96f80c6fe88c3bbfd6da1b0eed876c479d454a2b0cb478e2fcfdd715009aba47559d3b9d769dd66bbf4920434ef6e67bfdc9c10792de723ff9154d65beda87b7
+createSign sha512WithRSAEncryption: 2f6e74cc02243c5e0e960785d0a6db47d13424a0d589b6a279118761b56d4ee7c496502bb02977c7c1b999a91c80d91484cafccf785b6df4edd783eadf97355c96f80c6fe88c3bbfd6da1b0eed876c479d454a2b0cb478e2fcfdd715009aba47559d3b9d769dd66bbf4920434ef6e67bfdc9c10792de723ff9154d65beda87b7
+exchange sha512WithRSAEncryption: true,true,true,true
+P-384 with sha512WithRSAEncryption: true
+P-256 with sha512WithRSAEncryption: true
+small key: 48c6134865336479d7936ee00f38a51b491182c1880e405b4d32060ea44b5ba77aa8491cac20ca5dc2a923b1d4c11665df76dc6041355bce0493e4c82638e803
+small key and a long digest: Error ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY error:02000070:rsa routines::digest too big for rsa key
+wrong signatures: false,false,false,false,false,false,false,false,false
+no digest: true,true,true,true,true,true
+dsaEncoding: true,96
+PSS from Node: true
+PSS from Node, salt lengths: true,true,false,true,false,false,true,false
+PSS from Node, longest salt: true,false,true,true,true,true
+PSS as PKCS#1: false
+ES384 from Node: true,false
+ES384 from Node, bare: true
+PSS small sha224 undefined: 64 10111000
+PSS small sha224 -1: 64 11101000
+PSS small sha224 -2: 64 10111000
+PSS small sha224 -3: 64 10111000
+PSS small sha224 -4: 64 11101000
+PSS small sha224 0: 64 10101100
+PSS small sha224 20: 64 10101010
+PSS small sha224 32: 64 10101001
+PSS small sha256 undefined: 64 10111000
+PSS small sha256 -1: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha256 -2: 64 10111000
+PSS small sha256 -3: 64 10111000
+PSS small sha256 -4: 64 10111000
+PSS small sha256 0: 64 10101100
+PSS small sha256 20: 64 10101010
+PSS small sha256 32: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha384 undefined: 64 10111000
+PSS small sha384 -1: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha384 -2: 64 10111000
+PSS small sha384 -3: 64 10111000
+PSS small sha384 -4: 64 10111000
+PSS small sha384 0: 64 10101100
+PSS small sha384 20: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha384 32: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha512 undefined: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha512 -1: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha512 -2: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha512 -3: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha512 -4: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha512 0: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha512 20: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS small sha512 32: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS rsa sha224 undefined: 128 10111000
+PSS rsa sha224 -1: 128 11101000
+PSS rsa sha224 -2: 128 10111000
+PSS rsa sha224 -3: 128 10111000
+PSS rsa sha224 -4: 128 11101000
+PSS rsa sha224 0: 128 10101100
+PSS rsa sha224 20: 128 10101010
+PSS rsa sha224 32: 128 10101001
+PSS rsa sha256 undefined: 128 10111000
+PSS rsa sha256 -1: 128 11101001
+PSS rsa sha256 -2: 128 10111000
+PSS rsa sha256 -3: 128 10111000
+PSS rsa sha256 -4: 128 11101001
+PSS rsa sha256 0: 128 10101100
+PSS rsa sha256 20: 128 10101010
+PSS rsa sha256 32: 128 11101001
+PSS rsa sha384 undefined: 128 10111000
+PSS rsa sha384 -1: 128 11101000
+PSS rsa sha384 -2: 128 10111000
+PSS rsa sha384 -3: 128 10111000
+PSS rsa sha384 -4: 128 11101000
+PSS rsa sha384 0: 128 10101100
+PSS rsa sha384 20: 128 10101010
+PSS rsa sha384 32: 128 10101001
+PSS rsa sha512 undefined: 128 10111000
+PSS rsa sha512 -1: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+PSS rsa sha512 -2: 128 10111000
+PSS rsa sha512 -3: 128 10111000
+PSS rsa sha512 -4: 128 10111000
+PSS rsa sha512 0: 128 10101100
+PSS rsa sha512 20: 128 10101010
+PSS rsa sha512 32: 128 10101001
+PSS sha1: 128
+sign, padding undefined: 128
+verify, padding undefined: true
+sign, padding null: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received null
+verify, padding null: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received null
+sign, padding -1: 128
+verify, padding -1: true
+sign, padding 0: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+verify, padding 0: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+sign, padding 1: 128
+verify, padding 1: true
+sign, padding 1.5: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 1.5
+verify, padding 1.5: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 1.5
+sign, padding 3: Error ERR_OSSL_INVALID_PADDING_MODE error:1C8000A8:Provider routines::invalid padding mode
+verify, padding 3: Error ERR_OSSL_INVALID_PADDING_MODE error:1C8000A8:Provider routines::invalid padding mode
+sign, padding 4: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+verify, padding 4: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+sign, padding 6: 128
+verify, padding 6: false
+sign, padding 7: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+verify, padding 7: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+sign, padding 1: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received '1'
+verify, padding 1: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received '1'
+sign, padding [object Object]: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received {}
+verify, padding [object Object]: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received {}
+sign, padding 2147483648: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 2147483648
+verify, padding 2147483648: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 2147483648
+sign, salt null: TypeError ERR_INVALID_ARG_VALUE The property 'options.saltLength' is invalid. Received null
+verify, salt null: TypeError ERR_INVALID_ARG_VALUE The property 'options.saltLength' is invalid. Received null
+sign, salt 94: 128
+verify, salt 94: false
+sign, salt 95: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+verify, salt 95: false
+sign, salt 1000: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+verify, salt 1000: false
+sign, salt -5: Error ERR_OSSL_INVALID_SALT_LENGTH error:1C800070:Provider routines::invalid salt length
+verify, salt -5: Error ERR_OSSL_INVALID_SALT_LENGTH error:1C800070:Provider routines::invalid salt length
+sign, salt 1: TypeError ERR_INVALID_ARG_VALUE The property 'options.saltLength' is invalid. Received '1'
+verify, salt 1: TypeError ERR_INVALID_ARG_VALUE The property 'options.saltLength' is invalid. Received '1'
+sign, salt 1.5: TypeError ERR_INVALID_ARG_VALUE The property 'options.saltLength' is invalid. Received 1.5
+verify, salt 1.5: TypeError ERR_INVALID_ARG_VALUE The property 'options.saltLength' is invalid. Received 1.5
+salt without PSS: true,true
+salt text without PSS: TypeError ERR_INVALID_ARG_VALUE The property 'options.saltLength' is invalid. Received 'x'
+P-384 with padding: true
+Ed25519 with padding: true
+Ed25519 with a digest: Error ERR_OSSL_INVALID_DIGEST error:1C80007A:Provider routines::invalid digest
+Ed25519 with a digest, verify: Error ERR_OSSL_INVALID_DIGEST error:1C80007A:Provider routines::invalid digest
+unknown digest: TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+unknown digest, verify: TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+empty digest: TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: 
+order: digest, key: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+order: digest, padding: TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+order: padding, salt: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+order: both texts: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 'a'
+order: salt, dsaEncoding: TypeError ERR_INVALID_ARG_VALUE The property 'options.saltLength' is invalid. Received 'b'
+order: dsaEncoding, key: TypeError ERR_INVALID_ARG_VALUE The property 'options.dsaEncoding' is invalid. Received 'b'
+sign with a public key: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+sha256 sign: 128
+sha256 sign, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 sign, padding 7: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+sha256 sign, padding 7, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 sign, padding 3: Error ERR_OSSL_INVALID_PADDING_MODE error:1C8000A8:Provider routines::invalid padding mode
+sha256 sign, padding 3, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 sign, padding text: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received '1'
+sha256 sign, padding text, again: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received '1'
+sha256 sign, salt 1000: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+sha256 sign, salt 1000, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 sign, salt -5: Error ERR_OSSL_INVALID_SALT_LENGTH error:1C800070:Provider routines::invalid salt length
+sha256 sign, salt -5, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 sign, small key: 64
+sha256 sign, small key, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 sign, small key and PSS: 64
+sha256 sign, small key and PSS, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 sign, Ed25519: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+sha256 sign, Ed25519, again: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+sha256 sign, P-384: 96
+sha256 sign, P-384, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 sign, no key: Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+sha256 sign, no key, again: Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+sha256 verify: true
+sha256 verify, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 verify, wrong: false
+sha256 verify, wrong, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 verify, padding 7: false
+sha256 verify, padding 7, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 verify, padding 3: false
+sha256 verify, padding 3, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 verify, padding text: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 'x'
+sha256 verify, padding text, again: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 'x'
+sha256 verify, PSS: false
+sha256 verify, PSS, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 verify, salt -5: false
+sha256 verify, salt -5, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha256 verify, Ed25519: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+sha256 verify, Ed25519, again: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+sha256 verify, small key: false
+sha256 verify, small key, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 sign: 128
+RSA-SHA256 sign, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 sign, padding 7: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+RSA-SHA256 sign, padding 7, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 sign, padding 3: Error ERR_OSSL_INVALID_PADDING_MODE error:1C8000A8:Provider routines::invalid padding mode
+RSA-SHA256 sign, padding 3, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 sign, padding text: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received '1'
+RSA-SHA256 sign, padding text, again: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received '1'
+RSA-SHA256 sign, salt 1000: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+RSA-SHA256 sign, salt 1000, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 sign, salt -5: Error ERR_OSSL_INVALID_SALT_LENGTH error:1C800070:Provider routines::invalid salt length
+RSA-SHA256 sign, salt -5, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 sign, small key: 64
+RSA-SHA256 sign, small key, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 sign, small key and PSS: 64
+RSA-SHA256 sign, small key and PSS, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 sign, Ed25519: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+RSA-SHA256 sign, Ed25519, again: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+RSA-SHA256 sign, P-384: 96
+RSA-SHA256 sign, P-384, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 sign, no key: Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+RSA-SHA256 sign, no key, again: Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+RSA-SHA256 verify: true
+RSA-SHA256 verify, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 verify, wrong: false
+RSA-SHA256 verify, wrong, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 verify, padding 7: false
+RSA-SHA256 verify, padding 7, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 verify, padding 3: false
+RSA-SHA256 verify, padding 3, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 verify, padding text: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 'x'
+RSA-SHA256 verify, padding text, again: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 'x'
+RSA-SHA256 verify, PSS: false
+RSA-SHA256 verify, PSS, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 verify, salt -5: false
+RSA-SHA256 verify, salt -5, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+RSA-SHA256 verify, Ed25519: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+RSA-SHA256 verify, Ed25519, again: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+RSA-SHA256 verify, small key: false
+RSA-SHA256 verify, small key, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 sign: 128
+sha512 sign, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 sign, padding 7: Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode
+sha512 sign, padding 7, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 sign, padding 3: Error ERR_OSSL_INVALID_PADDING_MODE error:1C8000A8:Provider routines::invalid padding mode
+sha512 sign, padding 3, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 sign, padding text: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received '1'
+sha512 sign, padding text, again: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received '1'
+sha512 sign, salt 1000: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+sha512 sign, salt 1000, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 sign, salt -5: Error ERR_OSSL_INVALID_SALT_LENGTH error:1C800070:Provider routines::invalid salt length
+sha512 sign, salt -5, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 sign, small key: Error ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY error:02000070:rsa routines::digest too big for rsa key
+sha512 sign, small key, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 sign, small key and PSS: Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+sha512 sign, small key and PSS, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 sign, Ed25519: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+sha512 sign, Ed25519, again: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+sha512 sign, P-384: 96
+sha512 sign, P-384, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 sign, no key: Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+sha512 sign, no key, again: Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+sha512 verify: true
+sha512 verify, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 verify, wrong: false
+sha512 verify, wrong, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 verify, padding 7: false
+sha512 verify, padding 7, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 verify, padding 3: false
+sha512 verify, padding 3, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 verify, padding text: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 'x'
+sha512 verify, padding text, again: TypeError ERR_INVALID_ARG_VALUE The property 'options.padding' is invalid. Received 'x'
+sha512 verify, PSS: false
+sha512 verify, PSS, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 verify, salt -5: false
+sha512 verify, salt -5, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+sha512 verify, Ed25519: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+sha512 verify, Ed25519, again: Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+sha512 verify, small key: false
+sha512 verify, small key, again: Error ERR_CRYPTO_INVALID_STATE Not initialised
+new rsa: TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received undefined
+new rsa {}: TypeError ERR_INVALID_ARG_TYPE The "options.modulusLength" property must be of type number. Received undefined
+new rsa 2048: TypeError ERR_INVALID_ARG_TYPE The "options.modulusLength" property must be of type number. Received type string ('2048')
+new rsa null: TypeError ERR_INVALID_ARG_TYPE The "options.modulusLength" property must be of type number. Received null
+new rsa -1: RangeError ERR_OUT_OF_RANGE The value of "options.modulusLength" is out of range. It must be >= 0 && <= 4294967295. Received -1
+new rsa 0: Error ERR_OSSL_KEY_SIZE_TOO_SMALL error:1C8000AB:Provider routines::key size too small
+new rsa 1.5: RangeError ERR_OUT_OF_RANGE The value of "options.modulusLength" is out of range. It must be an integer. Received 1.5
+new rsa 511: Error ERR_OSSL_KEY_SIZE_TOO_SMALL error:1C8000AB:Provider routines::key size too small
+new rsa 4294967296: RangeError ERR_OUT_OF_RANGE The value of "options.modulusLength" is out of range. It must be >= 0 && <= 4294967295. Received 4294967296
+new rsa, exponent 3: TypeError ERR_INVALID_ARG_TYPE The "options.publicExponent" property must be of type number. Received type string ('3')
+new rsa, exponent -1: RangeError ERR_OUT_OF_RANGE The value of "options.publicExponent" is out of range. It must be >= 0 && <= 4294967295. Received -1
+new rsa, exponent 0: Error undefined Key generation job failed
+new rsa, exponent 1: Error ERR_OSSL_RSA_PUB_EXPONENT_OUT_OF_RANGE error:020000B2:rsa routines::pub exponent out of range
+new rsa, exponent 2: Error ERR_OSSL_RSA_PUB_EXPONENT_OUT_OF_RANGE error:020000B2:rsa routines::pub exponent out of range
+new rsa, exponent 4: Error ERR_OSSL_RSA_PUB_EXPONENT_OUT_OF_RANGE error:020000B2:rsa routines::pub exponent out of range
+new rsa, exponent 1.5: RangeError ERR_OUT_OF_RANGE The value of "options.publicExponent" is out of range. It must be an integer. Received 1.5
+new rsa, exponent 4294967296: RangeError ERR_OUT_OF_RANGE The value of "options.publicExponent" is out of range. It must be >= 0 && <= 4294967295. Received 4294967296
+new ec: TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received undefined
+new ec {}: TypeError ERR_INVALID_ARG_TYPE The "options.namedCurve" property must be of type string. Received undefined
+new ec nope: TypeError ERR_CRYPTO_INVALID_CURVE Invalid EC curve name
+new ec p384: TypeError ERR_CRYPTO_INVALID_CURVE Invalid EC curve name
+new ec 5: TypeError ERR_INVALID_ARG_TYPE The "options.namedCurve" property must be of type string. Received type number (5)
+new nope: TypeError ERR_INVALID_ARG_VALUE The argument 'type' must be a supported key type. Received 'nope'
+callback null: TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received null
+callback, unknown digest: TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+callback, no key: Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+callback of sign: true null 22d5c78de4ac6ddfb3bdb6770b07443149523dab97689da12de6ebc9b481b25181a206168ae74a8e5ded9bf88e9b08007d6e568ac75058aeac8586fbd249f410d5ce2cf266faab72cae3846151bc26c9b3a0f4dd5125a84dcb2ef3be3da5a1c76728a1833f7501e93b520f9cedf04ee47587c7d3a2d550f8c7317b353c24dc02
+callback of sign, padding 7: true Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode undefined
+callback of sign, salt 1000: true Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size undefined
+callback of sign, Ed25519 with a digest: true Error ERR_OSSL_INVALID_DIGEST error:1C80007A:Provider routines::invalid digest undefined
+callback of sign, Ed25519: true null 30369eea4fbbb68f5e59f60616e6d455733f078eec27289873174ae7470957c4d700e86eeefb9fe96acdf8530e600f135598c6a37b0713729e45c5f08ad8f908
+callback of verify: true null true
+callback of verify, wrong: true null false
+callback of verify, padding 7: true Error ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE error:1C8000A5:Provider routines::illegal or unsupported padding mode undefined
+callback of verify, Ed25519 with a digest: true Error ERR_OSSL_INVALID_DIGEST error:1C80007A:Provider routines::invalid digest undefined

@@ -1,0 +1,17 @@
+82	read public pkcs1 der, called spki as public: Error undefined Failed to read asymmetric key
+88	read public spki der, called pkcs1 as public: Error undefined Failed to read asymmetric key
+100	read no der as public: Error undefined Failed to read asymmetric key
+102	read no der, called spki as public: Error undefined Failed to read asymmetric key
+106	read empty der, called spki as public: Error undefined Failed to read asymmetric key
+116	read shortened der, called spki as public: Error undefined Failed to read asymmetric key
+122	read pkcs8 der, called spki as public: Error undefined Failed to read asymmetric key
+457	new rsa 0: Error undefined error:1C8000AB:Provider routines::key size too small
+459	new rsa 511: Error undefined error:1C8000AB:Provider routines::key size too small
+464	new rsa, exponent 1: Error undefined error:020000B2:rsa routines::pub exponent out of range
+465	new rsa, exponent 2: Error undefined error:020000B2:rsa routines::pub exponent out of range
+466	new rsa, exponent 4: Error undefined error:020000B2:rsa routines::pub exponent out of range
+479	callback of sign, padding 7: true Error undefined error:1C8000A5:Provider routines::illegal or unsupported padding mode undefined
+480	callback of sign, salt 1000: true Error undefined error:0200006E:rsa routines::data too large for key size undefined
+481	callback of sign, Ed25519 with a digest: true Error undefined error:1C80007A:Provider routines::invalid digest undefined
+485	callback of verify, padding 7: true Error undefined error:1C8000A5:Provider routines::illegal or unsupported padding mode undefined
+486	callback of verify, Ed25519 with a digest: true Error undefined error:1C80007A:Provider routines::invalid digest undefined

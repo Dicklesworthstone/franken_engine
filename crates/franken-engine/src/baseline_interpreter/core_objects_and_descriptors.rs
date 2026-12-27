@@ -3598,7 +3598,7 @@ impl InterpreterCore {
 
     /// Throw an error of Node's C++ side. Its texts do not show the `code`, if
     /// it has one.
-    fn crypto_throw_native_error(
+    pub(super) fn crypto_throw_native_error(
         &mut self,
         name: &str,
         code: Option<&str>,
@@ -4629,6 +4629,9 @@ impl InterpreterCore {
                 message: "PBKDF2 output exceeds engine Buffer cap".to_string(),
             });
         }
+        if key_len == 0 {
+            return self.crypto_derives_nothing("PBKDF2", callback, label);
+        }
         let password_bound = self.crypto_input_allocation_bound(&password_value, None)?;
         let salt_bound = self.crypto_input_allocation_bound(&salt_value, None)?;
         self.check_temporary_memory_budget(
@@ -5507,7 +5510,8 @@ impl InterpreterCore {
         let algorithm_name = self.crypto_string_argument(args, 0, "type", &invocation_label)?;
         let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let options_id = match &options {
-            Value::Undefined => None,
+            // These two types need an option.
+            Value::Undefined if !matches!(algorithm_name.as_str(), Some("rsa" | "ec")) => None,
             Value::Object(object_id)
                 if !matches!(
                     self.array_is_array_value(Some(options.clone()))?,
@@ -5537,82 +5541,120 @@ impl InterpreterCore {
 
         // Node observes both encoding properties before validating either
         // encoding or reading the curve. Null, like undefined, requests key
-        // objects. Serialized export is a separate, currently denied boundary.
+        // objects. The private part of a new key is not exported.
         let public_encoding =
             self.crypto_key_generation_option(module, options_id, "publicKeyEncoding")?;
         let private_encoding =
             self.crypto_key_generation_option(module, options_id, "privateKeyEncoding")?;
-        for (key, encoding) in [
-            ("publicKeyEncoding", public_encoding),
-            ("privateKeyEncoding", private_encoding),
-        ] {
-            if !matches!(encoding, Value::Undefined | Value::Null) {
-                let code = if matches!(encoding, Value::Object(_)) {
-                    "ERR_CRYPTO_UNSUPPORTED_OPERATION"
-                } else {
-                    "ERR_INVALID_ARG_VALUE"
-                };
-                return Err(self.crypto_throw_node_error(
-                    "Error",
-                    code,
-                    format!("{key} export is not permitted during key generation"),
+        let is_rsa = algorithm_name.as_str() == Some("rsa");
+        let public_form =
+            self.public_key_encoding(module, &public_encoding, is_rsa, &invocation_label)?;
+        if !matches!(private_encoding, Value::Undefined | Value::Null) {
+            let code = if matches!(private_encoding, Value::Object(_)) {
+                "ERR_CRYPTO_UNSUPPORTED_OPERATION"
+            } else {
+                "ERR_INVALID_ARG_VALUE"
+            };
+            return Err(self.key_error(
+                &invocation_label,
+                "Error",
+                code,
+                "privateKeyEncoding export is not permitted during key generation",
+            ));
+        }
+        let Some(mut algorithm) = Self::crypto_key_pair_algorithm(&algorithm_name) else {
+            let name = Self::crypto_diagnostic_fragment(&algorithm_name);
+            // Node has these.
+            if matches!(
+                name.as_str(),
+                "rsa-pss" | "dsa" | "dh" | "x25519" | "x448" | "ed448"
+            ) {
+                return Err(self.key_error(
                     &invocation_label,
+                    "Error",
+                    "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                    format!("Key pairs of the type {name} are not supported"),
                 ));
             }
-        }
-        let Some(algorithm) = Self::crypto_key_pair_algorithm(&algorithm_name) else {
-            return Err(self.crypto_throw_node_error(
-                "Error",
-                "ERR_INVALID_ARG_VALUE",
-                format!(
-                    "Unknown key pair algorithm: {}",
-                    Self::crypto_diagnostic_fragment(&algorithm_name)
-                ),
+            return Err(self.key_error(
                 &invocation_label,
+                "TypeError",
+                "ERR_INVALID_ARG_VALUE",
+                format!("The argument 'type' must be a supported key type. Received '{name}'"),
             ));
         };
+        let mut rsa = (0, 0);
+        if algorithm == CryptoKeyPairAlgorithm::Rsa {
+            let bits = self.crypto_key_generation_option(module, options_id, "modulusLength")?;
+            rsa.0 =
+                self.crypto_uint32_argument("options.modulusLength", &bits, &invocation_label)?;
+            let exponent =
+                self.crypto_key_generation_option(module, options_id, "publicExponent")?;
+            rsa.1 = match exponent {
+                Value::Undefined | Value::Null => 65_537,
+                exponent => self.crypto_uint32_argument(
+                    "options.publicExponent",
+                    &exponent,
+                    &invocation_label,
+                )?,
+            };
+        }
         if algorithm == CryptoKeyPairAlgorithm::EcP256 {
             let curve = self.crypto_key_generation_option(module, options_id, "namedCurve")?;
-            let curve_supported = match &curve {
+            let found = match &curve {
                 // Retain the explicit engine curve aliases; the standard
                 // Node "ec" entry requires its namedCurve option.
-                Value::Undefined => algorithm_name != "ec",
-                Value::Str(name) => {
-                    matches!(name.as_str(), Some("prime256v1" | "secp256r1" | "P-256"))
+                Value::Undefined if algorithm_name != "ec" => Some(algorithm),
+                Value::Str(name) => match name.as_str() {
+                    Some("secp256r1") => Some(algorithm),
+                    name => name.and_then(crypto_keys::named_curve),
+                },
+                _ => {
+                    return Err(self.key_type_error(
+                        &invocation_label,
+                        "\"options.namedCurve\" property",
+                        "of type string",
+                        &curve,
+                    ));
                 }
-                _ => false,
             };
-            if !curve_supported {
-                let (code, message) = if matches!(curve, Value::Str(_)) {
-                    (
-                        "ERR_INVALID_ARG_VALUE",
-                        "Only the P-256 named curve is supported",
-                    )
-                } else {
-                    (
-                        "ERR_INVALID_ARG_TYPE",
-                        "The options.namedCurve property must be a string",
-                    )
-                };
-                return Err(self.crypto_throw_node_error(
-                    "TypeError",
-                    code,
-                    message.to_string(),
-                    &invocation_label,
-                ));
-            }
             let encoding =
                 self.crypto_key_generation_option(module, options_id, "paramEncoding")?;
             if !matches!(encoding, Value::Undefined | Value::Null)
                 && !matches!(&encoding, Value::Str(name) if name.as_str() == Some("named"))
             {
-                return Err(self.crypto_throw_node_error(
+                return Err(self.key_error(
+                    &invocation_label,
                     "TypeError",
                     "ERR_INVALID_ARG_VALUE",
-                    "Only named EC parameters are supported".to_string(),
-                    &invocation_label,
+                    "Only named EC parameters are supported",
                 ));
             }
+            let Some(found) = found else {
+                // Node has these three as well.
+                let known = matches!(&curve, Value::Str(name) if matches!(
+                    name.as_str(),
+                    Some("P-521" | "secp521r1" | "secp256k1")
+                ));
+                let (name, code, message) = if known {
+                    (
+                        "Error",
+                        "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                        "Only the named curves P-256 and P-384 are supported",
+                    )
+                } else {
+                    (
+                        "TypeError",
+                        "ERR_CRYPTO_INVALID_CURVE",
+                        "Invalid EC curve name",
+                    )
+                };
+                return Err(self.key_error(&invocation_label, name, code, message));
+            };
+            algorithm = found;
+        }
+        if algorithm == CryptoKeyPairAlgorithm::Rsa {
+            self.crypto_check_rsa_options(rsa, &invocation_label)?;
         }
         // Include getter results, inherited-property selection and Proxy
         // shape provenance retained by the observation scope, not just the
@@ -5625,7 +5667,7 @@ impl InterpreterCore {
         self.require_random_read_capability()?;
         match algorithm {
             CryptoKeyPairAlgorithm::Ed25519 => {
-                self.charge_crypto_work(Self::crypto_byte_work(32))?;
+                self.charge_crypto_work(crypto_keys::curve_work(algorithm))?;
                 let seed = match self.perform_random_read_effect(32) {
                     Ok(bytes) => Zeroizing::new(bytes),
                     Err(()) => return self.crypto_random_failure(invocation_label, None),
@@ -5635,48 +5677,119 @@ impl InterpreterCore {
                 };
                 let signing_key = ed25519_dalek::SigningKey::from_bytes(seed_bytes);
                 let public_key = signing_key.verifying_key().to_bytes().to_vec();
-                self.crypto_alloc_key_pair(algorithm, seed, public_key, invocation_label)
+                self.crypto_alloc_key_pair(
+                    algorithm,
+                    seed,
+                    public_key,
+                    public_form,
+                    invocation_label,
+                )
             }
-            CryptoKeyPairAlgorithm::EcP256 => {
-                // Each attempt consumes exactly 32 journaled provider bytes.
-                // Reject scalars outside [1, n-1]; never reduce a biased draw.
-                const P256_SCALAR_MAX_DRAWS: u64 = 64;
-                for _ in 0..P256_SCALAR_MAX_DRAWS {
-                    self.charge_crypto_work(Self::crypto_byte_work(32))?;
-                    let candidate = match self.perform_random_read_effect(32) {
+            CryptoKeyPairAlgorithm::EcP256 | CryptoKeyPairAlgorithm::EcP384 => {
+                // Each attempt consumes exactly as many journaled provider
+                // bytes as the scalar has. Reject scalars outside [1, n-1];
+                // never reduce a biased draw.
+                const SCALAR_MAX_DRAWS: u64 = 64;
+                let size = crypto_keys::secret_bytes(algorithm);
+                for _ in 0..SCALAR_MAX_DRAWS {
+                    self.charge_crypto_work(crypto_keys::curve_work(algorithm))?;
+                    let candidate = match self.perform_random_read_effect(size) {
                         Ok(bytes) => Zeroizing::new(bytes),
                         Err(()) => return self.crypto_random_failure(invocation_label, None),
                     };
-                    if candidate.len() != 32 {
+                    if candidate.len() != size {
                         return self.crypto_random_failure(invocation_label, None);
                     }
-                    let Ok(signing_key) = p256::ecdsa::SigningKey::from_slice(&candidate) else {
+                    let Ok(key) = crypto_keys::key_material(algorithm, Some(&candidate), None)
+                    else {
                         continue;
                     };
-                    let public_key = signing_key
-                        .verifying_key()
-                        .to_encoded_point(false)
-                        .as_bytes()
-                        .to_vec();
-                    self.charge_crypto_work(Self::crypto_byte_work(96))?;
                     return self.crypto_alloc_key_pair(
                         algorithm,
                         candidate,
-                        public_key,
+                        key.public_key,
+                        public_form,
                         invocation_label,
                     );
                 }
                 Err(InterpreterError::InternalError {
-                    details: "P-256 scalar redraw bound exhausted".to_string(),
+                    details: "elliptic curve scalar redraw bound exhausted".to_string(),
                 })
             }
+            CryptoKeyPairAlgorithm::Rsa => {
+                let (bits, exponent) = rsa;
+                let bits = bits as usize;
+                let work = crypto_rsa::generation_work(bits.div_ceil(8), exponent);
+                self.charge_crypto_work(work)?;
+                let seed = match self.perform_random_read_effect(32) {
+                    Ok(bytes) => Zeroizing::new(bytes),
+                    Err(()) => return self.crypto_random_failure(invocation_label, None),
+                };
+                let Ok(seed) = <&[u8; 32]>::try_from(seed.as_slice()) else {
+                    return self.crypto_random_failure(invocation_label, None);
+                };
+                let Some(key) = crypto_rsa::generate(bits, exponent, seed) else {
+                    return Err(self.crypto_throw_native_error(
+                        "Error",
+                        None,
+                        "Key generation job failed",
+                        &invocation_label,
+                    ));
+                };
+                self.crypto_alloc_key_pair(
+                    algorithm,
+                    key.private_key,
+                    key.public_key,
+                    public_form,
+                    invocation_label,
+                )
+            }
         }
+    }
+
+    /// Refuse what OpenSSL makes no RSA key of: `bits` and the public exponent.
+    fn crypto_check_rsa_options(
+        &mut self,
+        (bits, exponent): (u32, u32),
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        let bits = bits as usize;
+        let (code, message) = if bits < *crypto_rsa::MODULUS_BITS.start() {
+            (
+                Some("ERR_OSSL_KEY_SIZE_TOO_SMALL"),
+                "error:1C8000AB:Provider routines::key size too small",
+            )
+        } else if bits > *crypto_rsa::MODULUS_BITS.end() {
+            return Err(self.key_error(
+                label,
+                "Error",
+                "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                format!(
+                    "RSA keys of more than {} bits are not supported",
+                    crypto_rsa::MODULUS_BITS.end()
+                ),
+            ));
+        } else if exponent == 0 {
+            (None, "Key generation job failed")
+        } else if exponent == 1 || exponent.is_multiple_of(2) {
+            (
+                Some("ERR_OSSL_RSA_PUB_EXPONENT_OUT_OF_RANGE"),
+                "error:020000B2:rsa routines::pub exponent out of range",
+            )
+        } else {
+            return Ok(());
+        };
+        // Only Node 26 gives the errors of its jobs a code.
+        let code = code.filter(|_| self.config.node_builtins.major() >= 26);
+        let label = self.crypto_error_label(label)?;
+        Err(self.crypto_throw_native_error("Error", code, message, &label))
     }
 
     pub(super) fn crypto_key_pair_algorithm(name: &str) -> Option<CryptoKeyPairAlgorithm> {
         match name {
             "ed25519" | "ed25519-dalek" => Some(CryptoKeyPairAlgorithm::Ed25519),
             "ec" | "p256" | "prime256v1" | "secp256r1" => Some(CryptoKeyPairAlgorithm::EcP256),
+            "rsa" => Some(CryptoKeyPairAlgorithm::Rsa),
             _ => None,
         }
     }
@@ -5706,6 +5819,7 @@ impl InterpreterCore {
         algorithm: CryptoKeyPairAlgorithm,
         private_key: Zeroizing<Vec<u8>>,
         public_key: Vec<u8>,
+        public_form: Option<crypto_keys::KeyForm>,
         lifecycle_label: Label,
     ) -> Result<Value, InterpreterError> {
         let label_bytes = Self::estimate_label_bytes(&lifecycle_label);
@@ -5733,10 +5847,21 @@ impl InterpreterCore {
         let previous_heap_len = self.heap.len();
         let previous_estimated_bytes = self.estimated_memory_bytes;
         let outcome = (|| {
-            let public_state = CryptoObjectState::PublicKey {
-                algorithm,
-                public_key: public_key.clone(),
-                lifecycle_label: lifecycle_label.clone(),
+            let public = if let Some(form) = public_form {
+                self.write_key(&lifecycle_label, algorithm, None, &public_key, form)?
+            } else {
+                let public_state = CryptoObjectState::PublicKey {
+                    algorithm,
+                    public_key: public_key.clone(),
+                    lifecycle_label: lifecycle_label.clone(),
+                };
+                let public_id = self.alloc_object_with_prototype(Some(public_prototype))?;
+                self.apply_memory_component_delta(
+                    0,
+                    Self::estimate_crypto_object_state_bytes(&public_state),
+                )?;
+                self.crypto_objects.insert(public_id, public_state);
+                Value::Object(public_id)
             };
             let private_state = CryptoObjectState::PrivateKey {
                 algorithm,
@@ -5745,12 +5870,6 @@ impl InterpreterCore {
                 exportable: false,
                 lifecycle_label: lifecycle_label.clone(),
             };
-            let public_id = self.alloc_object_with_prototype(Some(public_prototype))?;
-            self.apply_memory_component_delta(
-                0,
-                Self::estimate_crypto_object_state_bytes(&public_state),
-            )?;
-            self.crypto_objects.insert(public_id, public_state);
             let private_id = self.alloc_object_with_prototype(Some(private_prototype))?;
             self.apply_memory_component_delta(
                 0,
@@ -5758,9 +5877,15 @@ impl InterpreterCore {
             )?;
             self.crypto_objects.insert(private_id, private_state);
             let pair = self.alloc_object_with_properties(&[
-                ("publicKey", Value::Object(public_id)),
+                ("publicKey", public),
                 ("privateKey", Value::Object(private_id)),
             ])?;
+            if public_form.is_some() {
+                // A text or bytes, which do not know their label themselves.
+                let key = RuntimePropertyKey::String("publicKey".into());
+                self.set_own_runtime_property_label(pair, &key, &lifecycle_label)?;
+                self.join_object_mutation_label(pair, &lifecycle_label)?;
+            }
             // Publish once. Until here even partial allocation failures leave
             // the caller's pre-existing result provenance unchanged.
             self.replace_pending_hostcall_result_label(Some(lifecycle_label))?;
@@ -5782,21 +5907,17 @@ impl InterpreterCore {
         args: RegRange,
         callback: u32,
         label: &Label,
-    ) -> Result<(Option<Value>, Value), InterpreterError> {
+    ) -> Result<(Option<Value>, Option<u32>, Value), InterpreterError> {
         let algorithm = self.builtin_arg(args, 0)?;
         if !matches!(algorithm, None | Some(Value::Undefined | Value::Null)) {
             self.crypto_string_argument(args, 0, "algorithm", label)?;
         }
-        let callback = self.key_arg(args, callback)?;
-        if !matches!(callback, Value::Undefined) {
-            self.crypto_callback(&callback, label)?;
-            return Err(InterpreterError::TypeError {
-                expected: "crypto.sign or crypto.verify without a callback".to_string(),
-                got: "a callback".to_string(),
-            });
-        }
+        let callback = match self.key_arg(args, callback)? {
+            Value::Undefined => None,
+            callback => Some(self.crypto_callback(&callback, label)?),
+        };
         let data = self.crypto_input_argument(args, 1, "data", label)?;
-        Ok((algorithm, data))
+        Ok((algorithm, callback, data))
     }
 
     pub(super) fn crypto_sign_sync(
@@ -5805,7 +5926,7 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        let (algorithm_arg, data_value) =
+        let (algorithm_arg, callback, data_value) =
             self.crypto_one_shot_arguments(args, 3, &invocation_label)?;
         let key_value = self.key_arg(args, 2)?;
         if !key_value.is_truthy() {
@@ -5822,16 +5943,15 @@ impl InterpreterCore {
             crypto_keys::KeyUse::Sign,
             &invocation_label,
         )?;
-        let (algorithm, private_key, lifecycle_label) =
-            (key.algorithm, &key.private_key, &key.label);
-        let key_scratch_bytes = u64::try_from(private_key.capacity())
+        let lifecycle_label = &key.label;
+        let key_scratch_bytes = u64::try_from(key.private_key.capacity())
             .unwrap_or(u64::MAX)
             .saturating_add(Self::estimate_label_bytes(lifecycle_label))
             .saturating_add(Self::estimate_label_bytes(&invocation_label));
         self.check_temporary_memory_budget(
             key_scratch_bytes
                 .saturating_add(self.crypto_input_allocation_bound(&data_value, None)?)
-                .saturating_add(160)
+                .saturating_add(key.scratch_bytes())
                 .saturating_add(Self::estimate_label_bytes(lifecycle_label))
                 .saturating_add(Self::estimate_label_bytes(&invocation_label)),
         )?;
@@ -5844,37 +5964,19 @@ impl InterpreterCore {
         let sign_scratch_bytes = key_scratch_bytes
             .saturating_add(u64::try_from(message.capacity()).unwrap_or(u64::MAX))
             .saturating_add(Self::estimate_label_bytes(&result_label));
-        let signature: Vec<u8> = match algorithm {
-            CryptoKeyPairAlgorithm::Ed25519 => {
-                self.require_null_ed25519_algorithm(
-                    algorithm_arg,
-                    "sign",
-                    &result_label,
-                    sign_scratch_bytes,
-                )?;
-                self.charge_crypto_work(Self::crypto_byte_work(message.len().saturating_add(64)))?;
-                let Ok(seed_bytes) = <&[u8; 32]>::try_from(private_key.as_slice()) else {
-                    return Err(InterpreterError::InternalError {
-                        details: "ed25519 signing seed must be exactly 32 bytes".to_string(),
-                    });
+        let digest = self.crypto_named_digest(algorithm_arg.as_ref(), &result_label)?;
+        let signature = match self.crypto_sign_with(&key, digest, &message)? {
+            Ok(signature) => signature,
+            Err(refusal) => {
+                return match callback {
+                    Some(callback) => self.crypto_refuse_later(callback, refusal, &result_label),
+                    None => Err(self.signature_error(refusal, true, &result_label)),
                 };
-                Self::ed25519_sign_detached(seed_bytes, &message).to_vec()
-            }
-            CryptoKeyPairAlgorithm::EcP256 => {
-                self.require_sha256_p256_algorithm(
-                    algorithm_arg,
-                    &result_label,
-                    sign_scratch_bytes,
-                )?;
-                self.charge_crypto_work(Self::crypto_byte_work(message.len().saturating_add(144)))?;
-                let Ok(scalar_bytes) = <&[u8; 32]>::try_from(private_key.as_slice()) else {
-                    return Err(InterpreterError::InternalError {
-                        details: "P-256 signing scalar must be exactly 32 bytes".to_string(),
-                    });
-                };
-                key.written(Self::p256_sign_detached_der(scalar_bytes, &message))
             }
         };
+        if callback.is_some() {
+            return self.crypto_deliver_derived_key(signature, callback, result_label);
+        }
         self.crypto_output_value_with_temporary_budget(
             &signature,
             None,
@@ -5896,7 +5998,7 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        let (algorithm_arg, data_value) =
+        let (algorithm_arg, callback, data_value) =
             self.crypto_one_shot_arguments(args, 4, &invocation_label)?;
         let key_value = self.key_arg(args, 2)?;
         let signature_value = if self.config.node_builtins.major() < 24 {
@@ -5930,7 +6032,7 @@ impl InterpreterCore {
         // footprint before materializing the first attacker-controlled byte.
         self.check_temporary_memory_budget(
             input_scratch_bytes
-                .saturating_add(96)
+                .saturating_add(key.scratch_bytes())
                 .saturating_add(Self::estimate_label_bytes(lifecycle_label))
                 .saturating_add(Self::estimate_label_bytes(&invocation_label)),
         )?;
@@ -5941,25 +6043,22 @@ impl InterpreterCore {
             lifecycle_label,
             input_scratch_bytes,
         )?;
-        let verify_scratch_bytes =
-            input_scratch_bytes.saturating_add(Self::estimate_label_bytes(&result_label));
-        self.charge_crypto_work(Self::crypto_byte_work(
-            message.len().saturating_add(signature.len()),
-        ))?;
-        match key.algorithm {
-            CryptoKeyPairAlgorithm::Ed25519 => self.require_null_ed25519_algorithm(
-                algorithm_arg,
-                "verify",
-                &result_label,
-                verify_scratch_bytes,
-            )?,
-            CryptoKeyPairAlgorithm::EcP256 => self.require_sha256_p256_algorithm(
-                algorithm_arg,
-                &result_label,
-                verify_scratch_bytes,
-            )?,
+        let digest = self.crypto_named_digest(algorithm_arg.as_ref(), &result_label)?;
+        let verdict = self.crypto_verify_with(&key, digest, &message, &signature)?;
+        let verified = match (verdict, callback) {
+            (Ok(verified), _) => verified,
+            (Err(refusal), Some(callback)) => {
+                return self.crypto_refuse_later(callback, refusal, &result_label);
+            }
+            (Err(refusal), None) => {
+                return Err(self.signature_error(refusal, true, &result_label));
+            }
+        };
+        if let Some(callback) = callback {
+            let answer = vec![Value::Null, Value::Bool(verified)];
+            self.schedule_io_callback_with_label(callback, answer, result_label)?;
+            return Ok(Value::Undefined);
         }
-        let verified = key.verifies(&message, &signature)?;
         self.replace_pending_hostcall_result_label(Some(result_label))?;
         Ok(Value::Bool(verified))
     }
@@ -6076,8 +6175,9 @@ impl InterpreterCore {
     }
 
     /// bd-53l89 (contract §§1,2,3,5,6,7,8,9): Node `Sign.prototype.sign(privateKey[, outputEncoding])`.
-    /// Transitions `SignActive -> SignFinalized` atomically on success only;
-    /// failed validation or key-type mismatch leaves `SignActive` intact.
+    /// Transitions `SignActive -> SignFinalized` atomically once the key is
+    /// used, also if it does not sign with these options, as in Node; failed
+    /// validation or key-type mismatch leaves `SignActive` intact.
     pub(super) fn crypto_object_sign(
         &mut self,
         module: Option<&Ir3Module>,
@@ -6142,9 +6242,8 @@ impl InterpreterCore {
             retained_state_bytes.saturating_add(invocation_label_bytes),
         )?;
         let prior_and_invocation_bytes = Self::estimate_label_bytes(&prior_and_invocation_label);
-        let private_key = &key.private_key;
         let requested_output_encoding = self.builtin_arg(args, 1)?;
-        let key_scratch_bytes = u64::try_from(private_key.capacity())
+        let key_scratch_bytes = u64::try_from(key.private_key.capacity())
             .unwrap_or(u64::MAX)
             .saturating_add(Self::estimate_label_bytes(&key.label))
             .saturating_add(invocation_label_bytes)
@@ -6182,52 +6281,30 @@ impl InterpreterCore {
                 ));
             }
         };
-        match key.algorithm {
-            CryptoKeyPairAlgorithm::Ed25519 => {
-                return Err(self.crypto_throw_node_error_with_temporary_budget(
-                    "Error",
-                    "ERR_CRYPTO_UNSUPPORTED_OPERATION",
-                    "Unsupported crypto operation".to_string(),
-                    &result_label,
-                    key_scratch_bytes.saturating_add(result_label_bytes),
-                ));
-            }
-            CryptoKeyPairAlgorithm::EcP256 => {
-                if digest_algorithm != CryptoHashAlgorithm::Sha256 {
-                    return Err(self.crypto_throw_node_error_with_temporary_budget(
-                        "TypeError",
-                        "ERR_CRYPTO_INVALID_DIGEST",
-                        format!(
-                            "Expected a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 createSign in this engine slice, got {digest_algorithm:?}"
-                        ),
-                        &result_label,
-                        key_scratch_bytes.saturating_add(result_label_bytes),
-                    ));
-                }
-            }
+        if key.algorithm == CryptoKeyPairAlgorithm::Ed25519 {
+            return Err(self.crypto_throw_node_error_with_temporary_budget(
+                "Error",
+                "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                "Unsupported crypto operation".to_string(),
+                &result_label,
+                key_scratch_bytes.saturating_add(result_label_bytes),
+            ));
         }
         let candidate_state_bound = CRYPTO_STATE_BASE_BYTES
             .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
             .saturating_add(result_label_bytes);
-        let signature_bound: u64 = 160;
         self.check_temporary_memory_budget(
             key_scratch_bytes
                 .saturating_add(result_label_bytes)
-                .saturating_add(signature_bound)
+                .saturating_add(key.scratch_bytes())
                 .saturating_add(candidate_state_bound)
                 .saturating_add(Self::crypto_output_publication_peak_bytes(
-                    signature_bound,
+                    key.signature_bytes(),
                     &result_label,
                     true,
                 )),
         )?;
-        self.charge_crypto_work(Self::crypto_byte_work(input.len().saturating_add(144)))?;
-        let Ok(scalar_bytes) = <&[u8; 32]>::try_from(private_key.as_slice()) else {
-            return Err(InterpreterError::InternalError {
-                details: "P-256 signing scalar must be exactly 32 bytes".to_string(),
-            });
-        };
-        let signature = key.written(Self::p256_sign_detached_der(scalar_bytes, input));
+        let signature = self.crypto_sign_with(&key, Some(digest_algorithm), input)?;
         let next = CryptoObjectState::SignFinalized {
             lifecycle_label: result_label.clone(),
         };
@@ -6238,6 +6315,8 @@ impl InterpreterCore {
         let result = (|| {
             self.apply_memory_component_delta(previous_state_bytes, next_state_bytes)?;
             self.crypto_objects.insert(object_id, next);
+            let signature =
+                signature.map_err(|refusal| self.signature_error(refusal, true, &result_label))?;
             self.crypto_output_value_with_temporary_budget(
                 &signature,
                 output_encoding,
@@ -6261,8 +6340,9 @@ impl InterpreterCore {
 
     /// bd-53l89 (contract §§1,2,3,5,6,7,8,9): Node
     /// `Verify.prototype.verify(publicKey, signature[, signatureEncoding])`.
-    /// Transitions `VerifyActive -> VerifyFinalized` atomically on success only;
-    /// invalid key/digest/encoding errors leave `VerifyActive` intact.
+    /// Transitions `VerifyActive -> VerifyFinalized` atomically once the key is
+    /// used, also if it does not verify with these options, as in Node; an
+    /// invalid key, digest or encoding leaves `VerifyActive` intact.
     pub(super) fn crypto_object_verify(
         &mut self,
         module: Option<&Ir3Module>,
@@ -6350,29 +6430,14 @@ impl InterpreterCore {
                 )
             })?;
         let scratch_bytes = key_scratch_bytes.saturating_add(sig_bound);
-        match key.algorithm {
-            CryptoKeyPairAlgorithm::Ed25519 => {
-                return Err(self.crypto_throw_node_error_with_temporary_budget(
-                    "Error",
-                    "ERR_CRYPTO_UNSUPPORTED_OPERATION",
-                    "Unsupported crypto operation".to_string(),
-                    &result_label,
-                    scratch_bytes.saturating_add(result_label_bytes),
-                ));
-            }
-            CryptoKeyPairAlgorithm::EcP256 => {
-                if digest_algorithm != CryptoHashAlgorithm::Sha256 {
-                    return Err(self.crypto_throw_node_error_with_temporary_budget(
-                        "TypeError",
-                        "ERR_CRYPTO_INVALID_DIGEST",
-                        format!(
-                            "Expected a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 createVerify in this engine slice, got {digest_algorithm:?}"
-                        ),
-                        &result_label,
-                        scratch_bytes.saturating_add(result_label_bytes),
-                    ));
-                }
-            }
+        if key.algorithm == CryptoKeyPairAlgorithm::Ed25519 {
+            return Err(self.crypto_throw_node_error_with_temporary_budget(
+                "Error",
+                "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                "Unsupported crypto operation".to_string(),
+                &result_label,
+                scratch_bytes.saturating_add(result_label_bytes),
+            ));
         }
         let candidate_state_bound = CRYPTO_STATE_BASE_BYTES
             .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
@@ -6381,7 +6446,7 @@ impl InterpreterCore {
             scratch_bytes
                 .saturating_add(result_label_bytes)
                 .saturating_add(candidate_state_bound)
-                .saturating_add(96),
+                .saturating_add(key.scratch_bytes()),
         )?;
         let signature = Zeroizing::new(
             self.crypto_update_input_bytes(&signature_value, signature_encoding.as_ref())
@@ -6393,10 +6458,9 @@ impl InterpreterCore {
                     )
                 })?,
         );
-        self.charge_crypto_work(Self::crypto_byte_work(
-            input.len().saturating_add(signature.len()),
-        ))?;
-        let verified = key.verifies(input, &signature)?;
+        let digest = Some(digest_algorithm);
+        let verdict = self.crypto_verify_with(&key, digest, input, &signature)?;
+        let verified = self.crypto_context_verdict(verdict, &result_label)?;
         let next = CryptoObjectState::VerifyFinalized {
             lifecycle_label: result_label.clone(),
         };
@@ -6451,60 +6515,6 @@ impl InterpreterCore {
                     already_owned_temporary_bytes,
                 ),
             other => other,
-        }
-    }
-
-    pub(super) fn require_null_ed25519_algorithm(
-        &mut self,
-        value: Option<Value>,
-        operation: &str,
-        error_label: &Label,
-        already_owned_temporary_bytes: u64,
-    ) -> Result<(), InterpreterError> {
-        match value {
-            None | Some(Value::Undefined) | Some(Value::Null) => Ok(()),
-            Some(other) => Err(self.crypto_throw_node_error_with_temporary_budget(
-                "TypeError",
-                "ERR_INVALID_ARG_VALUE",
-                format!(
-                    "Expected null algorithm for Ed25519 {operation}, got {}",
-                    other.type_name()
-                ),
-                error_label,
-                already_owned_temporary_bytes,
-            )),
-        }
-    }
-
-    /// bd-53l89 slice 3-4: ECDSA over P-256 pins SHA-256 as the only digest in
-    /// this slice (accepting standard Node casing aliases `sha256`, `SHA256`,
-    /// `sha-256`, `SHA-256`); anything else is a typed argument error.
-    pub(super) fn require_sha256_p256_algorithm(
-        &mut self,
-        value: Option<Value>,
-        error_label: &Label,
-        already_owned_temporary_bytes: u64,
-    ) -> Result<(), InterpreterError> {
-        match value {
-            Some(Value::Str(name))
-                if name.as_str().is_some_and(|raw| {
-                    CryptoHashAlgorithm::parse(raw) == Some(CryptoHashAlgorithm::Sha256)
-                }) =>
-            {
-                Ok(())
-            }
-            other => Err(self.crypto_throw_node_error_with_temporary_budget(
-                "TypeError",
-                "ERR_CRYPTO_INVALID_DIGEST",
-                format!(
-                    "Expected a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 sign/verify in this engine slice, got {}",
-                    other
-                        .map(|value| value.type_name().to_string())
-                        .unwrap_or_else(|| "null".to_string())
-                ),
-                error_label,
-                already_owned_temporary_bytes,
-            )),
         }
     }
 
@@ -6612,34 +6622,6 @@ impl InterpreterCore {
             .map_err(|_| "stored Ed25519 public key rejected")?;
         let signature = Ed25519Signature::from_slice(&signature_array)
             .map_err(|_| "ERR_CRYPTO_INVALID_SIGNATURE_LENGTH")?;
-        Ok(verifying_key.verify(message, &signature).is_ok())
-    }
-
-    /// bd-53l89 slice 3: pure P-256 ECDSA signing with RFC 6979 deterministic
-    /// nonces (SHA-256), returning the DER encoding Node emits. The scalar is
-    /// validated at generation, so construction cannot fail here.
-    pub(super) fn p256_sign_detached_der(scalar: &[u8; 32], message: &[u8]) -> Vec<u8> {
-        use p256::ecdsa::signature::Signer as _;
-        let signing_key = p256::ecdsa::SigningKey::from_slice(scalar)
-            .expect("P-256 scalar validated during generation");
-        let signature: p256::ecdsa::Signature = signing_key.sign(message);
-        signature.to_der().as_bytes().to_vec()
-    }
-
-    /// bd-53l89 slice 3: pure P-256 ECDSA verification over an uncompressed
-    /// SEC1 public key and a DER signature. `Err` carries the typed failure
-    /// class for malformed encodings; `Ok(false)` is a legitimate reject.
-    pub(super) fn p256_verify_detached_der(
-        public_key: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<bool, &'static str> {
-        let encoded_point = p256::EncodedPoint::from_bytes(public_key)
-            .map_err(|_| "stored P-256 public key rejected")?;
-        let verifying_key = p256::ecdsa::VerifyingKey::from_encoded_point(&encoded_point)
-            .map_err(|_| "stored P-256 public key rejected")?;
-        let signature = p256::ecdsa::Signature::from_der(signature)
-            .map_err(|_| "ERR_CRYPTO_INVALID_SIGNATURE")?;
         Ok(verifying_key.verify(message, &signature).is_ok())
     }
 

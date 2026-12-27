@@ -8,10 +8,12 @@
 //! that can be asked carries the label. A key the program supplied can be
 //! exported, a generated private key cannot (contract §4).
 //!
-//! Supported are secret keys, P-256 and Ed25519 in PEM, DER (PKCS#8, SEC1,
-//! SPKI) and JWK, not encrypted. Every other kind is refused by name.
+//! Supported are secret keys, and RSA, P-256, P-384 and Ed25519 keys in PEM, DER
+//! (PKCS#1, PKCS#8, SEC1, SPKI) and JWK, not encrypted, and the public key of an
+//! X.509 certificate. Every other kind is refused by name.
 
 use super::*;
+use crate::crypto_kdf_zeroized::StreamingDigest;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
@@ -128,82 +130,325 @@ pub(super) struct KeyArgument {
     /// The key object's own label and what reading the argument observed. The
     /// labels of the call's arguments are the caller's to add.
     pub label: Label,
-    /// `dsaEncoding: 'ieee-p1363'`: a P-256 signature is `r || s`.
+    /// `dsaEncoding: 'ieee-p1363'`: an ECDSA signature is `r || s`.
     pub ieee_p1363: bool,
+    /// How an RSA key signs.
+    pub scheme: crypto_rsa::Scheme,
+}
+
+/// Why a key does not sign or verify what it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// Its numbers passed every check and still do not work. The program may
+    /// call a number a prime that is none.
+    BrokenKey,
+    InvalidDigest,
+    InvalidPaddingMode,
+    UnsupportedPaddingMode,
+    InvalidSaltLength,
+    TooLargeForKey,
+    DigestTooLargeForKey,
+    /// OpenSSL has these, the `rsa` crate does not.
+    PssDigest,
+}
+
+impl Refusal {
+    /// The code and the text of Node's error.
+    fn node_error(self) -> (&'static str, &'static str) {
+        match self {
+            Self::BrokenKey => (
+                "ERR_CRYPTO_OPERATION_FAILED",
+                "The numbers of the key do not work together",
+            ),
+            Self::InvalidDigest => (
+                "ERR_OSSL_INVALID_DIGEST",
+                "error:1C80007A:Provider routines::invalid digest",
+            ),
+            Self::InvalidPaddingMode => (
+                "ERR_OSSL_INVALID_PADDING_MODE",
+                "error:1C8000A8:Provider routines::invalid padding mode",
+            ),
+            Self::UnsupportedPaddingMode => (
+                "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE",
+                "error:1C8000A5:Provider routines::illegal or unsupported padding mode",
+            ),
+            Self::InvalidSaltLength => (
+                "ERR_OSSL_INVALID_SALT_LENGTH",
+                "error:1C800070:Provider routines::invalid salt length",
+            ),
+            Self::TooLargeForKey => (
+                "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE",
+                "error:0200006E:rsa routines::data too large for key size",
+            ),
+            Self::DigestTooLargeForKey => (
+                "ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY",
+                "error:02000070:rsa routines::digest too big for rsa key",
+            ),
+            Self::PssDigest => (
+                "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                "PSS signatures with MD5 or SHA-1 are not supported",
+            ),
+        }
+    }
+}
+
+/// The digest of `message`, with zeros in front of one that is shorter than
+/// `size`. As a number, which is what ECDSA takes it for, it stays the same.
+fn digest_of(digest: CryptoHashAlgorithm, message: &[u8], size: usize) -> Zeroizing<Vec<u8>> {
+    let mut hash = StreamingDigest::hash(InterpreterCore::crypto_prf_hash(digest));
+    hash.update(message);
+    let hash = hash.finalize();
+    let mut bytes = Zeroizing::new(vec![0; size.saturating_sub(hash.len())]);
+    bytes.extend_from_slice(&hash);
+    bytes
+}
+
+/// ECDSA with the curve of the crate `$curve`. It makes its nonces as RFC 6979
+/// does, always with the hash that belongs to the curve, so signing draws no
+/// random data.
+macro_rules! sign_ecdsa {
+    ($curve:ident, $key:expr, $hash:expr) => {{
+        use $curve::ecdsa::signature::hazmat::PrehashSigner as _;
+        let key = $curve::ecdsa::SigningKey::from_slice(&$key.private_key)
+            .map_err(|_| Refusal::BrokenKey)?;
+        let signature: $curve::ecdsa::Signature =
+            key.sign_prehash($hash).map_err(|_| Refusal::BrokenKey)?;
+        if $key.ieee_p1363 {
+            signature.to_bytes().to_vec()
+        } else {
+            signature.to_der().as_bytes().to_vec()
+        }
+    }};
+}
+
+macro_rules! verify_ecdsa {
+    ($curve:ident, $key:expr, $hash:expr, $signature:expr) => {{
+        use $curve::ecdsa::signature::hazmat::PrehashVerifier as _;
+        let key = $curve::ecdsa::VerifyingKey::from_sec1_bytes(&$key.public_key)
+            .map_err(|_| Refusal::BrokenKey)?;
+        let signature = if $key.ieee_p1363 {
+            $curve::ecdsa::Signature::from_slice($signature)
+        } else {
+            $curve::ecdsa::Signature::from_der($signature)
+        };
+        signature.is_ok_and(|signature| key.verify_prehash($hash, &signature).is_ok())
+    }};
 }
 
 impl KeyArgument {
-    /// A signature in the encoding the program asked for.
-    pub fn written(&self, der: Vec<u8>) -> Vec<u8> {
-        if !self.ieee_p1363 || self.algorithm != CryptoKeyPairAlgorithm::EcP256 {
-            return der;
-        }
-        p256::ecdsa::Signature::from_der(&der)
-            .map_or(der, |signature| signature.to_bytes().to_vec())
+    /// The signature of `message`. A key that needs a digest uses SHA-256 if the
+    /// program named none.
+    pub fn sign(
+        &self,
+        digest: Option<CryptoHashAlgorithm>,
+        message: &[u8],
+    ) -> Result<Vec<u8>, Refusal> {
+        let named = digest.unwrap_or(CryptoHashAlgorithm::Sha256);
+        Ok(match self.algorithm {
+            CryptoKeyPairAlgorithm::Ed25519 if digest.is_some() => {
+                return Err(Refusal::InvalidDigest);
+            }
+            CryptoKeyPairAlgorithm::Ed25519 => {
+                let seed = <&[u8; 32]>::try_from(self.private_key.as_slice())
+                    .map_err(|_| Refusal::BrokenKey)?;
+                InterpreterCore::ed25519_sign_detached(seed, message).to_vec()
+            }
+            CryptoKeyPairAlgorithm::EcP256 => {
+                sign_ecdsa!(p256, self, &digest_of(named, message, 32))
+            }
+            CryptoKeyPairAlgorithm::EcP384 => {
+                sign_ecdsa!(p384, self, &digest_of(named, message, 48))
+            }
+            CryptoKeyPairAlgorithm::Rsa => crypto_rsa::sign(
+                &self.private_key,
+                self.scheme,
+                named,
+                &digest_of(named, message, 0),
+            )?,
+        })
     }
 
     /// Whether `signature` is one of `message`. A malformed one is not.
-    pub fn verifies(&self, message: &[u8], signature: &[u8]) -> ResultOf<bool> {
-        let verdict = match self.algorithm {
-            CryptoKeyPairAlgorithm::Ed25519 => {
-                let Ok(public_key) = <[u8; 32]>::try_from(self.public_key.as_slice()) else {
-                    return Err(InterpreterError::InternalError {
-                        details: "ed25519 public key must be exactly 32 bytes".to_string(),
-                    });
-                };
-                InterpreterCore::ed25519_verify_detached(public_key, message, signature)
+    pub fn verifies(
+        &self,
+        digest: Option<CryptoHashAlgorithm>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, Refusal> {
+        let named = digest.unwrap_or(CryptoHashAlgorithm::Sha256);
+        Ok(match self.algorithm {
+            CryptoKeyPairAlgorithm::Ed25519 if digest.is_some() => {
+                return Err(Refusal::InvalidDigest);
             }
-            CryptoKeyPairAlgorithm::EcP256 if self.ieee_p1363 => {
-                match p256::ecdsa::Signature::from_slice(signature) {
-                    Ok(signature) => InterpreterCore::p256_verify_detached_der(
-                        &self.public_key,
-                        message,
-                        signature.to_der().as_bytes(),
-                    ),
-                    Err(_) => Ok(false),
-                }
+            CryptoKeyPairAlgorithm::Ed25519 => {
+                let public_key = <[u8; 32]>::try_from(self.public_key.as_slice())
+                    .map_err(|_| Refusal::BrokenKey)?;
+                // An imported key can hold 32 bytes that are no point.
+                InterpreterCore::ed25519_verify_detached(public_key, message, signature)
+                    .unwrap_or(false)
             }
             CryptoKeyPairAlgorithm::EcP256 => {
-                InterpreterCore::p256_verify_detached_der(&self.public_key, message, signature)
+                verify_ecdsa!(p256, self, &digest_of(named, message, 32), signature)
             }
+            CryptoKeyPairAlgorithm::EcP384 => {
+                verify_ecdsa!(p384, self, &digest_of(named, message, 48), signature)
+            }
+            CryptoKeyPairAlgorithm::Rsa => crypto_rsa::verify(
+                &self.public_key,
+                self.scheme,
+                named,
+                &digest_of(named, message, 0),
+                signature,
+            )?,
+        })
+    }
+
+    /// The instructions that one use of the key with `input` bytes counts as.
+    pub fn work(&self, input: usize) -> u64 {
+        key_work(self.algorithm, &self.private_key, &self.public_key)
+            .saturating_add(InterpreterCore::crypto_byte_work(input))
+    }
+
+    /// A bound for what a signature and the numbers of its making need.
+    pub fn scratch_bytes(&self) -> u64 {
+        let numbers = match self.algorithm {
+            CryptoKeyPairAlgorithm::Rsa => self.private_key.len().max(self.public_key.len()),
+            _ => 0,
         };
-        match verdict {
-            Ok(verdict) => Ok(verdict),
-            // An imported Ed25519 key can hold 32 bytes that are no point.
-            Err(
-                "ERR_CRYPTO_INVALID_SIGNATURE"
-                | "ERR_CRYPTO_INVALID_SIGNATURE_LENGTH"
-                | "stored Ed25519 public key rejected",
-            ) => Ok(false),
-            Err(details) => Err(InterpreterError::InternalError {
-                details: details.to_string(),
-            }),
+        u64::try_from(numbers)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(8)
+            .saturating_add(160)
+    }
+
+    /// A bound for the bytes of a signature.
+    pub fn signature_bytes(&self) -> u64 {
+        match self.algorithm {
+            // A key is longer than its modulus.
+            CryptoKeyPairAlgorithm::Rsa => {
+                u64::try_from(self.public_key.len().max(self.private_key.len())).unwrap_or(u64::MAX)
+            }
+            _ => 160,
         }
     }
 }
 
-struct KeyMaterial {
-    algorithm: CryptoKeyPairAlgorithm,
+/// The work of one operation on a curve. For two of them it is what Web Crypto
+/// counts.
+pub(super) fn curve_work(algorithm: CryptoKeyPairAlgorithm) -> u64 {
+    match algorithm {
+        CryptoKeyPairAlgorithm::Ed25519 => 64,
+        CryptoKeyPairAlgorithm::EcP256 => 256,
+        CryptoKeyPairAlgorithm::EcP384 => 1024,
+        // Its work depends on its length.
+        CryptoKeyPairAlgorithm::Rsa => 0,
+    }
+}
+
+fn key_work(algorithm: CryptoKeyPairAlgorithm, private_key: &[u8], public_key: &[u8]) -> u64 {
+    if algorithm != CryptoKeyPairAlgorithm::Rsa {
+        return curve_work(algorithm);
+    }
+    if private_key.is_empty() {
+        crypto_rsa::public_work(crypto_rsa::modulus_bytes(public_key))
+    } else {
+        crypto_rsa::private_work(crypto_rsa::modulus_bytes(private_key))
+    }
+}
+
+/// The numbers of a key as they are kept: the scalar or seed and the point of
+/// a key on a curve, the PKCS#1 structures of an RSA key.
+pub(super) struct KeyMaterial {
+    pub algorithm: CryptoKeyPairAlgorithm,
     /// Empty for a public key.
-    private_key: Zeroizing<Vec<u8>>,
-    public_key: Vec<u8>,
+    pub private_key: Zeroizing<Vec<u8>>,
+    pub public_key: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unread {
+pub(super) enum Unread {
     Malformed,
     /// A well-formed key of a kind this engine does not have.
     Unsupported,
+    /// An RSA key with numbers that the `rsa` crate does not take.
+    UnsupportedNumbers,
+    /// Numbers that do not belong together. Finding that out is work which has
+    /// to be counted.
+    Mismatched {
+        work: u64,
+    },
 }
 
-const SEQUENCE: u8 = 0x30;
-const INTEGER: u8 = 0x02;
+pub(super) const SEQUENCE: u8 = 0x30;
+pub(super) const INTEGER: u8 = 0x02;
 const BIT_STRING: u8 = 0x03;
 const OCTET_STRING: u8 = 0x04;
+const NULL: u8 = 0x05;
 const OBJECT_IDENTIFIER: u8 = 0x06;
 const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-const PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+
+struct Curve {
+    algorithm: CryptoKeyPairAlgorithm,
+    /// Its object identifier.
+    object: &'static [u8],
+    /// OpenSSL's name for it, and the one in a JWK.
+    names: [&'static str; 2],
+    /// The bytes of a number.
+    size: usize,
+}
+
+static CURVES: [Curve; 2] = [
+    Curve {
+        algorithm: CryptoKeyPairAlgorithm::EcP256,
+        object: &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+        names: ["prime256v1", "P-256"],
+        size: 32,
+    },
+    Curve {
+        algorithm: CryptoKeyPairAlgorithm::EcP384,
+        object: &[0x2b, 0x81, 0x04, 0x00, 0x22],
+        names: ["secp384r1", "P-384"],
+        size: 48,
+    },
+];
+
+fn curve(algorithm: CryptoKeyPairAlgorithm) -> Option<&'static Curve> {
+    CURVES.iter().find(|curve| curve.algorithm == algorithm)
+}
+
+/// The keys on the curve that `generateKeyPairSync` calls `name`.
+pub(super) fn named_curve(name: &str) -> Option<CryptoKeyPairAlgorithm> {
+    CURVES
+        .iter()
+        .find(|curve| curve.names.contains(&name))
+        .map(|curve| curve.algorithm)
+}
+
+/// The bytes of the secret number of a key that is not an RSA key.
+pub(super) fn secret_bytes(algorithm: CryptoKeyPairAlgorithm) -> usize {
+    curve(algorithm).map_or(32, |curve| curve.size)
+}
+
+/// One element with the content `parts`.
+pub(super) fn der(tag: u8, parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+    let length: usize = parts.iter().map(|part| part.len()).sum();
+    let digits = length.to_be_bytes();
+    let digits = &digits[length.leading_zeros() as usize / 8..];
+    let mut bytes = Zeroizing::new(Vec::with_capacity(length + digits.len() + 2));
+    bytes.push(tag);
+    if length < 0x80 {
+        bytes.push(length as u8);
+    } else {
+        bytes.push(0x80 | digits.len() as u8);
+        bytes.extend_from_slice(digits);
+    }
+    for part in parts {
+        bytes.extend_from_slice(part);
+    }
+    bytes
+}
 
 /// One element: its tag, its content and what follows it.
 fn der_element(bytes: &[u8]) -> Result<(u8, &[u8], &[u8]), Unread> {
@@ -229,7 +474,7 @@ fn der_element(bytes: &[u8]) -> Result<(u8, &[u8], &[u8]), Unread> {
 }
 
 /// The content of the element with this tag, and what follows it.
-fn der_tagged(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8]), Unread> {
+pub(super) fn der_tagged(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8]), Unread> {
     match der_element(bytes)? {
         (found, content, rest) if found == tag => Ok((content, rest)),
         _ => Err(Unread::Malformed),
@@ -238,30 +483,33 @@ fn der_tagged(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8]), Unread> {
 
 fn read_algorithm(identifier: &[u8]) -> Result<CryptoKeyPairAlgorithm, Unread> {
     let (algorithm, parameters) = der_tagged(identifier, OBJECT_IDENTIFIER)?;
-    if algorithm == ED25519 {
-        Ok(CryptoKeyPairAlgorithm::Ed25519)
-    } else if algorithm == EC_PUBLIC_KEY
-        && matches!(der_element(parameters), Ok((OBJECT_IDENTIFIER, curve, _)) if curve == PRIME256V1)
-    {
-        Ok(CryptoKeyPairAlgorithm::EcP256)
-    } else {
-        Err(Unread::Unsupported)
+    match algorithm {
+        ED25519 => Ok(CryptoKeyPairAlgorithm::Ed25519),
+        RSA_ENCRYPTION => Ok(CryptoKeyPairAlgorithm::Rsa),
+        EC_PUBLIC_KEY => match der_element(parameters) {
+            Ok((OBJECT_IDENTIFIER, object, _)) => curve_of(object),
+            _ => Err(Unread::Unsupported),
+        },
+        _ => Err(Unread::Unsupported),
     }
 }
 
-/// PKCS#8 `PrivateKeyInfo`, SEC1 `ECPrivateKey` or `SubjectPublicKeyInfo`. As
-/// in OpenSSL, the structure tells which, not what the program called it.
-fn read_der(der: &[u8]) -> Result<KeyMaterial, Unread> {
-    let (outer, _) = der_tagged(der, SEQUENCE)?;
-    let (tag, first, rest) = der_element(outer)?;
+fn curve_of(object: &[u8]) -> Result<CryptoKeyPairAlgorithm, Unread> {
+    CURVES
+        .iter()
+        .find(|curve| curve.object == object)
+        .map(|curve| curve.algorithm)
+        .ok_or(Unread::Unsupported)
+}
+
+/// PKCS#8 `PrivateKeyInfo`, SEC1 `ECPrivateKey`, PKCS#1 `RSAPrivateKey` or
+/// `RSAPublicKey`, or `SubjectPublicKeyInfo`. As in OpenSSL, the structure tells
+/// which, not what the program called it.
+fn read_der(bytes: &[u8]) -> Result<KeyMaterial, Unread> {
+    let (outer, _) = der_tagged(bytes, SEQUENCE)?;
+    let (tag, _, rest) = der_element(outer)?;
     if tag == SEQUENCE {
-        let algorithm = read_algorithm(first)?;
-        let (bits, _) = der_tagged(rest, BIT_STRING)?;
-        let (unused, point) = bits.split_first().ok_or(Unread::Malformed)?;
-        if *unused != 0 {
-            return Err(Unread::Malformed);
-        }
-        return key_material(algorithm, None, Some(point));
+        return read_public_info(outer);
     }
     if tag != INTEGER {
         return Err(Unread::Malformed);
@@ -275,35 +523,133 @@ fn read_der(der: &[u8]) -> Result<KeyMaterial, Unread> {
                     let (seed, _) = der_tagged(key, OCTET_STRING)?;
                     key_material(algorithm, Some(seed), None)
                 }
-                CryptoKeyPairAlgorithm::EcP256 => read_sec1(key, true),
+                CryptoKeyPairAlgorithm::Rsa => crypto_rsa::read_private(key),
+                CryptoKeyPairAlgorithm::EcP256 | CryptoKeyPairAlgorithm::EcP384 => {
+                    read_sec1(key, Some(algorithm))
+                }
             }
         }
-        (OCTET_STRING, _, _) => read_sec1(der, false),
-        // PKCS#1: two integers and more.
-        (INTEGER, _, _) => Err(Unread::Unsupported),
+        (OCTET_STRING, _, _) => read_sec1(bytes, None),
+        (INTEGER, _, []) => crypto_rsa::read_public(bytes),
+        (INTEGER, _, _) => crypto_rsa::read_private(bytes),
         _ => Err(Unread::Malformed),
     }
 }
 
-/// `curve_known`: the PKCS#8 envelope has named the curve already.
-fn read_sec1(der: &[u8], curve_known: bool) -> Result<KeyMaterial, Unread> {
-    let (outer, _) = der_tagged(der, SEQUENCE)?;
+/// How a key is written.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum KeyForm {
+    Jwk,
+    /// The DER of a structure, or its PEM text. `older` stands for the
+    /// structure of the algorithm itself: PKCS#1 or SEC 1.
+    Der {
+        pem: bool,
+        older: bool,
+    },
+}
+
+/// What DER bytes are, as far as their first elements tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DerShape {
+    Nothing,
+    /// The bytes end before the outermost element does.
+    Cut,
+    Pkcs8,
+    /// A private key as PKCS#1 or SEC 1 has it.
+    Private,
+    PublicInfo,
+    PublicNumbers,
+    Other,
+}
+
+impl DerShape {
+    fn of(bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            return Self::Nothing;
+        }
+        let Ok((tag, content, _)) = der_element(bytes) else {
+            return Self::Cut;
+        };
+        match (tag, der_element(content)) {
+            (SEQUENCE, Ok((SEQUENCE, ..))) => Self::PublicInfo,
+            (SEQUENCE, Ok((INTEGER, _, rest))) => match der_element(rest) {
+                Ok((SEQUENCE, ..)) => Self::Pkcs8,
+                Ok((INTEGER, _, [])) => Self::PublicNumbers,
+                Ok((INTEGER | OCTET_STRING, ..)) => Self::Private,
+                _ => Self::Other,
+            },
+            _ => Self::Other,
+        }
+    }
+
+    /// Whether Node reads this as the type that the program named.
+    fn fits(self, named: &str, needs_private: bool) -> bool {
+        match named {
+            "pkcs8" => self == Self::Pkcs8,
+            "spki" => self == Self::PublicInfo,
+            "sec1" => !matches!(self, Self::PublicInfo | Self::PublicNumbers),
+            _ => needs_private || self != Self::PublicInfo,
+        }
+    }
+}
+
+/// Whether DER bytes start like a private key, also if the end is missing: with
+/// a version, which is 0 or 1.
+fn has_key_version(bytes: &[u8]) -> bool {
+    let header = match bytes.get(1).copied() {
+        Some(length @ 0x81..=0x84) => 2 + usize::from(length & 0x7f),
+        _ => 2,
+    };
+    matches!(bytes.get(header..), Some([INTEGER, 1, 0 | 1, ..]))
+}
+
+/// The content of a `SubjectPublicKeyInfo`.
+fn read_public_info(content: &[u8]) -> Result<KeyMaterial, Unread> {
+    let (identifier, rest) = der_tagged(content, SEQUENCE)?;
+    let algorithm = read_algorithm(identifier)?;
+    let (bits, _) = der_tagged(rest, BIT_STRING)?;
+    let key = bits.strip_prefix(&[0]).ok_or(Unread::Malformed)?;
+    if algorithm == CryptoKeyPairAlgorithm::Rsa {
+        crypto_rsa::read_public(key)
+    } else {
+        key_material(algorithm, None, Some(key))
+    }
+}
+
+/// The key in an X.509 certificate. Nothing else in it is looked at.
+fn read_certificate(bytes: &[u8]) -> Result<KeyMaterial, Unread> {
+    let (certificate, _) = der_tagged(bytes, SEQUENCE)?;
+    let (mut fields, _) = der_tagged(certificate, SEQUENCE)?;
+    if let (0xa0, _, rest) = der_element(fields)? {
+        fields = rest;
+    }
+    (_, fields) = der_tagged(fields, INTEGER)?;
+    // The algorithm of the signature, the issuer, the dates and the subject.
+    for _ in 0..4 {
+        (_, fields) = der_tagged(fields, SEQUENCE)?;
+    }
+    read_public_info(der_tagged(fields, SEQUENCE)?.0)
+}
+
+/// `known`: what the PKCS#8 envelope has said about the curve already.
+fn read_sec1(bytes: &[u8], known: Option<CryptoKeyPairAlgorithm>) -> Result<KeyMaterial, Unread> {
+    let (outer, _) = der_tagged(bytes, SEQUENCE)?;
     let (version, rest) = der_tagged(outer, INTEGER)?;
     let (scalar, mut rest) = der_tagged(rest, OCTET_STRING)?;
     if version != [1] {
         return Err(Unread::Malformed);
     }
-    let mut curve_known = curve_known;
+    let mut algorithm = known;
     let mut point = None;
     while !rest.is_empty() {
         let (tag, content, following) = der_element(rest)?;
         match tag {
             0xa0 => {
-                let (curve, _) = der_tagged(content, OBJECT_IDENTIFIER)?;
-                if curve != PRIME256V1 {
-                    return Err(Unread::Unsupported);
+                let found = curve_of(der_tagged(content, OBJECT_IDENTIFIER)?.0)?;
+                if known.is_some_and(|known| known != found) {
+                    return Err(Unread::Malformed);
                 }
-                curve_known = true;
+                algorithm = Some(found);
             }
             0xa1 => {
                 let (bits, _) = der_tagged(content, BIT_STRING)?;
@@ -313,25 +659,45 @@ fn read_sec1(der: &[u8], curve_known: bool) -> Result<KeyMaterial, Unread> {
         }
         rest = following;
     }
-    if !curve_known {
-        return Err(Unread::Malformed);
-    }
-    key_material(CryptoKeyPairAlgorithm::EcP256, Some(scalar), point)
+    key_material(algorithm.ok_or(Unread::Malformed)?, Some(scalar), point)
 }
 
-/// Check the numbers of a key. A point is kept uncompressed.
-fn key_material(
+/// The point of a public key on the curve of the crate `$curve`, uncompressed.
+macro_rules! point {
+    ($curve:ident, $bytes:expr) => {
+        $curve::ecdsa::VerifyingKey::from_sec1_bytes($bytes)
+            .map(|key| key.to_encoded_point(false).as_bytes().to_vec())
+            .map_err(|_| Unread::Malformed)
+    };
+}
+
+/// The point that belongs to a secret number.
+macro_rules! point_of {
+    ($curve:ident, $secret:expr) => {
+        $curve::ecdsa::SigningKey::from_slice($secret)
+            .map(|key| {
+                key.verifying_key()
+                    .to_encoded_point(false)
+                    .as_bytes()
+                    .to_vec()
+            })
+            .map_err(|_| Unread::Malformed)
+    };
+}
+
+/// Check the numbers of a key that is not an RSA key.
+pub(super) fn key_material(
     algorithm: CryptoKeyPairAlgorithm,
     secret: Option<&[u8]>,
     public: Option<&[u8]>,
 ) -> Result<KeyMaterial, Unread> {
+    use CryptoKeyPairAlgorithm::{EcP256, EcP384, Ed25519, Rsa};
     let public = public
         .map(|bytes| match algorithm {
-            CryptoKeyPairAlgorithm::EcP256 => p256::ecdsa::VerifyingKey::from_sec1_bytes(bytes)
-                .map(|key| key.to_encoded_point(false).as_bytes().to_vec())
-                .map_err(|_| Unread::Malformed),
-            CryptoKeyPairAlgorithm::Ed25519 if bytes.len() == 32 => Ok(bytes.to_vec()),
-            CryptoKeyPairAlgorithm::Ed25519 => Err(Unread::Malformed),
+            EcP256 => point!(p256, bytes),
+            EcP384 => point!(p384, bytes),
+            Ed25519 if bytes.len() == 32 => Ok(bytes.to_vec()),
+            Ed25519 | Rsa => Err(Unread::Malformed),
         })
         .transpose()?;
     let Some(secret) = secret else {
@@ -341,27 +707,28 @@ fn key_material(
             public_key: public.ok_or(Unread::Malformed)?,
         });
     };
-    let missing = 32usize.checked_sub(secret.len()).ok_or(Unread::Malformed)?;
-    let mut fixed = Zeroizing::new([0u8; 32]);
-    fixed[missing..].copy_from_slice(secret);
+    let size = secret_bytes(algorithm);
+    let missing = size.checked_sub(secret.len()).ok_or(Unread::Malformed)?;
+    let mut private_key = Zeroizing::new(vec![0; size]);
+    private_key[missing..].copy_from_slice(secret);
     let public_key = match algorithm {
-        CryptoKeyPairAlgorithm::EcP256 => p256::ecdsa::SigningKey::from_slice(&fixed[..])
-            .map_err(|_| Unread::Malformed)?
-            .verifying_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec(),
-        CryptoKeyPairAlgorithm::Ed25519 if missing == 0 => {
-            crate::crypto_ed25519::ed25519_public_key(&fixed).to_vec()
+        EcP256 => point_of!(p256, &private_key)?,
+        EcP384 => point_of!(p384, &private_key)?,
+        Ed25519 if missing == 0 => {
+            let seed =
+                <&[u8; 32]>::try_from(private_key.as_slice()).map_err(|_| Unread::Malformed)?;
+            crate::crypto_ed25519::ed25519_public_key(seed).to_vec()
         }
-        CryptoKeyPairAlgorithm::Ed25519 => return Err(Unread::Malformed),
+        Ed25519 | Rsa => return Err(Unread::Malformed),
     };
     if public.is_some_and(|public| public != public_key) {
-        return Err(Unread::Malformed);
+        return Err(Unread::Mismatched {
+            work: curve_work(algorithm),
+        });
     }
     Ok(KeyMaterial {
         algorithm,
-        private_key: Zeroizing::new(fixed.to_vec()),
+        private_key,
         public_key,
     })
 }
@@ -391,19 +758,12 @@ fn read_pem(text: &str, needs_private: bool) -> Result<KeyMaterial, Unread> {
         if !closed {
             return Err(Unread::Malformed);
         }
+        let certificate = label.ends_with("CERTIFICATE");
         match label {
-            "PRIVATE KEY" | "EC PRIVATE KEY" => {}
-            "PUBLIC KEY" if !needs_private => {}
-            "RSA PRIVATE KEY"
-            | "DSA PRIVATE KEY"
-            | "ENCRYPTED PRIVATE KEY"
-            | "OPENSSH PRIVATE KEY" => {
-                failure = Unread::Unsupported;
-                continue;
-            }
-            "RSA PUBLIC KEY" | "CERTIFICATE" | "X509 CERTIFICATE" | "TRUSTED CERTIFICATE"
-                if !needs_private =>
-            {
+            "PRIVATE KEY" | "EC PRIVATE KEY" | "RSA PRIVATE KEY" => {}
+            "PUBLIC KEY" | "RSA PUBLIC KEY" if !needs_private => {}
+            "CERTIFICATE" | "X509 CERTIFICATE" | "TRUSTED CERTIFICATE" if !needs_private => {}
+            "DSA PRIVATE KEY" | "ENCRYPTED PRIVATE KEY" | "OPENSSH PRIVATE KEY" => {
                 failure = Unread::Unsupported;
                 continue;
             }
@@ -418,9 +778,38 @@ fn read_pem(text: &str, needs_private: bool) -> Result<KeyMaterial, Unread> {
                 .decode(body.as_bytes())
                 .map_err(|_| Unread::Malformed)?,
         );
-        return read_der(&der);
+        return if certificate {
+            read_certificate(&der)
+        } else {
+            read_labelled(label, &der)
+        };
     }
     Err(failure)
+}
+
+/// The key in a PEM block, if it is what the label says. The labels of the
+/// older structures also stand around a PKCS#8 one.
+fn read_labelled(label: &str, der: &[u8]) -> Result<KeyMaterial, Unread> {
+    let fits = match (label, DerShape::of(der)) {
+        ("PRIVATE KEY", shape) => shape == DerShape::Pkcs8,
+        ("PUBLIC KEY", shape) => shape == DerShape::PublicInfo,
+        ("RSA PUBLIC KEY", shape) => shape == DerShape::PublicNumbers,
+        (_, shape) => matches!(shape, DerShape::Pkcs8 | DerShape::Private),
+    };
+    if !fits {
+        return Err(Unread::Malformed);
+    }
+    let key = read_der(der)?;
+    let fits = match label {
+        "EC PRIVATE KEY" => curve(key.algorithm).is_some(),
+        "RSA PRIVATE KEY" => key.algorithm == CryptoKeyPairAlgorithm::Rsa,
+        _ => true,
+    };
+    if fits {
+        Ok(key)
+    } else {
+        Err(Unread::Malformed)
+    }
 }
 
 fn write_pem(label: &str, der: &[u8]) -> Zeroizing<String> {
@@ -442,56 +831,67 @@ fn write_pem(label: &str, der: &[u8]) -> Zeroizing<String> {
     text
 }
 
-const P256_SPKI: &[u8] = &[
-    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-];
-const P256_PKCS8: &[u8] = &[
-    0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
-    0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
-    0x01, 0x01, 0x04, 0x20,
-];
-const P256_SEC1: &[u8] = &[0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20];
-const P256_SEC1_CURVE: &[u8] = &[
-    0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
-];
-const P256_POINT: &[u8] = &[0xa1, 0x44, 0x03, 0x42, 0x00];
-const ED25519_SPKI: &[u8] = &[
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
-const ED25519_PKCS8: &[u8] = &[
-    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
-];
-
-fn write_spki(algorithm: CryptoKeyPairAlgorithm, public_key: &[u8]) -> Zeroizing<Vec<u8>> {
-    let prefix = match algorithm {
-        CryptoKeyPairAlgorithm::EcP256 => P256_SPKI,
-        CryptoKeyPairAlgorithm::Ed25519 => ED25519_SPKI,
-    };
-    Zeroizing::new([prefix, public_key].concat())
+/// What a PKCS#8 or SPKI structure says about the kind of its key.
+fn write_algorithm(algorithm: CryptoKeyPairAlgorithm) -> Zeroizing<Vec<u8>> {
+    let object = |object: &[u8]| der(OBJECT_IDENTIFIER, &[object]);
+    match (curve(algorithm), algorithm) {
+        (Some(curve), _) => der(SEQUENCE, &[&object(EC_PUBLIC_KEY), &object(curve.object)]),
+        (None, CryptoKeyPairAlgorithm::Rsa) => {
+            der(SEQUENCE, &[&object(RSA_ENCRYPTION), &der(NULL, &[])])
+        }
+        (None, _) => der(SEQUENCE, &[&object(ED25519)]),
+    }
 }
 
-/// PKCS#8, or SEC1 for a P-256 key.
+/// `public_key` with the byte in front that says how many of its last bits
+/// count for nothing.
+fn write_bits(public_key: &[u8]) -> Zeroizing<Vec<u8>> {
+    der(BIT_STRING, &[&[0], public_key])
+}
+
+fn write_spki(algorithm: CryptoKeyPairAlgorithm, public_key: &[u8]) -> Zeroizing<Vec<u8>> {
+    der(
+        SEQUENCE,
+        &[&write_algorithm(algorithm), &write_bits(public_key)],
+    )
+}
+
+/// PKCS#8, or the older structure for keys of the kind: SEC1 for one on a
+/// curve, PKCS#1 for an RSA key.
 fn write_private(
     algorithm: CryptoKeyPairAlgorithm,
-    sec1: bool,
+    older: bool,
     private_key: &[u8],
     public_key: &[u8],
 ) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new(match algorithm {
-        CryptoKeyPairAlgorithm::Ed25519 => [ED25519_PKCS8, private_key].concat(),
-        CryptoKeyPairAlgorithm::EcP256 if sec1 => [
-            P256_SEC1,
-            private_key,
-            P256_SEC1_CURVE,
-            P256_POINT,
-            public_key,
-        ]
-        .concat(),
-        CryptoKeyPairAlgorithm::EcP256 => {
-            [P256_PKCS8, private_key, P256_POINT, public_key].concat()
-        }
-    })
+    let key = if let Some(curve) = curve(algorithm) {
+        let named = der(0xa0, &[&der(OBJECT_IDENTIFIER, &[curve.object])]);
+        der(
+            SEQUENCE,
+            &[
+                &der(INTEGER, &[&[1]]),
+                &der(OCTET_STRING, &[private_key]),
+                // PKCS#8 has named the curve already.
+                if older { named.as_slice() } else { &[] },
+                &der(0xa1, &[&write_bits(public_key)]),
+            ],
+        )
+    } else if algorithm == CryptoKeyPairAlgorithm::Rsa {
+        Zeroizing::new(private_key.to_vec())
+    } else {
+        der(OCTET_STRING, &[private_key])
+    };
+    if older {
+        return key;
+    }
+    der(
+        SEQUENCE,
+        &[
+            &der(INTEGER, &[&[0]]),
+            &write_algorithm(algorithm),
+            &der(OCTET_STRING, &[&key]),
+        ],
+    )
 }
 
 /// The bytes of a JWK member. As in Node, padding and the other alphabet pass.
@@ -739,9 +1139,17 @@ impl InterpreterCore {
         }
     }
 
+    /// Count the work of finding out that a key is none.
+    fn charge_unread_key(&mut self, unread: Unread) -> ResultOf<()> {
+        match unread {
+            Unread::Mismatched { work } => self.charge_crypto_work(work),
+            Unread::Malformed | Unread::Unsupported | Unread::UnsupportedNumbers => Ok(()),
+        }
+    }
+
     fn unread_key_error(&mut self, label: &Label, unread: Unread) -> InterpreterError {
         match unread {
-            Unread::Malformed => self.key_error(
+            Unread::Malformed | Unread::Mismatched { .. } => self.key_error(
                 label,
                 "Error",
                 "ERR_OSSL_UNSUPPORTED",
@@ -751,8 +1159,202 @@ impl InterpreterCore {
                 label,
                 "Error",
                 "ERR_CRYPTO_UNSUPPORTED_OPERATION",
-                "Only P-256 and Ed25519 keys that are not encrypted are supported",
+                "Only RSA, P-256, P-384 and Ed25519 keys that are not encrypted are supported",
             ),
+            Unread::UnsupportedNumbers => self.key_error(
+                label,
+                "Error",
+                "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                "Only RSA keys with a modulus of 512 to 16384 bits, two primes of half its \
+                 length and an exponent below 2 ** 33 are supported",
+            ),
+        }
+    }
+
+    /// The error of DER bytes that are no key of the type `named`.
+    fn der_key_error(
+        &mut self,
+        label: &Label,
+        bytes: &[u8],
+        named: &str,
+        needs_private: bool,
+    ) -> InterpreterError {
+        let shape = DerShape::of(bytes);
+        let reads_public =
+            named == "spki" || named == "pkcs1" && !needs_private && !has_key_version(bytes);
+        let (code, message) = if reads_public {
+            // Before Node 26 this error has no code.
+            let code = match shape {
+                _ if self.config.node_builtins.major() < 26 => None,
+                _ if named == "pkcs1" => Some("ERR_OSSL_UNSUPPORTED"),
+                DerShape::Nothing => Some("ERR_OSSL_ASN1_TOO_SMALL"),
+                DerShape::Cut => Some("ERR_OSSL_ASN1_TOO_LONG"),
+                _ => Some("ERR_OSSL_ASN1_WRONG_TAG"),
+            };
+            (code, "Failed to read asymmetric key")
+        } else {
+            match shape {
+                DerShape::Nothing => (None, "Failed to read private key"),
+                DerShape::Cut => (
+                    Some("ERR_OSSL_ASN1_NOT_ENOUGH_DATA"),
+                    "error:0680008E:asn1 encoding routines::not enough data",
+                ),
+                _ if named == "pkcs8" => (
+                    Some("ERR_OSSL_ASN1_WRONG_TAG"),
+                    "error:068000A8:asn1 encoding routines::wrong tag",
+                ),
+                _ => (
+                    Some("ERR_OSSL_UNSUPPORTED"),
+                    "error:1E08010C:DECODER routines::unsupported",
+                ),
+            }
+        };
+        match self.crypto_error_label(label) {
+            Ok(label) => self.crypto_throw_native_error("Error", code, message, &label),
+            Err(error) => error,
+        }
+    }
+
+    /// The error of a key that does not sign or verify what it was given.
+    /// `with_code` is false where Node's error has no `code`.
+    pub(super) fn signature_error(
+        &mut self,
+        refusal: Refusal,
+        with_code: bool,
+        label: &Label,
+    ) -> InterpreterError {
+        let (code, message) = refusal.node_error();
+        match self.crypto_error_label(label) {
+            Ok(label) => {
+                self.crypto_throw_native_error("Error", with_code.then_some(code), message, &label)
+            }
+            Err(error) => error,
+        }
+    }
+
+    /// `key.sign`, counted as the instructions it takes.
+    pub(super) fn crypto_sign_with(
+        &mut self,
+        key: &KeyArgument,
+        digest: Option<CryptoHashAlgorithm>,
+        message: &[u8],
+    ) -> ResultOf<Result<Zeroizing<Vec<u8>>, Refusal>> {
+        self.charge_crypto_work(key.work(message.len()))?;
+        Ok(key.sign(digest, message).map(Zeroizing::new))
+    }
+
+    /// `key.verifies`, counted as the instructions it takes.
+    pub(super) fn crypto_verify_with(
+        &mut self,
+        key: &KeyArgument,
+        digest: Option<CryptoHashAlgorithm>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> ResultOf<Result<bool, Refusal>> {
+        self.charge_crypto_work(key.work(message.len().saturating_add(signature.len())))?;
+        Ok(key.verifies(digest, message, signature))
+    }
+
+    /// What a Verify context answers: where the one-shot function throws because
+    /// of the options, it calls every signature a wrong one.
+    pub(super) fn crypto_context_verdict(
+        &mut self,
+        verdict: Result<bool, Refusal>,
+        label: &Label,
+    ) -> ResultOf<bool> {
+        match verdict {
+            Ok(holds) => Ok(holds),
+            Err(refusal @ (Refusal::BrokenKey | Refusal::PssDigest)) => {
+                Err(self.signature_error(refusal, true, label))
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Call `callback` later with the error of `refusal`.
+    pub(super) fn crypto_refuse_later(
+        &mut self,
+        callback: u32,
+        refusal: Refusal,
+        label: &Label,
+    ) -> ResultOf<Value> {
+        // Only Node 26 gives the errors of its jobs a code.
+        let with_code = self.config.node_builtins.major() >= 26;
+        let error = self.signature_error(refusal, with_code, label);
+        self.crypto_tell_later(callback, error, label)
+    }
+
+    /// A key of no bytes, which OpenSSL does not derive. The error of
+    /// `function` has no code.
+    pub(super) fn crypto_derives_nothing(
+        &mut self,
+        function: &str,
+        callback: Option<u32>,
+        label: &Label,
+    ) -> ResultOf<Value> {
+        let message = if self.config.node_builtins.major() < 26 {
+            "Deriving bits failed".to_string()
+        } else {
+            format!("{function} derivation failed")
+        };
+        let label = self.crypto_error_label(label)?;
+        let error = self.crypto_throw_native_error("Error", None, message, &label);
+        match callback {
+            Some(callback) => self.crypto_tell_later(callback, error, &label),
+            None => Err(error),
+        }
+    }
+
+    /// Call `callback` later with the error that was just made.
+    fn crypto_tell_later(
+        &mut self,
+        callback: u32,
+        error: InterpreterError,
+        label: &Label,
+    ) -> ResultOf<Value> {
+        let Some((thrown, thrown_label)) = self.take_pending_exception_slot() else {
+            return Err(error);
+        };
+        self.schedule_io_callback_with_label(callback, vec![thrown], label.join(&thrown_label))?;
+        Ok(Value::Undefined)
+    }
+
+    /// The digest that `sign` or `verify` got a name for, `None` without one.
+    pub(super) fn crypto_named_digest(
+        &mut self,
+        name: Option<&Value>,
+        label: &Label,
+    ) -> ResultOf<Option<CryptoHashAlgorithm>> {
+        let Some(Value::Str(name)) = name else {
+            return Ok(None);
+        };
+        match CryptoHashAlgorithm::parse(name) {
+            Some(digest) => Ok(Some(digest)),
+            None => Err(self.key_error(
+                label,
+                "TypeError",
+                "ERR_CRYPTO_INVALID_DIGEST",
+                format!("Invalid digest: {}", Self::crypto_diagnostic_fragment(name)),
+            )),
+        }
+    }
+
+    /// The option `name`, which has to be a whole number of 32 bits if it is
+    /// there at all.
+    fn int32_option(&mut self, name: &str, value: &Value, label: &Label) -> ResultOf<Option<i32>> {
+        let number = match value {
+            Value::Undefined => return Ok(None),
+            Value::Int(number) => i32::try_from(*number).ok(),
+            Value::Float(number) => {
+                let number = number.inner();
+                let whole = number as i32;
+                (f64::from(whole) == number).then_some(whole)
+            }
+            _ => None,
+        };
+        match number {
+            Some(number) => Ok(Some(number)),
+            None => Err(self.key_property_error(label, name, "is invalid", value)),
         }
     }
 
@@ -994,7 +1596,7 @@ impl InterpreterCore {
         }
         if self.is_text_or_bytes(value) {
             let pem = self.text_or_bytes(value, &Value::Undefined, label)?;
-            return self.known_key(read_pem_bytes(&pem, wanted), wanted, false, label);
+            return self.known_key(read_pem_bytes(&pem, wanted), wanted, label);
         }
         let Value::Object(options) = value else {
             return Err(self.key_type_error(label, "\"key\" argument", types, value));
@@ -1003,7 +1605,16 @@ impl InterpreterCore {
         let read = |core: &mut Self, name: &str| {
             core.crypto_key_generation_option(module, Some(options), name)
         };
+        let mut scheme = crypto_rsa::Scheme::default();
         let ieee_p1363 = if matches!(wanted, KeyUse::Sign | KeyUse::Verify) {
+            // Checked for every key, used by an RSA key.
+            for (name, place) in [
+                ("padding", &mut scheme.padding),
+                ("saltLength", &mut scheme.salt_length),
+            ] {
+                let value = read(self, name)?;
+                *place = self.int32_option(&format!("options.{name}"), &value, label)?;
+            }
             let encoding = read(self, "dsaEncoding")?;
             match text(&encoding) {
                 Some("ieee-p1363") => true,
@@ -1021,12 +1632,29 @@ impl InterpreterCore {
         } else {
             false
         };
+        let mut key = self.read_key_in_options(module, options, types, wanted, label)?;
+        key.ieee_p1363 = ieee_p1363;
+        key.scheme = scheme;
+        Ok(key)
+    }
+
+    /// The key that an options object describes.
+    fn read_key_in_options(
+        &mut self,
+        module: Option<&Ir3Module>,
+        options: ObjectId,
+        types: &str,
+        wanted: KeyUse,
+        label: &Label,
+    ) -> ResultOf<KeyArgument> {
+        let read = |core: &mut Self, name: &str| {
+            core.crypto_key_generation_option(module, Some(options), name)
+        };
         let data = read(self, "key")?;
         self.gc_pin_network_values([data.clone()]);
         let encoding = read(self, "encoding")?;
         let format = read(self, "format")?;
-        if let Some(mut key) = self.held_key(&data, wanted, label)? {
-            key.ieee_p1363 = ieee_p1363;
+        if let Some(key) = self.held_key(&data, wanted, label)? {
             return Ok(key);
         }
         if text(&format) == Some("jwk") {
@@ -1042,17 +1670,23 @@ impl InterpreterCore {
                 }
             };
             let key = self.read_jwk(module, jwk, wanted, label)?;
-            return self.known_key(Ok(key), wanted, ieee_p1363, label);
+            return self.known_key(Ok(key), wanted, label);
         }
         if !self.is_text_or_bytes(&data) {
             return Err(self.key_type_error(label, "\"key.key\" property", types, &data));
         }
+        let owner = if self.config.node_builtins.major() < 24 {
+            "options"
+        } else {
+            "key"
+        };
         let der = match text(&format) {
             Some("der") => true,
             Some("pem") => false,
             None if matches!(format, Value::Undefined) => false,
             _ => {
-                return Err(self.key_property_error(label, "key.format", "is invalid", &format));
+                let property = format!("{owner}.format");
+                return Err(self.key_property_error(label, &property, "is invalid", &format));
             }
         };
         let kind = read(self, "type")?;
@@ -1062,32 +1696,36 @@ impl InterpreterCore {
             _ => matches!(kind, Value::Undefined) && !der,
         };
         if !known {
-            return Err(self.key_property_error(label, "key.type", "is invalid", &kind));
+            let property = format!("{owner}.type");
+            return Err(self.key_property_error(label, &property, "is invalid", &kind));
         }
         // An unencrypted key needs none; Node checks its type all the same.
         let passphrase = read(self, "passphrase")?;
         if !matches!(passphrase, Value::Undefined) && !self.is_text_or_bytes(&passphrase) {
-            return Err(self.key_property_error(
-                label,
-                "key.passphrase",
-                "is invalid",
-                &passphrase,
-            ));
+            let property = format!("{owner}.passphrase");
+            return Err(self.key_property_error(label, &property, "is invalid", &passphrase));
         }
         let bytes = self.text_or_bytes(&data, &encoding, label)?;
-        let key = if der {
+        if !der {
+            return self.known_key(read_pem_bytes(&bytes, wanted), wanted, label);
+        }
+        let named = text(&kind).unwrap_or_default();
+        let needs_private = wanted.needs_private();
+        let key = if DerShape::of(&bytes).fits(named, needs_private) {
             read_der(&bytes)
         } else {
-            read_pem_bytes(&bytes, wanted)
+            Err(Unread::Malformed)
         };
-        self.known_key(key, wanted, ieee_p1363, label)
+        if matches!(key, Err(Unread::Malformed)) {
+            return Err(self.der_key_error(label, &bytes, named, needs_private));
+        }
+        self.known_key(key, wanted, label)
     }
 
     fn known_key(
         &mut self,
         key: Result<KeyMaterial, Unread>,
         wanted: KeyUse,
-        ieee_p1363: bool,
         label: &Label,
     ) -> ResultOf<KeyArgument> {
         let key = key.and_then(|key| {
@@ -1099,8 +1737,12 @@ impl InterpreterCore {
         });
         match key {
             Ok(key) => {
-                // At most two multiplications on the curve.
-                self.charge_crypto_work(Self::crypto_byte_work(96))?;
+                // Checking its numbers takes about as long as one use of it.
+                self.charge_crypto_work(key_work(
+                    key.algorithm,
+                    &key.private_key,
+                    &key.public_key,
+                ))?;
                 Ok(KeyArgument {
                     algorithm: key.algorithm,
                     private_key: if wanted.needs_private() {
@@ -1110,10 +1752,14 @@ impl InterpreterCore {
                     },
                     public_key: key.public_key,
                     label: self.json_parse_context_label()?,
-                    ieee_p1363,
+                    ieee_p1363: false,
+                    scheme: crypto_rsa::Scheme::default(),
                 })
             }
-            Err(unread) => Err(self.unread_key_error(label, unread)),
+            Err(unread) => {
+                self.charge_unread_key(unread)?;
+                Err(self.unread_key_error(label, unread))
+            }
         }
     }
 
@@ -1158,6 +1804,7 @@ impl InterpreterCore {
             public_key,
             label: key_label.join(&self.json_parse_context_label()?),
             ieee_p1363: false,
+            scheme: crypto_rsa::Scheme::default(),
         }))
     }
 
@@ -1179,7 +1826,7 @@ impl InterpreterCore {
             _ => return Err(invalid(self, "Invalid JWK format".to_string())),
         };
         if kind == "RSA" {
-            return Err(self.unread_key_error(label, Unread::Unsupported));
+            return self.read_rsa_jwk(module, jwk, wanted, label);
         }
         if !matches!(kind.as_str(), "EC" | "OKP") {
             let kind = Self::crypto_diagnostic_fragment(&kind);
@@ -1192,9 +1839,9 @@ impl InterpreterCore {
         let curve = member(self, "crv")?;
         let algorithm = match (kind.as_str(), text(&curve)) {
             ("EC", Some("P-256")) => CryptoKeyPairAlgorithm::EcP256,
+            ("EC", Some("P-384")) => CryptoKeyPairAlgorithm::EcP384,
             ("OKP", Some("Ed25519")) => CryptoKeyPairAlgorithm::Ed25519,
-            ("EC", Some("P-384" | "P-521" | "secp256k1"))
-            | ("OKP", Some("Ed448" | "X25519" | "X448")) => {
+            ("EC", Some("P-521" | "secp256k1")) | ("OKP", Some("Ed448" | "X25519" | "X448")) => {
                 return Err(self.unread_key_error(label, Unread::Unsupported));
             }
             ("EC", _) if matches!(curve, Value::Str(_)) => {
@@ -1207,13 +1854,15 @@ impl InterpreterCore {
             }
             _ => return Err(invalid(self, malformed)),
         };
-        let (mut public_key, coordinates): (Vec<u8>, &[&str]) = match algorithm {
-            CryptoKeyPairAlgorithm::EcP256 => (vec![4], &["x", "y"]),
-            CryptoKeyPairAlgorithm::Ed25519 => (Vec::new(), &["x"]),
+        let size = secret_bytes(algorithm);
+        let (mut public_key, coordinates): (Vec<u8>, &[&str]) = if kind == "EC" {
+            (vec![4], &["x", "y"])
+        } else {
+            (Vec::new(), &["x"])
         };
         for name in coordinates {
             match jwk_bytes(&member(self, name)?) {
-                Some(bytes) if bytes.len() == 32 => public_key.extend_from_slice(&bytes),
+                Some(bytes) if bytes.len() == size => public_key.extend_from_slice(&bytes),
                 _ => return Err(invalid(self, malformed)),
             }
         }
@@ -1226,16 +1875,72 @@ impl InterpreterCore {
             }
             Value::Undefined => None,
             secret => match jwk_bytes(&secret) {
-                Some(bytes) if bytes.len() == 32 => Some(bytes),
+                Some(bytes) if bytes.len() == size => Some(bytes),
                 _ => return Err(invalid(self, malformed)),
             },
         };
-        key_material(
+        let key = key_material(
             algorithm,
             secret.as_deref().map(Vec::as_slice),
             Some(&public_key),
-        )
-        .map_err(|_| invalid(self, malformed))
+        );
+        if let Err(unread) = &key {
+            self.charge_unread_key(*unread)?;
+        }
+        key.map_err(|_| invalid(self, malformed))
+    }
+
+    fn read_rsa_jwk(
+        &mut self,
+        module: Option<&Ir3Module>,
+        jwk: ObjectId,
+        wanted: KeyUse,
+        label: &Label,
+    ) -> ResultOf<KeyMaterial> {
+        let needs_private = wanted.needs_private();
+        let named_in_errors = self.config.node_builtins.major() < 24;
+        let mut numbers = Vec::with_capacity(8);
+        for name in ["n", "e", "d", "p", "q", "dp", "dq", "qi"] {
+            let optional = name == "d" && !needs_private;
+            if optional && named_in_errors {
+                break;
+            }
+            let value = self.crypto_key_generation_option(module, Some(jwk), name)?;
+            if optional && matches!(value, Value::Undefined) {
+                break;
+            }
+            if named_in_errors && !matches!(value, Value::Str(_)) {
+                let subject = format!("\"key.{name}\" property");
+                return Err(self.key_type_error(label, &subject, "of type string", &value));
+            }
+            let Some(number) = jwk_bytes(&value) else {
+                let message = if name == "d" && matches!(value, Value::Undefined) {
+                    "JWK does not contain private key material"
+                } else {
+                    "Invalid JWK RSA key"
+                };
+                return Err(self.key_error(label, "TypeError", "ERR_CRYPTO_INVALID_JWK", message));
+            };
+            numbers.push(number);
+        }
+        // The last three follow from the others.
+        let key = match numbers.as_slice() {
+            [n, e, d, p, q, ..] if needs_private => crypto_rsa::private_material([n, e, d, p, q]),
+            [n, e, ..] => crypto_rsa::public_material(n, e),
+            _ => Err(Unread::Malformed),
+        };
+        if let Err(unread) = &key {
+            self.charge_unread_key(*unread)?;
+        }
+        key.map_err(|unread| match unread {
+            Unread::Malformed | Unread::Mismatched { .. } => self.key_error(
+                label,
+                "TypeError",
+                "ERR_CRYPTO_INVALID_JWK",
+                "Invalid JWK RSA key",
+            ),
+            unread => self.unread_key_error(label, unread),
+        })
     }
 
     /// A getter or method of a key object.
@@ -1316,18 +2021,39 @@ impl InterpreterCore {
                 | CryptoObjectState::PrivateKey { algorithm, .. },
             ) => Ok(Value::str(match algorithm {
                 CryptoKeyPairAlgorithm::Ed25519 => "ed25519",
-                CryptoKeyPairAlgorithm::EcP256 => "ec",
+                CryptoKeyPairAlgorithm::EcP256 | CryptoKeyPairAlgorithm::EcP384 => "ec",
+                CryptoKeyPairAlgorithm::Rsa => "rsa",
             })),
             (
                 "asymmetricKeyDetails",
-                CryptoObjectState::PublicKey { algorithm, .. }
-                | CryptoObjectState::PrivateKey { algorithm, .. },
+                CryptoObjectState::PublicKey {
+                    algorithm,
+                    public_key,
+                    ..
+                }
+                | CryptoObjectState::PrivateKey {
+                    algorithm,
+                    public_key,
+                    ..
+                },
             ) => {
-                let details: &[_] = match algorithm {
-                    CryptoKeyPairAlgorithm::Ed25519 => &[],
-                    CryptoKeyPairAlgorithm::EcP256 => &[("namedCurve", Value::str("prime256v1"))],
+                let details = if let Some(curve) = curve(*algorithm) {
+                    vec![("namedCurve", Value::str(curve.names[0]))]
+                } else if *algorithm == CryptoKeyPairAlgorithm::Rsa {
+                    let (bits, exponent) = crypto_rsa::details(public_key).map_err(|_| {
+                        InterpreterError::InternalError {
+                            details: "a stored RSA key was refused".to_string(),
+                        }
+                    })?;
+                    let bits = i64::try_from(bits).unwrap_or(i64::MAX);
+                    vec![
+                        ("modulusLength", Value::Int(bits)),
+                        ("publicExponent", Value::BigInt(exponent.to_string().into())),
+                    ]
+                } else {
+                    Vec::new()
                 };
-                Ok(Value::Object(self.alloc_object_with_properties(details)?))
+                Ok(Value::Object(self.alloc_object_with_properties(&details)?))
             }
             ("equals", _) => {
                 let other = self.key_arg(args, 0)?;
@@ -1370,19 +2096,21 @@ impl InterpreterCore {
         use CryptoObjectState::{PrivateKey, PublicKey, SecretKey};
         let (ours, theirs): (&[u8], &[u8]) = match (ours, theirs) {
             (SecretKey { material: a, .. }, SecretKey { material: b, .. }) => (a, b),
+            // Two private keys with one public key are the same key, also if
+            // the primes of an RSA key stand in another order.
             (
                 PrivateKey {
                     algorithm: kind,
-                    private_key: a,
+                    public_key: a,
                     ..
                 },
                 PrivateKey {
                     algorithm,
-                    private_key: b,
+                    public_key: b,
                     ..
                 },
-            ) if kind == algorithm => (a, b),
-            (
+            )
+            | (
                 PublicKey {
                     algorithm: kind,
                     public_key: a,
@@ -1475,22 +2203,7 @@ impl InterpreterCore {
                     "The selected key encoding jwk does not support encryption.",
                 ));
             }
-            let private_key = private_key.map(|key| ("d", Some(key.as_slice()), ""));
-            let mut members: Vec<(&str, Option<&[u8]>, &str)> = match algorithm {
-                CryptoKeyPairAlgorithm::EcP256 => vec![
-                    ("kty", None, "EC"),
-                    ("x", Some(&public_key[1..33]), ""),
-                    ("y", Some(&public_key[33..]), ""),
-                    ("crv", None, "P-256"),
-                ],
-                CryptoKeyPairAlgorithm::Ed25519 => vec![
-                    ("kty", None, "OKP"),
-                    ("crv", None, "Ed25519"),
-                    ("x", Some(public_key), ""),
-                ],
-            };
-            members.extend(private_key);
-            return self.export_jwk(label, &members);
+            return self.write_key(label, algorithm, private_key, public_key, KeyForm::Jwk);
         }
         let pem = match text(&format) {
             Some("pem") => true,
@@ -1505,17 +2218,12 @@ impl InterpreterCore {
             }
         };
         let kind = read(self, "type")?;
-        let sec1 = match (text(&kind), private_key) {
+        let older = match (text(&kind), private_key) {
             (Some("spki"), None) | (Some("pkcs8"), Some(_)) => false,
-            (Some("sec1"), Some(_)) if algorithm == CryptoKeyPairAlgorithm::EcP256 => true,
+            (Some("sec1"), Some(_)) if curve(algorithm).is_some() => true,
+            (Some("pkcs1"), _) if algorithm == CryptoKeyPairAlgorithm::Rsa => true,
             (Some(kind @ "pkcs1"), _) | (Some(kind @ "sec1"), Some(_)) => {
-                let only = if kind == "pkcs1" { "RSA" } else { "EC" };
-                return Err(self.key_error(
-                    label,
-                    "Error",
-                    "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
-                    format!("The selected key encoding {kind} can only be used for {only} keys."),
-                ));
+                return Err(self.key_form_error(label, kind));
             }
             _ => {
                 return Err(self.key_property_error(label, "options.type", "is invalid", &kind));
@@ -1537,15 +2245,119 @@ impl InterpreterCore {
         if !matches!(passphrase, Value::Undefined) {
             return Err(self.key_property_error(label, "options.cipher", "is invalid", &cipher));
         }
+        let form = KeyForm::Der { pem, older };
+        self.write_key(label, algorithm, private_key, public_key, form)
+    }
+
+    fn key_form_error(&mut self, label: &Label, form: &str) -> InterpreterError {
+        let only = if form == "pkcs1" { "RSA" } else { "EC" };
+        self.key_error(
+            label,
+            "Error",
+            "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
+            format!("The selected key encoding {form} can only be used for {only} keys."),
+        )
+    }
+
+    /// The option `publicKeyEncoding` of a new key pair.
+    pub(super) fn public_key_encoding(
+        &mut self,
+        module: Option<&Ir3Module>,
+        encoding: &Value,
+        is_rsa: bool,
+        label: &Label,
+    ) -> ResultOf<Option<KeyForm>> {
+        const OWNER: &str = "options.publicKeyEncoding";
+        let id = match encoding {
+            Value::Undefined | Value::Null => return Ok(None),
+            Value::Object(id) if !self.generic_is_array(*id)? => Some(*id),
+            Value::Object(_) => {
+                let subject = "\"options\" argument";
+                return Err(self.key_type_error(label, subject, "of type object", encoding));
+            }
+            _ => return Err(self.key_property_error(label, OWNER, "is invalid", encoding)),
+        };
+        let format = self.crypto_key_generation_option(module, id, "format")?;
+        let pem = match text(&format) {
+            Some("jwk") => return Ok(Some(KeyForm::Jwk)),
+            Some("pem") => true,
+            Some("der") => false,
+            _ => {
+                let property = format!("{OWNER}.format");
+                return Err(self.key_property_error(label, &property, "is invalid", &format));
+            }
+        };
+        let kind = self.crypto_key_generation_option(module, id, "type")?;
+        let older = match text(&kind) {
+            Some("spki") => false,
+            Some("pkcs1") if is_rsa => true,
+            Some("pkcs1") => return Err(self.key_form_error(label, "pkcs1")),
+            _ => {
+                let property = format!("{OWNER}.type");
+                return Err(self.key_property_error(label, &property, "is invalid", &kind));
+            }
+        };
+        Ok(Some(KeyForm::Der { pem, older }))
+    }
+
+    pub(super) fn write_key(
+        &mut self,
+        label: &Label,
+        algorithm: CryptoKeyPairAlgorithm,
+        private_key: Option<&Zeroizing<Vec<u8>>>,
+        public_key: &[u8],
+        form: KeyForm,
+    ) -> ResultOf<Value> {
+        let KeyForm::Der { pem, older } = form else {
+            let broken = |_| InterpreterError::InternalError {
+                details: "a stored RSA key was refused".to_string(),
+            };
+            let mut members: Vec<(&str, Option<&[u8]>, &str)> = Vec::new();
+            if let Some(curve) = curve(algorithm) {
+                let (x, y) = public_key[1..].split_at(curve.size);
+                members.extend([
+                    ("kty", None, "EC"),
+                    ("x", Some(x), ""),
+                    ("y", Some(y), ""),
+                    ("crv", None, curve.names[1]),
+                ]);
+            } else if algorithm == CryptoKeyPairAlgorithm::Rsa {
+                members.push(("kty", None, "RSA"));
+                let names = ["n", "e", "d", "p", "q", "dp", "dq", "qi"];
+                let numbers = match private_key {
+                    Some(key) => crypto_rsa::private_numbers(key).map_err(broken)?.to_vec(),
+                    None => crypto_rsa::public_numbers(public_key)
+                        .map_err(broken)?
+                        .to_vec(),
+                };
+                members.extend(
+                    names
+                        .into_iter()
+                        .zip(numbers)
+                        .map(|(name, number)| (name, Some(number), "")),
+                );
+                return self.export_jwk(label, &members);
+            } else {
+                members.extend([
+                    ("kty", None, "OKP"),
+                    ("crv", None, "Ed25519"),
+                    ("x", Some(public_key), ""),
+                ]);
+            }
+            members.extend(private_key.map(|key| ("d", Some(key.as_slice()), "")));
+            return self.export_jwk(label, &members);
+        };
+        let is_rsa = algorithm == CryptoKeyPairAlgorithm::Rsa;
         let (name, der) = match private_key {
             Some(private_key) => (
-                if sec1 {
-                    "EC PRIVATE KEY"
-                } else {
-                    "PRIVATE KEY"
+                match (older, is_rsa) {
+                    (false, _) => "PRIVATE KEY",
+                    (true, false) => "EC PRIVATE KEY",
+                    (true, true) => "RSA PRIVATE KEY",
                 },
-                write_private(algorithm, sec1, private_key, public_key),
+                write_private(algorithm, older, private_key, public_key),
             ),
+            None if older => ("RSA PUBLIC KEY", Zeroizing::new(public_key.to_vec())),
             None => ("PUBLIC KEY", write_spki(algorithm, public_key)),
         };
         if !pem {
@@ -1710,7 +2522,7 @@ impl InterpreterCore {
         }
         let length = length as usize;
         if length == 0 {
-            return Err(self.throw_js_error("Error", "HKDF derivation failed".to_string()));
+            return self.crypto_derives_nothing("HKDF", callback, &label);
         }
         // One HMAC over the salt and key, then one for each block of output.
         let blocks = u64::try_from(length.div_ceil(hash.output_len())).unwrap_or(u64::MAX);
@@ -1773,13 +2585,12 @@ mod tests {
         let block = |label: &str, body: &str| {
             format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
         };
-        for label in ["RSA PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] {
+        for label in ["DSA PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] {
             assert_eq!(unread(&block(label, "AAAA"), true), Unread::Unsupported);
         }
-        assert_eq!(
-            unread(&block("CERTIFICATE", "AAAA"), false),
-            Unread::Unsupported
-        );
+        for label in ["RSA PRIVATE KEY", "CERTIFICATE"] {
+            assert_eq!(unread(&block(label, "AAAA"), false), Unread::Malformed);
+        }
         assert_eq!(
             unread(&block("PUBLIC KEY", "AAAA"), true),
             Unread::Malformed
@@ -1791,16 +2602,78 @@ mod tests {
         }
     }
 
+    /// Which label may stand around which structure, as in Node 22, 24 and 26.
+    #[test]
+    fn a_pem_label_fits_its_structure() {
+        use CryptoKeyPairAlgorithm::{EcP256, Ed25519};
+        let rsa = crypto_rsa::generate(512, 65_537, &[7; 32]).expect("a new key");
+        let curve = |algorithm| key_material(algorithm, Some(&[7; 32]), None).expect("a key");
+        let (ec, ed) = (curve(EcP256), curve(Ed25519));
+        let private = |key: &KeyMaterial, older| {
+            write_private(key.algorithm, older, &key.private_key, &key.public_key).to_vec()
+        };
+        let public = |key: &KeyMaterial| write_spki(key.algorithm, &key.public_key).to_vec();
+        const P: &str = "PRIVATE KEY";
+        const E: &str = "EC PRIVATE KEY";
+        const R: &str = "RSA PRIVATE KEY";
+        for (name, der, labels) in [
+            ("RSA, PKCS#8", private(&rsa, false), &[P, R] as &[&str]),
+            ("RSA, PKCS#1", private(&rsa, true), &[R]),
+            ("EC, PKCS#8", private(&ec, false), &[P, E]),
+            ("EC, SEC 1", private(&ec, true), &[E]),
+            ("Ed25519, PKCS#8", private(&ed, false), &[P]),
+            ("RSA, SPKI", public(&rsa), &["PUBLIC KEY"]),
+            (
+                "RSA, public PKCS#1",
+                rsa.public_key.clone(),
+                &["RSA PUBLIC KEY"],
+            ),
+            ("EC, SPKI", public(&ec), &["PUBLIC KEY"]),
+            ("Ed25519, SPKI", public(&ed), &["PUBLIC KEY"]),
+        ] {
+            for label in [P, E, R, "PUBLIC KEY", "RSA PUBLIC KEY"] {
+                let read = read_pem(&write_pem(label, &der), false);
+                assert_eq!(read.is_ok(), labels.contains(&label), "{name} as {label}");
+            }
+        }
+    }
+
+    /// A point that belongs to another number is found out by a multiplication,
+    /// which counts.
+    #[test]
+    fn a_private_number_with_another_point_costs_its_check() {
+        let [key, other] = [7, 8].map(|byte| {
+            key_material(CryptoKeyPairAlgorithm::EcP384, Some(&[byte; 48]), None).expect("a key")
+        });
+        let read = key_material(
+            key.algorithm,
+            Some(&key.private_key),
+            Some(&other.public_key),
+        );
+        assert_eq!(read.err(), Some(Unread::Mismatched { work: 1024 }));
+    }
+
     /// Lengths that point outside the input, at any place, are refused.
     #[test]
     fn a_shortened_or_changed_der_key_is_refused_without_a_panic() {
-        let scalar = [7u8; 32];
-        let key = key_material(CryptoKeyPairAlgorithm::EcP256, Some(&scalar), None)
-            .unwrap_or_else(|_| panic!("a valid scalar"));
-        for sec1 in [false, true] {
-            let der = write_private(key.algorithm, sec1, &key.private_key, &key.public_key);
-            let read = read_der(&der).unwrap_or_else(|_| panic!("the key was just written"));
-            assert_eq!(read.private_key.as_slice(), scalar);
+        let made = |algorithm| {
+            let secret = vec![7; secret_bytes(algorithm)];
+            key_material(algorithm, Some(&secret), None).expect("a valid number")
+        };
+        let [p256, p384] = [
+            CryptoKeyPairAlgorithm::EcP256,
+            CryptoKeyPairAlgorithm::EcP384,
+        ];
+        for (key, older) in [
+            (made(p256), false),
+            (made(p256), true),
+            (made(p384), false),
+            (made(p384), true),
+        ] {
+            let der = write_private(key.algorithm, older, &key.private_key, &key.public_key);
+            let read = read_der(&der).expect("the key was just written");
+            assert!(read.algorithm == key.algorithm);
+            assert_eq!(read.private_key, key.private_key);
             assert_eq!(read.public_key, key.public_key);
             for length in 0..der.len() {
                 assert!(read_der(&der[..length]).is_err(), "{length} bytes");

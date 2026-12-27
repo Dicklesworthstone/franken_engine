@@ -1,6 +1,6 @@
-//! Bounded Node Sign/Verify contexts over authenticated P-256 key objects.
-//! Message chunks live only in the accounted, zeroizing crypto side table.
-//! Finalization uses the same SHA-256/RFC6979 primitives as one-shot signing.
+//! Bounded Node Sign/Verify contexts over authenticated key objects, for
+//! `RSA-SHA256`. Message chunks live only in the accounted, zeroizing crypto
+//! side table. Finalization uses the same primitives as one-shot signing.
 
 use super::*;
 
@@ -89,12 +89,11 @@ impl InterpreterCore {
         let label = invocation_label
             .join(key_label)
             .join(retained.lifecycle_label());
-        if key_algorithm != CryptoKeyPairAlgorithm::EcP256 {
+        if key_algorithm == CryptoKeyPairAlgorithm::Ed25519 {
             return Err(self.crypto_throw_node_error_with_temporary_budget(
                 "Error",
                 "ERR_CRYPTO_UNSUPPORTED_OPERATION",
-                "Unsupported crypto operation: streaming signatures require a P-256 key"
-                    .to_string(),
+                "Unsupported crypto operation".to_string(),
                 &label,
                 already_owned_temporary_bytes.saturating_add(Self::estimate_label_bytes(&label)),
             ));
@@ -192,19 +191,17 @@ impl InterpreterCore {
             .saturating_add(Self::estimate_label_bytes(&label));
         self.check_temporary_memory_budget(
             caller_scratch
-                .saturating_add(160)
+                .saturating_add(key.scratch_bytes())
                 .saturating_add(CRYPTO_STATE_BASE_BYTES)
                 .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
                 .saturating_add(Self::estimate_label_bytes(&label))
-                .saturating_add(Self::crypto_output_publication_peak_bytes(72, &label, true)),
+                .saturating_add(Self::crypto_output_publication_peak_bytes(
+                    key.signature_bytes(),
+                    &label,
+                    true,
+                )),
         )?;
-        self.charge_crypto_work(Self::crypto_byte_work(input.len().saturating_add(144)))?;
-        let scalar = <&[u8; 32]>::try_from(key.private_key.as_slice()).map_err(|_| {
-            InterpreterError::InternalError {
-                details: "P-256 signing scalar must be exactly 32 bytes".to_string(),
-            }
-        })?;
-        let signature = Zeroizing::new(key.written(Self::p256_sign_detached_der(scalar, input)));
+        let signature = self.crypto_sign_with(&key, Some(CryptoHashAlgorithm::Sha256), input)?;
         let next = CryptoObjectState::SignatureFinalized {
             direction: CryptoSignatureDirection::Sign,
             lifecycle_label: label.clone(),
@@ -220,6 +217,8 @@ impl InterpreterCore {
             self.crypto_objects.insert(object_id, next);
             // Node consumes Sign before converting its output encoding, even
             // when that conversion throws ERR_UNKNOWN_ENCODING.
+            let signature =
+                signature.map_err(|refusal| self.signature_error(refusal, true, &label))?;
             self.crypto_output_value_with_temporary_budget(
                 &signature,
                 output_encoding,
@@ -316,18 +315,14 @@ impl InterpreterCore {
                 .saturating_add(CRYPTO_STATE_BASE_BYTES)
                 .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
                 .saturating_add(Self::estimate_label_bytes(&label).saturating_mul(3))
-                .saturating_add(160),
+                .saturating_add(key.scratch_bytes()),
         )?;
         let signature =
             Zeroizing::new(self.crypto_input_bytes(&signature_value, encoding.as_ref())?);
-        self.charge_crypto_work(Self::crypto_byte_work(
-            input
-                .len()
-                .saturating_add(signature.len())
-                .saturating_add(144),
-        ))?;
         // A malformed signature consumes the context like a wrong one.
-        let verified = key.verifies(input, &signature)?;
+        let digest = Some(CryptoHashAlgorithm::Sha256);
+        let verdict = self.crypto_verify_with(&key, digest, input, &signature)?;
+        let verified = self.crypto_context_verdict(verdict, &label)?;
         let next = CryptoObjectState::SignatureFinalized {
             direction: CryptoSignatureDirection::Verify,
             lifecycle_label: label.clone(),

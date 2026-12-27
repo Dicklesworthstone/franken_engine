@@ -35,6 +35,9 @@ use frankenengine_extension_host::host_io::{
     HostIoResponse, InMemoryHostIoTranscript,
 };
 
+#[path = "support/as_node.rs"]
+mod as_node;
+
 fn eval_console(source: &str) -> String {
     let mut engine = HybridRouter::default();
     let outcome = engine
@@ -1626,11 +1629,17 @@ fn ed25519_generation_is_deterministic_under_identical_entropy_bd_53l89() {
 
 #[test]
 fn generate_key_pair_sync_rejects_unknown_algorithms_and_invalid_options_bd_53l89() {
-    let unknown = eval_crypto_error("require('crypto').generateKeyPairSync('rsa');");
-    assert!(
-        unknown.contains("Unknown key pair algorithm"),
-        "unknown curve must raise the typed argument error, got {unknown:?}"
-    );
+    for (kind, expected) in [
+        (
+            "nope",
+            "The argument 'type' must be a supported key type. Received 'nope'",
+        ),
+        ("rsa-pss", "Key pairs of the type rsa-pss are not supported"),
+    ] {
+        let unknown =
+            eval_crypto_error(&format!("require('crypto').generateKeyPairSync('{kind}');"));
+        assert!(unknown.contains(expected), "{kind}: {unknown:?}");
+    }
 
     // Node 22 takes `null` apart; the fixtures `error_stacks/crypto_codes` have
     // what each release says.
@@ -1725,8 +1734,36 @@ fn invalid_key_options_and_throwing_getters_do_not_consume_entropy_bd_53l89() {
         ),
         ("crypto.generateKeyPairSync('ec', {})", "namedCurve"),
         (
-            "crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' })",
-            "P-256 named curve",
+            "crypto.generateKeyPairSync('ec', { namedCurve: 'P-521' })",
+            "Only the named curves P-256 and P-384 are supported",
+        ),
+        (
+            "crypto.generateKeyPairSync('ec', { namedCurve: 'nope' })",
+            "Invalid EC curve name",
+        ),
+        (
+            "crypto.generateKeyPairSync('rsa')",
+            "The \"options\" argument must be of type object. Received undefined",
+        ),
+        (
+            "crypto.generateKeyPairSync('ec')",
+            "The \"options\" argument must be of type object. Received undefined",
+        ),
+        (
+            "crypto.generateKeyPairSync('rsa', {})",
+            "options.modulusLength",
+        ),
+        (
+            "crypto.generateKeyPairSync('rsa', { modulusLength: 256 })",
+            "key size too small",
+        ),
+        (
+            "crypto.generateKeyPairSync('rsa', { modulusLength: 16385 })",
+            "RSA keys of more than 16384 bits are not supported",
+        ),
+        (
+            "crypto.generateKeyPairSync('rsa', { modulusLength: 1024, publicExponent: 4 })",
+            "pub exponent out of range",
         ),
         (
             "crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1', paramEncoding: 'explicit' })",
@@ -1916,14 +1953,10 @@ fn streaming_p256_sign_verify_chains_and_replay_bd_53l89() {
 #[test]
 fn streaming_p256_lifecycle_and_key_errors_bd_53l89() {
     for (body, expected) in [
-        // 4b74e0914 kept SignActive's Node-compliant digest parsing: unknown
-        // digests fail at createSign(), while valid non-SHA-256 digests like
-        // sha512 are rejected when signing with a P-256 key (matching
-        // `createSign_p256_non_sha256_digest_secret`).
         ("crypto.createSign('not-a-digest');", "Invalid digest"),
         (
-            "crypto.createSign('sha512').update('abc').sign(pair.privateKey);",
-            "Expected a SHA-256 digest",
+            "crypto.createSign('sha512').update('abc').sign({ key: pair.privateKey, dsaEncoding: 'x' });",
+            "The property 'options.dsaEncoding' is invalid. Received 'x'",
         ),
         (
             "crypto.createSign('sha256').update('abc').sign(pair.publicKey);",
@@ -2078,7 +2111,7 @@ fn ed25519_sign_rejects_non_null_algorithm_and_foreign_keys_bd_53l89() {
         "const pair = require('crypto').generateKeyPairSync('ed25519'); require('crypto').sign('sha256', Buffer.from('x'), pair.privateKey);",
     );
     assert!(
-        algorithm_error.contains("null algorithm for Ed25519 sign"),
+        algorithm_error.contains("error:1C80007A:Provider routines::invalid digest"),
         "non-null Ed25519 algorithm must be refused, got {algorithm_error:?}"
     );
 
@@ -2407,7 +2440,8 @@ KeyObject.prototype.equals.call({}, ec)
     );
 }
 
-/// bd-8m6rw. PEM, DER, JWK and plain bytes, in and out, and what is refused.
+/// bd-8m6rw. PEM, DER, JWK and plain bytes, in and out, and what is refused. The
+/// texts with `options.` are those of Node 22, whose names `crypto` has here.
 #[test]
 fn keys_are_read_and_written_as_in_node() {
     answers_like_node(
@@ -2457,13 +2491,13 @@ createPrivateKey(openPem)
 createPublicKey('k')
     Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
 createPrivateKey({ key: der, format: 'der' })
-    TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received undefined
+    TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
 createPublicKey({ key: der, format: 'der', type: 'x' })
-    TypeError ERR_INVALID_ARG_VALUE The property 'key.type' is invalid. Received 'x'
+    TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'x'
 createPublicKey({ key: pem, format: 'x' })
-    TypeError ERR_INVALID_ARG_VALUE The property 'key.format' is invalid. Received 'x'
+    TypeError ERR_INVALID_ARG_VALUE The property 'options.format' is invalid. Received 'x'
 createPrivateKey({ key: pem, passphrase: 5 })
-    TypeError ERR_INVALID_ARG_VALUE The property 'key.passphrase' is invalid. Received 5
+    TypeError ERR_INVALID_ARG_VALUE The property 'options.passphrase' is invalid. Received 5
 createPublicKey(null)
     TypeError undefined Cannot destructure property 'key' of 'key' as it is null.
 createPublicKey({ key: 'k', format: 'jwk' })
@@ -2614,7 +2648,7 @@ crypto.hkdfSync('sha256', 'key', 'salt', 'info', 255 * 32 + 1)
 crypto.hkdfSync('sha256', 'key', 'salt', Buffer.alloc(1025), 10)
     RangeError ERR_OUT_OF_RANGE The value of "info" is out of range. It must be must not contain more than 1024 bytes. Received 1025
 crypto.hkdfSync('sha256', 'key', 'salt', 'info', 0)
-    Error undefined HKDF derivation failed
+    Error undefined Deriving bits failed
 crypto.hkdf('sha256', 'key', 'salt', 'info', 10)
     TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined
 crypto.scrypt('key', 'salt', 10)
@@ -2689,6 +2723,199 @@ fn the_private_part_of_a_generated_key_is_not_exported() {
         vec![vec![0x42; 32]],
     )
     .unwrap_or_else(|(error, _)| panic!("{error:?}"));
+}
+
+/// bd-s5f2l and bd-zfyw9. RSA and P-384 keys in every form that Node reads and
+/// writes, their signatures (byte for byte where Node's do not change from one
+/// call to the next), the options, the errors and the callbacks.
+#[test]
+fn rsa_and_p384_keys_work_as_in_node() {
+    use as_node::Different;
+    const DIFFERENT: &[Different] = &[
+        Different {
+            program: "rsa",
+            releases: &[],
+            rows: &["PSS sha1: 128"],
+            why: "the rsa crate has no PSS with SHA-1; the engine refuses it by name",
+        },
+        Different {
+            program: "rsa",
+            releases: &["node22"],
+            rows: &["P-384 jwk with another d: private"],
+            why: "the engine never takes a private number that does not fit the point",
+        },
+        Different {
+            program: "derive",
+            releases: &["node22", "node24"],
+            rows: &[
+                "gcm tag 4 declared undefined =>",
+                "gcm tag 8 declared undefined =>",
+                "gcm tag 12 declared undefined =>",
+                "gcm tag 13 declared undefined =>",
+                "gcm tag 14 declared undefined =>",
+                "gcm tag 15 declared undefined =>",
+                "gcm wrong short tag !! Error",
+            ],
+            why: "a shortened tag that nobody declared is easier to forge; Node 26 \
+                  refuses it, and the engine does so for all releases",
+        },
+    ];
+    as_node::matches_node("crypto", "rsa", DIFFERENT);
+    as_node::matches_node("crypto", "derive", DIFFERENT);
+}
+
+/// bd-s5f2l. An RSA key made here signs, a run that made one can be replayed,
+/// and its private part stays inside like that of every other new key.
+#[test]
+fn a_new_rsa_key_signs_and_replays() {
+    let source = r#"
+        const crypto = require('crypto');
+        const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
+        const { modulusLength, publicExponent } = publicKey.asymmetricKeyDetails;
+        if (modulusLength !== 1024 || publicExponent !== 65537n) throw new Error('another key');
+        const text = Buffer.from('text');
+        const signatures = [];
+        for (const padding of [1, 6]) {
+            const made = crypto.sign('sha256', text, { key: privateKey, padding });
+            signatures.push(made.toString('hex'));
+            if (!crypto.verify('sha256', text, { key: publicKey, padding }, made)) throw new Error('not signed');
+        }
+        const other = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' });
+        if (!crypto.verify('sha384', text, other.publicKey, crypto.sign('sha384', text, other.privateKey))) {
+            throw new Error('not signed with P-384');
+        }
+        let refused = '';
+        try { privateKey.export({ type: 'pkcs1', format: 'pem' }); } catch (error) { refused = error.message; }
+        if (!refused.includes('cannot be exported')) throw new Error('exported');
+        signatures.join(' ');
+    "#;
+    let provider = Arc::new(ScriptedRandomHostIo::bytes([
+        vec![0x31; 32],
+        vec![0x32; 48],
+    ]));
+    let recorder = Arc::new(InMemoryHostIoTranscript::recording());
+    let recorded = execute_crypto(source, provider.clone(), recorder);
+    assert_eq!(provider.calls.load(Ordering::Acquire), 2);
+    // Two signatures of 128 bytes each.
+    assert_eq!(recorded.execution_value.len(), 513);
+
+    let never = Arc::new(ScriptedRandomHostIo::never());
+    let replay = Arc::new(InMemoryHostIoTranscript::replaying(
+        recorded.host_effect_transcript.clone(),
+    ));
+    let replayed = execute_crypto(source, never.clone(), replay);
+    assert_eq!(never.calls.load(Ordering::Acquire), 0);
+    assert_eq!(replayed.execution_value, recorded.execution_value);
+}
+
+/// bd-zfyw9. `publicKeyEncoding` gives the public part of a new pair as text,
+/// bytes or a JWK, which verify what the private part signs.
+#[test]
+fn a_new_key_pair_gives_out_its_public_part() {
+    let source = r#"
+        const crypto = require('crypto');
+        const text = Buffer.from('text');
+        const forms = [
+            [{ type: 'spki', format: 'pem' }, (key) => key.startsWith('-----BEGIN PUBLIC KEY-----'), {}],
+            [{ type: 'spki', format: 'der' }, (key) => Buffer.isBuffer(key), { format: 'der', type: 'spki' }],
+            [{ format: 'jwk' }, (key) => key.kty === 'EC' && key.d === undefined, { format: 'jwk' }],
+        ];
+        for (const [publicKeyEncoding, fits, how] of forms) {
+            const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256', publicKeyEncoding });
+            if (!fits(pair.publicKey)) throw new Error('another form');
+            const made = crypto.sign('sha256', text, pair.privateKey);
+            if (!crypto.verify('sha256', text, { key: pair.publicKey, ...how }, made)) throw new Error('another key');
+        }
+        const { publicKey } = crypto.generateKeyPairSync('rsa', {
+            modulusLength: 1024, publicKeyEncoding: { type: 'pkcs1', format: 'pem' },
+        });
+        if (!publicKey.startsWith('-----BEGIN RSA PUBLIC KEY-----')) throw new Error('another form');
+    "#;
+    let provider = Arc::new(ScriptedRandomHostIo::bytes(
+        (0x41..0x45).map(|byte| vec![byte; 32]),
+    ));
+    let recorder = Arc::new(InMemoryHostIoTranscript::recording());
+    execute_crypto(source, provider.clone(), recorder);
+    assert_eq!(provider.calls.load(Ordering::Acquire), 4);
+
+    // It is made of secret random data, like the pair itself.
+    for read in ["pair.publicKey", "[...Object.values(pair)][0]"] {
+        let source = format!(
+            "const pair = require('crypto').generateKeyPairSync('ec', {{ namedCurve: 'P-256', \
+             publicKeyEncoding: {{ type: 'spki', format: 'pem' }} }}); console.log({read});"
+        );
+        let (error, printed) = run_commonjs(&source, vec![vec![0x41; 32]]).expect_err(read);
+        assert!(
+            matches!(
+                error.primary_error(),
+                OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                    if capability.ends_with(":confidentiality")
+            ),
+            "{read}: {error:?}"
+        );
+        assert_eq!(printed, 0, "{read}");
+    }
+}
+
+/// What a signature or a verdict was made of labels it, and so does what chose
+/// the key, the digest or an option.
+#[test]
+fn rsa_signatures_keep_the_labels_of_what_they_come_from() {
+    const MAKE: &str = r#"
+const crypto = require('crypto');
+const key = crypto.createPrivateKey(`-----BEGIN PRIVATE KEY-----
+MIIBVAIBADANBgkqhkiG9w0BAQEFAASCAT4wggE6AgEAAkEA++Yj8zMJUOzjKi9l
+JIWoASefovpDDlwPkIWxRqi17XIhkZ1Dhr6rF2Euv+ktTVXiPRWA+R3h0AM0db/d
+MGUJCQIBAwJBAKfuwqIiBjXzQhwfmMMDxVYaamym117oCmBZINnFzp5Kw8nYytXp
+SrmO98YI4yqa5gZqloK2OGFbREGIqOnD8WMCIQD+6OoRQyqVKEBp4VQ+8HXSPrOo
+8xaZzJ7mPAxSveT6/wIhAPz57gICtiXYylE1h5mc97b0wfZB9fNxW2fXZo0T2iP3
+AiEAqfCcC4IcY3Aq8UDi1KBOjCnNG0y5u92/RCgINylDUf8CIQCopp6sAc7D5dw2
+I6+7vfp5+IFO1qP3oOeaj5mzYpFtTwIgCBG/IbynrB7O/klwXy8aAk6BC4aKhU8o
+95cd9eh2G6E=
+-----END PRIVATE KEY-----
+`);
+const open = crypto.createPublicKey(key);
+const drawn = crypto.randomBytes(32);
+const bit = drawn[0] & 1;
+const made = crypto.sign('sha256', 'text', key);
+"#;
+    let draw = || vec![vec![0x11; 32]];
+    let printed = run_commonjs(
+        &format!("{MAKE} console.log(made.length, crypto.verify('sha256', 'text', open, made));"),
+        draw(),
+    )
+    .unwrap_or_else(|(error, _)| panic!("{error:?}"));
+    assert_eq!(printed, "64 true");
+    for shown in [
+        "crypto.sign('sha256', drawn, key).toString('hex')",
+        "crypto.createSign('sha256').update(drawn).sign(key, 'hex')",
+        "crypto.sign(['sha256', 'sha1'][bit], 'text', key).toString('hex')",
+        "crypto.sign('sha256', 'text', { key, padding: [6, 1][bit] }).toString('hex')",
+        "crypto.sign('sha256', 'text', { key, padding: 6, saltLength: [1, 2][bit] }).toString('hex')",
+        "crypto.createSign('sha256').update('text').sign({ key, padding: [6, 1][bit] }, 'hex')",
+        "crypto.verify('sha256', drawn, open, made)",
+        "crypto.createVerify('sha256').update(drawn).verify(open, made)",
+        "crypto.verify(['sha256', 'sha1'][bit], 'text', open, made)",
+        "crypto.verify('sha256', 'text', { key: open, padding: [6, 1][bit] }, made)",
+        "crypto.createVerify('sha256').update('text').verify({ key: open, padding: [6, 1][bit] }, made)",
+        "crypto.verify('sha256', 'text', open, [Buffer.alloc(64), made][bit])",
+        "(() => { try { crypto.sign('sha256', 'text', { key, padding: [1, 7][bit] }); } catch { return 1; } })()",
+        // An option that only the prototype has.
+        "(() => { try { crypto.generateKeyPairSync('ed25519', { __proto__: { privateKeyEncoding: [undefined, {}][bit] } }); } catch { return 1; } return 0; })()",
+        "(() => { try { crypto.generateKeyPairSync('ec', { namedCurve: 'P-256', __proto__: { paramEncoding: ['named', 'other'][bit] } }); } catch { return 1; } return 0; })()",
+    ] {
+        let (error, printed) =
+            run_commonjs(&format!("{MAKE} console.log({shown});"), draw()).expect_err(shown);
+        assert!(
+            matches!(
+                error.primary_error(),
+                OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                    if capability.ends_with(":confidentiality")
+            ),
+            "{shown}: {error:?}"
+        );
+        assert_eq!(printed, 0, "{shown}");
+    }
 }
 
 /// A key keeps the label of what it was made of; which kind it is stays public.
@@ -3230,30 +3457,29 @@ fn asymmetric_crypto_error_paths_preserve_ifc_exception_labels_bd_53l89() {
              out;",
         ),
         (
-            "createSign_p256_non_sha256_digest_secret",
+            "createSign_rsa_padding_secret",
             vec![vec![0x42; 32]],
-            "TypeError:ERR_CRYPTO_INVALID_DIGEST",
+            "Error:ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE",
             Label::Secret,
             "const crypto = require('crypto'); \
-             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+             const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 512 }); \
              const s = crypto.createSign('sha512'); \
              s.update('public-msg'); \
              let out = ''; \
-             try { s.sign(ec.privateKey); } catch (e) { out = e.name + ':' + e.code; } \
+             try { s.sign({ key: rsa.privateKey, padding: 7 }); } catch (e) { out = e.name + ':' + e.code; } \
              out;",
         ),
         (
-            "createVerify_p256_non_sha256_digest_secret",
+            "createVerify_rsa_padding_secret",
             vec![vec![0x42; 32]],
-            "TypeError:ERR_CRYPTO_INVALID_DIGEST",
+            "false",
             Label::Secret,
             "const crypto = require('crypto'); \
-             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
-             const sig = crypto.sign('sha256', Buffer.from('msg'), ec.privateKey); \
-             const v = crypto.createVerify('sha512'); \
+             const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 512 }); \
+             const v = crypto.createVerify('sha256'); \
              v.update('msg'); \
              let out = ''; \
-             try { v.verify(ec.publicKey, sig); } catch (e) { out = e.name + ':' + e.code; } \
+             try { out = String(v.verify({ key: rsa.publicKey, padding: 7 }, Buffer.alloc(64))); } catch (e) { out = e.name + ':' + e.code; } \
              out;",
         ),
         (
@@ -3286,31 +3512,31 @@ fn asymmetric_crypto_error_paths_preserve_ifc_exception_labels_bd_53l89() {
              out;",
         ),
         (
-            "sync_sign_p256_non_sha256_digest_secret",
+            "sync_sign_rsa_salt_secret",
             vec![vec![0x42; 32]],
-            "TypeError:ERR_CRYPTO_INVALID_DIGEST",
+            "Error:ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE",
             Label::Secret,
             "const crypto = require('crypto'); \
-             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+             const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 512 }); \
              let out = ''; \
-             try { crypto.sign('sha512', Buffer.from('public'), ec.privateKey); } catch (e) { out = e.name + ':' + e.code; } \
+             try { crypto.sign('sha256', Buffer.from('public'), { key: rsa.privateKey, padding: 6, saltLength: 1000 }); } catch (e) { out = e.name + ':' + e.code; } \
              out;",
         ),
         (
-            "sync_verify_p256_non_sha256_digest_secret",
+            "sync_verify_rsa_padding_secret",
             vec![vec![0x42; 32]],
-            "TypeError:ERR_CRYPTO_INVALID_DIGEST",
+            "Error:ERR_OSSL_INVALID_PADDING_MODE",
             Label::Secret,
             "const crypto = require('crypto'); \
-             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+             const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 512 }); \
              let out = ''; \
-             try { crypto.verify('sha512', Buffer.from('public'), ec.publicKey, Buffer.from([1])); } catch (e) { out = e.name + ':' + e.code; } \
+             try { crypto.verify('sha512', Buffer.from('public'), { key: rsa.publicKey, padding: 3 }, Buffer.from([1])); } catch (e) { out = e.name + ':' + e.code; } \
              out;",
         ),
         (
             "sync_sign_ed25519_non_null_digest_secret",
             vec![vec![0x42; 32]],
-            "TypeError:ERR_INVALID_ARG_VALUE",
+            "Error:ERR_OSSL_INVALID_DIGEST",
             Label::Secret,
             "const crypto = require('crypto'); \
              const ed = crypto.generateKeyPairSync('ed25519'); \

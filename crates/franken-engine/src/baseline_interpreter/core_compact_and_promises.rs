@@ -1176,6 +1176,138 @@ impl InterpreterCore {
         Ok(true)
     }
 
+    /// Called only after a taken compact comparison/branch pair. A complete
+    /// trip may keep the same PC frame and register labels. Prove that for
+    /// every write, including the condition, before batching any values.
+    pub(super) fn advance_labeled_loop(
+        &mut self,
+        program: &CompactTier1Program,
+        backedge: usize,
+        guard: &mut Option<CheckpointGuard>,
+    ) {
+        use super::compact_fast_paths::FastOpcode as Op;
+
+        let body = self.ip;
+        let Some(ops) = program.fast_ops_slice().get(body..=backedge) else {
+            return;
+        };
+        let width = ops.len();
+        if !(3..=11).contains(&width)
+            || !self.pending_lazy_seeds.is_empty()
+            || !self.mapped_argument_bindings.is_empty()
+            || self.active_generated_function_artifact.is_some()
+            || self.profiling_data.is_some()
+            || self.state_capture_tick.is_some()
+            || self.gc_safe_point_due()
+            || !self.fast_quantum_gc_params().0
+            || self
+                .hook
+                .as_ref()
+                .is_some_and(|hook| hook.instruction_hooks_enabled())
+            || self.memory_request_exceeds_budget(
+                self.estimated_memory_bytes,
+                self.config.max_total_memory_bytes,
+            )
+        {
+            return;
+        }
+        let Some(frame) = self.pc_label_stack.last() else {
+            return;
+        };
+        let context = &frame.label;
+        if frame.call_depth != self.call_stack.len()
+            || frame.reconvergence_ip != backedge + 1
+            || matches!(context, Label::Public | Label::Custom { .. })
+            || self.active_execution_context_label() != Some(context)
+            || self.run_label() < context
+        {
+            return;
+        }
+
+        // Leave the threshold trip to the scalar branch and stop strictly
+        // before any checkpoint. A cancelled step must not write its result.
+        let previous = self.jit_loop_iteration_counts.get(backedge);
+        let room = self.compact_prefix_room(4096 * width, guard.is_some()) / width;
+        let before_promotion = self
+            .jit_hot_threshold
+            .wrapping_sub(previous)
+            .wrapping_sub(1);
+        let limit = (room as u64).min(before_promotion);
+        if limit < 8 {
+            return;
+        }
+        let base = self.register_base;
+        let len = self.register_width.min(self.config.max_registers as usize);
+        let input = |reg: u16| {
+            usize::from(reg) < len
+                && self
+                    .register_labels
+                    .get(base + usize::from(reg))
+                    .is_some_and(|label| Self::static_register_label(label) && label <= context)
+        };
+        // Each result joins the context with operands at or below it. The
+        // result label is therefore exactly the existing destination label,
+        // including when a later instruction reads an overwritten temporary.
+        // The integer kernel checks the update, test, exact backedge, types,
+        // aliases and range before it commits any register.
+        for op in ops.iter().take(width - 1) {
+            if usize::from(op.dst) >= len
+                || self.register_labels.get(base + usize::from(op.dst)) != Some(context)
+                || !input(op.lhs)
+                || !match op.opcode {
+                    Op::Inc | Op::Dec => true,
+                    Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Mod
+                    | Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::Shl
+                    | Op::Shr
+                    | Op::Ushr
+                    | Op::Lt
+                    | Op::Lte
+                    | Op::Gt
+                    | Op::Gte => input(op.rhs),
+                    _ => false,
+                }
+            {
+                return;
+            }
+        }
+        let Some(window) = self.registers.value.get_mut(base..base.saturating_add(len)) else {
+            return;
+        };
+        let Some(batch) = super::integer_loop::attempt(
+            window,
+            ops,
+            super::integer_loop::Entry { body, header: body },
+            limit,
+            u64::MAX,
+            self.config.checkpoint_density,
+            || false,
+        ) else {
+            return;
+        };
+        let steps = batch.iterations * width as u64;
+        self.charge_compact_steps(steps, guard);
+        // As in the scalar labeled path, only the branch counts as a
+        // specialization. All other steps write a static register.
+        self.tier_i_specialized_instructions_executed = self
+            .tier_i_specialized_instructions_executed
+            .saturating_add(batch.iterations);
+        self.last_post_run_epoch = None;
+        self.seed_epoch = self.seed_epoch.wrapping_add(steps - batch.iterations);
+        self.note_registers_written_to(base + batch.dirty_end);
+        self.jit_loop_iteration_counts
+            .add_count(backedge, batch.iterations - u64::from(batch.exited));
+        if batch.exited {
+            // Normal dispatch pops the frame at the join.
+            self.ip = backedge + 1;
+        }
+    }
+
     #[inline]
     fn finish_compact_branch(&mut self, branch: CompactTier1Instruction, taken: bool) {
         self.record_tier_i_specialization();

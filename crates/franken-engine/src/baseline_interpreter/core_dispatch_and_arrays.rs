@@ -5827,7 +5827,28 @@ impl InterpreterCore {
         module: &Ir3Module,
         materialize_guest_errors: bool,
     ) -> Result<(), InterpreterError> {
-        let result = self.run_loop(module);
+        // A loop inside an unused export should cost nothing at import time.
+        // Only arm a verified synchronous graph (or a linked leaf without
+        // top-level await). Resumptions never enter through this boundary.
+        let result = if self.imported_loop_candidate_for(module).is_some()
+            && self
+                .module_state
+                .modules
+                .get(&module.header.source_label)
+                .is_some_and(|record| {
+                    matches!(record.status, ModuleRuntimeStatus::Evaluating)
+                        && record.linkage_complete
+                        && !record.linkage_opaque
+                        && match record.require_async {
+                            Some(asynchronous) => !asynchronous,
+                            None => record.static_dependencies.is_empty(),
+                        }
+                }) {
+            self.run_loop_labeled_with_trampoline(module, DispatchMode::Initializing, &[])
+                .map(|completion| completion.value)
+        } else {
+            self.run_loop(module)
+        };
         let result = if materialize_guest_errors {
             self.materialize_module_guest_exception(result)
         } else {
@@ -13817,14 +13838,26 @@ impl InterpreterCore {
         // Keep the lazy CFG digest across builtin, iterator and exception
         // handoffs. A nested run loop gets its own immutable module borrow.
         let flow = core_streams_and_ifc::DispatchControlFlow::new(module);
+        let initializer_plan = std::cell::OnceCell::new();
+        let mut mode = dispatch_mode;
         loop {
-            let result = match self.run_loop_dispatch(
-                &flow,
-                dispatch_mode,
-                trampoline,
-                &mut checkpoint_guard,
-            ) {
+            let outcome = self.run_loop_dispatch(&flow, mode, trampoline, &mut checkpoint_guard);
+            let result = match outcome {
                 Ok(DispatchOutcome::Complete(completion)) => Ok(Some(completion)),
+                Ok(DispatchOutcome::InitializerBackedge) => {
+                    // Recheck the live owner and observers after any intervening
+                    // calls. A miss stays on Tier R for the rest of this run.
+                    // Keep the same checkpoint guard, CFG and activation.
+                    let candidate = self.imported_loop_candidate_for(module);
+                    mode = if candidate.is_some_and(|plan| plan.verified_on_demand(module)) {
+                        DispatchMode::OnDemand
+                    } else {
+                        let plan = initializer_plan
+                            .get_or_init(|| candidate.and_then(|plan| plan.for_owner(module)));
+                        DispatchMode::Tables(plan.as_deref())
+                    };
+                    continue;
+                }
                 Ok(DispatchOutcome::BuiltinCall {
                     builtin,
                     callee,
@@ -13992,13 +14025,17 @@ impl InterpreterCore {
         count: usize,
         guard: &mut Option<CheckpointGuard>,
     ) {
-        let steps = count as u64;
+        self.charge_compact_steps(count as u64, guard);
+        self.ip += count;
+    }
+
+    #[inline]
+    pub(super) fn charge_compact_steps(&mut self, steps: u64, guard: &mut Option<CheckpointGuard>) {
         self.instructions_executed += steps;
         self.tier_i_instructions_executed = self.tier_i_instructions_executed.saturating_add(steps);
         if let Some(guard) = guard {
             guard.advance_steps(steps);
         }
-        self.ip += count;
     }
 
     /// Execute an ordered prefix of a compact block. Static Public assignments
@@ -14157,7 +14194,7 @@ impl InterpreterCore {
         let module = flow.module();
         let compact_tier1 = match mode {
             DispatchMode::Tables(plan) => plan,
-            DispatchMode::OnDemand => None,
+            DispatchMode::Initializing | DispatchMode::OnDemand => None,
         };
         'dispatch: loop {
             // Collector safe point (bd-9vouw.57): every live value is in
@@ -14382,6 +14419,13 @@ impl InterpreterCore {
                         && let Some((&branch, rest)) = tail.split_first()
                         && self.try_compact_labeled_branch(flow, cell, branch, checkpoint_guard)?
                     {
+                        if self.ip < ip_before {
+                            // The executed branch has already joined its label
+                            // into the run and established the loop's PC frame.
+                            self.advance_labeled_loop(program, ip_before + 1, checkpoint_guard);
+                            ran_any = true;
+                            break;
+                        }
                         pending = rest;
                         2
                     } else {
@@ -14417,6 +14461,7 @@ impl InterpreterCore {
                     DispatchMode::Tables(plan) => {
                         plan.and_then(|program| program.instruction_at(self.ip))
                     }
+                    DispatchMode::Initializing => None,
                     // This is the live, verified owner. Never decode the
                     // synthetic call trampoline or hoist an unproven block.
                     DispatchMode::OnDemand => module
@@ -14589,54 +14634,35 @@ impl InterpreterCore {
                     }
                     self.ip += 1;
                 }
-                Ir3Instruction::Jump { target } => {
-                    let target_ip = target as usize;
-
-                    // JIT: Record loop iteration if this is a backedge (backward jump)
-                    if target_ip < self.ip {
-                        if self.jit_record_loop_iteration(self.ip) {
-                            let iteration_count = self.jit_get_loop_iteration_count(self.ip);
-                            self.emit_tier_promotion_event(0, iteration_count); // 0 = loop context, not function-specific
+                Ir3Instruction::Jump { target }
+                | Ir3Instruction::JumpIf { target, .. }
+                | Ir3Instruction::JumpIfNot { target, .. }
+                | Ir3Instruction::JumpIfNullish { target, .. } => {
+                    let taken = match *instruction {
+                        Ir3Instruction::JumpIf { cond, .. }
+                        | Ir3Instruction::JumpIfNot { cond, .. } => {
+                            self.push_branch_pc_label_if_tainted(flow, cond)?;
+                            self.read_reg(cond)?.is_truthy()
+                                ^ matches!(instruction, Ir3Instruction::JumpIfNot { .. })
                         }
-                    }
-
-                    self.ip = target_ip;
-                }
-                Ir3Instruction::JumpIf { cond, target }
-                | Ir3Instruction::JumpIfNot { cond, target } => {
-                    let invert = matches!(instruction, Ir3Instruction::JumpIfNot { .. });
-                    self.push_branch_pc_label_if_tainted(flow, cond)?;
-                    let val = self.read_reg(cond)?;
-                    if val.is_truthy() ^ invert {
+                        Ir3Instruction::JumpIfNullish { cond, .. } => {
+                            self.push_branch_pc_label_if_tainted(flow, cond)?;
+                            self.read_reg(cond)?.is_nullish()
+                        }
+                        _ => true,
+                    };
+                    if taken {
                         let target_ip = target as usize;
-
-                        // JIT: Record loop iteration if this is a backedge (backward jump)
                         if target_ip < self.ip {
                             if self.jit_record_loop_iteration(self.ip) {
                                 let iteration_count = self.jit_get_loop_iteration_count(self.ip);
-                                self.emit_tier_promotion_event(0, iteration_count); // 0 = loop context, not function-specific
+                                self.emit_tier_promotion_event(0, iteration_count);
+                            }
+                            if matches!(mode, DispatchMode::Initializing) {
+                                self.ip = target_ip;
+                                return Ok(DispatchOutcome::InitializerBackedge);
                             }
                         }
-
-                        self.ip = target_ip;
-                    } else {
-                        self.ip += 1;
-                    }
-                }
-                Ir3Instruction::JumpIfNullish { cond, target } => {
-                    self.push_branch_pc_label_if_tainted(flow, cond)?;
-                    let val = self.read_reg(cond)?;
-                    if val.is_nullish() {
-                        let target_ip = target as usize;
-
-                        // JIT: Record loop iteration if this is a backedge (backward jump)
-                        if target_ip < self.ip {
-                            if self.jit_record_loop_iteration(self.ip) {
-                                let iteration_count = self.jit_get_loop_iteration_count(self.ip);
-                                self.emit_tier_promotion_event(0, iteration_count); // 0 = loop context, not function-specific
-                            }
-                        }
-
                         self.ip = target_ip;
                     } else {
                         self.ip += 1;

@@ -14494,6 +14494,8 @@ impl ModuleState {
 #[derive(Clone, Copy)]
 enum DispatchMode<'a> {
     Tables(Option<&'a CompactTier1Program>),
+    /// Tier R until a synchronous module initializer actually takes a backedge.
+    Initializing,
     OnDemand,
 }
 
@@ -15000,6 +15002,8 @@ struct LabeledReturn {
 /// flow, not a guest value or a serialized IR completion.
 enum DispatchOutcome {
     Complete(LabeledReturn),
+    /// The branch has been charged and its target is the next instruction.
+    InitializerBackedge,
     BuiltinCall {
         builtin: BuiltinFunction,
         callee: u32,

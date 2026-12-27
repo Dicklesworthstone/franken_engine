@@ -1375,7 +1375,9 @@ fn synchronous_imports_run_their_own_loop_plan_with_reference_effects_and_limits
         }
         return code;
     }"#;
-    for (commonjs, source, dependency, path, goal, syntax) in [
+    let initialize = "let total = 0;
+        for (let i = 0; i < 256; ++i) total += i;";
+    for (commonjs, source, dependency, path, goal, syntax, output) in [
         (
             true,
             "const toolkit = require('./toolkit.cjs');
@@ -1385,6 +1387,7 @@ fn synchronous_imports_run_their_own_loop_plan_with_reference_effects_and_limits
             "/compact/toolkit.cjs",
             ParseGoal::Script,
             ModuleSyntax::CommonJs,
+            "1529005900 26",
         ),
         (
             false,
@@ -1394,6 +1397,27 @@ fn synchronous_imports_run_their_own_loop_plan_with_reference_effects_and_limits
             "/compact/toolkit.mjs",
             ParseGoal::Module,
             ModuleSyntax::EsModule,
+            "1529005900 26",
+        ),
+        (
+            true,
+            "const a = require('./toolkit.cjs'); const b = require('./toolkit.cjs');
+             console.log(a === b, a.total + 1);",
+            format!("{initialize} exports.total = total;"),
+            "/compact/toolkit.cjs",
+            ParseGoal::Script,
+            ModuleSyntax::CommonJs,
+            "true 32641",
+        ),
+        (
+            false,
+            "import * as a from './toolkit.mjs'; import * as b from './toolkit.mjs';
+             console.log(a === b, a.total + 1);",
+            format!("{initialize} export {{ total }};"),
+            "/compact/toolkit.mjs",
+            ParseGoal::Module,
+            ModuleSyntax::EsModule,
+            "true 32641",
         ),
     ] {
         let module = lower_entry(source, goal, commonjs);
@@ -1431,7 +1455,8 @@ fn synchronous_imports_run_their_own_loop_plan_with_reference_effects_and_limits
             let actual = run(&mut compact).expect("imported loop");
             assert_execution_semantics_equal(&actual, &expected);
             // Independent Node and Bun results, including the last rounding.
-            assert_eq!(actual.console_output[0].message, "1529005900 26");
+            assert_eq!(actual.console_output.len(), 1);
+            assert_eq!(actual.console_output[0].message, output);
             assert_eq!(expected.tier_i_instructions_executed, 0);
             assert!(actual.tier_i_instructions_executed > module.instructions.len() as u64);
             assert_eq!(
@@ -1493,6 +1518,159 @@ fn synchronous_imports_run_their_own_loop_plan_with_reference_effects_and_limits
                     .all(|candidate| candidate.program.get().is_none())
             );
             assert_scope_restored(&watched);
+        }
+    }
+}
+
+#[test]
+fn labeled_counted_loop_preserves_control_fuel_promotion_and_cancellation() {
+    use crate::checkpoint::CancellationToken;
+    use Ir3Instruction as I;
+
+    let module = test_module(vec![
+        I::Mul {
+            dst: 4,
+            lhs: 1,
+            rhs: 1,
+        },
+        I::Add {
+            dst: 0,
+            lhs: 0,
+            rhs: 4,
+        },
+        I::Inc { dst: 1, src: 1 },
+        I::Lt {
+            dst: 3,
+            lhs: 1,
+            rhs: 2,
+        },
+        I::JumpIf { cond: 3, target: 0 },
+        I::Return { value: 0 },
+    ]);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    // The branch depends on Internal data. An accumulator above the
+    // control label must keep its stronger label through every iteration.
+    for (budget, cancel_at, stronger) in (47..=62)
+        .map(|cut| (cut, None, false))
+        .chain((62..=68).map(|tick| (700, Some(tick), false)))
+        .chain([(700, None, true), (700, None, false)])
+    {
+        let fresh = || {
+            let mut core = quickjs_test_core();
+            core.prepare_execution(&module).unwrap();
+            core.config.instruction_budget = budget;
+            core.jit_set_hot_threshold(17);
+            if let Some(tick) = cancel_at {
+                let token = CancellationToken::new();
+                token.cancel();
+                core.config.cancellation_token = Some(token);
+                core.config.checkpoint_density = tick;
+            }
+            core.write_reg(0, Value::Int(0)).unwrap();
+            core.write_reg(1, Value::Int(0)).unwrap();
+            core.write_reg_with_label(2, Value::Int(128), Label::Internal)
+                .unwrap();
+            if stronger {
+                core.set_register_label(0, Label::Secret).unwrap();
+            }
+            core
+        };
+        let mut baseline = fresh();
+        let mut fast = fresh();
+        let expected = baseline.run_loop_labeled_with_compact_tier1(&module, None);
+        integer_loop::PUBLISHED_ITERATIONS.set(0);
+        let actual = fast.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+        let trips = integer_loop::PUBLISHED_ITERATIONS.get();
+        assert_eq!(actual, expected);
+        assert_eq!(fast.instructions_executed, baseline.instructions_executed);
+        assert_eq!(fast.ip, baseline.ip);
+        assert_eq!(fast.registers.value, baseline.registers.value);
+        assert_eq!(fast.register_labels, baseline.register_labels);
+        assert_eq!(fast.pc_label_stack, baseline.pc_label_stack);
+        assert_eq!(fast.run_label(), baseline.run_label());
+        assert_eq!(fast.run_label(), &Label::Internal);
+        assert_eq!(fast.seed_epoch, baseline.seed_epoch);
+        assert_eq!(fast.register_dirty_end, baseline.register_dirty_end);
+        assert_eq!(
+            fast.jit_get_loop_iteration_count(4),
+            baseline.jit_get_loop_iteration_count(4)
+        );
+        assert_eq!(fast.witness_events, baseline.witness_events);
+        if let Some(tick) = cancel_at {
+            assert_eq!(actual, Err(InterpreterError::Cancelled));
+            assert_eq!(fast.instructions_executed, tick);
+        } else if budget < 641 {
+            assert_eq!(
+                actual,
+                Err(InterpreterError::BudgetExhausted {
+                    executed: budget,
+                    budget
+                })
+            );
+        } else {
+            let result = actual.unwrap();
+            assert_eq!(result.value, Value::Int(690880));
+            assert_eq!(fast.jit_get_loop_iteration_count(4), 127);
+            assert!(fast.pc_label_stack.is_empty());
+            if stronger {
+                assert_eq!(result.label, Label::Secret);
+                assert_eq!(trips, 0);
+            } else {
+                assert_eq!(result.label, Label::Internal);
+                assert!(trips > 64);
+            }
+        }
+    }
+}
+
+#[test]
+fn cold_exports_and_top_level_await_never_activate_an_initializer_plan() {
+    use crate::module_resolver::{AllowAllPolicy, DeterministicModuleResolver, ModuleDefinition};
+
+    let source = "import { result } from './foreign.mjs'; console.log(result);";
+    let module = lower_entry(source, ParseGoal::Module, false);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    for dependency in [
+        "export function unused() { let n = 0; while (n < 64) n++; return n; }
+         export const result = 64;",
+        "let n = 0; while (n < 64) n++; export const result = await Promise.resolve(n);",
+    ] {
+        let mut resolver = DeterministicModuleResolver::new("/compact");
+        for (path, text) in [
+            ("/compact/entry.js", source),
+            ("/compact/foreign.mjs", dependency),
+        ] {
+            resolver
+                .register_workspace_module(
+                    path,
+                    ModuleDefinition::new(ModuleSyntax::EsModule, text),
+                )
+                .unwrap();
+        }
+        let installed = InstalledModuleResolver {
+            resolver: ExecutionModuleResolver::new(
+                "/compact/entry.js",
+                Arc::new(resolver),
+                Arc::new(AllowAllPolicy),
+            ),
+            entry_hash: ContentHash::compute(source.as_bytes()),
+            context: ResolutionContext::new("init", "init", "init"),
+        };
+        for config in [test_quickjs_config(), test_v8_config()] {
+            let mut reference = InterpreterCore::new(config.clone(), "cold-import");
+            let mut compact = InterpreterCore::new(config, "cold-import");
+            reference.module_resolver = Some(installed.clone());
+            compact.module_resolver = Some(installed.clone());
+            let expected = reference.execute(&module).unwrap();
+            let actual = compact
+                .execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
+                .unwrap();
+            assert_execution_semantics_equal(&actual, &expected);
+            assert_eq!(actual.console_output[0].message, "64");
+            assert_eq!(compact.module_state.imported_loops.len(), 1);
+            let candidate = &compact.module_state.imported_loops[0];
+            assert!(candidate.program.get().is_none());
+            assert_scope_restored(&compact);
         }
     }
 }

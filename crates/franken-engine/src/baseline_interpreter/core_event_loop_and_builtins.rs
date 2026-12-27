@@ -18417,10 +18417,12 @@ impl InterpreterCore {
         std::ptr::from_ref(module) as usize
     }
 
-    /// The caller has installed the foreign activation, including the
-    /// receiver, arguments and their labels. The ordinary compact dispatcher
-    /// still checks the live IFC state, hook policy and budgets at each site.
-    fn imported_loop_candidate_for(&self, module: &Ir3Module) -> Option<&RetainedCallbackPlan> {
+    /// The caller has installed the foreign activation or module initializer.
+    /// The compact dispatcher still checks live IFC state, hooks and budgets.
+    pub(super) fn imported_loop_candidate_for(
+        &self,
+        module: &Ir3Module,
+    ) -> Option<&RetainedCallbackPlan> {
         if self.module_state.imported_loops.is_empty()
             || self.top_level_compact_tier1.is_none()
             || self.profiling_data.is_some()
@@ -18442,8 +18444,8 @@ impl InterpreterCore {
 
     /// Only the entry and its verified retained copy can use the entry plan.
     /// A hot, engine-supplied library can instead use its own verified plan
-    /// while the entry has Tier I enabled. Imported loop plans are available
-    /// only at the synchronous call site above, never through this lookup.
+    /// while the entry has Tier I enabled. Synchronous imported calls and
+    /// initializers select their own loop plans outside this lookup.
     #[inline]
     pub(super) fn top_level_compact_tier1_for(
         &self,

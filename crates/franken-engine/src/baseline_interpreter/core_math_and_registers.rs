@@ -3063,8 +3063,12 @@ impl InterpreterCore {
         module: &Ir3Module,
         index: u32,
     ) -> bool {
-        if let DispatchMode::Tables(plan) = mode {
-            return plan.is_some_and(|program| program.scope_inert_leaf_function(index));
+        match mode {
+            DispatchMode::Tables(plan) => {
+                return plan.is_some_and(|program| program.scope_inert_leaf_function(index));
+            }
+            DispatchMode::Initializing => return false,
+            DispatchMode::OnDemand => {}
         }
         let Some(check) = self.retained_frame_check(module) else {
             return false;

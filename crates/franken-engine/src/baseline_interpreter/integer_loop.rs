@@ -727,7 +727,60 @@ struct Reduction {
     modulus: Option<i64>,
 }
 
+// Bound the extra proof work and stack space independent of register width.
+const MAX_REDUCTIONS: usize = 4;
+
 impl Reduction {
+    /// Walk backwards from each value carried to the next trip. A scratch
+    /// slot can have several definitions, and the same expression (such as
+    /// i*i) can feed several independent sums. Each slice must depend only
+    /// on its own incoming accumulator, the counter and invariant inputs.
+    #[inline(never)]
+    fn prove_group(
+        body: &[FastOp],
+        induction: Induction,
+        values: &[i64; WINDOW],
+        carried: u32,
+        count: u64,
+    ) -> Option<[Option<Self>; MAX_REDUCTIONS]> {
+        let mut proofs = [const { None }; MAX_REDUCTIONS];
+        if carried == 0 || body.len() > MAX_BODY {
+            return None;
+        }
+        let mut slice = [*body.first()?; MAX_BODY];
+        let mut covered = 0_u32;
+        let mut remaining = carried;
+        for proof in proofs.get_mut(..carried.count_ones() as usize)? {
+            let output = 1_u32 << remaining.trailing_zeros();
+            let mut needed = output;
+            let mut first = slice.len();
+            for (index, op) in body.iter().enumerate().rev() {
+                let dst = 1_u32 << slot(op.dst);
+                if needed & dst == 0 {
+                    continue;
+                }
+                needed = (needed & !dst) | (1 << slot(op.lhs)) | (1 << slot(op.rhs));
+                covered |= 1 << index;
+                first -= 1;
+                slice[first] = *op;
+            }
+            if needed & carried != output {
+                return None;
+            }
+            *proof = Some(Self::prove(
+                &slice[first..],
+                induction,
+                values,
+                output,
+                count,
+            )?);
+            remaining &= !output;
+        }
+        // Even a dead operation can overflow or produce -0. Do not
+        // skip it unless at least one proof bounded that operation.
+        (covered.count_ones() as usize == body.len()).then_some(proofs)
+    }
+
     // A body whose writes are all killed before their first read needs only
     // the final trip. Prove every intervening result stays an exact integer,
     // including temporaries which never reach the end of a trip.
@@ -1109,16 +1162,21 @@ pub(super) fn attempt(
     } else {
         None
     };
-    let reduction = if !numbers && count >= 64 && fold.is_none() {
-        Reduction::prove(body, induction, &values, inputs & writes, count)
+    let carried = inputs & writes;
+    let can_reduce = !numbers && count >= 64 && fold.is_none();
+    let reduction = if can_reduce && carried.is_power_of_two() {
+        Reduction::prove(body, induction, &values, carried, count)
     } else {
         None
     };
-    let independent = !numbers
-        && count >= 64
-        && inputs & writes == 0
-        && Reduction::independent(body, induction, &values, count);
-    let reconstruct = independent || reduction.is_some() || fold.is_some();
+    let group = if can_reduce && (2..=MAX_REDUCTIONS).contains(&(carried.count_ones() as usize)) {
+        Reduction::prove_group(body, induction, &values, carried, count)
+    } else {
+        None
+    };
+    let independent =
+        can_reduce && carried == 0 && Reduction::independent(body, induction, &values, count);
+    let reconstruct = independent || reduction.is_some() || group.is_some() || fold.is_some();
     while iterations < count {
         let stop = count.min(next.div_ceil(width));
         if stop <= iterations {
@@ -1171,6 +1229,12 @@ pub(super) fn attempt(
         if let Some(reduction) = &reduction {
             let acc = reduction.accumulator;
             values[acc] = reduction.after(values[acc], iterations - 1)?;
+        }
+        if let Some(proofs) = &group {
+            for proof in proofs.iter().flatten() {
+                let acc = proof.accumulator;
+                values[acc] = proof.after(values[acc], iterations - 1)?;
+            }
         }
         values[slot(induction.counter)] =
             induction.start + (iterations as i64 - 1) * induction.stride;
@@ -1891,6 +1955,110 @@ mod tests {
             assert_eq!(regs[0], Value::Int(expected));
             assert_eq!(regs[1], Value::Int(end));
         }
+    }
+
+    #[test]
+    fn integer_loop_interleaved_reductions_restore_every_slot_at_each_exit() {
+        // The two recurrences share i*i. The second sum overwrites the
+        // first sum's temporary after that value has been consumed.
+        let ops = [
+            instruction(Op::Mul, 5, 1, 1),
+            instruction(Op::Mul, 6, 4, 8),
+            instruction(Op::Add, 3, 0, 5),
+            instruction(Op::Add, 6, 6, 5),
+            instruction(Op::Mod, 0, 3, 7),
+            instruction(Op::Add, 3, 6, 1),
+            instruction(Op::Mod, 4, 3, 9),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        let initial = [7, 0, 256, 0, 11, 0, 0, 143, 17, 510];
+        let (mut a, mut b) = (7, 11);
+        for i in 0..256 {
+            let square = i * i;
+            let intermediate = b * 17 + square;
+            a = (a + square) % 143;
+            b = (intermediate + i) % 510;
+            let mut regs = initial.map(Value::Int);
+            let steps = (i + 1) as u64;
+            let tick = steps * ops.len() as u64 - 1;
+            let batch = attempt(&mut regs, &ops, BODY_FIRST, 4096, tick, 41, || true).unwrap();
+            assert_eq!(batch.iterations, steps);
+            assert_eq!(batch.reduced, steps - 1);
+            assert_eq!(batch.exited, i == 255);
+            let mut expected =
+                [a, i + 1, 256, 0, b, square, intermediate, 143, 17, 510].map(Value::Int);
+            expected[3] = Value::Bool(i != 255);
+            assert_eq!(regs, expected);
+        }
+    }
+
+    #[test]
+    fn integer_loop_descending_reductions_bound_the_group_and_wrap_slots() {
+        for width in 2..=5_u16 {
+            let mut regs = vec![Value::Int(1); 40];
+            regs[31] = Value::Int(128);
+            regs[32] = Value::Int(0);
+            let mut ops = Vec::new();
+            for reg in 33..33 + width {
+                ops.push(instruction(Op::Add, reg, reg, 31));
+            }
+            ops.extend([
+                instruction(Op::Dec, 31, 31, 0),
+                instruction(Op::Gt, 39, 31, 32),
+                instruction(Op::JumpIf, 0, 39, 0),
+            ]);
+            let batch = advance(&mut regs, &ops, 128).unwrap();
+            assert!(batch.exited);
+            assert_eq!(batch.reduced, if width <= 4 { 127 } else { 0 });
+            assert_eq!(regs[31], Value::Int(0));
+            assert_eq!(regs[39], Value::Bool(false));
+            for value in &regs[33..33 + usize::from(width)] {
+                assert_eq!(*value, Value::Int(1 + 128 * 129 / 2));
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_rejects_cross_iteration_dependencies_and_unproved_writes() {
+        let mut ops = [
+            instruction(Op::Add, 0, 0, 1),
+            instruction(Op::Add, 4, 4, 0),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        let initial = [3, 0, 128, 0, 7, MAX_SAFE_INTEGER, 2, 0];
+        for backwards in [false, true] {
+            if backwards {
+                ops.swap(0, 1);
+            }
+            let mut regs = initial.map(Value::Int);
+            let batch = advance(&mut regs, &ops, 128).unwrap();
+            assert_eq!(batch.reduced, 0);
+            let (mut a, mut b) = (3, 7);
+            for i in 0..128 {
+                b += if backwards { a } else { a + i };
+                a += i;
+            }
+            assert_eq!(regs[0], Value::Int(a));
+            assert_eq!(regs[4], Value::Int(b));
+        }
+        let mut body = vec![
+            instruction(Op::Mul, 7, 5, 6),
+            instruction(Op::Add, 0, 0, 1),
+            instruction(Op::Add, 4, 4, 1),
+        ];
+        body.extend_from_slice(&ops[2..]);
+        let mut regs = initial.map(Value::Int);
+        let before = regs.clone();
+        assert!(advance(&mut regs, &body, 128).is_none());
+        assert_eq!(regs, before);
+        regs[5] = Value::Int(3);
+        let batch = advance(&mut regs, &body, 128).unwrap();
+        assert_eq!(batch.reduced, 0);
+        assert_eq!(regs[7], Value::Int(6));
     }
 
     #[test]

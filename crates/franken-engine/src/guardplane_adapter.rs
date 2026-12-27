@@ -47,7 +47,8 @@ const SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS: i64 = 500_000;
 const TRIPWIRE_SAMPLE_INTERVAL: u64 = 1_024;
 const TRIPWIRE_NEUTRAL_SAMPLES_PER_KIND: u64 = 64;
 /// How many routine operations of one kind full instruction monitoring records
-/// one by one. It judges the later ones too, and counts them (bd-vn1bd).
+/// one by one. The later ones are counted, and judged only if the answer can
+/// be another one than before (bd-vn1bd).
 const RECORDED_ROUTINE_OPERATIONS_PER_KIND: u64 = 64;
 const TRUST_LEVEL_METADATA_KEYS: &[&str] = &[
     "capability_witness.trust_level",
@@ -545,6 +546,8 @@ impl GuardplaneOperation {
 
     fn suspicion_millionths(&self) -> i64 {
         match self {
+            // `property_accesses_are_routine` asks about `constructor` for all
+            // keys: no key may get a higher suspicion than that one.
             Self::PropertyAccess { key } => match key.as_str() {
                 // Ubiquitous in benign code (`Array.prototype.slice.call`,
                 // `x.constructor === Array`, `[].__proto__`); the escape that
@@ -702,9 +705,9 @@ pub struct GuardplaneTripwireStats {
     pub observations: u64,
 }
 
-/// Routine operations that full instruction monitoring judged but did not
+/// Routine operations that full instruction monitoring allowed but did not
 /// record one by one. Such an operation is a property access, call or
-/// allocation that is no evidence for or against the program and is allowed.
+/// allocation that is no evidence for or against the program.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardplaneUnrecordedOperations {
     pub property_accesses: u64,
@@ -717,6 +720,11 @@ pub struct GuardplaneUnrecordedOperations {
 struct RoutineOperations {
     recorded: GuardplaneUnrecordedOperations,
     unrecorded: GuardplaneUnrecordedOperations,
+    /// The latest judged operation was routine. An operation without evidence
+    /// changes nothing that a judgment reads, so until something else is
+    /// judged, another one gets the same answer. Judging each of them anyway
+    /// cost 9,000 instructions and 700 bytes of logs per property read.
+    answer_is_settled: bool,
 }
 
 impl GuardplaneUnrecordedOperations {
@@ -743,16 +751,43 @@ impl RoutineOperations {
         let Some(recorded) = self.recorded.counter(operation) else {
             return true;
         };
-        let engine_module = context.extension_id.starts_with('\0');
-        if !engine_module && *recorded < RECORDED_ROUTINE_OPERATIONS_PER_KIND {
+        if !is_engine_module(context) && *recorded < RECORDED_ROUTINE_OPERATIONS_PER_KIND {
             *recorded += 1;
             return true;
         }
+        self.count_unrecorded(operation);
+        false
+    }
+
+    fn count_unrecorded(&mut self, operation: &GuardplaneOperation) {
         if let Some(unrecorded) = self.unrecorded.counter(operation) {
             *unrecorded = unrecorded.saturating_add(1);
         }
-        false
     }
+
+    /// Whether this kind of operation has its place in the record, or gets
+    /// none.
+    fn has_recorded(&mut self, context: &HookContext, operation: &GuardplaneOperation) -> bool {
+        self.recorded.counter(operation).is_some_and(|recorded| {
+            *recorded >= RECORDED_ROUTINE_OPERATIONS_PER_KIND || is_engine_module(context)
+        })
+    }
+}
+
+impl GuardplaneAdapterState {
+    /// Whether all that is left to do with this operation, if it is routine,
+    /// is to allow and count it.
+    fn only_counts(&mut self, context: &HookContext, operation: &GuardplaneOperation) -> bool {
+        self.routine.answer_is_settled
+            && !self.guardrail_update_failed
+            && self.routine.has_recorded(context, operation)
+            && self.unified_guardrail_registry.blocked_actions().is_empty()
+    }
+}
+
+/// Whether one of the engine's own modules is running.
+fn is_engine_module(context: &HookContext) -> bool {
+    context.extension_id.starts_with('\0')
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -805,6 +840,9 @@ pub struct GuardplaneAdapter {
     tripwire_calls: AtomicU64,
     tripwire_allocations: AtomicU64,
     tripwire_observations: AtomicU64,
+    /// No property access is evidence for or against this program, whatever
+    /// its key: the program's context denies none of them.
+    property_accesses_are_routine: bool,
     state: Mutex<GuardplaneAdapterState>,
 }
 
@@ -922,7 +960,7 @@ impl GuardplaneAdapter {
         );
         unified_guardrail_registry.add(unified_guardrail);
 
-        Self {
+        let mut adapter = Self {
             context,
             epoch,
             hook_scope,
@@ -930,6 +968,7 @@ impl GuardplaneAdapter {
             tripwire_calls: AtomicU64::new(0),
             tripwire_allocations: AtomicU64::new(0),
             tripwire_observations: AtomicU64::new(0),
+            property_accesses_are_routine: false,
             state: Mutex::new(GuardplaneAdapterState {
                 updater,
                 selector,
@@ -945,7 +984,31 @@ impl GuardplaneAdapter {
                 last_unrecorded: None,
                 diagnostics: Vec::new(),
             }),
-        }
+        };
+        let most_suspicious = GuardplaneOperation::PropertyAccess {
+            key: "constructor".to_string(),
+        };
+        let routine = hook_scope == GuardplaneHookScope::InstructionsAndHostEffects
+            && adapter.is_no_evidence(
+                &adapter.lock_state("from_runtime_config").updater,
+                &most_suspicious,
+            );
+        adapter.property_accesses_are_routine = routine;
+        adapter
+    }
+
+    /// Whether judging this operation would leave the posterior, the
+    /// guardrails and the count of suspicious operations as they are.
+    fn is_no_evidence(
+        &self,
+        updater: &BayesianPosteriorUpdater,
+        operation: &GuardplaneOperation,
+    ) -> bool {
+        operation.suspicion_millionths() < SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS
+            && updater
+                .preview_likelihoods(&self.build_evidence(operation, 0))
+                .iter()
+                .all(|&likelihood| likelihood == MILLION)
     }
 
     pub fn instruction_hooks_enabled(&self) -> bool {
@@ -1036,7 +1099,7 @@ impl GuardplaneAdapter {
         }
     }
 
-    /// What full instruction monitoring judged without recording it.
+    /// What full instruction monitoring allowed without recording it.
     pub fn unrecorded_operations(&self) -> GuardplaneUnrecordedOperations {
         self.lock_state("unrecorded_operations").routine.unrecorded
     }
@@ -1094,6 +1157,14 @@ impl GuardplaneAdapter {
         let decision_started = std::time::Instant::now();
         let mut state = self.lock_state("evaluate_operation");
         state.operation_count = state.operation_count.saturating_add(1);
+        if state.only_counts(hook_context, &operation)
+            && (neutral_instruction || self.is_no_evidence(&state.updater, &operation))
+        {
+            state.routine.count_unrecorded(&operation);
+            return HookAction::Allow;
+        }
+        // Until this one is judged.
+        state.routine.answer_is_settled = false;
         let suspicious_index = if !neutral_instruction
             && operation.suspicion_millionths() >= SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS
         {
@@ -1184,6 +1255,7 @@ impl GuardplaneAdapter {
         let routine = operation_evidence_neutral
             && matches!(final_action, HookAction::Allow)
             && self.instruction_hooks_enabled();
+        state.routine.answer_is_settled = routine;
         let recorded = !routine || state.routine.admit(hook_context, &operation);
         if recorded {
             let signal_to_action_latency_ns =
@@ -1218,6 +1290,24 @@ impl GuardplaneAdapter {
         }
 
         final_action
+    }
+
+    /// Counts a property access if there is nothing else to do with it. Unlike
+    /// `evaluate_operation`, this needs no copy of the key.
+    fn count_routine_property_access(&self, context: &HookContext) -> bool {
+        // A Symbol has no text to copy, and all keys share one counter.
+        const ANY_KEY: GuardplaneOperation =
+            GuardplaneOperation::SymbolPropertyAccess { symbol_id: 0 };
+        if !self.property_accesses_are_routine {
+            return false;
+        }
+        let mut state = self.lock_state("count_routine_property_access");
+        let counts = state.only_counts(context, &ANY_KEY);
+        if counts {
+            state.operation_count = state.operation_count.saturating_add(1);
+            state.routine.count_unrecorded(&ANY_KEY);
+        }
+        counts
     }
 
     /// A prepared import is one observation, even though evaluation must
@@ -1289,6 +1379,8 @@ impl GuardplaneAdapter {
             });
             let log_likelihood_ratio_millionths = state.updater.log_likelihood_ratio();
             state.last_unrecorded = None;
+            // The next routine operation is the latest decision again.
+            state.routine.answer_is_settled = false;
             state.decisions.push(GuardplaneDecisionRecord {
                 hook_context: hook_context.clone(),
                 operation,
@@ -1566,7 +1658,7 @@ impl InterpreterHook for GuardplaneAdapter {
     ) -> Result<HookAction, HookPropertyKeyCompatibilityError> {
         // Effects-only monitoring must not impose a legacy string-key ABI on
         // guest property operations, including Symbols and lone surrogates.
-        if !self.instruction_hooks_enabled() {
+        if !self.instruction_hooks_enabled() || self.count_routine_property_access(ctx) {
             return Ok(HookAction::Allow);
         }
         match key {
@@ -1905,6 +1997,7 @@ mod tests {
     use super::*;
 
     use crate::baseline_interpreter::ObjectId;
+    use crate::object_model::SymbolId;
 
     fn test_hook_context(instruction_count: u64) -> HookContext {
         HookContext {
@@ -2034,7 +2127,7 @@ mod tests {
                 HookAction::Allow
             );
         }
-        // Every one was judged, and none moved the judgment.
+        // Every one was counted, and none moved the judgment.
         let after = admission_evidence(&adapter);
         assert_eq!(after.operations, before.operations + 3 * count);
         assert_eq!(after.posterior, before.posterior);
@@ -2090,6 +2183,194 @@ mod tests {
         assert_eq!(adapter.decision_records().last().unwrap().action, stopped);
         unrecorded.property_accesses = 40;
         assert_eq!(adapter.unrecorded_operations(), unrecorded);
+    }
+
+    #[test]
+    fn routine_operations_leave_no_trace_but_their_count_bd_vn1bd() {
+        let adapter = agent_sandbox_adapter();
+        assert!(adapter.property_accesses_are_routine);
+        let rounds = 10_000;
+        for index in 1..=rounds {
+            let context = test_hook_context(index);
+            let key = HookPropertyKey::Symbol(SymbolId(1));
+            let read = adapter.pre_property_access_typed(&context, &ObjectId(0), &key);
+            assert_eq!(read, Ok(HookAction::Allow));
+            let call = adapter.pre_call(&context, &named_call("add"), &[]);
+            assert_eq!(call, HookAction::Allow);
+            let array = adapter.pre_allocation(&context, AllocKind::Array, 3);
+            assert_eq!(array, HookAction::Allow);
+        }
+        let limit = RECORDED_ROUTINE_OPERATIONS_PER_KIND;
+        let unrecorded = adapter.unrecorded_operations();
+        assert_eq!(unrecorded.property_accesses, rounds - limit);
+        assert_eq!(unrecorded.calls, rounds - limit);
+        assert_eq!(unrecorded.allocations, rounds - limit);
+        let state = adapter.lock_state("test_logs");
+        assert_eq!(state.operation_count, 3 * rounds);
+        // One for the program's context and one for each recorded operation.
+        let logged = usize::try_from(1 + 3 * limit).unwrap();
+        assert_eq!(state.updater.evidence_hashes().len(), logged);
+    }
+
+    /// The answers, the records and the counts of two guards, of which one
+    /// judges every operation although its answer is settled.
+    fn assert_settled_answers_agree(new_adapter: fn() -> GuardplaneAdapter, steps: &[(u8, u64)]) {
+        let (guard, judge) = (new_adapter(), new_adapter());
+        let operate = |adapter: &GuardplaneAdapter,
+                       step: u64,
+                       kind: u8|
+         -> Result<HookAction, HookPropertyKeyCompatibilityError> {
+            let context = test_hook_context(step);
+            let engine_module = HookContext {
+                extension_id: "\0franken-engine/native-fs".to_string(),
+                ..context.clone()
+            };
+            let read = |key: &str| {
+                adapter.pre_property_access_typed(
+                    &context,
+                    &ObjectId(3),
+                    &HookPropertyKey::String(key.into()),
+                )
+            };
+            let anonymous = FunctionRef::Function {
+                function_index: 1,
+                name: None,
+            };
+            let arguments = |count: usize| vec![Value::Undefined; count];
+            Ok(match kind {
+                0 => read("length")?,
+                1 => read("constructor")?,
+                2 => read("_hidden")?,
+                3 => adapter.pre_property_access(&context, &ObjectId(3), &"process".to_string()),
+                4 => adapter.pre_property_access_typed(
+                    &context,
+                    &ObjectId(3),
+                    &HookPropertyKey::Symbol(SymbolId(14)),
+                )?,
+                5 => adapter.pre_call(&context, &named_call("add"), &arguments(2)),
+                // The last number of arguments that is no evidence.
+                6 => adapter.pre_call(&context, &anonymous, &arguments(12)),
+                7 => adapter.pre_allocation(&context, AllocKind::Closure, 0),
+                8 => adapter.pre_allocation(&context, AllocKind::Array, 399),
+                9 => adapter.pre_allocation(&engine_module, AllocKind::Closure, 0),
+                10 => adapter.pre_import(&context, "./own.js"),
+                11 => adapter.revalidate_import(&context, "./own.js"),
+                12 => adapter.pre_hostcall(&context, "fs_read", true),
+                // These say something about the program. An import does as well
+                // where nobody has granted `module_load`.
+                13 => adapter.pre_call(&context, &anonymous, &arguments(13)),
+                14 => adapter.pre_allocation(&context, AllocKind::Array, 401),
+                15 => pollute(adapter, &context),
+                16 => adapter.pre_hostcall(&context, "network_egress", false),
+                17 => adapter.pre_allocation(&engine_module, AllocKind::Array, 40_000),
+                18 => adapter.pre_call(&context, &compiling_call("eval"), &arguments(1)),
+                _ => adapter.pre_import(&context, "node:child_process"),
+            })
+        };
+        let mut step = 0;
+        for &(kind, times) in steps {
+            for _ in 0..times {
+                step += 1;
+                judge.lock_state("test_judge").routine.answer_is_settled = false;
+                let answer = operate(&guard, step, kind);
+                assert_eq!(
+                    answer,
+                    operate(&judge, step, kind),
+                    "step {step} of {steps:?}"
+                );
+                assert_eq!(guard.summary(), judge.summary(), "step {step} of {steps:?}");
+            }
+        }
+        assert_eq!(guard.decision_records(), judge.decision_records());
+        assert_eq!(guard.unrecorded_operations(), judge.unrecorded_operations());
+        assert_eq!(guard.diagnostic_records(), judge.diagnostic_records());
+        assert_eq!(
+            guard.signal_latency_records().len(),
+            judge.signal_latency_records().len()
+        );
+        let counts = |adapter: &GuardplaneAdapter| {
+            let state = adapter.lock_state("test_counts");
+            (
+                state.operation_count,
+                state.suspicious_operation_count,
+                state.updater.log_likelihood_ratio(),
+                state.updater.posterior().clone(),
+                state
+                    .unified_guardrail_registry
+                    .get("unified-ext:test")
+                    .expect("unified guardrail exists")
+                    .martingale_state()
+                    .log_m_millionths,
+            )
+        };
+        assert_eq!(counts(&guard), counts(&judge));
+    }
+
+    fn adapter_that_denies_properties() -> GuardplaneAdapter {
+        adapter_with_metadata(&[
+            ("guardplane.enable_instruction_hooks", "true"),
+            ("capability_witness.denied_capabilities", "object.property"),
+        ])
+    }
+
+    #[test]
+    fn no_key_is_more_suspicious_than_the_one_that_stands_for_all_bd_vn1bd() {
+        let suspicion = |key: &str| {
+            let key = key.to_string();
+            GuardplaneOperation::PropertyAccess { key }.suspicion_millionths()
+        };
+        let most = suspicion("constructor");
+        let named = ["prototype", "__proto__", "globalThis", "process", "require"];
+        for key in named.into_iter().chain(["module", "_hidden", "", "value"]) {
+            assert!(suspicion(key) <= most, "{key}");
+        }
+        let symbol = GuardplaneOperation::SymbolPropertyAccess { symbol_id: 1 };
+        assert!(symbol.suspicion_millionths() <= most);
+    }
+
+    #[test]
+    fn what_is_no_routine_is_judged_after_the_answer_is_settled_bd_vn1bd() {
+        let engine_module = HookContext {
+            extension_id: "\0franken-engine/native-fs".to_string(),
+            ..test_hook_context(1_000)
+        };
+        let telling: [fn(&GuardplaneAdapter, &HookContext) -> HookAction; 2] = [
+            |adapter, context| adapter.pre_allocation(context, AllocKind::Array, 40_000),
+            |adapter, context| adapter.pre_call(context, &compiling_call("eval"), &[]),
+        ];
+        for operate in telling {
+            let adapter = agent_sandbox_adapter();
+            for index in 1..=RECORDED_ROUTINE_OPERATIONS_PER_KIND + 5 {
+                ordinary_round(&adapter, index);
+            }
+            assert!(adapter.lock_state("test_settled").routine.answer_is_settled);
+            let recorded = adapter.decision_records().len();
+            let judged = operate(&adapter, &engine_module);
+            let records = adapter.decision_records();
+            assert_eq!(records.len(), recorded + 1);
+            assert_eq!(records[recorded].action, judged);
+        }
+    }
+
+    #[test]
+    fn a_settled_answer_is_what_judging_again_gives_bd_vn1bd() {
+        assert!(!adapter_that_denies_properties().property_accesses_are_routine);
+        for new_adapter in [agent_sandbox_adapter, adapter_that_denies_properties] {
+            for later in 0..20 {
+                // Every kind is recorded no longer when the later one comes.
+                let mut steps = vec![(9, 3), (0, 70), (5, 70), (7, 70), (12, 1)];
+                steps.extend([
+                    (later, 2),
+                    (0, 2),
+                    (6, 2),
+                    (8, 2),
+                    (9, 2),
+                    (later, 1),
+                    (4, 2),
+                ]);
+                assert_settled_answers_agree(new_adapter, &steps);
+            }
+        }
     }
 
     #[test]
@@ -3221,6 +3502,18 @@ mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn settled_answers_agree_with_judging_again_bd_vn1bd(
+                ordinary in proptest::collection::vec((0u8..13, 1u64..80), 1..8),
+                telling in 13u8..20,
+                after in proptest::collection::vec((0u8..20, 1u64..4), 0..6),
+            ) {
+                let mut steps = ordinary;
+                steps.push((telling, 1));
+                steps.extend(after);
+                assert_settled_answers_agree(agent_sandbox_adapter, &steps);
+            }
 
             #[test]
             fn martingale_benign_traces_stay_ville_neutral_with_zero_false_suspends_g2vrp_18(

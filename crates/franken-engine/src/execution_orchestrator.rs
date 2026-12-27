@@ -5215,7 +5215,7 @@ impl ExecutionOrchestrator {
 
     /// Every decision the guard recorded in the latest attempt, in order. A
     /// failed run signs only how it ended, so this is the only record of them.
-    /// Later routine operations are judged but not recorded (bd-vn1bd).
+    /// Later routine operations are only counted (bd-vn1bd).
     #[must_use]
     pub fn last_guardplane_decisions(&self) -> Vec<GuardplaneDecisionRecord> {
         self.last_guardplane

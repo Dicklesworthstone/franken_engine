@@ -133,9 +133,7 @@ use crate::storage_adapter::{
     BatchPutEntry, CompareAndSwapOutcome, EventContext, InMemoryStorageAdapter, StorageAdapter,
     StorageError, StoreKind, StoreQuery, StoreRecord,
 };
-use crate::tropical_semiring::{
-    InstructionCostGraph, InstructionNode, ScheduleOptimizer, TropicalError, TropicalWeight,
-};
+use crate::tropical_semiring::TropicalWeight;
 use crate::ts_normalization::{
     SourceIngestionSummary, TsNormalizationError, prepare_source_entry_for_public_entrypoints,
 };
@@ -2520,13 +2518,10 @@ impl From<ContainmentPhaseError> for PendingPostCellFailure {
 // OrchestratorError
 // ---------------------------------------------------------------------------
 
-/// `ir3_schedule_cost` is optional evidence metadata (already absent for any
-/// program with a loop). Its tropical cost graph holds an n x n adjacency
-/// matrix, so above this many instructions the estimate is skipped rather than
-/// costing O(n^2) time and memory on every run, or failing the whole run past
-/// the matrix dimension limit: straight-line scripts of ~1,400 statements were
-/// rejected with "ir3 schedule cost graph: matrix dimension 4682 exceeds limit
-/// 4096" (bd-9vouw.23).
+/// `ir3_schedule_cost` is optional evidence metadata, absent for any program
+/// with a loop. Programs with more instructions than this have never had it,
+/// because the estimate once took a matrix of them (bd-9vouw.23). Their
+/// records stay as they are.
 const IR3_SCHEDULE_COST_MAX_INSTRUCTIONS: usize = 512;
 
 /// Errors produced by the orchestrator pipeline.
@@ -2551,12 +2546,6 @@ pub enum OrchestratorError {
     ProcessSpawnAttempt(ProcessSpawnAttemptError),
     Containment(ContainmentError),
     TsNormalization(TsNormalizationError),
-    ScheduleCostGraph {
-        detail: String,
-    },
-    ScheduleCostOptimization {
-        detail: String,
-    },
     EvidenceCompressionCoder {
         detail: String,
     },
@@ -2636,12 +2625,6 @@ impl fmt::Display for OrchestratorError {
             Self::ProcessSpawnAttempt(e) => write!(f, "process spawn attempt: {e}"),
             Self::Containment(e) => write!(f, "containment: {e}"),
             Self::TsNormalization(e) => write!(f, "ts normalization: {e}"),
-            Self::ScheduleCostGraph { detail } => {
-                write!(f, "ir3 schedule cost graph: {detail}")
-            }
-            Self::ScheduleCostOptimization { detail } => {
-                write!(f, "ir3 schedule cost optimization: {detail}")
-            }
             Self::EvidenceCompressionCoder { detail } => {
                 write!(f, "evidence compression coder: {detail}")
             }
@@ -5934,7 +5917,7 @@ impl ExecutionOrchestrator {
             self.phase_enforce_runtime_flow_guards(&ir2_flow_proof_artifact)?;
             self.phase_enforce_data_contract_ingress(&trace_id, &decision_id)?;
             self.phase_enforce_capability_witness(package, &ir3, &trace_id, &decision_id)?;
-            let ir3_schedule_cost = Self::estimate_ir3_schedule_cost(&ir3)?;
+            let ir3_schedule_cost = Self::estimate_ir3_schedule_cost(&ir3);
             self.ensure_not_cancelled()?;
 
             let adaptive_routing_context =
@@ -9271,63 +9254,46 @@ impl ExecutionOrchestrator {
         }
     }
 
-    fn estimate_ir3_schedule_cost(
-        ir3: &Ir3Module,
-    ) -> Result<Option<TropicalWeight>, OrchestratorError> {
+    /// The cost of the dearest way through the program. A program with a loop
+    /// has none.
+    fn estimate_ir3_schedule_cost(ir3: &Ir3Module) -> Option<TropicalWeight> {
         let n = ir3.instructions.len();
         if n == 0 || n > IR3_SCHEDULE_COST_MAX_INSTRUCTIONS {
-            return Ok(None);
+            return None;
         }
-
-        let mut successors: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (idx, instr) in ir3.instructions.iter().enumerate() {
-            let mut succ = Self::flow_successors(idx, instr, n);
-            succ.sort_unstable();
-            succ.dedup();
-            successors[idx] = succ;
-        }
-
-        let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (src, succ) in successors.iter().enumerate() {
-            for &dst in succ {
-                predecessors[dst].push(src);
-            }
-        }
-        for preds in &mut predecessors {
-            preds.sort_unstable();
-            preds.dedup();
-        }
-
-        let nodes: Vec<InstructionNode> = (0..n)
-            .map(|idx| InstructionNode {
-                index: idx,
-                cost: TropicalWeight::finite(Self::instruction_cost(&ir3.instructions[idx])),
-                predecessors: predecessors[idx].clone(),
-                successors: successors[idx].clone(),
-                register_pressure: 1,
-                mnemonic: Self::instruction_mnemonic(&ir3.instructions[idx]).to_string(),
+        let successors: Vec<Vec<usize>> = ir3
+            .instructions
+            .iter()
+            .enumerate()
+            .map(|(idx, instr)| {
+                let mut succ = Self::flow_successors(idx, instr, n);
+                succ.sort_unstable();
+                succ.dedup();
+                succ
             })
             .collect();
-
-        let graph = InstructionCostGraph::new(nodes).map_err(Self::schedule_cost_graph_error)?;
-        let schedule = match ScheduleOptimizer::default().schedule(&graph) {
-            Ok(schedule) => schedule,
-            Err(TropicalError::CycleInDag { .. }) => return Ok(None),
-            Err(err) => return Err(Self::schedule_cost_optimization_error(err)),
-        };
-        Ok(Some(schedule.total_cost))
-    }
-
-    fn schedule_cost_graph_error(err: TropicalError) -> OrchestratorError {
-        OrchestratorError::ScheduleCostGraph {
-            detail: err.to_string(),
+        let mut open_predecessors = vec![0_usize; n];
+        for &succ in successors.iter().flatten() {
+            open_predecessors[succ] += 1;
         }
-    }
 
-    fn schedule_cost_optimization_error(err: TropicalError) -> OrchestratorError {
-        OrchestratorError::ScheduleCostOptimization {
-            detail: err.to_string(),
+        // Each instruction once, after all that lead to it.
+        let mut ready: Vec<usize> = (0..n).filter(|&idx| open_predecessors[idx] == 0).collect();
+        let mut starts = vec![0_i64; n];
+        let (mut visited, mut dearest) = (0, 0);
+        while let Some(idx) = ready.pop() {
+            visited += 1;
+            let end = starts[idx].saturating_add(Self::instruction_cost(&ir3.instructions[idx]));
+            dearest = dearest.max(end);
+            for &succ in &successors[idx] {
+                starts[succ] = starts[succ].max(end);
+                open_predecessors[succ] -= 1;
+                if open_predecessors[succ] == 0 {
+                    ready.push(succ);
+                }
+            }
         }
+        (visited == n).then(|| TropicalWeight::finite(dearest))
     }
 
     /// Canonical IR3 mnemonic, shared with the shadow-mode specialization
@@ -17488,8 +17454,7 @@ mod tests {
             crate::ir_contract::Ir3Instruction::Jump { target: 0 },
         ];
 
-        let cost = ExecutionOrchestrator::estimate_ir3_schedule_cost(&ir3)
-            .expect("looping control flow is valid IR3 execution metadata");
+        let cost = ExecutionOrchestrator::estimate_ir3_schedule_cost(&ir3);
         assert!(
             cost.is_none(),
             "cyclic control flow should disable optional schedule-cost metadata"
@@ -17508,8 +17473,7 @@ mod tests {
                 value: value as i64,
             })
             .collect();
-        let cost = ExecutionOrchestrator::estimate_ir3_schedule_cost(&ir3)
-            .expect("an oversized program is valid execution input");
+        let cost = ExecutionOrchestrator::estimate_ir3_schedule_cost(&ir3);
         assert!(
             cost.is_none(),
             "oversized programs omit schedule-cost metadata"
@@ -17517,11 +17481,103 @@ mod tests {
 
         ir3.instructions
             .truncate(IR3_SCHEDULE_COST_MAX_INSTRUCTIONS);
-        let cost = ExecutionOrchestrator::estimate_ir3_schedule_cost(&ir3)
-            .expect("a program at the bound is still estimated");
+        let cost = ExecutionOrchestrator::estimate_ir3_schedule_cost(&ir3);
         assert!(
             cost.is_some(),
             "programs at the bound keep schedule-cost metadata"
+        );
+    }
+
+    /// What the scheduler finds through the matrix of all shortest paths.
+    fn schedule_cost_from_all_pairs(ir3: &Ir3Module) -> Option<TropicalWeight> {
+        use crate::tropical_semiring::{
+            InstructionCostGraph, InstructionNode, ScheduleOptimizer, TropicalError,
+        };
+        let n = ir3.instructions.len();
+        let mut nodes: Vec<InstructionNode> = ir3
+            .instructions
+            .iter()
+            .enumerate()
+            .map(|(index, instr)| {
+                let mut successors = ExecutionOrchestrator::flow_successors(index, instr, n);
+                successors.sort_unstable();
+                successors.dedup();
+                InstructionNode {
+                    index,
+                    cost: TropicalWeight::finite(ExecutionOrchestrator::instruction_cost(instr)),
+                    predecessors: Vec::new(),
+                    successors,
+                    register_pressure: 1,
+                    mnemonic: ExecutionOrchestrator::instruction_mnemonic(instr).to_string(),
+                }
+            })
+            .collect();
+        for index in 0..n {
+            for succ in nodes[index].successors.clone() {
+                nodes[succ].predecessors.push(index);
+            }
+        }
+        let graph = InstructionCostGraph::new(nodes).expect("a graph of a small program");
+        match ScheduleOptimizer::default().schedule(&graph) {
+            Ok(schedule) => Some(schedule.total_cost),
+            Err(TropicalError::CycleInDag { .. }) => None,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn estimate_ir3_schedule_cost_is_the_cost_of_the_scheduler() {
+        use crate::ir_contract::Ir3Instruction;
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let (mut with_cost, mut looping) = (0, 0);
+        for round in 0..600 {
+            let n = 1 + next(24);
+            let mut ir3 = Ir3Module::new(ContentHash::compute(b"any"), "any");
+            for index in 0..n {
+                // Mostly forward, sometimes past the end, seldom back.
+                let target = if next(16) == 0 {
+                    next(index + 1)
+                } else {
+                    index + 1 + next(n)
+                };
+                let target = u32::try_from(target).unwrap();
+                ir3.instructions.push(match next(10) {
+                    0 => Ir3Instruction::Jump { target },
+                    1 | 2 => Ir3Instruction::JumpIf { cond: 0, target },
+                    3 => Ir3Instruction::BeginTry {
+                        catch_target: target,
+                        finally_target: (next(2) == 0).then(|| target + 1),
+                    },
+                    4 => Ir3Instruction::Return { value: 0 },
+                    5 | 6 => Ir3Instruction::Mul {
+                        dst: 0,
+                        lhs: 0,
+                        rhs: 0,
+                    },
+                    _ => Ir3Instruction::LoadInt { dst: 0, value: 1 },
+                });
+            }
+            let cost = ExecutionOrchestrator::estimate_ir3_schedule_cost(&ir3);
+            assert_eq!(
+                cost,
+                schedule_cost_from_all_pairs(&ir3),
+                "round {round}: {:?}",
+                ir3.instructions
+            );
+            match cost {
+                Some(_) => with_cost += 1,
+                None => looping += 1,
+            }
+        }
+        assert!(
+            with_cost > 100 && looping > 100,
+            "{with_cost} with a cost, {looping} with a loop"
         );
     }
 

@@ -4314,8 +4314,10 @@ impl ExecutionOrchestrator {
                 detail: "replacement receipt_id does not match canonical derived id".to_string(),
             });
         }
-        receipt.verify_signatures()?;
-        let mut verified_distinct_keys = BTreeSet::new();
+        // Who signed, and how many of them, comes before the signatures: a
+        // receipt padded with a second signature by the same key lacks an
+        // approver.
+        let mut distinct_keys = BTreeSet::new();
         for signer in &receipt.signature_bundle.signers {
             if !authorized_approvers.contains(&signer.verification_key) {
                 return Err(ControlPlaneStateError::Integrity {
@@ -4325,17 +4327,18 @@ impl ExecutionOrchestrator {
                     ),
                 });
             }
-            verified_distinct_keys.insert(*signer.verification_key.as_bytes());
+            distinct_keys.insert(*signer.verification_key.as_bytes());
         }
-        if verified_distinct_keys.len() < receipt.signature_bundle.threshold as usize {
+        if distinct_keys.len() < receipt.signature_bundle.threshold as usize {
             return Err(ControlPlaneStateError::Integrity {
                 detail: format!(
                     "replacement receipt has only {} distinct trusted approvers, threshold requires {}",
-                    verified_distinct_keys.len(),
+                    distinct_keys.len(),
                     receipt.signature_bundle.threshold
                 ),
             });
         }
+        receipt.verify_signatures()?;
         if receipt.validation_artifacts.is_empty() || !receipt.all_validations_passed() {
             return Err(ControlPlaneStateError::Integrity {
                 detail: format!(

@@ -3107,8 +3107,8 @@ pre-signed fallback + its lifecycle live in
 `crates/franken-engine/src/pre_signed_demotion_fallback.rs`
 (`PreSignedDemotionFallback` / `FallbackStatus`). The two runbook scripts
 mirror those types; the `self_replacement_lineage_replay` example
-(`cargo run --example self_replacement_lineage_replay`, V.4) builds the same
-`LineageChain` shape the scripts consume.
+(`examples/16_self_replacement_lineage/verify.sh`, V.4) promotes a slot with
+signed receipts, lets its fallback fire, and follows the stored lineage rows.
 
 ### How to read a ReplacementReceipt
 
@@ -3118,7 +3118,10 @@ cell preserves the old cell's observable behavior, the
 `content_hash_chain_into_lineage` linking it to the prior step, the
 `validation_artifacts` and their verdicts, the `rollback_token` (digest of the
 last-known-good for reversal), the `promotion_rationale`, and the
-`signature_bundle` that authorized it.
+`signature_bundle` that authorized it. The signatures cover all of these fields
+and the number of approvers the bundle asks for, but not the `role` that an entry
+of the bundle names: the signer's key is what counts. Receipts signed before the
+signatures covered all fields do not verify.
 
 ### How to walk the lineage chain across N replacements
 

@@ -5873,6 +5873,40 @@ fn self_replacement_promotion_and_demotion_enforce_trust_authority_and_persist_t
         .expect_err("failed validation must fail closed");
     assert!(matches!(err, ControlPlaneStateError::Integrity { .. }));
 
+    // A receipt edited after it was signed fails closed: the approvers signed how many of them
+    // are needed and what the checks found.
+    let mut one_of_two = build_signed_replacement_receipt(
+        &slot_id,
+        "sha256:delegate-v1",
+        "sha256:native-v1",
+        SecurityEpoch::from_raw(1),
+        1_700_000_000_000_000,
+        "zone-prod",
+        true,
+        2,
+        &[(&approver_a, "governance")],
+    );
+    one_of_two.signature_bundle.threshold = 1;
+    let mut failure_hidden = failed_validation.clone();
+    failure_hidden.validation_artifacts[0].passed = true;
+    for (name, changed) in [
+        ("one of two approvers", &one_of_two),
+        ("a hidden failure", &failure_hidden),
+    ] {
+        let err = orch
+            .promote_replacement_slot(
+                changed,
+                &trusted,
+                &native_authority,
+                "2026-12-06T00:01:00Z".to_string(),
+            )
+            .expect_err(name);
+        assert!(
+            err.to_string().contains("signature"),
+            "{name} was refused for another reason: {err}"
+        );
+    }
+
     // 5. Epoch mismatch fails closed.
     let wrong_epoch = build_signed_replacement_receipt(
         &slot_id,

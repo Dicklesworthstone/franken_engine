@@ -16,7 +16,7 @@
 //!
 //! Plan references: Section 10.15 item 1 (9I.6), bd-7rwi.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -64,7 +64,8 @@ fn decision_schema_hash() -> SchemaHash {
 /// A signature with its verification key for multi-party signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignerEntry {
-    /// Role of the signer (e.g., "gate-runner", "governance-approver").
+    /// Role of the signer (e.g., "gate-runner", "governance-approver"). A
+    /// label for people: no signature covers it, and nothing trusts it.
     pub role: String,
     /// Verification key of the signer.
     pub verification_key: VerificationKey,
@@ -103,12 +104,18 @@ impl SignatureBundle {
         self.signers.len() as u32 >= self.threshold
     }
 
-    /// Verify all signatures against a preimage.
+    /// Verify all signatures against a preimage. Two by the same key count
+    /// once.
     pub fn verify_all(&self, preimage: &[u8]) -> Result<(), SelfReplacementError> {
-        if !self.meets_threshold() {
+        let keys = self
+            .signers
+            .iter()
+            .map(|entry| entry.verification_key.as_bytes())
+            .collect::<BTreeSet<_>>();
+        if (keys.len() as u32) < self.threshold {
             return Err(SelfReplacementError::InsufficientSignatures {
                 required: self.threshold,
-                present: self.signers.len() as u32,
+                present: keys.len() as u32,
             });
         }
         for (i, entry) in self.signers.iter().enumerate() {
@@ -383,6 +390,27 @@ impl SignaturePreimage for DelegateCellManifest {
             CanonicalValue::Bytes(SIGNATURE_SENTINEL.to_vec()),
         );
         map.insert(
+            "monitoring_hooks".to_string(),
+            CanonicalValue::Array(
+                self.monitoring_hooks
+                    .iter()
+                    .map(|hook| {
+                        CanonicalValue::Map(BTreeMap::from([
+                            ("blocking".to_string(), CanonicalValue::Bool(hook.blocking)),
+                            (
+                                "hook_id".to_string(),
+                                CanonicalValue::String(hook.hook_id.clone()),
+                            ),
+                            (
+                                "trigger_event".to_string(),
+                                CanonicalValue::String(hook.trigger_event.clone()),
+                            ),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        );
+        map.insert(
             "sandbox_filesystem_access_allowed".to_string(),
             CanonicalValue::Bool(self.sandbox.filesystem_access_allowed),
         );
@@ -455,6 +483,26 @@ pub struct ValidationArtifactRef {
     pub summary: String,
 }
 
+impl ValidationArtifactRef {
+    fn signed_view(&self) -> CanonicalValue {
+        CanonicalValue::Map(BTreeMap::from([
+            (
+                "artifact_digest".to_string(),
+                CanonicalValue::String(self.artifact_digest.clone()),
+            ),
+            (
+                "kind".to_string(),
+                CanonicalValue::String(self.kind.to_string()),
+            ),
+            ("passed".to_string(), CanonicalValue::Bool(self.passed)),
+            (
+                "summary".to_string(),
+                CanonicalValue::String(self.summary.clone()),
+            ),
+        ]))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ReplacementReceipt — signed artifact linking old/new cell digests
 // ---------------------------------------------------------------------------
@@ -514,20 +562,19 @@ impl ReplacementReceipt {
         zone: &str,
     ) -> Result<EngineObjectId, IdError> {
         let mut canonical = Vec::new();
-        canonical.extend_from_slice(slot_id.as_str().as_bytes());
-        canonical.push(b'|');
-        canonical.extend_from_slice(old_slot_id.as_str().as_bytes());
-        canonical.push(b'|');
-        canonical.extend_from_slice(new_slot_id.as_str().as_bytes());
-        canonical.push(b'|');
-        canonical.extend_from_slice(old_digest.as_bytes());
-        canonical.push(b'|');
-        canonical.extend_from_slice(new_digest.as_bytes());
-        canonical.push(b'|');
-        canonical.extend_from_slice(translation_validation_proof_ref.as_bytes());
-        canonical.push(b'|');
-        canonical.extend_from_slice(content_hash_chain_into_lineage.as_bytes());
-        canonical.push(b'|');
+        // Each with its length, so that no text can stand for two of them.
+        for part in [
+            slot_id.as_str(),
+            old_slot_id.as_str(),
+            new_slot_id.as_str(),
+            old_digest,
+            new_digest,
+            translation_validation_proof_ref,
+            content_hash_chain_into_lineage,
+        ] {
+            canonical.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            canonical.extend_from_slice(part.as_bytes());
+        }
         canonical.extend_from_slice(&timestamp_ns.to_be_bytes());
         let schema_id =
             engine_object_id::SchemaId::from_definition(receipt_schema_hash().0.as_slice());
@@ -643,6 +690,10 @@ impl SignaturePreimage for ReplacementReceipt {
     fn unsigned_view(&self) -> CanonicalValue {
         let mut map = BTreeMap::new();
         map.insert(
+            "content_hash_chain_into_lineage".to_string(),
+            CanonicalValue::String(self.content_hash_chain_into_lineage.clone()),
+        );
+        map.insert(
             "epoch".to_string(),
             CanonicalValue::U64(self.epoch.as_u64()),
         );
@@ -651,8 +702,16 @@ impl SignaturePreimage for ReplacementReceipt {
             CanonicalValue::String(self.new_cell_digest.clone()),
         );
         map.insert(
+            "new_slot_id".to_string(),
+            CanonicalValue::String(self.new_slot_id.as_str().to_string()),
+        );
+        map.insert(
             "old_cell_digest".to_string(),
             CanonicalValue::String(self.old_cell_digest.clone()),
+        );
+        map.insert(
+            "old_slot_id".to_string(),
+            CanonicalValue::String(self.old_slot_id.as_str().to_string()),
         );
         map.insert(
             "promotion_rationale".to_string(),
@@ -683,8 +742,21 @@ impl SignaturePreimage for ReplacementReceipt {
             CanonicalValue::U64(self.timestamp_ns),
         );
         map.insert(
-            "validation_artifact_count".to_string(),
-            CanonicalValue::U64(self.validation_artifacts.len() as u64),
+            "threshold".to_string(),
+            CanonicalValue::U64(u64::from(self.signature_bundle.threshold)),
+        );
+        map.insert(
+            "translation_validation_proof_ref".to_string(),
+            CanonicalValue::String(self.translation_validation_proof_ref.clone()),
+        );
+        map.insert(
+            "validation_artifacts".to_string(),
+            CanonicalValue::Array(
+                self.validation_artifacts
+                    .iter()
+                    .map(ValidationArtifactRef::signed_view)
+                    .collect(),
+            ),
         );
         map.insert(
             "zone".to_string(),
@@ -762,6 +834,32 @@ pub struct GateResult {
     pub evidence_refs: Vec<String>,
     /// Human-readable summary.
     pub summary: String,
+}
+
+impl GateResult {
+    fn signed_view(&self) -> CanonicalValue {
+        CanonicalValue::Map(BTreeMap::from([
+            (
+                "evidence_refs".to_string(),
+                CanonicalValue::Array(
+                    self.evidence_refs
+                        .iter()
+                        .cloned()
+                        .map(CanonicalValue::String)
+                        .collect(),
+                ),
+            ),
+            (
+                "gate_name".to_string(),
+                CanonicalValue::String(self.gate_name.clone()),
+            ),
+            ("passed".to_string(), CanonicalValue::Bool(self.passed)),
+            (
+                "summary".to_string(),
+                CanonicalValue::String(self.summary.clone()),
+            ),
+        ]))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -945,8 +1043,13 @@ impl SignaturePreimage for PromotionDecision {
             CanonicalValue::U64(self.epoch.as_u64()),
         );
         map.insert(
-            "gate_count".to_string(),
-            CanonicalValue::U64(self.gate_results.len() as u64),
+            "gate_results".to_string(),
+            CanonicalValue::Array(
+                self.gate_results
+                    .iter()
+                    .map(GateResult::signed_view)
+                    .collect(),
+            ),
         );
         map.insert(
             "risk_level".to_string(),
@@ -963,6 +1066,10 @@ impl SignaturePreimage for PromotionDecision {
         map.insert(
             "slot_id".to_string(),
             CanonicalValue::String(self.slot_id.as_str().to_string()),
+        );
+        map.insert(
+            "threshold".to_string(),
+            CanonicalValue::U64(u64::from(self.signature_bundle.threshold)),
         );
         map.insert(
             "timestamp_ns".to_string(),
@@ -1396,6 +1503,15 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_that_lost_a_hook_after_signing_does_not_verify() {
+        let key = test_signing_key().verification_key();
+        let mut manifest = create_test_manifest();
+        assert!(!manifest.monitoring_hooks.is_empty());
+        manifest.monitoring_hooks.clear();
+        assert!(manifest.verify_signature(&key).is_err());
+    }
+
+    #[test]
     fn manifest_signature_fails_with_wrong_key() {
         let wrong_sk = test_signing_key_2();
         let wrong_vk = wrong_sk.verification_key();
@@ -1711,6 +1827,159 @@ mod tests {
         let p1 = receipt.preimage_bytes();
         let p2 = receipt.preimage_bytes();
         assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn a_receipt_changed_after_signing_does_not_verify() {
+        let artifacts = test_validation_artifacts();
+        let mut signed = ReplacementReceipt::create_unsigned(CreateReceiptInput {
+            slot_id: &test_slot_id(),
+            old_slot_id: &test_slot_id(),
+            new_slot_id: &test_slot_id(),
+            old_cell_digest: "old-001",
+            new_cell_digest: "new-001",
+            translation_validation_proof_ref: "test_proof_ref",
+            content_hash_chain_into_lineage: "test_hash_chain",
+            validation_artifacts: &artifacts,
+            rollback_token: "rollback-001",
+            promotion_rationale: "perf",
+            timestamp_ns: 1_000_000_000,
+            epoch: SecurityEpoch::from_raw(1),
+            zone: "test-zone",
+            required_signatures: 2,
+        })
+        .expect("receipt");
+        signed
+            .add_signature(&test_signing_key(), "gate-runner")
+            .expect("first signature");
+
+        type Change = (&'static str, fn(&mut ReplacementReceipt));
+        let changes: [Change; 10] = [
+            ("old slot", |receipt| {
+                receipt.old_slot_id = SlotId::new("another-slot").expect("slot id");
+            }),
+            ("new slot", |receipt| {
+                receipt.new_slot_id = SlotId::new("another-slot").expect("slot id");
+            }),
+            ("proof", |receipt| {
+                receipt.translation_validation_proof_ref.push('2');
+            }),
+            ("lineage", |receipt| {
+                receipt.content_hash_chain_into_lineage.push('2');
+            }),
+            ("threshold", |receipt| {
+                receipt.signature_bundle.threshold = 1
+            }),
+            ("passed", |receipt| {
+                receipt.validation_artifacts[0].passed ^= true;
+            }),
+            ("digest", |receipt| {
+                receipt.validation_artifacts[0].artifact_digest.push('0');
+            }),
+            ("summary", |receipt| {
+                receipt.validation_artifacts[0].summary.push('.');
+            }),
+            ("kind", |receipt| {
+                receipt.validation_artifacts[0].kind = ValidationArtifactKind::AdversarialSurvival;
+            }),
+            ("one artifact fewer", |receipt| {
+                receipt.validation_artifacts.pop();
+            }),
+        ];
+        assert_ne!(
+            artifacts[0].kind,
+            ValidationArtifactKind::AdversarialSurvival
+        );
+        for (name, change) in changes {
+            let mut receipt = signed.clone();
+            change(&mut receipt);
+            // Enough signatures for the count, so that only their content decides.
+            receipt
+                .add_signature(&test_signing_key_2(), "governance-approver")
+                .expect("second signature");
+            assert_eq!(
+                receipt.verify_signatures(),
+                Err(SelfReplacementError::SignatureInvalid {
+                    signer_index: 0,
+                    role: "gate-runner".to_string(),
+                }),
+                "{name}"
+            );
+        }
+
+        // One approver who signs twice is still one.
+        let mut twice = signed.clone();
+        twice
+            .add_signature(&test_signing_key(), "governance-approver")
+            .expect("second signature by the first key");
+        assert_eq!(
+            twice.verify_signatures(),
+            Err(SelfReplacementError::InsufficientSignatures {
+                required: 2,
+                present: 1,
+            })
+        );
+
+        signed
+            .add_signature(&test_signing_key_2(), "governance-approver")
+            .expect("second signature");
+        assert_eq!(signed.verify_signatures(), Ok(()));
+    }
+
+    #[test]
+    fn a_decision_changed_after_signing_does_not_verify() {
+        let gate_results = vec![GateResult {
+            gate_name: "equivalence".to_string(),
+            passed: false,
+            evidence_refs: vec!["evidence-1".to_string()],
+            summary: "two outputs differ".to_string(),
+        }];
+        let mut signed = PromotionDecision::create_unsigned(CreateDecisionInput {
+            slot_id: &test_slot_id(),
+            candidate_cell_digest: "candidate-001",
+            gate_results: &gate_results,
+            risk_level: RiskLevel::High,
+            approver: &ApproverKind::System {
+                component: "gate-runner".to_string(),
+            },
+            timestamp_ns: 1_000_000_000,
+            epoch: SecurityEpoch::from_raw(1),
+            zone: "test-zone",
+            required_signatures: 1,
+        })
+        .expect("decision");
+        signed
+            .add_signature(&test_signing_key(), "gate-runner")
+            .expect("signature");
+        assert_eq!(signed.verify_signatures(), Ok(()));
+
+        type Change = (&'static str, fn(&mut PromotionDecision));
+        let changes: [Change; 5] = [
+            ("threshold", |decision| {
+                decision.signature_bundle.threshold = 0;
+            }),
+            ("passed", |decision| decision.gate_results[0].passed = true),
+            ("name", |decision| {
+                decision.gate_results[0].gate_name.push('2')
+            }),
+            ("evidence", |decision| {
+                decision.gate_results[0].evidence_refs.clear();
+            }),
+            ("summary", |decision| {
+                decision.gate_results[0].summary.clear()
+            }),
+        ];
+        for (name, change) in changes {
+            let mut decision = signed.clone();
+            change(&mut decision);
+            assert!(
+                matches!(
+                    decision.verify_signatures(),
+                    Err(SelfReplacementError::SignatureInvalid { .. })
+                ),
+                "{name}"
+            );
+        }
     }
 
     // -- PromotionDecision --

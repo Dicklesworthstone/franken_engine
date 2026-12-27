@@ -1,52 +1,43 @@
 # Self-Replacement Lineage
 
-> **LIVE ENGINE VERIFICATION (`RC-1210-7` / `jjbob.13`).** `verify.sh` executes the real compiled `self_replacement_lineage_replay` Rust example against live `self_replacement` / `SlotRegistry` lineage receipts. The checked-in JSON files in this directory are retained as historical schema illustrations only.
+Impossible-by-default capability #11: when a part of the engine is replaced by a
+native version, the engine says so in a signed receipt.
 
-This example is a static demo of impossible-by-default capability #11.
-It shows one delegated parser implementation being promoted to a native one.
-The point is not the hash values themselves.
-The point is the existence of a first-class lineage receipt.
+From the repository root, run:
 
-The fixture starts with [`before_promotion.json`](./before_promotion.json).
-That file records the delegated component name and its implementation hash.
-Here the component is `parser_lite`.
-Its delegate hash is `aaaa1111`.
+```bash
+./examples/16_self_replacement_lineage/verify.sh
+```
 
-The fixture ends with [`after_promotion.json`](./after_promotion.json).
-That file records the same component after native promotion.
-The native implementation hash is `bbbb2222`.
+It builds and runs
+[`self_replacement_lineage_replay`](../self_replacement_lineage_replay.rs) on the
+build workers. The program replaces the parser slot twice:
 
-[`lineage_receipt.json`](./lineage_receipt.json) ties those two states together.
-It states which delegate hash was replaced.
-It states which native hash became authoritative.
-It records the promotion timestamp.
-It includes a fixed-width signature placeholder for provenance.
-It carries a short evidence chain explaining why promotion happened.
+1. It takes a receipt that one of two approvers signed and changes it to ask for
+   one approver. The engine refuses it.
+2. It seals a signed way back, then promotes a first native version with a receipt
+   that both approvers signed.
+3. The way back is used, and the slot returns to the delegate.
+4. A second native version is promoted.
+5. It reads the stored lineage and checks that each step starts where the one
+   before it ended, and that the last one ends at the active version.
 
-The verifier is [`verify.sh`](./verify.sh).
-It is intentionally shell-only and `jq`-only.
-No Rust binary is required for this demo.
-No runtime mutation happens during verification.
-The demo is pure fixture validation.
+The receipts, signatures, slot registry, and stored lineage are the engine's own.
+The versions are made up: no parser is swapped, and the keys are fixed test keys.
 
-Why call this impossible by default?
-Node and Bun do not expose engine-component self-replacement receipts as a native contract.
-An application can log that it swapped code.
-An application can maybe sign its own record afterward.
-But the runtime does not surface an authoritative delegate-to-native lineage artifact.
+## The JSON files here
 
-FrankenEngine is aiming for the stronger default.
-The runtime should be able to say which implementation previously held authority.
-It should say which implementation now holds authority.
-It should bind that transition to signed evidence.
-It should make replay and audit practical instead of aspirational.
+> **Fixture shape check only.** Their hashes and the signature are placeholders,
+> and `verify.sh` does not read them.
 
-This tiny fixture demonstrates the artifact shape for that contract.
-It is useful in docs, tests, and design reviews before real machinery lands.
-It also makes the requirement concrete for future promotion code.
-If the receipt is malformed, verification fails closed.
-If the signature is not 64 lowercase hex characters, verification fails closed.
-If the hashes do not link before to after, verification fails closed.
+They show what the three records of one promotion look like:
 
-From the repository root, run `./examples/16_self_replacement_lineage/verify.sh`.
-A successful run confirms the static lineage receipt is internally coherent.
+- [`before_promotion.json`](./before_promotion.json): the component `parser_lite`
+  and the hash of the delegate.
+- [`after_promotion.json`](./after_promotion.json): the same component and the
+  hash of the native version.
+- [`lineage_receipt.json`](./lineage_receipt.json): which hash took the place of
+  which, when, on what evidence, and a signature.
+
+Node and Bun have no such record for their own parts. An application can log that
+it swapped code, but the runtime does not say which version held authority.

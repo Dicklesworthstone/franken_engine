@@ -27,8 +27,7 @@
 #     "entries": [ { "receipt": <ReplacementReceipt> }, ... ] }
 # where <ReplacementReceipt> mirrors
 # crates/franken-engine/src/self_replacement.rs::ReplacementReceipt
-# (the Rust type is the source of truth for the shape + validation). This is
-# the same `LineageChain` the `self_replacement_lineage_replay` example builds.
+# (the Rust type is the source of truth for the shape + validation).
 #
 # Per bd-cixqu.45 logging discipline.
 

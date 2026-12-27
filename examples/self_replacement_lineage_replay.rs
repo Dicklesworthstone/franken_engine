@@ -1,391 +1,263 @@
 #![forbid(unsafe_code)]
-//! Self-replacement lineage chain replay example.
+//! Replaces the implementation of one engine slot twice and follows its lineage.
 //!
-//! This example demonstrates end-to-end replay of a multi-replacement
-//! lineage chain using the ReplacementReceipt schema and verifies
-//! lineage integrity across multiple promotion steps.
+//! The parser slot starts with a delegate. Two approvers sign a receipt for the first native
+//! version, and a demotion receipt is sealed before the promotion. The fallback then fires, the
+//! slot goes back to the delegate, and a second native version takes its place. At the end the
+//! program reads the stored lineage back and checks that every step starts where the one before
+//! it ended.
 //!
-//! Usage:
-//!     cargo run --example self_replacement_lineage_replay
+//! The receipts, signatures, fallbacks, slot registry and stored lineage are the engine's own.
+//! The cells are made up: their digests are hashes of a name, no parser is swapped, and the
+//! signing keys are fixed test keys.
 //!
-//! The example creates a synthetic lineage chain with multiple
-//! replacements, validates each receipt, and verifies the complete
-//! chain integrity including content hash linkage.
+//! Run it with
+//! `cargo run -p frankenengine-engine --features governance-surfaces --example self_replacement_lineage_replay`.
+
+use std::error::Error;
 
 use frankenengine_engine::{
-    pre_signed_demotion_fallback::{PreSignedFallbackStore, PromotionId},
-    proof_ingestion::ProofValidationStatus,
+    demotion_rollback::{
+        CreateDemotionReceiptInput, DemotionEvidenceItem, DemotionReason, DemotionReceipt,
+        DemotionSeverity,
+    },
+    execution_orchestrator::{ControlPlaneStateError, ExecutionOrchestrator, OrchestratorConfig},
+    hash_tiers::ContentHash,
+    pre_signed_demotion_fallback::{DemotionTrigger, PreSignedFallbackStore},
     security_epoch::SecurityEpoch,
     self_replacement::{
-        ReplacementReceipt, SchemaVersion, SignatureBundle, ValidationArtifactKind,
-        ValidationArtifactRef,
+        CreateReceiptInput, ReplacementReceipt, ValidationArtifactKind, ValidationArtifactRef,
     },
-    signature_preimage::{Signature, SigningKey},
-    slot_registry::SlotId,
+    signature_preimage::SigningKey,
+    slot_registry::{AuthorityEnvelope, SlotCapability, SlotId, SlotKind},
+    typed_persistence_models::ReplacementLineageEntry,
 };
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
-struct LineageChainEntry {
-    receipt: ReplacementReceipt,
-    validation_proof: String,
-    content_hash: String,
+type Outcome<T> = Result<T, Box<dyn Error>>;
+
+const ZONE: &str = "example";
+const SECOND_NS: u64 = 1_000_000_000;
+const START_NS: u64 = 1_714_003_200 * SECOND_NS;
+
+fn digest_of(cell: &str) -> String {
+    format!("sha256:{}", ContentHash::compute(cell.as_bytes()).to_hex())
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct LineageChain {
-    entries: Vec<LineageChainEntry>,
-    initial_delegate_hash: String,
-    final_native_hash: String,
-    chain_start_timestamp_ns: u64,
+fn time_after(seconds: u64) -> String {
+    format!("2024-04-25T00:00:{seconds:02}Z")
 }
 
-/// Create a test signing key for demonstration purposes.
-fn create_test_signing_key() -> SigningKey {
-    // Use deterministic test key for reproducible output
-    let test_seed = [42u8; 32];
-    SigningKey::from_bytes(test_seed).expect("valid test seed")
+/// The slot with its replacements, and who may approve them.
+struct Replacements {
+    orchestrator: ExecutionOrchestrator,
+    fallbacks: PreSignedFallbackStore,
+    slot: SlotId,
+    authority: AuthorityEnvelope,
+    approvers: [SigningKey; 2],
+    operator: SigningKey,
+    last_receipt: String,
 }
 
-/// Create a test slot ID.
-fn create_test_slot_id(suffix: &str) -> SlotId {
-    SlotId::new(format!("test-slot-{}", suffix)).expect("valid slot ID")
-}
-
-/// Create a validation artifact reference.
-fn create_validation_artifact_ref(
-    name: &str,
-    status: ProofValidationStatus,
-) -> ValidationArtifactRef {
-    ValidationArtifactRef {
-        kind: ValidationArtifactKind::EquivalenceResult,
-        artifact_digest: format!("evidence_{}", name),
-        passed: matches!(status, ProofValidationStatus::Accepted),
-        summary: format!("validator_{}", name),
-    }
-}
-
-/// Create a signature bundle for testing.
-fn create_test_signature_bundle() -> SignatureBundle {
-    let _signing_key = create_test_signing_key();
-    let _signature = Signature::from_bytes([0u8; 64]);
-
-    SignatureBundle {
-        threshold: 1,
-        signers: vec![/* signer entries would go here - simplified for example */],
-    }
-}
-
-/// Create a replacement receipt for the lineage chain.
-#[allow(clippy::too_many_arguments)]
-fn create_replacement_receipt(
-    old_slot_id: &SlotId,
-    new_slot_id: &SlotId,
-    old_digest: &str,
-    new_digest: &str,
-    translation_proof_ref: &str,
-    content_hash_chain: &str,
-    timestamp_ns: u64,
-    step: usize,
-) -> Result<ReplacementReceipt, Box<dyn std::error::Error>> {
-    let zone = "test_zone";
-
-    // Create receipt ID (slot_id for backward compatibility equals old_slot_id)
-    let receipt_id = ReplacementReceipt::derive_receipt_id(
-        old_slot_id, // slot_id for backward compatibility
-        old_slot_id,
-        new_slot_id,
-        old_digest,
-        new_digest,
-        translation_proof_ref,
-        content_hash_chain,
-        timestamp_ns,
-        zone,
-    )?;
-
-    // Create validation artifacts
-    let validation_artifacts = vec![
-        create_validation_artifact_ref(
-            &format!("perf_check_step_{}", step),
-            ProofValidationStatus::Accepted,
-        ),
-        create_validation_artifact_ref(
-            &format!("security_scan_step_{}", step),
-            ProofValidationStatus::Accepted,
-        ),
-        create_validation_artifact_ref(
-            &format!("behavior_equiv_step_{}", step),
-            ProofValidationStatus::Accepted,
-        ),
-    ];
-
-    Ok(ReplacementReceipt {
-        receipt_id,
-        schema_version: SchemaVersion::new(1, 0, 0),
-        slot_id: old_slot_id.clone(), // For backward compatibility
-        old_slot_id: old_slot_id.clone(),
-        new_slot_id: new_slot_id.clone(),
-        old_cell_digest: old_digest.to_string(),
-        new_cell_digest: new_digest.to_string(),
-        translation_validation_proof_ref: translation_proof_ref.to_string(),
-        content_hash_chain_into_lineage: content_hash_chain.to_string(),
-        validation_artifacts,
-        rollback_token: format!("rollback_token_step_{}", step),
-        promotion_rationale: format!(
-            "Performance improvement step {} - 15% latency reduction",
-            step
-        ),
-        timestamp_ns,
-        epoch: SecurityEpoch::from_raw(1),
-        zone: zone.to_string(),
-        signature_bundle: create_test_signature_bundle(),
-    })
-}
-
-/// Create a synthetic lineage chain with multiple replacements.
-fn create_lineage_chain() -> Result<LineageChain, Box<dyn std::error::Error>> {
-    let base_timestamp = 1714003200000000000u64; // 2024-04-25 00:00:00 UTC in nanoseconds
-    let mut entries = Vec::new();
-
-    // Chain: delegate -> native_v1 -> native_v2 -> native_v3
-    let replacements = [
-        ("delegate_impl", "native_impl_v1"),
-        ("native_impl_v1", "native_impl_v2"),
-        ("native_impl_v2", "native_impl_v3"),
-    ];
-
-    for (step, (old_impl, new_impl)) in replacements.iter().enumerate() {
-        let timestamp = base_timestamp + (step as u64 * 3_600_000_000_000); // 1 hour apart
-        let old_slot = create_test_slot_id(&format!("slot-{}", step));
-        let new_slot = create_test_slot_id(&format!("slot-{}", step + 1));
-        let old_digest = format!("digest_{}_{:08x}", old_impl, step * 0x1000);
-        let new_digest = format!("digest_{}_{:08x}", new_impl, (step + 1) * 0x1000);
-        let translation_proof = format!("translation_proof_step_{}", step);
-        let content_hash_chain = if step == 0 {
-            format!("genesis_chain_{:08x}", step)
-        } else {
-            format!("chain_link_{}_{:08x}", step, step * 0x2000)
+impl Replacements {
+    fn starting_with(delegate: &str) -> Outcome<Self> {
+        let slot = SlotId::new("parser")?;
+        let authority = AuthorityEnvelope {
+            required: vec![SlotCapability::ReadSource],
+            permitted: vec![SlotCapability::ReadSource, SlotCapability::EmitIr],
         };
-
-        let receipt = create_replacement_receipt(
-            &old_slot,
-            &new_slot,
-            &old_digest,
-            &new_digest,
-            &translation_proof,
-            &content_hash_chain,
-            timestamp,
-            step,
+        let mut orchestrator = ExecutionOrchestrator::new_lab(OrchestratorConfig::default());
+        orchestrator.register_replacement_slot(
+            slot.clone(),
+            SlotKind::Parser,
+            authority.clone(),
+            digest_of(delegate),
+            time_after(0),
         )?;
-
-        entries.push(LineageChainEntry {
-            receipt,
-            validation_proof: translation_proof,
-            content_hash: content_hash_chain,
-        });
+        Ok(Self {
+            orchestrator,
+            fallbacks: PreSignedFallbackStore::new(),
+            slot,
+            authority,
+            approvers: [
+                SigningKey::from_bytes([1; 32])?,
+                SigningKey::from_bytes([2; 32])?,
+            ],
+            operator: SigningKey::from_bytes([3; 32])?,
+            last_receipt: "none".to_string(),
+        })
     }
 
-    Ok(LineageChain {
-        initial_delegate_hash: "digest_delegate_impl_00000000".to_string(),
-        final_native_hash: "digest_native_impl_v3_00003000".to_string(),
-        chain_start_timestamp_ns: base_timestamp,
-        entries,
-    })
+    fn active_cell(&self) -> Outcome<String> {
+        let entry = self
+            .orchestrator
+            .slot_registry()
+            .get(&self.slot)
+            .ok_or("the slot is not registered")?;
+        Ok(entry.implementation_digest.clone())
+    }
+
+    /// A receipt that two approvers have to sign, with the signatures of the first `signers`.
+    fn receipt(&self, native: &str, seconds: u64, signers: usize) -> Outcome<ReplacementReceipt> {
+        let old_cell = self.active_cell()?;
+        let new_cell = digest_of(native);
+        let mut receipt = ReplacementReceipt::create_unsigned(CreateReceiptInput {
+            slot_id: &self.slot,
+            old_slot_id: &self.slot,
+            new_slot_id: &self.slot,
+            old_cell_digest: &old_cell,
+            new_cell_digest: &new_cell,
+            translation_validation_proof_ref: &digest_of(&format!("proof for {native}")),
+            content_hash_chain_into_lineage: &self.last_receipt,
+            validation_artifacts: &[ValidationArtifactRef {
+                kind: ValidationArtifactKind::EquivalenceResult,
+                artifact_digest: digest_of(&format!("test results of {native}")),
+                passed: true,
+                summary: "same output as the cell before it".to_string(),
+            }],
+            rollback_token: &old_cell,
+            promotion_rationale: "a native version replaces the delegate",
+            timestamp_ns: START_NS + seconds * SECOND_NS,
+            epoch: SecurityEpoch::from_raw(1),
+            zone: ZONE,
+            required_signatures: 2,
+        })?;
+        for key in &self.approvers[..signers] {
+            receipt.add_signature(key, "approver")?;
+        }
+        Ok(receipt)
+    }
+
+    /// Seals the way back, then lets the orchestrator check the receipt and promote the cell.
+    fn promote(&mut self, receipt: &ReplacementReceipt, seconds: u64) -> Outcome<()> {
+        let promotion = receipt.promotion_id()?;
+        let demotion = DemotionReceipt::create_signed(
+            &self.operator,
+            CreateDemotionReceiptInput {
+                slot_id: &receipt.slot_id,
+                demoted_cell_digest: &receipt.new_cell_digest,
+                restored_cell_digest: &receipt.old_cell_digest,
+                rollback_token_used: &receipt.rollback_token,
+                demotion_reason: &DemotionReason::OperatorInitiated {
+                    operator_id: "example-operator".to_string(),
+                    reason: "signed before the promotion".to_string(),
+                },
+                severity: DemotionSeverity::Critical,
+                evidence: &[DemotionEvidenceItem {
+                    artifact_hash: ContentHash::compute(receipt.old_cell_digest.as_bytes()),
+                    category: "rollback_target".to_string(),
+                    collected_at_ns: receipt.timestamp_ns,
+                    summary: "the cell to go back to".to_string(),
+                }],
+                timestamp_ns: receipt.timestamp_ns,
+                epoch: receipt.epoch,
+                zone: &receipt.zone,
+            },
+        )?;
+        self.fallbacks.seal_verified_demotion_receipt(
+            promotion.clone(),
+            &demotion,
+            &self.operator.verification_key(),
+            receipt.timestamp_ns,
+            receipt.epoch,
+            vec![DemotionTrigger::DigestDrift],
+        )?;
+        self.submit(receipt, seconds)?;
+        self.fallbacks.mark_promotion_applied(&promotion)?;
+        self.last_receipt = promotion.to_string();
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        receipt: &ReplacementReceipt,
+        seconds: u64,
+    ) -> Result<(), ControlPlaneStateError> {
+        let trusted = self.approvers.each_ref().map(SigningKey::verification_key);
+        self.orchestrator
+            .promote_replacement_slot(receipt, &trusted, &self.authority, time_after(seconds))
+            .map(|_| ())
+    }
+
+    /// The sealed fallback of `receipt` fires and the slot goes back to the cell before it.
+    fn fall_back(&mut self, receipt: &ReplacementReceipt, seconds: u64) -> Outcome<()> {
+        let now = START_NS + seconds * SECOND_NS;
+        self.fallbacks
+            .activate(&receipt.promotion_id()?, DemotionTrigger::DigestDrift, now)?;
+        self.orchestrator.demote_replacement_slot(
+            &self.slot,
+            "the digest of the native cell changed",
+            time_after(seconds),
+            i64::try_from(now / 1_000_000)?,
+        )?;
+        Ok(())
+    }
+
+    fn lineage(&mut self) -> Outcome<Vec<ReplacementLineageEntry>> {
+        Ok(self
+            .orchestrator
+            .load_replacement_lineage(Some(&self.slot))?)
+    }
 }
 
-/// Verify the integrity of a lineage chain.
-fn verify_lineage_chain(chain: &LineageChain) -> Result<(), Box<dyn std::error::Error>> {
-    println!("🔍 Verifying lineage chain integrity...");
+/// Follows the stored steps from `first` and returns the cell they end at.
+fn follow(lineage: &[ReplacementLineageEntry], first: &str) -> Outcome<String> {
+    let mut cell = first.to_string();
+    for step in lineage {
+        if step.source_state != cell {
+            return Err(format!(
+                "step {} starts at {} but the one before it ended at {cell}",
+                step.sequence_id, step.source_state
+            )
+            .into());
+        }
+        cell.clone_from(&step.target_state);
+    }
+    Ok(cell)
+}
 
-    if chain.entries.is_empty() {
-        return Err("Empty lineage chain".into());
+fn main() -> Outcome<()> {
+    let names = ["delegate parser", "native parser 1", "native parser 2"];
+    let name_of = |digest: &str| {
+        names
+            .into_iter()
+            .find(|name| digest_of(name) == digest)
+            .unwrap_or("unknown cell")
+    };
+    let [delegate, first, second] = names;
+    let mut replacements = Replacements::starting_with(delegate)?;
+
+    // One approver signed. Changing the receipt to ask for one approver does not help.
+    let mut changed = replacements.receipt(first, 1, 1)?;
+    changed.signature_bundle.threshold = 1;
+    match replacements.submit(&changed, 1) {
+        Ok(()) => return Err("a receipt changed after signing was accepted".into()),
+        Err(refusal) => println!("Changed receipt refused: {refusal}"),
     }
 
-    // Verify chain continuity
-    for (i, entry) in chain.entries.iter().enumerate() {
-        let receipt = &entry.receipt;
+    let receipt = replacements.receipt(first, 2, 2)?;
+    replacements.promote(&receipt, 2)?;
+    replacements.fall_back(&receipt, 3)?;
+    let receipt = replacements.receipt(second, 4, 2)?;
+    replacements.promote(&receipt, 4)?;
 
+    let lineage = replacements.lineage()?;
+    println!("Stored lineage of slot {}:", replacements.slot.as_str());
+    for step in &lineage {
         println!(
-            "  📝 Step {}: {} -> {}",
-            i + 1,
-            receipt.old_cell_digest,
-            receipt.new_cell_digest
+            "  {:<12} {} -> {}",
+            step.operation_type,
+            name_of(&step.source_state),
+            name_of(&step.target_state)
         );
-
-        // Verify receipt fields are populated
-        if receipt.old_slot_id.as_str().is_empty() {
-            return Err(format!("Step {}: missing old_slot_id", i).into());
-        }
-        if receipt.new_slot_id.as_str().is_empty() {
-            return Err(format!("Step {}: missing new_slot_id", i).into());
-        }
-        if receipt.translation_validation_proof_ref.is_empty() {
-            return Err(format!("Step {}: missing translation_validation_proof_ref", i).into());
-        }
-        if receipt.content_hash_chain_into_lineage.is_empty() {
-            return Err(format!("Step {}: missing content_hash_chain_into_lineage", i).into());
-        }
-
-        // Verify validation artifacts
-        if receipt.validation_artifacts.is_empty() {
-            return Err(format!("Step {}: no validation artifacts", i).into());
-        }
-
-        for artifact in &receipt.validation_artifacts {
-            if !artifact.passed {
-                return Err(format!(
-                    "Step {}: artifact validation failed: {}",
-                    i, artifact.summary
-                )
-                .into());
-            }
-        }
-
-        // Verify timestamp ordering
-        if i > 0 {
-            let prev_timestamp = chain.entries[i - 1].receipt.timestamp_ns;
-            if receipt.timestamp_ns <= prev_timestamp {
-                return Err(format!("Step {}: timestamp not increasing", i).into());
-            }
-        }
-
-        // Verify chain linkage (next step's old digest should match current new digest)
-        if i + 1 < chain.entries.len() {
-            let next_receipt = &chain.entries[i + 1].receipt;
-            if receipt.new_cell_digest != next_receipt.old_cell_digest {
-                return Err(format!(
-                    "Step {}: chain break - {} != {}",
-                    i, receipt.new_cell_digest, next_receipt.old_cell_digest
-                )
-                .into());
-            }
-        }
     }
-
-    // Verify chain endpoints
-    let first_receipt = &chain.entries[0].receipt;
-    let last_receipt = &chain.entries.last().unwrap().receipt;
-
-    if first_receipt.old_cell_digest != chain.initial_delegate_hash {
-        return Err(format!(
-            "Chain start mismatch: {} != {}",
-            first_receipt.old_cell_digest, chain.initial_delegate_hash
-        )
-        .into());
+    let last = follow(&lineage, &digest_of(delegate))?;
+    if last != replacements.active_cell()? {
+        return Err("the lineage does not end at the active cell".into());
     }
-
-    if last_receipt.new_cell_digest != chain.final_native_hash {
-        return Err(format!(
-            "Chain end mismatch: {} != {}",
-            last_receipt.new_cell_digest, chain.final_native_hash
-        )
-        .into());
-    }
-
     println!(
-        "  ✅ Chain integrity verified: {} steps",
-        chain.entries.len()
+        "It leads from {delegate} to {}, the active cell.",
+        name_of(&last)
     );
-    println!(
-        "  🔗 Complete lineage: {} -> {}",
-        chain.initial_delegate_hash, chain.final_native_hash
-    );
-
-    Ok(())
-}
-
-/// Test the pre-signed demotion fallback integration.
-fn test_demotion_fallback_integration(
-    chain: &LineageChain,
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!("🛡️  Testing pre-signed demotion fallback integration...");
-
-    let fallback_store = PreSignedFallbackStore::new();
-
-    for (i, entry) in chain.entries.iter().enumerate() {
-        let _receipt = &entry.receipt;
-        let promotion_id = PromotionId::try_new(format!("promotion_{}", i))?;
-
-        // Verify that for each replacement, a demotion fallback would be available
-        // (In real usage, this would be checked before promotion)
-        let has_fallback = fallback_store.has_sealed_fallback_for(&promotion_id);
-
-        // For this demo, we'll create fallbacks as needed
-        if !has_fallback {
-            // Note: seal_fallback_for API changed - simplified for example
-            // In real usage, would construct PreSignedDemotionFallback properly
-            println!("Would seal fallback for promotion: {}", promotion_id);
-        }
-
-        println!(
-            "  📦 Step {}: demotion fallback sealed for {}",
-            i + 1,
-            promotion_id.as_str()
-        );
-    }
-
-    println!("  ✅ All demotion fallbacks verified");
-    Ok(())
-}
-
-/// Generate a summary report of the lineage chain.
-fn generate_lineage_report(chain: &LineageChain) {
-    println!("\n📊 LINEAGE CHAIN SUMMARY");
-    println!("=======================");
-    println!("Total replacements: {}", chain.entries.len());
-    println!("Chain start time: {} ns", chain.chain_start_timestamp_ns);
-
-    if let Some(last_entry) = chain.entries.last() {
-        let duration_ns = last_entry.receipt.timestamp_ns - chain.chain_start_timestamp_ns;
-        let duration_hours = duration_ns as f64 / 3_600_000_000_000.0;
-        println!("Chain duration: {:.2} hours", duration_hours);
-    }
-
-    println!("Initial delegate: {}", chain.initial_delegate_hash);
-    println!("Final native: {}", chain.final_native_hash);
-
-    println!("\nSTEP DETAILS:");
-    for (i, entry) in chain.entries.iter().enumerate() {
-        let receipt = &entry.receipt;
-        println!(
-            "  Step {}: {} -> {}",
-            i + 1,
-            &receipt.old_cell_digest[..20],
-            &receipt.new_cell_digest[..20]
-        );
-        println!(
-            "    Validation artifacts: {}",
-            receipt.validation_artifacts.len()
-        );
-        println!("    Rationale: {}", receipt.promotion_rationale);
-    }
-
-    println!("\n✅ Lineage replay completed successfully");
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("🚀 Self-Replacement Lineage Chain Replay Example");
-    println!("=================================================\n");
-
-    // Create synthetic lineage chain
-    println!("📋 Creating synthetic lineage chain...");
-    let chain = create_lineage_chain()?;
-    println!(
-        "  ✅ Created chain with {} replacement steps\n",
-        chain.entries.len()
-    );
-
-    // Verify lineage integrity
-    verify_lineage_chain(&chain)?;
-    println!();
-
-    // Test demotion fallback integration
-    test_demotion_fallback_integration(&chain)?;
-    println!();
-
-    // Generate summary report
-    generate_lineage_report(&chain);
-
     Ok(())
 }
 
@@ -394,49 +266,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_lineage_chain_creation() {
-        let chain = create_lineage_chain().expect("should create chain");
-        assert_eq!(chain.entries.len(), 3);
-        assert!(!chain.initial_delegate_hash.is_empty());
-        assert!(!chain.final_native_hash.is_empty());
+    fn the_example_runs() {
+        main().expect("the example");
     }
 
     #[test]
-    fn test_lineage_chain_verification() {
-        let chain = create_lineage_chain().expect("should create chain");
-        verify_lineage_chain(&chain).expect("should verify successfully");
+    fn a_missing_step_breaks_the_lineage() {
+        let mut replacements = Replacements::starting_with("a").expect("slot");
+        let receipt = replacements.receipt("b", 1, 2).expect("receipt");
+        replacements.promote(&receipt, 1).expect("promotion");
+        replacements.fall_back(&receipt, 2).expect("fallback");
+        let receipt = replacements.receipt("c", 3, 2).expect("receipt");
+        replacements.promote(&receipt, 3).expect("promotion");
+
+        let mut lineage = replacements.lineage().expect("lineage");
+        assert_eq!(lineage.len(), 3);
+        assert_eq!(
+            follow(&lineage, &digest_of("a")).expect("unbroken"),
+            digest_of("c")
+        );
+        lineage.remove(0);
+        assert!(follow(&lineage, &digest_of("a")).is_err());
     }
 
     #[test]
-    fn test_receipt_field_requirements() {
-        let chain = create_lineage_chain().expect("should create chain");
-
-        for entry in &chain.entries {
-            let receipt = &entry.receipt;
-
-            // Verify all required fields from bd-cixqu.22.1 are present
-            assert!(
-                !receipt.old_slot_id.as_str().is_empty(),
-                "old_slot_id required"
-            );
-            assert!(
-                !receipt.new_slot_id.as_str().is_empty(),
-                "new_slot_id required"
-            );
-            assert!(
-                !receipt.translation_validation_proof_ref.is_empty(),
-                "translation_validation_proof_ref required"
-            );
-            assert!(
-                !receipt.content_hash_chain_into_lineage.is_empty(),
-                "content_hash_chain_into_lineage required"
-            );
-        }
-    }
-
-    #[test]
-    fn test_demotion_fallback_integration() {
-        let chain = create_lineage_chain().expect("should create chain");
-        test_demotion_fallback_integration(&chain).expect("should integrate successfully");
+    fn a_fallback_fires_once() {
+        let mut replacements = Replacements::starting_with("a").expect("slot");
+        let receipt = replacements.receipt("b", 1, 2).expect("receipt");
+        assert!(replacements.fall_back(&receipt, 2).is_err());
+        replacements.promote(&receipt, 1).expect("promotion");
+        replacements.fall_back(&receipt, 2).expect("fallback");
+        assert!(replacements.fall_back(&receipt, 3).is_err());
     }
 }
